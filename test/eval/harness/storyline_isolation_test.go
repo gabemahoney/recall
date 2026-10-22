@@ -1,8 +1,7 @@
 package harness
 
 // Storyline isolation: static proof that the #zine decisions-and-
-// reversals storyline (b.55k, Epic t1.55k.ck, isolation rules 1-3 and
-// the placement rules) cannot move any legacy vector or legacy lexical
+// reversals storyline, subject to the isolation and placement rules, cannot move any legacy vector or legacy lexical
 // candidate.
 //
 // Scope:
@@ -24,7 +23,7 @@ package harness
 // Everything except the 20 legacy concept names is read at runtime: the
 // manifest (#zine found by manifest key), corpus.jsonl, index.json,
 // concepts.json, queries.yaml (legacy = any kind other than
-// current_decision) and the tracked b.h7s-groom-run{1,2,3}.json reports
+// current_decision) and the tracked groom-run{1,2,3}.json reports
 // (plan text = the positional query of each raw_invocation, parsed with
 // ParseInvocation).
 //
@@ -58,8 +57,7 @@ const (
 	storylineChannelKey   = "zine"
 )
 
-// storylineLegacyConcepts are the 20 concept names that existed before
-// b.55k, in sorted (axis) order. The only hard-coded data in this file.
+// storylineLegacyConcepts are the 20 concept names that existed before the appended storyline, in sorted (axis) order. The only hard-coded data in this file.
 var storylineLegacyConcepts = []string{
 	"baking", "bands", "deploy", "devtools", "dog-training",
 	"dogs", "eating-out", "errors", "gigs", "grilling",
@@ -67,7 +65,7 @@ var storylineLegacyConcepts = []string{
 	"pork", "recall-word", "scifi", "typescript", "vinyl",
 }
 
-// Placement rules from the Epic's storyline design.
+// Placement rules from the storyline design.
 var (
 	storylineAuthors     = []string{"grace", "frank"}
 	storylineWindowStart = time.Date(2026, 8, 4, 0, 0, 0, 0, time.UTC)

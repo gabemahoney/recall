@@ -1,8 +1,8 @@
 package acceptance
 
-// E8 Task 3 topic-recall acceptance tier (t3.o7w.fq.t8.qd).
+//   topic-recall acceptance tier.
 //
-// The Epic acceptance criterion (SR-3.3 + envelope surface): a
+// The topic-recall criterion (+ envelope surface): a
 // topic-recall query returns a multi-item chunk envelope whose
 // TopicSummary identifies the topic in one line, and that identification
 // happens WITHOUT reading constituent text and WITHOUT a second query.
@@ -23,10 +23,10 @@ package acceptance
 //   - the expected TopicSummary string (testkit.TopicSummaryStandupChunk).
 //
 // The runner's expected_chunks[i].topic_summary field (added to
-// ChunkExpectation / rawChunkExpect for this Epic) evaluates the last
+// ChunkExpectation / rawChunkExpect for topic-recall) evaluates the last
 // item: envelope.TopicSummary MUST equal the fixture's value byte-for-
 // byte. The test file itself contains NO corpus literals and NO query
-// strings — the SR-10.1 posture is enforced by delegating every
+// strings — the posture is enforced by delegating every
 // assertion the fixture can carry to the runner (testkit.RunEntry).
 //
 // # Determinism
@@ -73,7 +73,7 @@ import (
 
 // loadTopicRecallHandle prepares a corpus-loaded, chunk-drained,
 // SUMMARY-drained handle wired with the canned fake LLM. This is a
-// superset of loadChunkingHandle's E8 shape — kept as its own helper
+// superset of loadChunkingHandle's shape — kept as its own helper
 // so the topic-recall assertion can be read start-to-finish without
 // chasing the shared chunking-suite loader up-file.
 func loadTopicRecallHandle(t *testing.T) *testkit.Handle {
@@ -125,7 +125,7 @@ func findTopicRecallEntry(t *testing.T, h *testkit.Handle) testkit.QueryEntry {
 // pins the chunk envelope's positive case; the negative "singletons
 // never carry summaries" contract is a universal invariant across
 // EVERY result envelope, not a per-entry assertion, and belongs at the
-// same layer as SR-1.3's browse-singleton contract in
+// same layer as the browse-singleton contract in
 // TestAcceptance_Browse_SingletonsOverChunkedCorpus.
 func TestAcceptance_TopicRecall_ChunkEnvelopeCarriesSummary(t *testing.T) {
 	t.Parallel()
@@ -137,7 +137,7 @@ func TestAcceptance_TopicRecall_ChunkEnvelopeCarriesSummary(t *testing.T) {
 		t.Fatalf("%s", res.FailureMessage)
 	}
 
-	// Singleton sweep: SR-3.3 refusal is a wire-level contract — no
+	// Singleton sweep: refusal is a wire-level contract — no
 	// singleton envelope, on any page, may carry a TopicSummary. The
 	// generator errors ErrSingletonSummary for <2-constituent chunks
 	// and the worker completes the row without writing the field, so
@@ -152,7 +152,7 @@ func TestAcceptance_TopicRecall_ChunkEnvelopeCarriesSummary(t *testing.T) {
 			continue
 		}
 		if env.TopicSummary != "" {
-			t.Errorf("envelope[%d] singleton TopicSummary = %q; want empty (SR-3.3 refusal on <2 constituents)",
+			t.Errorf("envelope[%d] singleton TopicSummary = %q; want empty (refusal on <2 constituents)",
 				i, env.TopicSummary)
 		}
 	}

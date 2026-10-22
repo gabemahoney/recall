@@ -1,9 +1,9 @@
 package main
 
 // End-to-end CLI tests for `recall query <text>` in semantic mode
-// (t3.o7w.cc.6t.k5). Drives Execute in-process against a testkit-loaded
+// Drives Execute in-process against a testkit-loaded
 // state directory with the fake backend wired through the harness seam
-// — extends the E1/E2 conventions in query_e2e_test.go and
+// — extends the browse/lexical conventions in query_e2e_test.go and
 // query_lexical_e2e_test.go.
 //
 // Pins covered:
@@ -19,7 +19,7 @@ package main
 //     testkit.ClosedSidecarEndpoint pin) but selects the fake tier
 //     still runs green (proves no hidden real-backend dependency).
 //
-// Suffix S keeps helpers clear of the E1 (B) and E2 (L) suffixes in the
+// Suffix S keeps helpers clear of the browse (B) and lexical (L) suffixes in the
 // same package.
 
 import (
@@ -55,7 +55,7 @@ func loadFakeDrainedForCLI(t *testing.T) *testkit.Handle {
 
 // primeFakeEmbedderEnvM configures the process environment so the CLI
 // picks up the deterministic fake embedder rather than the default TEI
-// client. Two knobs (Task 2 / t3.o7w.cc.6t.cj):
+// client. Two knobs:
 //
 //   - config.EmbedderEnvVar (RECALL_EMBEDDER) → EmbedderTierFake
 //     selects the deterministic backend.
@@ -77,7 +77,7 @@ func primeFakeEmbedderEnvM(t *testing.T) {
 const paraphraseTargetForS = testkit.ItemInfraCostAlert
 
 // TestQuerySemanticE2E_DefaultModeJSONReachesTarget pins the sharpest
-// Epic acceptance: a conceptual paraphrase query with no --mode returns
+// Semantic acceptance: a conceptual paraphrase query with no --mode returns
 // mode=semantic JSON envelopes and the designed paraphrase target lands
 // in the top-k. Scores are finite (no NaN/Inf), ordered non-increasing.
 func TestQuerySemanticE2E_DefaultModeJSONReachesTarget(t *testing.T) {
@@ -138,7 +138,7 @@ func TestQuerySemanticE2E_DefaultModeJSONReachesTarget(t *testing.T) {
 	}
 }
 
-// TestQuerySemanticE2E_ExplicitModeMatchesDefault pins the SR-5.1
+// TestQuerySemanticE2E_ExplicitModeMatchesDefault pins the
 // default: explicit --mode semantic returns an envelope stream
 // identical (item identity + order) to the no-mode call. Compared on
 // IDs rather than raw strings to survive irrelevant whitespace / float
@@ -183,7 +183,7 @@ func TestQuerySemanticE2E_ExplicitModeMatchesDefault(t *testing.T) {
 }
 
 // TestQuerySemanticE2E_TableAgreesWithJSON pins that the human table
-// default and --json emit the same items in the same order (SR-5.5: one
+// default and --json emit the same items in the same order (one
 // shared result struct across both surfaces). Asserted on structure —
 // each JSON item id appears in the table output at a monotonically-
 // increasing offset.
@@ -299,7 +299,7 @@ func TestQuerySemanticE2E_NegativeFilterEmptyList(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("negative filter must exit 0, got %d. stderr=%q", code, stderr)
 	}
-	// E5: `--json` emits the page shape; empty results is
+	// `--json` emits the page shape; empty results is
 	// {"results":[],"has_more":false} with no cursor field.
 	envs := unmarshalQueryPage(t, stdout)
 	if len(envs) != 0 {

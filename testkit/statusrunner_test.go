@@ -1,7 +1,6 @@
 package testkit
 
-// Self-test for CheckStatusEquivalence's caller-scoped blocks (SR-14.2,
-// SR-18.3, SR-12): the diff walker compares the Topic block exactly, with
+// Self-test for CheckStatusEquivalence's caller-scoped blocks: the diff walker compares the Topic block exactly, with
 // no tolerance, and names a presence difference, an owner shape against an
 // admin shape and each owner and admin figure by its JSON path; it names
 // the caller block's fields, the

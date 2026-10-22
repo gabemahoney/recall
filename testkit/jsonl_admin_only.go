@@ -1,6 +1,6 @@
 package testkit
 
-// Admin-only populations (SR-12.3) for the visibility tests: data that
+// Admin-only populations for the visibility tests: data that
 // sits in one database beside the JSONL connector fixture's and that no
 // declared bot may see, only admin. Each population is one
 // AdminOnlyPopulation value with its own distinctive token, in every
@@ -160,7 +160,7 @@ var adminOnlyItems = map[AdminOnlyPopulation][]adminOnlyItem{
 }
 
 // AllAdminOnlyLiterals enumerates the populations' distinctive literals
-// for the SR-10.1 deny-set: the conversation ID and the tokens. The
+// for the deny-set: the conversation ID and the tokens. The
 // conversation name and the message IDs are covered by the JSONL
 // fixture's name stem and message-ID prefix.
 var AllAdminOnlyLiterals = []string{
@@ -175,8 +175,7 @@ var AllAdminOnlyLiterals = []string{
 // the file comment) and records its stored items in h.AdminOnly[p].
 // AdminOnlyNeverSnapshotted needs a handle loaded with Options.JSONL.
 // Adding a population twice fails tb. Pending embed and chunk work is
-// enqueued as for any ingest; drain it as usual (JSONLHarness
-// .DrainQueues, DrainChunkQueue).
+// enqueued as for any ingest; drain it as usual (JSONLHarness.DrainQueues, DrainChunkQueue).
 func AddAdminOnlyPopulation(tb testing.TB, h *Handle, p AdminOnlyPopulation) {
 	tb.Helper()
 	if _, done := h.AdminOnly[p]; done {

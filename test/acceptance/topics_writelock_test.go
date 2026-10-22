@@ -2,12 +2,12 @@
 
 package acceptance
 
-// Scope: SR-16.2's full-scale write-lock hold/spacing and message availability
+// Scope: full-scale write-lock hold/spacing and message availability
 // proof against real serve/TEI. Seeding/restoration are setup, outside measured
 // holds and spacing windows; their deterministic transaction checks still run.
-// Results go to the test log for the ticket, never to tracked measurement files.
+// Results go to the test log, never to tracked measurement files.
 // This test is serial: lock measurements must not share the machine with other
-// timing tests. SR-16.1 latency and individual operation semantics have their
+// timing tests. Latency and individual operation semantics have their
 // own tests. See docs/architecture/topics.md and the testkit package comment.
 
 import (
@@ -60,9 +60,9 @@ type topicLockRun struct {
 	probe    *testkit.TopicLockProbe
 }
 
-// TestTopicsWriteLock_SR162 never calls t.Parallel. Run release timing work
+// TestTopicsWriteLock_HoldSpacingAndAvailability never calls t.Parallel. Run release timing work
 // serially after the release-machine preflight authorized by the caller.
-func TestTopicsWriteLock_SR162(t *testing.T) {
+func TestTopicsWriteLock_HoldSpacingAndAvailability(t *testing.T) {
 	prepared := time.Now()
 	d := testkit.NewTopicLockDataset(t) // projection + floor before any creation
 	opts, _ := d.Deployment(t)

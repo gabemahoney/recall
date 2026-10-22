@@ -460,7 +460,7 @@ func TestFakeTEIServer_EmbedRequestLog_RecordsRefusedRequests(t *testing.T) {
 }
 
 // TestFakeTEIServer_SetInputLimit_RefusesOverLimitNoTruncationWhole is
-// demo evidence for the Epic: run with -v to see the refusal.
+// demo output: run with -v to see the refusal.
 func TestFakeTEIServer_SetInputLimit_RefusesOverLimitNoTruncationWhole(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := probeCtx(t)
@@ -524,7 +524,7 @@ func byteLengths(inputs []string) []int {
 }
 
 // TestFakeTEIServer_SetInputLimit_AnswersWithinLimitOrTruncationAllowed
-// is demo evidence for the Epic: run with -v to see the over-limit batch
+// is demo output: run with -v to see the over-limit batch
 // get vectors when truncation is allowed.
 func TestFakeTEIServer_SetInputLimit_AnswersWithinLimitOrTruncationAllowed(t *testing.T) {
 	t.Parallel()
@@ -594,7 +594,7 @@ func TestFakeTEIServer_SetOverloaded_429UntilCleared(t *testing.T) {
 			t.Errorf("truncate %s: %d vectors while overloaded; want none", truncate, len(vecs))
 		}
 		// tei.Client maps every 4xx, 429 included, to rejected input;
-		// SR-10.7 classifies by the status it carries.
+		// classifies by the status it carries.
 		assertRejectedInput(t, err, http.StatusTooManyRequests)
 	}
 	status, raw := rawEmbed(t, ctx, f, http.MethodPost, teiEmbedBody(t, embedInputs, testkit.TEITruncateTrue))
@@ -922,7 +922,7 @@ func TestFakeLlamaServer_Completion_RejectsBadRequests(t *testing.T) {
 // and hung, /completion answers without waiting on the hang, and both
 // faults still hold on /health. Whether a request waited on the hang is
 // read from HangWaits, not from how long it took, so host load cannot
-// flip the outcome (b.vya).
+// flip the outcome.
 func TestFakeLlamaServer_Completion_IgnoresHealthFaults(t *testing.T) {
 	t.Parallel()
 	f := testkit.StartFakeLlamaServer(t)

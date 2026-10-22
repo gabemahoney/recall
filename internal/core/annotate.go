@@ -1,13 +1,13 @@
 package core
 
-// Annotate operation (SR-6 + SR-7.1). This file is THE single core
+// Annotate operation. This file is THE single core
 // implementation of annotate; the CLI binds it today and the
 // recall_annotate MCP tool maps onto the same entry point, sharing
 // the reference union, validation errors, and result type.
 //
 // # Admin only
 //
-// Bots are read-only on messages (b.hat): they keep what they want to
+// Bots are read-only on messages: they keep what they want to
 // remember in Topics. Annotate is therefore an admin write, under the
 // operator-command check (operator.go, Deployment.AuthorizeOperator):
 // every call proceeds in open mode, and in a connector deployment,
@@ -33,7 +33,7 @@ package core
 //     filtering on the new tag/entry — issued immediately after, in the
 //     same process or a separate one — sees the annotation. There is
 //     no drain, no worker, no wait.
-//   - Concurrency: multiple concurrent callers ride E1's WAL +
+//   - Concurrency: multiple concurrent callers ride WAL +
 //     busy_timeout serialization; the idempotent set semantics on
 //     Store.AttachAnnotations make races benign — a duplicate second
 //     writer converges on the same row set. No new locking.
@@ -48,14 +48,14 @@ import (
 )
 
 // ItemRefKind discriminates the two ways an item can be named on the
-// annotate boundary. Shaped as a small enum so E10's structured
+// annotate boundary. Shaped as a small enum so structured
 // bindings (MCP tool arg, CLI flag) map onto it directly without a
 // second translation layer.
 type ItemRefKind string
 
 const (
 	// ItemRefInternalID names an item by its stable internal integer
-	// ID (SR-1.2).
+	// ID.
 	ItemRefInternalID ItemRefKind = "internal_id"
 	// ItemRefExternalID names an item by (source, external_id), the
 	// upstream-system natural key. Both fields are required.
@@ -85,7 +85,7 @@ func ItemRefByExternal(source, externalID string) ItemRef {
 
 // AnnotateEntry is one key/value pair to attach as a kv-kind
 // annotation. Value may be the empty string — a legitimate
-// key-exists marker per SR-1.6; E10 inherits this shape verbatim.
+// key-exists marker. Surface bindings inherit this shape verbatim.
 type AnnotateEntry struct {
 	Key   string `json:"key"`
 	Value string `json:"value"`
@@ -96,7 +96,7 @@ type AnnotateEntry struct {
 // is almost certainly a caller mistake and the error names the
 // requirement explicitly.
 //
-// Caller is the caller's declaration (SR-11.1; see caller.go), an input
+// Caller is the caller's declaration (see caller.go), an input
 // to the access gate only; it is never written anywhere. The zero value
 // is no declaration.
 type AnnotateRequest struct {
@@ -108,7 +108,7 @@ type AnnotateRequest struct {
 
 // AnnotateResult summarises what landed. NewTags/NewEntries carry the
 // inputs that inserted a new row; ExistingTags/ExistingEntries carry
-// the inputs that were idempotent no-ops (already-present rows). E10
+// the inputs that were idempotent no-ops (already-present rows). Each binding
 // serialises this result type verbatim, so field additions must be
 // backward-compatible.
 type AnnotateResult struct {
@@ -205,11 +205,11 @@ var ErrInvalidItemRef = errors.New("core.Annotate: invalid item reference")
 // AnnotateOption tunes one Annotate invocation. Variadic-option shape
 // so callers that need no gate (test entry points, in-process
 // invocations) pass no options, while surface bindings (CLI, MCP)
-// thread the SR-8 ingest-refusal gate through WithIngestAvailability.
+// thread the ingest-refusal gate through WithIngestAvailability.
 type AnnotateOption func(*annotateConfig)
 
 type annotateConfig struct {
-	// ingest, when non-nil, is the SR-8 ingest-refusal gate consulted
+	// ingest, when non-nil, is the ingest-refusal gate consulted
 	// BEFORE any store touch. See core/status.go for the shape and the
 	// IngestRefusalError contract. A nil checker is a no-op so unit
 	// tests that dial Annotate directly stay green.
@@ -220,12 +220,12 @@ type annotateConfig struct {
 	deployment *Deployment
 	// withholdUpgradeCounts records that an access gate already taken
 	// classified a caller whose ingest refusal may not carry the upgrade
-	// done and total counts (SR-14.2). Set only by withoutWriteGate.
+	// done and total counts. Set only by withoutWriteGate.
 	withholdUpgradeCounts bool
 }
 
-// WithIngestAvailability installs the SR-8 ingest-refusal gate on an
-// Annotate invocation (E15 D4). When set, Annotate consults the
+// WithIngestAvailability installs the ingest-refusal gate on an
+// Annotate invocation. When set, Annotate consults the
 // checker BEFORE zero-payload / validation / store touch and, when
 // the checker returns refuse=true, returns *IngestRefusalError with
 // the verbatim reason string. Unset preserves the pre-gate behaviour.
@@ -245,15 +245,15 @@ func WithIngestAvailability(c IngestChecker) AnnotateOption {
 // which input failed.
 //
 // When WithIngestAvailability is set (surface bindings always set it),
-// the SR-8 ingest-refusal gate runs BEFORE zero-payload rejection so a
+// the ingest-refusal gate runs BEFORE zero-payload rejection so a
 // caller that hits the gate sees the SAME reason string every other
 // ingest entry point returns — most importantly, the byte-identical
 // "upgrade in progress" text the query gate produces when an upgrade is
-// in flight (E15 D4 gate reuse).
+// in flight.
 //
-// vis is the caller's visibility decision (SR-12.1, SR-12.4 item 9),
+// vis is the caller's visibility decision,
 // required: the admin-only check (requireAnnotateAdmin) runs first, then
-// the SR-11.3 access gate, then the zero Visibility (no decision) fails
+// the access gate, then the zero Visibility (no decision) fails
 // closed with *MissingVisibilityError, all before the ingest gate,
 // validation and any store access. Under a restricted
 // decision an item outside the visible set is not found: by either
@@ -271,7 +271,7 @@ func Annotate(ctx context.Context, s *store.Store, req AnnotateRequest, vis Visi
 	if err := requireAnnotateAdmin(req.Caller, vis, cfg.deployment); err != nil {
 		return AnnotateResult{}, err
 	}
-	// SR-11.3 caller gate (access.go): before the ingest gate,
+	// caller gate (access.go): before the ingest gate,
 	// validation, item-reference resolution and any other store access.
 	// A gated decision becomes the gate's outcome; a deployment option
 	// narrows the decision. No-op in open mode. A refused annotate writes
@@ -280,21 +280,21 @@ func Annotate(ctx context.Context, s *store.Store, req AnnotateRequest, vis Visi
 	if err != nil {
 		return AnnotateResult{}, err
 	}
-	// SR-12.1 missing-decision check: right after the access gate, before
+	// missing-decision check: right after the access gate, before
 	// the ingest gate and any store access. restr is the one conversion of
 	// the decision both store calls below receive.
 	restr, err := vis.StoreRestriction()
 	if err != nil {
 		return AnnotateResult{}, err
 	}
-	// SR-8 ingest-refusal gate (E15 D4). Runs FIRST so a caller hitting
+	// ingest-refusal gate. Runs FIRST so a caller hitting
 	// the gate never sees a downstream validation error mask the real
 	// reason — an upgrade-in-progress refusal must land verbatim, with
-	// its counts only for an audience that may see them (SR-14.2).
+	// its counts only for an audience that may see them.
 	if err := checkCallerIngestGate(ctx, cfg.ingest, cfg.withholdUpgradeCounts || aud.withholdsUpgradeCounts()); err != nil {
 		return AnnotateResult{}, err
 	}
-	// 1) Zero-payload rejection — the ticket names this explicitly so
+	// 1) Zero-payload rejection is explicit so
 	//    a caller who forgot both flags gets an unambiguous message.
 	if len(req.Tags) == 0 && len(req.Entries) == 0 {
 		return AnnotateResult{}, &EmptyAnnotateError{}
@@ -302,7 +302,7 @@ func Annotate(ctx context.Context, s *store.Store, req AnnotateRequest, vis Visi
 
 	// 2) Per-input validation. Empty/whitespace tag rejected; empty
 	//    key rejected; empty VALUE explicitly allowed (key-exists
-	//    marker, SR-1.6 caller pattern).
+	//    marker, caller pattern).
 	for i, t := range req.Tags {
 		if strings.TrimSpace(t) == "" {
 			return AnnotateResult{}, &InvalidAnnotationInputError{
@@ -375,9 +375,9 @@ func Annotate(ctx context.Context, s *store.Store, req AnnotateRequest, vis Visi
 
 // AnnotateStateDir opens the store for stateDir, runs Annotate, and
 // closes. Symmetric with QueryPageStateDir so cmd/recall never imports
-// internal/store directly (SR-7.1). The variadic opts thread through
+// internal/store directly. The variadic opts thread through
 // verbatim — the CLI passes WithIngestAvailability to inherit the
-// SR-8 gate in a standalone `recall annotate` process.
+// gate in a standalone `recall annotate` process.
 //
 // vis is the required visibility decision. The admin-only check runs
 // first, reading nothing, then the access gate, reading the database
@@ -468,7 +468,7 @@ func resolveItemRef(ctx context.Context, s *store.Store, ref ItemRef, restr stor
 			return 0, fmt.Errorf("%w: internal_id must be > 0", ErrInvalidItemRef)
 		}
 		// Existence is verified inside the AttachAnnotations
-		// transaction (SR-1.5, E11 Task 2 TOCTOU fix): a pre-flight
+		// transaction to prevent a time-of-check/time-of-use race: a pre-flight
 		// probe outside the tx opens a race with concurrent delete
 		// propagation where the item vanishes between probe and
 		// attach, surfacing an FK-backstop infra error rather than

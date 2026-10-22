@@ -1,6 +1,6 @@
 package core
 
-// The instance-data seam (SR-1.1, SR-3.1, SR-3.4): the bindings and
+// The instance-data seam: the bindings and
 // serve learn which connector instances hold data through core, so
 // cmd/recall never imports internal/store (binding purity).
 

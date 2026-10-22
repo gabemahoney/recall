@@ -1,13 +1,13 @@
 package testkit
 
 // Typed invocation-log readers + the BreakInvocationLog forced-failure
-// fixture (SR-1.1, SR-9.3). Migration 006 lays down invocation_log (one
+// fixture. Migration 006 lays down invocation_log (one
 // row per rejected CLI/MCP invocation — a parse/validation/dispatch/
 // schema/handler rejection that never minted a request_id and produced no
 // results). The production WRITE path is the sole property of
 // internal/store (invocationlog.go); this file is the sole TESTKIT READ
 // path for that table, so no test outside package testkit hand-writes SQL
-// against it (SR-9.3). Task 2's core record-rejection wrapper tests reach
+// against it. Core record-rejection wrapper tests reach
 // the table through the helpers here (exception: in-package internal/store
 // tests, which cannot import testkit — import cycle).
 //
@@ -59,9 +59,9 @@ import (
 	"github.com/gabemahoney/recall/internal/store"
 )
 
-// InvocationLogEntry is one invocation_log row (SR-1.1) as read back for
+// InvocationLogEntry is one invocation_log row as read back for
 // assertions: a rejected CLI or MCP invocation. ToolName is the sole
-// nullable column (SR-1.1) — NULL for CLI rows, the MCP tool name for MCP
+// nullable column — NULL for CLI rows, the MCP tool name for MCP
 // rows — and is modeled with sql.NullString so a CLI row's NULL round-trips
 // faithfully instead of masquerading as an empty string. The remaining
 // columns (id, timestamp, raw_input, error_text) are NOT NULL and carry
@@ -76,7 +76,7 @@ type InvocationLogEntry struct {
 	ID             int64               // invocation_log.id (AUTOINCREMENT PK)
 	Timestamp      int64               // unix seconds, caller-supplied; NOT NULL
 	Surface        core.Surface        // cli | mcp; NOT NULL
-	RejectionClass core.RejectionClass // closed 5-value enum (SR-2.1); NOT NULL
+	RejectionClass core.RejectionClass // closed 5-value enum; NOT NULL
 	ToolName       sql.NullString      // nullable; NULL for CLI rows
 	RawInput       string              // CLI argv JSON array | MCP verbatim args; NOT NULL
 	ErrorText      string              // rejection error text; NOT NULL
@@ -147,12 +147,12 @@ func readInvocationLogDB(ctx context.Context, db *sql.DB) ([]InvocationLogEntry,
 	return out, nil
 }
 
-// BreakInvocationLog is the SR-9.3 forced-write-failure fixture: it renames
+// BreakInvocationLog is the forced-write-failure fixture: it renames
 // the invocation_log table out from under a LIVE store handle so the next
 // InsertInvocationLog on that handle fails at the SQL layer ("no such
 // table: invocation_log"). This is how a test drives the invocation-log
 // capture write into a genuine write failure to exercise the core wrapper's
-// failure isolation (SR-1.3) — the wrapper swallows a logging failure so it
+// failure isolation — the wrapper swallows a logging failure so it
 // cannot abort the surrounding invocation — WITHOUT stubbing the store or
 // mocking the driver. See the file header on why a rename (not
 // testkit.DBFault) is the mechanism.

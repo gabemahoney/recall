@@ -1,6 +1,6 @@
 package store
 
-// CountItems store-level tests (b.b81). CountItems backs the browse-only
+// CountItems store-level tests. CountItems backs the browse-only
 // total_matching magnitude hint: it must apply the SAME first-class WHERE
 // clause as ListItems (source / scope / author / after / before) but issue
 // a SELECT COUNT(*) with no LIMIT, so the total is the full matching
@@ -24,7 +24,7 @@ import (
 // seedCountCorpusB inserts a small deterministic population spanning two
 // sources, two scopes, two authors, and a spread of timestamps so the
 // per-dimension filter assertions each select a strict subset. Synthetic
-// literals are fine here (package store, not testkit corpus) — SR-10.1
+// literals are fine here (package store, not testkit corpus) —
 // only guards corpus values.
 //
 // Layout (10 items):
@@ -86,7 +86,7 @@ func countExtID(i int) string {
 // CountItems must equal len(ListItems) with the same filter. This pins
 // "same WHERE as ListItems" behaviorally rather than by inspecting SQL.
 func TestCountItems_MatchesListItemsAcrossDimensions(t *testing.T) {
-	s := openStoreB(t)
+	s := openSchemaStore(t)
 	base := seedCountCorpusB(t, s)
 	ctx := context.Background()
 	day := 24 * time.Hour
@@ -141,7 +141,7 @@ func TestCountItems_MatchesListItemsAcrossDimensions(t *testing.T) {
 // population, not of any one page. ListItems with the same Limit would cap;
 // CountItems must not.
 func TestCountItems_IgnoresLimit(t *testing.T) {
-	s := openStoreB(t)
+	s := openSchemaStore(t)
 	seedCountCorpusB(t, s)
 	ctx := context.Background()
 
@@ -168,7 +168,7 @@ func TestCountItems_IgnoresLimit(t *testing.T) {
 // predicates; pair predicates (which is what WithAnnotations arms in
 // ListItems) are evaluated Go-side by the core, never here.
 func TestCountItems_IgnoresWithAnnotations(t *testing.T) {
-	s := openStoreB(t)
+	s := openSchemaStore(t)
 	seedCountCorpusB(t, s)
 	ctx := context.Background()
 

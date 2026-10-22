@@ -1,8 +1,8 @@
 package main
 
 // No command other than `recall serve` and the Topic commands reads
-// topics.yaml (SR-4.2, SR-15.1; the Topic commands are the exception,
-// pinned in topic_order_test.go). Every other command group SR-4.2 names
+// topics.yaml (the Topic commands are the exception, pinned in
+// topic_order_test.go). Every other command group names
 // behaves identically with no
 // topics.yaml, with one that cannot be read and with ones whose content
 // is invalid, and leaves the file as it was. Sprint-demo item 1 is the
@@ -53,7 +53,7 @@ package main
 // the status rows' Topic blocks are non-zero: an owner's figures for the
 // accepted caller and admin's totals. They are compared with the rest of
 // the status, equal with the file absent, unreadable and invalid (status
-// never reads topics.yaml, SR-12, Resolution 18).
+// never reads topics.yaml).
 //
 // Declarations are argv built here, because the in-process seam has no
 // surface runner; the admin secret reaches the CLI only through
@@ -151,7 +151,7 @@ func withStateDirOC(argv ...string) func(string) []string {
 // declareOC returns the --principal-env declaration naming name.
 func declareOC(name string) []string { return []string{"--" + principalEnvFlagName, name} }
 
-// rowsOC are the invocations, one or more per SR-4.2 command group.
+// rowsOC are the invocations, one or more per command group.
 // Rows that write (annotate, install) come after the reads they could
 // affect; every state runs them in this order.
 func rowsOC(t *testing.T, st testkit.PosterFilterState, mcpPort int, noSecretsFile string) []rowOC {
@@ -190,10 +190,10 @@ func rowsOC(t *testing.T, st testkit.PosterFilterState, mcpPort int, noSecretsFi
 	}
 }
 
-// commandGroupsOC are SR-4.2's command groups other than serve, by the
+// commandGroupsOC are the command groups other than serve, by the
 // first word of their argv; `conversation` is the membership read beside
 // `poster conversations`. The `ingest` group went with the legacy Slack
-// tail (b.u26).
+// tail.
 var commandGroupsOC = []string{
 	"status", "query", "annotate", "poster", "conversation",
 	"mcp-stdio", "supervise", "secrets", installGroupCmdName,

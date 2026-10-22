@@ -1,15 +1,15 @@
 package acceptance
 
-// E15 Task-3 subtask t3.o7w.zn.yg.6p — acceptance: refusal on all
-// surfaces plus standalone CLI (SR-4.2 offline-window contract).
+// Acceptance: refusal on all
+// surfaces plus standalone CLI (offline-window contract).
 //
 // # Contract under test
 //
-// During the E15 upgrade window a resident `recall serve` process
+// During the upgrade window a resident `recall serve` process
 // MUST:
 //
 //   - keep MCP + CLI-status responsive (D4 concurrent
-//     host-up-with-gates — E15 Task-1 wiring);
+//     host-up-with-gates wiring);
 //   - refuse every query and every annotate/ingest entry point on
 //     BOTH surfaces with the byte-identical "upgrade in
 //     progress" reason string (D4 shared gate);
@@ -19,7 +19,7 @@ package acceptance
 //     and the bare reason on stderr;
 //   - refuse the SAME way when an independent, cross-process
 //     `recall query` binary is spawned against the state dir — the
-//     testkit.SpawnStandaloneCLI seam is the SR-4.2 "standalone
+//     testkit.SpawnStandaloneCLI seam is the "standalone
 //     process against the same state dir" vehicle.
 //
 // After the upgrade completes the gate must lift and every surface
@@ -94,7 +94,7 @@ const (
 )
 
 // TestUpgradeOfflineWindow_RefusalOnAllSurfacesPlusStandaloneCLI
-// drives the SR-4.2 refusal contract end-to-end against a
+// drives the refusal contract end-to-end against a
 // pause-before-flip-held upgrade.
 func TestUpgradeOfflineWindow_RefusalOnAllSurfacesPlusStandaloneCLI(t *testing.T) {
 	t.Parallel()
@@ -131,7 +131,7 @@ func TestUpgradeOfflineWindow_RefusalOnAllSurfacesPlusStandaloneCLI(t *testing.T
 		config.LLMEndpointEnvVar + "=" + llmSrv.URL,
 	}
 
-	// Start serve. Per E15 Task-1 wiring (host.Run runs in a
+	// Start serve. With host-up-with-gates wiring (host.Run runs in a
 	// goroutine alongside upgrade.Run) StartServe returns after
 	// MCP readiness — which happens DURING the paused upgrade
 	// window.
@@ -299,13 +299,13 @@ func assertMidWindowCLIStatus(t *testing.T, ctx context.Context, h *testkit.Serv
 
 // assertMidWindowMCPQueryRefused asserts recall_query returns
 // IsError=true with the bare reason as the tool text FOLLOWED by the
-// SR-2.3 adjacent request_id line in the SAME TextContent. A fresh query
+// adjacent request_id line in the SAME TextContent. A fresh query
 // (no cursor) always mints an id, so the payload is
 // `<reason>\nrequest_id: <uuid>`: the reason bytes are pinned EXACTLY as
 // the prefix, then a newline-separated well-formed id. (This is the sole
-// exact-equality MCP query-refusal assertion the SR-2.3 subtask owns
-// reconciling; the sibling assertMidWindowMCPAnnotateRefused stays a bare
-// exact-equality check because IngestRefusalError is out of SR-2.3 scope.)
+// exact-equality MCP query-refusal assertion the owns reconciling; the
+// sibling assertMidWindowMCPAnnotateRefused stays a bare exact-equality check
+// because IngestRefusalError is out scope.)
 func assertMidWindowMCPQueryRefused(t *testing.T, ctx context.Context, h *testkit.ServeHarness, wantReason string) {
 	t.Helper()
 	res := callMCPTool(t, ctx, h, "recall_query", withDefaultMCPIntent(map[string]any{"text": "any text"}))
@@ -319,7 +319,7 @@ func assertMidWindowMCPQueryRefused(t *testing.T, ctx context.Context, h *testki
 	const idSep = "\nrequest_id: "
 	tail := strings.TrimPrefix(got, wantReason)
 	if !strings.HasPrefix(tail, idSep) {
-		t.Fatalf("mid-window MCP recall_query text %q: reason not followed by %q (SR-2.3 adjacency)", got, idSep)
+		t.Fatalf("mid-window MCP recall_query text %q: reason not followed by %q (adjacency)", got, idSep)
 	}
 	id := strings.TrimPrefix(tail, idSep)
 	if !testkit.WellFormedRequestID(id) {
@@ -347,7 +347,7 @@ func assertMidWindowMCPAnnotateRefused(t *testing.T, ctx context.Context, h *tes
 
 // assertMidWindowStandaloneCLIQueryRefused spawns `recall query` as
 // a separate subprocess against the SAME state dir. This is the
-// SR-4.2 "standalone CLI process refuses too" property — the durable
+// "standalone CLI process refuses too" property — the durable
 // gate holds across independent openers, not just inside the
 // resident serve.
 func assertMidWindowStandaloneCLIQueryRefused(t *testing.T, ctx context.Context, stateDir string, env []string, wantReason string) {
@@ -413,7 +413,7 @@ func assertPostCompletionCLIStatus(t *testing.T, ctx context.Context, h *testkit
 			cli.Query.State, cli.Query.Reason)
 	}
 	// Ingest may still be down (open mode has no ingest source) —
-	// SR-4.2's post-completion clause is about the UPGRADE gate
+	// the contract’s post-completion clause is about the UPGRADE gate
 	// lifting, not the ingest path. Any non-upgrade Ingest reason
 	// is acceptable here; only guard against the upgrade reason
 	// leaking through.

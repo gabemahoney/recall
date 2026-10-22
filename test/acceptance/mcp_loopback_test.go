@@ -1,7 +1,7 @@
 package acceptance
 
 // Loopback-only enforcement tests for the MCP Streamable HTTP binding
-// surface (SR-1.2 / SR-8.3, E10 Task 3 subtask bp). This is now the
+// surface. This is now the
 // sole loopback-enforcement suite in the package: the MCP HTTP listener
 // wired inside the resident `recall serve` process binds a single TCP
 // listener at a hard-coded 127.0.0.1:<--mcp-port> and no configuration
@@ -15,18 +15,18 @@ package acceptance
 //
 // With serve running on a picked free MCP port P:
 //
-//  1. Loopback probe: an MCP-level HTTP request at
+// 1. Loopback probe: an MCP-level HTTP request at
 //     http://127.0.0.1:P (mcpHandlerAnswers) must succeed — we prove
 //     the surface is actually SPEAKING MCP on loopback, not merely
 //     that a socket accepts a bare TCP dial. startReadyServe already
 //     gates on this (while serve holds P), and we re-assert it as the
 //     positive baseline before probing the negative half.
-//  2. Enumerate the host's non-loopback, non-link-local unicast IPs.
+// 2. Enumerate the host's non-loopback, non-link-local unicast IPs.
 //     For each, dial <ip>:P with a short deadline → must fail (a
 //     "connection refused" RST is the intended outcome; a timeout on
 //     an exotic net stack also satisfies the pin — what we never allow
 //     is success against the MCP listener off loopback).
-//  3. Positive self-bind probe: for each non-loopback IP, attempt
+// 3. Positive self-bind probe: for each non-loopback IP, attempt
 //     net.Listen("tcp", "<ip>:P") ourselves → must succeed. This
 //     proves serve is NOT holding the MCP port on that interface.
 //
@@ -34,7 +34,7 @@ package acceptance
 // network namespace), we fall back to the strongest local probe:
 // assertProcNetTCPLoopbackOnly reads /proc/net/tcp{,6} and asserts the
 // MCP port is bound only against a loopback local-address. We do NOT
-// silently skip — the ticket forbids it.
+// silently skip — the contract forbids it.
 //
 // # Structural (TestMCPLoopback_Structural)
 //
@@ -347,7 +347,7 @@ func readProcNetTCPListeners(t *testing.T, portHex string) []procNetTCPEntry {
 
 // isLoopbackHexAddr reports whether the /proc/net/tcp local-address
 // hex is a loopback address. IPv4 encoding is little-endian per the
-// kernel, so 127.0.0.1 → "0100007F". IPv6 loopback ::1 is encoded as
+// kernel, so 127.0.0.1 → "0100007F". IPv6 loopback::1 is encoded as
 // 16 little-endian bytes → the first 15 groups zero and the last
 // byte 01: "00000000000000000000000001000000".
 func isLoopbackHexAddr(hex string) bool {

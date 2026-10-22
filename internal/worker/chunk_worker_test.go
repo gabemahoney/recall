@@ -1,5 +1,5 @@
-// Chunker-worker behavioral tests (t3.o7w.23.x2.5k). These prove the
-// SR-3.2 background-drain contract end-to-end against a real
+// Chunker-worker behavioral tests. These prove the
+// background-drain contract end-to-end against a real
 // *store.Store + fake embedder:
 //
 //   - no chunk row before the worker runs; present after Drain.
@@ -9,16 +9,16 @@
 //     shared search_fts index attributed to the chunk row (kind='chunk',
 //     ref_id=chunk_id, rowid=-chunk_id).
 //   - vec0 chunk embedding present post-drain, stamped with
-//     EmbeddingKindChunk AND the active model ID (SR-1.4 gate).
+//     EmbeddingKindChunk AND the active model ID (gate).
 //   - Singleton invariant: an item that never joins a chunk has no
 //     chunk row and stays retrievable via LookupItemByExternalID.
-//   - Query-path non-involvement (SR-9): browse + text queries with the
+//   - Query-path non-involvement: browse + text queries with the
 //     worker quiesced trigger no chunker work.
 //   - Cross-source / cross-scope invariant: adjacent-in-time items in
 //     different sources or different scopes never share a chunk row.
-//   - Concurrent claimers (b.5vp): two claimers on one worker whose
+//   - Concurrent claimers: two claimers on one worker whose
 //     rows share a source+scope write the shared chunk once, not twice.
-//   - The embedder gate (SR-10.5, SR-17.5): the chunk harness and
+//   - The embedder gate: the chunk harness and
 //     retry_test.go's newPolicyChunkWorker build their workers with a
 //     real gate (chunkHarness.gate), so every test here and in
 //     retry_test.go runs through one; the tests that build a worker
@@ -36,7 +36,7 @@
 //     gate's admission rules themselves are internal/embedgate's tests.
 //
 // Synchronization is via testkit worker primitives and the
-// ChunkWorker's Drain/DrainN calls — zero time.Sleep (the ticket's "NO
+// ChunkWorker's Drain/DrainN calls — zero time.Sleep (the "NO
 // time.Sleep synchronization allowed" rule). Tests that hold a call in
 // flight do it with channel-gated fakes and bound every wait with a
 // timeout; the gate tests that hold an embed at the gate poll the
@@ -66,7 +66,7 @@ import (
 // RecordingResolver for the seam-inspection sub-tests. The fake clock
 // keeps backoff windows deterministic; every test drives the worker
 // synchronously via Drain / DrainN so Sleep is never invoked in the
-// happy path (SR-9 background-drain contract without a wall clock).
+// happy path (background-drain contract without a wall clock).
 type chunkHarness struct {
 	tb    testing.TB
 	ctx   context.Context
@@ -95,7 +95,7 @@ func newChunkHarness(tb testing.TB) *chunkHarness {
 	}
 	tb.Cleanup(func() { _ = s.Close() })
 
-	// E15 t3.o7w.zn.3b.9m: seed the active model ID directly (startup
+	// seed the active model ID directly (startup
 	// routing owns that row now; the worker no longer bootstraps it
 	// from a first-drain probe).
 	if err := s.SetActiveModelID(ctx, fake.ModelID); err != nil {
@@ -172,7 +172,7 @@ func (h *chunkHarness) seedChunkSequence(specs []testkit.ChunkMsgSpec, kinds ...
 // countChunks runs a raw COUNT(*) on the chunks table. Direct SQL is
 // the least-brittle way to count rows without touching the query
 // surface — the query surface has no chunk-listing API yet (that's a
-// later Epic).
+// separate startup path).
 func (h *chunkHarness) countChunks() int {
 	h.tb.Helper()
 	var n int
@@ -231,7 +231,7 @@ func (h *chunkHarness) listChunks() []chunkRow {
 // chunkEmbeddingModelID returns the model_id stamped on the
 // embeddings row for (EmbeddingKindChunk, chunkID). Errors if no row.
 //
-// After the E15 row_key refactor the encoding is
+// After the row_key refactor the encoding is
 // "chunk:<id>:<model_id>", so a lookup keyed by (kind, id) alone must
 // use a prefix match instead of exact-row_key equality. Since the
 // test setup writes exactly one model's row per chunk at a time (no
@@ -321,7 +321,7 @@ func itoa64(n int64) string {
 // Tests.
 // -----------------------------------------------------------------------
 
-// TestChunkWorker_NoRowBeforeDrain_PresentAfter proves the SR-3.2
+// TestChunkWorker_NoRowBeforeDrain_PresentAfter proves the
 // background-drain contract at the coarsest level: pending_chunk rows
 // enqueued at ingest time do not become chunk rows until the worker
 // runs, and a controlled Drain (no sleeps) produces them
@@ -372,12 +372,12 @@ func TestChunkWorker_NoRowBeforeDrain_PresentAfter(t *testing.T) {
 		t.Fatalf("recording resolver saw %d unresolved boundaries, want 0 (tier-1 resolvable → zero resolver dispatch)", len(got))
 	}
 	// Summary-generation pending row must land alongside the chunk row
-	// in the SAME WriteChunk tx (E8 SR-3.2 follow-up work). Assert
+	// in the SAME WriteChunk tx (follow-up work). Assert
 	// exactly one summary row keyed at the chunk id.
 	assertSummaryEnqueuedForChunk(t, h)
 }
 
-// assertSummaryEnqueuedForChunk pins the SR-3.2 follow-up rule: every
+// assertSummaryEnqueuedForChunk pins the follow-up rule: every
 // WriteChunk emits one pending_work row of kind='summary' whose
 // payload carries the chunk id. Called by tests that create at least
 // one chunk and expect exactly one summary row per chunk.
@@ -479,7 +479,7 @@ func TestChunkWorker_RowCorrectness_TSAscending_TextVerbatim_TSRange(t *testing.
 }
 
 // TestChunkWorker_FTSAttribution_UniqueTermFindsChunk proves the
-// SR-1.5 chunk-side FTS write: a term present only in the derived
+// Chunk-side FTS write: a term present only in the derived
 // chunk_text is findable through search_fts MATCH and attributed to
 // exactly the enclosing chunk row (kind='chunk', ref_id=chunk.id).
 // The distinctive marker lives in ONE constituent so the assertion is
@@ -504,7 +504,7 @@ func TestChunkWorker_FTSAttribution_UniqueTermFindsChunk(t *testing.T) {
 	}
 }
 
-// TestChunkWorker_ChunkEmbedding_KindAndActiveModelID pins SR-1.4 for
+// TestChunkWorker_ChunkEmbedding_KindAndActiveModelID pins for
 // chunk-side writes: after Drain, the vec0 chunk embedding row exists
 // (kind=chunk), and its model_id equals the DB's active model ID
 // (bootstrapped from the fake's Probe result).
@@ -540,12 +540,12 @@ func TestChunkWorker_ChunkEmbedding_KindAndActiveModelID(t *testing.T) {
 		t.Fatalf("active model ID = %q, want %q (probe result)", active, fake.ModelID)
 	}
 	if got != active {
-		t.Fatalf("chunk embedding model_id = %q, want active %q (SR-1.4)", got, active)
+		t.Fatalf("chunk embedding model_id = %q, want active %q", got, active)
 	}
 }
 
 // TestChunkWorker_SingletonInvariant_UnchunkedItemStaysRetrievable
-// covers SR-1.3's singleton contract: an item that never joins a
+// covers the singleton contract: an item that never joins a
 // chunk (its span was length 1 because a confident boundary bounded
 // it on both sides / on the only side that exists) produces no chunk
 // row, and the item stays retrievable via the store's item lookup.
@@ -590,7 +590,7 @@ func TestChunkWorker_SingletonInvariant_UnchunkedItemStaysRetrievable(t *testing
 	}
 }
 
-// TestChunkWorker_QueryPathNonInvolvement_BrowseAndText proves SR-9's
+// TestChunkWorker_QueryPathNonInvolvement_BrowseAndText proves the contract’s
 // negative claim: with the chunker worker QUIESCED, exercising the
 // query path (browse + text mode) does not itself drain pending_chunk
 // rows or write chunk rows. Any chunker involvement must come from
@@ -649,15 +649,15 @@ func TestChunkWorker_QueryPathNonInvolvement_BrowseAndText(t *testing.T) {
 	if postPending != prePending {
 		t.Fatalf("pending_chunk after queries = %+v, want unchanged %+v", postPending, prePending)
 	}
-	// SR-9 tier-2 dimension: no query dispatches the resolver either
+	// The tier-2 dimension: no query dispatches the resolver either
 	// (the resolver seam belongs to the async chunker drain, not to
 	// the query path).
 	if got := h.rec.Boundaries(); len(got) != 0 {
-		t.Fatalf("resolver dispatched %d times during query path, want 0 (SR-9 tier-2 isolation)", len(got))
+		t.Fatalf("resolver dispatched %d times during query path, want 0 (tier-2 isolation)", len(got))
 	}
 }
 
-// TestChunkWorker_CrossSourceInvariant_NoSharedChunk pins the SR-3.1
+// TestChunkWorker_CrossSourceInvariant_NoSharedChunk pins the
 // per-source isolation invariant: two adjacent-in-time items in
 // DIFFERENT sources never share a chunk row. Even a sequence
 // constructed to force chunking (same author, tight gaps) must
@@ -713,7 +713,7 @@ func TestChunkWorker_CrossScopeInvariant_NoSharedChunk(t *testing.T) {
 // assertNoChunkCrossesField loops the returned chunk rows and asserts
 // that every constituent shares the same value of a caller-supplied
 // per-item field (source or scope). Any cross-field constituent is a
-// test-blocking violation of SR-3.1 isolation.
+// test-blocking violation of source isolation.
 func assertNoChunkCrossesField(t *testing.T, chunks []chunkRow, fieldByID map[int64]string, fieldName string) {
 	t.Helper()
 	if len(chunks) == 0 {
@@ -746,7 +746,7 @@ func assertNoChunkCrossesField(t *testing.T, chunks []chunkRow, fieldByID map[in
 
 // TestChunkWorker_DrainN_ProcessesAtMostN pins the DrainN bound the
 // worker exposes for callers that need controlled partial-drain state
-// (SR-9 crash-recovery testing). Same shape as the embed worker's
+// (crash-recovery testing). Same shape as the embed worker's
 // DrainN test but on the chunk kind.
 func TestChunkWorker_DrainN_ProcessesAtMostN(t *testing.T) {
 	h := newChunkHarness(t)
@@ -913,7 +913,7 @@ func TestChunkWorker_UnresolvedBoundary_ReachesResolver_NoSplitMerges(t *testing
 		}
 	}
 	// A no-split verdict merges the two adjacent singletons into one
-	// chunk spanning both items — the E8 merge contract.
+	// chunk spanning both items — the merge contract.
 	chunks := h.listChunks()
 	if len(chunks) != 1 {
 		t.Fatalf("chunks = %d, want 1 (no-split merges spans)", len(chunks))
@@ -927,7 +927,7 @@ func TestChunkWorker_UnresolvedBoundary_ReachesResolver_NoSplitMerges(t *testing
 	assertSummaryEnqueuedForChunk(t, h)
 }
 
-// TestChunkWorker_UnresolvedBoundary_SplitKeepsApart is the E7-
+// TestChunkWorker_UnresolvedBoundary_SplitKeepsApart is the boundary-split
 // equivalent branch: the resolver returns split=true and the two
 // adjacent singletons stay apart (no chunk row) — proving split
 // verdicts do not accidentally trigger a merge.
@@ -987,9 +987,9 @@ func TestChunkWorker_ConsecutiveUnresolvedBoundaries_CascadeMerge(t *testing.T) 
 	assertSummaryEnqueuedForChunk(t, h)
 }
 
-// TestChunkWorker_NilResolver_DropsBoundaries pins the E7 fallback
+// TestChunkWorker_NilResolver_DropsBoundaries pins the fallback
 // semantics of the new Resolver seam: a NIL Resolver on ChunkOptions
-// preserves the exact E7 drop-the-boundary behaviour — an unresolved
+// preserves the exact drop-the-boundary behaviour — an unresolved
 // boundary produces no chunk row, no panic, and no resolver dispatch
 // (because there is no resolver).
 func TestChunkWorker_NilResolver_DropsBoundaries(t *testing.T) {
@@ -1009,7 +1009,7 @@ func TestChunkWorker_NilResolver_DropsBoundaries(t *testing.T) {
 	w, err := worker.NewChunkWorker(worker.ChunkOptions{
 		Store:    s,
 		Embedder: emb,
-		Resolver: nil, // explicit — E7 drop-the-boundary semantics
+		Resolver: nil, // explicit — drop-the-boundary semantics
 		Clock:    newFakeClock(),
 	})
 	if err != nil {
@@ -1051,7 +1051,7 @@ func TestChunkWorker_NilResolver_DropsBoundaries(t *testing.T) {
 // TestChunkWorker_Tier1Resolvable_ZeroResolverDispatch pins the
 // escalation gate: a sequence whose every boundary is confidently
 // resolved by tier-1 heuristics must NOT invoke the resolver at all —
-// zero LLM cost for the pure-heuristic case (SR-3.2 bound on per-drain
+// zero LLM cost for the pure-heuristic case (the contract bound on per-drain
 // LLM load).
 func TestChunkWorker_Tier1Resolvable_ZeroResolverDispatch(t *testing.T) {
 	h := newChunkHarness(t)
@@ -1211,7 +1211,7 @@ func (g *gatedResolver) Resolve(ctx context.Context, bs []worker.UnresolvedBound
 	return out, nil
 }
 
-// TestChunkWorker_StartRequeuesPriorInProgress covers the SR-9 crash-
+// TestChunkWorker_StartRequeuesPriorInProgress covers the crash-
 // safety Start-side backstop: rows left in 'in_progress' by a crashed
 // predecessor are requeued by Start's RequeueInProgress call, then
 // drained. The chunker mirrors the embed worker's contract; the test
@@ -1276,7 +1276,7 @@ func TestChunkWorker_StartRequeuesPriorInProgress(t *testing.T) {
 	}
 }
 
-// TestChunkWorker_ConcurrentClaimers_WriteSharedChunkOnce is the b.5vp
+// TestChunkWorker_ConcurrentClaimers_WriteSharedChunkOnce is the
 // regression. Two items in one span give two pending rows, and each
 // row derives the same span. Two ProcessOne callers on one worker
 // each claim one row. The first is held inside the chunk embed
@@ -1435,7 +1435,7 @@ func (g *gatedEmbedder) EmbedOne(ctx context.Context, text string) ([]float32, e
 func (g *gatedEmbedder) open() { g.once.Do(func() { close(g.release) }) }
 
 // -----------------------------------------------------------------------
-// The embedder gate (SR-10.5). Shared gate helpers are in
+// The embedder gate. Shared gate helpers are in
 // embed_worker_test.go; the rejection fakes in retry_test.go.
 // -----------------------------------------------------------------------
 

@@ -1,6 +1,6 @@
 package testkit
 
-// The JSONL connector harness (SR-18.3): Load with Options.JSONL set
+// The JSONL connector harness: Load with Options.JSONL set
 // copies a JSONL fixture into a test-owned temp directory and runs
 // connector cycles in-process, through the cycle runner and the real
 // core sink, with no serve process. The returned Handle's JSONL field

@@ -1,9 +1,9 @@
 package main
 
-// `recall query` binding (SR-7.2 + SR-7.1). This file wires the flag
+// `recall query` binding. This file wires the flag
 // surface only: parse, hand off to core.QueryPageStateDir, delegate to
 // the renderer. No filter logic, no ordering, no pagination arithmetic,
-// no store import — the SR-7.1 discipline (grep-audit:
+// no store import — the discipline (grep-audit:
 // `grep -R internal/store cmd/` returns empty) depends on that being
 // enforced here.
 
@@ -27,8 +27,8 @@ import (
 )
 
 // validModeSurface is the operator-facing list of --mode values.
-// Kept adjacent to the flag registration so a new mode landing (E3
-// semantic, E4 hybrid) adds one entry here and one enum value in
+// Kept adjacent to the flag registration so a new mode adds one entry
+// here and one enum value in
 // coretype/envelope.go — no third source of truth.
 var validModeSurface = []string{
 	string(coretype.RetrievalModeBrowse),
@@ -38,10 +38,10 @@ var validModeSurface = []string{
 }
 
 // cursorConflictFlags is the exhaustive list of fresh-query flags
-// (SR-5.4 "canonical field-name list") that MUST NOT combine with
+// ("canonical field-name list") that MUST NOT combine with
 // --cursor. Positional [text] is checked separately (not a flag). The
 // design pin: --json and --state-dir are presentation/environment and
-// ARE allowed with --cursor. --half-life-days is the E6 recency-bias
+// ARE allowed with --cursor. --half-life-days is the recency-bias
 // knob and is a fresh-query parameter (round-trips through the
 // cursor's normalized query), so it belongs on this list.
 var cursorConflictFlags = []string{
@@ -51,14 +51,14 @@ var cursorConflictFlags = []string{
 	"after",
 	"before",
 	"author",
-	// --poster is the SR-9.1 poster filter: its resolved poster set is
+	// --poster is the poster filter: its resolved poster set is
 	// frozen in the cursor, so it is fresh-query-only like --author.
 	"poster",
 	"filter",
 	"k",
 	"max-total",
 	"half-life-days",
-	// --intent is the SR-5.3 fresh-query diagnostic parameter (recorded
+	// --intent is the fresh-query diagnostic parameter (recorded
 	// only in query_log.intent). It is fresh-query-only — a continuation
 	// updates the originating row where intent already lives — so it is
 	// forbidden alongside --cursor like every other fresh-query flag.
@@ -67,12 +67,12 @@ var cursorConflictFlags = []string{
 
 // newQueryCmd registers the `query` subcommand.
 //
-// Flag surface (t3.o7w.ad.pz.q9 + E2 + E5):
+// Flag surface:
 //
 //	[text]            optional positional query payload. Empty or
 //	                  whitespace-only text is browse; text + --mode
 //	                  dispatches to the named retrieval mode.
-//	--mode            retrieval mode: lexical (E2). Unknown or
+//	--mode            retrieval mode: lexical. Unknown or
 //	                  unimplemented modes exit non-zero with a message
 //	                  naming the value. Ignored when no text is given.
 //	--source          single string, source predicate
@@ -80,7 +80,7 @@ var cursorConflictFlags = []string{
 //	--after           RFC3339 timestamp, lower bound (inclusive)
 //	--before          RFC3339 timestamp, upper bound (inclusive)
 //	--author          single string, author predicate
-//	--poster          poster filter (SR-9.1): a poster ID matches that
+//	--poster          poster filter: a poster ID matches that
 //	                  poster alone; any other value is a name matched
 //	                  exactly across every name a poster has had. The
 //	                  page lists the matches in matched_posters. Presence-
@@ -133,10 +133,10 @@ func newQueryCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			"want --mode lexical with the term itself and no scope filter the question didn't name (filters exclude silently); " +
 			"topical or persona questions about an author (\"what does X talk about\", \"describe X\") want query text with " +
 			"--mode hybrid; \"most recent N\" questions want bare browse — ranked order is relevance, not recency. " +
-			"With text and no --mode, results are dense-vector semantic KNN over the filtered population (SR-5.1 default). " +
+			"With text and no --mode, results are dense-vector semantic KNN over the filtered population (the default). " +
 			"With --mode lexical, results are FTS5/BM25-ranked over the filtered population. " +
 			"With --mode hybrid, results are the reciprocal-rank fusion of the semantic and lexical legs " +
-			"over the shared filtered population (SR-5.1 hybrid; fusion is core-internal per SR-7.1). " +
+			"over the shared filtered population (hybrid; fusion is core-internal). " +
 			"Ranked modes are filter-first: --author (and every other filter) narrows the candidate set BEFORE ranking, " +
 			"and ranking then spans the author's ENTIRE history — there is no recency window in the ranked modes. " +
 			"--author matches an exact author ID; when you already hold the exact author ID, use --author. " +
@@ -150,7 +150,7 @@ func newQueryCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			"A bare key (no `=`) matches any item on which the key is present at all — " +
 			"any value, either provenance — so tags are filtered as `--filter <tagname>`. " +
 			"`key=` matches only an exact empty-string value. " +
-			"Results are capped at --k per page and --max-total per cursor chain (SR-5.4 service constants).",
+			"Results are capped at --k per page and --max-total per cursor chain (service constants).",
 		Args:          cobra.MaximumNArgs(1),
 		SilenceUsage:  true,
 		SilenceErrors: true,
@@ -168,7 +168,7 @@ func newQueryCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 				text = args[0]
 			}
 
-			// --cursor exclusivity (SR-5.4). ALL fresh-query flags plus
+			// --cursor exclusivity. ALL fresh-query flags plus
 			// the positional [text] are forbidden alongside --cursor.
 			// Naming the offender is required so the operator can
 			// remove exactly the wrong flag rather than reconstructing
@@ -184,8 +184,8 @@ func newQueryCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 					}
 				}
 				if len(offenders) > 0 {
-					// Placement rule (shared with annotate.go/poster.go per
-					// t2.d9w.4i.7z): stamp cli_validation at the point the
+					// Placement rule (shared with annotate.go/poster.go): stamp
+					// cli_validation at the point the
 					// validation error value is CONSTRUCTED. Inline checks with
 					// no helper (here, --k, --max-total, --half-life-days) are
 					// stamped at their RunE raise site; parse helpers
@@ -215,13 +215,13 @@ func newQueryCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 				return &rejectionError{class: core.RejectionCLIValidation, err: fmt.Errorf("--max-total: must be >= 1 (got %d)", maxTotal)}
 			}
 
-			// --half-life-days surface validation (SR-5.3). Reject at
+			// --half-life-days surface validation. Reject at
 			// the surface — never silently coerce — for zero, negative,
 			// ±Inf, NaN. Non-numeric input is caught by cobra's Float64
 			// parser before we get here and surfaces with the flag name
 			// already attached. Rejection happens BEFORE any DB access,
 			// mirroring --k / --max-total. Fractional values are
-			// accepted (SR-5.3 pins "positive finite"); the caller can
+			// accepted (the value must be positive and finite); the caller can
 			// pass 0.5 for a half-day half-life.
 			if f.Changed("half-life-days") {
 				switch {
@@ -256,7 +256,7 @@ func newQueryCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 				Before: beforeT,
 				Pairs:  pairs,
 			}
-			// --poster (SR-9.1) is presence-aware: an explicit --poster ""
+			// --poster is presence-aware: an explicit --poster ""
 			// is a present value and reaches validation, never "unused".
 			// The core owns the normalization; a value empty after it is
 			// the shared validation error, restated in CLI spelling
@@ -277,13 +277,13 @@ func newQueryCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			// Semantic embedder resolution. Two tiers, selected by
 			// RECALL_EMBEDDER (see internal/config/tei.go where both
 			// this and RECALL_TEI_ENDPOINT are documented). No new CLI
-			// flags — env vars only per E3 scope.
+			// flags — environment variables are the only configuration input.
 			embedder, err := resolveEmbedder()
 			if err != nil {
 				return err
 			}
 
-			// SR-3 query-log switch, resolved per invocation (CLI is
+			// query-log switch, resolved per invocation (CLI is
 			// one-shot). An invalid RECALL_QUERY_LOG errors the command;
 			// off suppresses all capture writes for this query.
 			queryLoggingEnabled, err := config.ResolveQueryLogging()
@@ -300,7 +300,7 @@ func newQueryCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 				MaxTotal:  maxTotal,
 				Cursor:    cursor,
 				// halfLifeDays is 0 when the flag was omitted — the
-				// core treats that as the disabled sentinel (SR-5.3),
+				// core treats that as the disabled sentinel,
 				// so no branch is needed here to translate omission.
 				HalfLifeDays: halfLifeDays,
 				// intent passes through RAW — trim and empty⇒NULL are the
@@ -314,8 +314,8 @@ func newQueryCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 				Caller: flags.callerDeclaration(),
 			}
 
-			// SR-13 deployment, resolved on EVERY invocation (SR-3.2,
-			// SR-3.3): connectors.yaml, visibility.yaml and the latch
+			// deployment, resolved on EVERY invocation: connectors.yaml,
+			// visibility.yaml and the latch
 			// are read now, and a valid connectors.yaml declaring an
 			// instance sets the latch. A config error (either file or
 			// the pair) refuses below for every caller, admin included.
@@ -323,18 +323,18 @@ func newQueryCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			// SR-15.1: in a connector deployment or under a config
+			// in a connector deployment or under a config
 			// error the admin secret is read on every invocation (this
 			// command's own read, never serve's), before the caller
 			// gate that compares it (or, under a config error, refuses);
 			// a rejected or insecure secret writes its fixed message to
 			// stderr ahead of any refusal. Open mode reads nothing.
 			deployment = loadAdminSecret(deployment, stateDir, stderr, "recall:")
-			// SR-13.1: in disabled mode every read writes the fixed
+			// in disabled mode every read writes the fixed
 			// warning line to stderr; stdout is unchanged.
 			warnDisabledMode(deployment, stderr, "recall:")
 
-			// SR-11.3 caller gate and SR-12.1 visibility decision: the CLI
+			// caller gate and visibility decision: the CLI
 			// query's one seam for them. The decision is the gate's
 			// outcome on this invocation's deployment, taken by core
 			// against the declaration and the database as it is now: open
@@ -343,9 +343,9 @@ func newQueryCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			// visibility.
 			vis := core.GatedVisibility(deployment)
 
-			// The options every core call below shares: the SR-3.1
-			// surface label and the SR-3 capture settings. SR-3.4
-			// query-log diagnostics go to stderr, NEVER stdout (stdout
+			// The options every core call below shares: the
+			// surface label and the capture settings.
+			// Query-log diagnostics go to stderr, NEVER stdout (stdout
 			// carries the result payload); RECALL_QUERY_LOG=off
 			// suppresses every write.
 			gateOpts := []core.QueryOption{
@@ -354,7 +354,7 @@ func newQueryCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 				core.WithQueryLogging(queryLoggingEnabled),
 			}
 
-			// SR-11.3 caller gate, before the availability provider is
+			// caller gate, before the availability provider is
 			// opened or consulted and before any embedder call: a
 			// refusal prints exactly "recall: <text>" (no request_id
 			// line, though a refused fresh query is logged with one
@@ -367,14 +367,14 @@ func newQueryCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 				return err
 			}
 
-			// SR-4.2 availability gate: every process that runs a
-			// query must consult the SR-8 provider before mode
+			// availability gate: every process that runs a
+			// query must consult the provider before mode
 			// dispatch so a down query path refuses, with
 			// byte-identical text, every mode core's served-modes rule
 			// does not serve for this invocation's deployment kind
 			// (all four in open mode; semantic and hybrid only in a
-			// connector deployment whose embedder alone is down,
-			// SR-14.4). In a one-shot CLI the provider is
+			// connector deployment whose embedder alone is down). In a one-shot
+			// CLI the provider is
 			// built from the store handle + sidecar health seams
 			// (serve.OpenOneshotAvailability). The
 			// provider's underlying store handle is separate from
@@ -388,7 +388,7 @@ func newQueryCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 
 			// The deployment kind resolved above, on this invocation,
 			// rides beside the provider: core's served-modes rule reads
-			// it (SR-14.4). The binding only forwards it.
+			// it. The binding only forwards it.
 			queryOpts := append(append([]core.QueryOption(nil), gateOpts...),
 				core.WithEmbedder(embedder),
 				core.WithAvailability(av.Provider),
@@ -396,17 +396,17 @@ func newQueryCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			)
 			page, err := core.QueryPageStateDir(cmd.Context(), stateDir, pageReq, vis, queryOpts...)
 			if err != nil {
-				// BOUNDARY (t2.d9w.4i.7z): everything below arrives FROM the
+				// BOUNDARY: everything below arrives FROM the
 				// core.QueryPageStateDir call — it is post-core and is NOT
 				// stamped cli_validation. QueryRefusalError, CursorError, and
 				// UnknownModeError read like input validation but originate in
-				// the core, so they stay UNWRAPPED (SR-2.2 default-deny: no
+				// the core, so they stay UNWRAPPED (default-deny: no
 				// stamp => no row). Likewise unstamped above this line:
 				// resolveStateDir/resolveEmbedder/config.ResolveQueryLogging/
 				// serve.OpenOneshotAvailability (environment resolution) and
 				// core.NewFilter (a core call; its only rejection is shadowed
 				// by parseFilterPairs).
-				// SR-8 query-refusal gate: the availability aggregator
+				// query-refusal gate: the availability aggregator
 				// closed the query path. Surface the BARE reason
 				// string so CLI stderr carries the reason CONSTANT
 				// verbatim (cobra prefixes "Error: "). The identity
@@ -415,7 +415,7 @@ func newQueryCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 				// it bare; both surfaces read the same constant.
 				var refusal *core.QueryRefusalError
 				if errors.As(err, &refusal) {
-					// SR-2.3: when the refusal carries a request id, write
+					// when the refusal carries a request id, write
 					// it on its OWN stderr line (adjacent to, never inside,
 					// the reason). cobra then prints "Error: <reason>" from
 					// the bare-reason error we return — the id line landing
@@ -474,12 +474,12 @@ func newQueryCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 	// (defaults to core.DefaultK inside the core).
 	f.IntVar(&k, "k", 0, fmt.Sprintf("page size (default %d, max %d)", core.DefaultK, core.MaxK))
 	f.IntVar(&maxTotal, "max-total", core.DefaultMaxTotal,
-		fmt.Sprintf("cumulative delivery cap across the cursor chain (SR-5.4 service constant; default %d)", core.DefaultMaxTotal))
+		fmt.Sprintf("cumulative delivery cap across the cursor chain (service constant; default %d)", core.DefaultMaxTotal))
 	f.StringVar(&cursor, "cursor", "", "resume token from a prior page (exclusive with fresh-query flags)")
 	f.BoolVar(&asJSON, "json", false, "emit results as JSON instead of a table")
 	f.StringVar(&mode, "mode", "", "retrieval mode (browse, lexical, semantic, hybrid); ignored when no text is given")
 	f.Float64Var(&halfLifeDays, "half-life-days", 0,
-		"recency-bias half-life in days (SR-5.3; positive finite, fractional accepted); "+
+		"recency-bias half-life in days (positive finite, fractional accepted); "+
 			"absent or 0 disables the decay stage. Silently no-ops when --after/--before "+
 			"is set or the query has no text.")
 	f.StringVar(&intent, "intent", "",

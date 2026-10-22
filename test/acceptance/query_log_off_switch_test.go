@@ -1,14 +1,14 @@
 package acceptance
 
 // Serve-harness query-log OFF switch + invalid-value startup failure
-// acceptance (t3.vfd.ke.ou.54, SR-3 / SR-4 / SR-7.3).
+// acceptance.
 //
 // # Scope (and what this file is deliberately NOT)
 //
-// This file proves TWO orthogonal things about the SR-3 query-log capture
+// This file proves TWO orthogonal things about the query-log capture
 // posture as an operator sees it across a LIVE `recall serve` process:
 //
-//  1. OFF ⇒ no capture, schema-identical response. With
+// 1. OFF ⇒ no capture, schema-identical response. With
 //     config.QueryLogEnvVar=config.QueryLogOff carried into serve via
 //     testkit.ServeOptions.Env (and replayed into the CLI leg via
 //     ServeHarness.Env), a fresh query AND its cross-surface continuation
@@ -23,13 +23,13 @@ package acceptance
 //     positive proof: a suite that explicitly asks for OFF gets OFF, and the
 //     capture write is genuinely suppressed rather than merely unread.
 //
-//  2. Invalid ⇒ serve hard-fails at startup. A raw-exec `recall serve`
+// 2. Invalid ⇒ serve hard-fails at startup. A raw-exec `recall serve`
 //     with config.QueryLogEnvVar set to a bogus value exits non-zero and
 //     its output names the variable and both accepted values (config.QueryLogOn
-//     / config.QueryLogOff). This mirrors serve_lifecycle_test.go's raw-exec
+// config.QueryLogOff). This mirrors serve_lifecycle_test.go's raw-exec
 //     startup-failure pattern rather than testkit.StartServe (whose readiness
 //     wait would merely time out on a process that aborts before binding).
-//     SR-4: the audit knob hard-fails rather than silently defaulting.
+//     the audit knob hard-fails rather than silently defaulting.
 //
 // # Why a sibling file (placement ruling)
 //
@@ -37,7 +37,7 @@ package acceptance
 // query_log_continuation_test.go proves chain-appends-one-row with capture ON.
 // This file proves the ORTHOGONAL negative — capture OFF writes nothing while
 // the response is otherwise unchanged — plus the startup hard-fail. Per the
-// E3 T3 ruling favoring new sibling files with their own scope docstrings,
+// Separate files keep the attribution and capture-switch scopes explicit,
 // this lands as a sibling rather than extending either ON-posture file; it
 // imports neither's helpers (it shares only the harness PATTERN — browse over
 // testkit.ChannelSecTriageRing at k=4 → exactly two pages over seven items —
@@ -73,7 +73,7 @@ const offSwitchKPageSize = 4
 // queryLogBogusValue is a value config.ResolveQueryLogging rejects: not
 // unset/empty/on/off. Named (not inlined) so the startup-failure test reads
 // clearly and a future change to the accepted set has one edit site. It is not
-// a corpus literal, so the SR-10.1 no-literals lint does not apply.
+// a corpus literal, so the no-literals lint does not apply.
 const queryLogBogusValue = "maybe"
 
 // startOffSwitchHarness launches ONE serve subprocess with the query-log
@@ -127,12 +127,12 @@ type offSwitchLeg struct {
 	run  func(ctx context.Context, h *testkit.ServeHarness, req testkit.SurfaceRequest) (*core.Page, error)
 }
 
-// TestQueryLogOffSwitch_ZeroRowsFreshAndContinuation is the SR-3 OFF-posture
+// TestQueryLogOffSwitch_ZeroRowsFreshAndContinuation is the OFF-posture
 // witness. For each live surface it runs a fresh browse query and its
 // continuation with capture forced OFF, and asserts:
 //
-//   - both pages carry a well-formed request_id (SR-2.1) and the continuation
-//     echoes the fresh page's id (SR-7.4);
+//   - both pages carry a well-formed request_id and the continuation
+//     echoes the fresh page's id;
 //   - the query_log table carries ZERO rows for the chain's id after BOTH the
 //     fresh page and the continuation (capture is genuinely suppressed, not
 //     merely unread), and the table gained no row at all across the query;
@@ -177,7 +177,7 @@ func assertOffSwitchSurface(ctx context.Context, t *testing.T, offH, baseH *test
 		t.Fatalf("%s: fresh browse query (off): %v", leg.name, err)
 	}
 	if offP1.RequestID == nil || !testkit.WellFormedRequestID(*offP1.RequestID) {
-		t.Fatalf("%s: fresh page request_id absent or malformed; a fresh query mints one even with capture off (SR-2.1)", leg.name)
+		t.Fatalf("%s: fresh page request_id absent or malformed; a fresh query mints one even with capture off", leg.name)
 	}
 	if !offP1.HasMore {
 		t.Fatalf("%s: fresh page has_more=false; scope must span >1 page at k=%d (delivered %d envelope(s))",
@@ -200,13 +200,13 @@ func assertOffSwitchSurface(ctx context.Context, t *testing.T, offH, baseH *test
 	if offP2.HasMore {
 		t.Errorf("%s: continuation has_more=true; want false on the terminal page", leg.name)
 	}
-	// The continuation echoes the chain id, never mints a fresh one (SR-7.4),
+	// The continuation echoes the chain id, never mints a fresh one,
 	// and the echo holds even with capture off.
 	if offP2.RequestID == nil {
-		t.Fatalf("%s: continuation request_id absent; a continuation echoes the chain id (SR-7.4)", leg.name)
+		t.Fatalf("%s: continuation request_id absent; a continuation echoes the chain id", leg.name)
 	}
 	if *offP2.RequestID != chainID {
-		t.Errorf("%s: continuation request_id=%q does not echo fresh chain id %q; a continuation must not mint (SR-7.4)",
+		t.Errorf("%s: continuation request_id=%q does not echo fresh chain id %q; a continuation must not mint",
 			leg.name, *offP2.RequestID, chainID)
 	}
 
@@ -277,7 +277,7 @@ func assertNoRowForChain(ctx context.Context, t *testing.T, h *testkit.ServeHarn
 	}
 }
 
-// TestQueryLogOffSwitch_InvalidValueStartupFailure pins the SR-4 hard-fail:
+// TestQueryLogOffSwitch_InvalidValueStartupFailure pins the hard-fail:
 // `recall serve` with config.QueryLogEnvVar set to a bogus value exits
 // non-zero and its output names the variable and BOTH accepted values. Uses
 // the raw-exec pattern from serve_lifecycle_test.go (serveEnv + startServe +
@@ -287,7 +287,7 @@ func assertNoRowForChain(ctx context.Context, t *testing.T, h *testkit.ServeHarn
 //
 // Serial: the picked port must stay unbound for the not-accepting check,
 // and in the band fallback the testkit/port_bands.go header describes the
-// kernel can hand it to a parallel test's :0 listener or outgoing
+// kernel can hand it to a parallel test's:0 listener or outgoing
 // connection.
 func TestQueryLogOffSwitch_InvalidValueStartupFailure(t *testing.T) {
 	stateDir := prepareStateDir(t)
@@ -298,7 +298,7 @@ func TestQueryLogOffSwitch_InvalidValueStartupFailure(t *testing.T) {
 	// serveEnv() strips any RECALL_QUERY_LOG on the developer's shell so the
 	// child env is neutral, and we append the bogus value LAST via extraEnv so
 	// os/exec's KEY=VALUE last-wins rule guarantees the subprocess resolves it
-	// (SR-4 hard-fail), regardless of the developer shell's own posture.
+	// (hard-fail), regardless of the developer shell's own posture.
 	cmd, buf, mcpPort, _ := startServe(t, ctx, stateDir,
 		config.QueryLogEnvVar+"="+queryLogBogusValue)
 	defer func() {

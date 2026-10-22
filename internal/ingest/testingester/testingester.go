@@ -1,13 +1,13 @@
 package testingester
 
-// Deterministic scripted ingester (SR-2.1 test support).
+// Deterministic scripted ingester (test support).
 //
 // It consumes a pre-declared, ordered slice of ingest.Event values and
 // emits them into the core-provided sink in that exact order. The
 // slice can come from an in-memory constructor or from parsing a
 // corpus file (see format.go). Two runs over the same slice against
 // fresh state directories produce identical items, identical
-// pending-work rows, and identical order — which is what the Task 4
+// pending-work rows, and identical order — which is what the
 // testkit and future acceptance suites rely on.
 //
 // No timing, no network, no randomness. The ingester never reads the
@@ -37,7 +37,7 @@ func New(events []ingest.Event) *TestIngester {
 }
 
 // FromJSONL constructs a TestIngester by parsing a corpus stream in
-// the format documented in format.go. This is the seam Task 4 will
+// the format documented in format.go. This is the seam acceptance tests can
 // use to load its seed corpus.
 func FromJSONL(r io.Reader) (*TestIngester, error) {
 	events, err := ReadJSONL(r)

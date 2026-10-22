@@ -1,5 +1,5 @@
-// Package connector is the generic connector cycle runner (SR-4.2,
-// SR-4.3). It drives any ingest.Connector the same way, whatever the
+// Package connector is the generic connector cycle runner. It drives any
+// ingest.Connector the same way, whatever the
 // source: scheduling, backfill, cursors, catch-up and health live
 // here and in internal/core, never in a connector.
 //
@@ -16,7 +16,7 @@
 //     a start), otherwise the posters observed since the last refresh
 //     together with the posters the connector reports changed, when it
 //     implements ingest.PosterChangeReporter. Neither is gated, so both
-//     run during an upgrade window (SR-4.4).
+//     run during an upgrade window.
 //  2. Polling: every included conversation whose backfill is complete
 //     is fetched from its stored cursor until the connector reports
 //     it has caught up or a page leaves the cursor unchanged.
@@ -110,10 +110,10 @@
 // recorded as the instance's health state, below any instance-wide
 // failure and below backfilling (see "Health state"), and the cycle
 // still counts as successful, so it never makes the ingest path not
-// operational (SR-4.3: a failure in one conversation never stops the
+// operational (a failure in one conversation never stops the
 // others).
 //
-// # List warning (SR-5.3)
+// # List warning
 //
 // A connector that implements ingest.ListExclusionReporter is asked,
 // after EndCycle of a cycle whose listing succeeded and was recorded,
@@ -130,7 +130,7 @@
 // The state recorded at the end of a cycle is, in this order of
 // precedence: the cycle's instance-wide failure (its class); then, for
 // a successful cycle, backfilling while any included conversation is
-// still backfilling (SR-14.3: while any of an instance's conversations
+// still backfilling (while any of an instance's conversations
 // is backfilling, the instance reports backfilling); the connector's
 // cycle condition (its class); rate_limited when the cycle met a rate
 // limit; and ok. Under backfilling, the cycle condition's detail is
@@ -139,7 +139,7 @@
 // backfilling. The health's rate-limited flag is recorded separately,
 // so a rate limit stays visible under a state that outranks it.
 //
-// # Authentication failures (SR-4.3)
+// # Authentication failures
 //
 // Any call of a cycle that fails with ingest.ClassAuth makes the
 // instance's health auth (the row is the instance's, and the ingest
@@ -158,7 +158,7 @@
 // fails waits another AuthRetryInterval. Indexed data stays queryable
 // throughout: nothing stored is touched.
 //
-// # Rate limits (SR-4.3, SR-5.2)
+// # Rate limits
 //
 // A connector that implements ingest.RateLimitObserver reports every
 // rate limit it meets and waits out itself. The first report of a cycle
@@ -169,11 +169,11 @@
 // conversation's failure, which marks the instance at once (the same
 // mid-cycle mark) while staying that conversation's error, because a
 // source limits the instance and request counts are never per
-// conversation (SR-5.2). The cycle's health keeps the flag, and the
+// conversation. The cycle's health keeps the flag, and the
 // first cycle that meets no rate limit clears it. A page that fails is not recorded, so
 // no cursor or thread mark moves past data that was not fetched.
 //
-// # Request accounting (SR-5.2)
+// # Request accounting
 //
 // A connector that implements ingest.RequestCounter has its request
 // counts taken at the end of every cycle, whatever its outcome, and once
@@ -205,8 +205,8 @@ import (
 )
 
 // AuthRetryInterval is the least time between two attempts to
-// authenticate an instance whose credentials the source refused
-// (SR-4.3), on the core clock.
+// authenticate an instance whose credentials the source refused,
+// on the core clock.
 const AuthRetryInterval = 5 * time.Minute
 
 // shutdownFlushTimeout bounds the request-count record written after
@@ -308,7 +308,7 @@ type Runner struct {
 }
 
 // NewRunner builds the runner of one instance. instance must be a
-// valid instance name (SR-1.1). The runner's clock is cc.Clock().
+// valid instance name. The runner's clock is cc.Clock().
 func NewRunner(cc *core.ConnectorCore, instance string, conn ingest.Connector, s Settings, opts ...Option) (*Runner, error) {
 	if cc == nil {
 		return nil, errors.New("connector.NewRunner: nil connector core")
@@ -323,7 +323,7 @@ func NewRunner(cc *core.ConnectorCore, instance string, conn ingest.Connector, s
 		s.MembershipMaxAge = core.DefaultMembershipMaxAge
 	}
 	// The instance composes external IDs as the connector does, so the
-	// message path finds a reply's stored thread root (SR-4.5).
+	// message path finds a reply's stored thread root.
 	// A connector with a render step has core render each message it
 	// stores, only when the message is new or its raw text changed.
 	instOpts := []core.InstanceOption{core.WithExternalIDs(conn.ExternalID)}
@@ -588,7 +588,7 @@ func (r *Runner) noteError(rep *CycleReport, err error) {
 // conversation's): ClassAuth as for noteError, and ClassRateLimited
 // marks the instance rate limited at once, through the same mid-cycle
 // mark as a connector's rate-limit report (onRateLimited), because a
-// source limits the instance, not one conversation (SR-5.2).
+// source limits the instance, not one conversation.
 func (r *Runner) noteConversationError(rep *CycleReport, err error) {
 	r.noteError(rep, err)
 	if ingest.ClassOf(err) == ingest.ClassRateLimited {
@@ -773,7 +773,7 @@ func (r *Runner) recordHealth(ctx context.Context, rep *CycleReport, state strin
 		h.State = string(ingest.ClassOf(rep.InstanceError))
 		h.Detail = ingest.HealthDetailOf(rep.InstanceError)
 	case state == core.ConnectorStateBackfilling:
-		// SR-14.3: backfilling outranks the cycle condition, whose detail
+		// Backfilling outranks the cycle condition, whose detail
 		// is kept so the condition stays recorded.
 		h.CycleSucceeded = true
 		if rep.Condition != nil {

@@ -1,7 +1,6 @@
 package supervise_test
 
-// Scope: what the supervisor launches for each child (SR-16.3, SR-16.5,
-// SR-3.5). A real supervisor (the testkit hook binary) runs the fake as
+// Scope: what the supervisor launches for each child. A real supervisor (the testkit hook binary) runs the fake as
 // serve, embedder and chunker; asserted from the fakes' own records and
 // /proc:
 //

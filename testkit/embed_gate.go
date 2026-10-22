@@ -1,6 +1,6 @@
 package testkit
 
-// The embedder gate's test helper (SR-17.4, SR-10.5, Resolution 20).
+// The embedder gate's test helper.
 //
 // What it reads:
 //
@@ -61,14 +61,14 @@ package testkit
 // This file uses embedgate and worker's exported batch bound. It must never import
 // internal/upgrade, whose in-package tests import testkit.
 //
-// SR-10.1 deny-set: buildDenySet (lint_test.go) needs no change. The
+// deny-set: buildDenySet (lint_test.go) needs no change. The
 // deny-set guards fixture data (corpus, JSONL, connector, name-lookup,
 // poster-filter and Slack fixture text and IDs) that a test could copy
 // as a literal and assert on. This file adds no such data: its literals
 // are synthetic producer labels, which tests name only through the
 // exported constants, and small input counts and durations, which a
 // substring lint cannot police without matching every number in the
-// tree. Nothing here is host-specific, so the REQ-0 host-neutrality
+// tree. Nothing here is host-specific, so the host-neutrality
 // rule is unaffected.
 
 import (
@@ -98,7 +98,7 @@ var GateProducers = []embedgate.Producer{GateProducerA, GateProducerB, GateProdu
 
 // Synthetic input counts, distinct per kind so that a record entry's
 // count also shows which admit call it came from. GateTopicWorkInputs
-// is SR-10.4's exported batch bound.
+// is the exported batch bound.
 const (
 	GateMessageInputs   = 8
 	GateTopicWorkInputs = worker.TopicEmbedMaxInputs
@@ -410,7 +410,7 @@ func gateFlightOverlap(t, m embedgate.BatchRecord) time.Duration {
 	return 0
 }
 
-// GateCheck returns every violation of one SR-10.5 property in rec,
+// GateCheck returns every violation of one property in rec,
 // each naming the batches and stretches involved. None means the
 // property holds.
 type GateCheck func(rec GateRecord) []string

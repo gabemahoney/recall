@@ -1,10 +1,9 @@
 package harness
 
-// Batch stub invoker + fixture builders for the SR-3.1 batch seam
-// (Epic t1.ou8.1a). Batch analogue of the old per-question stubPlanner:
+// Batch stub invoker + fixture builders for the batch seam. Batch analogue of the old per-question stubPlanner:
 // an in-process BatchInvoker whose Invoke() writes a preconfigured
 // output file (or simulates failure) so batch_test.go and e2e_test.go
-// can drive the seam through every SR-6 / SR-7 case without dialing
+// can drive the seam through every failure case without dialing
 // claude.
 //
 // Design goals:
@@ -14,7 +13,7 @@ package harness
 //     the invoker faithfully produces the corresponding on-disk output
 //     the seam will then classify.
 //
-//   - Manifest-driven (SR-13.2). Designated invocations are composed
+//   - Manifest-driven. Designated invocations are composed
 //     verbatim from loaded-Manifest values — Slack IDs, names, ts —
 //     via the helpers below (channelID, userID, channelName, userName).
 //     No hardcoded rosters, no baked ts literals.
@@ -22,14 +21,14 @@ package harness
 //   - Designations are STRINGS. Each stub entry's Invocation is ONE
 //     verbatim `recall query ...` command-line string, exactly as an
 //     agent would type it into Bash. The stub never emits JSON argv
-//     arrays — pinned SR-1.5 contract.
+//     arrays — pinned contract.
 //
 //   - Fixture coverage. Package-level constructors cover every case
 //     enumerated by the ticket:
 //       * well-formed, --json present, scope/author by manifest ID vs
 //         name, unknown scope/author, non-browse empty text
 //       * a --filter designation (once "unmapped by design", now mapped
-//         and graded OK — b.uez)
+//         and graded OK)
 //       * missing an ID (short), malformed entry, no designation,
 //         duplicate designation, zero designations, unmatched extra ID
 //       * invoker returns error, simulated timeout (blocks until ctx
@@ -60,7 +59,7 @@ import (
 // -----------------------------------------------------------------------------
 
 // stubBatchInvoker is a BatchInvoker for tests. Its Invoke() writes a
-// caller-configured output file — or simulates one of the SR-7
+// caller-configured output file — or simulates one of the
 // whole-batch abort conditions — and then returns.
 //
 // Exactly one of the failure-mode fields should be set; when none are,
@@ -176,7 +175,7 @@ func (s *stubBatchInvoker) Invoke(ctx context.Context, inputPath, outputPath str
 }
 
 // -----------------------------------------------------------------------------
-// Manifest-driven roster lookups (SR-13.2)
+// Manifest-driven roster lookups
 // -----------------------------------------------------------------------------
 //
 // Every helper below resolves the ID or name off a loaded Manifest so
@@ -235,7 +234,7 @@ func userName(t testing.TB, m *corpusfmt.Manifest, key string) string {
 // argv arrays, no normalization.
 //
 // text is the agent-authored query text (empty for pure browse). The
-// invocation deliberately does NOT include --state-dir: per SR-4.4 a
+// invocation deliberately does NOT include --state-dir: a
 // stray --state-dir is a capture parse error; the harness wrapper
 // injects the state directory out-of-band. The `_ stateDir` parameter
 // is kept in the signature for symmetry with the batch input file
@@ -255,9 +254,9 @@ func wellFormedBrowseInvocation(t testing.TB, m *corpusfmt.Manifest, _ string, t
 	return strings.Join(parts, " ")
 }
 
-// wellFormedBrowseByID is the SR-4 counterpart: scope/author supplied
+// wellFormedBrowseByID is the counter scope/author supplied
 // as manifest IDs rather than names. The capture parser's resolver
-// (Epic t1.ou8.25) accepts both.
+// The parser accepts both.
 func wellFormedBrowseByID(t testing.TB, m *corpusfmt.Manifest, _ string, text, scopeKey, authorKey string) string {
 	t.Helper()
 	parts := []string{"recall", "query"}
@@ -274,7 +273,7 @@ func wellFormedBrowseByID(t testing.TB, m *corpusfmt.Manifest, _ string, text, s
 }
 
 // withJSON returns cmd with a trailing `--json` flag appended. The
-// capture parser silently strips --json (pinned SR-4.4 contract): it
+// capture parser silently strips --json (pinned contract): it
 // leaves no trace on the resulting Plan.
 func withJSON(cmd string) string {
 	return cmd + " --json"
@@ -282,7 +281,7 @@ func withJSON(cmd string) string {
 
 // unknownScopeInvocation builds a well-formed shell string that names a
 // scope value that resolves to neither a manifest name nor an ID — the
-// SR-6 unknown-scope per-question F class.
+// unknown-scope per-question F class.
 func unknownScopeInvocation(bogus string) string {
 	return fmt.Sprintf("recall query --scope %s", bogus)
 }
@@ -292,7 +291,7 @@ func unknownAuthorInvocation(bogus string) string {
 	return fmt.Sprintf("recall query --author %s", bogus)
 }
 
-// nonBrowseEmptyTextInvocation is the SR-6 case where the agent
+// nonBrowseEmptyTextInvocation is the case where the agent
 // designated a search with no scope, no author, and no query text — a
 // bare `recall query`. The parser accepts the argv but the seam /
 // grader treat it as non-browse-with-empty-text.
@@ -301,7 +300,7 @@ func nonBrowseEmptyTextInvocation() string {
 }
 
 // filterFlagInvocation builds a shell string using the --filter flag
-// (`--filter starred`). Since b.uez this is a fully mapped, well-formed
+// (`--filter starred`). Since this is a fully mapped, well-formed
 // designation: the seam grades it OK with the filter on the Plan. It is
 // the batch-layer regression fixture for the four flags that were once
 // "unmapped by design" and auto-F'd.
@@ -343,13 +342,13 @@ func designatedEntry(id, invocation string) BatchOutputEntry {
 }
 
 // noDesignationEntry is an entry present in the output but carrying an
-// empty invocation — the SR-6 "prose answer" per-question F class.
+// empty invocation — the "prose answer" per-question F class.
 func noDesignationEntry(id string) BatchOutputEntry {
 	return BatchOutputEntry{ID: id, Invocation: ""}
 }
 
 // unmatchedEntry names an ID that does NOT appear in the input query
-// list — the seam ignores and logs it (SR-12.1).
+// list — the seam ignores and logs it.
 func unmatchedEntry(invocation string) BatchOutputEntry {
 	return BatchOutputEntry{ID: "not-a-real-query-id", Invocation: invocation}
 }

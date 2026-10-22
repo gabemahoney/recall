@@ -799,10 +799,10 @@ These hold on browse, lexical, semantic and hybrid:
   byte-identical to the page for a nonexistent conversation.
 - **Paging and budget rules hold within the visible population.** KNN
   pages past the vector index's per-statement limit (4096) within the
-  visible candidates (b.e4t). Unembedded visible candidates are dropped
-  without blanking the rest (b.xtx). `max_total` at the max int
+  visible candidates. Unembedded visible candidates are dropped
+  without blanking the rest. `max_total` at the max int
   delivers the whole visible population and ends with
-  `more_beyond_budget` false (b.im2).
+  `more_beyond_budget` false.
 
 ## 7. Chunk-leg rules
 
@@ -863,11 +863,10 @@ semantic):
 `max_total` at the max int delivers the whole visible population on the
 chunk legs too. The item legs' depth is counted in envelopes: they are
 deepened until their hits fold into `max_total + 1` envelopes or their
-visible population runs out
-([retrieval-depth-and-quality-cutoff.md §1](retrieval-depth-and-quality-cutoff.md#1-why-101-today)).
+visible population runs out.
 They rank only visible items, so a budget of the visible envelope count
 delivers every visible envelope, and a budget one short ends with
-`more_beyond_budget` true (b.vwm).
+`more_beyond_budget` true.
 
 ## 8. Annotate
 
@@ -1207,7 +1206,7 @@ open mode; every other caller in a connector deployment gets the bare
 
 ## 11. Cursors
 
-Cursors carry no visibility (SR-12.5). A decision holds no caller
+Cursors carry no visibility. A decision holds no caller
 identity and is never serialised: `Visibility.MarshalJSON` always
 returns an error. A resumed page is evaluated under the decision passed
 with that call, whoever presents the cursor. This section concerns the
@@ -1261,7 +1260,7 @@ it reveals nothing beyond the poster reads below. No other
 message-derived data is read. An envelope with no poster author
 carries no `posters` field. Open mode has no poster records (only
 connector ingest creates them, and a configured connector sets the
-latch), so open-mode output is byte-identical (SR-17); so is a
+latch), so open-mode output is byte-identical; so is a
 connector deployment's envelope made only of legacy Slack items (source
 `slack`, which an older database may still hold).
 
@@ -1334,10 +1333,9 @@ they take no decision and read through the unrestricted zero value:
   annotate, the admin-only withholding with open mode byte-identical,
   error text free of message data, KNN past 4096 and `max_total`
   at the max int under restriction, and, on the chunk legs, a
-  `max_total` of the visible envelope count and of one short of it
-  (b.vwm).
-  `TestVisibility_CoversEverySR124Path` maps SR-12.4 items 1–13 to
-  their coverage; item 13, the membership reads, maps to
+  `max_total` of the visible envelope count and of one short of it.
+  `TestVisibility_CoversEveryReadPath` maps all 13 read paths to
+  their coverage; the membership reads map to
   `internal/core/membership_test.go`,
   `internal/core/caller_visibility_test.go`,
   `internal/store/memberships_read_test.go` and
@@ -1442,7 +1440,7 @@ they take no decision and read through the unrestricted zero value:
   partial reports, no caching across an applied change, and a missing
   or pre-connector database read as empty and left untouched.
 - **`test/acceptance/visibility_matrix_test.go`** is the hermetic
-  visibility matrix (SR-18.6): a JSONL-only connector deployment with
+  visibility matrix: a JSONL-only connector deployment with
   no network, served by the real `recall serve` and read through the
   real CLI and MCP, built by the testkit matrix harness
   (`testkit/visibility_matrix_harness.go`). Its paths are browse,
@@ -1534,7 +1532,7 @@ they take no decision and read through the unrestricted zero value:
 - The open-mode acceptance tests (`test/acceptance`: cross-surface
   parity, MCP annotate and status) pin that the surfaces are unchanged
   in open mode.
-- **Overhead target (SR-20 as amended in Epic 13).** In each query
+- **Overhead target.** In each query
   mode (browse, lexical, semantic, hybrid), an accepted caller's p95
   in enforced mode is at most max(1.2 × open p95, open p95 + 1 ms),
   the open p95 taken on the same corpus: at least 50,000 messages in
@@ -1553,7 +1551,7 @@ they take no decision and read through the unrestricted zero value:
   `VisibilityOverheadAllowance`, `VisibilityOverheadBound`) and holds
   the measurement. Only the release-tagged `TestVisibilityOverheadPerf`
   (`test/acceptance/visibility_overhead_perf_test.go`) asserts it: it
-  computes each mode's bound from SR-20's literals (1.2 and 1 ms),
+  computes each mode's bound from the target literals (1.2 and 1 ms),
   checks testkit's bound and verdicts against it, and fails on any mode
   over it. It runs only through `make release-validate`. Results are recorded
-  in the ticket, not in the repository.
+  in the external run record, not in the repository.

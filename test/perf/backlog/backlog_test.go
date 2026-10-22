@@ -1,6 +1,6 @@
 package backlog_test
 
-// Unit tests for the seeded drain-backlog generator (SR-20 tooling).
+// Unit tests for the seeded drain-backlog generator (tooling).
 //
 // Covers, at small sizes only:
 //   - determinism: the same seed gives the same plan, messages and
@@ -11,7 +11,7 @@ package backlog_test
 //     on the plan, never generated), and the refused sizes;
 //   - shape: placeholder IDs, per-conversation author pools, strictly
 //     increasing timestamps within a conversation;
-//   - the Epic 13 extension points: Attrs fold into the digest, editing
+//   - the extension points: Attrs fold into the digest, editing
 //     one conversation leaves the others' messages alone, and an edited
 //     plan with an unusable shape is refused;
 //   - Write: output only inside the given directory, one pending embed
@@ -20,7 +20,7 @@ package backlog_test
 //     RECALL_STATE_DIR, serve.state_dir from the supervisor config, and
 //     an unloadable supervisor config), with every production path
 //     pinned to a test-owned directory;
-//   - the connector shape's membership (Epic 13 T5, SR-20): the same
+//   - the connector shape's membership: the same
 //     seed gives the same memberships, Digest and MembershipDigest and a
 //     different seed different ones; MembershipDigest covers the
 //     membership alone; the caller is a member of exactly
@@ -66,7 +66,7 @@ import (
 const testModelID = "example-org/drain-backlog-test-model"
 
 // The placeholder ID prefixes every generated conversation and author
-// carries (REQ-0: no real workspace, channel or user IDs).
+// carries (no real workspace, channel or user IDs).
 const (
 	placeholderChannelPrefix = "C0EXAMPLE"
 	placeholderUserPrefix    = "U0EXAMPLE"
@@ -657,13 +657,13 @@ func assertAbsent(t *testing.T, path string) {
 }
 
 // ---------------------------------------------------------------------
-// The connector shape (Epic 13 T5, SR-20): membership, the caller and
+// The connector shape: membership, the caller and
 // the query-ready Write. Small plans only; the defaults are asserted on
 // the plan, never generated.
 // ---------------------------------------------------------------------
 
 // placeholderInstance is the connector instance every connector plan
-// uses by default (REQ-0: the placeholder instance name).
+// uses by default (the placeholder instance name).
 const placeholderInstance = "work"
 
 // smallConnector is a small connector plan: 8 conversations of 6
@@ -1042,7 +1042,7 @@ func TestSyntheticVector_DeterministicUnitVectors(t *testing.T) {
 }
 
 // TestConnectorWrite_QueryReadyAndCallerAccepted writes a small
-// connector corpus and checks it the way the SR-20 measurement relies
+// connector corpus and checks it the way the measurement relies
 // on it: nothing pending, every snapshot complete and successful at
 // ObservedAt, and the caller accepted by the caller gate of the
 // deployment resolved from the written config, seeing exactly its

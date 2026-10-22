@@ -2,7 +2,7 @@ package mcp
 
 // MCP recall_poster_list / recall_poster_get / recall_poster_lookup and
 // membership-read recall_poster_conversations / recall_conversation_members
-// binding tests (SR-8.1, SR-8.6, SR-8.7), the poster counterpart of
+// binding tests, the poster counterpart of
 // status_test.go.
 //
 // The tools are thin bindings: they decode their arguments into the core
@@ -19,7 +19,7 @@ package mcp
 //   - the input-schema declarations: a closed object
 //     (additionalProperties=false) whose properties are exactly the
 //     operation's parameters, so no tool has an identity, caller or
-//     principal argument (SR-8.3);
+//     principal argument;
 //   - argument decoding: each argument reaches the core request faithfully,
 //     with absence kept distinct from an explicit value (bot absent vs
 //     false vs true; include_gone absent, so the core default true
@@ -40,7 +40,7 @@ package mcp
 // not-found naming the ID, the wrong-operation cursor, a lookup name
 // empty after normalization, a membership read's caller refusal — and
 // their zero-row rule (the boundary-rule test in the same file); the
-// SR-4.3 invariants (invariants_test.go); the caller declaration reaching
+// Handler invariants (invariants_test.go); the caller declaration reaching
 // the membership closures and byte identity against the real CLI
 // (test/acceptance).
 
@@ -56,12 +56,12 @@ import (
 
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/coretype"
-	_ "github.com/gabemahoney/recall/testkit/proctmp" // a private, reaped TMPDIR for this test binary (b.hwb)
+	_ "github.com/gabemahoney/recall/testkit/proctmp" // a private, reaped TMPDIR for this test binary
 )
 
 // Package-local poster IDs for this package's tests. Package mcp cannot
 // import testkit (testkit imports internal/mcp, so the test build would be
-// an import cycle), and the SR-10.1 lint forbids typing testkit's fixture
+// an import cycle), and the lint forbids typing testkit's fixture
 // IDs as literals. These are syntactically valid placeholder IDs of their
 // own, the same approach internal/store/schema_test.go takes; nothing here
 // depends on a fixture, only on the IDs being well formed and distinct.
@@ -106,7 +106,7 @@ func ptr[T any](v T) *T { return &v }
 
 // TestPosterMCP_SchemaDeclarations pins every poster tool's input schema to
 // its wire form: a closed object whose property set is exactly the
-// operation's parameters. Exact set equality is what proves the SR-8.3 rule
+// operation's parameters. Exact set equality is what proves the rule
 // that no identity, caller or principal argument exists — any added
 // property fails here. recall_poster_get additionally requires poster_id;
 // recall_poster_lookup and the membership reads require nothing in the
@@ -612,7 +612,7 @@ func TestPosterMCP_ResultIsJSONOfClosureResult(t *testing.T) {
 // cursor rejections: a cursor the core rejects reads the same on
 // recall_poster_list as on recall_query — "<tool>: cursor: " followed by the
 // codec's message. The errors are the real codec's wrong-operation
-// rejections (SR-8.8): a poster-list cursor handed to the query, and a
+// rejections: a poster-list cursor handed to the query, and a
 // query cursor handed to the poster list. The codec's message itself begins
 // "cursor: ", so on both tools the word appears twice; the doubling is
 // pinned here as shared behaviour, so a change to it is a change to both.
@@ -658,7 +658,7 @@ func TestPosterMCP_CursorErrorWordedLikeQuery(t *testing.T) {
 }
 
 // membershipCallerSentence is the closing sentence both membership tools'
-// advertised descriptions carry: the SR-11.3 caller gate's refusals.
+// advertised descriptions carry: the caller gate's refusals.
 const membershipCallerSentence = "Conversation membership is protected: in a connector deployment with enforcement on, " +
 	"an undeclared or unrecognized caller is refused, and without visibility.yaml every caller but admin is refused " +
 	"(visibility config missing); while a recall config file is invalid, every caller is refused, admin included."
@@ -690,7 +690,7 @@ func TestPosterMCP_MembershipDescriptionsEndWithCallerSentence(t *testing.T) {
 	}
 }
 
-// TestPosterToolDescriptions_CarryThePrivacySentence pins SR-8.3 / SR-15.2
+// TestPosterToolDescriptions_CarryThePrivacySentence pins
 // for the tool descriptions: the poster list, get and lookup descriptions
 // each end with core's one privacy sentence, once, and that sentence says
 // Topics are private to their owner. The membership reads' descriptions

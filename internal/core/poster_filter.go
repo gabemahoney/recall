@@ -1,18 +1,17 @@
 package core
 
-// Query poster filter: resolution and the matched-poster wire type
-// (SR-9.1).
+// Query poster filter: resolution and the matched-poster wire type.
 //
 // `recall query --poster <value>` and `poster` on recall_query select the
 // messages written by every poster the value resolves to. This file is
 // the ONE resolution: a value equal (bytewise) to an existing poster ID
 // selects that poster alone; any other value is a name, resolved in exact
-// mode (SR-8.6) over every accrued name of every poster, selecting every
+// mode over every accrued name of every poster, selecting every
 // poster holding a matching name. Normalization and matching are poster
 // name lookup's (rankPosterNames, shared with poster_lookup.go); there is
 // no second implementation.
 //
-// # Open records (SR-8.3, SR-12.1)
+// # Open records
 //
 // Resolution reads poster records only, never a message table, and takes
 // no caller and no Visibility: every caller state (none, refused,
@@ -52,7 +51,7 @@ import (
 const PosterParamPoster PosterParam = "poster"
 
 // ErrPosterFilterEmpty is wrapped by the one validation error of the
-// query poster filter: a value that is empty after SR-8.6 normalization.
+// query poster filter: a value that is empty after normalization.
 // That error is a *PosterValidationError naming PosterParamPoster, so it
 // also matches ErrPosterValidation.
 var ErrPosterFilterEmpty = errors.New("core: poster filter is empty after normalization")
@@ -62,7 +61,7 @@ var ErrPosterFilterEmpty = errors.New("core: poster filter is empty after normal
 const posterFilterEmptyReason = posterLookupNameEmptyReason
 
 // MatchedPoster is one poster a query's poster filter resolved to: an
-// entry of a page's matched_posters (SR-9.1).
+// entry of a page's matched_posters.
 type MatchedPoster struct {
 	// PosterID is the poster ID `<instance>:<native-id>`.
 	PosterID string `json:"poster_id"`
@@ -76,7 +75,7 @@ type MatchedPoster struct {
 }
 
 // ValidatePosterFilter checks a query poster filter value: one that is
-// empty after SR-8.6 normalization is the fixed *PosterValidationError
+// empty after normalization is the fixed *PosterValidationError
 // naming PosterParamPoster (wrapping ErrPosterFilterEmpty). Any other
 // value is valid; it may still match no poster. It reads nothing.
 func ValidatePosterFilter(value string) error {
@@ -105,7 +104,7 @@ func errPosterFilterEmpty() error {
 // ValidatePosterFilter error, raised before any read.
 //
 // It reads poster records only and takes no caller or visibility input,
-// so the result is the same for every caller (SR-8.3).
+// so the result is the same for every caller.
 func ResolvePosterFilter(ctx context.Context, s *store.Store, value string) ([]MatchedPoster, error) {
 	if err := ValidatePosterFilter(value); err != nil {
 		return nil, err
@@ -134,7 +133,7 @@ func ResolvePosterFilter(ctx context.Context, s *store.Store, value string) ([]M
 		})
 	}
 	// Exact-mode candidates all score the same, so the matcher already
-	// orders them by poster ID; sorting here keeps the SR-9.1 order a
+	// orders them by poster ID; sorting here keeps the order a
 	// property of this function rather than of the matcher's tie order.
 	sort.Slice(out, func(i, j int) bool { return out[i].PosterID < out[j].PosterID })
 	return out, nil

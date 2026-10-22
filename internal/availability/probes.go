@@ -10,7 +10,7 @@ import (
 	"time"
 )
 
-// DefaultProbeTimeout is the D1 per-probe deadline. 500ms is long
+// DefaultProbeTimeout is the per-probe deadline. 500ms is long
 // enough for a healthy loopback HTTP round-trip on a warm sidecar and
 // a SQLite ping, and short enough that a hung dependency cannot stall
 // the surface. Callers that need a different budget construct Probes
@@ -59,7 +59,7 @@ type HealthCheckFunc func(ctx context.Context) error
 // Health implements HealthChecker.
 func (f HealthCheckFunc) Health(ctx context.Context) error { return f(ctx) }
 
-// ConnectorHealthSource is the connector-health seam (SR-14.3): it
+// ConnectorHealthSource is the connector-health seam: it
 // reads the durable per-instance health of the deployment's enabled
 // instances. The serve package implements it over the store (this
 // package imports neither core nor store). It returns one record per
@@ -72,7 +72,7 @@ type ConnectorHealthSource interface {
 // ConnectorHealthAtSource is an optional extension of
 // ConnectorHealthSource for a source whose records depend on the time
 // they are read at (the per-method request counts of the last 60
-// minutes, SR-5.2). ProbeConnectors calls ConnectorHealthAt with the
+// minutes). ProbeConnectors calls ConnectorHealthAt with the
 // probes' clock (Probes.Now), the same time the connector rules are
 // judged on, instead of ConnectorHealth.
 type ConnectorHealthAtSource interface {
@@ -158,14 +158,14 @@ type Probes struct {
 
 	// IngestSourceConfigured reports that the deployment has an ingest
 	// source: at least one connector instance is configured, enabled or
-	// not, so the connector rules judge its ingest path (SR-14.3). When
+	// not, so the connector rules judge its ingest path. When
 	// false (the zero value, like an unwired dependency: open mode, a
 	// config error, and a provider built without a deployment),
 	// ProbeIngestSource reports down with ReasonNoIngestSource.
 	IngestSourceConfigured bool
 
-	// Connectors reads the connector health of a connector deployment
-	// (SR-14.3). When nil there is no connector health block and no
+	// Connectors reads the connector health of a connector deployment.
+	// When nil there is no connector health block and no
 	// connector ingest rule: open mode, and a config problem where the
 	// enabled set is unknown.
 	Connectors ConnectorHealthSource
@@ -178,7 +178,7 @@ type Probes struct {
 	// ProbeUpgrade reports "no upgrade in progress" with no error.
 	Upgrade *UpgradeStateReader
 
-	// Supervisor reads the supervisor block (SR-16.4) for the status
+	// Supervisor reads the supervisor block for the status
 	// surfaces. When nil, Status carries no supervisor block. It is not
 	// an availability signal: it never affects the query or ingest
 	// path, and the refusal gates never read it.
@@ -207,8 +207,8 @@ func (p Probes) timeout() time.Duration {
 // runs. Status runs on every query, annotate and status request, and on
 // every ingest Emit through the ingest availability gate
 // (IngestRefusalReason). A panic in these goroutines would otherwise
-// escape any per-request recovery upstream and kill the resident process
-// (b.f74). A recovered panic is logged once with its stack to p.Log and
+// escape any per-request recovery upstream and kill the resident process.
+// A recovered panic is logged once with its stack to p.Log and
 // reported through fail as that probe's ordinary failed result.
 //
 // Probe recovery therefore also covers the ingest gate's Status call.

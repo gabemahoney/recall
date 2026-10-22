@@ -1,5 +1,4 @@
-# SR-10.4 filter-dimension ingest-attached-metadata coverage
-# (t3.o7w.yr.sc.bw / audit routing). Positive uses (severity, sev3) —
+# filter-dimension ingest-attached-metadata coverage. Positive uses (severity, sev3) —
 # ItemInfraRedisFail carries this key/value in its ingest MetadataJSON
 # (see testkit/testdata/corpus/eng-infra-emberwatch.jsonl); the filter
 # proves the metadata dimension routes through the same pair-evaluation

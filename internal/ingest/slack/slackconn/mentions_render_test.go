@@ -1,6 +1,6 @@
 package slackconn
 
-// Scope: the render step itself (SR-5.5 mentions), in-package against
+// Scope: the render step itself (mentions), in-package against
 // the fake Slack Web API: Connector.RenderMessage turns `<@U…>` and
 // `<@U…|label>` into `@<current name>`, several per message, leaves an
 // unresolved mention raw and every other `<…>` form as it is, returns

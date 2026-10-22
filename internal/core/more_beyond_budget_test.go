@@ -1,12 +1,12 @@
 package core_test
 
-// b.rgh MoreBeyondBudget truthful-truncation tests. QueryPage must be
+// MoreBeyondBudget truthful-truncation tests. QueryPage must be
 // able to tell a caller that paginated a chain to its end whether it has
 // EVERYTHING (genuine completion) or whether it merely hit the delivery
-// budget (max_total) while matching candidates remained. The near-term
-// scope (owner amendment 2026-09-20) is a truthful BOOLEAN only —
+// budget (max_total) while matching candidates remained. The contract
+// is a truthful BOOLEAN only —
 // Page.MoreBeyondBudget — carried on every mode and both surfaces; the
-// exact remaining/total count on ranked modes is deferred to b.wxp, so
+// exact remaining/total count on ranked modes is not provided, so
 // these tests deliberately assert the boolean ONLY and never a count on
 // ranked modes.
 //
@@ -27,12 +27,12 @@ package core_test
 //   - JSON serialization: more_beyond_budget is present (as false) on
 //     EVERY page including non-terminal ones — the field is NOT omitempty,
 //     so a caller never has to infer completion from an absent key.
-//   - b.im2, a huge max_total (up to math.MaxInt), fresh and on cursor
+//   - A huge max_total (up to math.MaxInt), fresh and on cursor
 //     resume, in all four modes: the chain delivers every matching item.
 //     A chain that stops short with more_beyond_budget=false is the silent
 //     truncation this file exists to forbid. The CLI and MCP halves are
 //     in test/acceptance/cross_surface_max_total_test.go.
-//   - b.vwm, the budget boundary on a chunked store: with n envelopes
+//   - The budget boundary on a chunked store: with n envelopes
 //     matching, max_total n-1 delivers n-1 with more_beyond_budget true,
 //     and max_total n and n+1 deliver all n with it false, as one page and
 //     as a k=1 chain that delivers the same envelopes. The ranked modes
@@ -45,7 +45,7 @@ package core_test
 //     whose adverse ranking is asserted as a premise. Browse and the
 //     friendlier standup rankings are controls.
 //     The semantic and hybrid rows also pin one EmbedOne per page however
-//     deep the item legs go (SR-9).
+//     deep the item legs go.
 //
 // The quota<=0 early-return path's signal-free (false) contract — pinned
 // so a future change that starts lying on that dead path breaks a test —
@@ -56,8 +56,8 @@ package core_test
 // author + scope, shared TokenBulkNoiseSentinel55 in every item) so a
 // small max_total forces budget exhaustion with candidates remaining,
 // on both browse (scope filter) and lexical (sentinel token) modes with
-// no embedder needed. The b.im2 test also loads the fake embedder, drained,
-// so the semantic and hybrid legs rank the same population. The b.vwm
+// no embedder needed. The test also loads the fake embedder, drained,
+// so the semantic and hybrid legs rank the same population. The
 // tests use the standup chunk fixture (testkit.ChannelRecallStandup:
 // C1..C4 in one chunk, two singletons) and a bare store seeded here with
 // synthetic, non-corpus text and hand-written vectors. emptyFilter and
@@ -158,7 +158,7 @@ func walkChainMBB(t *testing.T, s *store.Store, req core.PageRequest, opts ...co
 }
 
 // TestQueryPage_MoreBeyondBudget_BrowseExhaustion is a DESIGNATED
-// REGRESSION test for b.rgh. It paginates the 110-item bulk channel in
+// Regression test for truthful truncation. It paginates the 110-item bulk channel in
 // browse mode to a max_total FAR below the population, so the chain stops
 // because the delivery budget is exhausted while matching candidates
 // remain. The terminal page must announce that truthfully:
@@ -183,7 +183,7 @@ func TestQueryPage_MoreBeyondBudget_BrowseExhaustion(t *testing.T) {
 		t.Fatalf("delivered %d across the chain, want exactly maxTotal=%d (budget-bounded)", delivered, maxTotal)
 	}
 	if !terminal.MoreBeyondBudget {
-		t.Fatalf("budget-exhausted terminal page must carry MoreBeyondBudget=true (b.rgh truthful-truncation signal); got false")
+		t.Fatalf("budget-exhausted terminal page must carry MoreBeyondBudget=true (truthful-truncation signal); got false")
 	}
 	if terminal.HasMore {
 		t.Fatalf("budget-exhausted terminal page: HasMore=true, want false (mutually exclusive with MoreBeyondBudget)")
@@ -194,7 +194,7 @@ func TestQueryPage_MoreBeyondBudget_BrowseExhaustion(t *testing.T) {
 // TestQueryPage_MoreBeyondBudget_LexicalExhaustion pins the same
 // truthful-truncation contract on a RANKED mode (lexical). The shared
 // sentinel token selects the full 110-item population; a small max_total
-// exhausts the budget with candidates remaining. Per the b.wxp deferral
+// exhausts the budget with candidates remaining. Under the ranked-mode contract
 // this asserts the BOOLEAN only — no count is asserted on the ranked page.
 // Lexical needs no embedder, so it runs in the untagged tier.
 func TestQueryPage_MoreBeyondBudget_LexicalExhaustion(t *testing.T) {
@@ -214,9 +214,9 @@ func TestQueryPage_MoreBeyondBudget_LexicalExhaustion(t *testing.T) {
 		t.Fatalf("budget-exhausted lexical terminal page: HasMore=true, want false")
 	}
 	assertCursorFieldAbsent(t, terminal)
-	// b.wxp deferral guard: the ranked page must NOT carry a total count.
+	// Ranked-mode guard: the ranked page must NOT carry a total count.
 	if terminal.TotalMatching != nil {
-		t.Fatalf("ranked (lexical) budget-exhausted page must leave TotalMatching nil (count deferred to b.wxp), got %d", *terminal.TotalMatching)
+		t.Fatalf("ranked (lexical) budget-exhausted page must leave TotalMatching nil (ranked modes do not provide a count), got %d", *terminal.TotalMatching)
 	}
 }
 
@@ -255,7 +255,7 @@ func TestQueryPage_MoreBeyondBudget_GenuineCompletion(t *testing.T) {
 // "there are more". Uses the full bulk population as the exact boundary.
 // The same boundary on a chunked store, where the probe counts envelopes,
 // is the max_total=n rows of TestQueryPage_MoreBeyondBudget_ChunkedBoundary
-// and TestQueryPage_MoreBeyondBudget_DesignedChunkedBoundary (b.vwm).
+// and TestQueryPage_MoreBeyondBudget_DesignedChunkedBoundary.
 func TestQueryPage_MoreBeyondBudget_CleanBoundary(t *testing.T) {
 	h := loadBulkMBB(t)
 	// max_total == population exactly.
@@ -325,14 +325,14 @@ func loadBulkEmbeddedMBB(t *testing.T) *testkit.Handle {
 	})
 }
 
-// TestQueryPage_HugeMaxTotal_DeliversWholePopulation is b.im2. max_total
-// has no upper bound, and QueryPage asks every leg for max_total+1
+// TestQueryPage_HugeMaxTotal_DeliversWholePopulation checks max_total
+// with no upper bound, and QueryPage asks every leg for max_total+1
 // candidates so it can tell whether more remain. At max_total math.MaxInt
 // that +1 wrapped negative. Every leg read the negative depth as "not
 // paginated" and fell back to the single-shot DefaultK (25), so the chain
 // stopped after 25 of the 110 matching items with has_more=false and
-// more_beyond_budget=false. That is a silent truncation, which b.rgh
-// forbids. Every row must deliver the whole bulk population, each item
+// more_beyond_budget=false. The truthful-truncation contract forbids
+// that silent truncation. Every row must deliver the whole bulk population, each item
 // once.
 //
 // The k=10 row resumes cursors minted with max_total math.MaxInt. The
@@ -463,7 +463,7 @@ func envJSONMBB(t *testing.T, envs []coretype.Envelope) []string {
 	return out
 }
 
-// boundaryKindMBB is what a b.vwm budget-boundary row premises about its
+// boundaryKindMBB is what a budget-boundary row premises about its
 // whole read.
 type boundaryKindMBB int
 
@@ -475,14 +475,14 @@ const (
 	foldControlMBB
 	// adverseMBB: the read also holds a chunk envelope whose constituents
 	// crowd a singleton out of the head of the item ranking, so the row
-	// failed without the b.vwm fix. Single-shot Query now deepens too
-	// (b.kvm), so also check that it returns the whole envelope population
+	// failed without the fix. Single-shot Query now deepens too,
+	// so also check that it returns the whole envelope population
 	// at k=n. The designed fixture below independently pins the crowded
 	// item ranking that caused the original pagination failure.
 	adverseMBB
 )
 
-// checkBudgetBoundaryMBB is the b.vwm budget-boundary check of base's
+// checkBudgetBoundaryMBB is the budget-boundary check of base's
 // read over s (base.K and base.MaxTotal are set here). It reads the whole
 // population as one page at max_total 1<<20 (n envelopes), then at
 // max_total n-1, n and n+1:
@@ -495,9 +495,9 @@ const (
 //     distinct envelopes of the whole read, and at max_total n and n+1
 //     all of them;
 //   - a k=1 chain under the same max_total delivers the same envelopes,
-//     byte for byte, and ends with the same more_beyond_budget (SR-5.4);
+//     byte for byte, and ends with the same more_beyond_budget;
 //   - with emb set (semantic, hybrid), the page embeds the query exactly
-//     once however deep the item legs rank (SR-9).
+//     once however deep the item legs rank.
 //
 // kind is the row's premise about the whole read (boundaryKindMBB).
 func checkBudgetBoundaryMBB(t *testing.T, s *store.Store, base core.PageRequest, emb core.Embedder, kind boundaryKindMBB) {
@@ -541,7 +541,7 @@ func checkBudgetBoundaryMBB(t *testing.T, s *store.Store, base core.PageRequest,
 			t.Fatalf("single-shot Query(k=%d): %v", n, err)
 		}
 		if got := envIdentitiesMBB(single); len(single) != n || !slices.Equal(slices.Sorted(slices.Values(got)), slices.Sorted(slices.Values(wholeIDs))) {
-			t.Fatalf("single-shot Query(k=%d) delivered %d envelopes %v; want all %d envelopes %v (b.kvm)",
+			t.Fatalf("single-shot Query(k=%d) delivered %d envelopes %v; want all %d envelopes %v",
 				n, len(single), got, n, wholeIDs)
 		}
 	}
@@ -571,7 +571,7 @@ func checkBudgetBoundaryMBB(t *testing.T, s *store.Store, base core.PageRequest,
 				}
 			}
 			if emb != nil && embeds != 1 {
-				t.Errorf("the page embedded the query %d times; want once (SR-9), however deep the item legs rank", embeds)
+				t.Errorf("the page embedded the query %d times; want once, however deep the item legs rank", embeds)
 			}
 
 			req := base
@@ -585,7 +585,7 @@ func checkBudgetBoundaryMBB(t *testing.T, s *store.Store, base core.PageRequest,
 	}
 }
 
-// TestQueryPage_MoreBeyondBudget_ChunkedBoundary is b.vwm on the standup
+// TestQueryPage_MoreBeyondBudget_ChunkedBoundary checks the standup
 // chunk fixture (testkit.ChannelRecallStandup), where it was found. The
 // ranked modes rank items and fold the hits of one chunk into one
 // envelope, while max_total and the has-more probe count envelopes. Before
@@ -601,7 +601,7 @@ func checkBudgetBoundaryMBB(t *testing.T, s *store.Store, base core.PageRequest,
 // The fake embedder ranks these texts by its hash component, not by
 // design (neither carries a concept keyword), so a small fixture edit can
 // reorder the semantic leg. The historically adverse rows also check
-// single-shot completeness (adverseMBB, b.kvm);
+// single-shot completeness (adverseMBB);
 // TestQueryPage_MoreBeyondBudget_DesignedChunkedBoundary is the regression
 // that holds by construction. Browse (no fold), lexical, whose BM25 order
 // puts the singletons above most constituents here, and hybrid on the
@@ -638,7 +638,7 @@ func TestQueryPage_MoreBeyondBudget_ChunkedBoundary(t *testing.T) {
 	}
 }
 
-// TestQueryPage_MoreBeyondBudget_DesignedChunkedBoundary is b.vwm's
+// TestQueryPage_MoreBeyondBudget_DesignedChunkedBoundary checks the budget-boundary
 // regression in every ranked mode, on a bare store designed so that chunk
 // constituents outrank a singleton by construction: three items share one
 // chunk and a fourth is a singleton, so the population is two envelopes,

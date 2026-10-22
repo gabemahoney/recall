@@ -1,13 +1,13 @@
 package harness
 
-// Regression guard for b.xnf: building the fake recall fixture
+// Regression guard: building the fake recall fixture
 // (compileFakeRecall / compileFakeRecallInto, in force_max_total_test.go)
 // must leave nothing behind in os.TempDir() or in the build dir.
 //
 // Background. compileFakeRecall used to build into a fresh
 // os.MkdirTemp("", "fake-recall-") dir per test process and never remove it.
 // os.TempDir() on this host is on the home filesystem and nothing reaps it,
-// so 78 dirs (~190 MB) piled up, the same class of leak as b.r1z. The fix
+// so 78 dirs (~190 MB) piled up. The fix
 // builds into one content-addressed testkit.StableBuildDir and reuses it.
 // The force tests pass either way, so this file checks the disk-hygiene
 // property directly. That is also why it tests a fixture helper, which the
@@ -57,7 +57,7 @@ func statExecutable(t *testing.T, path string) os.FileInfo {
 	return fi
 }
 
-// TestCompileFakeRecall_NoTempDirLeak is the b.xnf fails-before/passes-after
+// TestCompileFakeRecall_NoTempDirLeak is the fails-before/passes-after
 // guard. The old code created scratch/fake-recall-<random>/ and the first
 // assertion fails, naming that dir. The fixed code leaves scratch empty and
 // returns the binary from the content-addressed stable dir.
@@ -82,7 +82,7 @@ func TestCompileFakeRecall_NoTempDirLeak(t *testing.T) {
 		for _, e := range entries {
 			names = append(names, e.Name())
 		}
-		t.Fatalf("compileFakeRecall left %v in os.TempDir() %q (b.xnf leak regression: nothing reaps $TMPDIR on this host)", names, scratch)
+		t.Fatalf("compileFakeRecall left %v in os.TempDir() %q (leak regression: nothing reaps $TMPDIR on this host)", names, scratch)
 	}
 
 	stableDir, err := testkit.StableBuildDir(fakeRecallStableName())

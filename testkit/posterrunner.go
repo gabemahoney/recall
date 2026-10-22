@@ -1,12 +1,12 @@
 package testkit
 
-// Cross-surface poster runners (SR-8.1, SR-18.3). Sibling of
+// Cross-surface poster runners. Sibling of
 // surfacerunner.go (query pages), statusrunner.go (status) and
 // refusalrunner.go (refusals): the same ServeHarness and env
 // discipline, for the poster operations `recall poster
 // list|get|lookup|conversations` and `recall conversation members`, and
 // recall_poster_list|get|lookup|conversations and
-// recall_conversation_members (the last two are the SR-8.7 membership
+// recall_conversation_members (the last two are the membership
 // reads).
 //
 // # Scope
@@ -18,7 +18,7 @@ package testkit
 //     combinations a surface rejects (a cursor with fresh parameters),
 //     so rejection tests drive the real validation.
 //   - PosterParamSpellings and PosterOperations, the one name table
-//     (SR-8.1: CLI flag or positional → MCP parameter, command path →
+//     (CLI flag or positional → MCP parameter, command path →
 //     tool name). RunCLIPoster and RunMCPPoster build every argv and
 //     argument map from it, so no test file hand-builds them, and the
 //     parity test pins the names against it.
@@ -65,13 +65,13 @@ package testkit
 //     <reason>" ("k must be >= 1 (got 0)", recall_query's style), the
 //     CLI "<flag>: <reason>" ("--k: must be >= 1 (got 0)"). The
 //     canonical form is "<param>: <reason>".
-//   - Caller refusal (the membership reads only, SR-11.3): MCP returns
+//   - Caller refusal (the membership reads only): MCP returns
 //     the fixed refusal text bare, with no tool prefix, as recall_query
 //     does; the CLI prints it after "recall: ". Only the three fixed
 //     caller texts (core.RefusalCallerIdentityMissing,
 //     core.RefusalCallerNotRecognized,
 //     core.RefusalVisibilityConfigMissing) are accepted bare.
-//   - Disabled-mode warning (SR-13.1): in disabled mode a CLI membership
+//   - Disabled-mode warning: in disabled mode a CLI membership
 //     read writes the fixed warning line ("recall: " and
 //     core.DisabledModeWarning) on stderr first; MCP has no stderr. The
 //     canonical form drops that one leading line, on success and on
@@ -82,8 +82,7 @@ package testkit
 // A later operation is a PosterOp value with a row in PosterOperations
 // and, for new parameters, fields on PosterRequest with rows in
 // PosterParamSpellings, a decode case in decodePosterOutput and, for a
-// paged result, a case in PosterResult.NextCursor; Epic 16 added lookup
-// and Epic 14 the membership reads (PosterOpConversations,
+// paged result, a case in PosterResult.NextCursor; lookup and membership reads also supply cursors (PosterOpConversations,
 // PosterOpMembers) that way, adding only the caller-refusal and
 // disabled-mode conventions above, which a gated read needs and an
 // open record read never meets.
@@ -132,16 +131,16 @@ const (
 	// recall_poster_lookup.
 	PosterOpLookup PosterOp = "lookup"
 	// PosterOpConversations is `recall poster conversations <poster-id>`
-	// / recall_poster_conversations (SR-8.7): a membership read.
+	// / recall_poster_conversations: a membership read.
 	PosterOpConversations PosterOp = "conversations"
 	// PosterOpMembers is `recall conversation members
-	// <conversation-ref>` / recall_conversation_members (SR-8.7): a
+	// <conversation-ref>` / recall_conversation_members: a
 	// membership read.
 	PosterOpMembers PosterOp = "members"
 )
 
 // IsMembership reports whether op is a membership read: protected
-// data, read under the caller gate (SR-8.7, SR-11.3), unlike the open
+// data, read under the caller gate, unlike the open
 // poster records of list, get and lookup.
 func (op PosterOp) IsMembership() bool {
 	return op == PosterOpConversations || op == PosterOpMembers
@@ -182,11 +181,11 @@ type PosterOperation struct {
 	Command []string
 	// Tool is the MCP tool name.
 	Tool string
-	// Params are the operation's parameters, in SR-8.1 table order.
+	// Params are the operation's parameters, in table order.
 	Params []core.PosterParam
 }
 
-// PosterOperations is the operation half of the SR-8.1 name table.
+// PosterOperations is the operation half of the name table.
 var PosterOperations = []PosterOperation{
 	{
 		Op:      PosterOpList,
@@ -243,7 +242,7 @@ type PosterParamSpelling struct {
 	value func(PosterRequest) (any, bool)
 }
 
-// PosterParamSpellings is the parameter half of the SR-8.1 name table,
+// PosterParamSpellings is the parameter half of the name table,
 // and the only place a poster parameter is spelled for either surface.
 var PosterParamSpellings = []PosterParamSpelling{
 	{MCP: core.PosterParamPosterID, CLI: "<poster-id>", Positional: true, value: func(r PosterRequest) (any, bool) { return r.PosterID, r.PosterID != "" }},
@@ -609,7 +608,7 @@ func PosterCanonical(r PosterResult) (canonical string, rejected bool, err error
 }
 
 // posterCallerRefusals are the fixed caller refusal texts a membership
-// read returns bare on MCP (SR-11.3).
+// read returns bare on MCP.
 var posterCallerRefusals = []string{
 	core.RefusalCallerIdentityMissing,
 	core.RefusalCallerNotRecognized,
@@ -617,7 +616,7 @@ var posterCallerRefusals = []string{
 }
 
 // PosterDisabledModeWarning is the line a CLI membership read writes on
-// stderr in disabled mode (SR-13.1), before its output or rejection.
+// stderr in disabled mode, before its output or rejection.
 const PosterDisabledModeWarning = CLIRefusalPrefix + core.DisabledModeWarning
 
 // withoutDisabledModeWarning drops a leading disabled-mode warning line

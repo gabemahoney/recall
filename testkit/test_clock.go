@@ -8,7 +8,7 @@ package testkit
 // Time moves only when a test (or a fake acting for the source) moves
 // it: Now holds still across any number of observations, so several
 // observations can share one second and only the observation sequence
-// orders them (SR-7.2). Sleep never blocks on real time: it advances
+// orders them. Sleep never blocks on real time: it advances
 // the clock by the requested duration and returns, so a loop driven by
 // it runs its cycles back to back on the test clock.
 

@@ -2,7 +2,7 @@
 
 package acceptance
 
-// Scope: SR-16.1's full-workload MCP latency and per-operation hold proof.
+// Scope: full-workload MCP latency and per-operation hold proof.
 // Release only, serial on the shared real query embedder. One dataset owns its
 // exact temporary directory and interrupt/failure cleanup; all phases reuse it.
 // No measured figure is persisted. See docs/architecture/topics.md and the
@@ -33,9 +33,9 @@ type topicPerfRun struct {
 	finished     bool
 }
 
-// TestTopicsPerf_SR161 never calls t.Parallel: both Topic performance tests
+// TestTopicsPerf_FullWorkload never calls t.Parallel: both Topic performance tests
 // and all other release timing work must use the shared embedder serially.
-func TestTopicsPerf_SR161(t *testing.T) {
+func TestTopicsPerf_FullWorkload(t *testing.T) {
 	d := testkit.NewTopicPerfDataset(t) // endpoint/disk preflight before fixtures
 	opts, admin := d.Deployment(t)
 	r := &topicPerfRun{root: t, d: d, opts: opts, admin: admin}
@@ -97,7 +97,7 @@ func TestTopicsPerf_SR161(t *testing.T) {
 		d.AssertShape(t, r.h, false)
 		r.searches(t, testkit.TopicPerfAfterChurn)
 		for _, partition := range testkit.TopicVectorPartitions(t, d.StateDir, "") {
-			t.Logf("Topic perf after-churn partition: %+v (chunk bound belongs to SR-16.2)", partition)
+			t.Logf("Topic perf after-churn partition: %+v (chunk bound checked by TestTopicsWriteLock_HoldSpacingAndAvailability)", partition)
 		}
 	})
 	r.phase(t, testkit.TopicPerfWrites, func(t *testing.T) {

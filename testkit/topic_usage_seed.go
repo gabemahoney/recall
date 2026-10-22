@@ -1,7 +1,6 @@
 package testkit
 
-// The usage-only Topic owner seed (Topics SRD SR-2.3, SR-5.9, SR-17.6;
-// Epic 5b).
+// The usage-only Topic owner seed.
 //
 // Until Topic writes exist every owner's usage figures are zero, so "a
 // caller reads exactly its own owner's record" cannot be told apart from
@@ -14,7 +13,7 @@ package testkit
 //
 // The seed is for usage reads and nothing else. It writes the owner
 // record alone: no Topic, key or value rows, and it bypasses the owner's
-// lexical-index creation (SR-2.2), which only the store's own owner
+// lexical-index creation, which only the store's own owner
 // creation does. A seeded owner therefore holds counters no Topic
 // backs; every other seeding need goes through SeedTopicsThroughCore
 // (topic_add_fixture.go) or the store's test-only seeding entry point. This
@@ -29,13 +28,13 @@ package testkit
 // # Figures
 //
 // TopicUsageBotOne, TopicUsageBotTwo and TopicUsageHuman are one named
-// figure set per SR-17.2 fixture owner (bot A, bot B and the accepted
+// figure set per fixture owner (bot A, bot B and the accepted
 // human), each differing from the others in every counter, all within
 // the documented default caps and the planted caps of
 // topics_config_fixture.go, so no count literal appears outside testkit.
 // TopicUsageSeeds lists them; SeedTopicUsageOwners seeds them all.
 //
-// TopicUsageResultKeys is SR-5.9's usage object keys, in order.
+// TopicUsageResultKeys is the usage object keys, in order.
 
 import (
 	"context"
@@ -59,7 +58,7 @@ type TopicUsageSeed struct {
 	Usage store.TopicUsage
 }
 
-// The named figure sets, one per SR-17.2 fixture owner (see the file
+// The named figure sets, one per fixture owner (see the file
 // comment).
 var (
 	// TopicUsageBotOne is bot A's (JSONLBotOne's) seeded usage.
@@ -88,7 +87,7 @@ func TopicUsageSeedOf(owner string) (TopicUsageSeed, bool) {
 	return TopicUsageSeed{}, false
 }
 
-// TopicUsageResultKeys are the usage object's keys in SR-5.9's order:
+// TopicUsageResultKeys are the usage object's keys in their wire order:
 // the whole object, nothing else.
 var TopicUsageResultKeys = []string{
 	"topics_used", "topics_limit",

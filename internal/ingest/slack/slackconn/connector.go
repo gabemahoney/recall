@@ -14,7 +14,7 @@ import (
 // Fixed details of the conversation_unavailable report (EndCycle).
 const (
 	// DetailAllowlistedDM: an allowlisted ID is a 1:1 DM or a group DM,
-	// which the channel allowlist never reads (SR-5.3). DMs enter only
+	// which the channel allowlist never reads. DMs enter only
 	// through the DM rule (dms.go), so an allowlisted ID that is also the
 	// owner's 1:1 DM with a qualifying bot is still read, as a DM.
 	DetailAllowlistedDM = "an allowlisted conversation is a DM or group DM and is never read through the allowlist; DMs enter only through the DM rule"
@@ -34,7 +34,7 @@ type Config struct {
 	// ThreadHorizon and ThreadRereadWindow are thread_horizon and D,
 	// with defaults applied (D at most the horizon). With D shorter than
 	// the horizon and the rescan on, the part of the horizon older than
-	// D is re-read once per RescanPeriod (the Q32 band, band.go); the
+	// D is re-read once per RescanPeriod (the older band, band.go); the
 	// connector never changes either value.
 	ThreadHorizon      time.Duration
 	ThreadRereadWindow time.Duration
@@ -43,14 +43,14 @@ type Config struct {
 	// with defaults applied: the trailing rescan (rescan.go) re-reads the
 	// newest RescanWindow of every included conversation once per
 	// RescanPeriod. Both zero means the connector runs no rescan and no
-	// Q32 band re-read (a caller that wants only the per-cycle path);
+	// band re-read (a caller that wants only the per-cycle path);
 	// otherwise both must be positive. internal/config always supplies
 	// positive values.
 	RescanWindow time.Duration
 	RescanPeriod time.Duration
 
 	// DMInclude is dm_include: whether the token owner's 1:1 DMs with
-	// bots are listed and selected at all (SR-5.3). The zero value
+	// bots are listed and selected at all. The zero value
 	// includes no DM; internal/config's default is true. When false the
 	// DM lists have no effect: no DM is listed and no DM-selection lookup
 	// is made.
@@ -236,8 +236,8 @@ func (c *Connector) RescanPeriod() time.Duration { return c.rescanPeriod }
 // first request. A missing or wrong-shaped token, or one Slack refuses,
 // fails as auth naming the token key. After an auth failure the cycle
 // runner calls no StartCycle until Reauthenticate has succeeded, so the
-// token is retried at the runner's pace (at most once every 5 minutes,
-// SR-4.3), never once per cycle.
+// token is retried at the runner's pace (at most once every 5 minutes),
+// never once per cycle.
 func (c *Connector) StartCycle(ctx context.Context) error {
 	c.mu.Lock()
 	c.unavailable = nil
@@ -323,7 +323,7 @@ func (c *Connector) markUnavailable(detail string, cause error) {
 // cycle is instance-wide. An unavailable allowlisted conversation is the
 // cycle's condition (CycleCondition), and every rate limit is reported
 // to the runner as it happens (ObserveRateLimits); neither fails the
-// cycle (SR-4.3: a failure in one conversation never stops the others).
+// cycle (a failure in one conversation never stops the others).
 func (c *Connector) EndCycle(_ context.Context) error {
 	return nil
 }
@@ -366,7 +366,7 @@ func (c *Connector) TakeRequestCounts() []ingest.RequestCount {
 	return c.client.TakeRequestCounts()
 }
 
-// ExternalID composes a message's external ID, channelID:ts (SR-1.3),
+// ExternalID composes a message's external ID, channelID:ts,
 // with the shared mapping helper (slack.ExternalID), after checking
 // that both parts are composable native IDs.
 func (c *Connector) ExternalID(conversationID, messageID string) (string, error) {

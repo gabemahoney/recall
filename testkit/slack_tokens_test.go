@@ -1,7 +1,6 @@
 package testkit
 
-// Tests: the run-time Slack token generators in slack_tokens.go
-// (SR-18.2): NewSlackUserToken yields a fresh value of the `xoxp-` user
+// Tests: the run-time Slack token generators in slack_tokens.go: NewSlackUserToken yields a fresh value of the `xoxp-` user
 // token structure; NewSlackWrongShapeToken yields each wrong shape
 // SlackWrongShapes lists, for exactly the reason it names; every value
 // renders as the redaction marker.

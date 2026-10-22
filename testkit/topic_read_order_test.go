@@ -11,7 +11,7 @@ import (
 )
 
 // Tests: the read-order key set and the owner-identity builder
-// (topics_fixture.go), t3.f43.m5.gw.d9.
+// (topics_fixture.go).
 
 func TestTopicReadOrderKeys_FoldedOrderDiffersFromWrittenOrder(t *testing.T) {
 	folded := make([]string, len(TopicReadOrderKeys))

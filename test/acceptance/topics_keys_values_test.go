@@ -1,39 +1,37 @@
 package acceptance
 
-// Topic keys, values and input forms over the real binaries (Topics PRD
-// KV-1, KV-2, KV-4, KV-5, CE-9, SD-3 and, below them, EA-16, SP-1, SP-2,
-// SR-2.4 and SR-15.1; Epic 6b): `recall topic add` as a one-shot CLI child
+// Topic keys, values and input forms over the real binaries: `recall topic
+// add` as a one-shot CLI child
 // and recall_topic_add over a real `recall serve`, over Streamable HTTP and
 // over the `mcp-stdio` bridge, every row compared with
 // testkit.CheckTopicEquivalence and then with the figure worked out by hand.
 //
 // Groups, by top-level test:
 //
-//   - TestTopicAddKeys_FoldEqualSetsAddressOneTopic (KV-1, CE-9): every
+//   - TestTopicAddKeys_FoldEqualSetsAddressOneTopic: every
 //     fold-equal set, its members delivered alternately through CLI argv
 //     and MCP JSON, addresses one Topic (every position reports stored),
 //     and usage counts the first written form's bytes.
-//   - TestTopicAddKeys_AccentPairIsTwoTopics (KV-2).
-//   - TestTopicAddKeys_RefusedWithTheRulesText (KV-1, KV-2, KV-4): every
+//   - TestTopicAddKeys_AccentPairIsTwoTopics.
+//   - TestTopicAddKeys_RefusedWithTheRulesText: every
 //     refused-key fixture on both surfaces with the rule's text, nothing
 //     stored. A key holding U+0000 or invalid UTF-8 cannot ride a Go map
 //     or argv, so those rows go over MCP as raw bytes and, when they hold
 //     no U+0000, over the CLI.
-//   - TestTopicAddValues_RefusedWithTheRulesText (KV-4): every
+//   - TestTopicAddValues_RefusedWithTheRulesText: every
 //     value-rule fixture, the same way, with the position of the lowest
 //     failure.
-//   - TestTopicAddValues_ValidValuesKeptByteForByte (KV-4): values the
+//   - TestTopicAddValues_ValidValuesKeptByteForByte: values the
 //     rules accept are stored exactly as sent.
-//   - TestTopicAddRaw_InvalidUTF8MatchesTheCLI (KV-5): the raw payloads of
+//   - TestTopicAddRaw_InvalidUTF8MatchesTheCLI: the raw payloads of
 //     topic_raw_args.go over HTTP and the bridge against the CLI given the
 //     bytes they decode to, nothing stored.
 //   - TestTopicAddInputForms_IdenticalResults and
-//     TestTopicAddInputForms_TableAndJSON (SD-3, CE-9): arguments,
+//     TestTopicAddInputForms_TableAndJSON: arguments,
 //     --values-file and standard input give identical results, the table
 //     reads as documented and --json equals the MCP text.
 //
-// The read-back groups (Epic 7: get and list; KV-3, KV-6, KV-7, RS-1 part,
-// RS-2, CE-26) read what the adds above stored, on both surfaces, every page
+// The read-back groups (get and list) read what the adds above stored, on both surfaces, every page
 // compared with testkit.CheckTopicEquivalence:
 //
 //   - TestTopicReadBack_ValuesByteForByteInCallOrder: get returns every value
@@ -534,8 +532,8 @@ func kvSurvivalSurface(d *testkit.MatrixDeployment, i int) string {
 	return testkit.StatusSurfaceCLI
 }
 
-// TestTopicDurability_ValuesSurviveRestartsKillsAndMessageSidePaths (EA-16,
-// SR-2.4): exact values, keys and usage are read before any repeated write,
+// TestTopicDurability_ValuesSurviveRestartsKillsAndMessageSidePaths: exact
+// values, keys and usage are read before any repeated write,
 // then re-adding reports stored at every position without changing state.
 // This checks a connector cycle that ingests messages, message edit and
 // delete propagation, a stopped serve (only one-shot CLI children answer), a
@@ -563,7 +561,7 @@ func TestTopicDurability_ValuesSurviveRestartsKillsAndMessageSidePaths(t *testin
 		kvWantAdd(t, surface+" add of "+key, kvAddOn(t, ctx, d, surface, topicAddReq(key, vals...)), testkit.TopicOutcomes(core.TopicOutcomeStored, len(vals)))
 		added++
 	}
-	// The alias operations are durable too (EA-16): each Topic gets an alias of
+	// The alias operations are durable too: each Topic gets an alias of
 	// its own, and one is removed before the kill, so a removal is checked as
 	// well as an add.
 	aliases := map[string]string{}
@@ -710,7 +708,7 @@ func kvLogRow(e testkit.QueryLogEntry) testkit.QueryLogEntry {
 	return e
 }
 
-// TestTopicSeparation_MessageSearchNeverSeesTopics (SP-1, SP-2, SR-15.1): a
+// TestTopicSeparation_MessageSearchNeverSeesTopics: a
 // Topic value never appears in message search results in any mode or with a
 // filter, and a fixed set of message queries returns byte-identical results,
 // ranking and scores, and writes identical query-log rows, before and after
@@ -759,7 +757,7 @@ func TestTopicSeparation_MessageSearchNeverSeesTopics(t *testing.T) {
 	kvAddOn(t, ctx, d, testkit.StatusSurfaceCLI, topicAddReq(testkit.TopicAddKeys(3)[1], word+" "+word, testkit.TopicAddValueFirst))
 	kvAddOn(t, ctx, d, testkit.StatusSurfaceMCP, topicAddReq(testkit.TopicAddKeys(3)[2], testkit.TopicSeparationTextFirst, testkit.TopicSeparationTextSecond))
 	// Compare message pages only after every newly added Topic value has
-	// a worker-produced current-model vector (SP-1/SP-2).
+	// a worker-produced current-model vector.
 	testkit.WaitTopicEmbedded(t, d.StateDir)
 	// SP-2: alias adds and an alias remove change no message result either,
 	// whether the alias is a word or a message's own text.
@@ -1106,18 +1104,18 @@ func TestTopicReadBack_StagedAppendIsInvisibleUntilPublish(t *testing.T) {
 	requireBulkRecord(t, d, 1)
 }
 
-// Remove and delete (Epic 6c; KV-3, KV-8, KV-9, KV-10, RS-10), end to end on
+// Remove and delete, end to end on
 // both surfaces. Every row is compared with testkit.CheckTopicEquivalence
 // and then with the figure worked out by hand:
 //
-//   - TestTopicRemove_ExactTextFromEveryInputForm (KV-8): a remove matches a
+//   - TestTopicRemove_ExactTextFromEveryInputForm: a remove matches a
 //     value by its exact text, whether it came from arguments, a
 //     NUL-separated file, standard input or MCP; outcomes are by position; a
 //     repeat is `not_stored`; the values a --json get reads back remove
 //     exactly.
 //   - TestTopicRemove_TablesReadAsDocumented: the documented tables.
-//   - TestTopicRemove_LastValueDeletesTheTopic (KV-9, KV-3, RS-10).
-//   - TestTopicDelete_ReportsValuesAndFreesUsage (KV-10, RS-10).
+//   - TestTopicRemove_LastValueDeletesTheTopic.
+//   - TestTopicDelete_ReportsValuesAndFreesUsage.
 
 // kvRemoveOn runs req on surface and requires a remove result.
 func kvRemoveOn(t *testing.T, ctx context.Context, d *testkit.MatrixDeployment, surface string, req testkit.TopicRequest) core.TopicRemoveResult {
@@ -1452,23 +1450,22 @@ func TestTopicDelete_ReportsValuesAndFreesUsage(t *testing.T) {
 	kvWantList(t, ctx, d)
 }
 
-// Alias add and alias remove (SD-3, KV-2, KV-4, KV-5, EA-16, SP-2; Epic 10,
-// Task t2.f43.fz.mb), over the same CLI and MCP surfaces:
+// Alias add and alias remove, over the same CLI and MCP surfaces:
 //
-//   - TestTopicAliasInputForms_IdenticalResults (SD-3): aliases from arguments,
+//   - TestTopicAliasInputForms_IdenticalResults: aliases from arguments,
 //     --aliases-file and standard input, alone and beside arguments, give the
 //     MCP array's result for both operations, and the keys the Topic then
 //     holds are exactly those of the call, in call order.
-//   - TestTopicAliasInputForms_TableAndJSON (SD-3): the tables read as
+//   - TestTopicAliasInputForms_TableAndJSON: the tables read as
 //     documented, a missing Topic reports not_set at each supplied position,
 //     and --json equals the MCP text.
-//   - TestTopicAliasKeys_TrimmedWrittenForm (KV-2, KV-4): an alias with
+//   - TestTopicAliasKeys_TrimmedWrittenForm: an alias with
 //     non-ASCII White_Space around it is stored and shown trimmed, and found by
 //     the trimmed and the untrimmed text.
-//   - TestTopicAliasKeys_RefusedWithTheRulesText (KV-4): every refused-key
+//   - TestTopicAliasKeys_RefusedWithTheRulesText: every refused-key
 //     fixture, as the second alias of both operations, on both surfaces with
 //     the rule's text at its position, nothing stored.
-//   - TestTopicAliasRaw_InvalidUTF8MatchesTheCLI (KV-5): the raw payloads of
+//   - TestTopicAliasRaw_InvalidUTF8MatchesTheCLI: the raw payloads of
 //     testkit.TopicRawAliasCases over HTTP and the bridge against the CLI
 //     given the bytes they decode to.
 //

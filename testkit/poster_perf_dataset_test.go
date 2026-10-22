@@ -1,8 +1,7 @@
 package testkit
 
-// Scope: the seeded poster performance dataset (poster_perf_dataset.go,
-// SR-18.4): the plan is deterministic per seed and exact in its counts
-// at the SR-20 size, it has the shape the poster read performance tests
+// Scope: the seeded poster performance dataset (poster_perf_dataset.go): the plan is deterministic per seed and exact in its counts
+// at the size, it has the shape the poster read performance tests
 // rely on, impossible sizes are refused, and the generated state
 // directory holds exactly the plan, written through the core poster
 // recorder, and is removed when its test ends.

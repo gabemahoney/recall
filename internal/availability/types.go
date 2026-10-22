@@ -1,4 +1,4 @@
-// Package availability owns SR-8: the single computation that turns
+// Package availability owns the single computation that turns
 // five lightweight signals (DB, embedder, chunker, ingest source,
 // upgrade flag) into two independent binary path states — query and
 // ingest — plus a short operator-facing reason. Callers everywhere
@@ -10,20 +10,19 @@
 // served-modes rule (core.ServedQueryModes): in open mode a down query
 // path refuses ALL modes — semantic, lexical, hybrid, browse —
 // together; in a connector deployment an embedder-only outage
-// (Status.EmbedderOnlyOutage) still serves browse and lexical (SR-14.4).
+// (Status.EmbedderOnlyOutage) still serves browse and lexical.
 //
 // # Package layout
 //
 //   - types.go         — path-state / status / progress structs and the
-//     D4 exported reason constants.
+//     exported reason constants.
 //   - upgrade_schema.go — the ONE canonical durable upgrade-state
-//     contract file (D3): schema DDL, column names,
-//     row struct, and the write-surface interface
-//     E15 imports for its writes. E14 owns reads
-//     only.
+//     contract file: schema DDL, column names,
+//     row struct, and the write-surface interface used by the upgrade
+//     engine. The availability probes only read this state.
 //   - upgrade_reader.go — read-only accessor over the canonical schema.
 //     Absent record → not in progress, no error.
-//   - probes.go        — the timeout-bounded probes (D1: no cache,
+//   - probes.go        — the timeout-bounded probes (no cache,
 //     per-call fan-out, default 500ms) and the
 //     ingest-source signal, which needs no I/O.
 //   - supervisor_reader.go — read-only accessor over the supervisor's
@@ -31,7 +30,7 @@
 //     mapping to the status supervisor block. No
 //     state file → no block.
 //   - aggregator.go    — pure function mapping probe results to Status
-//     per the SR-8 matrix, honouring D5 precedence
+//     per the matrix, honouring signal precedence
 //     (upgrade > DB > embedder), plus the
 //     QueryRefusalReason and QueryVerdictOf
 //     projections the core gate reads.
@@ -39,7 +38,7 @@
 // # No I/O in the aggregator
 //
 // aggregator.go is a pure function of its inputs. Probes do I/O; the
-// aggregator does not. This keeps SR-8's matrix reviewable as a table:
+// aggregator does not. This keeps the matrix reviewable as a table:
 // changes to which signals map to which states are one file, one diff,
 // with no HTTP or database concerns woven in.
 package availability
@@ -51,11 +50,11 @@ import (
 	"time"
 )
 
-// PathState is the binary state SR-8 exposes for each of the two
+// PathState is the binary state exposed for each of the two
 // independent paths (query, ingest). It serializes over the wire to
 // exactly "operational" or "not_operational" — the two literal strings
 // every binding surface and every test pins. New states are not
-// permitted here; SR-8 is deliberately binary.
+// permitted here; availability is deliberately binary.
 type PathState string
 
 // Path-state serialization values. These are the exact strings emitted
@@ -85,16 +84,16 @@ type PathStatus struct {
 }
 
 // UpgradeProgress reports the durable upgrade state. InProgress reflects
-// the persisted flag (E15 writes; E14 reads); Done/Total are the E15
+// the persisted flag written by the upgrade engine; Done/Total are the
 // re-embed progress counters. When no upgrade record is present, the
 // reader returns the zero UpgradeProgress (InProgress=false, Done=0,
 // Total=0) with no error.
 //
-// Total may be zero even during an upgrade (E15 has not yet counted the
+// Total may be zero even during an upgrade (the engine has not yet counted the
 // work) — reason formatting tolerates that.
 //
 // CountsWithheld marks a block whose done and total counts are withheld
-// from the status audience (SR-14.2: they reach only admin and open
+// from the status audience (they reach only admin and open
 // mode). Such a block serializes as {"in_progress": ...} alone, with no
 // done or total key, and carries Done and Total as 0 in process. Every
 // other block serializes all three keys, zeros included, exactly as
@@ -148,16 +147,16 @@ func (p *UpgradeProgress) UnmarshalJSON(b []byte) error {
 	return nil
 }
 
-// Status is the top-level SR-8 result: two independent path statuses
+// Status is the top-level result: two independent path statuses
 // and, when an upgrade is in flight, the progress the operator wants to
 // see. Upgrade is a pointer so surfaces can omit the field when no
 // upgrade is running (JSON `omitempty`).
 //
-// Supervisor is the supervisor block (SR-16.4): a pointer for the same
+// Supervisor is the supervisor block: a pointer for the same
 // reason, so a state directory no supervisor has written to leaves the
-// JSON encoding byte-identical to the pre-supervisor shape (SR-14.1).
+// JSON encoding byte-identical to the pre-supervisor shape.
 //
-// Mode and ConfigProblem (SR-14.2, SR-3.4) appear only in a connector
+// Mode and ConfigProblem appear only in a connector
 // deployment or under a recall config problem: Mode is "enforced" or
 // "disabled" in a connector deployment and "undetermined" when a config
 // problem leaves the mode undecided, and ConfigProblem describes that
@@ -165,20 +164,20 @@ func (p *UpgradeProgress) UnmarshalJSON(b []byte) error {
 // "visibility config missing" condition (the mode then stays enforced).
 // ModeWarnings are the mode's warnings: the disabled-mode warning in
 // disabled mode, and absent otherwise. All three are omitted in open
-// mode, so open-mode status stays byte-identical (SR-14.1).
+// mode, so open-mode status stays byte-identical.
 //
-// AdminSecret is the admin-secret block (SR-15.1, SR-14.2): the admin
+// AdminSecret is the admin-secret block: the admin
 // secret's state, present in every connector deployment and under a
 // config problem, so only open mode leaves it out. It never carries the
 // secret or anything derived from it.
 //
-// Connectors is the per-instance connector health block (SR-14.3): one
+// Connectors is the per-instance connector health block: one
 // entry per enabled instance, sorted by name. It is present only in a
 // connector deployment with at least one enabled instance, so open mode
 // (and a config problem, where the enabled set is unknown) leaves it
 // out.
 //
-// Caller and Conversations are the caller-scoped blocks (SR-14.2), set
+// Caller and Conversations are the caller-scoped blocks, set
 // by core's status scoping in a connector deployment or under a config
 // problem and absent in open mode. Caller says who the status answers;
 // Conversations holds one row per conversation that caller may see
@@ -187,16 +186,16 @@ func (p *UpgradeProgress) UnmarshalJSON(b []byte) error {
 // declaration: an accepted caller's poster ID and name come from its
 // stored poster record.
 //
-// Topics is the Topic block (SR-12), set by core's status scoping from the
+// Topics is the Topic block, set by core's status scoping from the
 // Topic caller classification and independent of the caller block: an
 // owner's figures for an accepted owner (beside caller not_recognized when
 // visibility.yaml is missing), admin's totals for admin (under a config
 // error too), and absent in open mode and for every caller the
-// classification refuses, so open-mode status stays byte-identical
-// (SR-14.1). A failed, timed-out or panicking read omits it. See
+// classification refuses, so open-mode status stays byte-identical.
+// A failed, timed-out or panicking read omits it. See
 // TopicsStatus.
 //
-// QueryModesServed is the served-modes element (SR-14.4, SR-14.2): the
+// QueryModesServed is the served-modes element: the
 // retrieval modes a degraded query path still serves, as mode wire
 // strings in the fixed order browse, lexical, semantic, hybrid. Core's
 // status scoping sets it, for every caller, only in a connector
@@ -205,7 +204,7 @@ func (p *UpgradeProgress) UnmarshalJSON(b []byte) error {
 // is, during an embedder-only outage. It is absent in open mode, while
 // the query path is operational, when the database is down or an
 // upgrade is in progress, and when the mode is undetermined, so open-mode
-// status stays byte-identical (SR-14.1).
+// status stays byte-identical.
 //
 // EmbedderOnlyOutage is the structured fact behind the served-modes rule:
 // the query path is down because of the embedder alone (the database is
@@ -231,17 +230,17 @@ type Status struct {
 	EmbedderOnlyOutage bool `json:"-"`
 }
 
-// TopicsStatus is the Topic block of status (SR-12), in one of two audience
+// TopicsStatus is the Topic block of status, in one of two audience
 // shapes. Exactly one of Owner and Admin is set on a block that core builds;
 // the block is absent (a nil *TopicsStatus) for open mode and for every
 // caller the Topic classification refuses, so open-mode status stays
-// byte-identical (SR-14.1).
+// byte-identical.
 //
 //   - Owner: an accepted owner's own figures, over its own live Topics and
 //     values only. Core sets it beside the personas caller block, whatever
 //     that block says: with visibility.yaml missing an owner's caller block
 //     is not_recognized (the message gate's view) next to this block.
-//   - Admin: the totals across every owner's live values, one of SR-2.3's
+//   - Admin: the totals across every owner's live values, one of the
 //     sanctioned cross-owner reads. Core sets it for admin under a config
 //     error too.
 //
@@ -251,7 +250,7 @@ type Status struct {
 // The block is a union, not two embedded structs: both shapes carry
 // "awaiting_reembed", and Go's encoder silently drops a key two embedded
 // structs at one depth both carry. It encodes exactly the keys of the shape
-// it holds, in SR-12's order, zeros included, and decodes back to an equal
+// it holds, in documented field order, zeros included, and decodes back to an equal
 // value: a block with a "topics_used" key is an owner's, any other an
 // admin's. Only admin can carry "reembed_phase", and only during the Topic
 // re-embed phase. Its absence preserves both shapes' other keys and bytes.
@@ -260,7 +259,7 @@ type TopicsStatus struct {
 	Admin *TopicsAdminStatus
 }
 
-// TopicsOwnerStatus is an owner's Topic figures (SR-12).
+// TopicsOwnerStatus is an owner's Topic figures.
 type TopicsOwnerStatus struct {
 	// TopicsUsed, ValuesUsed and BytesUsed are the usage counters visible
 	// commits keep.
@@ -278,7 +277,7 @@ type TopicsOwnerStatus struct {
 }
 
 // TopicsAdminStatus is admin's Topic totals across every owner's live
-// values (SR-12). The states are SR-10.2's and mutually exclusive.
+// values. The embedding states are mutually exclusive.
 type TopicsAdminStatus struct {
 	// Pending is the live values with no current-model vector, not failed
 	// and not members of the upgrade backlog.
@@ -346,7 +345,7 @@ func (t *TopicsStatus) UnmarshalJSON(b []byte) error {
 	return nil
 }
 
-// CallerState is the caller block's state on the wire (SR-14.2).
+// CallerState is the caller block's state on the wire.
 type CallerState string
 
 // Caller states on the wire.
@@ -360,7 +359,7 @@ const (
 	// declaration under a config problem or with visibility.yaml missing.
 	CallerNotRecognized CallerState = "not_recognized"
 
-	// CallerAccepted: an accepted caller (SR-11.2). In disabled mode it
+	// CallerAccepted: an accepted caller. In disabled mode it
 	// is the identity result enforced mode would give.
 	CallerAccepted CallerState = "accepted"
 
@@ -372,11 +371,11 @@ const (
 func (s CallerState) String() string { return string(s) }
 
 // ZeroVisibleConversationsWarning is the caller block's fixed warning for
-// an accepted caller that can see no conversation (SR-14.2). It names no
+// an accepted caller that can see no conversation. It names no
 // value from any file or declaration.
 const ZeroVisibleConversationsWarning = "this caller sees no conversation"
 
-// CallerStatus is the caller block (SR-14.2). State is always present.
+// CallerStatus is the caller block. State is always present.
 // For an accepted caller (CallerAccepted) the embedded CallerPoster adds
 // its poster ID, current name, visible-conversation count and, when that
 // count is 0, the fixed warning; for every other state it is nil and
@@ -403,7 +402,7 @@ type CallerPoster struct {
 	Warning string `json:"warning,omitempty"`
 }
 
-// Conversation backfill states on the wire (SR-14.3).
+// Conversation backfill states on the wire.
 const (
 	// BackfillInProgress: the conversation's backfill has not reached
 	// the present, including before its first sync.
@@ -428,7 +427,7 @@ const (
 	SnapshotFailed = "failed"
 )
 
-// ConversationStatus is one conversation row (SR-14.2): a pure function
+// ConversationStatus is one conversation row: a pure function
 // of the conversation's durable state, read through the caller's
 // visibility, plus two ages measured at the status call's clock. Every
 // key but lag is present on every row, with null for an unknown or
@@ -459,13 +458,13 @@ type ConversationStatus struct {
 	ErrorClass *string `json:"error_class"`
 
 	// FetchedCount is the number of distinct messages fetched from the
-	// source and not since seen deleted (SR-2.2).
+	// source and not since seen deleted.
 	FetchedCount int64 `json:"fetched_count"`
 
 	// StoredCount is the number of items stored for the conversation.
 	StoredCount int64 `json:"stored_count"`
 
-	// Lag is admin-only (SR-14.2): nil, and the key absent, for every
+	// Lag is admin-only: nil, and the key absent, for every
 	// other audience. For admin it is present: now minus the newest
 	// stored item's timestamp in seconds, never capped, or null when no
 	// item is stored (a non-nil Lag with nil Seconds).
@@ -543,7 +542,7 @@ func (l *ConversationLag) UnmarshalJSON(b []byte) error {
 	return nil
 }
 
-// AdminSecretState is the admin secret's state on the wire (SR-15.1):
+// AdminSecretState is the admin secret's state on the wire:
 // exactly one of the four constants below. The values match
 // internal/config's AdminSecretState, which core maps onto these.
 type AdminSecretState string
@@ -558,8 +557,8 @@ const (
 	// its parse, so nothing in it is used. Admin is disabled.
 	AdminSecretRejected AdminSecretState = "rejected"
 
-	// AdminSecretInsecure: the admin secret fails the strength rule
-	// (SR-11.2). Admin is disabled.
+	// AdminSecretInsecure: the admin secret fails the strength rule.
+	// Admin is disabled.
 	AdminSecretInsecure AdminSecretState = "insecure"
 
 	// AdminSecretPresent: the admin secret passes the strength rule.
@@ -570,15 +569,15 @@ const (
 // String returns the wire spelling of s.
 func (s AdminSecretState) String() string { return string(s) }
 
-// AdminSecretStatus is the admin-secret block. Every caller sees it
-// (SR-14.2); it holds the state alone.
+// AdminSecretStatus is the admin-secret block. Every caller sees it;
+// it holds the state alone.
 type AdminSecretStatus struct {
 	// State is the admin secret's state.
 	State AdminSecretState `json:"state"`
 }
 
 // ConnectorStatus is one enabled connector instance's health as status
-// reports it (SR-14.3). It is a pure function of the instance's durable
+// reports it. It is a pure function of the instance's durable
 // health, so the CLI and MCP surfaces report the same entry for the
 // same state. It carries no conversation identity and no free-text
 // detail.
@@ -602,16 +601,16 @@ type ConnectorStatus struct {
 	// succeeded.
 	LastSuccessfulCycleAt *time.Time `json:"last_successful_cycle_at,omitempty"`
 
-	// RateLimited reports that the instance is being rate limited
-	// (SR-4.3): from the first rate limit a cycle meets, at once, until a
+	// RateLimited reports that the instance is being rate limited:
+	// from the first rate limit a cycle meets, at once, until a
 	// cycle completes without one, whatever State shows (a state that
 	// outranks rate_limited, such as backfilling or an error class,
 	// keeps the limit visible here). Absent when false.
 	RateLimited bool `json:"rate_limited,omitempty"`
 
 	// ThreadHorizon is the instance's thread-reply horizon: replies to a
-	// thread whose root is older are not tracked after backfill
-	// (SR-5.4). ThreadRereadWindow is its per-cycle thread re-read
+	// thread whose root is older are not tracked after backfill.
+	// ThreadRereadWindow is its per-cycle thread re-read
 	// window, D. Both are durations in Go's form (time.Duration.String,
 	// for example "720h0m0s"), from the instance's configuration. Absent
 	// for an instance whose kind has none (a JSONL instance).
@@ -620,7 +619,7 @@ type ConnectorStatus struct {
 
 	// RescanWindow is the instance's trailing-rescan window: edits and
 	// deletes of messages and thread replies younger than it are picked
-	// up, older ones never are (SR-5.4). RescanPeriod is how often the
+	// up, older ones never are. RescanPeriod is how often the
 	// rescan runs. Both are durations in Go's form, from the instance's
 	// configuration, shown to every caller. Absent for an instance whose
 	// kind runs no rescan (a JSONL instance).
@@ -628,38 +627,38 @@ type ConnectorStatus struct {
 	RescanPeriod string `json:"rescan_period,omitempty"`
 
 	// RequestCounts are the instance's requests to its source per
-	// method (SR-5.2): the requests in the last 60 minutes and the
+	// method: the requests in the last 60 minutes and the
 	// busiest single minute among them, one entry per method with at
-	// least one request in that window, ordered by method. Admin-only
-	// (SR-14.2): core's status scoping removes it for every other
+	// least one request in that window, ordered by method. Admin-only:
+	// core's status scoping removes it for every other
 	// audience. Absent when the instance sent no request in the window,
 	// or its connector does not count requests.
 	RequestCounts []ConnectorRequestCount `json:"request_counts,omitempty"`
 
-	// DMListWarning is the instance's DM-list warning (SR-5.3): an
+	// DMListWarning is the instance's DM-list warning: an
 	// operator-configured list leaves out bots whose DM with the token
 	// owner would otherwise be included. Every caller sees it and its bot
-	// count; the poster IDs inside are admin-only (SR-14.2). Absent when
+	// count; the poster IDs inside are admin-only. Absent when
 	// no bot is excluded.
 	DMListWarning *ConnectorDMListWarning `json:"dm_list_warning,omitempty"`
 }
 
-// ConnectorDMListWarning is one instance's DM-list warning (SR-5.3): the
+// ConnectorDMListWarning is one instance's DM-list warning: the
 // bots its last successful conversation listing left out only because an
 // operator-configured list does not name them.
 type ConnectorDMListWarning struct {
 	// BotCount is the number of bots excluded, at least 1.
 	BotCount int `json:"bot_count"`
 
-	// PosterIDs are the excluded bots' poster IDs, ascending. Admin-only
-	// (SR-14.2), because naming them would reveal that those DMs exist:
+	// PosterIDs are the excluded bots' poster IDs, ascending. Admin-only,
+	// because naming them would reveal that those DMs exist:
 	// core's status scoping removes them for every other audience,
 	// disabled mode included (the key is absent).
 	PosterIDs []string `json:"poster_ids,omitempty"`
 }
 
 // ConnectorRequestCount is one instance's request figures for one source
-// method over the last 60 minutes (SR-5.2): the current minute and the
+// method over the last 60 minutes: the current minute and the
 // 59 before it, on whole UTC minutes.
 type ConnectorRequestCount struct {
 	// Method is the source method (for a web API, the method called).
@@ -673,7 +672,7 @@ type ConnectorRequestCount struct {
 	BusiestMinute int `json:"busiest_minute"`
 }
 
-// Connector health states besides the error classes (SR-14.3). They
+// Connector health states besides the error classes. They
 // match internal/core's ConnectorStateOK and ConnectorStateBackfilling,
 // the values the cycle runner records.
 const (
@@ -685,15 +684,15 @@ const (
 	ConnectorStateAuth = "auth"
 )
 
-// ConnectorStaleAfter is SR-14.3's 5-minute rule: an enabled instance
+// ConnectorStaleAfter is the 5-minute rule: an enabled instance
 // whose last successful cycle is older than this, or that has none
 // recorded, makes the ingest path not operational. There is no startup
 // grace: right after serve starts, the ingest path reads not
 // operational until each enabled instance's first successful cycle.
 const ConnectorStaleAfter = 5 * time.Minute
 
-// DeploymentMode is the enforcement mode status reports (SR-13.1,
-// SR-14.2). The zero value (open mode) is never emitted.
+// DeploymentMode is the enforcement mode status reports. The zero value (open
+// mode) is never emitted.
 type DeploymentMode string
 
 // Deployment modes on the wire.
@@ -704,13 +703,13 @@ const (
 	ModeEnforced DeploymentMode = "enforced"
 
 	// ModeDisabled: a connector deployment whose valid visibility.yaml
-	// says enforce: false (SR-13.1): everyone sees everything.
+	// says enforce: false: everyone sees everything.
 	ModeDisabled DeploymentMode = "disabled"
 
 	// ModeUndetermined: a recall config file is invalid, the
 	// connectors.yaml and visibility.yaml pair breaks the cross-file
 	// rule, or connectors.yaml is missing while the database holds
-	// instance data, so the mode cannot be decided (SR-3.4).
+	// instance data, so the mode cannot be decided.
 	ModeUndetermined DeploymentMode = "undetermined"
 )
 
@@ -718,13 +717,13 @@ const (
 func (m DeploymentMode) String() string { return string(m) }
 
 // ConfigProblemVisibilityConfigMissing is the config_problem code of
-// the "visibility config missing" condition (SR-3.4): a connector
+// the "visibility config missing" condition: a connector
 // deployment whose visibility.yaml is absent. Unlike every other code it
 // leaves the mode decided (enforced).
 const ConfigProblemVisibilityConfigMissing = "visibility_config_missing"
 
-// ConfigProblem is a recall config problem as status reports it
-// (SR-3.4): the file, the kind of problem and where it is. It never
+// ConfigProblem is a recall config problem as status reports it:
+// the file, the kind of problem and where it is. It never
 // carries a value from the file.
 type ConfigProblem struct {
 	// File is the path of the file with the problem. For the cross-file
@@ -890,7 +889,7 @@ type SupervisorChildBackoff struct {
 	NextAttempt time.Time `json:"next_attempt"`
 }
 
-// Exported reason-string constants (D4). Bindings and tests reference
+// Exported reason-string constants. Bindings and tests reference
 // these constants — never inline literals — so a wording change is one
 // diff and the query-refusal identity property ("every mode that refuses
 // fails with the same string") holds by construction.
@@ -902,12 +901,12 @@ const (
 
 	// ReasonEmbedderDown names the TEI embedder as the failing
 	// dependency. Semantic and hybrid retrieval require the embedder;
-	// SR-8 collapses the loss of it into "query path down". In open mode
-	// lexical and browse ALSO refuse with it (SR-8's no-partial-degradation
-	// rule, kept by SR-14.4 and SR-17). In a connector deployment, when
+	// aggregation collapses its loss into "query path down". In open mode
+	// lexical and browse ALSO refuse with it (no-partial-degradation
+	// rule). In a connector deployment, when
 	// the embedder is the only outage (Status.EmbedderOnlyOutage), browse
 	// and lexical are still served and only semantic and hybrid refuse
-	// with it (SR-14.4, core.ServedQueryModes); a hybrid query is never
+	// with it (core.ServedQueryModes); a hybrid query is never
 	// run as lexical.
 	ReasonEmbedderDown = "embedding backend unavailable"
 
@@ -921,7 +920,7 @@ const (
 	// path is affected, and it ranks last: upgrade, DB, embedder and
 	// chunker each name the ingest path first. A deployment with an
 	// instance configured never reports it; the connector rules judge its
-	// ingest path instead (SR-14.3).
+	// ingest path instead.
 	ReasonNoIngestSource = "no ingest source configured"
 
 	// ReasonUpgradeInProgress is the reason-text PREFIX used when a
@@ -937,7 +936,7 @@ const (
 	ReasonConnectorHealthUnavailable = "connector health unavailable"
 )
 
-// Connector ingest-path reasons (SR-14.3). Fixed text that names the
+// Connector ingest-path reasons. Fixed text that names the
 // instance and, where there is one, its state; never a conversation.
 // Callers format them with FormatConnectorAuthReason and
 // FormatConnectorStaleReason.
@@ -975,7 +974,7 @@ func FormatConnectorStaleReason(instance, state string) string {
 // FormatUpgradeReason renders the operator-facing reason string used
 // while an upgrade is running. When Total is positive the string
 // includes the "re-embedded X of Y" progress fragment; when Total is
-// zero (E15 has not counted yet) the bare "upgrade in progress"
+// zero (the engine has not counted yet) the bare "upgrade in progress"
 // constant is returned. Kept as one helper so every surface — MCP,
 // CLI, and the query-refusal gate — produces byte-identical text.
 func FormatUpgradeReason(p UpgradeProgress) string {

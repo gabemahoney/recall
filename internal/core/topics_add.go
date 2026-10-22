@@ -1,8 +1,6 @@
 package core
 
-// The Topic add operation (SR-1.3, SR-1.4, SR-3.1, SR-3.3, SR-3.4, SR-4.3
-// to SR-4.5, SR-5.1 to SR-5.3, SR-7.1, SR-7.2, SR-7.4, SR-8.2, SR-13.2,
-// SR-14.1). Design: docs/architecture/topics.md.
+// The Topic add operation. Design: docs/architecture/topics.md.
 //
 // # What an add does
 //
@@ -25,7 +23,7 @@ package core
 // Any refusal rejects the whole call and nothing visible changes. The
 // checks that depend on the Topic and the owner's usage (the key-size cap,
 // the value-size cap, the embedding bound, the caps) run inside the visible
-// commit, against the state that commit sees (SR-8.2), and only against
+// commit, against the state that commit sees, and only against
 // what the add newly writes: an add made only of already-present values
 // checks no cap.
 //
@@ -65,7 +63,7 @@ package core
 // A database failure at any point, a constraint failure, a lock wait past
 // store.BusyTimeout, a cancelled context and, for a staged add, a lost lease
 // or an abandoned stage are the tier-2 error and leave nothing visible. No
-// error, diagnostic or panic text holds a key, value or owner byte (SR-13.2):
+// error, diagnostic or panic text holds a key, value or owner byte:
 // a store error is dropped, never wrapped.
 //
 // # Staging
@@ -96,7 +94,7 @@ import (
 // TopicOutcomeStored confirms that an exact value is live in the Topic.
 const TopicOutcomeStored = "stored"
 
-// TopicAddRequest is the add operation's request (SR-5.1). A parameter is
+// TopicAddRequest is the add operation's request. A parameter is
 // supplied whenever it is present, the empty string included. Its common
 // parameters (the caller's declaration, `owner`, `intent`) are the embedded
 // TopicRequest; the bindings fill them exactly as for usage.
@@ -213,7 +211,7 @@ func topicAdd(ctx context.Context, s *store.Store, cfg topicConfig, pending Pend
 	default:
 		// A database failure, a constraint failure, a lock wait past the
 		// busy timeout, a cancelled context: nothing is visible, and the
-		// store's error is dropped (SR-13.2).
+		// store's error is dropped.
 		return TopicAddResult{}, ErrTopicDatabaseUnavailable
 	}
 	return TopicAddResult{Outcomes: topicStateOutcomes(add.count, TopicOutcomeStored)}, nil
@@ -254,7 +252,7 @@ func topicStateOutcomes(count int, state string) []string {
 }
 
 // checkTopicAdd is the add's checks inside the visible commit, on the facts
-// the store read there, in SR-7's order: tier 7, then tier 9. It returns
+// the store read there, in the order: tier 7, then tier 9. It returns
 // the one error, or nil to proceed.
 func checkTopicAdd(cfg topicConfig, key topickey.Key, a topicAddValues, f store.TopicAddFacts) error {
 	lim := cfg.limits

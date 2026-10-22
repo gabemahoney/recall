@@ -1,7 +1,7 @@
 package testkit
 
 // Supervisor fakes: the build of the fake child and the recall hook
-// binary (SR-18.4).
+// binary.
 //
 // Scope. This file owns every binary a supervisor test runs. No test file
 // outside testkit builds the fake child or the hook binary;

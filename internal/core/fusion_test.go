@@ -1,12 +1,12 @@
 package core
 
-// Unit tests for the reciprocal-rank fusion math in fusion.go
-// (ticket t3.o7w.id.co.4i). Pure algorithmic pins: no store, no
+// Unit tests for the reciprocal-rank fusion math in fusion.go.
+// Pure algorithmic pins: no store, no
 // embedder, no filter — the tests build []coretype.Envelope from
 // synthetic int64 ItemIDs and call fuseRRF directly.
 //
-// SR-10.1: synthetic numeric ItemIDs used here are NOT corpus literals
-// (see the ticket's stale-check corrections). The literal ban covers
+// Synthetic numeric ItemIDs used here are NOT corpus literals.
+// The literal ban covers
 // corpus text / external IDs / channel names / query strings; pure-math
 // tables of int64 ranks and IDs are outside that ban and precedented
 // by other in-package unit tests.
@@ -37,7 +37,7 @@ func envF(id int64) coretype.Envelope {
 }
 
 // listF builds a ranked list from a sequence of synthetic ItemIDs. The
-// slice index + 1 is the 1-based rank per SR-5.1.
+// slice index + 1 is the 1-based rank.
 func listF(ids ...int64) []coretype.Envelope {
 	out := make([]coretype.Envelope, len(ids))
 	for i, id := range ids {
@@ -93,7 +93,7 @@ func scoreByID(envs []coretype.Envelope) map[int64]float64 {
 	return out
 }
 
-// TestFuseRRF_FormulaCorrectness pins the SR-5.1 RRF math. For each row,
+// TestFuseRRF_FormulaCorrectness pins the RRF math. For each row,
 // the expected score for a given ItemID is the sum of 1/(rrfK+rank)
 // contributions across the legs it appears in — computed by summing
 // rrfContrib(rank) rather than by hardcoding the value, so the rrfK
@@ -193,7 +193,7 @@ func TestFuseRRF_FormulaCorrectness(t *testing.T) {
 	}
 }
 
-// TestFuseRRF_OneLegEmpty is the SR-5.1 PM-required corner case: a
+// TestFuseRRF_OneLegEmpty is the required corner case: a
 // hybrid dispatch where one leg returns zero hits under the shared
 // filter must degrade to "the other leg's items, RRF-reweighted", with
 // no error. Both directions are pinned so an implementation that
@@ -250,7 +250,7 @@ func TestFuseRRF_OneLegEmpty(t *testing.T) {
 	})
 }
 
-// TestFuseRRF_TiebreakDeterminism pins the SR-5.1 determinism contract:
+// TestFuseRRF_TiebreakDeterminism pins the determinism contract:
 // items with byte-identical fused scores order by ascending ItemID, and
 // that order is stable across repeated invocations regardless of the
 // (Go map iteration order) internal accumulation order.
@@ -338,7 +338,7 @@ func TestFuseRRF_TiebreakFullEqualityCase(t *testing.T) {
 // TestFuseRRF_OutputContainment pins the contract that fusion never
 // introduces items outside its filtered inputs and never drops any
 // input ItemID: |output| == |set(a) ∪ set(b)|, and the two ID sets
-// match. This is what makes E10's cross-surface equivalence trivially
+// match. This is what makes cross-surface equivalence trivially
 // satisfiable — hybrid has no hidden sources.
 func TestFuseRRF_OutputContainment(t *testing.T) {
 	cases := []struct {

@@ -2,7 +2,7 @@
 
 package acceptance
 
-// Release-tier acceptance sweep (Epic E16 / t3.o7w.yr.qt.3y).
+// Release-tier acceptance sweep.
 //
 // One `recall serve` subprocess against the real TEI + llama-server
 // sidecars (proxied by testkit's TCPFaultProxy so failure-matrix
@@ -15,7 +15,7 @@ package acceptance
 // siblings.
 //
 // Failure-matrix subtests (files under failure_matrix/): the entry's
-// named FaultMode is injected BEFORE the entry runs, the SR-8 status
+// named FaultMode is injected BEFORE the entry runs, the status
 // triple is asserted across CLI / MCP, the entry runs (a
 // query-down mode short-circuits into a refusal-substring check via
 // entry.ExpectedQueryError; a query-up mode runs the normal expected
@@ -55,7 +55,7 @@ const releaseSuiteSetupTimeout = 60 * time.Minute
 // failure-matrix entries.
 const releaseFaultRecoveryTimeout = 20 * time.Second
 
-// TestReleaseSuite_AllQueryFiles is the load-bearing E16 gate. Sequential:
+// TestReleaseSuite_AllQueryFiles is the load-bearing gate. Sequential:
 // bring up the harness (with fault proxies), load-and-drain the full
 // corpus, discover every entry file, run each entry through the shared
 // runner with fault wrapping where applicable.

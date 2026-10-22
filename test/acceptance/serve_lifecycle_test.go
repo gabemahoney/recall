@@ -1,32 +1,31 @@
 package acceptance
 
-// End-to-end lifecycle tests for `recall serve` (SR-7.2, E10 Task 1
-// subtask ou; MCP-single-surface negative proof SR-6.2/SR-10.4,
-// subtask oz). Drives the real recall binary as a subprocess against
+// End-to-end lifecycle and MCP-only-surface tests for `recall serve`. Drives
+// the real recall binary as a subprocess against
 // a testkit-prepared state directory. The REST surface is removed
-// (idea b.256); serve binds only the MCP Streamable HTTP listener, so
+// by design; serve binds only the MCP Streamable HTTP listener, so
 // this file pins the MCP-only lifecycle: every scenario watches the
 // single MCP listener, never a REST surface.
 //
 // Scenarios:
 //
-//  1. Startup readiness — the MCP Streamable HTTP listener is
+// 1. Startup readiness — the MCP Streamable HTTP listener is
 //     reachable within a bounded readiness timeout. MCP readiness is
 //     proven by an HTTP-level probe the SDK handler itself answers,
 //     sent only once serve holds the port (startReadyServe), not a
 //     bare TCP dial.
-//  2. Graceful shutdown — SIGTERM yields exit 0 and the MCP HTTP
+// 2. Graceful shutdown — SIGTERM yields exit 0 and the MCP HTTP
 //     listener stops answering (dial refused, or a clean transport
 //     error). No listener is leaked.
-//  3. Forced exit — RECALL_SHUTDOWN_GRACE test seam compresses the
+// 3. Forced exit — RECALL_SHUTDOWN_GRACE test seam compresses the
 //     Phase 2 drain timer to a near-zero window so a single SIGTERM
 //     deterministically trips the timeout branch and forces a non-
-//     zero exit. PM-required coverage; asserted without a skip.
-//  4. Startup failure — pre-occupying the chosen MCP port makes the
+//     zero exit. Required coverage; asserted without a skip.
+// 4. Startup failure — pre-occupying the chosen MCP port makes the
 //     MCP server's bind fail, the coordinator aborts startup, the
 //     process exits non-zero, and the MCP HTTP port is not left
 //     accepting connections.
-//  5. No-REST-surface negative proof (SR-6.2/SR-10.4) — once serve is
+// 5. No-REST-surface negative proof — once serve is
 //     ready, the subprocess must own exactly ONE listening TCP socket,
 //     bound to loopback on the chosen --mcp-port, and must serve none
 //     of the retired REST routes. Listener count is proven by
@@ -98,13 +97,13 @@ const serveShutdownTimeout = 20 * time.Second
 // This delegates to testkit.EnsureRecallBinary rather than building its
 // own copy: both compile the identical ./cmd/recall main package, so the
 // old private sync.Once + `go build` here was a duplicate of the testkit
-// helper. Deduping also inherits the b.r1z leak fix: the binary now lives
+// helper. Deduping also inherits the leak fix: the binary now lives
 // in testkit's STABLE, reused build dir (StableBuildDir) instead of a
 // fresh os.MkdirTemp tree per test process. The old code minted a random
 // "recall-serve-lifecycle-" dir per invocation and never removed it, on
 // the false premise that "$TMPDIR is reaped by the OS" — untrue on the
 // shared VM this repo is developed on, where os.TempDir() lands on the
-// home filesystem with no reaper (b.r1z; 227 leaked dirs, 4.72 GB). A
+// home filesystem with no reaper (227 leaked dirs, 4.72 GB). A
 // single reused location is self-limiting at one directory.
 func requireRecallBin(t *testing.T) string {
 	t.Helper()
@@ -141,7 +140,7 @@ func prepareStateDir(t *testing.T) string {
 // items and write chunk rows into the shared search_fts while the test
 // reads. A chunk row committed between two reads changes BM25's
 // whole-index statistics, and with them the lexical score of the same
-// item (b.8f6). Here every queue is drained before serve starts, so serve
+// item. Here every queue is drained before serve starts, so serve
 // has nothing to write and every read sees one store state.
 func prepareSettledStateDir(t *testing.T) string {
 	t.Helper()
@@ -203,7 +202,7 @@ func requireNoServeWork(t *testing.T, s *store.Store) {
 
 // serveEnv is the base environment of every recall child this package
 // launches: testkit.HermeticRecallEnv over the test process's
-// environment, the one builder testkit's own launchers use too (b.u7o).
+// environment, the one builder testkit's own launchers use too.
 // It strips the recall backend selectors, the query-log and
 // invocation-log-cap overrides and the connectors' base-URL override;
 // pins both sidecar endpoints to testkit.ClosedSidecarEndpoint, the
@@ -287,7 +286,7 @@ func startServe(t *testing.T, ctx context.Context, stateDir string, extraEnv ...
 		return cmd.Process.Signal(syscall.SIGTERM)
 	}
 	// Die with the test process: a go test timeout exits without running
-	// any cleanup, which would otherwise orphan this serve (b.514).
+	// any cleanup, which would otherwise orphan this serve.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("start recall serve: %v", err)
@@ -399,7 +398,7 @@ func (b *safeBuffer) String() string {
 // only a transport-level failure (dial refused, no response) is "not
 // yet ready". Any answer counts only because the probe is sent while
 // serve holds the port, never before: another process that took the
-// port answers too (b.wi1). This mirrors testkit's waitServeReadiness.
+// port answers too. This mirrors testkit's waitServeReadiness.
 func waitForReadiness(cmd *exec.Cmd, mcpPort int, timeout time.Duration) error {
 	probeClient := &http.Client{Timeout: 200 * time.Millisecond}
 	mcpURL := mcpBaseURL(mcpPort)
@@ -470,7 +469,7 @@ func exitCode(err error) int {
 //
 // Serial: the freed port must stay unbound for the not-accepting check,
 // and in the band fallback the testkit/port_bands.go header describes the
-// kernel can hand it to a parallel test's :0 listener or outgoing
+// kernel can hand it to a parallel test's:0 listener or outgoing
 // connection.
 func TestServeLifecycle_Startup(t *testing.T) {
 	stateDir := prepareStateDir(t)
@@ -499,7 +498,7 @@ func TestServeLifecycle_Startup(t *testing.T) {
 //
 // Serial: the freed port must stay unbound for the not-accepting check,
 // and in the band fallback the testkit/port_bands.go header describes the
-// kernel can hand it to a parallel test's :0 listener or outgoing
+// kernel can hand it to a parallel test's:0 listener or outgoing
 // connection.
 func TestServeLifecycle_GracefulSIGTERM(t *testing.T) {
 	stateDir := prepareStateDir(t)
@@ -534,7 +533,7 @@ func TestServeLifecycle_GracefulSIGTERM(t *testing.T) {
 // SIGTERM deterministically hits the timeout branch and cobra
 // propagates a non-zero exit. No skip; no signal-delivery race.
 //
-// This scenario also carries the shutdown-with-in-flight-sessions PRD
+// This scenario also carries the shutdown-with-in-flight-sessions specification
 // criterion: the compressed grace window models the case where drain
 // cannot complete before the deadline, so the coordinator must force
 // the exit rather than block indefinitely. The "graceful shutdown
@@ -548,7 +547,7 @@ func TestServeLifecycle_GracefulSIGTERM(t *testing.T) {
 //
 // Serial: the freed port must stay unbound for the not-accepting check,
 // and in the band fallback the testkit/port_bands.go header describes the
-// kernel can hand it to a parallel test's :0 listener or outgoing
+// kernel can hand it to a parallel test's:0 listener or outgoing
 // connection.
 func TestServeLifecycle_ForcedExit(t *testing.T) {
 	stateDir := prepareStateDir(t)
@@ -606,15 +605,15 @@ func TestServeLifecycle_ForcedExit(t *testing.T) {
 //
 // Serial: the freed port must stay unbound for the not-accepting check,
 // and in the band fallback the testkit/port_bands.go header describes the
-// kernel can hand it to a parallel test's :0 listener or outgoing
+// kernel can hand it to a parallel test's:0 listener or outgoing
 // connection.
 func TestServeLifecycle_StartupFailure(t *testing.T) {
 	stateDir := prepareStateDir(t)
 
 	// Occupy an MCP port for the duration of the test so the
 	// subprocess's MCP bind is guaranteed to fail. The port comes from
-	// the serve band (testkit.PickServePort), not :0: once the blocker
-	// closes, the kernel hands it to no :0 listener or outgoing
+	// the serve band (testkit.PickServePort), not:0: once the blocker
+	// closes, the kernel hands it to no:0 listener or outgoing
 	// connection, and no picker in this process returns it again, so
 	// nothing else answers there at the not-accepting check.
 	mcpPort, err := testkit.PickServePort()
@@ -672,7 +671,7 @@ func TestServeLifecycle_StartupFailure(t *testing.T) {
 }
 
 // TestServeLifecycle_NoRESTSurface pins scenario 5: the MCP-single-
-// surface negative proof (SR-6.2/SR-10.4). After REST wiring removal
+// surface negative proof. After REST wiring removal
 // serve must bind exactly one HTTP listener — the MCP Streamable HTTP
 // surface on --mcp-port — and must serve none of the retired REST
 // routes. The proof has two independent halves:
@@ -693,11 +692,11 @@ func TestServeLifecycle_StartupFailure(t *testing.T) {
 //     a 4xx/5xx (no REST body), which passes.
 //
 // Sweep exemption: the "/v1/query", "/v1/annotate", "/v1/status"
-// literals below are the DESIGNATED SR-8.1 sweep exemption recorded in
-// epic t1.kjb.96's body — this test IS the guard proving those routes
+// literals below are exempt from the surface-name sweep because
+// this test IS the guard proving those routes
 // are dead, so they must not be "fixed" by the stale-reference sweep.
 //
-// The listener enumeration is Linux-specific (/proc/<pid>/fd and
+// The listener enumeration is Linux-specific (proc/<pid>/fd and
 // /proc/net/tcp*). The suite is already unix-only (syscall.SIGTERM),
 // so the helper stays local to this file rather than growing a
 // cross-platform testkit dependency.
@@ -829,7 +828,7 @@ func socketInodes(pid int) (map[uint64]struct{}, error) {
 // parseListenRows reads a /proc/net/tcp{,6} table and returns the
 // LISTEN-state (st == 0A) rows keyed by socket inode. Each value
 // records the decoded local port and whether the local address is
-// loopback (127.0.0.0/8 for v4, ::1 for v6). Non-LISTEN rows are
+// loopback (127.0.0.0/8 for v4,::1 for v6). Non-LISTEN rows are
 // filtered out here so callers never join against them.
 func parseListenRows(path string) (map[uint64]listenSocket, error) {
 	f, err := os.Open(path)
@@ -894,7 +893,7 @@ func parseHexAddrPort(tok string) (addrHex string, port int, err error) {
 // string half of local_address) is a loopback bind. IPv4 loopback
 // 127.0.0.1 is stored little-endian as "0100007F"; the whole 127.0.0.0/8
 // range shares the "7F" high byte in the last two hex chars. IPv6
-// loopback ::1 is "00000000000000000000000000000001".
+// loopback::1 is "00000000000000000000000000000001".
 func addrIsLoopback(addrHex string) bool {
 	switch len(addrHex) {
 	case 8: // IPv4: last octet (high byte, little-endian) is 127 == 0x7F

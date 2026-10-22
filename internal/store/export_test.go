@@ -128,7 +128,7 @@ func AbandonTopicLease(ctx context.Context, x *TopicTx, ownerID, stageID int64) 
 	return abandonTopicLease(ctx, x.t, ownerID, stageID)
 }
 
-// StageTopicForAdd stands in for the staged add flow of a later Epic: in one
+// StageTopicForAdd stands in for the staged add flow: in one
 // unspaced transaction it creates a staged Topic with key's key row and
 // records it on lease's stage (topic_stages.topic_id), as an add stage that
 // has staged its Topic would stand. It returns the Topic's internal number.

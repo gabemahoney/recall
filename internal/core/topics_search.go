@@ -1,13 +1,12 @@
 package core
 
-// The Topic search operation (SR-1.2, SR-1.4, SR-4.4, SR-5.1, SR-5.9, SR-6.1,
-// SR-6.5, SR-7.1 to SR-7.3, SR-9.1 to SR-9.5, SR-11.1, SR-14.1). Design:
+// The Topic search operation. Design:
 // docs/architecture/topics.md.
 //
 // # What it does today
 //
 // Lexical search over the acting owner's Topic values, within one Topic
-// (`key`) or across all of the owner's live Topics, in SR-6.5's order: score
+// (`key`) or across all of the owner's live Topics, in the order: score
 // descending, then the folded display key, then the position. Every word of
 // `text` must match the value or its Topic's keys (store.ReadTopicLexical,
 // the all-words form), so a Topic's keys act as part of each of its values.
@@ -78,7 +77,7 @@ import (
 	"github.com/gabemahoney/recall/internal/topickey"
 )
 
-// The Topic search modes (SR-6.1), exported for the bindings and tests, and
+// The Topic search modes, exported for the bindings and tests, and
 // the mode used when none is supplied.
 const (
 	TopicSearchModeLexical  = "lexical"
@@ -113,7 +112,7 @@ func topicSearchTextUsable(mode, text string) bool {
 		(!topicSearchUsesEmbedding(mode) || len(text) <= TopicEmbeddingBound)
 }
 
-// TopicSearchRequest is the search operation's request (SR-5.1): the common
+// TopicSearchRequest is the search operation's request: the common
 // parameters (`owner`, `intent`), the paging parameters and the search's own,
 // each presence-tracked (an empty string counts as supplied).
 type TopicSearchRequest struct {
@@ -134,7 +133,7 @@ type TopicSearchRequest struct {
 }
 
 // TopicSearchRow is one result of a search page. No row carries a position,
-// timestamp or internal ID (SR-5.9).
+// timestamp or internal ID.
 type TopicSearchRow struct {
 	Value string  `json:"value"`
 	Score float64 `json:"score"`
@@ -143,7 +142,7 @@ type TopicSearchRow struct {
 	DisplayKey string `json:"display_key,omitempty"`
 }
 
-// TopicSearchResult is the search page (SR-5.9), its field order the JSON
+// TopicSearchResult is the search page, its field order the JSON
 // order. Found is present only within one Topic (a key, or a cursor that
 // follows one); a Topic that does not exist gives Found false, no results,
 // both flags false and no cursor. Results is never nil; Cursor is absent on

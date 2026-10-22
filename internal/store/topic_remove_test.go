@@ -1,7 +1,6 @@
 package store_test
 
-// Scope: the Topic remove and delete visible commits (Epic 8 Task 15;
-// SR-2.5, SR-3.3, SR-5.4, SR-5.5, SR-8.1, SR-8.2, Resolutions 42, 52 and 61)
+// Scope: the Topic remove and delete visible commits
 // in topic_remove.go, topic_purge.go and topic_embedstate.go.
 //
 // Covered: the remove's rows deleted inline at exactly the row budget and
@@ -21,7 +20,7 @@ package store_test
 // violation of a recorded transaction.
 //
 // Not here: results and tiers (internal/core), waiting on a held lease
-// (core's topics_staging_test.go), vectors (none exists before Epic 15a).
+// (core's topics_staging_test.go), vectors (none exists in these fixtures).
 // Helpers are trm-prefixed.
 
 import (
@@ -457,7 +456,7 @@ func TestTopicRemove_LastValueDeletesTheTopic(t *testing.T) {
 // TestTopicRemove_LastValueRemoveOverTheInlineReadLeavesTheRowsToCleanUp: the
 // by-bytes lookups of a remove of all of a Topic's 501 to 1,000 live values
 // stay within the read bound, but the inline deletion's read of the stored
-// values would pass it (SR-8.1, SR-5.4), so the remove never asks for
+// values would pass it, so the remove never asks for
 // staging: it commits one visible commit that records the Topic deleted and
 // leaves every row to clean-up. The rows are still stored yet invisible to
 // every read, usage is freed exactly and the recorded reads stay within the bound.

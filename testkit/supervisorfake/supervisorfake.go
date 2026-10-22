@@ -1,6 +1,6 @@
 // Package supervisorfake is the protocol shared by the supervisor's fake
 // child (the fakechild main package below this directory) and the testkit
-// supervisor harness that builds, drives and inspects it (SR-18.4).
+// supervisor harness that builds, drives and inspects it.
 //
 // The fake stands in for every process `recall supervise run` launches in
 // a test build, in one of three roles taken from its argv (RoleOf):

@@ -1,6 +1,6 @@
 package core
 
-// Request accounting (SR-5.2) and the rate-limited mark (SR-4.3) of a
+// Request accounting and the rate-limited mark of a
 // connector instance. The cycle runner records the counts a connector
 // took (ingest.RequestCounter) through RecordRequestCounts, at least
 // once per cycle and when its loop stops; the counts are per instance,
@@ -64,7 +64,7 @@ func (ci *ConnectorInstance) RequestCounts(ctx context.Context) ([]RequestCountS
 }
 
 // MarkRateLimited records, at once, that the instance is being rate
-// limited (SR-4.3): the health's rate-limited flag is set, and a state of
+// limited: the health's rate-limited flag is set, and a state of
 // ok (or no recorded health) becomes rate_limited with limit's health
 // detail. Any other state is kept with its detail: an error state, and
 // backfilling, rank above rate_limited (the flag still shows the limit).

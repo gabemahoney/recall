@@ -1,14 +1,14 @@
 package testkit
 
-// Chunker-heuristic and chunker-worker test fixtures (SR-10.1 constant
-// surface). Everything the E7 test subtasks type as an author/scope/
+// Chunker-heuristic and chunker-worker test fixtures (constant
+// surface). Everything the test subtasks type as an author/scope/
 // source/text/thread-marker value routes through a constant here so
 // the lint rule stays honest and so a future edit lands in one place.
 //
 // This file is APPEND-ONLY relative to constants.go — the chunker
 // fixtures do not repurpose any existing constant. Placing them in
 // their own file keeps a teammate's concurrent edit of constants.go
-// merge-clean (t3.o7w.23.x2 coordination rule).
+// merge-clean (coordination rule).
 
 import (
 	"context"
@@ -36,7 +36,7 @@ import (
 // heuristic and worker tests use to prove per-source isolation.
 // ChunkFixtureSource is the default; ChunkFixtureSourceAlt is the
 // second source used to construct an adjacent-in-time pair that must
-// never share a chunk row (SR-3.1 per-source isolation).
+// never share a chunk row (per-source isolation).
 const (
 	ChunkFixtureSource    = "chunker-fixture-source"
 	ChunkFixtureSourceAlt = "chunker-fixture-source-alt"
@@ -269,12 +269,12 @@ func chunkConnectorMetadata(s ChunkMsgSpec) string {
 }
 
 // -----------------------------------------------------------------------
-// Recording tier-2 boundary Resolver (E8).
+// Recording tier-2 boundary Resolver.
 //
 // The chunker-side tests assert that unresolved decisions REACH the
-// tier-2 seam (t3.o7w.23.x2.9m acceptance: "unresolved spans carry the
+// tier-2 seam (acceptance: "unresolved spans carry the
 // tier-2-deferred marker and are asserted PRESENT on the seam's
-// inputs — not merely absent from chunk output"). Under E8 the seam
+// inputs — not merely absent from chunk output"). Under the seam
 // is a decision-returning Resolver, not a fire-and-forget handler; the
 // recorder captures inputs and returns a caller-supplied verdict slice
 // so the same recorder can drive both the "was the seam invoked?"
@@ -282,9 +282,9 @@ func chunkConnectorMetadata(s ChunkMsgSpec) string {
 // assertion in one type. The Reply field's semantics:
 //
 //   - nil (zero value) → return all-split verdicts, exactly matching
-//     the E7 drop-the-boundary semantics so pre-existing tests that
+//     the drop-the-boundary semantics so pre-existing tests that
 //     merely assert seam invocation see the same chunk output they
-//     saw before wiring E8.
+//     saw before wiring .
 //   - non-nil          → return Reply verbatim, so a test can pin the
 //     verdict per boundary and assert on the resulting merges.
 //
@@ -304,7 +304,7 @@ type RecordingResolver struct {
 
 	// Reply, if set, is returned verbatim on every Resolve call. It
 	// must be at least as long as the boundary slice passed in.
-	// Nil means "return all-split" (E7-equivalent no-merge behaviour).
+	// Nil means "return all-split" (equivalent no-merge behaviour).
 	Reply []worker.BoundaryVerdict
 }
 

@@ -1,6 +1,6 @@
 package testkit
 
-// Tests: testkit query-runner mechanics (t3.o7w.co.f3.5k).
+// Tests: testkit query-runner mechanics.
 //
 // This file exercises RunEntry / RunAll on SYNTHETIC in-memory
 // QueryEntry values so failure paths are driven by deliberately-wrong
@@ -18,12 +18,12 @@ package testkit
 //   - Envelopes / GotIDs / GotExternalIDs are populated 1:1 with the
 //     core result so callers can layer stronger assertions.
 //   - RunAll surfaces every entry's result in input order.
-//   - RunEntriesInCategory is the "load + run" convenience the E16
+//   - RunEntriesInCategory is the "load + run" convenience the
 //     gate will wrap; a smoke check here catches a wiring regression
 //     without duplicating the acceptance suite.
 //
 // The dynamic acceptance test that runs EVERY shipped lexical entry
-// lives at test/acceptance/queries_lexical_test.go per SR-10.3.
+// lives at test/acceptance/queries_lexical_test.go.
 // testkit/lexical_fixtures_test.go already smoke-runs the lexical
 // entries in-package; the top-level acceptance suite is the release
 // gate form.
@@ -151,7 +151,7 @@ func TestRunEntry_EmptyPassesOnEmptyResult(t *testing.T) {
 	h := Load(t)
 	// Filter that guarantees zero results without corrupting the corpus:
 	// scope=sec-triage-ring intersected with a Pairs predicate whose key
-	// no corpus item carries (unknown key → empty result per SR-1.6).
+	// no corpus item carries (unknown key → empty result).
 	entry := QueryEntry{
 		File: "synthetic/mechanics.jsonl", Line: 1, Category: "synthetic",
 		Name: "sec-empty-pass",
@@ -323,7 +323,7 @@ func TestRunAll_ReportsAllEntriesInInputOrder(t *testing.T) {
 }
 
 // -----------------------------------------------------------------------
-// Semantic runner preconditions (E3).
+// Semantic runner preconditions.
 // -----------------------------------------------------------------------
 
 // TestRunEntry_SemanticNoEmbedderFailsClearly asserts the runner
@@ -426,7 +426,7 @@ func TestRunEntry_SemanticPassesWhenDrained(t *testing.T) {
 }
 
 // -----------------------------------------------------------------------
-// E9 setup_annotations runner coverage.
+// setup_annotations runner coverage.
 //
 // The runner threads each setup step through core.Annotate (the same
 // entry point cmd/recall uses) BEFORE executing the query, and surfaces
@@ -596,7 +596,7 @@ func TestRunEntry_SetupAnnotationsRunBeforeQuery(t *testing.T) {
 }
 
 // TestRunEntriesInCategory_Recency drives the three shipped recency
-// entries end-to-end on the fake-embedder tier. This is the SR-10.4
+// entries end-to-end on the fake-embedder tier. This is the
 // acceptance pin: all shipped recency/*.jsonl entries load and pass
 // through the runner with no manual inspection.
 func TestRunEntriesInCategory_Recency(t *testing.T) {
@@ -623,7 +623,7 @@ func TestRunEntriesInCategory_WiresLoadAndRun(t *testing.T) {
 	// This is a smoke check that the convenience entry point loads the
 	// requested category and executes it end-to-end. The dynamic
 	// enumeration + full-suite pass assertion lives in the top-level
-	// acceptance test (SR-10.3); here we only guard the wiring.
+	// acceptance test; here we only guard the wiring.
 	h := Load(t)
 	results := RunEntriesInCategory(context.Background(), t, h, "lexical")
 	if len(results) == 0 {
@@ -637,7 +637,7 @@ func TestRunEntriesInCategory_WiresLoadAndRun(t *testing.T) {
 	}
 }
 
-// b.kvm: the runner uses single-shot core.Query, so k=3 must deliver the
+// The runner uses single-shot core.Query, so k=3 must deliver the
 // standup chunk and both singletons even when constituent hits crowd the
 // first three item ranks. This is also the query path score-probe uses.
 func TestRunEntry_ChunkFoldingDoesNotSpendResultSlots(t *testing.T) {

@@ -1,9 +1,9 @@
 package main
 
-// Serve's ordered runtime teardown (runtimeTeardown in serve.go, b.6d6).
+// Serve's ordered runtime teardown (runtimeTeardown in serve.go).
 // Scope: run cancels the run context, waits for every tracked writer (a
 // goroutine outside the runtime that writes into the store: today the
-// upgrade engine; the legacy Slack tail was one until b.u26 removed it)
+// upgrade engine; the legacy Slack tail was one until its removal)
 // until its bound is done, and only then closes the runtime, once. The
 // cases track a second writer, otherWriterName, so the order and naming
 // rules for several writers stay pinned. Pinned here:
@@ -163,7 +163,7 @@ func startTeardownWriter(runCtx context.Context, w teardownWriter, store *teardo
 	return stopped
 }
 
-// TestRuntimeTeardownClosesStoreOnlyAfterWritersStop pins b.6d6: run
+// TestRuntimeTeardownClosesStoreOnlyAfterWritersStop pins run
 // cancels the run context, waits for the tracked writers within its bound,
 // and only then closes the runtime, exactly once, passing Close's error
 // through. Before the fix serve closed the runtime right after the cancel

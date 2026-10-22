@@ -6,7 +6,7 @@ import "fmt"
 // `df -h` reports in, so the numbers an operator compares agree.
 const GB uint64 = 1 << 30
 
-// The SR-16.5 pre-flight terms, counted with the test database (SR-20).
+// The pre-flight terms, counted with the test database.
 const (
 	// FloorBytes is the free-space floor (Requirement B in
 	// docs/architecture/engineering-best-practices.md).

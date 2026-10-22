@@ -1,7 +1,7 @@
 package main
 
 // The `recall topic alias-add` and `recall topic alias-remove` bindings
-// (SR-5.1, SR-4.5, SR-7.1, SR-14.2), driven in-process through Execute under
+// driven in-process through Execute under
 // isolate() over one prepared enforced deployment, copied per case (the
 // topic_test.go fixtures). A Topic is created by a real `topic add` before
 // each call, and alias remove's keys are given by a real alias add; keys and
@@ -171,7 +171,7 @@ func TestTopicAlias_InputForms(t *testing.T) {
 	}
 }
 
-// TestTopicAlias_InputFileContents: the splitting rule (SR-5.1) over the
+// TestTopicAlias_InputFileContents: the splitting rule over the
 // shared input-file contents, from a file and from standard input. A content
 // with an empty item or no item gets core's text (an empty item at its
 // 0-based position by the key rules); any other content gives each item its
@@ -262,7 +262,7 @@ func TestTopicAlias_PerCallLimitFromInput(t *testing.T) {
 
 // TestTopicAlias_StreamsLargeInput: an input many times the limit is counted
 // to its true total in alias mode while the binding's allocations stay a small
-// multiple of the limit, not of the input (SR-4.5): the reader is a generator,
+// multiple of the limit, not of the input: the reader is a generator,
 // so no test buffer holds the input either, and every item is a valid key.
 func TestTopicAlias_StreamsLargeInput(t *testing.T) {
 	stream := testkit.TopicAddLargeStream()
@@ -559,7 +559,7 @@ func TestTopicAlias_RendersTableAndJSON(t *testing.T) {
 
 // TestTopicAlias_HelpAndUnknownSubcommand: each alias command's long help is
 // core's description and names its flags; the group's help lists the commands;
-// the unknown-subcommand text names every subcommand in SR-7.4's order.
+// the unknown-subcommand text names every subcommand in the contract’s order.
 func TestTopicAlias_HelpAndUnknownSubcommand(t *testing.T) {
 	w := topicSecretsTT(t)
 	dir := t.TempDir()

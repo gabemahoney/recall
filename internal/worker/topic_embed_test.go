@@ -1,10 +1,10 @@
 package worker_test
 
 // Scope: the Topic model reconciliation's routing decisions and error
-// propagation and complete model-switch state (SR-11.1, SR-10.1).
+// propagation and complete model-switch state.
 // Also covers the Topic producer: bounds, split outcomes, availability,
-// retries, key-change coalescing and races, lifecycle and the shared gate
-// (SR-10.1/4/5/6/7/8).
+// retries, key-change coalescing and races, lifecycle and the shared gate.
+// Covers each embedding outcome.
 
 import (
 	"bytes"
@@ -108,7 +108,7 @@ func TestTopicModel_ReconciliationDecisions(t *testing.T) {
 	}
 }
 
-// SR-11.1/11.2/11.3/11.6: the complete transition matrix. Production
+// Upgrade phases: the complete transition matrix. Production
 // transitions build each starting state; only pass progress and a former
 // model already purged from the list use the whole-record seed.
 func TestTopicModel_ModelSwitchPaths(t *testing.T) {
@@ -1470,7 +1470,7 @@ func TestTopicEmbedBacklog_SplitAndTopicPriority(t *testing.T) {
 	}
 }
 
-// b.afv: completion evidence must describe old values actually re-embedded
+// completion evidence must describe old values actually re-embedded
 // while new foreground values arrive, rather than a drain after arrivals stop.
 func TestTopicEmbedBacklog_CompletesAndEndsPhaseWithForegroundArrivals(t *testing.T) {
 	w := tweNew(t)

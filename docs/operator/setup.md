@@ -74,7 +74,7 @@ and that the Slack instance's state is not `auth`, never the content.
 
 **Operator-only.** Run the [budget measurement](#the-budget-measurement) of
 a Slack connector instance's per-method request counts once its backfill
-has completed, and record the counts in the ticket or the rollout notes,
+has completed, and record the counts in the rollout notes,
 never in the repo. It reads the counts as admin, which needs the admin
 secret, which agents never read.
 
@@ -82,15 +82,15 @@ secret, which agents never read.
 
 **Operator-only.** Run the [secrets-exposure check](#secrets-exposure-check)
 against the live secrets file and record its per-location counts in the
-ticket or the rollout notes, never in the repo. Agents never run it against
+rollout notes, never in the repo. Agents never run it against
 the live file.
 
 ### Running the admin status check
 
 **Operator-only.** Run the
 [admin status check](#admin-status-check) of fetched versus stored counts
-after a connector's backfill, and record what it shows in the ticket or the
-rollout notes, never in the repo. It needs the admin secret, which agents
+after a connector's backfill, and record what it shows in the rollout notes,
+never in the repo. It needs the admin secret, which agents
 never read.
 
 ### Approving a per-bot MCP entry
@@ -716,7 +716,7 @@ port (default `8080`).
 
    `Avail` should be at least `8.0G`. Free space below the floor is reported
    to the deployment's owner and stops nothing: recall keeps running and
-   ingesting. Record the reading in the rollout notes or the ticket, never in
+   ingesting. Record the reading in the rollout notes, never in
    a tracked file.
 
 #### MCP attach check
@@ -1214,7 +1214,7 @@ root holds the database (`recall.db`), [`model_config.yaml`](#2-model_configyaml
 the optional [`topics.yaml`](#3g-topicsyaml) and, when connector instances are
 configured, [`connectors.yaml`](#3a-connectorsyaml-and-the-jsonl-format).
 
-### Backup rule (SR-1.1)
+### Backup rule
 
 Stop `recall serve` before copying the state directory. A raw file copy of a
 running WAL database is not a supported backup path. The database file is
@@ -1736,8 +1736,9 @@ the window shows within the rescan period plus one `cycle_interval`, about
 
 D (`thread_reread_window`) is the per-cycle thread re-read window: each cycle
 picks up new replies in threads whose parent lies inside the newest D. D is
-never longer than the horizon and equals it by default. Under the Q32
-fallback, D is shorter than the horizon, and a reply to a thread older than D
+never longer than the horizon and equals it by default. Under the
+[older band fallback](../architecture/ingester.md#older-band-fallback), D
+is shorter than the horizon, and a reply to a thread older than D
 is findable within the rescan period plus one cycle, about 17 minutes at the
 defaults. Every thread inside the horizon is still followed
 ([How D is set](#how-d-is-set)).
@@ -2076,7 +2077,7 @@ state directory is not `serve.state_dir`.
   `; nothing searched`, exit 1, nothing searched. Fix the file
   ([Secrets file states](#secrets-file-states)).
 
-Record the counts in the ticket or the rollout notes, never in the repo.
+Record the counts in the rollout notes, never in the repo.
 Agents never run the check against the live secrets file.
 
 ---
@@ -2752,7 +2753,7 @@ counts show that the per-cycle re-read does not fit the budget.
    counts hold only requests made with the new D.
 
 recall never changes D, the horizon or the budget on its own. Record the
-counts that led to a D in the ticket or the rollout notes, never in the
+counts that led to a D in the rollout notes, never in the
 repo.
 
 ### Rate limits
@@ -2861,7 +2862,7 @@ least 60 minutes, then read the request counts as admin. For each method,
 compare `last_60_minutes` with its steady-state limit and `busiest_minute`
 with its floor ([Rate limits](#rate-limits)). A 60-minute window that
 contains a full poster refresh is part of steady state. Record the counts
-and the comparison in the ticket or the rollout notes, never in the repo.
+and the comparison in the rollout notes, never in the repo.
 When the per-cycle thread re-read does not fit, lower D
 ([How D is set](#how-d-is-set)).
 
@@ -3756,7 +3757,7 @@ filesystem past 70% used (used space plus the step's size, as a share of
 the size `df -h` reports), the disk watchdog's alert level, tell the
 deployment's owner first.
 
-Record each reading in the rollout notes or the ticket, never in a tracked
+Record each reading in the rollout notes, never in a tracked
 file.
 
 ### Footprint and peak
@@ -3824,7 +3825,7 @@ ls -RA "$repo/snapshots"
 
 The first command prints `40`. The second lists every file, dotfiles such
 as `.gitattributes` included, under one directory named after the commit;
-record that commit in the rollout notes or the ticket. If a download was
+record that commit in the rollout notes. If a download was
 interrupted before `refs/main` was written, remove the partial model by its
 exact path and run the step again:
 
@@ -4202,7 +4203,7 @@ and restart the supervisor.
 
 The GPU proof shows that the embedder serves from the GPU device the
 supervisor picked. Record all three checks as evidence in the rollout notes
-or the ticket (device UUIDs and readings never go into a tracked file). All
+(device UUIDs and readings never go into a tracked file). All
 three must pass. A chunker in a GPU mode has its own
 [chunker GPU proof](#chunker-gpu-proof).
 
@@ -4548,7 +4549,7 @@ verdict: pending: disk
 pending: disk: free <X.XX> GB (<bytes>) on <dir>; required 9.81 GB (<bytes>) = floor 8.00 GB + projected database 0.50 GB + log cap 0.10 GB + test database 1.21 GB
 ```
 
-Record the run as pending in the ticket, with that line, and tell the
+Record the run as pending in the rollout notes, with that line, and tell the
 deployment's owner. Run it again once the space is there.
 
 ### Run
@@ -4632,7 +4633,7 @@ rm -- <dir outside the checkout>/drainrun
 ### Reading and recording the summary
 
 At the end the driver prints a `key: value` summary on stdout. It writes no
-results file. Paste the whole summary into the ticket or the rollout notes.
+results file. Paste the whole summary into the rollout notes.
 Live results (timings, counts, free space, paths) never go into a tracked
 file.
 
@@ -4918,7 +4919,7 @@ for rejected invocations (documented under the evidence contract further down):
 - `query_log` — one row per executed message query, fresh message refusal or
   logged Topic call: `id`, `request_id`,
   `timestamp`, `surface` (`cli`, `rest`, `mcp`, or `direct`; `rest` appears only
-  on historical rows recorded before the REST surface was removed — idea b.256),
+  on historical rows recorded before the REST surface was removed),
   the query `text`,
   the `intent` (the caller's natural-language question; SQL NULL when absent),
   `mode`, `filters_json`, `k`, `half_life_days`, `refused` / `refusal_reason`,

@@ -1,6 +1,6 @@
 package serve
 
-// Connector scheduler (SR-4.2 serve wiring): serve runs the generic
+// Connector scheduler (serve wiring): serve runs the generic
 // cycle loop (internal/connector) for every enabled connector instance
 // of the configuration it loaded at start (Runtime.Deployment).
 //
@@ -12,17 +12,17 @@ package serve
 //     deployment's effective membership_max_age, as its
 //     connector.Settings. Disabled instances never run. connector.RunAll
 //     is not used: it recovers no panic.
-//   - Isolation: each goroutine recovers its own panic (b.f74), logs it
+//   - Isolation: each goroutine recovers its own panic, logs it
 //     with a stack, waits one cycle_interval (or until the scheduler
 //     stops), then rebuilds the instance's connector and runner and
 //     restarts its loop. A runner that cannot be built, or whose loop
 //     returns an error, is logged and retried the same way. One
 //     instance's failure or panic never reaches another.
-//   - Health: the runner records each instance's durable health
-//     (Epic 9); the scheduler writes none. Its store-write failures are
+//   - Health: the runner records each instance's durable health;
+//     the scheduler writes none. Its store-write failures are
 //     logged through the runner's log (connector.WithLog).
 //   - Gate: messages are emitted through the runtime's canonical
-//     core.IngestSink, so the SR-4.4 ingest gate applies. The scheduler
+//     core.IngestSink, so the ingest gate applies. The scheduler
 //     starts only once that gate is bound (Runtime.SetSinkAvailability),
 //     on the normal and the upgrade startup paths alike.
 //   - Stop: the scheduler is a runtime worker. Runtime.Close stops it

@@ -1,6 +1,6 @@
 package worker_test
 
-// Scope: the Topic clean-up worker (Epic 8 Task 3; SR-8.3, SR-8.4 part) in
+// Scope: the Topic clean-up worker in
 // topic_cleanup.go: the loop that finds and runs clean-up batches one at a
 // time, its two holds, the expired-lease sweep's schedule, the handling of
 // failures and Stop, including vector-space deletion, compaction and idle discovery.

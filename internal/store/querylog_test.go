@@ -1,7 +1,6 @@
 package store
 
-// Behavioural tests for the typed query-log write API (SR-1.1, SR-3.2–
-// SR-3.5) in querylog.go: InsertQueryLog and AppendQueryResults. This
+// Behavioural tests for the typed query-log write API in querylog.go: InsertQueryLog and AppendQueryResults. This
 // file asserts the OBSERVABLE behaviour of those two methods — insert
 // atomicity, the zero-result-row refusal shape, UNIQUE request_id
 // surfacing, absolute continuation-append semantics (counts set not
@@ -9,10 +8,9 @@ package store
 // round-trip column fidelity including preserved SQL NULLs.
 //
 // It deliberately does NOT re-assert schema/migration shape (table
-// presence, column sets, constraints, indexes) — those are Task 1's
-// scope in schema_test.go. Verification reads use raw SQL through
-// s.DB() (annotations_test.go precedent); shared helpers (openStoreB,
-// makeItemB) come from schema_test.go in this same package.
+// presence, column sets, constraints, indexes) — those are covered in schema_test.go. Verification reads use raw SQL through
+// s.DB() (annotations_test.go precedent); shared helpers (openSchemaStore,
+// makeSchemaItem) come from schema_test.go in this same package.
 
 import (
 	"context"
@@ -87,7 +85,7 @@ func countQueryLog(t *testing.T, s *Store) int {
 // insert lands the query_log row and every one of its query_results
 // rows together, with ranks/scores as supplied.
 func TestInsertQueryLog_AtomicSuccess(t *testing.T) {
-	s := openStoreB(t)
+	s := openSchemaStore(t)
 	ctx := context.Background()
 
 	rec := baseQueryLogRecord("req-ok-1")
@@ -133,9 +131,9 @@ func TestInsertQueryLog_AtomicSuccess(t *testing.T) {
 // the query_log row inserts but before commit (the query_results insert
 // fails because the table has been dropped). The whole transaction must
 // roll back: no query_log row and no query_results rows survive
-// (SR-3.5, no half-written record).
+// (no half-written record).
 func TestInsertQueryLog_MidTxFailureLeavesNothing(t *testing.T) {
-	s := openStoreB(t)
+	s := openSchemaStore(t)
 	ctx := context.Background()
 
 	// Drop query_results so the log row inserts but the result insert
@@ -156,12 +154,12 @@ func TestInsertQueryLog_MidTxFailureLeavesNothing(t *testing.T) {
 	}
 }
 
-// TestInsertQueryLog_ZeroResultRefusalShape covers the PM-required
-// refusal row shape (SR-3.2): a refused fresh query inserts one
+// TestInsertQueryLog_ZeroResultRefusalShape covers the required
+// refusal row shape: a refused fresh query inserts one
 // query_log row with refused=1 and refusal_reason set, and NO
 // query_results rows.
 func TestInsertQueryLog_ZeroResultRefusalShape(t *testing.T) {
-	s := openStoreB(t)
+	s := openSchemaStore(t)
 	ctx := context.Background()
 
 	rec := baseQueryLogRecord("req-refused-1")
@@ -193,11 +191,11 @@ func TestInsertQueryLog_ZeroResultRefusalShape(t *testing.T) {
 	}
 }
 
-// TestInsertQueryLog_DuplicateRequestID covers SR-3.4: a second insert
+// TestInsertQueryLog_DuplicateRequestID covers a second insert
 // reusing an existing request_id surfaces the UNIQUE constraint
 // violation as an error (nothing swallowed).
 func TestInsertQueryLog_DuplicateRequestID(t *testing.T) {
-	s := openStoreB(t)
+	s := openSchemaStore(t)
 	ctx := context.Background()
 
 	rec := baseQueryLogRecord("req-dup-1")
@@ -222,12 +220,12 @@ func TestInsertQueryLog_DuplicateRequestID(t *testing.T) {
 	}
 }
 
-// TestInsertQueryLog_RoundTripFidelity covers SR-1.1 column fidelity:
+// TestInsertQueryLog_RoundTripFidelity covers column fidelity:
 // every column written through the typed API reads back with the same
 // value, including a NULL intent and NULL refusal_reason preserved as
 // SQL NULL (not coerced to empty string).
 func TestInsertQueryLog_RoundTripFidelity(t *testing.T) {
-	s := openStoreB(t)
+	s := openSchemaStore(t)
 	ctx := context.Background()
 
 	rec := baseQueryLogRecord("req-fidelity-1")
@@ -300,13 +298,13 @@ func TestInsertQueryLog_RoundTripFidelity(t *testing.T) {
 	}
 }
 
-// TestAppendQueryResults_ContinuationAbsolute covers SR-3.3: a
+// TestAppendQueryResults_ContinuationAbsolute covers a
 // continuation append lands rows under the originating query_log row
 // with caller-supplied ranks, sets result_count/has_more to the
 // supplied ABSOLUTE values (not incremented), and never touches
 // latency_ms.
 func TestAppendQueryResults_ContinuationAbsolute(t *testing.T) {
-	s := openStoreB(t)
+	s := openSchemaStore(t)
 	ctx := context.Background()
 
 	// Fresh page: 2 rows, result_count=2, has_more=true, latency 42.
@@ -365,11 +363,11 @@ func TestAppendQueryResults_ContinuationAbsolute(t *testing.T) {
 }
 
 // TestAppendQueryResults_ReplayNotInflated covers the replay case
-// (SR-3.3 absolute semantics): appending the same continuation twice
+// (absolute semantics): appending the same continuation twice
 // with the same absolute count leaves duplicate rank rows but does NOT
 // inflate result_count — the count is set, never accumulated.
 func TestAppendQueryResults_ReplayNotInflated(t *testing.T) {
-	s := openStoreB(t)
+	s := openSchemaStore(t)
 	ctx := context.Background()
 
 	rec := baseQueryLogRecord("req-replay-1")
@@ -403,12 +401,12 @@ func TestAppendQueryResults_ReplayNotInflated(t *testing.T) {
 	}
 }
 
-// TestAppendQueryResults_NotFoundLeavesDBUnmodified covers SR-1.2/
-// SR-3.4: an append against a missing request_id returns
+// TestAppendQueryResults_NotFoundLeavesDBUnmodified checks that
+// an append against a missing request_id returns
 // errors.Is(err, ErrNotFound) and writes nothing — no query_results
 // rows, and a co-resident originating row is left untouched.
 func TestAppendQueryResults_NotFoundLeavesDBUnmodified(t *testing.T) {
-	s := openStoreB(t)
+	s := openSchemaStore(t)
 	ctx := context.Background()
 
 	// A real, unrelated originating row whose columns must not change.
@@ -455,9 +453,9 @@ func TestAppendQueryResults_NotFoundLeavesDBUnmodified(t *testing.T) {
 // TestAppendQueryResults_IOFailureNotNotFound covers the not-found vs.
 // I/O distinction: a genuine driver failure (here, the query_results
 // table dropped so the append's insert fails) must NOT be classified as
-// ErrNotFound — the two cases stay distinguishable (SR-3.4).
+// ErrNotFound — the two cases stay distinguishable.
 func TestAppendQueryResults_IOFailureNotNotFound(t *testing.T) {
-	s := openStoreB(t)
+	s := openSchemaStore(t)
 	ctx := context.Background()
 
 	// A real originating row so the request_id LOOKUP succeeds; the

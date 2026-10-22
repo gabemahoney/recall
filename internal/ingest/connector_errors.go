@@ -8,7 +8,7 @@ import (
 	"time"
 )
 
-// ErrorClass is the closed set of connector failure classes (SR-4.3).
+// ErrorClass is the closed set of connector failure classes.
 // The set is exactly the six constants below; ErrorClasses lists them.
 // Health, ingest state and membership snapshots store these strings.
 type ErrorClass string

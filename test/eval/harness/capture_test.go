@@ -1,7 +1,6 @@
 package harness
 
-// Table-driven tests for the argv-to-Plan capture parser (SR-13.3/
-// SR-13.5). Every positive-case scope/author value comes from the SAME
+// Table-driven tests for the argv-to-Plan capture parser. Every positive-case scope/author value comes from the SAME
 // entry of the loaded corpus manifest, so ID and name cannot drift and
 // no Slack literals appear in this file. All tests are hermetic — no
 // binary build, no network, no subprocess — and cover the two
@@ -57,7 +56,7 @@ func TestCaptureFullFlagMapping(t *testing.T) {
 	}
 }
 
-// TestCaptureFourFlagsNowMapped — b.uez regression guard. The four
+// TestCaptureFourFlagsNowMapped — regression guard. The four
 // flags --filter, --source, --max-total, --cursor were once "unmapped
 // by design": any invocation carrying one classified CaptureUnmappedFlag
 // and was auto-F'd. They are real, registered `recall query` flags, so
@@ -234,7 +233,7 @@ func TestCaptureJSONStripped(t *testing.T) {
 	}
 }
 
-// TestCaptureJSONValueRejected — `--json=X` is a parse error (SR-4.4).
+// TestCaptureJSONValueRejected — `--json=X` is a parse error.
 func TestCaptureJSONValueRejected(t *testing.T) {
 	got := ParseInvocation("recall query hello --json=true")
 	if got.Class != CaptureParseError {
@@ -289,7 +288,7 @@ func TestCaptureScopeAndAuthorVerbatim(t *testing.T) {
 }
 
 // TestCaptureAbsentModeWithText — no `--mode` and text present leaves
-// Plan.Mode empty (SR-4.2). Round-tripping the Plan through
+// Plan.Mode empty. Round-tripping the Plan through
 // Executor.Args must NOT emit `--mode`, since the executor treats
 // empty and "browse" identically.
 func TestCaptureAbsentModeWithText(t *testing.T) {
@@ -348,7 +347,7 @@ func TestCaptureExplicitInvalidModePassesVerbatim(t *testing.T) {
 }
 
 // TestCaptureHalfLifeDays — --half-life-days is a mapped flag
-// (2026-09-20, b.b81 follow-up): a numeric value lands on
+// (2026-09-20, follow-up): a numeric value lands on
 // Plan.HalfLifeDays verbatim (fractional accepted; range checks are
 // the CLI's job, mirroring --k), and it round-trips through
 // Executor.Args. A non-numeric value is a parse error.
@@ -393,7 +392,7 @@ func TestCaptureHalfLifeDays(t *testing.T) {
 	})
 }
 
-// TestCaptureIntent — --intent is a mapped flag (b.vfd): a free-form
+// TestCaptureIntent — --intent is a mapped flag: a free-form
 // value (spaces included) lands on Plan.Intent verbatim with no
 // validation, mirroring --mode/--author. Both spellings parse, it
 // round-trips through Executor.Args verbatim, and it is never a
@@ -558,7 +557,7 @@ func TestCaptureQuotedMultiWordPositional(t *testing.T) {
 	}
 }
 
-// TestCaptureNonBrowseEmptyTextParsesButErrorsInArgs — SR-5.3: the
+// TestCaptureNonBrowseEmptyTextParsesButErrorsInArgs — the
 // PARSER accepts a non-browse mode with no text; Executor.Args is the
 // layer that catches it. Together with the browse case above this
 // proves the boundary between the two responsibilities.
@@ -581,7 +580,7 @@ func TestCaptureNonBrowseEmptyTextParsesButErrorsInArgs(t *testing.T) {
 
 // TestCaptureTwoClassesMutuallyDistinguishable — one representative per
 // class must arrive with a different Class discriminator, so downstream
-// callers can branch on Class alone. Since b.uez there are exactly two
+// callers can branch on Class alone. Since there are exactly two
 // classes: CaptureOK and CaptureParseError. The former `--filter` case
 // (once CaptureUnmappedFlag) is now CaptureOK.
 func TestCaptureTwoClassesMutuallyDistinguishable(t *testing.T) {

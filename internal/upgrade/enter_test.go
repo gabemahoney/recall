@@ -1,18 +1,18 @@
 package upgrade
 
-// Unit tests for E15 t3.o7w.zn.r4.sw — upgrade entry + resumable corpus
-// enumerator. Covers the acceptance criteria on the spec:
+// Unit tests for upgrade entry + resumable corpus
+// enumerator. Covers:
 //
-//   - fresh entry: total = items + chunks (D8), done = 0, and the
-//     entry's target model recorded on the durable row (b.uei)
+//   - fresh entry: total = items + chunks, done = 0, and the
+//     entry's target model recorded on the durable row
 //   - resume of a row without a resume key: done preserved (capped at
 //     total), total recomputed
-//   - resume of a row with a resume key (b.7qq): done recounted as the
+//   - resume of a row with a resume key: done recounted as the
 //     surviving entries at or below the key, total recomputed, the key
 //     kept on the row and returned, also when entries are deleted or
-//     committed between the entry's count and its gate (b.i64), which
+//     committed between the entry's count and its gate, which
 //     rewrites the row when done alone changed
-//   - which prior progress resumes (b.uei): progress recorded toward
+//   - which prior progress resumes: progress recorded toward
 //     the entry's own target, or by a legacy row that records no
 //     target, resumes; progress recorded toward another model starts
 //     fresh, its resume key dropped; either way the row then records
@@ -22,7 +22,7 @@ package upgrade
 //   - enumerator paging correctness across multiple pages
 //   - stable ID-ASC order across runs / across resumes
 //   - skip-first-done: SeekTo(N) → first Next() emits entry N
-//   - keyed resume (b.7qq): ResumeAfter(key) → first Next() emits the
+//   - keyed resume: ResumeAfter(key) → first Next() emits the
 //     first item above key.ItemID, then the chunks above key.ChunkID,
 //     however many entries below the key were deleted; a key at or
 //     above a cap leaves that phase empty; a negative key is refused
@@ -33,10 +33,9 @@ package upgrade
 //     arrivals are excluded by the entry snapshot caps
 //   - an item or chunk committed after the entry counted the corpus but
 //     before it wrote the row (the upgrade gate) is inside the snapshot
-//     (b.i64)
 //
 // Whitebox package to keep helper table access one import short. All
-// literals are test-local — no corpus fixtures reach this file (SR-10.1
+// literals are test-local — no corpus fixtures reach this file (the
 // meta-lint is satisfied by construction).
 
 import (
@@ -89,7 +88,7 @@ func openUpgradeDB(t *testing.T) *sql.DB {
 }
 
 // seedItem inserts one row into items via direct SQL (bypassing the
-// SR-1.5 FTS+embed transaction is fine here — the enumerator scans
+// The FTS+embed transaction is fine here — the enumerator scans
 // items directly and does not care about FTS shadow rows). Returns the
 // assigned autoincrement id.
 func seedItem(t *testing.T, db *sql.DB, extID, text string) int64 {
@@ -182,7 +181,7 @@ func drainEnumerator(t *testing.T, e *Enumerator) []CorpusEntry {
 // EnterUpgradeMode — fresh / empty / resume
 // -----------------------------------------------------------------------------
 
-// TestEnter_FreshEntry_TotalItemsPlusChunks_DoneZero pins D8: on a
+// TestEnter_FreshEntry_TotalItemsPlusChunks_DoneZero pins the counts: on a
 // clean DB with no prior upgrade row, total = count(items) + count(chunks)
 // and done = 0. Resumed must be false.
 func TestEnter_FreshEntry_TotalItemsPlusChunks_DoneZero(t *testing.T) {
@@ -200,7 +199,7 @@ func TestEnter_FreshEntry_TotalItemsPlusChunks_DoneZero(t *testing.T) {
 		t.Fatalf("EnterUpgradeMode: %v", err)
 	}
 	if res.Total != 6 {
-		t.Fatalf("Total = %d, want 6 (4 items + 2 chunks, D8)", res.Total)
+		t.Fatalf("Total = %d, want 6 (4 items + 2 chunks)", res.Total)
 	}
 	if res.Done != 0 {
 		t.Fatalf("Done = %d, want 0 on fresh entry", res.Done)
@@ -253,7 +252,7 @@ func TestEnter_EmptyCorpus_TotalZero(t *testing.T) {
 //     on EntryResult.Total.
 //
 // The prior run's progress is recorded toward the entry's own target,
-// as every entry since b.uei records it, and the durable row keeps that
+// as every new entry records it, and the durable row keeps that
 // target.
 func TestEnter_Resume_PreservesDoneAndRecomputesTotal(t *testing.T) {
 	db := openUpgradeDB(t)
@@ -330,7 +329,7 @@ func TestEnter_Resume_CapsDoneAtTotalWhenCorpusShrinks(t *testing.T) {
 }
 
 // TestEnter_KeyedResume_RecountsDoneAndKeepsKey pins the entry of a
-// resume whose row saved a resume key (b.7qq). Done is not the saved
+// resume whose row saved a resume key. Done is not the saved
 // count but the entries within the caps at or below the key that still
 // exist — the ones already re-embedded — so Total - Done is exactly what
 // the enumerator emits after ResumeAfter(key), however many entries
@@ -339,7 +338,7 @@ func TestEnter_Resume_CapsDoneAtTotalWhenCorpusShrinks(t *testing.T) {
 // and the caps take in every entry there is.
 //
 // The atGate cases make their change between the entry's first count
-// and the row it writes, the upgrade gate (b.i64): gateLateWriter makes
+// and the row it writes, the upgrade gate: gateLateWriter makes
 // it just before that write, which a keyed resume makes through
 // SetInProgressAt. The entry counts again behind the gate, so the
 // result and the row still meet every claim above: the row, rewritten
@@ -490,7 +489,7 @@ func TestEnter_PriorInProgressWithZeroDone_IsFresh(t *testing.T) {
 }
 
 // TestEnter_PriorProgress_ResumesOnlyTowardItsOwnTarget pins which prior
-// progress an entry resumes, by the target the row recorded (b.uei).
+// progress an entry resumes, by the target the row recorded.
 // Progress recorded toward another model counts entries re-embedded
 // under that model: resuming from it would leave them without a vector
 // under this entry's target after the flip, so the entry starts fresh.
@@ -500,7 +499,7 @@ func TestEnter_PriorInProgressWithZeroDone_IsFresh(t *testing.T) {
 // resumes as before; the engine's stage 0 has already reset it when the
 // partial vectors say it belongs to another model. Every entry leaves
 // the row recording its own target. Progress toward another model that
-// saved a resume key (b.7qq) starts fresh the same way, and the key,
+// saved a resume key starts fresh the same way, and the key,
 // made toward that model, is neither kept nor returned.
 func TestEnter_PriorProgress_ResumesOnlyTowardItsOwnTarget(t *testing.T) {
 	const priorDone, nItems = 2, 4
@@ -919,7 +918,7 @@ func TestEnumerator_SeekTo_NegativeSkip(t *testing.T) {
 }
 
 // -----------------------------------------------------------------------------
-// ResumeAfter / ResumeKey — keyed resume (b.7qq)
+// ResumeAfter / ResumeKey — keyed resume
 // -----------------------------------------------------------------------------
 
 // TestEnumerator_ResumeAfter_ContinuesAfterKey pins the keyed seek: the
@@ -1137,7 +1136,7 @@ func TestEnumerator_NextBatch_NonPositive(t *testing.T) {
 // Snapshot caps + concurrent writes
 // -----------------------------------------------------------------------------
 
-// TestEnter_SnapshotCapsExcludeMidUpgradeArrivals proves the D8
+// TestEnter_SnapshotCapsExcludeMidUpgradeArrivals proves the
 // snapshot-cap discipline: items or chunks inserted AFTER
 // EnterUpgradeMode captures the caps are excluded from that upgrade
 // pass. They will be embedded on the normal post-upgrade write path.
@@ -1193,7 +1192,7 @@ func TestEnter_SnapshotCapsExcludeMidUpgradeArrivals(t *testing.T) {
 	}
 }
 
-// TestEnter_RowsCommittedBeforeTheGate_InSnapshot pins the b.i64 entry
+// TestEnter_RowsCommittedBeforeTheGate_InSnapshot pins the entry
 // race. The row the entry writes is the upgrade gate: from its commit on
 // the store gives no item or chunk a vector, so the embed and chunk
 // workers write the rows created after it once the upgrade ends. A row

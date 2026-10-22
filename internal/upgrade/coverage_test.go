@@ -1,6 +1,6 @@
 package upgrade
 
-// Unit tests for the pre-flip coverage check (coverage.go, b.7qq):
+// Unit tests for the pre-flip coverage check (coverage.go):
 // CoverMissing on its own, and its stage in Run.
 //
 //   - Argument guards: a nil DB, Store or Embedder, or an empty
@@ -20,7 +20,7 @@ package upgrade
 //     the batches committed before either stay committed. The check
 //     never writes the durable upgrade_state row.
 //   - An item edited and an item deleted after the check read their
-//     text and before their batch's write (b.kvg), in the batch being
+//     text and before their batch's write, in the batch being
 //     embedded or a later one, get no target vector, nor do the chunks
 //     the edit dissolves; the count is the vectors written, and the
 //     check logs one line with how many it skipped.
@@ -29,7 +29,7 @@ package upgrade
 //     before the flip, carrying the progress the pass left; the old
 //     model stays active with its vectors and the durable row stays as
 //     the re-embed loop left it.
-//   - Embedder gate (SR-10.5), through a real gate (embedgate.New): each
+//   - Embedder gate, through a real gate (embedgate.New): each
 //     Embed call is one admitted message batch of its input count, in
 //     flight during the call and completed before the write, inside its
 //     own upgrade re-embed stretch that ends on success, on a halt at
@@ -68,7 +68,7 @@ import (
 
 // seedTargetVectors writes a vector under the target (Beta) model for
 // each of ids, of kind, through the upgrade write path, which writes an
-// entry only while it holds the text passed with it (b.kvg): each
+// entry only while it holds the text passed with it: each
 // entry's stored text is read first, and a skip fails the test.
 func seedTargetVectors(t *testing.T, s *store.Store, kind store.EmbeddingKind, ids ...int64) {
 	t.Helper()
@@ -366,7 +366,7 @@ func TestCoverMissing_Failures(t *testing.T) {
 	}
 }
 
-// TestCoverMissing_EntryEditedOrDeletedBeforeItsWrite_Skipped pins b.kvg
+// TestCoverMissing_EntryEditedOrDeletedBeforeItsWrite_Skipped pins
 // in the coverage check, which has the re-embed loop's window for its own
 // batches. The race embedder's first call edits the second item and
 // deletes the third after the check has read their text. The write
@@ -502,7 +502,7 @@ func TestRun_CoverageCheckHalt_StopsBeforeFlip(t *testing.T) {
 }
 
 // -----------------------------------------------------------------------------
-// Embedder gate (SR-10.5): the check's Embed calls pass serve's gate
+// Embedder gate: the check's Embed calls pass serve's gate
 // -----------------------------------------------------------------------------
 
 // TestCoverMissing_EmbedGate_EachBatchInItsOwnStretch pins the check's

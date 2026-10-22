@@ -1,7 +1,6 @@
 package store
 
-// The owner record and its two lexical indexes (SR-2.2, SR-2.3;
-// Resolution 15; migration 015).
+// The owner record and its two lexical indexes (migration 015).
 //
 // Owner scoping is structural: every Topic statement takes the owner's
 // internal number (resolved from the identity by lookupTopicOwner, the one

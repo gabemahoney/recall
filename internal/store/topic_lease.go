@@ -1,7 +1,7 @@
 package store
 
-// The Topic owner write lease (SR-8.3, SR-2.3, SR-17.3; Resolution 53;
-// migration 015). Design: docs/architecture/topics.md, "Staged writes and the
+// The Topic owner write lease (migration 015). Design:
+// docs/architecture/topics.md, "Staged writes and the
 // owner lease" (the four steps, renewal, waiting, abandonment and the clock
 // rules); this comment holds the code-level facts.
 //
@@ -307,7 +307,7 @@ func (s *Store) ReleaseTopicLease(ctx context.Context, lease TopicLease) error {
 }
 
 // TopicLeasePollInterval is how often a waiting write re-reads its owner's
-// lease (SR-8.3).
+// lease.
 const TopicLeasePollInterval = 100 * time.Millisecond
 
 // RetryTopicWrite is the one waiting mechanism of every Topic write of an
@@ -474,9 +474,9 @@ const findExpiredTopicLeasesSQL = `
 	SELECT owner_id FROM topic_owners
 	WHERE lease_expires_ms IS NOT NULL AND (lease_expires_ms <= ? OR lease_expires_ms > ?)`
 
-// SweepExpiredTopicLeases is serve's expired-lease sweep (SR-8.3), run at
+// SweepExpiredTopicLeases is serve's expired-lease sweep, run at
 // start and every TopicLeaseSweepInterval, across owners (a permitted
-// cross-owner read, SR-2.3). It finds the owners with an expired lease in a
+// cross-owner read). It finds the owners with an expired lease in a
 // read snapshot and abandons each one's stage through abandonTopicLease, the
 // primitive a take, a check and a release share: the stage recorded
 // abandoned, the Topic an abandoned add created recorded deleted with its keys

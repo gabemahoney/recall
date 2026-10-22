@@ -1,7 +1,6 @@
 package core_test
 
-// Scope: core's per-root thread state (SR-2.2,
-// connector_thread_state.go), through the real store:
+// Scope: core's per-root thread state (connector_thread_state.go), through the real store:
 //
 //   - RecordPageProgress records a page's contract marks, its pruning
 //     and its cursor (with the backfill state and the core clock's

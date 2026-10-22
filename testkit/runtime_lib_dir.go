@@ -1,6 +1,6 @@
 package testkit
 
-// runtime_lib_dir stand-ins (SR-3.5).
+// runtime_lib_dir stand-ins.
 //
 // Scope. embedder.runtime_lib_dir names a directory of CUDA runtime
 // libraries that must not directly hold a libcuda.so* entry (the driver

@@ -1,6 +1,6 @@
 package supervise_test
 
-// Scope: the log budget of SR-16.2 at the unit level — the production
+// Scope: the log budget at the unit level — the production
 // budget constants, the strict in-process RotatingWriter (rotation,
 // generation order, file-count bound, write/rotation failures reported
 // through onError and never panicking), the child-log path (OpenChildLog
@@ -196,7 +196,7 @@ func TestRotatingWriter_RotatesPastCapKeepingStreamInOrder(t *testing.T) {
 				}
 				total += n
 			}
-			// Oldest to newest: .2, .1, live. Their concatenation is the
+			// Oldest to newest:.2,.1, live. Their concatenation is the
 			// tail of the written stream, and no file passes the cap.
 			var kept []byte
 			for _, p := range []string{supervise.RotatedLogPath(path, 2), supervise.RotatedLogPath(path, 1), path} {

@@ -1,6 +1,6 @@
 package supervise
 
-// The children's environment allowlists (SR-15.3, SR-15.1, SR-16.5).
+// The children's environment allowlists.
 //
 // A supervised child never inherits the supervisor's environment, and the
 // supervisor never unsets named variables from it: each child's

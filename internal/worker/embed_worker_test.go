@@ -1,6 +1,5 @@
 // Package worker's embed-drain tests. These exercise the worker
-// directly (no wall-clock sleeps, deterministic triggers) per
-// t3.o7w.cc.ey.na. Focus areas:
+// directly (no wall-clock sleeps, deterministic triggers). Focus areas:
 //
 //   - single-row drain: right vec0 row under active model ID; work
 //     row consumed.
@@ -15,13 +14,12 @@
 //     drain the moment one is created.
 //   - synthetic delete no-op: an embed row whose item row has been
 //     removed via raw SQL completes as no-op with no orphan vector.
-//     (PM boundary clarification on t3.o7w.cc.ey.na: E3 has NO
+//     (the embed worker has NO
 //     delete-propagation path; deleted-item cases are seeded via
 //     synthetic store-level deletion only.)
 //   - active model stamping: every WriteEmbedding stamps the DB's
-//     recorded active model ID (set once by startup routing per E15
-//     t3.o7w.zn.3b.kc; the harness seeds it before the worker runs).
-//   - the embedder gate (SR-10.5, SR-17.5): the harness builds its
+//     recorded active model ID (set once by startup routing; the harness seeds it before the worker runs).
+//   - the embedder gate: the harness builds its
 //     worker with a real gate (harness.gate), so every test here runs
 //     through one; the tests that build a worker with no harness run
 //     ungated, as every construction outside serve does. The
@@ -62,7 +60,7 @@ import (
 // The worker's Clock seam is used both for backoff not-before
 // bookkeeping and (in background mode only) for empty-queue sleep.
 // The tests here drive the worker exclusively through Drain / DrainN
-// / ProcessOne, so Sleep is a no-op — but Now() must be controllable
+// ProcessOne, so Sleep is a no-op — but Now() must be controllable
 // so we can advance past a backoff window without any wall-clock
 // pause.
 
@@ -208,9 +206,9 @@ func newHarness(tb testing.TB) *harness {
 	}
 	tb.Cleanup(func() { _ = s.Close() })
 
-	// E15 t3.o7w.zn.3b.9m: the worker no longer bootstraps the active
+	// The worker no longer bootstraps the active
 	// model ID from a first-drain probe. Startup routing owns that row
-	// (D6 first-run initialization). Seed it here so the workers can
+	// (first-run initialization). Seed it here so the workers can
 	// run in isolation without a full startup routing pass.
 	if err := s.SetActiveModelID(ctx, fake.ModelID); err != nil {
 		tb.Fatalf("SetActiveModelID: %v", err)
@@ -405,9 +403,8 @@ func (h *harness) activeModelIDMust() string {
 }
 
 // deleteItemBySQL executes a raw DELETE against the items table.
-// This is the "synthetic store-level deletion" the ticket's PM
-// boundary calls for — the store has no public DeleteItem API in
-// E3.
+// Synthetic store-level deletion isolates the embed worker: the store
+// has no public DeleteItem API.
 func (h *harness) deleteItemBySQL(id int64) {
 	h.tb.Helper()
 	if _, err := h.store.DB().ExecContext(h.ctx,
@@ -446,7 +443,7 @@ func TestEmbedWorker_SingleDrain(t *testing.T) {
 	}
 
 	// Active model ID was set from probe (fake reports fake.ModelID)
-	// and every embedding row carries it (SR-1.4).
+	// and every embedding row carries it.
 	active := h.activeModelIDMust()
 	if active != fake.ModelID {
 		t.Fatalf("active model ID = %q, want %q", active, fake.ModelID)
@@ -503,7 +500,7 @@ func TestEmbedWorker_BatchN(t *testing.T) {
 // TestEmbedWorker_EmbedderError_RetryContract: an embedder failure
 // on one row leaves that row provably still pending (per implemented
 // contract) while other rows drain. This is the "durable enqueue is
-// the ack; slowness or failure never loses work" guarantee (SR-9).
+// the ack; slowness or failure never loses work" guarantee.
 func TestEmbedWorker_EmbedderError_RetryContract(t *testing.T) {
 	h := newHarness(t)
 	h.seedItem("ok-1", "hello alpha")
@@ -550,7 +547,7 @@ func TestEmbedWorker_EmbedderError_RetryContract(t *testing.T) {
 }
 
 // TestEmbedWorker_CrashBetweenEmbedAndComplete_Idempotent simulates
-// the SR-1.7 crash-window: the vec0 row was written but the pending
+// the crash-window: the vec0 row was written but the pending
 // row never reached 'done'. On restart, RequeueInProgress moves the
 // row back to 'pending' and re-drain reproduces the exact vec0 row
 // count (WriteEmbedding is replace-not-duplicate on the vec0 primary
@@ -651,7 +648,7 @@ func TestEmbedWorker_ColdStartDrainsPreexistingRows(t *testing.T) {
 		t.Fatalf("store.Open: %v", err)
 	}
 	t.Cleanup(func() { _ = s.Close() })
-	// E15 t3.o7w.zn.3b.9m: startup routing owns the active model ID.
+	// startup routing owns the active model ID.
 	// Seed it directly so the worker can run in isolation.
 	if err := s.SetActiveModelID(ctx, fake.ModelID); err != nil {
 		t.Fatalf("SetActiveModelID: %v", err)
@@ -701,7 +698,7 @@ func TestEmbedWorker_ColdStartDrainsPreexistingRows(t *testing.T) {
 // TestEmbedWorker_SyntheticallyDeletedItem_NoOp: an embed pending
 // row whose item row has been removed via raw SQL completes as a
 // no-op — the row moves to 'done', no vec0 row is written, and
-// nothing surfaces as an error. PM boundary: E3 has NO delete
+// nothing surfaces as an error. Worker boundary: embedding has NO delete
 // propagation path; the state is seeded synthetically here.
 func TestEmbedWorker_SyntheticallyDeletedItem_NoOp(t *testing.T) {
 	h := newHarness(t)
@@ -778,7 +775,7 @@ func TestEmbedWorker_SyntheticallyDeletedItem_StandaloneQueue(t *testing.T) {
 	}
 }
 
-// TestEmbedWorker_MalformedPayload_DeadLetters covers the PM contract
+// TestEmbedWorker_MalformedPayload_DeadLetters covers the worker contract
 // (post-review): a pending row whose payload is undecodable JSON, or
 // decodes to a shape missing `source`/`external_id`, transitions to
 // pending_work.status='failed' via FailPending — dead-letter, not
@@ -859,7 +856,7 @@ func TestEmbedWorker_MalformedPayload_DeadLetters(t *testing.T) {
 // TestEmbedWorker_EmptyText_NoOpDone: an item with empty Text is a
 // no-op that lands in 'done', NOT 'failed' — the row was well-formed,
 // there is simply nothing to embed. Distinguishes empty-text (done)
-// from malformed-payload (failed) per the PM contract.
+// from malformed-payload (failed) per the worker contract.
 func TestEmbedWorker_EmptyText_NoOpDone(t *testing.T) {
 	h := newHarness(t)
 	// Seed one item with empty text and enqueue the matching embed
@@ -926,7 +923,7 @@ func TestEmbedWorker_NonEmbedKindsUntouched(t *testing.T) {
 
 // TestEmbedWorker_AllWritesStampActiveModelID: after a mixed-item
 // drain, every embeddings row carries exactly the active model ID —
-// no stray writes escape the SR-1.4 gate.
+// no stray writes escape the gate.
 func TestEmbedWorker_AllWritesStampActiveModelID(t *testing.T) {
 	h := newHarness(t)
 	for i := 0; i < 4; i++ {
@@ -1155,7 +1152,7 @@ func TestEmbedWorker_CrashSurvivesReopen(t *testing.T) {
 	}
 }
 
-// --- the embedder gate (SR-10.5) ------------------------------------
+// --- the embedder gate ------------------------------------
 
 // TestEmbedWorker_Gate_OneBatchPerRow_EveryStretchEnded drains rows of
 // each outcome through the harness's real gate, with no Topic-side

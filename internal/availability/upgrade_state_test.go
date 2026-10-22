@@ -2,8 +2,8 @@ package availability_test
 
 // Unit tests for the durable upgrade-state row's writer, reader and
 // schema (upgrade_writer.go, upgrade_reader.go, upgrade_schema.go): the
-// target model the row records at entry (b.uei), the re-embed pass's
-// resume key (b.7qq), and the migration of tables created before either
+// target model the row records at entry, the re-embed pass's
+// resume key, and the migration of tables created before either
 // existed.
 //
 // Coverage:
@@ -20,8 +20,8 @@ package availability_test
 //     negative counters and a negative resume key, leaving the row as
 //     it was.
 //   - The two older table generations holding an in-progress row (an
-//     upgrade in flight across a version bump): the pre-b.uei table
-//     (no target_model) and the pre-b.7qq table (target_model, no
+//     upgrade in flight across a version bump): the pre-target-model table
+//     (no target_model) and the pre-resume-key table (target_model, no
 //     resume key columns). The reader returns the row with what the
 //     table has (no target, or the target; no key) and no error, on a
 //     read-write handle and on a read-only one (`recall status`), and
@@ -31,7 +31,7 @@ package availability_test
 //   - EnsureUpgradeStateSchema refuses a nil transaction and is
 //     idempotent on a fresh database and on both older tables.
 //   - UpgradeInProgressTx, the upgrade gate the store's ordinary vector
-//     writes read in their own transaction (b.i64): true only for a row
+//     writes read in their own transaction: true only for a row
 //     marked in progress, keyed or not, on the current table and on both
 //     older ones; false with no table, no row, a cleared row or a row
 //     not marked in progress; an error, never "no upgrade", for any
@@ -41,7 +41,7 @@ package availability_test
 //
 //   - The upgrade probe over the reader, including a table whose
 //     columns hold the wrong types: probes_test.go.
-//   - Flip's clear on a pre-b.uei table, and how entry, the re-embed
+//   - Flip's clear on a pre-target-model table, and how entry, the re-embed
 //     loop and the engine use the recorded target and the resume key:
 //     internal/upgrade.
 //   - Two processes migrating at once: the column checks and the ALTERs
@@ -71,11 +71,11 @@ const upgradeStateOtherModel = "availability-unit-model-gamma"
 const upgradeStateBusyTimeoutMS = 10_000
 
 // upgradeStateTargetOnlyCreateTableSQL is the upgrade_state table as
-// created after it recorded the target (b.uei) and before it saved a
-// resume key (b.7qq): target_model, no resume_item_id or
+// created after it recorded the target and before it saved a
+// resume key: target_model, no resume_item_id or
 // resume_chunk_id. A frozen snapshot of that shape, so it spells its
 // identifiers. testkit's legacy fixtures (LegacyUpgradeStateCreateTableSQL,
-// SeedLegacyUpgradeState) build only the older pre-b.uei table.
+// SeedLegacyUpgradeState) build only the older pre-target-model table.
 const upgradeStateTargetOnlyCreateTableSQL = `
 CREATE TABLE upgrade_state (
     id           INTEGER PRIMARY KEY CHECK (id = 1),
@@ -173,20 +173,20 @@ func upgradeStateColumns(t *testing.T, db *sql.DB) []string {
 	return out
 }
 
-// seedTargetOnlyUpgradeState creates the pre-b.7qq table
+// seedTargetOnlyUpgradeState creates the pre-resume-key table
 // (upgradeStateTargetOnlyCreateTableSQL) on db and writes its singleton
 // row: in_progress=1, the supplied counters and target, as a database
-// with an upgrade in flight across the b.7qq version bump holds it.
+// with an upgrade in flight across the version bump holds it.
 func seedTargetOnlyUpgradeState(t *testing.T, db *sql.DB, target string, done, total int) {
 	t.Helper()
 	if _, err := db.ExecContext(context.Background(), upgradeStateTargetOnlyCreateTableSQL); err != nil {
-		t.Fatalf("create pre-b.7qq upgrade_state: %v", err)
+		t.Fatalf("create pre-resume-key upgrade_state: %v", err)
 	}
 	if _, err := db.ExecContext(context.Background(),
 		`INSERT INTO upgrade_state (id, in_progress, done, total, target_model) VALUES (1, 1, ?, ?, ?)`,
 		done, total, target,
 	); err != nil {
-		t.Fatalf("write pre-b.7qq row: %v", err)
+		t.Fatalf("write pre-resume-key row: %v", err)
 	}
 }
 
@@ -198,10 +198,10 @@ var olderUpgradeStateTables = []struct {
 	seed func(t *testing.T, db *sql.DB)
 	row  availability.UpgradeStateRow
 }{
-	{"pre-b.uei table",
+	{"pre-target-model table",
 		func(t *testing.T, db *sql.DB) { testkit.SeedLegacyUpgradeState(t, db, 2, 7) },
 		availability.UpgradeStateRow{InProgress: true, Done: 2, Total: 7}},
-	{"pre-b.7qq table",
+	{"pre-resume-key table",
 		func(t *testing.T, db *sql.DB) {
 			seedTargetOnlyUpgradeState(t, db, testkit.UpgradeFakeModelIDBeta, 2, 7)
 		},
@@ -337,7 +337,7 @@ func TestUpgradeStateWriter_RefusesBadInput(t *testing.T) {
 
 // TestUpgradeStateReader_OlderTablesReadWithoutMissingColumns pins the
 // read of an older table holding an in-progress row: the row reads with
-// the columns the table has — no target from the pre-b.uei table, no
+// the columns the table has — no target from the pre-target-model table, no
 // resume key from either — with no error, on a read-write handle and on
 // a read-only one (`recall status` opens the database read-only, so it
 // can never migrate the table), and the read adds no column.
@@ -403,7 +403,7 @@ func TestUpgradeStateWriter_MigratesOlderTables(t *testing.T) {
 }
 
 // TestUpgradeInProgressTx_ReadsTheGate pins the upgrade gate's read
-// (b.i64). WriteEmbedding and WriteChunk refuse while it reports true, so
+// WriteEmbedding and WriteChunk refuse while it reports true, so
 // it must report true for exactly the rows Read reports InProgress for,
 // on the current table, keyed or not, and on each older table an upgrade
 // in flight across a version bump left, and read absence as no upgrade
@@ -442,8 +442,8 @@ func TestUpgradeInProgressTx_ReadsTheGate(t *testing.T) {
 		{"entry's row", write(setFor(beta, 0, 5)), true, false},
 		{"batch write's keyed row", write(setAt(beta, 2, 5, availability.UpgradeResumeKey{ItemID: 2})), true, false},
 		{"row recording no target", write(setProgress(2, 5)), true, false},
-		{"pre-b.uei table's row", func(t *testing.T, db *sql.DB) { testkit.SeedLegacyUpgradeState(t, db, 2, 5) }, true, false},
-		{"pre-b.7qq table's row", func(t *testing.T, db *sql.DB) { seedTargetOnlyUpgradeState(t, db, beta, 2, 5) }, true, false},
+		{"pre-target-model table's row", func(t *testing.T, db *sql.DB) { testkit.SeedLegacyUpgradeState(t, db, 2, 5) }, true, false},
+		{"pre-resume-key table's row", func(t *testing.T, db *sql.DB) { seedTargetOnlyUpgradeState(t, db, beta, 2, 5) }, true, false},
 		{"row cleared", write(setFor(beta, 2, 5), clearRow), false, false},
 		{"row not marked in progress", exec(availability.UpgradeStateCreateTableSQL,
 			fmt.Sprintf("INSERT INTO %s (%s, %s) VALUES (1, 0)", availability.UpgradeStateTableName,
@@ -498,8 +498,8 @@ func TestEnsureUpgradeStateSchema_GuardsAndIdempotent(t *testing.T) {
 		create string // DDL of the table already there; "" = none
 	}{
 		{"fresh database", ""},
-		{"pre-b.uei table", testkit.LegacyUpgradeStateCreateTableSQL},
-		{"pre-b.7qq table", upgradeStateTargetOnlyCreateTableSQL},
+		{"pre-target-model table", testkit.LegacyUpgradeStateCreateTableSQL},
+		{"pre-resume-key table", upgradeStateTargetOnlyCreateTableSQL},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			db, _ := openUpgradeStateDB(t)

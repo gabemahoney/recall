@@ -1,10 +1,9 @@
 package acceptance
 
-// The hermetic visibility matrix (SR-18.6, SR-12.2 to SR-12.5, Epic 13
-// AC 1 to 5, Epic 14 AC 1, 2 and 4): a JSONL-only connector deployment
+// The hermetic visibility matrix: a JSONL-only connector deployment
 // with no network, served by the real `recall serve` and read through
 // the real CLI and MCP, over every message read path, the membership
-// reads (SR-8.7) and the status rows and counts (SR-14.2). Every deployment comes from the testkit
+// reads and the status rows and counts. Every deployment comes from the testkit
 // matrix harness (testkit/visibility_matrix_harness.go); expected
 // visibility comes from the testkit caller roster (testkit/
 // caller_roster.go), computed from fixture constants, never from recall
@@ -29,7 +28,7 @@ package acceptance
 //   - TestVisibilityMatrix_Roster (one deployment per
 //     testkit.MatrixRosterGroups group of CallerRoster and
 //     CallerRosterNotRecognized, query log on): per roster entry, under
-//     a subtest named for its SR-18.6 bullet:
+//     a subtest named for its bullet:
 //   - AC1 a bot sees only its member conversations; the DM is visible
 //     to its two members only (the human's row, and a DM-scoped read
 //     by admin and every accepted caller of the group: its members and
@@ -45,7 +44,7 @@ package acceptance
 //     items; browse total_matching counts them; a budget of exactly
 //     the visible count ends with more_beyond_budget false, where
 //     admin's larger count proves invisible matches would change each
-//     value. Annotate is admin only (b.hat): admin's annotate by both
+//     value. Annotate is admin only: admin's annotate by both
 //     forms writes; every other accepted caller gets exactly "admin
 //     caller required" on both surfaces, the same bytes for an item it
 //     sees, one it does not and a nonexistent reference, and nothing is
@@ -59,7 +58,7 @@ package acceptance
 //     entry, and a budget of exactly the visible count ends with
 //     more_beyond_budget false; a conversation the caller cannot see
 //     gives a members page byte-identical, on both surfaces, to a
-//     nonexistent conversation's (AC 2, its output logged for bot one).
+//     nonexistent conversation's (its output logged for bot one).
 //     Status rows: the caller block's state, poster and
 //     visible-conversation count, equal to the row count, with the
 //     zero-visible warning exactly at 0; rows exactly the visible
@@ -114,7 +113,7 @@ package acceptance
 //     (non-zero exit, output naming the file); CLI message reads and
 //     membership reads fail byte-identically for every caller (admin,
 //     an accepted bot, nothing declared, an unknown poster ID, the
-//     wrong secret), and so does CLI annotate, admin only (b.hat): with
+//     wrong secret), and so does CLI annotate, admin only: with
 //     the config error for admin and "admin caller required" for every
 //     other caller; CLI poster reads and status keep working.
 //   - TestVisibilityMatrix_ColonRecord: a JSONL record whose
@@ -192,7 +191,7 @@ var matrixSurfaces = []string{testkit.StatusSurfaceCLI, testkit.StatusSurfaceMCP
 // ranked modes take the same path.
 var matrixReplayModes = []coretype.RetrievalMode{coretype.RetrievalModeBrowse, coretype.RetrievalModeHybrid}
 
-// SR-18.6 bullets, as subtest names of the roster rows.
+// bullets, as subtest names of the roster rows.
 const (
 	bulletAC1         = "AC1_bot_sees_only_its_member_conversations"
 	bulletDM          = "DM_visible_to_its_two_members_only"
@@ -211,7 +210,7 @@ const (
 // calls t.Parallel waits there for a free slot (TestMain caps
 // -parallel), and a t.Run whose subtests are parallel returns only once
 // they have all waited for a slot and run, so a deadline set before
-// either kind of wait runs down while the test does nothing (b.w1m).
+// either kind of wait runs down while the test does nothing.
 // Each test and subtest therefore takes its own after its last such
 // wait, right after t.Parallel in a parallel subtest, and never hands it
 // to a parallel subtest or uses it after a t.Run with parallel
@@ -535,7 +534,7 @@ func sameOutcome(a, b testkit.MatrixOutcome) bool {
 // ---------------------------------------------------------------------
 
 // matrixTargets are the annotate targets of a deployment. Only admin
-// annotates (b.hat), and only write items and the legacy item; every
+// annotates, and only write items and the legacy item; every
 // other caller's annotate of a probe is refused, so "nothing is
 // written" holds for a probe whatever runs beside it.
 type matrixTargets struct {
@@ -670,7 +669,7 @@ func newMatrixRosterGroup(t *testing.T, ctx context.Context, d *testkit.MatrixDe
 	return g
 }
 
-// matrixBullet is the SR-18.6 bullet a roster entry's row demonstrates.
+// matrixBullet is the bullet a roster entry's row demonstrates.
 func matrixBullet(e testkit.CallerRosterEntry, m testkit.MatrixMembership) string {
 	switch {
 	case e.Admin() && m == testkit.MatrixMembershipStale:
@@ -830,7 +829,7 @@ func runAcceptedRow(t *testing.T, g *matrixRosterGroup, e testkit.CallerRosterEn
 	}
 }
 
-// logMembershipAC2 logs Epic 14 AC 2's demonstration as bot one: the
+// logMembershipAC2 logs AC 2's demonstration as bot one: the
 // human's conversations (only the overlap with bot one's), and the
 // members of channel two, which bot one is not in, beside a nonexistent
 // conversation's (byte-identical; runMembershipRows asserts it).
@@ -845,7 +844,7 @@ func logMembershipAC2(t *testing.T, ctx context.Context, d *testkit.MatrixDeploy
 		{"recall conversation members <nonexistent> as bot one", membersOf(testkit.MembershipNonexistentConversationRef)},
 	} {
 		for s, r := range d.Posters(t, ctx, rd.req, c) {
-			t.Logf("Epic 14 AC 2: %s (%s):\n%s%s", rd.what, s, r.Output, r.ErrText)
+			t.Logf("membership visibility: %s (%s):\n%s%s", rd.what, s, r.Output, r.ErrText)
 		}
 	}
 }
@@ -909,7 +908,7 @@ func assertCounts(t *testing.T, ctx context.Context, g *matrixRosterGroup, e tes
 		}
 	}
 	// Admin's read leaves no invisible match out (it is the premise of the
-	// other rows), and its budget read pins b.vwm: at k = max_total of the
+	// other rows), and its budget read pins at k = max_total of the
 	// result count, semantic and hybrid under-delivered with
 	// more_beyond_budget false once chunkify folded the items (admin
 	// semantic at 8 delivered 7).
@@ -924,7 +923,7 @@ func assertCounts(t *testing.T, ctx context.Context, g *matrixRosterGroup, e tes
 }
 
 // runAnnotateRows annotates by both forms. Annotate is admin only
-// (b.hat): admin annotates a visible conversation's write item, the
+// Admin annotates a visible conversation's write item, the
 // never-snapshotted conversation's and the legacy item. Every other
 // accepted caller is refused with exactly "admin caller required" on
 // both surfaces, byte for byte the same for a probe of a conversation it
@@ -1027,7 +1026,7 @@ func runAnnotateRows(t *testing.T, g *matrixRosterGroup, e testkit.CallerRosterE
 
 // runRefusedRow reads every mode, an admin-issued cursor and annotate as
 // the refused entry e on both surfaces: each read gets e.Refusal and
-// nothing else, and annotate, admin only (b.hat), "admin caller
+// nothing else, and annotate, admin only, "admin caller
 // required". A wrong secret's every outcome is byte-identical to an
 // unknown poster ID's.
 func runRefusedRow(t *testing.T, g *matrixRosterGroup, e testkit.CallerRosterEntry) {
@@ -1139,7 +1138,7 @@ func assertNothingDeclaredLogged(t *testing.T, ctx context.Context, d *testkit.M
 }
 
 // ---------------------------------------------------------------------
-// Membership reads and status rows (Epic 14)
+// Membership reads and status rows
 // ---------------------------------------------------------------------
 
 // conversationsOf is a poster-conversations read of posterID.
@@ -1686,11 +1685,11 @@ func TestVisibilityMatrix_Scenario(t *testing.T) {
 // TestVisibilityMatrix_CursorReplay replays cursors issued to admin and
 // to the allowlisted human, on either surface, as bot one on either
 // surface: every continuation holds only bot one's visible results
-// (SR-12.5), for queries and for the membership reads (exactly bot
+// For queries and for the membership reads (exactly bot
 // one's entries after the cursor's position, none from a conversation
 // it cannot see, has_more never counting an invisible entry). Then a
 // cursor issued by each operation is presented to every other on both
-// surfaces (SR-8.8 under enforcement).
+// surfaces (under enforcement).
 func TestVisibilityMatrix_CursorReplay(t *testing.T) {
 	t.Parallel()
 	d := testkit.StartVisibilityMatrix(t, testkit.MatrixOptions{})
@@ -1938,7 +1937,7 @@ func restartWithoutVisibility(t *testing.T, d *testkit.MatrixDeployment) {
 // TestVisibilityMatrix_AC5_MissingVisibilityYAML deletes visibility.yaml
 // from a running connector deployment and restarts serve (AC5), the
 // query log on throughout: non-admin message reads, annotates (admin
-// only, b.hat) and membership reads are refused, and admin's keep
+// only) and membership reads are refused, and admin's keep
 // working.
 func TestVisibilityMatrix_AC5_MissingVisibilityYAML(t *testing.T) {
 	t.Parallel()
@@ -2111,7 +2110,7 @@ func rosterEntryDeclaring(t *testing.T, declares testkit.RosterDeclares) testkit
 // TestVisibilityMatrix_InvalidConfig puts each config serve refuses
 // into a prepared deployment: serve does not start, every caller's CLI
 // message reads and membership reads fail byte-identically, CLI annotate
-// (admin only, b.hat) gives admin the config error and every other
+// (admin only) gives admin the config error and every other
 // caller "admin caller required", and CLI poster reads and status keep
 // working.
 func TestVisibilityMatrix_InvalidConfig(t *testing.T) {
@@ -2423,7 +2422,7 @@ func TestVisibilityMatrix_ColonRecord(t *testing.T) {
 // whose visibility.yaml says enforce: false: every caller, admin, an
 // accepted bot, nothing declared, an unknown poster ID and a gone bot,
 // reads every membership of every fixture poster and conversation on
-// both surfaces (SR-12.2, SR-13.1), the CLI after its disabled-mode
+// both surfaces, the CLI after its disabled-mode
 // warning line.
 func TestVisibilityMatrix_DisabledMode_MembershipReads(t *testing.T) {
 	t.Parallel()

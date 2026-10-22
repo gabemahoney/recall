@@ -2,7 +2,7 @@
 
 package testkit
 
-// Release-tier harness (Epic E16 / t3.o7w.yr.qt.5m). Sibling of
+// Release-tier harness. Sibling of
 // surfacerunner.go's StartServe for the real-backend release tier:
 //
 //   - reads and validates the endpoint env vars set by the `make
@@ -167,7 +167,7 @@ func startReleaseServe(tb testing.TB, opts ReleaseHarnessOptions, stateDir strin
 	}
 
 	// Probe TEI /info for the served model ID so the model_config.yaml
-	// we seed matches — the E15 startup config gate refuses when the
+	// we seed matches — the startup config gate refuses when the
 	// configured model does not equal the backend's served model.
 	probeCtx, cancel := context.WithTimeout(context.Background(), releaseProbeTimeout)
 	defer cancel()

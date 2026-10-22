@@ -1,10 +1,10 @@
 package testkit
 
-// E15 upgrade-test corpus seed helper (t3.o7w.zn.r4 acceptance).
+// upgrade-test corpus seed helper (acceptance).
 //
 // # Purpose
 //
-// The E15 acceptance suite drives an A→B model swap end-to-end
+// The acceptance suite drives an A→B model swap end-to-end
 // against a resident `recall serve` subprocess. To exercise the
 // upgrade engine's re-embed / flip / delete lifecycle the DB must
 // arrive at StartServe already carrying a corpus tagged with a
@@ -140,7 +140,7 @@ func SeedUpgradeCorpus(
 	defer cancel()
 
 	// Pin the DB's active model ID to modelID so the subsequent
-	// WriteEmbedding / WriteChunk calls pass the SR-1.4 guardrail. If
+	// WriteEmbedding / WriteChunk calls pass the guardrail. If
 	// the caller already set it via WithActiveModelInDB the write is
 	// idempotent.
 	if err := s.SetActiveModelID(ctx, modelID); err != nil {

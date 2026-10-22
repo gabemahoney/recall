@@ -1,11 +1,10 @@
 package testkit
 
 // Tests: testkit corpus loader — parse fidelity, constants↔persisted
-// row agreement, temp-dir isolation, malformed-file diagnostics
-// (t3.o7w.ad.xg.ia).
+// row agreement, temp-dir isolation, malformed-file diagnostics.
 //
 // These live in `package testkit` (not testkit_test) on purpose: the
-// SR-10.1 no-literals rule forbids corpus literals in every test file
+// no-literals rule forbids corpus literals in every test file
 // EXCEPT this package's self-tests, and reaching the unexported
 // loader seams (loadCorpusFromFS, verifyChannels, verifyItemIDs) is
 // what makes drift and malformed-input paths testable without
@@ -51,7 +50,7 @@ var itemsWithoutMetadata = []string{
 	ItemInfraDeployRetro,
 	ItemInfraCostAlert,
 	ItemInfraCacheWarmup,
-	ItemLaunchPRDSigned,
+	ItemLaunchRequirementsSigned,
 	ItemLaunchCopyDraft,
 	ItemLaunchMetricsPlan,
 	ItemSecAuditScope,
@@ -70,7 +69,7 @@ var itemsWithoutMetadata = []string{
 	ItemBetaNearMissTwo,
 	ItemBetaHybridLexical,
 
-	// E3 semantic fixtures — paraphrase clusters, similarity gradient,
+	// semantic fixtures — paraphrase clusters, similarity gradient,
 	// distractors. Their purpose is concept-basis activation, not
 	// metadata coverage; all carry empty MetadataJSON.
 	ItemInfraStorageCompact, ItemInfraOnboardingDocs,
@@ -189,12 +188,12 @@ func TestLoad_ChannelDistribution(t *testing.T) {
 		counts[it.Scope]++
 	}
 	want := map[string]int{
-		ChannelEngInfraEmberwatch: 15, // 10 original narrative + 5 E3 semantic fixtures
-		ChannelProductLaunchpad:   8,  // 5 original + 3 E3 semantic fixtures
-		ChannelSecTriageRing:      7,  // 4 original + 3 E3 semantic fixtures
+		ChannelEngInfraEmberwatch: 15, // 10 original narrative + 5 semantic fixtures
+		ChannelProductLaunchpad:   8,  // 5 original + 3 semantic fixtures
+		ChannelSecTriageRing:      7,  // 4 original + 3 semantic fixtures
 		ChannelSearchQualityAlpha: 5,
-		ChannelSearchQualityBeta:  5, // 4 lexical fixtures + 1 E4 hybrid three-hit-kinds "B"
-		ChannelRecallStandup:      6, // E7 chunker fixture: 1 tier-1 chunk (4 items) + 2 singletons
+		ChannelSearchQualityBeta:  5, // 4 lexical fixtures + 1 hybrid three-hit-kinds "B"
+		ChannelRecallStandup:      6, // chunker fixture: 1 tier-1 chunk (4 items) + 2 singletons
 	}
 	for ch, n := range want {
 		if counts[ch] != n {
@@ -326,7 +325,7 @@ func TestLoad_MetadataRoundTrip(t *testing.T) {
 }
 
 // TestLoad_RowsLandInCanonicalTable exercises the Store.ListItems
-// path — the same query browse-level code will use in later Epics —
+// path — the same query browse-level code uses —
 // and asserts every AllItemExternalIDs row is reachable that way.
 // This catches an ingest that populates Handle.Items but somehow
 // fails to hit the items table (e.g. a future core change that
@@ -367,7 +366,7 @@ func TestLoad_RowsLandInCanonicalTable(t *testing.T) {
 // failure (covered elsewhere).
 func TestLoad_ChannelsFilter(t *testing.T) {
 	h := Load(t, Options{Channels: []string{ChannelSecTriageRing}})
-	// sec-triage-ring has 7 items (4 original + 3 E3 semantic fixtures)
+	// sec-triage-ring has 7 items (4 original + 3 semantic fixtures)
 	// — everything else must be absent.
 	if len(h.Items) != 7 {
 		t.Fatalf("filtered Load: got %d items, want 7", len(h.Items))

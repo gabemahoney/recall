@@ -1,6 +1,6 @@
 package config
 
-// The connector base-URL override (SR-18.1, SR-15.3): the one way a
+// The connector base-URL override: the one way a
 // served instance is pointed at a fake source in a test.
 //
 // A connector that reads a web API (today the slack kind) calls its

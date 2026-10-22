@@ -1,13 +1,13 @@
 package names
 
-// The embedding arm, default variant (SR-10.3, PRD Q17): the
+// The embedding arm, default variant: the
 // phonetic+fuzzy list first, unchanged, then the embedding-only
 // neighbours appended by descending similarity. Its similarity threshold
 // is fixed by CalibrateThreshold, which sees no label.
 //
 // Names and queries are embedded in memory through the Embedder and
 // nothing else: no recall state directory, store or embeddings table is
-// opened or written (SR-10.4).
+// opened or written.
 
 import (
 	"context"
@@ -24,7 +24,7 @@ const EmbedBatchSize = 32
 
 // VariantDefault names the default variant's list composition.
 const VariantDefault = "default: the phonetic+fuzzy list unchanged, then the embedding-only neighbours " +
-	"(posters not in that list) at or above the threshold, by similarity descending, poster ID breaking ties (PRD Q17)"
+	"(posters not in that list) at or above the threshold, by similarity descending, poster ID breaking ties"
 
 // Embedder embeds texts, returning one vector per input in input order.
 // *tei.Client satisfies it; tests use fakes.

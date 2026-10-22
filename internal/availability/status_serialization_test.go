@@ -1,6 +1,6 @@
 package availability_test
 
-// Shared status-struct serialization tests (t3.o7w.kh.33.k4). The two
+// Shared status-struct serialization tests. The two
 // binding surfaces (CLI `recall status`, MCP recall_status) share ONE
 // availability.Status struct; its JSON shape IS the cross-surface
 // contract. This file exercises every documented
@@ -14,14 +14,14 @@ package availability_test
 //   - Upgrade sub-object presence-iff-in-progress semantics (omitempty
 //     pointer on the outer struct; all three fields on the inner
 //     sub-object emitted unconditionally).
-//   - Supervisor block (SR-16.4) presence only when set, its key sets
+//   - Supervisor block presence only when set, its key sets
 //     per verdict and per child (sidecar children, serve's
 //     degraded-start keys, the embedder's selected device and the
 //     chunker's device mode, alone on the CPU and with its device in a
 //     GPU mode, included), and its wire values, including the four device
 //     not_started reasons, the three chunker device reasons and the
 //     device modes.
-//   - Deployment fields (SR-14.2, SR-3.4, SR-13.1): the `mode`,
+//   - Deployment fields: the `mode`,
 //     `mode_warnings` and `config_problem` keys appear only when set (a
 //     connector deployment, disabled mode's warning, or a config
 //     problem), with the testkit key sets and mode spellings
@@ -32,7 +32,7 @@ package availability_test
 //     no field that could carry a value from a file; such statuses
 //     round-trip through JSON. The open-mode tests above stay as they
 //     were and keep pinning the open-mode key sets.
-//   - Connector health block (SR-14.3, SR-17): a connector deployment's
+//   - Connector health block: a connector deployment's
 //     status, built from health records through AggregateConnectors,
 //     emits the `connectors` block with the testkit key set for each
 //     entry shape (the `line` key only for a malformed_source entry with
@@ -44,7 +44,7 @@ package availability_test
 //     through JSON; the json tags and wire values match the testkit
 //     constants. Which records make the ingest path not operational is
 //     the aggregator tests' concern.
-//   - Caller-scoped blocks (SR-14.2): the `caller` block's key set per
+//   - Caller-scoped blocks: the `caller` block's key set per
 //     state (the state alone, or an accepted caller's poster part, with
 //     the warning only at zero visible conversations and a null name when
 //     it has none); the `conversations` rows' key sets (every non-lag
@@ -56,7 +56,7 @@ package availability_test
 //     status without the blocks (open mode); the json tags and wire
 //     values match the testkit constants. Which audience gets which
 //     block is core's status tests' concern.
-//   - Served-modes element (SR-14.4, SR-14.2): a degraded connector
+//   - Served-modes element: a degraded connector
 //     deployment's `query_modes_served` key per caller tier, with the
 //     testkit degraded key sets and browse and lexical in that order,
 //     each status round-tripping; no key (byte-identical JSON, an empty
@@ -64,8 +64,8 @@ package availability_test
 //     never serialized; the json tag, the mode wire values and the
 //     degraded list match the testkit constants and core's rule. Which
 //     deployment and outage get the element is core's status tests'
-//     concern.
-//   - Topic block (SR-12): the `topics` key only when the block is set;
+// concern.
+//   - Topic block: the `topics` key only when the block is set;
 //     an owner's form carries exactly the five owner keys and admin's
 //     exactly the three admin keys (no `reembed_phase`), every figure a
 //     JSON integer, zeros present, neither form ever carrying the
@@ -233,7 +233,7 @@ func TestStatusJSON_QueryDown_DatabaseReason(t *testing.T) {
 }
 
 // TestStatusJSON_IngestDown_ChunkerReason pins the ingest-only-down
-// shape with the chunker reason (D5: the chunker and the ingest source
+// shape with the chunker reason (the chunker and the ingest source
 // gate ingest only).
 func TestStatusJSON_IngestDown_ChunkerReason(t *testing.T) {
 	s := availability.Status{
@@ -276,7 +276,7 @@ func TestStatusJSON_BothDown_DatabaseReason(t *testing.T) {
 	}
 }
 
-// TestStatusJSON_BothDown_EmbedderQueryChunkerIngest exercises the D5
+// TestStatusJSON_BothDown_EmbedderQueryChunkerIngest exercises the
 // independent-reason case: query is down for one dependency (embedder),
 // ingest is down for a different dependency (chunker). Each path
 // carries its OWN reason string — the wire format keeps them separate.
@@ -292,10 +292,10 @@ func TestStatusJSON_BothDown_EmbedderQueryChunkerIngest(t *testing.T) {
 }
 
 // TestStatusJSON_UpgradeInProgress_WithCounts pins the upgrade shape
-// with a Total>0 (E15 has counted the work). The upgrade sub-object
+// with a Total>0 (the upgrade has counted the work). The upgrade sub-object
 // carries all three keys, in_progress==true, done/total match the
 // input, and the reason string on each path is exactly
-// FormatUpgradeReason of the same UpgradeProgress. D5 precedence: an
+// FormatUpgradeReason of the same UpgradeProgress. Precedence: an
 // in-progress upgrade collapses BOTH paths to not-operational with the
 // same reason.
 func TestStatusJSON_UpgradeInProgress_WithCounts(t *testing.T) {
@@ -332,7 +332,7 @@ func TestStatusJSON_UpgradeInProgress_WithCounts(t *testing.T) {
 	}
 }
 
-// TestStatusJSON_UpgradeInProgress_TotalZero exercises the E15 "not yet
+// TestStatusJSON_UpgradeInProgress_TotalZero exercises the "not yet
 // counted" branch: Total==0 still emits the upgrade sub-object with all
 // three keys, and the reason string reduces to the bare
 // ReasonUpgradeInProgress constant (no " re-embedded X of Y" suffix).
@@ -478,7 +478,7 @@ func TestStatusJSON_UpgradePresentIffInProgress(t *testing.T) {
 	}
 }
 
-// Supervisor block (SR-16.4). The block is the omitempty `supervisor`
+// Supervisor block. The block is the omitempty `supervisor`
 // pointer: absent with no supervisor state, and when present its keys
 // and values are the testkit constants. Which state produces which
 // block is the reader's concern (supervisor_reader tests); these tests
@@ -1029,7 +1029,7 @@ func TestStatusJSON_SupervisorChildJSONTagsMatchTestkit(t *testing.T) {
 	assertKeySet(t, "SupervisorChild(sidecar)", decodeChild(plain), testkit.SupervisorChildKeysBase)
 }
 
-// Deployment fields (SR-14.2, SR-3.4, SR-13.1). Mode, ModeWarnings and
+// Deployment fields. Mode, ModeWarnings and
 // ConfigProblem are omitempty: absent in open mode, present in a
 // connector deployment (mode; disabled mode adds its warnings; the
 // "visibility config missing" condition adds a config problem) or under
@@ -1299,7 +1299,7 @@ func TestStatusJSON_ConfigProblemCodesMatchTestkit(t *testing.T) {
 	}
 }
 
-// Connector health block (SR-14.3). The block is the omitempty
+// Connector health block. The block is the omitempty
 // `connectors` list, built by AggregateConnectors from the enabled
 // instances' health records; it appears only in a connector deployment
 // with an enabled instance.
@@ -1329,7 +1329,7 @@ func serConnectorStatus(records ...availability.ConnectorHealthRecord) availabil
 // TestStatusJSON_ConnectorHealthBlockShape pins each entry shape of the
 // block: its key set (testkit), name, state, the line only for a
 // malformed_source state that carries one, the last successful cycle as
-// UTC, and the DM-list warning (SR-5.3) only for a record with at least
+// UTC, and the DM-list warning only for a record with at least
 // one excluded poster ID, carrying the count and the IDs in record order
 // (the IDs are withheld from non-admin callers by core's scoping, not
 // here). The status carries the testkit top-level key set and
@@ -1500,8 +1500,8 @@ func assertStatusRoundTrips(t *testing.T, s availability.Status, raw string) {
 	}
 }
 
-// TestStatusJSON_ConnectorBlockAbsentWithoutEnabledInstance pins SR-17
-// and the block's presence rule: with no health records (open mode, a
+// TestStatusJSON_ConnectorBlockAbsentWithoutEnabledInstance pins the
+// block's presence rule: with no health records (open mode, a
 // connector deployment with no enabled instance, a config problem) or a
 // failed health read, AggregateConnectors adds no `connectors` key, and
 // with no records the JSON is byte-identical to the status it was given.
@@ -1687,7 +1687,7 @@ func TestStatusJSON_ConnectorJSONTagsAndWireValuesMatchTestkit(t *testing.T) {
 	}
 }
 
-// Caller-scoped blocks (SR-14.2). The cases below carry a caller block,
+// Caller-scoped blocks. The cases below carry a caller block,
 // conversation rows or a redacted upgrade object; every case above
 // carries none, and their unchanged expectations pin that a status
 // without them serializes exactly as before.
@@ -1947,7 +1947,7 @@ func TestStatusJSON_UpgradeRedacted(t *testing.T) {
 	assertKeySet(t, "withheld upgrade with in-process counts", up, testkit.UpgradeProgressKeysRedacted)
 }
 
-// TestStatusJSON_NoScopedKeysWithoutBlocks pins SR-17 for the new
+// TestStatusJSON_NoScopedKeysWithoutBlocks pins omission for the new
 // blocks: a status without a caller block or rows (open mode) emits
 // neither key, and an empty, non-nil row list serializes byte-identically
 // to none.
@@ -2043,7 +2043,7 @@ func TestStatusJSON_ScopedJSONTagsAndWireValuesMatchTestkit(t *testing.T) {
 	}
 }
 
-// Served-modes element (SR-14.4, SR-14.2). The cases below carry the
+// Served-modes element. The cases below carry the
 // `query_modes_served` element a degraded connector deployment shows
 // every caller; every case above carries none, and their unchanged
 // expectations pin that a status without it serializes exactly as before.
@@ -2106,7 +2106,7 @@ func TestStatusJSON_QueryModesServedShape(t *testing.T) {
 	}
 }
 
-// TestStatusJSON_QueryModesServedAbsentWhenUnset pins SR-17 for the
+// TestStatusJSON_QueryModesServedAbsentWhenUnset pins omission for the
 // element: a status without it (open mode's embedder outage, a connector
 // deployment that is not degraded) emits no key, an empty non-nil element
 // serializes byte-identically to none, and the in-process embedder-only
@@ -2182,7 +2182,7 @@ func TestStatusJSON_QueryModesServedTagAndValuesMatchTestkit(t *testing.T) {
 	}
 }
 
-// Topic block (SR-12). Which audience gets which form is core's status
+// Topic block. Which audience gets which form is core's status
 // tests' concern.
 
 // topicsOwnerSerStatus and topicsAdminSerStatus are a status carrying an

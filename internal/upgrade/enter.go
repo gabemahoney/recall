@@ -1,25 +1,25 @@
-// Package upgrade owns the model re-embed engine (E15 Epic Task 2 of
-// t1.o7w.zn). Startup routing (internal/startup) decides whether an
+// Package upgrade owns the model re-embed engine. Startup routing
+// (internal/startup) decides whether an
 // upgrade is required; this package is what serve calls next.
 //
 // # Files
 //
 //   - enter.go        — EnterUpgradeMode: durable entry + resume,
-//     corpus counting per D8 (total = items + chunks).
+//     corpus counting (total = items + chunks).
 //   - enumerator.go   — deterministic keyset-paged cursor over items
 //     then chunks in stable ID order, resumable via
 //     ResumeAfter(saved resume key), or SeekTo(done) for a row
 //     saved without one.
-//   - reembed.go      — (Task 2) batched re-embed loop.
+//   - reembed.go      — batched re-embed loop.
 //   - coverage.go     — the pre-flip coverage check: re-embeds any
-//     entry in the pass left with no vector under the target (b.7qq).
-//   - flip.go         — (Task 3) atomic flip + deferred deletion +
+//     entry in the pass left with no vector under the target.
+//   - flip.go         — atomic flip + deferred deletion +
 //     startup orphan cleanup + cancellation of a pending upgrade
 //     whose config was reverted (CancelPendingUpgrade).
 //
 // # Ownership boundaries
 //
-// The canonical durable upgrade-state schema (D3) lives in E14's
+// The canonical durable upgrade-state schema lives in
 // internal/availability/upgrade_schema.go and its concrete writer in
 // internal/availability/upgrade_writer.go. This package NEVER
 // re-declares columns, DDL, or the row shape — it consumes the
@@ -91,9 +91,9 @@ type EntryResult struct {
 	// acceptance rendering.
 	Done int
 
-	// Total is items+chunks within the snapshot caps (D8). Recomputed
+	// Total is items+chunks within the snapshot caps. Recomputed
 	// on every entry so a resume observing new corpus rows updates the
-	// denominator visibly on the SR-8 status surface.
+	// denominator visibly on the status surface.
 	Total int
 
 	// Resumed is true when the durable row was already in_progress with
@@ -108,7 +108,7 @@ type EntryResult struct {
 	MaxItemID  int64
 	MaxChunkID int64
 
-	// HasResumeKey reports a resume from a saved resume key (b.7qq):
+	// HasResumeKey reports a resume from a saved resume key:
 	// the caller positions the enumerator with ResumeAfter(ResumeKey).
 	// False on a fresh entry (start of the stream) and on a resume of a
 	// row saved without a key, which the caller positions with
@@ -121,7 +121,7 @@ type EntryResult struct {
 // targetModelID and returns the snapshot state the re-embed loop
 // consumes.
 //
-// Semantics per subtask 3b acceptance:
+// Entry semantics:
 //
 //   - Fresh entry (no prior in-progress row, OR in-progress with
 //     Done==0, OR in-progress with progress recorded toward a target
@@ -131,7 +131,7 @@ type EntryResult struct {
 //     targetModelID, or a legacy row that records no target): total is
 //     recomputed against the current corpus, so the status surface
 //     reflects new arrivals immediately. With a saved resume key
-//     (b.7qq) the key is kept and done is recounted as the entries
+//     the key is kept and done is recounted as the entries
 //     within the caps at or below it — the re-embedded entries that
 //     still exist — so entries deleted between runs drop out of both
 //     done and total. Without a key (a row saved before the key
@@ -146,7 +146,7 @@ type EntryResult struct {
 // Every entry writes the row through writer.SetInProgressFor (or, on a
 // keyed resume, writer.SetInProgressAt, which keeps the key), so the
 // target is recorded in the same statement that sets in_progress
-// (b.uei) — a legacy row becomes a recorded one at its first entry.
+// — a legacy row becomes a recorded one at its first entry.
 //
 // The snapshot caps are captured as SELECT MAX(id) values BEFORE the
 // counts, and the counts constrain to id <= cap. Both queries hit
@@ -159,7 +159,7 @@ type EntryResult struct {
 //
 // The snapshot is taken twice: once for the row the entry writes, which
 // raises the upgrade gate, and again once the gate is up, so the caps
-// take in every row committed before the gate (b.i64; see the comment at
+// take in every row committed before the gate (see the comment at
 // the second snapshot). Done and total are taken again against the second
 // snapshot, and the row is rewritten only when either changed, so status
 // sees one total per entry unless a row landed or went in between.
@@ -225,7 +225,7 @@ func EnterUpgradeMode(
 	// vector under the old model after it. A write that committed between
 	// the snapshot above and the gate, such as a chunk the chunk worker
 	// created, lies past those caps, and its only vector, under the old
-	// model, would be deleted after the flip (b.i64). The pre-flip coverage
+	// model, would be deleted after the flip. The pre-flip coverage
 	// check (coverage.go) walks only the entries within the caps, so it
 	// cannot repair such a row either. So the snapshot is taken again now
 	// that the gate is up: it takes in every row committed before the gate.
@@ -265,7 +265,7 @@ func EnterUpgradeMode(
 
 // entryDone is the done an entry records against snap: 0 unless the
 // entry resumes its own progress (resumed). A resume with a saved resume
-// key (b.7qq) recounts it as the entries within snap's caps at or below
+// key recounts it as the entries within snap's caps at or below
 // the key; one without a key keeps the saved count.
 func entryDone(ctx context.Context, db *sql.DB, row availability.UpgradeStateRow, resumed bool, snap corpusSnapshot) (int, error) {
 	if !resumed {
@@ -308,7 +308,7 @@ func countAtOrBelowKey(ctx context.Context, db *sql.DB, key availability.Upgrade
 
 // corpusSnapshot is the corpus as an entry sees it: the snapshot caps
 // (MAX(id) of items and of chunks) and the count of rows at or below
-// them (D8).
+// them.
 type corpusSnapshot struct {
 	maxItemID, maxChunkID int64
 	total                 int

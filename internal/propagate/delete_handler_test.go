@@ -1,17 +1,16 @@
 package propagate_test
 
-// Unit tests for the E11 Task 2 delete-propagation handler
-// (t3.o7w.4m.38.na). Mirrors edit_handler_test.go's shape:
+// Unit tests for the delete-propagation handler.
+// Mirrors edit_handler_test.go's shape:
 //   * an invariant-per-assertion suite driven off a testkit-loaded
 //     corpus and one delete-worker run
 //   * a table-driven per-payload disposition suite (malformed /
 //     unresolved / vanished)
 //   * a rollback / pre-delete-state test
-//   * the amendment-specific zero-survivor and re-ingest-yields-fresh-id
+//   * the zero-survivor and re-ingest-yields-fresh-id
 //     cases
 //
-// Scope pins (from the Stale-check amendment on t2.o7w.4m.38 and the
-// ticket t3.o7w.4m.38.na acceptance):
+// Scope pins:
 //
 //   - Item row + FTS row + item embedding row + annotation rows all
 //     gone in the same transaction. FTS shadow-table (search_fts_content)
@@ -24,12 +23,12 @@ package propagate_test
 //     survivor's (source, external_id).
 //   - Zero-survivor case (all constituents of a chunk deleted across
 //     separate delete events): dissolution completes with NO re-chunk
-//     enqueued for the last constituent. Ticket-amended interpretation:
+//     enqueued for the last constituent. Terminal-delete behavior:
 //     the DDL forbids a literal single-item chunk, so "sole-constituent"
 //     is realised here as the terminal delete of a 2+-constituent chunk.
 //   - Re-ingest of the same (source, external_id) via the fake ingester
 //     produces a DIFFERENT internal ID (AUTOINCREMENT never reuses).
-//     No ID-sequence internals asserted (per ticket).
+//     No ID-sequence internals asserted.
 //   - Retirement state reachable from no query surface: the set of
 //     user-visible tables post-delete equals the set pre-delete
 //     (no retirement/tombstone table). sqlite_sequence is not exposed
@@ -163,8 +162,8 @@ func annotationCountForItem(t *testing.T, s *store.Store, itemID int64) int {
 // Main per-invariant test.
 // ------------------------------------------------------------------
 
-// TestDeleteHandler_Invariants exercises every acceptance criterion of
-// ticket t3.o7w.4m.38.na against a real chunk-containing item.
+// TestDeleteHandler_Invariants exercises each invariant
+// against a real chunk-containing item.
 func TestDeleteHandler_Invariants(t *testing.T) {
 	h := loadDeleteHandle(t)
 	ctx := context.Background()
@@ -185,8 +184,8 @@ func TestDeleteHandler_Invariants(t *testing.T) {
 	// rows to remove; the "empty item" case is a weaker precondition
 	// than the general case.
 	if _, err := h.Store.AttachAnnotations(ctx, itemID,
-		[]string{"e11-delete-preserve-tag"},
-		[]store.AnnotationEntry{{Key: "e11-delete-preserve-key", Value: "e11-delete-preserve-value"}},
+		[]string{"propagation-delete-preserve-tag"},
+		[]store.AnnotationEntry{{Key: "propagation-delete-preserve-key", Value: "propagation-delete-preserve-value"}},
 	); err != nil {
 		t.Fatalf("AttachAnnotations: %v", err)
 	}
@@ -337,7 +336,7 @@ func TestDeleteHandler_Invariants(t *testing.T) {
 	for _, n := range postTables {
 		lower := strings.ToLower(n)
 		if strings.Contains(lower, "tombstone") || strings.Contains(lower, "retirement") || strings.Contains(lower, "retired") {
-			t.Errorf("baseline schema contains retirement-shaped table %q — PRD forbids a tombstone surface", n)
+			t.Errorf("baseline schema contains retirement-shaped table %q — the contract forbids a tombstone surface", n)
 		}
 	}
 }
@@ -443,7 +442,7 @@ func TestDeleteHandler_ZeroSurvivor_NoRechunkEnqueued(t *testing.T) {
 
 // ------------------------------------------------------------------
 // AUTOINCREMENT / no-reuse: re-ingest same source external_id after a
-// delete yields a DIFFERENT internal ID. This is the PM decision's
+// delete yields a DIFFERENT internal ID. This is the no-reuse contract's
 // observable half — allocator-internal, not exposed as retirement.
 // ------------------------------------------------------------------
 
@@ -451,7 +450,7 @@ func TestDeleteHandler_ZeroSurvivor_NoRechunkEnqueued(t *testing.T) {
 // (source, external_id) after a delete propagates and asserts the
 // re-ingested item receives an internal ID different from the deleted
 // one. Deliberately does NOT assert monotonicity, gap size, or any
-// other sequence-internal — the ticket forbids ID-sequence assertions.
+// other sequence-internal — the contract forbids ID-sequence assertions.
 func TestDeleteHandler_ReingestYieldsFreshInternalID(t *testing.T) {
 	h := loadDeleteHandle(t)
 	ctx := context.Background()
@@ -614,7 +613,7 @@ func TestDeleteHandler_PayloadCases(t *testing.T) {
 // committing, then assert every pre-delete fact still holds. The single
 // BeginTx/Commit envelope means the invariant is stronger than the path
 // exercises — "any failure ⇒ no side effect" — but the mechanical
-// assertions here match Task 1's precedent.
+// assertions here match precedent.
 func TestDeleteHandler_RollbackLeavesPreDeleteState(t *testing.T) {
 	h := loadDeleteHandle(t)
 	ctx := context.Background()
@@ -631,7 +630,7 @@ func TestDeleteHandler_RollbackLeavesPreDeleteState(t *testing.T) {
 	}
 	// Attach an annotation so its post-rollback survival is observable.
 	if _, err := h.Store.AttachAnnotations(ctx, itemID,
-		[]string{"e11-delete-rollback-tag"}, nil,
+		[]string{"propagation-delete-rollback-tag"}, nil,
 	); err != nil {
 		t.Fatalf("AttachAnnotations: %v", err)
 	}
@@ -681,7 +680,7 @@ func TestDeleteHandler_RollbackLeavesPreDeleteState(t *testing.T) {
 // ------------------------------------------------------------------
 
 // TestAnnotate_ConcurrentDelete_ReturnsTypedNotFound asserts the TOCTOU
-// fix (t3.o7w.4m.38.1t): when an item vanishes between the caller's
+// fix: when an item vanishes between the caller's
 // resolution of an ItemRef and the AttachAnnotations transaction, the
 // caller sees ItemNotFoundByIDError (typed) rather than an FK-backstop
 // infra error. Concretely: pass an ItemRefByID for an item that has
@@ -709,11 +708,11 @@ func TestAnnotate_ConcurrentDelete_ReturnsTypedNotFound(t *testing.T) {
 		t.Fatalf("out-of-band delete: %v", err)
 	}
 	// The store contract: AttachAnnotations returns ErrNotFound when the
-	// FK backstop probe fires INSIDE the tx (fixed post-E9). The core
+	// FK backstop probe fires INSIDE the tx (including the item-deletion race). The core
 	// layer translates that into ItemNotFoundByIDError; here we check
 	// the store contract directly.
 	_, err = h.Store.AttachAnnotations(ctx, preItem.ID,
-		[]string{"e11-toctou-tag"}, nil)
+		[]string{"propagation-toctou-tag"}, nil)
 	if err == nil {
 		t.Fatalf("AttachAnnotations against vanished item returned nil error")
 	}

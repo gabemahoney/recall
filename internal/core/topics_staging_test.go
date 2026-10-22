@@ -513,7 +513,7 @@ func stSeedTS(from, n int) [][]byte {
 // between after each page that has more, and returns the Topics read in order.
 
 // ---------------------------------------------------------------------------
-// Status beside a staged add (Epic 12): the Topic block's owner figures and
+// Status beside a staged add: the Topic block's owner figures and
 // admin's totals never count a stage that is not published.
 // ---------------------------------------------------------------------------
 
@@ -559,7 +559,7 @@ func (e *addEnvTO) statusTS(t *testing.T, owner string) stFiguresTS {
 }
 
 // ---------------------------------------------------------------------------
-// Remove and delete beside a staged add (Epic 8): the owner's lease makes
+// Remove and delete beside a staged add: the owner's lease makes
 // them wait, as every write of the owner does; an expired lease is abandoned
 // in their own transaction; another owner never waits.
 // ---------------------------------------------------------------------------
@@ -789,7 +789,7 @@ func TestTopicsStaging_MergeAbandonsExpiredLeaseInOwnCommit(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// The staged remove (Epic 8): the same flow as the staged add, with marks in
+// The staged remove: the same flow as the staged add, with marks in
 // place of rows. A remove stages above store.TopicInlineRemoveValues distinct
 // values, or when its by-bytes reads would pass the read bound.
 // ---------------------------------------------------------------------------

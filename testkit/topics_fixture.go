@@ -22,25 +22,24 @@ import (
 	"github.com/gabemahoney/recall/internal/worker"
 )
 
-// The Topic key fixture (SR-17.4, part; SR-17.6): the one source of
+// The Topic key fixture : the one source of
 // Topic key test literals. Every key input the key-pipeline test
 // (internal/topickey) feeds in, and every outcome it expects, lives
 // here, so no test file outside testkit holds a key literal.
 //
 // This file holds the key-pipeline part only:
 //
-//   - The SR-3.1 rule texts and the parameter labels callers pass.
-//   - Placeholder keys built from the placeholder "Example Person"
-//     (REQ-0, SR-0.1). No real person's name appears; non-name Unicode
+//   - The rule texts and the parameter labels callers pass.
+//   - Placeholder keys built from the placeholder "Example Person". No real person's name appears; non-name Unicode
 //     examples such as the sharp-s street word are allowed.
 //   - Fold-equal sets (TopicKeyFoldSets): members with one folded form.
 //   - The accent pair, which stays two keys.
 //   - Keys the pipeline keeps intact (TopicKeyKeptIntact).
 //   - Refused keys with their expected rule (TopicKeyRefusedEmpty,
 //     TopicKeyRefusedInvalidUTF8, TopicKeyRefusedControlOrFormat).
-//   - The SR-3.2 golden table (TopicKeyGoldenTable).
+//   - The golden table (TopicKeyGoldenTable).
 //
-// Later Epics add the rest of SR-17.4 to this file: aliases, values,
+// The same file also holds: aliases, values,
 // query words, input-file contents, size builders, seeds and bulk
 // builders. The raw MCP argument builders live in topic_raw_args.go. topics.yaml states live in
 // topics_config_fixture.go and message results' topic_summary in
@@ -54,16 +53,16 @@ import (
 // control, format or non-ASCII character, and every invalid byte, is
 // written as an escape.
 //
-// The distinctive key spellings are registered in the SR-10.1 deny-set
+// The distinctive key spellings are registered in the deny-set
 // (AllTopicFixtureLiterals, see lint_test.go). Identifiers name roles,
 // never a person or a fixture word, because the deny-set matches
 // identifiers in test files too.
 
 // ---------------------------------------------------------------------
-// Rule texts and parameter labels (SR-3.1)
+// Rule texts and parameter labels
 // ---------------------------------------------------------------------
 
-// The SR-3.1 rule texts, in check order, as the SRD spells them. A
+// The rule texts, in check order, as specified. A
 // refusal's text is "<label>: <rule text>".
 const (
 	TopicKeyRuleEmpty           = "empty after trimming whitespace"
@@ -71,7 +70,7 @@ const (
 	TopicKeyRuleControlOrFormat = "contains a control or format character"
 )
 
-// The SR-3.1 parameter labels: the caller's key, into_key and from_key,
+// The parameter labels: the caller's key, into_key and from_key,
 // and a sample alias label at index TopicKeyLabelAliasIndex.
 const (
 	TopicKeyLabelKey        = "key"
@@ -207,7 +206,7 @@ var TopicKeyFoldSets = []TopicKeyFoldSet{
 }
 
 // ---------------------------------------------------------------------
-// Accepted keys: kept intact, and the golden table (SR-3.2)
+// Accepted keys: kept intact, and the golden table
 // ---------------------------------------------------------------------
 
 // TopicKeyRow is one pipeline input and its expected outcome. An empty
@@ -235,7 +234,7 @@ var TopicKeyKeptIntact = []TopicKeyRow{
 	{Name: "a decomposed accent is kept in the written form and composed in the folded form", Input: TopicKeyAccentedDecomposed, Written: TopicKeyAccentedDecomposed, Folded: TopicKeyAccentedFolded},
 }
 
-// TopicKeyGoldenTable is the SR-3.2 golden table: rows whose outcome
+// TopicKeyGoldenTable is the golden table: rows whose outcome
 // depends on the Unicode 15.0.0 data and on folding being full,
 // non-Turkic and applied after NFC.
 var TopicKeyGoldenTable = []TopicKeyRow{
@@ -286,7 +285,7 @@ var TopicKeyGoldenTable = []TopicKeyRow{
 }
 
 // ---------------------------------------------------------------------
-// Refused keys (SR-3.1 check order)
+// Refused keys (check order)
 // ---------------------------------------------------------------------
 
 // TopicKeyRefusal is a key the pipeline refuses and the rule text of
@@ -361,12 +360,12 @@ func topicKeyControlOrFormatRefusals() []TopicKeyRefusal {
 }
 
 // ---------------------------------------------------------------------
-// Store-test placeholders (Epic 6a: internal/store topics_test.go)
+// Store-test placeholders (internal/store topics_test.go)
 // ---------------------------------------------------------------------
 //
 // The placeholders the Topic store's tests use for keys, values, hashes,
 // derived vector keys, vectors and numbers, so no store test holds a
-// key, value, owner, size or limit literal (SR-17.6). Owners are
+// key, value, owner, size or limit literal. Owners are
 // JSONLPosterID(JSONLBotOne) and JSONLBotTwo, models are
 // UpgradeFakeModelIDAlpha and UpgradeFakeModelIDBeta, and limits are the
 // store's exported constants.
@@ -380,7 +379,7 @@ var TopicStoreKeys = [...]store.TopicSeedKey{
 	{Written: "Example Sidekick", Folded: "example sidekick"},
 }
 
-// SR-16.2's full worst-case workloads. Limits are derived from the store/core;
+// the full worst-case workloads. Limits are derived from the store/core;
 // these named populations are never reduced by the acceptance test.
 const (
 	TopicLockValues            = int(TopicsConfigDefaultMaxValues)
@@ -439,7 +438,7 @@ func TopicStoreValues(count, size int) [][]byte {
 	return out
 }
 
-// The store's single-transaction threshold counts (SR-8.2, SR-17.4).
+// The store's single-transaction threshold counts.
 // TopicStoreAtThreshold fits the store's row budget; TopicStoreOverThreshold
 // exceeds it. Public input acceptance is independently bounded before
 // deduplication, so oversized public lists are refusal cases. Successful core
@@ -505,7 +504,7 @@ func TopicStoreRepeatedItems() [][]byte {
 	return append(items, items[:TopicStoreRepeatedTail]...)
 }
 
-// The inline limit's named counts (SR-8.1, SR-17.4): without a current or
+// The inline limit's named counts: without a current or
 // listed model a value costs its value and value-index rows. The vector
 // variants also count one possible current-model vector per value. Both
 // families derive their thresholds from the store's exported limits.
@@ -688,7 +687,7 @@ func TopicStoreVector(seed int) []float32 {
 }
 
 // ---------------------------------------------------------------------
-// Owner lease placeholders (Epic 6a: RECALL_TOPIC_LEASE_TTL_MS)
+// Owner lease placeholders (RECALL_TOPIC_LEASE_TTL_MS)
 // ---------------------------------------------------------------------
 
 // TopicStoreShortLeasePeriod is the short lease period a seam test sets
@@ -729,7 +728,7 @@ var TopicStoreLeaseTTLInvalid = []struct{ Name, Value string }{
 }
 
 // ---------------------------------------------------------------------
-// Read-order fixtures (Epic 7: get, list and owners)
+// Read-order fixtures (get, list and owners)
 // ---------------------------------------------------------------------
 
 // TopicReadOrderKeys are four store-test keys in the order list reads them:
@@ -756,7 +755,7 @@ func TopicReadOrderKeyWritten() []string {
 	return out
 }
 
-// The page results' JSON keys in SR-5.9's order, each the whole object.
+// The page results' JSON keys in their wire order, each the whole object.
 var (
 	// TopicGetResultKeys: a found get page. A page of a Topic with no
 	// alias still holds `aliases` (empty).
@@ -825,7 +824,7 @@ func TopicOwnerIdentities(n int) []string {
 }
 
 // ---------------------------------------------------------------------
-// Search fixtures (Epic 3: lexical Topic search in the store and core)
+// Search fixtures (lexical Topic search in the store and core)
 // ---------------------------------------------------------------------
 //
 // One world for the search tests, seeded through core add (TopicSearchSeeds)
@@ -1027,7 +1026,7 @@ var TopicSearchHigherIsBetter = struct {
 	Text, Key, Better, Worse string
 }{TopicSearchWordA, TopicSearchKeyHarbor, topicSearchValueRepeated, topicSearchValueAlone}
 
-// TopicSearchTieHits are the tie set's values in SR-6.5 order for the query
+// TopicSearchTieHits are the tie set's values in order for the query
 // TopicSearchWordD: every one has the same score (the same two-token value
 // text, the keys holding no query word), so the order is the folded display
 // key code-point order (TopicReadOrderKeys: apple, banana, Zebra, Eclair,
@@ -1168,7 +1167,7 @@ func TopicSearchWantTooLarge(n int) string {
 	return fmt.Sprintf("text: %d bytes exceeds the %d-byte limit for semantic and hybrid search", n, core.TopicEmbeddingBound)
 }
 
-// The search texts of the catalogue, as the PRD spells them.
+// The search texts of the catalogue, as specified.
 const (
 	TopicSearchWantTextRequired    = "text: required; use recall topic get or recall_topic_get to retrieve a Topic in full"
 	TopicSearchWantTextInvalidUTF8 = "text: not valid UTF-8"
@@ -1224,7 +1223,7 @@ func TopicSearchOwnerSeeds(i int) []TopicCoreSeed {
 // ---------------------------------------------------------------------
 
 // AllTopicFixtureLiterals enumerates this file's distinctive key
-// spellings for the SR-10.1 deny-set: the placeholder spellings, the
+// spellings for the deny-set: the placeholder spellings, the
 // accented spellings and the sharp-s street word's spellings. Never a
 // lone character, an invisible character, an escape-only string, a
 // rule text, a parameter label or a short common word.
@@ -1289,7 +1288,7 @@ var AllTopicFixtureLiterals = []string{
 	TopicAliasValue,
 }
 
-// TopicMergeBound is CE-18's pair of independently legal Topics.
+// TopicMergeBound is pair of independently legal Topics.
 type TopicMergeBound struct {
 	IntoKeys, FromKeys []string
 	Value              []byte

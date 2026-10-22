@@ -1,8 +1,8 @@
 package acceptance
 
 // Tests: `make install` success paths, atomic replacement and build-failure
-// cleanup (SR-16.1, Epic 2 Acceptance Criterion 1), and the supervisor
-// assets install adds (SR-16.1, SR-16.2, Epic 3 Acceptance Criterion 2).
+// cleanup, and the supervisor
+// assets install adds.
 //
 // Every test runs the repo's real Makefile against a throwaway checkout
 // from testkit.NewInstallFixture, with a test-owned HOME, TMPDIR, config
@@ -14,7 +14,7 @@ package acceptance
 //     branch or detached, untracked-only, gitignored-only, main's commit
 //     also carrying a release tag) and HEAD at the commit an annotated
 //     vMAJOR.MINOR.PATCH release tag points at, with local main older or
-//     absent (Bug b.f5v). The gate line names main or the tag, the stamp's
+//     absent. The gate line names main or the tag, the stamp's
 //     revision is that commit, vcs.modified is true only for untracked
 //     files, and the dirty warning appears exactly then.
 //   - The default install location under HOME (binary, scripts, autostart
@@ -42,7 +42,7 @@ package acceptance
 //     prints the install directory overrides and the helper binary as
 //     given; neither runs a payload in a name (a sentinel file never
 //     appears).
-//   - The visibility.yaml step (SR-16.1), with the step's helper binary
+//   - The visibility.yaml step, with the step's helper binary
 //     pointed at the testkit-built recall (InstallFixture.UseRecallHelper):
 //     a fresh state directory gets exactly an empty visibility.yaml, kept
 //     (content and inode) by a reinstall; a connector deployment with the
@@ -93,7 +93,7 @@ const installDirtyWarning = "untracked files present"
 // untracked files, and prints the dirty warning exactly when it is so
 // marked.
 //
-// The release-tag cases are Bug b.f5v's upgrade path: on a host whose
+// The release-tag cases are the upgrade path: on a host whose
 // local main is older than the release (or absent), HEAD detached at the
 // annotated tag installs that tag's commit.
 func TestInstallProceedingStates(t *testing.T) {

@@ -154,7 +154,7 @@ type TopicReleaseKeyRanking struct {
 const TopicReleaseAwaitingCount = 20000
 
 // TopicReleaseRankingOwner leaves the upgrade's original seven-owner workload
-// and all of its capacity intact when EA-13 adds a separate ranking population.
+// and all of its capacity intact when adds a separate ranking population.
 func TopicReleaseRankingOwner() string { return TopicOwnerIdentityOf(TopicReleaseAwaitingCount) }
 
 // CheckTopicReleaseRanking requires every target, exactly once, before the
@@ -367,8 +367,8 @@ func TopicTimeToSearchable(tb testing.TB, h *ServeHarness, owner, key, value str
 const TopicReleaseUpgradeBacklog = TopicReleaseOwnerCount * (int(TopicsConfigDefaultMaxValues) - 3)
 const TopicReleaseUpgradeWait = 30 * time.Minute
 
-// TopicReleasePhaseDrainWait is the test-only budget for reaching SR-11.5's
-// phase-completion condition; SR-11.5 specifies no drain-time target.
+// TopicReleasePhaseDrainWait is the test-only budget for reaching the
+// phase-completion condition; the contract specifies no drain-time target.
 const TopicReleasePhaseDrainWait = 105 * time.Minute
 
 const TopicReleaseWindowPoll = 25 * time.Millisecond

@@ -1,7 +1,7 @@
 package mcp
 
 // Scope: the canonical tool-name collection (toolNames) is the SINGLE
-// source of truth for BOTH registration and membership (SR-4.1). This
+// source of truth for BOTH registration and membership. This
 // file is the drift guard that pins that invariant end-to-end:
 //
 //   - Tools, the list a real in-process server registers and the stdio
@@ -65,7 +65,7 @@ func TestToolset_MembershipPredicateMatchesCollection(t *testing.T) {
 }
 
 // TestToolset_CollectionIsExactlyTheToolConstants pins the collection's
-// contents to exactly the current tools (SR-8.1 added the poster reads and
+// contents to exactly the current tools (including the poster reads and
 // the membership reads; the Topic usage read, the Topic add and the get, list and
 // owners reads, the Topic search and the two alias writes and merge are the last eleven), named through the existing constants — no tool-name
 // literals and no count literal. If a constant is added to the collection (or one is

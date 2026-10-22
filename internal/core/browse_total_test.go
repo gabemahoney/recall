@@ -1,6 +1,6 @@
 package core_test
 
-// Browse total_matching magnitude tests (b.b81). QueryPage attaches, on
+// Browse total_matching magnitude tests. QueryPage attaches, on
 // BROWSE responses only, the full count of items the filter matches
 // (Page.TotalMatching) so a caller reading "showing newest N of TOTAL"
 // SEES that older on-topic evidence exists beyond the newest-k window and
@@ -58,7 +58,7 @@ func browsePageBT(t *testing.T, h *testkit.Handle, filter core.Filter, k int) *c
 }
 
 // TestQueryPage_BrowseTotalMatching_ExceedsPage is the DESIGNATED
-// REGRESSION test for b.b81. It loads the opt-in bulk channel — a
+// Regression test for whole-population counts. It loads the opt-in bulk channel — a
 // single-author, single-scope population of BulkNoiseItemCount (110) items
 // — and browses it with a small k. The delivered page
 // is only k rows, but the response must report the FULL matching count so a
@@ -321,7 +321,7 @@ func TestQueryPage_BrowseTotalMatching_StableAcrossPages(t *testing.T) {
 // the population and under the corpus). The delivered chain is capped at
 // 10, but total_matching must still report the full 110 — otherwise a
 // caller reading "showing newest 10 of 10" would wrongly conclude it had
-// covered the whole population, the exact blindness b.b81 fixes.
+// covered the whole population, the count-truncation regression this covers.
 func TestQueryPage_BrowseTotalMatching_IndependentOfMaxTotal(t *testing.T) {
 	h := testkit.Load(t, testkit.Options{
 		IncludeOptionalChannels: []string{testkit.ChannelBulkNoiseFanout},
@@ -361,7 +361,7 @@ func TestQueryPage_BrowseTotalMatching_IndependentOfMaxTotal(t *testing.T) {
 }
 
 // TestQueryPage_BrowseTotalMatching_QuotaExhaustedEmptyPageCarriesTotal
-// pins the b.b81 quota-exhausted contract: the early-return empty page
+// pins the quota-exhausted contract: the early-return empty page
 // (reached when a resumed cursor's Delivered has already met MaxTotal)
 // must STILL carry a non-nil total. We hand-craft a browse cursor sitting
 // exactly at the boundary (Delivered == MaxTotal) — the same construction
@@ -415,7 +415,7 @@ func TestQueryPage_BrowseTotalMatching_QuotaExhaustedEmptyPageCarriesTotal(t *te
 }
 
 // TestQueryPage_BrowseTotalMatching_PairsPathStableAcrossPages pins the
-// inline-sink path (b.b81 single-fetch) on a MULTI-PAGE browse chain: a
+// inline-sink path (single-fetch) on a MULTI-PAGE browse chain: a
 // pairs-bearing browse whose filtered population spans more than one page
 // reports the full filtered population on EVERY page. The existing
 // pairs-path test is single-page (k=1); this walks a real second page so

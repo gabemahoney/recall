@@ -3,7 +3,7 @@ package testkit
 // The MCP dial helpers' response headroom (surfacerunner.go's dialMCP,
 // shared by DialMCPHTTP and DialMCPHTTPCaller): a session they open reads
 // a server-sent event larger than sdk.DefaultMaxEventSize, up to
-// mcp.MaxResponseEventBytes (SR-14.5, SR-17.3). The runners built on these
+// mcp.MaxResponseEventBytes. The runners built on these
 // helpers are covered by the acceptance tests that use them; the figure
 // the headroom must reach is pinned in mcp_sizes_test.go.
 

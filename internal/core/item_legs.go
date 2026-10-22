@@ -1,6 +1,6 @@
 package core
 
-// Item-leg depth on a chunked store (b.vwm).
+// Item-leg depth on a chunked store.
 //
 // The paginated pipeline delivers envelopes, and its budget (max_total) and
 // has-more probe (the +1) count envelopes. The item legs rank items, and
@@ -25,7 +25,7 @@ package core
 // It is a pure function of the cursor-frozen normalized query and the store,
 // and is independent of the doubling schedule (up to the KNN's tie handling
 // at the cut), so every page of a chain ranks at the same depth and sees the
-// same total order (SR-5.4). Where the base depth already folds into
+// same total order. Where the base depth already folds into
 // maxTotal+1 envelopes (any store without chunks, or a ranking whose head is
 // not crowded by constituents) it is the base depth and nothing changes.
 // Hybrid deepens both legs together, so its depth stays uniform; its fused
@@ -41,7 +41,7 @@ package core
 // hybrid, whose RRF fused scores change with depth (an item left below
 // the depth could fuse higher at a deeper one), nor under
 // --half-life-days, where applyRecencyDecay re-scores the list after the
-// fold. Both limitations predate b.vwm; deepening does not widen them.
+// fold. Deepening changes neither limitation.
 //
 // # Cost
 //
@@ -49,7 +49,7 @@ package core
 // ranking, as before; on a chunked corpus a crowded head makes deepening
 // routine rather than rare. Deepening re-ranks the legs from state
 // resolved once per query: the semantic leg reuses its one query
-// embedding (SR-9) and its candidate list, so each extra ranking is one KNN
+// embedding and its candidate list, so each extra ranking is one KNN
 // over the visible candidates; the lexical leg issues one FTS statement, or
 // none on the pairs path, whose full ranked fetch is reused. Each ranking
 // also takes one chunkify snapshot read. The depth doubles, so a query takes
@@ -174,7 +174,7 @@ func foldItemHits(ctx context.Context, s *store.Store, legs itemLegs, mode coret
 		// depth, so a binary search finds it. Each probe ranks from the
 		// legs' caches and counts against the deepest snapshot, which
 		// covers every shallower hit, so the search reads nothing; the
-		// cut-back hits fold from that same snapshot (SR-2.3: one
+		// cut-back hits fold from that same snapshot (one
 		// consistent read).
 		lo, hi := short, depth
 		for hi-lo > 1 {

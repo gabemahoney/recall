@@ -1,6 +1,6 @@
 package testkit
 
-// JSONL connector record rendering (SR-18.2: no inline JSONL in test
+// JSONL connector record rendering (no inline JSONL in test
 // files). Tests build records as JSONLRecord values from the constants
 // in jsonl_fixtures.go and render them here; the embedded fixtures
 // under testdata/jsonl/ are checked against the same rendering (see

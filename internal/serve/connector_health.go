@@ -1,6 +1,6 @@
 package serve
 
-// Connector health for status (SR-14.3): the store-backed
+// Connector health for status: the store-backed
 // implementation of availability.ConnectorHealthSource, shared by the
 // resident process (BuildAvailabilityProbes) and the one-shot CLI
 // (OpenOneshotAvailability), so both surfaces read the same durable
@@ -68,7 +68,7 @@ func newConnectorHealthSource(s *store.Store, dep core.Deployment) availability.
 // hasIngestSource reports whether a resolved deployment has an ingest
 // source (availability.Probes.IngestSourceConfigured): at least one
 // connector instance is configured, enabled or not, and the connector
-// rules judge its ingest path (SR-14.3). Open mode has none, and neither
+// rules judge its ingest path. Open mode has none, and neither
 // does a config error, whose instances are unknown; their ingest path
 // reports availability.ReasonNoIngestSource.
 func hasIngestSource(dep core.Deployment) bool {

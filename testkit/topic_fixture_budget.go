@@ -27,9 +27,9 @@ const (
 	topicLockFixtureWorkBudget  = topicLockFixturePassBudget + topicLockFixtureChurnBudget + topicLockFixtureMergeBudget + topicLockFixtureOtherBudget
 )
 
-// TopicLockFixtureTimeout covers the complete SR-16.2 workload from fixture
+// TopicLockFixtureTimeout covers the complete workload from fixture
 // creation. Every pass batch gets one spacing interval plus the full permitted
-// hold, following the merge call budget above. Gate #5 (b.bd4) observed about
+// hold, following the merge call budget above. Gate #5 observed about
 // 200 vector deletions/s, versus 32/150ms = 213/s from spacing alone; the added
 // hold allowance covers slower batches without relaxing their hold assertion.
 //

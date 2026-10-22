@@ -1,13 +1,13 @@
 package supervise_test
 
-// Scope: the supervisor as processes (Epic 3 AC 1, SR-16.2, SR-18.4).
+// Scope: the supervisor as processes.
 // Every test runs `recall supervise run | stop | restart` from the testkit
 // hook binary against the fake child (as serve and as both healthy
 // sidecars), in test-owned XDG, config, state and control directories, on
 // PickSupervisorPort ports; testkit's harness reaps every process in cleanup.
 // Covered here:
 //
-//   - serve relaunch after a SIGKILL (Epic 3 AC 1's first relaunch within
+//   - serve relaunch after a SIGKILL (first relaunch within
 //     10 s): the supervisor logs the exit with the production first delay
 //     as its backoff and launches serve within that backoff plus
 //     scheduling slack of the exit line, never before the delay; the
@@ -37,7 +37,7 @@ package supervise_test
 // (portowner_test.go),
 // serve's environment (env_test.go), CLI argument handling and per-class
 // refusal wording (cmd/recall), the respawn loop's relaunch of a killed
-// supervisor (T4).
+// supervisor.
 
 import (
 	"context"
@@ -69,7 +69,7 @@ const (
 	supStartupBound = time.Minute
 
 	// supRelaunchBound is the same kind of backstop on a wait for an exit
-	// or a relaunch. Epic 3 AC 1's 10 s bound on a child's first relaunch
+	// or a relaunch. The 10 s bound on a child's first relaunch
 	// is checked from the supervisor log instead (supWaitExitLogged,
 	// supWaitRelaunchLogged): the exit's logged backoff is the production
 	// first delay, and the launch follows within that backoff plus
@@ -193,7 +193,7 @@ func supWaitRelaunchLogged(t *testing.T, h *testkit.SupervisorHarness, exit supL
 
 // supRequireFirstRelaunchLogged checks from the supervisor log the
 // relaunch after child's launch running exits, running being its record
-// taken while it ran (Epic 3 AC 1, SR-16.2): the exit is logged with the
+// taken while it ran: the exit is logged with the
 // backoff for one failure more than running's consecutive failures, and
 // the launch follows within that backoff plus supRelaunchSlack of reading
 // the exit line. It returns the relaunch's pid. The backoff is the

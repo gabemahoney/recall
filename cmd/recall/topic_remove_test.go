@@ -1,7 +1,7 @@
 package main
 
-// The `recall topic remove` and `recall topic delete` bindings (SR-5.1,
-// SR-4.5, SR-7.1, SR-7.4, SR-14.2), driven in-process through Execute under
+// The `recall topic remove` and `recall topic delete` bindings, driven
+// in-process through Execute under
 // isolate() over one prepared enforced deployment, copied per case (the
 // topic_test.go fixtures). A Topic is created by a real `topic add` before
 // each remove or delete; keys and values come from testkit.
@@ -137,7 +137,7 @@ func TestTopicRemove_InputForms(t *testing.T) {
 	}
 }
 
-// TestTopicRemove_InputFileContents: the splitting rule (SR-5.1) over the
+// TestTopicRemove_InputFileContents: the splitting rule over the
 // shared input-file contents, from a file and from standard input: the items
 // an add of the same content stored are the items a remove finds, byte for
 // byte; a content with an empty item or no item gets core's text.

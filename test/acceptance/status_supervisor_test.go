@@ -1,6 +1,6 @@
 package acceptance
 
-// Supervisor block on the status surfaces (SR-16.4; Epic 3 AC 1). The
+// Supervisor block on the status surfaces. The
 // supervisor's state is written into the state directory with
 // testkit.WriteSupervisorState (the production writer); no supervisor
 // runs. Three tests:
@@ -11,7 +11,7 @@ package acceptance
 //   - Serve down: with the serve process stopped, one-shot `recall
 //     status --json` and the table still show the block with the
 //     recorded child states, and exit 0.
-//   - Sidecars (Epic 4 AC 1): one resident serve, the state rewritten
+//   - Sidecars: one resident serve, the state rewritten
 //     per case: both sidecars running, an embedder port conflict, the
 //     chunker in backoff, not_started children with their reasons,
 //     serve started degraded with the embedder missing and with both
@@ -289,7 +289,7 @@ func freeLoopbackPort(t *testing.T) int {
 // through CLI and MCP status. Every case: both surfaces agree field by
 // field and show the children as recorded; the table shows each
 // recorded reason and serve's degraded start; and cutting the block out
-// leaves the healthy goldens byte for byte (SR-17: the block is the only
+// leaves the healthy goldens byte for byte (the block is the only
 // difference). The degraded cases also name the missing sidecars on
 // each surface directly, in start order.
 func TestStatusSupervisor_SidecarStatesOnBothSurfaces(t *testing.T) {

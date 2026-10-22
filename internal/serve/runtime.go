@@ -2,12 +2,11 @@ package serve
 
 // Runtime: the process-wide resource bundle a resident `recall
 // serve` session owns — the opened *store.Store plus the started
-// background workers (E10 Task 1 subtask hk, per the ticket's
-// stale-check "serve opens the store ONCE and passes *store.Store
-// to core.QueryPage/core.Annotate"). This file DOES import
+// background workers. Serve opens the store ONCE and passes *store.Store
+// to core.QueryPage/core.Annotate. This file DOES import
 // internal/store and internal/worker; that is allowed because the
 // serve package is the process host, not a binding surface. The
-// binding constraint the E10 charter pins is that a binding surface
+// binding constraint is that a binding surface
 // (e.g. internal/mcp) may only reach the store through the *store.Store
 // handle this Runtime exposes.
 //
@@ -23,9 +22,9 @@ package serve
 //
 // # Degradation posture
 //
-// The subtask ticket's stale-check pins the expected behavior when
-// a backend env is unset: "degrade/skip per how the CLI handles an
-// unset RECALL_EMBEDDER rather than refusing to start". Concretely:
+// An unset backend environment variable degrades or skips the worker,
+// matching the CLI's handling of an unset RECALL_EMBEDDER, rather than
+// refusing to start. Concretely:
 //
 //   - Store open failure is fatal — no state directory, no serve.
 //   - Embedder resolution failure (e.g. RECALL_EMBEDDER=fake without
@@ -34,7 +33,7 @@ package serve
 //     Queries against a state directory whose embedder is offline
 //     still work for lexical/browse modes.
 //   - LLM sidecar unavailable (llm.New rejects a non-loopback host,
-//     etc.): chunk worker runs tier-1-only (nil Resolver, the E7
+//     etc.): chunk worker runs tier-1-only (nil Resolver, the
 //     drop-the-boundary semantics), summary worker is skipped.
 //
 // A missing backend at start-up is intentional operator flexibility,
@@ -44,8 +43,8 @@ package serve
 //
 // # Embedder gate
 //
-// OpenRuntime creates the process's one embedder gate (SR-10.5,
-// internal/embedgate) before any worker starts, whether or not an
+// OpenRuntime creates the process's one embedder gate (internal/embedgate)
+// before any worker starts, whether or not an
 // embedder resolved, with its log sink built from the
 // RECALL_EMBED_GATE_LOG test seam (an unopenable path is silent). The
 // embed, chunk and Topic embed workers receive it; EmbedGate exposes it for
@@ -98,7 +97,7 @@ import (
 )
 
 // RequiredEmbeddingDim is the vec0 table dimension the config loader
-// (E15 t3.o7w.zn.3b.fy) compares against. Re-exported here so
+// compares against. Re-exported here so
 // cmd/recall/serve.go can name it without importing internal/store
 // directly (cmd/ store-handle firewall).
 const RequiredEmbeddingDim = store.EmbeddingDim
@@ -134,13 +133,13 @@ type Runtime struct {
 	// through their own Options fields.
 	Store *store.Store
 
-	// Availability is the SR-8 status provider assembled by
+	// Availability is the status provider assembled by
 	// BuildAvailabilityProbes. cmd/recall/serve.go sets this once at
 	// start, after ResolveDeployment, so a connector deployment's
 	// connector health is wired in. Binding surfaces read it:
 	// buildQueryClosure passes it to core.WithAvailability so every
 	// query on the resident-process path inherits the pre-dispatch
-	// refusal gate (SR-4.2); the MCP recall_status closure calls its
+	// refusal gate; the MCP recall_status closure calls its
 	// Status method (via core.Status).
 	Availability core.StatusProvider
 
@@ -160,7 +159,7 @@ type Runtime struct {
 	// connectors.yaml (Deployment.Config.Connectors, for the connector
 	// scheduler) and the latch. It is fixed for the process lifetime:
 	// neither a later file edit nor a latch set by another process
-	// changes it (SR-3.2, SR-13). The query and annotate closures pass
+	// changes it. The query and annotate closures pass
 	// the core access gate's outcome on it (core.GatedVisibility), and
 	// recall_status reports its mode. The zero value (not yet resolved)
 	// is never open to the gate: it refuses every message read and
@@ -174,7 +173,7 @@ type Runtime struct {
 	TopicsConfig config.TopicsConfig
 
 	// TopicDatabaseProbe is the database probe of the availability probes
-	// serve built: every Topic call consults it (SR-7.2, SR-7.5).
+	// serve built: every Topic call consults it.
 	// cmd/recall/serve.go sets it with
 	// Availability. Nil means no probe.
 	TopicDatabaseProbe core.TopicDatabaseProbe
@@ -185,8 +184,8 @@ type Runtime struct {
 	TopicEmbedderProbe core.TopicEmbedderProbe
 
 	// ingestSink is the canonical core-side ingest sink, built by
-	// SetSinkAvailability, which also binds its ingest-refusal gate
-	// (E15 D4). The connector scheduler emits through it
+	// SetSinkAvailability, which also binds its ingest-refusal gate.
+	// The connector scheduler emits through it
 	// (StartConnectors).
 	ingestSink *core.IngestSink
 
@@ -196,7 +195,7 @@ type Runtime struct {
 	// bypass the gate.
 	sinkGateBound bool
 
-	// embedGate is the process's one embedder gate (SR-10.5), created
+	// embedGate is the process's one embedder gate, created
 	// by OpenRuntime before any worker starts and handed to the embed
 	// and chunk workers. Read it through EmbedGate. Nil on a Runtime
 	// not built by OpenRuntime, which is valid and ungated.
@@ -264,7 +263,7 @@ func OpenRuntime(ctx context.Context, stateDir string, logSink io.Writer) (*Runt
 	}
 	rt := &Runtime{Store: s, workerStopTimeout: DefaultWorkerStopTimeout, stateDir: stateDir}
 
-	// The embedder gate (SR-10.5) exists before any worker starts and
+	// The embedder gate exists before any worker starts and
 	// whether or not an embedder resolves: phase-two producers take it from
 	// the runtime, and with no embedder it simply stays idle. Its log
 	// sink is the RECALL_EMBED_GATE_LOG test seam (nil when unset; an
@@ -301,9 +300,9 @@ func OpenRuntime(ctx context.Context, stateDir string, logSink io.Writer) (*Runt
 		warn(logSink, "summary worker disabled: %v", err)
 	}
 
-	// Edit/Delete propagation workers (E11 t3.o7w.4m.tf.hu): these
+	// Edit/Delete propagation workers: these
 	// drain the PendingEditPropagate / PendingDeletePropagate queues
-	// that core.IngestSink commits as enqueue-as-ack (SR-1.7). They
+	// that core.IngestSink commits as enqueue-as-ack. They
 	// depend only on the store — no embedder, no LLM sidecar — so
 	// they always start when the store is open. A construction/start
 	// error would be a structural bug (Options.Store is the only
@@ -473,7 +472,7 @@ func (p prefixWriter) Write(b []byte) (int, error) {
 	return len(b), nil
 }
 
-// EmbedGate returns the process's one embedder gate (SR-10.5), created
+// EmbedGate returns the process's one embedder gate, created
 // by OpenRuntime before any worker started and already handed to the
 // embed and chunk workers. Every other background embed producer in
 // serve passes it too: cmd/recall/serve.go hands it to the upgrade
@@ -595,7 +594,7 @@ func (rt *Runtime) startEmbedWorker(ctx context.Context, emb core.Embedder, _ io
 }
 
 // startChunkWorker builds and starts the chunk worker. The tier-2
-// LLM Resolver is optional — a nil Resolver preserves the E7
+// LLM Resolver is optional — a nil Resolver preserves the
 // drop-the-boundary tier-1 semantics documented in
 // internal/worker/chunk.go. Reflecting that policy here means the
 // worker still runs when the llama-server sidecar is offline. The
@@ -660,7 +659,7 @@ func (rt *Runtime) startSummaryWorker(ctx context.Context, logSink io.Writer) er
 
 // startEditPropagateWorker builds and starts the edit-propagation
 // worker. It drains coretype.PendingEditPropagate rows enqueued by
-// core.IngestSink (enqueue-as-ack, SR-1.7). No embedder or LLM
+// core.IngestSink (enqueue-as-ack). No embedder or LLM
 // dependency — the propagate handler goes through store.PropagateEdit
 // which reworks affected chunks by enqueueing re-chunk/re-embed jobs
 // on the same pending queue the existing chunk/embed workers drain.
@@ -691,7 +690,7 @@ func (rt *Runtime) startDeletePropagateWorker(ctx context.Context) error {
 	return nil
 }
 
-// BuildAvailabilityProbes assembles the SR-8 status provider for the
+// BuildAvailabilityProbes assembles the status provider for the
 // resident-process surfaces. The five signals come from:
 //
 //   - DB: rt.Store.DB() — always present once OpenRuntime returned.
@@ -706,10 +705,10 @@ func (rt *Runtime) startDeletePropagateWorker(ctx context.Context) error {
 //   - Upgrade: the canonical upgrade-state reader over the store DB.
 //
 // In a connector deployment it also wires the connector health of the
-// enabled instances (SR-14.3), read from the store's durable rows. Open
+// enabled instances, read from the store's durable rows. Open
 // mode wires none.
 //
-// It also wires the supervisor block reader (SR-16.4) over the runtime's
+// It also wires the supervisor block reader over the runtime's
 // state directory, the same directory the one-shot CLI path reads, so
 // both status surfaces produce the same block. A Runtime built without
 // OpenRuntime (no state directory) carries no block.
@@ -769,7 +768,7 @@ func (rt *Runtime) BuildAvailabilityProbes(logSink io.Writer) *availability.Prob
 	}
 }
 
-// SetSinkAvailability binds the SR-8 ingest-refusal gate (E15 D4) on
+// SetSinkAvailability binds the ingest-refusal gate on
 // the runtime's canonical ingest sink, building the sink on first use.
 // cmd/recall/serve.go calls it once the availability provider is built
 // and before StartConnectors, which refuses to start until a non-nil

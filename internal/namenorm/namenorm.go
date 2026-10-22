@@ -1,10 +1,10 @@
 // Package namenorm is the one implementation of poster-name
 // normalization. It provides two forms of a name:
 //
-//   - Compare (SR-7.2): the form names are accrued and compared in.
+//   - Compare: the form names are accrued and compared in.
 //     Surrounding whitespace is trimmed and the result is Unicode NFC.
 //     Case is preserved, so "Alice" and "alice" stay two names.
-//   - Lookup (SR-8.6): the form name lookup matches on, applied alike
+//   - Lookup: the form name lookup matches on, applied alike
 //     to every stored name and to every query, so the two always
 //     agree.
 //
@@ -28,7 +28,7 @@ import (
 	"golang.org/x/text/unicode/norm"
 )
 
-// Compare returns the SR-7.2 compare form of name: surrounding
+// Compare returns the compare form of name: surrounding
 // whitespace trimmed, then Unicode NFC, with case preserved. Two names
 // are the same accrued name exactly when their compare forms are equal
 // bytewise. An empty result means the name is empty (unknown) and is
@@ -40,7 +40,7 @@ func Compare(name string) string {
 	return strings.TrimSpace(norm.NFC.String(strings.TrimSpace(name)))
 }
 
-// Lookup returns the SR-8.6 lookup form of name, in this order:
+// Lookup returns the lookup form of name, in this order:
 //
 //  1. Unicode compatibility normalization (NFKC);
 //  2. case folding;

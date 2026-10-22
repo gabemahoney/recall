@@ -1,7 +1,6 @@
 package store_test
 
-// Scope: the Topic clean-up batches (Epic 8 Task 3; SR-8.4 part, SR-8.1
-// part, SR-2.3, SR-2.4, Resolutions 46 and 63) in topic_purge.go:
+// Scope: the Topic clean-up batches in topic_purge.go:
 // FindTopicCleanup and RunTopicCleanupBatch, one batch at a time.
 //
 // Covered: one batch of each kind, the five kinds in discovery order, each
@@ -980,7 +979,7 @@ func TestTopicCleanup_OneBatchOfEachKindDrainsItsWorkInOrder(t *testing.T) {
 }
 
 // TestTopicCleanup_ADeletedTopicBacklogIsCleanedTwoRecordsAtATime: with more
-// deleted Topics than one transaction may change (SR-8.1: at most two Topic
+// deleted Topics than one transaction may change (at most two Topic
 // records), the delete-Topics batches each delete at most two records, none
 // is empty before the backlog is gone, the batches delete every record, and
 // every read equals what it was before the first batch.

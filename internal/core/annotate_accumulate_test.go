@@ -1,9 +1,9 @@
 package core_test
 
 // Tests: core.Annotate accumulation, idempotency, validation, and the
-// SR-6 no-async-window contract on the pending-work queue.
+// no-async-window contract on the pending-work queue.
 //
-// Contract citations (SR-1.6): annotations accumulate; nothing at
+// Contract: annotations accumulate; nothing at
 // runtime removes them except the item-delete cascade. Re-attaching an
 // identical tag or exact (key,value) pair is a success no-op and
 // PRESERVES the original attached_at — updating it would be a covert
@@ -12,7 +12,7 @@ package core_test
 // value would be a covert delete. Empty tag / empty key are rejected;
 // empty VALUE is explicitly allowed (key-exists marker).
 //
-// Contract citation (SR-6): annotate is synchronous and touches
+// Contract: annotate is synchronous and touches
 // neither the pending-work queue nor the embedder. Every call —
 // success OR failure — leaves pending_work byte-for-byte identical.
 
@@ -30,7 +30,7 @@ import (
 )
 
 // pendingRow2b captures one pending_work row for byte-exact diffing
-// across an annotate call (SR-6 no-async-window pin).
+// across an annotate call (no-async-window pin).
 type pendingRow2b struct {
 	ID         int64
 	Kind       string
@@ -66,7 +66,7 @@ func snapshotPending2b(t *testing.T, db *sql.DB) []pendingRow2b {
 func assertPendingUnchanged2b(t *testing.T, before, after []pendingRow2b) {
 	t.Helper()
 	if len(before) != len(after) {
-		t.Fatalf("pending_work row count changed: before=%d after=%d (SR-6: annotate must not touch the queue)",
+		t.Fatalf("pending_work row count changed: before=%d after=%d (annotate must not touch the queue)",
 			len(before), len(after))
 	}
 	for i := range before {
@@ -79,7 +79,7 @@ func assertPendingUnchanged2b(t *testing.T, before, after []pendingRow2b) {
 
 // TestAnnotate_MultiCallerAccumulate proves two sequential Annotate
 // calls (as distinct callers would issue) both persist and the second
-// never clobbers the first — SR-1.6 accumulate-forever posture.
+// never clobbers the first — accumulate-forever posture.
 func TestAnnotate_MultiCallerAccumulate(t *testing.T) {
 	h := testkit.Load(t)
 	ctx := context.Background()
@@ -137,7 +137,7 @@ func TestAnnotate_MultiCallerAccumulate(t *testing.T) {
 }
 
 // TestAnnotate_SameKeyDifferentValueAccumulates pins the multi-valued
-// key contract (SR-1.6): attaching K=v1 then K=v2 leaves BOTH rows.
+// key contract: attaching K=v1 then K=v2 leaves BOTH rows.
 // Overwriting v1 would be a covert delete.
 func TestAnnotate_SameKeyDifferentValueAccumulates(t *testing.T) {
 	h := testkit.Load(t)
@@ -181,7 +181,7 @@ func TestAnnotate_SameKeyDifferentValueAccumulates(t *testing.T) {
 		}
 	}
 	if !sawV1 || !sawV2 {
-		t.Errorf("sawV1=%v sawV2=%v — both must persist (SR-1.6 multi-valued keys)", sawV1, sawV2)
+		t.Errorf("sawV1=%v sawV2=%v — both must persist (multi-valued keys)", sawV1, sawV2)
 	}
 }
 
@@ -189,7 +189,7 @@ func TestAnnotate_SameKeyDifferentValueAccumulates(t *testing.T) {
 // tag is a success no-op. Row count unchanged. Original attached_at
 // preserved (proven by advancing the injected clock between calls —
 // if the store re-stamped, the row's attached_at would move forward).
-// Contract: SR-1.6 idempotent set semantics.
+// Contract: idempotent set semantics.
 func TestAnnotate_DuplicateTagIsIdempotentNoOp(t *testing.T) {
 	h := testkit.Load(t)
 	ctx := context.Background()
@@ -237,7 +237,7 @@ func TestAnnotate_DuplicateTagIsIdempotentNoOp(t *testing.T) {
 			origID, rowsAfter[0].ID)
 	}
 	if rowsAfter[0].AttachedAt != origAttachedAt {
-		t.Errorf("attached_at moved forward: before=%d after=%d (original must be preserved — SR-1.6)",
+		t.Errorf("attached_at moved forward: before=%d after=%d (original must be preserved)",
 			origAttachedAt, rowsAfter[0].AttachedAt)
 	}
 	if rowsAfter[0].AttachedAt == t1.Unix() {
@@ -247,7 +247,7 @@ func TestAnnotate_DuplicateTagIsIdempotentNoOp(t *testing.T) {
 }
 
 // TestAnnotate_DuplicateEntryIsIdempotentNoOp: the (key,value) sibling
-// of the tag case above — SR-1.6 idempotent set semantics for the
+// of the tag case above — idempotent set semantics for the
 // kv-kind path.
 func TestAnnotate_DuplicateEntryIsIdempotentNoOp(t *testing.T) {
 	h := testkit.Load(t)
@@ -296,7 +296,7 @@ func TestAnnotate_DuplicateEntryIsIdempotentNoOp(t *testing.T) {
 		t.Errorf("row ID changed: before=%d after=%d", origID, rowsAfter[0].ID)
 	}
 	if rowsAfter[0].AttachedAt != origAttachedAt {
-		t.Errorf("attached_at moved forward: before=%d after=%d (SR-1.6: preserve original)",
+		t.Errorf("attached_at moved forward: before=%d after=%d (preserve original)",
 			origAttachedAt, rowsAfter[0].AttachedAt)
 	}
 }
@@ -413,7 +413,7 @@ func TestAnnotate_EmptyKeyRejected(t *testing.T) {
 }
 
 // TestAnnotate_EmptyValueSucceeds pins that empty VALUE is explicitly
-// allowed — the SR-1.6 "key-exists marker" pattern (e.g. --set K=).
+// allowed — the "key-exists marker" pattern (e.g. --set K=).
 func TestAnnotate_EmptyValueSucceeds(t *testing.T) {
 	h := testkit.Load(t)
 	ctx := context.Background()
@@ -446,7 +446,7 @@ func TestAnnotate_EmptyValueSucceeds(t *testing.T) {
 	}
 }
 
-// TestAnnotate_NeverEnqueuesPendingWork is the SR-6 no-async-window
+// TestAnnotate_NeverEnqueuesPendingWork is the no-async-window
 // pin: every Annotate invocation (success OR failure) leaves the
 // pending_work queue byte-for-byte identical. Load already writes
 // ingest-side chunk/embed rows, so any accidental annotate-side write

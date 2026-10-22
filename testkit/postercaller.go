@@ -1,6 +1,6 @@
 package testkit
 
-// Poster reads with a caller declaration (SR-8.3, SR-11.1, SR-18.3).
+// Poster reads with a caller declaration.
 // Siblings of RunCLIPoster and RunMCPPoster (posterrunner.go) for the
 // poster open-records table's declared rows: the same argv and argument
 // maps, with the declaration mapped exactly as the surface runners map

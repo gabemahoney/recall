@@ -1,6 +1,6 @@
 package core_test
 
-// Scope: the core poster name lookup (SR-8.6, SR-8.8), the one
+// Scope: the core poster name lookup, the one
 // implementation behind `recall poster lookup` and
 // `recall_poster_lookup`, tested once here through the state-dir seam
 // PosterLookupStateDir over the testkit name-lookup fixture
@@ -46,7 +46,7 @@ import (
 	"github.com/gabemahoney/recall/testkit"
 )
 
-// The SR-8.6 kind and exact score, written out by hand.
+// The kind and exact score, written out by hand.
 const (
 	kindExactPLU    = "exact"
 	kindPrefixPLU   = "prefix"
@@ -148,10 +148,10 @@ func lookupPLU(t *testing.T, stateDir string, req core.PosterLookupRequest) *cor
 	return page
 }
 
-// checkPageInvariantsPLU asserts the SR-8.6 page shape: results,
+// checkPageInvariantsPLU asserts the page shape: results,
 // has_more and more_beyond_budget on every page and nothing else but
 // the cursor, present iff has_more; more_beyond_budget only on a
-// terminal page; each candidate with exactly the SR-8.6 keys.
+// terminal page; each candidate with exactly the keys.
 func checkPageInvariantsPLU(t *testing.T, page *core.PosterLookupPage) {
 	t.Helper()
 	keys := jsonObjectPR(t, page)
@@ -251,7 +251,7 @@ func renamePLU(t *testing.T, h *testkit.Handle, native, name string) {
 }
 
 // TestPosterLookup_CandidateShape: every candidate carries exactly the
-// SR-8.6 keys (checked on every page by lookupPLU), and current_name is
+// keys (checked on every page by lookupPLU), and current_name is
 // JSON null for the author-only poster (no current name) and a
 // non-empty string for every poster that has one. The page holds no
 // pick.
@@ -695,7 +695,7 @@ func TestPosterLookup_ExactChain(t *testing.T) {
 // TestPosterLookup_NamesChangeMidChain interrupts a k=2 ladder chain
 // after page 1, renames one ladder poster with one cycle, and resumes.
 // Each page re-ranks current data, so the changed poster may be skipped
-// or repeated (SR-8.6); the chain still ends without error, and every
+// or repeated; the chain still ends without error, and every
 // unchanged poster is delivered exactly once, in ladder order.
 func TestPosterLookup_NamesChangeMidChain(t *testing.T) {
 	ladder := idsOfWantPLU(ladderPLU())

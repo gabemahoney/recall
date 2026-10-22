@@ -1,6 +1,6 @@
 package names
 
-// The results model: one JSON document per eval run (SR-10.1–SR-10.4).
+// The results model: one JSON document per eval run.
 //
 // Run metadata (the commit and the start time) sits in its own "run"
 // object; every other section is a function of the set, the code and,

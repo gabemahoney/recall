@@ -1,8 +1,8 @@
 package slackconn
 
 // Channel history: the full-history backfill, the per-cycle re-read of
-// the newest D, per-root thread state and the horizon gap (SR-5.4,
-// SR-2.2). See the package comment's "History and threads" section for
+// the newest D, per-root thread state and the horizon gap. See the
+// package comment's "History and threads" section for
 // the rules; this file holds the cursor and the walk.
 //
 // # The walk
@@ -68,7 +68,7 @@ type cursorState struct {
 	// It is set only on a conversation whose backfill is complete, when
 	// a steady-state pass ends.
 	Rescan *rescanState `json:"rescan,omitempty"`
-	// Band is the Q32 band re-read in progress (band.go), or nil: a walk
+	// Band is the band re-read in progress (band.go), or nil: a walk
 	// over the part of the thread horizon older than D, set with Rescan
 	// when D is shorter than the horizon and run before it.
 	Band *walkState `json:"band,omitempty"`
@@ -152,7 +152,7 @@ type historyAnswer struct {
 // rescan is due, or while the cursor holds one in progress, hands over
 // to the rescan, whose steps the following Fetch calls of the cycle
 // run, and the rescan's last step reports CaughtUp. With D shorter than
-// the horizon the rescan is preceded by the Q32 band re-read (band.go),
+// the horizon the rescan is preceded by the band re-read (band.go),
 // started with it and run the same way.
 func (c *Connector) Fetch(ctx context.Context, conversationID, cursor string) (ingest.FetchResult, error) {
 	st, err := decodeCursor(cursor)
@@ -389,7 +389,7 @@ func (c *Connector) historyPage(ctx context.Context, conversationID string, st *
 			w.Pending = append(w.Pending, pendingThread{Root: m.TS, After: mark.LatestReplyID, LatestReply: m.LatestReply})
 		}
 		// An already-fetched parent older than D is not followed here:
-		// inside the horizon the Q32 band re-read follows it once per
+		// inside the horizon the band re-read follows it once per
 		// rescan_period (band.go); beyond it, the horizon gap.
 	}
 	if !ans.HasMore || minTS >= before {

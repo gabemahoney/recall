@@ -1,6 +1,6 @@
 package store
 
-// Bulk name reads for poster name lookup (SR-8.6) on the 007 tables.
+// Bulk name reads for poster name lookup on the 007 tables.
 //
 // Lookup's scope is every accrued name of every poster, so core reads
 // them all and ranks them in memory (internal/namematch); phonetic codes
@@ -26,7 +26,7 @@ package store
 // order with no sort and no join (one row per name). The current flag is
 // computed in Go from the first result, and each name row reuses its
 // poster's ID string from it, so a poster's ID is allocated once. At the
-// SR-20 size (10,000 posters, 50,000 names) the per-row cost of the
+// target size (10,000 posters, 50,000 names) the per-row cost of the
 // SQLite driver dominates, which is why the read avoids a join and an
 // ORDER BY: each roughly doubles it.
 //
@@ -67,7 +67,7 @@ type LookupName struct {
 	// Name is the stored display (compare) form: trimmed, NFC, case
 	// preserved.
 	Name string
-	// LookupForm is the stored SR-8.6 lookup form of Name.
+	// LookupForm is the stored lookup form of Name.
 	LookupForm string
 	// LastSeenSeq is the observation sequence number of the name's most
 	// recent observation; higher is more recent.
@@ -84,7 +84,7 @@ type lookupPoster struct {
 	current string
 }
 
-// LookupNames returns every accrued name of every poster (SR-8.6 scope)
+// LookupNames returns every accrued name of every poster
 // in unspecified order. It is read-only and issues two queries in one
 // read-only transaction. An empty store gives an empty, non-nil slice.
 func (s *Store) LookupNames(ctx context.Context) ([]LookupName, error) {

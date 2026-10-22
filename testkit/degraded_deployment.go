@@ -1,6 +1,6 @@
 package testkit
 
-// The degraded connector-deployment serve helper (PRD Q31, SR-14.4): a
+// The degraded connector-deployment serve helper: a
 // JSONL connector deployment served by the real `recall serve` on the
 // TEI tier, against a FakeTEIServer and a FakeLlamaServer the caller
 // owns, so a test can take the embedder down and bring it back while
@@ -69,7 +69,7 @@ package testkit
 // other fixture text carries, and the conversation's own token
 // (JSONLTokenChannelOne), as every JSONL message of a conversation does.
 // The token carries the JSONL fixture's name stem and the message IDs
-// its message-ID prefix, so the SR-10.1 deny-set covers both.
+// its message-ID prefix, so the deny-set covers both.
 // PendingWorkStatuses is the per-item read of the pending work the run
 // enqueues.
 

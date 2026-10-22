@@ -1,13 +1,13 @@
 package core
 
-// Unit-level pins for dedupChunkVsConstituent (SR-5.4). The chunkify
+// Unit-level pins for dedupChunkVsConstituent. The chunkify
 // fold (foldItemHits) folds every ranked constituent hit into its
 // chunk envelope BEFORE dedup runs, so the "chunk vs its own
 // constituent as a separate singleton in the same list" collision is
 // unreachable through the shipped query pipeline today (see
 // internal/core/dedup.go's doc-comment). The behavior is nonetheless
 // a contract — a future refactor that reintroduces chunk-side
-// candidacy must inherit SR-5.4 without a re-derivation — so this
+// candidacy must inherit the deduplication rule without a re-derivation — so this
 // file drives dedupChunkVsConstituent directly with synthetic input
 // envelopes and pins the "higher score survives; chunk on tie" rule
 // in both directions.
@@ -46,7 +46,7 @@ func mkSingletonEnv(itemID int64, score float64) coretype.Envelope {
 	}
 }
 
-// TestDedup_ChunkBeatsSingletonOnTie pins the SR-5.4 tiebreak: when a
+// TestDedup_ChunkBeatsSingletonOnTie pins the tiebreak: when a
 // chunk envelope and one of its constituent singletons carry exactly
 // the same score, the CHUNK survives and the singleton is dropped.
 func TestDedup_ChunkBeatsSingletonOnTie(t *testing.T) {

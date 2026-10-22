@@ -1,9 +1,9 @@
 package store
 
 // Scope: the fresh-membership read of connector_state.go
-// (FreshCurrentMemberships, SR-12.2, SR-12.3) and its read-only twin
+// (FreshCurrentMemberships) and its read-only twin
 // (WithReadOnlyRecords / ReadOnlyRecords in readonly.go). One table of
-// snapshot states, each built through Epic 9's membership apply APIs
+// snapshot states, each built through membership apply APIs
 // with explicit timestamps, read through both the *Store method and the
 // read-only records of the same state directory, which must agree: a
 // complete or incomplete fresh snapshot listing the poster counts; a
@@ -16,7 +16,7 @@ package store
 // read-only twin reads a missing or pre-connector database as empty
 // and writes nothing.
 //
-// Package store, so the schema-test seams (openStoreBAt,
+// Package store, so the schema-test seams (openSchemaStoreAt,
 // rawOpenMigratedTo, csSeedVersion6, roDBFile, roAssertFileUnchanged)
 // are available. Values are the schema-local placeholders of
 // schema_test.go: package store cannot import testkit.
@@ -66,7 +66,7 @@ var (
 func fmOpen(t *testing.T) (*Store, string) {
 	t.Helper()
 	dir := t.TempDir()
-	s := openStoreBAt(t, dir)
+	s := openSchemaStoreAt(t, dir)
 	t.Cleanup(func() { _ = s.Close() })
 	return s, dir
 }

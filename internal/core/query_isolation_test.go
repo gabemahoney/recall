@@ -1,6 +1,6 @@
 package core_test
 
-// Tests: SR-9 query-path isolation (t3.o7w.cc.6t.e5).
+// Tests: query-path isolation.
 //
 // Contracts pinned here:
 //   - A worker wedged mid-drain on a test-controlled gate does NOT
@@ -48,8 +48,7 @@ import (
 )
 
 // workerNewIS builds a Worker wired to h.Store and the given embedder.
-// The engineer's t3.o7w.cc.6t.d7 landing may expose a testkit helper for
-// this; until then the direct worker.New call is the sanctioned pattern.
+// It uses worker.New directly to control the worker embedder independently.
 func workerNewIS(t *testing.T, h *testkit.Handle, emb core.Embedder) (*worker.Worker, error) {
 	t.Helper()
 	return worker.New(worker.Options{Store: h.Store, Embedder: emb})
@@ -160,10 +159,10 @@ func snapshotPendingIS(t *testing.T, db *sql.DB) []pendingRowIS {
 	return out
 }
 
-// TestSR9_QueryQueueRowCountsIdentical pins the "no query consumes or
+// TestQueryQueueRowCountsIdentical pins the "no query consumes or
 // mutates pending_work rows" contract across every mode. Every-mode
 // run leaves the row set byte-for-byte identical.
-func TestSR9_QueryQueueRowCountsIdentical(t *testing.T) {
+func TestQueryQueueRowCountsIdentical(t *testing.T) {
 	ct, err := testkit.NewFakeConceptTable()
 	if err != nil {
 		t.Fatalf("NewFakeConceptTable: %v", err)
@@ -216,12 +215,12 @@ func TestSR9_QueryQueueRowCountsIdentical(t *testing.T) {
 	}
 }
 
-// TestSR9_ExactlyOneEmbedderCallPerSemanticQuery pins the single-shot
+// TestExactlyOneEmbedderCallPerSemanticQuery pins the single-shot
 // query-time embed contract using the gated wrapper as the harness
 // embedder. One core.Query semantic → exactly one EmbedOne on the
 // wrapper (Embed batch calls stay at zero; Probe may be called during
 // setup and is not counted).
-func TestSR9_ExactlyOneEmbedderCallPerSemanticQuery(t *testing.T) {
+func TestExactlyOneEmbedderCallPerSemanticQuery(t *testing.T) {
 	ctx := context.Background()
 
 	// Preload the corpus + drain via the standard testkit fake, so
@@ -235,14 +234,8 @@ func TestSR9_ExactlyOneEmbedderCallPerSemanticQuery(t *testing.T) {
 	// time share the same identity (fake.ModelID) so KNN's model-ID
 	// gate does not reject the query.
 	//
-	// NOTE (test-writer-a): the engineer's core semantic execution
-	// receives its query-time Embedder via package wiring not yet
-	// stable at write time. If core acquires a global setter or a
-	// per-store injector (t3.o7w.cc.6t.cj), swap the wiring below to
-	// use it. Until then this test asserts the invariant via the
-	// harness embedder (h.Embedder) after replacing it with the gated
-	// wrapper — see the comment on core.Query's embedder acquisition
-	// path.
+	// Supply the query-time wrapper through core.WithEmbedder, keeping
+	// its call counter separate from the embedder that drained the corpus.
 	gw := newGateEmbedderIS(t)
 	// Reset counter to catch only the query-time call.
 	gw.callsEmbedOne.Store(0)
@@ -270,7 +263,7 @@ func TestSR9_ExactlyOneEmbedderCallPerSemanticQuery(t *testing.T) {
 	}
 }
 
-// TestSR9_WedgedWorkerNonBlockingQueries pins that concurrent queries
+// TestWedgedWorkerNonBlockingQueries pins that concurrent queries
 // complete promptly while the worker is wedged on the embedder gate.
 // The wedge is placed on the embedder used by the worker (a gated
 // wrapper). Queries run against a semantic path whose embedder is the
@@ -279,7 +272,7 @@ func TestSR9_ExactlyOneEmbedderCallPerSemanticQuery(t *testing.T) {
 // A test deadline bounds the whole thing; if either the queries or
 // the deadline hit before the gate is released, the test fails loud
 // with which one it was.
-func TestSR9_WedgedWorkerNonBlockingQueries(t *testing.T) {
+func TestWedgedWorkerNonBlockingQueries(t *testing.T) {
 	ctx := context.Background()
 
 	// Pre-drain the corpus so semantic has vectors to score.
@@ -288,7 +281,7 @@ func TestSR9_WedgedWorkerNonBlockingQueries(t *testing.T) {
 	// Add a fresh item so there is at least one pending_work row for
 	// the worker to claim and get wedged on.
 	fresh := freshItemRC()
-	fresh.ExternalID = "synthetic-sr9-wedge-fresh"
+	fresh.ExternalID = "synthetic-query-wedge-fresh"
 	if err := testingester.New([]ingest.Event{{Kind: ingest.KindNewItem, NewItem: fresh}}).
 		Run(ctx, h.Sink); err != nil {
 		t.Fatalf("ingest fresh: %v", err)
@@ -367,11 +360,11 @@ func TestSR9_WedgedWorkerNonBlockingQueries(t *testing.T) {
 	}
 }
 
-// TestSR9_QueryTimeEmbedderFailureTypedError pins the query-time
+// TestQueryTimeEmbedderFailureTypedError pins the query-time
 // embedder-failure contract: a semantic query whose embedder returns a
 // *core.BackendUnreachableError surfaces that typed error to the
 // caller, and lexical + browse remain unaffected.
-func TestSR9_QueryTimeEmbedderFailureTypedError(t *testing.T) {
+func TestQueryTimeEmbedderFailureTypedError(t *testing.T) {
 	ctx := context.Background()
 	h := loadSemanticSM(t)
 

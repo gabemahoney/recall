@@ -1,6 +1,6 @@
 package core
 
-// Filter grammar parse & validation tests (t3.o7w.ad.pz.9r).
+// Filter grammar parse & validation tests.
 //
 // Pins the NewFilter validation contract independent of any store:
 //   - Each dimension of FilterSpec constructs cleanly.
@@ -8,7 +8,7 @@ package core
 //   - After > Before is documented as valid + TrivialEmpty (not an error).
 //   - The zero-value spec is valid (browse everything).
 //
-// No corpus literals — pure grammar. Synthetic keys/values only (SR-10.1).
+// No corpus literals — pure grammar. Synthetic keys/values only.
 
 import (
 	"strings"
@@ -77,7 +77,7 @@ func TestNewFilter_TableB(t *testing.T) {
 			wantHasPairs: true,
 		},
 		{
-			name:         "bare key-exists pair spec is valid (C1: ValueSet=false)",
+			name:         "bare key-exists pair spec is valid (ValueSet=false)",
 			spec:         FilterSpec{Pairs: []KV{{Key: "k1"}}},
 			wantHasPairs: true,
 		},
@@ -157,7 +157,7 @@ func TestNewFilter_TableB(t *testing.T) {
 }
 
 // TestNewFilter_AfterBeforeContract_B pins the deliberate After>Before
-// contract in a stand-alone test (called out separately in the ticket
+// contract in a stand-alone test (called out separately
 // so a future flip to "error" fails this test loudly, not silently).
 func TestNewFilter_AfterBeforeContract_B(t *testing.T) {
 	after := time.Date(2027, 5, 1, 0, 0, 0, 0, time.UTC)

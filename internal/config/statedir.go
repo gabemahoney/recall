@@ -1,5 +1,5 @@
 // Package config resolves operator-configurable settings for the recall
-// service. The state directory (SR-1.1) is the single home for all
+// service. The state directory is the single home for all
 // persistent state.
 package config
 
@@ -18,7 +18,7 @@ const StateDirEnvVar = "RECALL_STATE_DIR"
 const DefaultStateDirName = "recall"
 
 // DBFileName is the single SQLite database file that lives inside the state
-// directory (SR-1.1).
+// directory.
 const DBFileName = "recall.db"
 
 // stateDirPerm is the mode used when creating a new state directory.

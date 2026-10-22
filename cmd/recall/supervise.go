@@ -1,6 +1,6 @@
 package main
 
-// `recall supervise run | stop | restart <child>` (SR-16.2).
+// `recall supervise run | stop | restart <child>`.
 //
 // # Scope of this file
 //
@@ -203,7 +203,7 @@ func newSuperviseRestartCmd(stdout io.Writer) *cobra.Command {
 			name := args[0]
 			if err := supervise.CheckChild(name); err != nil {
 				// Pre-core input validation: the child name is checked
-				// against the supervised set (SR-3.3 stamping rule).
+				// against the supervised set (stamping rule).
 				return &rejectionError{
 					class: core.RejectionCLIValidation,
 					err:   fmt.Errorf("supervise restart: %w; restartable: %s", err, strings.Join(supervise.SupervisedChildren(), ", ")),

@@ -1,7 +1,7 @@
 package config
 
 // visibility.yaml: what declared callers may see in a connector
-// deployment (SR-3.3, SR-3.4, SR-13.1).
+// deployment.
 //
 // # Location
 //
@@ -13,17 +13,16 @@ package config
 // # Schema
 //
 //	enforce             boolean; default true. false disables
-//	                    enforcement in a connector deployment (SR-13.1);
+//	                    enforcement in a connector deployment;
 //	                    without a multi-poster source it changes nothing
 //	grants              mapping of poster ID to a list of conversation
 //	                    references the poster may also see; default none
 //	denies              mapping of poster ID to a list of conversation
 //	                    references the poster never sees; default none
-//	human_callers       list of poster IDs of humans accepted as callers
-//	                    (SR-11.2); default none
+//	human_callers       list of poster IDs of humans accepted as callers; default none
 //	membership_max_age  positive duration; default DefaultMembershipMaxAge.
 //	                    A membership snapshot older than this is stale
-//	                    (SR-12.3)
+//
 //
 // Durations are Go duration strings (time.ParseDuration). Poster IDs and
 // conversation references are checked by internal/ident's rules
@@ -81,8 +80,8 @@ func VisibilityConfigPath(stateDir string) string {
 }
 
 // DefaultMembershipMaxAge is visibility.yaml's default
-// membership_max_age (SR-3.3). connectors.yaml's cycle_interval must be
-// less than the effective value (SR-3.4, CheckConfigPair).
+// membership_max_age. connectors.yaml's cycle_interval must be
+// less than the effective value (CheckConfigPair).
 const DefaultMembershipMaxAge = 15 * time.Minute
 
 // VisibilityConfig is a loaded visibility.yaml with every default filled
@@ -95,7 +94,7 @@ type VisibilityConfig struct {
 
 	// Present reports whether the file exists. An absent file yields
 	// every default; in a connector deployment its absence is the
-	// "visibility config missing" condition (SR-3.4), which the
+	// "visibility config missing" condition, which the
 	// deployment evaluation decides, not this loader.
 	Present bool
 
@@ -408,10 +407,10 @@ const (
 	// list item.
 	VisibilityConfigEmptyValue
 	// VisibilityConfigMalformedPosterID: a grants or denies key or a
-	// human_callers entry that is not a well-formed poster ID (SR-1.2).
+	// human_callers entry that is not a well-formed poster ID.
 	VisibilityConfigMalformedPosterID
 	// VisibilityConfigMalformedConversationRef: a grants or denies list
-	// item that is not a well-formed conversation reference (SR-1.3).
+	// item that is not a well-formed conversation reference.
 	VisibilityConfigMalformedConversationRef
 	// VisibilityConfigMalformedDuration: membership_max_age is not a Go
 	// duration string.

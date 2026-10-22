@@ -7,7 +7,7 @@ import (
 )
 
 // errorCodeClasses maps Slack's error codes (the `error` of an ok:false
-// answer) to Epic 9's classes (SR-4.3). A code not listed is internal:
+// answer) to the connector error classes. A code not listed is internal:
 // a request recall built wrong (invalid_arguments, invalid_cursor, an
 // unknown method) or an answer this connector does not expect. A
 // method that treats one of its codes as a normal answer (for example

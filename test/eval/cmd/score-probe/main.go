@@ -3,7 +3,7 @@
 //
 // # Purpose
 //
-// Scope item 10 of b.dog: validate that score-normalization constants are
+// Validate that score-normalization constants are
 // appropriate for the real embedder, not just the fake. This tool builds a
 // state directory with TEI-embedded vectors, runs the four mandatory queries,
 // and reports per-query score distributions plus the near_threshold / grade
@@ -82,7 +82,7 @@ func run() error {
 		dir = tmp
 		// Deferred so EVERY return path removes the temp state dir, not just
 		// the success path: $TMPDIR is not reaped on this host, so an early
-		// error return (e.g. TEI unreachable) would otherwise leak it (b.xnf).
+		// error return (e.g. TEI unreachable) would otherwise leak it.
 		defer func() {
 			fmt.Printf("removing temp state dir: %s\n", tmp)
 			_ = os.RemoveAll(tmp)
@@ -280,7 +280,7 @@ func run() error {
 			Filter: filter,
 		}
 
-		// SR-12.4: eval tools pass the explicit open visibility decision.
+		// eval tools pass the explicit open visibility decision.
 		// It stays open on purpose: score-probe is an operator scoring
 		// tool over a corpus it seeds itself, with no caller and no
 		// connector deployment, so there is no gate to take (surfaces pass

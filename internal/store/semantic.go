@@ -1,11 +1,11 @@
 package store
 
-// Semantic KNN retrieval primitive (SR-5.1 semantic, SR-5.2 filter-first,
-// SR-9 isolation).
+// Semantic KNN retrieval primitive with filter-first retrieval and query
+// isolation.
 //
 // # Discipline
 //
-//   - Filter-first, then KNN. The E1 filter path (ListItems + core-side
+//   - Filter-first, then KNN. The filter path (ListItems + core-side
 //     pair evaluation) produces the candidate item-ID set; the caller
 //     hands that set to SemanticSearch, which then constrains vec0 to
 //     `row_key IN (candidates)`. Over-fetch-then-post-filter is
@@ -13,7 +13,7 @@ package store
 //     population, never against the world.
 //   - One KNN SQL site. This file does NOT issue its own vec0 SELECT;
 //     it composes a KNNQuery and calls the single KNNSearch constructor
-//     in embeddings.go. The grep-audit target for SR-1.4 (the vec0 KNN
+//     in embeddings.go. The grep-audit target (the vec0 KNN
 //     predicate literal) stays at exactly one live construction site.
 //   - Empty candidate set short-circuits. The vec0 partition is not
 //     touched, no active-model read is issued, and no embedder call is
@@ -24,24 +24,24 @@ package store
 //     centralized higher-is-better transform lives on the store side
 //     (mirrors the lexical.go bm25 negation convention). The chosen
 //     mapping is `score = -distance`: monotone, order-preserving, and
-//     0 stays "no signal". Downstream ranking (E4 RRF) inherits
+//     0 stays "no signal". Downstream ranking (RRF) inherits
 //     whatever comes out of SemanticHit.Score.
 //   - Deterministic total order. vec0 orders by distance; on equal
 //     distance we apply an item-ID DESC tiebreak in Go so the returned
 //     sequence is a total order — same convention as browse/lexical
 //     (`ORDER BY timestamp DESC, id DESC` and `ORDER BY score DESC,
-//     id DESC`). E5 pagination inherits it without special-casing.
+//     id DESC`). Pagination inherits it without special-casing.
 //   - Source/Scope pushed into vec0 partition keys. Redundant with the
 //     candidate ID set (the filter path already excluded rows outside
-//     the partition) but requested by the ticket for structural
+//     the partition) but required for structural
 //     enforcement — a caller that assembled a mismatched candidate set
 //     still cannot get a cross-partition hit out of vec0.
-//   - SR-9 isolation: no pending_work read, no queue existence check,
+//   - Query isolation: no pending_work read, no queue existence check,
 //     no worker import. An item without an embedding row is silently
 //     not a candidate. KNNSearch drops its key from the vec0 IN-set, so
 //     the remaining candidates still rank, and the caller never learns
 //     whether that miss was "no embedding yet" or "no such item". That's
-//     the correct answer for SR-9: the query surface never distinguishes
+//     the correct answer for query isolation: the query surface never distinguishes
 //     the two.
 
 import (
@@ -164,16 +164,16 @@ func (s *Store) SemanticSearch(ctx context.Context, q SemanticQuery) ([]Semantic
 	if q.K <= 0 {
 		return nil, fmt.Errorf("store.SemanticSearch: k must be > 0, got %d", q.K)
 	}
-	// Empty-candidate short-circuit. Non-negotiable per SR-5.2: no vec0
+	// Empty-candidate short-circuit. Non-negotiable: no vec0
 	// touch, no active-model read, no partition scan on an empty set.
 	if len(q.CandidateIDs) == 0 {
 		return []SemanticHit{}, nil
 	}
 
-	// Unset-active-model short-circuit (SR-9 best-available). A DB
+	// Unset-active-model short-circuit (best-available). A DB
 	// where the embed worker hasn't bootstrapped yet has no active
 	// model ID; the KNNSearch primitive refuses that case structurally
-	// (SR-1.4, pinned by modelid_test). At the semantic-query surface
+	// (pinned by modelid_test). At the semantic-query surface
 	// the correct answer is "nothing has been embedded yet, so nothing
 	// to rank" — an empty result, not an error. We resolve it HERE
 	// (mirrors the empty-candidate short-circuit above) rather than

@@ -1,8 +1,8 @@
 package fake
 
-// JSON-file concept-table loader (SR-10.2 CLI seam).
+// JSON-file concept-table loader (CLI seam).
 //
-// The unit-tier CLI e2e path (t3.o7w.cc.6t.k5) drives cmd/recall
+// The unit-tier CLI e2e path drives cmd/recall
 // against the deterministic fake. cmd/recall must not import testkit
 // (production import-graph hygiene), so the concept table crosses that
 // boundary as a JSON file: testkit writes the table with the

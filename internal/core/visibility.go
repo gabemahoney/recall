@@ -1,6 +1,6 @@
 package core
 
-// The visibility decision (SR-12.1, SR-12.4, SR-12.5).
+// The visibility decision.
 //
 // Every core read entry point (Query, QueryPage, QueryPageStateDir) and
 // the admin write (Annotate, AnnotateStateDir) take a Visibility as a
@@ -15,7 +15,7 @@ package core
 //     sees nothing;
 //   - gated (GatedVisibility): the caller gate's outcome, still to be
 //     taken. It carries the resolved deployment, and the entry point runs
-//     the SR-11.3 gate (access.go) on it against the request's own
+//     the gate (access.go) on it against the request's own
 //     declaration and the database as it is now. The gate either refuses
 //     or yields an explicit decision: open for every call in open and
 //     disabled mode and for admin, restricted for an accepted caller (its
@@ -51,7 +51,7 @@ package core
 //
 // A decision carries no caller identity and is never serialised into a
 // cursor: a resumed page is evaluated under the decision passed with that
-// call (SR-12.5). MarshalJSON refuses, so it cannot leak into one by
+// call. MarshalJSON refuses, so it cannot leak into one by
 // accident.
 
 import (
@@ -157,7 +157,7 @@ func (v Visibility) narrow(w Visibility) Visibility {
 	return Visibility{kind: visibilityRestricted, convs: keep}
 }
 
-// MarshalJSON refuses: a decision is never serialised (SR-12.5).
+// MarshalJSON refuses: a decision is never serialised.
 func (v Visibility) MarshalJSON() ([]byte, error) {
 	return nil, errors.New("core: a visibility decision is not serialisable")
 }

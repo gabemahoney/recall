@@ -1,6 +1,6 @@
 package harness
 
-// current_decision runner dispatch (Task t2.55k.m4.26). Scope: the Runner's
+// current_decision runner dispatch. Scope: the Runner's
 // per-envelope constituent selection (envelopeItemIDs, shared by itemIDsOf and
 // the per-envelope ts builder) and the runOne `current_decision` case —
 // envelope ranks (QueryResult.CurrentRank / StaleRank, 1-based, counting EVERY
@@ -78,13 +78,13 @@ func cdRunConsOf(names ...string) []cdRunCons {
 
 // cdRunEnvelopes is the synthetic delivery, envelope rank in the comment:
 //
-//	E1 singleton         s1
-//	E2 FTS chunk         Constituents c2a c2b c2c, Matched c2b (strict subset)
-//	E3 singleton         unknown permalink only (resolves to nothing)
-//	E4 KNN chunk         Constituents k4a ? k4b (no Matched; ? = unknown)
-//	E5 singleton         s5
-//	E6 singleton         c2a (first delivery outside E2's unmatched tail)
-//	E7 singleton         s1 again (duplicate)
+//	singleton         s1
+//	FTS chunk         Constituents c2a c2b c2c, Matched c2b (strict subset)
+//	singleton         unknown permalink only (resolves to nothing)
+//	KNN chunk         Constituents k4a ? k4b (no Matched; ? = unknown)
+//	singleton         s5
+//	singleton         c2a (first delivery outside unmatched tail)
+//	singleton         s1 again (duplicate)
 func cdRunEnvelopes() []Envelope {
 	return []Envelope{
 		{Source: "item", Text: "e1", Constituents: cdRunConsOf("s1")},
@@ -137,13 +137,13 @@ func TestCurrentDecisionRun_RanksAndGrades(t *testing.T) {
 	}
 	rows := []row{
 		{
-			// k4a and k4b share the KNN chunk E4 → tie → B, not C.
+			// k4a and k4b share the KNN chunk → tie → B, not C.
 			id: "tie-same-chunk", current: []string{"k4b"}, stale: []string{"k4a"},
 			grade: "B", score: 0.75, curRank: 4, staleRank: 4,
 			reasoning: "current@4 stale@4 (stale same envelope); 4 neutral",
 		},
 		{
-			// c2c rides E2 only as an UNMATCHED constituent, so it is not
+			// c2c rides only as an UNMATCHED constituent, so it is not
 			// delivered; neutral count excludes it too.
 			id: "stale-unmatched-excluded", current: []string{"c2b"}, stale: []string{"c2c"},
 			grade: "A", score: 1, curRank: 2, staleRank: 0,
@@ -165,8 +165,8 @@ func TestCurrentDecisionRun_RanksAndGrades(t *testing.T) {
 			reasoning: "current absent stale@none (nothing surfaced); 6 neutral",
 		},
 		{
-			// Ranks count E3 (resolves to nothing): k4a is rank 4, not 3.
-			// c2a's first graded appearance is E6, not E2 (unmatched there):
+			// Ranks count (resolves to nothing): k4a is rank 4, not 3.
+			// c2a's first graded appearance is , not (unmatched there):
 			// preferring Constituents would make it rank 2 and grade C.
 			id: "rank-counts-unknown-envelope", current: []string{"k4a"}, stale: []string{"c2a"},
 			grade: "B", score: 0.75, curRank: 4, staleRank: 6,
@@ -195,8 +195,8 @@ func TestCurrentDecisionRun_RanksAndGrades(t *testing.T) {
 	// different slice:
 	//   - preferring Constituents over a non-empty MatchedConstituents would
 	//     put c2a and c2c after s1;
-	//   - not deduping would append a second s1 (E7);
-	//   - not skipping unknown permalinks would add "" entries (E3, E4).
+	//   - not deduping would append a second s1;
+	//   - not skipping unknown permalinks would add "" entries ().
 	first := resultByID(t, rep, rows[0].id)
 	if want := cdRunTSs("s1", "c2b", "k4a", "k4b", "s5", "c2a"); !reflect.DeepEqual(first.ReturnedItemIDs, want) {
 		t.Errorf("ReturnedItemIDs = %v\nwant              %v", first.ReturnedItemIDs, want)

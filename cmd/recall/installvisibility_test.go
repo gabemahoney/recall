@@ -1,7 +1,7 @@
 package main
 
 // Tests: the hidden install helper `recall install visibility-config
-// --state-dir <dir>` (installvisibility.go; SR-16.1), driven in process
+// --state-dir <dir>` (installvisibility.go), driven in process
 // through Execute under isolate(). State directories come from the
 // install fixture's states (testkit.SeedInstallStateDir) and
 // visibility.yaml files from the testkit Visibility* builders.

@@ -1,6 +1,6 @@
 package core
 
-// Stateless cursor codec (SR-5.4). The cursor is the ONLY piece of
+// Stateless cursor codec. The cursor is the ONLY piece of
 // pagination state — no server session, no shared file, no in-process
 // cache. A cursor produced by one process decodes byte-identically in
 // another. Four design pins:
@@ -13,11 +13,12 @@ package core
 //     shape a v1 decoder would misread. Purely ADDITIVE fields tagged
 //     `json:",omitempty"` extend v1 without a bump: an old encoder
 //     omits the field and a new decoder reads its zero value, so both
-//     directions round-trip cleanly (E6's NormalizedQuery.HalfLifeDays
+//     directions round-trip cleanly (NormalizedQuery.HalfLifeDays
 //     is the reference case — added under v1, disabled sentinel is 0,
-//     omitempty keeps pre-E6 tokens byte-identical). Fields do NOT get
-//     reserved placeholders (PM decision).
-//   - Operation-bound (SR-8.8). The payload object's top-level "Op" key
+//     omitempty keeps tokens without recency decay byte-identical). Fields do NOT
+//     get
+//     reserved placeholders.
+//   - Operation-bound. The payload object's top-level "Op" key
 //     names the operation that issued the cursor (CursorOp). It is an
 //     additive v1 extension: ABSENT means the query operation, and the
 //     query encoder never writes it, so every query token minted before
@@ -39,9 +40,9 @@ package core
 //     wording. A new cursor-bearing operation adds a CursorOp constant,
 //     its payload type and one decode entry point over decodeCursorAs;
 //     no existing caller changes. Non-Topic payloads carry no visibility,
-//     caller identity or other per-caller data (SR-12.5); Topic payloads
+//     caller identity or other per-caller data; Topic payloads
 //     follow the exception below.
-//   - The Topic-cursor exception (SR-9.2, SR-9.3). Topic cursors
+//   - The Topic-cursor exception. Topic cursors
 //     (topic_get, topic_list, topic_owners and topic_search)
 //     are the one place a payload carries caller identity: it carries the
 //     identity it is bound to (TopicCursorBinding) — the presenting
@@ -156,7 +157,7 @@ var ErrCursor = errors.New("core: cursor decode error")
 // cursor error regardless of Kind.
 func (e *CursorError) Is(target error) bool { return target == ErrCursor }
 
-// CursorOp is the operation tag in a cursor payload (SR-8.8): the
+// CursorOp is the operation tag in a cursor payload: the
 // operation that issued the cursor and the only one that accepts it.
 // On the wire it is the payload object's top-level "Op" key.
 type CursorOp string
@@ -165,18 +166,16 @@ const (
 	// CursorOpQuery tags query cursors. It is the empty tag: query
 	// payloads never carry the "Op" key, so absent means query.
 	CursorOpQuery CursorOp = ""
-	// CursorOpPosterList tags poster-list cursors (SR-8.4).
+	// CursorOpPosterList tags poster-list cursors.
 	CursorOpPosterList CursorOp = "poster_list"
-	// CursorOpPosterLookup tags poster name-lookup cursors (SR-8.6).
+	// CursorOpPosterLookup tags poster name-lookup cursors.
 	CursorOpPosterLookup CursorOp = "poster_lookup"
-	// CursorOpPosterConversations tags poster-conversations cursors
-	// (SR-8.7).
+	// CursorOpPosterConversations tags poster-conversations cursors.
 	CursorOpPosterConversations CursorOp = "poster_conversations"
-	// CursorOpConversationMembers tags conversation-members cursors
-	// (SR-8.7).
+	// CursorOpConversationMembers tags conversation-members cursors.
 	CursorOpConversationMembers CursorOp = "conversation_members"
 	// CursorOpTopicGet, CursorOpTopicList and CursorOpTopicOwners tag the
-	// Topic read cursors (SR-9.2); CursorOpTopicSearch tags Topic search.
+	// Topic read cursors; CursorOpTopicSearch tags Topic search.
 	CursorOpTopicGet    CursorOp = "topic_get"
 	CursorOpTopicList   CursorOp = "topic_list"
 	CursorOpTopicOwners CursorOp = "topic_owners"
@@ -225,11 +224,11 @@ func DecodeCursor(token string) (*CursorPayload, error) {
 	return &p, nil
 }
 
-// PosterListCursor is the poster-list cursor payload (SR-8.4, SR-8.8):
+// PosterListCursor is the poster-list cursor payload:
 // the frozen fresh parameters of the chain plus its position. A
 // continuation takes every value from here; no fresh parameter is
 // accepted alongside it. It carries no reference time, request ID,
-// caller or visibility data (SR-8.1, SR-12.5).
+// caller or visibility data.
 type PosterListCursor struct {
 	// Bot is the bot filter: nil means none, otherwise the required
 	// flag value.
@@ -292,11 +291,11 @@ func DecodePosterListCursor(token string) (*PosterListCursor, error) {
 	return &p, nil
 }
 
-// PosterLookupCursor is the poster name-lookup cursor payload (SR-8.6,
-// SR-8.8): the frozen fresh parameters of the chain plus its keyset
+// PosterLookupCursor is the poster name-lookup cursor payload: the frozen fresh
+// parameters of the chain plus its keyset
 // position. A continuation takes every value from here; no fresh
 // parameter is accepted alongside it. It carries no reference time,
-// request ID, caller or visibility data (SR-8.1, SR-12.5).
+// request ID, caller or visibility data.
 //
 // The position is the (score, poster ID) of the last delivered
 // candidate; the next page starts strictly after it in (score
@@ -373,11 +372,11 @@ func errPosterLookupCursorPayload() *CursorError {
 	}
 }
 
-// PosterConversationsCursor is the poster-conversations cursor payload
-// (SR-8.7, SR-8.8): the chain's poster ID, resolved k and max_total, and
+// PosterConversationsCursor is the poster-conversations cursor payload: the chain's
+// poster ID, resolved k and max_total, and
 // its keyset position. A continuation takes every value from here; no
 // fresh parameter is accepted alongside it. It carries no visibility,
-// caller identity, reference time or request ID (SR-12.5): every page is
+// caller identity, reference time or request ID: every page is
 // answered under the decision of the call that presents it.
 type PosterConversationsCursor struct {
 	// PosterID is the poster whose conversations the chain lists.
@@ -435,8 +434,8 @@ func DecodePosterConversationsCursor(token string) (*PosterConversationsCursor, 
 	return &p, nil
 }
 
-// ConversationMembersCursor is the conversation-members cursor payload
-// (SR-8.7, SR-8.8): the chain's conversation reference, resolved k and
+// ConversationMembersCursor is the conversation-members cursor payload: the chain's
+// conversation reference, resolved k and
 // max_total, and its keyset position. Like PosterConversationsCursor it
 // carries no visibility, caller identity, reference time or request ID.
 type ConversationMembersCursor struct {
@@ -509,7 +508,7 @@ func errMembershipCursorPayload() *CursorError {
 	}
 }
 
-// TopicCursorBinding is the identity a Topic cursor is bound to (SR-9.3),
+// TopicCursorBinding is the identity a Topic cursor is bound to,
 // the codec's one exception to "no payload carries caller identity". A
 // cursor issued to an owner carries Owner, the owner's identity. A cursor
 // issued to admin carries Admin, the admin marker, and on a single-owner
@@ -556,7 +555,7 @@ func errTopicCursorPayload() *CursorError {
 	return &CursorError{Kind: CursorErrMalformed, Msg: "cursor: invalid payload" + reIssueSuffix}
 }
 
-// TopicGetCursor is the Topic get cursor payload (SR-9.3): the binding,
+// TopicGetCursor is the Topic get cursor payload: the binding,
 // the Topic by its owner-local number, the resolved k and max_total, the
 // delivered count and the last delivered position, which the next page
 // follows strictly.
@@ -606,7 +605,7 @@ func DecodeTopicGetCursor(token string) (*TopicGetCursor, error) {
 	return &p, nil
 }
 
-// TopicListCursor is the Topic list cursor payload (SR-9.3): the binding,
+// TopicListCursor is the Topic list cursor payload: the binding,
 // the resolved k and max_total, the delivered count and the last
 // delivered folded display key.
 type TopicListCursor struct {
@@ -650,7 +649,7 @@ func DecodeTopicListCursor(token string) (*TopicListCursor, error) {
 	return &p, nil
 }
 
-// TopicOwnersCursor is the Topic owners cursor payload (SR-9.3): the
+// TopicOwnersCursor is the Topic owners cursor payload: the
 // binding (the admin marker alone), the resolved k and max_total, the
 // delivered count and the last delivered owner identity.
 type TopicOwnersCursor struct {
@@ -695,10 +694,10 @@ func DecodeTopicOwnersCursor(token string) (*TopicOwnersCursor, error) {
 	return &p, nil
 }
 
-// TopicSearchCursor is the Topic search cursor payload (SR-9.3): the
+// TopicSearchCursor is the Topic search cursor payload: the
 // binding, the scope, the frozen query (mode and text), the resolved k and
 // max_total, the delivered count and the last delivered result's place in
-// SR-6.5's order.
+// score-descending, folded-key-ascending, position-ascending order.
 type TopicSearchCursor struct {
 	TopicCursorBinding
 	// AllTopics says the chain searches every Topic of the owner; false, the
@@ -716,7 +715,8 @@ type TopicSearchCursor struct {
 
 	// LastScoreBits is math.Float64bits of the last delivered result's
 	// score; LastKey its folded display key; LastPosition its position. The
-	// next page starts strictly after the three in SR-6.5's order.
+	// next page starts strictly after this tuple in score-descending,
+	// folded-key-ascending, position-ascending order.
 	LastScoreBits uint64
 	LastKey       string
 	LastPosition  int64
@@ -803,7 +803,7 @@ var topicCursorBindingDecoders = []func(token string) (TopicCursorBinding, error
 // TopicCursorCarriesAdminMarker reports whether token is a well-formed
 // Topic cursor, of any Topic tag (it passes its own tag's decode entry),
 // that carries the admin marker. Core's tier-4 check uses it to refuse
-// such a cursor from a non-admin (SR-9.4); bindings never call it.
+// such a cursor from a non-admin; bindings never call it.
 func TopicCursorCarriesAdminMarker(token string) bool {
 	for _, dec := range topicCursorBindingDecoders {
 		if b, err := dec(token); err == nil && b.Admin {

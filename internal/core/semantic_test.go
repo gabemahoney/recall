@@ -1,14 +1,14 @@
 package core_test
 
-// Tests: semantic ranking semantics at the core query layer
-// (t3.o7w.cc.6t.ca). Text (a conceptual query) goes in, envelopes come
+// Tests: semantic ranking semantics at the core query layer.
+// Text (a conceptual query) goes in, envelopes come
 // out — no CLI, no runner, no store internals inspected.
 //
 // Fixtures are the paraphrase clusters + similarity gradient +
 // distractor items exported by testkit. Only testkit constants are
-// used for corpus identity — SR-10.1 meta-lint enforces.
+// used for corpus identity — meta-lint enforces.
 //
-// Ranking contracts pinned here (SR-5.1 semantic + SR-5.5 envelope):
+// Ranking contracts pinned here (semantic + envelope):
 //   - a conceptual query returns its paraphrase-cluster items in
 //     top-k, ranked strictly above the distractor items and with
 //     zero literal token overlap with the query (disjointness
@@ -19,8 +19,8 @@ package core_test
 //     across runs);
 //   - envelope carries mode=semantic, a finite non-zero score,
 //     scores monotone non-increasing with rank, one Constituent
-//     per envelope, MatchedConstituents == Constituents (SR-5.5
-//     singleton-per-item shape until E7 chunks land);
+//     per envelope, MatchedConstituents == Constituents
+//     (singleton-per-item shape in this fixture);
 //   - k caps the ranked list; k above the candidate population
 //     returns all matches without padding;
 //   - an empty filtered candidate population returns non-nil empty
@@ -28,7 +28,7 @@ package core_test
 //
 // A stale-model embedding row staying absent through the full query
 // path is pinned in semantic_upgrade_window_test.go, alongside the
-// active-model candidates it must not hide (b.xtx).
+// active-model candidates it must not hide.
 //
 // Helpers use the SM suffix to keep clear of Ka (browse) / B (filters) /
 // M (mode) / L (lexical) / F (lexical-filters) helpers already living in
@@ -111,8 +111,8 @@ func containsSM(haystack []int64, needle int64) bool {
 	return false
 }
 
-// TestSemantic_ParaphraseRecallInTopKAboveDistractors pins the Epic
-// DONE core: for each paraphrase cluster's ConceptQuery, every cluster
+// TestSemantic_ParaphraseRecallInTopKAboveDistractors pins the
+// ranking contract: for each paraphrase cluster's ConceptQuery, every cluster
 // member's item must appear in the returned top-k AND rank strictly
 // above every distractor item. Corpus + testkit invariants guarantee
 // zero literal token overlap between the query and the cluster texts —
@@ -220,7 +220,7 @@ func TestSemantic_GradientOrdering(t *testing.T) {
 	}
 }
 
-// TestSemantic_ScoresFiniteHigherIsBetterMonotone pins the SR-5.5
+// TestSemantic_ScoresFiniteHigherIsBetterMonotone pins the
 // centralized-transform contract as observed at the envelope layer:
 // every score is finite (no NaN/Inf leaking from the distance→similarity
 // transform), non-zero for a real match, and monotone non-increasing
@@ -250,11 +250,11 @@ func TestSemantic_ScoresFiniteHigherIsBetterMonotone(t *testing.T) {
 	}
 }
 
-// TestSemantic_EnvelopeShape pins the semantic envelope: SR-5.5 fields
+// TestSemantic_EnvelopeShape pins the semantic envelope: fields
 // present, Mode=semantic, exactly one Constituent, MatchedConstituents
-// mirrors Constituents (item-shaped singleton contract holds until E7).
+// mirrors Constituents (this fixture has one item per envelope).
 // Item fields carried on the envelope match the underlying store row
-// byte-for-byte — same shape convention as the E1 browse and E2 lexical
+// byte-for-byte — same shape convention as the browse and lexical
 // envelope tests, extended for semantic.
 func TestSemantic_EnvelopeShape(t *testing.T) {
 	h := loadSemanticSM(t)
@@ -270,7 +270,7 @@ func TestSemantic_EnvelopeShape(t *testing.T) {
 		t.Errorf("Mode = %q, want %q", e.Mode, coretype.RetrievalModeSemantic)
 	}
 	if len(e.Constituents) != 1 {
-		t.Fatalf("Constituents len = %d, want 1 (singleton until E7)", len(e.Constituents))
+		t.Fatalf("Constituents len = %d, want 1 (singleton fixture)", len(e.Constituents))
 	}
 	if len(e.MatchedConstituents) != 1 {
 		t.Fatalf("MatchedConstituents len = %d, want 1", len(e.MatchedConstituents))
@@ -287,7 +287,7 @@ func TestSemantic_EnvelopeShape(t *testing.T) {
 	}
 
 	// Carry-forward field equality with the underlying item — same
-	// contract E1 browse and E2 lexical enforce.
+	// contract browse and lexical enforce.
 	got := envs[0].Constituents[0].ItemID
 	var it coretype.Item
 	for _, candidate := range h.Items {
@@ -352,7 +352,7 @@ func TestSemantic_KAboveCandidatesNoPadding(t *testing.T) {
 
 	// Derive the in-scope population size from the loaded corpus rather
 	// than pinning a literal count — future corpus additions to
-	// ChannelSearchQualityBeta (e.g. E4's ItemBetaHybridLexical) then
+	// ChannelSearchQualityBeta (e.g. ItemBetaHybridLexical) then
 	// don't silently invalidate the pin. The population stays well below
 	// MaxK (1000) by the corpus contract.
 	inScope := 0
@@ -385,7 +385,7 @@ func TestSemantic_KAboveCandidatesNoPadding(t *testing.T) {
 // TestSemantic_EmptyFilteredPopulationEmptyNilError pins the
 // match-nothing contract: a filter that admits zero items → non-nil
 // empty slice, nil error. The scope value is synthetic (never appears
-// in the corpus) so SR-10.1 does not apply.
+// in the corpus) so the fixture-literal rule does not apply.
 func TestSemantic_EmptyFilteredPopulationEmptyNilError(t *testing.T) {
 	h := loadSemanticSM(t)
 	f, err := core.NewFilter(core.FilterSpec{Scope: "no-such-scope-sm"})
@@ -412,7 +412,7 @@ func TestSemantic_EmptyFilteredPopulationEmptyNilError(t *testing.T) {
 // items with byte-identical text under a synthetic scope so their fake
 // embeddings — and therefore their KNN distances — are identical. The
 // documented tiebreak places the later-inserted (higher-ID) row first.
-// The synthetic identifiers are not corpus values, so SR-10.1 is
+// The synthetic identifiers are not corpus values, so the fixture-literal rule is
 // unaffected.
 func TestSemantic_DeterministicTiebreakOnEqualScore(t *testing.T) {
 	h := loadSemanticSM(t)

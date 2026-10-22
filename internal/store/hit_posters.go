@@ -1,6 +1,6 @@
 package store
 
-// Batched reads behind the posters on query hits (SR-9.2).
+// Batched reads behind the posters on query hits.
 //
 // A query envelope lists, per distinct constituent author that is a
 // known poster, the author names recorded at ingest on its constituents
@@ -10,8 +10,8 @@ package store
 //
 //   - ItemAuthorsAtIngest: per item ID, the item's author (items.author)
 //     and the author name recorded at ingest. The name comes from the
-//     item's per-connector-item record (008 connector_items.author_name,
-//     SR-2.2), the one source of truth for it; it is never derived from
+//     item's per-connector-item record (008 connector_items.author_name), the
+//     one source of truth for it; it is never derived from
 //     the poster's accrued or current names. A legacy or test-corpus item
 //     has no such record and reads with no name.
 //   - PosterCurrentNames: per author string, whether it is a known poster
@@ -24,10 +24,10 @@ package store
 // map without querying.
 //
 // ItemAuthorsAtIngest returns message-derived data, so it takes the
-// caller's conversation restriction (SR-12.4) and applies it in the same
+// caller's conversation restriction and applies it in the same
 // statement: an item outside a restricted set is absent from the result
 // exactly as a nonexistent one is. PosterCurrentNames reads poster records
-// only, which are open to every caller (SR-8.3), and takes none.
+// only, which are open to every caller, and takes none.
 
 import (
 	"context"

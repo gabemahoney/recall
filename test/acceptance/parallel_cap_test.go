@@ -1,6 +1,6 @@
 package acceptance
 
-// The package's default test parallelism (b.514). Most acceptance tests
+// The package's default test parallelism. Most acceptance tests
 // call t.Parallel: each runs its own serve, CLI children and state
 // directory, so they overlap safely and the package stays far from Go's
 // 600s package timeout. The tests that stay serial say why in their own

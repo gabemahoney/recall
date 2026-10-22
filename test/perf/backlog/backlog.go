@@ -1,4 +1,4 @@
-// Package backlog generates the seeded drain backlog (SR-18.4, SR-20):
+// Package backlog generates the seeded drain backlog:
 // by default 50,000 messages over 50 conversations, written into a
 // test-owned state directory through recall's normal ingest path, so
 // the embed and chunk work for every message is enqueued and left
@@ -25,7 +25,7 @@
 // long pauses (confident chunk boundaries). Text is made of generated
 // pseudo-words: no corpus text, no real names.
 //
-// # Extension points (Epic 13)
+// # Extension points
 //
 // Generation is split into NewPlan (pure, no I/O) and Plan.Write. Between
 // the two a caller may edit the plan:
@@ -43,7 +43,7 @@
 //     membership snapshot (ShapeConnector only, below), also folded
 //     into the digest.
 //
-// # Connector shape (Epic 13, SR-20 visibility overhead)
+// # Connector shape (visibility overhead)
 //
 // Params.Shape selects what is generated. The zero value, ShapeLegacy,
 // is the drain backlog described above. ShapeConnector generates the
@@ -80,7 +80,7 @@ import (
 	"github.com/gabemahoney/recall/internal/store"
 )
 
-// Defaults are the SR-18.4 / SR-20 drain backlog size.
+// Defaults are the drain backlog size.
 const (
 	DefaultMessages                      = 50_000
 	DefaultConversations                 = 50

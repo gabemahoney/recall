@@ -1,7 +1,6 @@
 package config
 
-// connectors.yaml: the connector instances and their cycle settings
-// (SR-3.1, SR-3.2, SR-1.1).
+// connectors.yaml: the connector instances and their cycle settings.
 //
 // # Location
 //
@@ -12,7 +11,7 @@ package config
 // # Schema
 //
 //	instances              list of instance entries; default none
-//	  - name               required; the instance name (SR-1.1, checked by
+//	  - name               required; the instance name (checked by
 //	                       internal/ident): 1-32 of [a-z0-9_-], never the
 //	                       reserved name; unique among the entries
 //	    kind               required; jsonl or slack (any other kind is
@@ -21,7 +20,7 @@ package config
 //	    path               jsonl only, required: absolute path of the JSONL
 //	                       source file. A path that does not exist is not a
 //	                       config problem; at run time it is the instance's
-//	                       source_unavailable error (SR-6.3)
+//	                       source_unavailable error
 //	    channels           slack only: the channel allowlist, a list of
 //	                       native conversation IDs, each valid under
 //	                       ident.ValidateComposableNative (the one native-ID
@@ -33,7 +32,7 @@ package config
 //	                       token owner's 1:1 DMs with dm_bots_add bots
 //	    dm_include         slack only: boolean; default true. Whether the
 //	                       token owner's 1:1 DMs with bots are included at
-//	                       all (SR-5.3)
+//	                       all
 //	    dm_bots_add        slack only: an optional list of native user IDs,
 //	                       each valid under ident.ValidateComposableNative:
 //	                       bots whose DM qualifies whatever their channel
@@ -58,7 +57,7 @@ package config
 //	                       the effective thread_horizon
 //	    rescan_window      slack only: positive duration; default
 //	                       DefaultSlackRescanWindow (7 days): how far back
-//	                       the trailing rescan re-reads (SR-5.4)
+//	                       the trailing rescan re-reads
 //	    rescan_period      slack only: positive duration; default
 //	                       DefaultSlackRescanPeriod (15 minutes): how often
 //	                       the trailing rescan runs. Neither rescan key is
@@ -129,18 +128,18 @@ func ConnectorsConfigPath(stateDir string) string {
 	return filepath.Join(stateDir, ConnectorsConfigFileName)
 }
 
-// ConnectorKindJSONL is the JSONL connector's kind (SR-6).
+// ConnectorKindJSONL is the JSONL connector's kind.
 const ConnectorKindJSONL = "jsonl"
 
-// ConnectorKindSlack is the Slack connector's kind (SR-5).
+// ConnectorKindSlack is the Slack connector's kind.
 const ConnectorKindSlack = "slack"
 
 // DefaultSlackThreadHorizon is the default thread_horizon of a slack
-// instance (SR-3.2). The default thread_reread_window is the effective
+// instance. The default thread_reread_window is the effective
 // horizon.
 const DefaultSlackThreadHorizon = 30 * 24 * time.Hour
 
-// Default trailing-rescan settings of a slack instance (SR-3.2, SR-5.4).
+// Default trailing-rescan settings of a slack instance.
 const (
 	// DefaultSlackRescanWindow is the default rescan_window: how far back
 	// from now the trailing rescan re-reads.
@@ -151,7 +150,7 @@ const (
 	DefaultSlackRescanPeriod = 15 * time.Minute
 )
 
-// Connector cycle defaults and bounds (SR-3.2).
+// Connector cycle defaults and bounds.
 const (
 	// DefaultConnectorCycleInterval is the default cycle_interval.
 	DefaultConnectorCycleInterval = 2 * time.Minute
@@ -199,7 +198,7 @@ type ConnectorsConfig struct {
 
 // ConnectorInstanceConfig is one instance entry.
 type ConnectorInstanceConfig struct {
-	// Name is the instance name, valid under SR-1.1.
+	// Name is the instance name, validated by ident.ValidateInstanceName.
 	Name string
 
 	// Kind is the connector kind (ConnectorKindJSONL).
@@ -219,8 +218,8 @@ type ConnectorInstanceConfig struct {
 	Slack *SlackInstanceConfig
 }
 
-// SlackInstanceConfig is a slack instance's kind-specific settings
-// (SR-3.2), with every default filled in.
+// SlackInstanceConfig is a slack instance's kind-specific settings,
+// with every default filled in.
 type SlackInstanceConfig struct {
 	// Channels is the channel allowlist: native conversation IDs, each
 	// valid under ident.ValidateComposableNative, without repeats, in
@@ -246,7 +245,7 @@ type SlackInstanceConfig struct {
 
 	// RescanWindow is rescan_window: the trailing rescan re-reads the
 	// messages and thread replies posted within this long of now, so
-	// their edits and deletes are picked up (SR-5.4). Always positive.
+	// their edits and deletes are picked up. Always positive.
 	RescanWindow time.Duration
 
 	// RescanPeriod is rescan_period: how often the trailing rescan runs.
@@ -254,30 +253,29 @@ type SlackInstanceConfig struct {
 	RescanPeriod time.Duration
 
 	// DMInclude is dm_include (default true): whether the token owner's
-	// 1:1 DMs with bots are included at all (SR-5.3). When false, the
+	// 1:1 DMs with bots are included at all. When false, the
 	// DM lists have no effect.
 	DMInclude bool
 
 	// DMBotsAdd is dm_bots_add: native user IDs, each valid under
 	// ident.ValidateComposableNative, without repeats, in first-seen
 	// order, of bots whose DM meets the membership condition whatever
-	// their channel membership (SR-5.3 condition 1). Nil when the key is
+	// their channel membership. Nil when the key is
 	// absent; non-nil (possibly empty) when it is present. An empty list
 	// adds no one, like an absent one.
 	DMBotsAdd []string
 
 	// DMBotsOnly is dm_bots_only: native user IDs, as DMBotsAdd. Nil
 	// when the key is absent (unset: no restriction). Non-nil when it is
-	// present, and then only these bots' DMs can be included (SR-5.3
-	// condition 2): an empty, non-nil list is set and admits no bot.
+	// present, and then only these bots' DMs can be included: an empty,
+	// non-nil list is set and admits no bot.
 	DMBotsOnly []string
 }
 
 // ThreadWindows returns the instance's thread-reply horizon and its
 // per-cycle thread re-read window (D), with ok true, for a kind that
 // tracks thread replies within a horizon; ok is false (and both zero)
-// for any other kind. It is the kind-neutral accessor status reads
-// (SR-14.3).
+// for any other kind. It is the kind-neutral accessor status reads.
 func (c ConnectorInstanceConfig) ThreadWindows() (horizon, reread time.Duration, ok bool) {
 	if c.Slack == nil {
 		return 0, 0, false
@@ -288,7 +286,7 @@ func (c ConnectorInstanceConfig) ThreadWindows() (horizon, reread time.Duration,
 // RescanWindows returns the instance's trailing-rescan window and
 // period, with ok true, for a kind that runs a trailing rescan; ok is
 // false (and both zero) for any other kind. It is the kind-neutral
-// accessor status reads (SR-14.3).
+// accessor status reads.
 func (c ConnectorInstanceConfig) RescanWindows() (window, period time.Duration, ok bool) {
 	if c.Slack == nil {
 		return 0, 0, false
@@ -431,7 +429,7 @@ func ParseConnectorsConfig(path string, data []byte) (ConnectorsConfig, error) {
 	return cfg, nil
 }
 
-// CheckConnectorNamePermanence applies the SR-1.1 name-permanence rule
+// CheckConnectorNamePermanence applies the name-permanence rule
 // to a loaded configuration: instanceData holds the names of the
 // instances with instance data in the database (any order; duplicates
 // allowed). It is invalid for the file to be absent while instanceData

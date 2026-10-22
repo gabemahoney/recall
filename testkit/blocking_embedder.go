@@ -2,7 +2,7 @@ package testkit
 
 // BlockingEmbedder is a reusable core.Embedder wrapper for tests that
 // need to gate the re-embed leg of a workflow on a channel — the
-// primary consumer is the E11 Task 3 concurrent-query propagation
+// primary consumer is the  concurrent-query propagation
 // window acceptance test (test/acceptance/propagation_window_test.go),
 // where holding the embed worker blocked while queries fan out
 // exercises the WAL snapshot-isolation invariant across the window

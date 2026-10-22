@@ -1,5 +1,5 @@
-// Package ingest defines the seam every recall data source plugs into
-// (SR-2.1): a single Go interface delivering three event kinds — new
+// Package ingest defines the seam every recall data source plugs into:
+// a single Go interface delivering three event kinds — new
 // item, edit, delete — and a core-provided sink that receives them.
 //
 // # Architecture
@@ -11,7 +11,7 @@
 // directly; this package deliberately does not import internal/store so
 // the constraint is grep-auditable.
 //
-// The value of this shape is SR-2.1's extensibility clause: adding a
+// The value of this shape is the extensibility clause: adding a
 // new source is "implement Ingester" and nothing else. Query, filter,
 // and index maintenance code never changes when a source is added,
 // because those live behind the sink in core.
@@ -24,15 +24,15 @@
 //     one transaction.
 //   - Edit: external ID plus new content. Core enqueues an
 //     edit-propagate pending row ONLY — no in-place mutation, no
-//     re-chunk, no re-embed. Propagation execution is E11's job.
+//     re-chunk, no re-embed. The propagation handlers perform those changes.
 //   - Delete: external ID. Core enqueues a delete-propagate pending row
 //     ONLY. Same reasoning as edit.
 //
-// Edits and deletes are enqueue-only in E1 by architectural decision:
-// the queue is the audit trail and E11 will consume it. This keeps E1
-// small and gives E11 a well-defined input contract.
+// Edits and deletes are enqueue-only in the ingest sink by design:
+// the queue is the audit trail consumed by the propagation handlers.
+// This separates ingest from propagation with a well-defined input contract.
 //
-// # Connectors (SR-4.1)
+// # Connectors
 //
 // A connector instance (an operator-named, configured source) plugs in
 // through the Connector interface in connector.go, which extends this
@@ -86,7 +86,7 @@ type NewItem struct {
 }
 
 // Edit says: the upstream item identified by (Source, ExternalID) now
-// has NewText. E1 does not rewrite the canonical row; it only records
+// has NewText. The ingest sink does not rewrite the canonical row; it only records
 // that a propagation is owed.
 type Edit struct {
 	Source     string
@@ -95,7 +95,7 @@ type Edit struct {
 }
 
 // Delete says: the upstream item identified by (Source, ExternalID) is
-// gone. E1 does not remove the canonical row; it only records that a
+// gone. The ingest sink does not remove the canonical row; it only records that a
 // propagation is owed.
 type Delete struct {
 	Source     string
@@ -132,7 +132,7 @@ type Sink interface {
 //
 // Implementations MUST NOT retain sink past the Run call and MUST NOT
 // call the store directly. Adding a new Ingester requires no changes
-// to query/filter code anywhere — that is the SR-2.1 guarantee this
+// to query/filter code anywhere — that is the guarantee this
 // interface encodes.
 type Ingester interface {
 	Run(ctx context.Context, sink Sink) error

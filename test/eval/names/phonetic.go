@@ -1,6 +1,6 @@
 package names
 
-// The phonetic+fuzzy arm (SR-10.3): the shipping matcher, measured
+// The phonetic+fuzzy arm: the shipping matcher, measured
 // offline. All scoring is namematch.Rank, the in-memory ranking entry
 // point core lookup uses; this file only maps the set onto its input and
 // copies its output.

@@ -1,4 +1,4 @@
-// Command fakechild is the supervisor tests' fake child (SR-18.4). The
+// Command fakechild is the supervisor tests' fake child. The
 // testkit supervisor harness builds it once per test process into a
 // stable build dir, links its path into the recall hook binary (which
 // then launches it in place of `recall serve`) and points the config's

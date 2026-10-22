@@ -1,9 +1,9 @@
 package slack
 
-// Tests: message-to-item mapping (ticket t3.o7w.ve.78.uf).
+// Tests: message-to-item mapping.
 //
 // These are table-driven unit tests for the pure functions in
-// mapping.go. They cover every branch the PM decision enumerates:
+// mapping.go. They cover every branch the mapping rule enumerates:
 //
 //   - plain message → NewItem with all required metadata and NO subtype
 //     key in the metadata blob (absent-vs-empty is a hard requirement);
@@ -14,7 +14,7 @@ package slack
 //     channel_archive, channel_unarchive, pinned_item, unpinned_item,
 //     tombstone) → skipped (ok=false);
 //   - bot_message WITH text or blocks → NewItem (regression guard: the
-//     PM was explicit that bot posts are not on the skip list);
+//     The mapping rule states that bot posts are not on the skip list);
 //   - DM / MPDM channels → never produce an event;
 //   - external-ID uniqueness: same ts observed in two different channels
 //     must yield distinct ExternalIDs — the composite channel+ts key is
@@ -27,7 +27,7 @@ package slack
 // bodies — are named constants at the top of this file, and Message /
 // Channel values are built by tiny constructors below. Test bodies
 // therefore reference symbolic names only, which matches the project's
-// SR-10-flavoured convention that _test.go bodies stay literal-free.
+// Fixture convention that _test.go bodies stay literal-free.
 //
 // None of these constants overlap with the seed-corpus deny-set
 // enforced by testkit/lint_test.go (different source, different naming
@@ -38,7 +38,7 @@ import (
 	"testing"
 
 	"github.com/gabemahoney/recall/internal/ingest"
-	_ "github.com/gabemahoney/recall/testkit/proctmp" // a private, reaped TMPDIR for this test binary (b.hwb)
+	_ "github.com/gabemahoney/recall/testkit/proctmp" // a private, reaped TMPDIR for this test binary
 )
 
 // ---------------------------------------------------------------------
@@ -81,7 +81,7 @@ const (
 
 	// Message bodies. Intentionally short and non-narrative so they
 	// cannot collide with any corpus text fragment tracked by the
-	// SR-10.1 deny-set.
+	// corpus-literal deny-set.
 	fixText    = "fixture body alpha"
 	fixBotText = "fixture body from bot"
 )
@@ -92,8 +92,8 @@ const (
 // shape here does not matter to the assertions.
 var fixBlocks = json.RawMessage(`[{"type":"section","text":{"type":"mrkdwn","text":"fx"}}]`)
 
-// enumeratedSkipSubtypes is the exact list from the PM decision. The
-// test iterates it; if the implementation's skippedSubtypes set drifts
+// enumeratedSkipSubtypes is the exact list from the mapping rule. The
+// test iterates it; if the skippedSubtypes set drifts
 // out of sync with this list, the loop's assertions fail loudly.
 var enumeratedSkipSubtypes = []string{
 	"channel_join",
@@ -168,7 +168,7 @@ func skippedMessage(subtype string) Message {
 
 // botMessageWithText models a bot post carrying top-level text. It
 // exists to prove the mapper does NOT over-skip bot_message: the
-// regression guard the PM asked for explicitly.
+// regression guard the mapping rule requires.
 func botMessageWithText() Message {
 	return Message{
 		Type:      "message",
@@ -335,7 +335,7 @@ func TestMapNewMessage_TableDriven(t *testing.T) {
 	}
 
 	// Extend the table with one case per enumerated skip subtype so a
-	// drift between skippedSubtypes and the PM's list surfaces as N
+	// drift between skippedSubtypes and the documented list surfaces as N
 	// distinct t.Run failures, not a single opaque one.
 	for _, sub := range enumeratedSkipSubtypes {
 		sub := sub
@@ -477,7 +477,7 @@ func TestMapNewMessage_ExternalIDUniqueness(t *testing.T) {
 }
 
 // TestMapNewMessage_AuthorAndPermalinkPropagate uses a second permalink
-// / channel pair so a mapper that ever cross-wired user→SourceRef or
+// channel pair so a mapper that ever cross-wired user→SourceRef or
 // permalink→Author would visibly break — the two cases carry different
 // values from the ones the main table uses.
 func TestMapNewMessage_AuthorAndPermalinkPropagate(t *testing.T) {
@@ -511,7 +511,7 @@ func TestMapNewMessage_AuthorAndPermalinkPropagate(t *testing.T) {
 // nearby values (empty, bot_message, me_message, a random unknown) are
 // NOT members. The point is to catch a maintainer who quietly adds
 // bot_message to the skip map — which would silently regress the
-// PM-required "bot posts ingest" rule.
+// Required "bot posts ingest" rule.
 func TestIsSkippedSubtype_ExactSet(t *testing.T) {
 	t.Parallel()
 
@@ -522,7 +522,7 @@ func TestIsSkippedSubtype_ExactSet(t *testing.T) {
 	}
 
 	// Anything the enumerated list does NOT include must NOT be skipped.
-	// bot_message and me_message are the two shapes the PM explicitly
+	// bot_message and me_message are the two shapes the mapping rule explicitly
 	// carved out; the other two are stand-ins for "arbitrary future
 	// subtype the mapper has never heard of".
 	notSkipped := []string{"", "bot_message", "me_message", "thread_broadcast", "reply_broadcast"}

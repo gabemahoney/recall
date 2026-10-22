@@ -1,7 +1,7 @@
 package core_test
 
 // Scope: a source audit of where production code takes the explicit open
-// decision, core.OpenVisibility (Epic 8 open question 2, SR-11.3). Every
+// decision, core.OpenVisibility. Every
 // message read and annotate a surface serves passes the gate's decision
 // (core.GatedVisibility), so open access is reachable only through the
 // gate or an explicit OpenVisibility. This test pins the second way: the
@@ -90,7 +90,7 @@ func TestOpenVisibility_ProductionSites(t *testing.T) {
 			}
 		}
 		t.Errorf("production references of core.OpenVisibility differ from openVisibilitySitesOS; "+
-			"a new site needs review (Epic 8 OQ2: a message read takes the gate's decision), a removed one a pruned list:\n  %s",
+			"a new site needs review (a message read takes the gate's decision), a removed one a pruned list:\n  %s",
 			strings.Join(diff, "\n  "))
 	}
 }

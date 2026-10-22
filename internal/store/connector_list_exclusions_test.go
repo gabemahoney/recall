@@ -1,6 +1,6 @@
 package store_test
 
-// Scope: the store side of migration 014 (SR-5.3, SR-14.3): an
+// Scope: the store side of migration 014: an
 // instance's list warning posters, written only with its health. A
 // write that replaces them stores each poster ID once and the health
 // reads (GetConnectorHealth, ListConnectorHealth) return them ascending;

@@ -8,13 +8,13 @@ import (
 )
 
 // DefaultInvocationLogCap is the default upper bound on the number of rows
-// retained in the invocation log (SR-6.1). The store enforces the cap
+// retained in the invocation log. The store enforces the cap
 // transactionally, evicting the oldest rows once the count would exceed it;
 // this package owns the default so the store and core wrapper can carry the
 // value as a caller-supplied parameter without importing a spelling of their
 // own.
 //
-// # Sizing rationale (SR-6.1)
+// # Sizing rationale
 //
 // Rows record REJECTED invocations — verbatim argv/arguments (raw_input) plus
 // error text, alongside surface, rejection_class, and tool_name — and are
@@ -28,7 +28,7 @@ import (
 const DefaultInvocationLogCap = 10000
 
 // InvocationLogCapEnvVar is the environment variable that overrides the
-// invocation-log row cap (SR-6.1). It is the single operator knob for the
+// invocation-log row cap. It is the single operator knob for the
 // retention bound — no CLI flag exists — mirroring the QueryLogEnvVar and
 // EmbedderEnvVar precedents where the setting is env-var-only.
 //
@@ -49,10 +49,9 @@ const DefaultInvocationLogCap = 10000
 // non-integer, zero, or negative — is a loud resolution error naming this
 // variable, quoting the raw value, and stating the accepted form.
 //
-// Invalid-value handling is surface-specific and wired by later epics — this
-// package only resolves. The serve startup path HARD-FAILS on the error
-// (epic t1.d9w.72), while the CLI rejection path silently skips the write
-// (epic t1.d9w.i8).
+// Invalid-value handling is surface-specific — this
+// package only resolves. The serve startup path HARD-FAILS on the
+// error, while the CLI rejection path silently skips the write.
 const InvocationLogCapEnvVar = "RECALL_INVOCATION_LOG_CAP"
 
 // ResolveInvocationLogCap reads InvocationLogCapEnvVar and returns the cap the
@@ -63,8 +62,8 @@ const InvocationLogCapEnvVar = "RECALL_INVOCATION_LOG_CAP"
 //   - anything else            → error naming the variable and accepted form
 //
 // The raw value is trimmed before parsing. A non-integer, zero, or negative
-// value is a loud resolution error, per the surface-specific handling the
-// later epics wire (serve hard-fails; CLI skips the write). Callers resolve
+// value is a loud resolution error, with surface-specific handling
+// (serve hard-fails; CLI skips the write). Callers resolve
 // this ONCE at serve startup or per invocation in the CLI one-shot path.
 func ResolveInvocationLogCap() (int, error) {
 	raw := os.Getenv(InvocationLogCapEnvVar)

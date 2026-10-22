@@ -1,7 +1,6 @@
 package testkit
 
-// Restart is the crash-restart seam for durability tests
-// (t3.o7w.4m.tf.ta). It simulates the observable effect of a process
+// Restart is the crash-restart seam for durability tests. It simulates the observable effect of a process
 // crash after a durable write: close the currently-open store handle
 // WITHOUT draining any pending work, then re-open the SAME on-disk
 // SQLite file (state directory) into a fresh handle.
@@ -9,7 +8,7 @@ package testkit
 // # Why this is enough to model a crash
 //
 // The service's durability contract lives in the SQLite file plus its
-// WAL / SHM sidecars, not in process memory: every SR-1.7 "durably
+// WAL / SHM sidecars, not in process memory: every "durably
 // enqueued" pending_work row commits inside a BEGIN IMMEDIATE
 // transaction with synchronous=NORMAL and journal_mode=WAL before the
 // enqueuer returns. A close-and-reopen with no intervening drain
@@ -17,7 +16,7 @@ package testkit
 // observe after the previous one was SIGKILL'd — any row still in
 // 'pending' or 'in_progress' survives, and the re-Open path runs the
 // same migrations / verifyWAL / verifyExtensions the production Open
-// does. No file corruption injection is needed to model SR-1.7's
+// does. No file corruption injection is needed to model the
 // "accepted-but-unprocessed events must survive a crash" clause; the
 // requirement is about durability across process death, not about
 // storage-tier failure.

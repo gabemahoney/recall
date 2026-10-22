@@ -1,16 +1,16 @@
 package core
 
-// Semantic query dispatch (SR-5.1 semantic, SR-5.2 filter-first,
-// SR-9 isolation). The vec0 KNN primitive lives in the store
+// Semantic query dispatch (semantic, filter-first,
+// isolation). The vec0 KNN primitive lives in the store
 // (semantic.go); this file's job is (1) resolve the filtered candidate
-// item population using the E1 filter path — first-class dimensions
+// item population using the shared filter path — first-class dimensions
 // via ListItems, pair predicates in Go through matchesItem — (2) embed
 // the query text with EXACTLY ONE synchronous EmbedOne call, (3) hand
 // the (vector, candidate-IDs) pair to store.SemanticSearch, and (4)
-// assemble SR-5.5 envelopes with mode=semantic and the store's
+// assemble envelopes with mode=semantic and the store's
 // higher-is-better similarity score.
 //
-// # SR-9 isolation contract (impl half of t3.o7w.cc.6t.d7)
+// # Isolation contract
 //
 // This package MUST NOT import internal/worker, and MUST NOT call any
 // pending_work claim/read/existence API on the store. The semantic
@@ -23,8 +23,8 @@ package core
 //     IN-set, so the other candidates still rank, and no error is
 //     raised. The query surface exposes no observable difference
 //     between "item has no embedding yet" and "item was ranked below
-//     top-K"; that is the correct SR-9 answer and it is what the SR-9
-//     isolation tests (owned by the test writers) pin.
+//     top-K"; that is the correct answer and it is what the
+//     isolation tests pin.
 //   - The embed worker's health, queue depth, or drain state has NO
 //     effect on this dispatch. Query readers and the worker are
 //     independent processes coordinated only through the SQLite write
@@ -77,7 +77,7 @@ var ErrEmbedderNotConfigured = errors.New("core: semantic query requires an Embe
 // repeating work:
 //
 //   - vec lets the chunk semantic leg share this leg's one EmbedOne call
-//     (SR-9 single-EmbedOne-per-semantic-query invariant). It is nil
+//     (single-EmbedOne-per-semantic-query invariant). It is nil
 //     when no embedding was issued (empty candidates, trivial-empty
 //     filter). rank reuses it at every depth, so a deeper ranking never
 //     embeds again.
@@ -90,8 +90,8 @@ var ErrEmbedderNotConfigured = errors.New("core: semantic query requires an Embe
 // restr (the converted visibility decision) restricts the candidate
 // population in filteredItems' ListItems SQL, so the KNN candidate set is
 // exactly the visible filtered population: KNN pages past vec0MaxK within
-// visible candidates (b.e4t), unembedded visible candidates are dropped
-// inside KNNSearch without blanking the rest (b.xtx), and an empty visible
+// visible candidates, unembedded visible candidates are dropped
+// inside KNNSearch without blanking the rest, and an empty visible
 // population short-circuits below without an embed or a vec0 read.
 type semanticLeg struct {
 	source  string
@@ -148,7 +148,7 @@ func newSemanticLeg(ctx context.Context, s *store.Store, emb Embedder, req Query
 
 	// One synchronous EmbedOne. The query hot path is single-shot: we
 	// pay one embed round-trip per query and route the vector straight
-	// into the store. No batching, no cache — E14 owns those. If the
+	// into the store. No batching or caching occurs here. If the
 	// backend is unreachable, forward the typed error so the CLI can
 	// render "embedding backend unreachable" rather than a silent
 	// empty result.
@@ -207,7 +207,7 @@ func (l *semanticLeg) full() bool {
 // filteredItems resolves the filter-first item population: every item
 // passing all active filters. First-class dimensions are pushed to
 // ListItems; pair predicates are evaluated in Go through matchesItem —
-// the SAME filter path browse/lexical use, so SR-1.6's "one shared
+// the SAME filter path browse/lexical use, so the "one shared
 // evaluation site" is preserved (filter.matchesItem is the only pair
 // evaluator called anywhere). Returned items carry Annotations when f
 // has pairs. Errors are ListItems errors, returned unwrapped for the
@@ -238,10 +238,11 @@ func filteredItems(ctx context.Context, s *store.Store, f Filter, restr store.Co
 	return passing, nil
 }
 
-// semanticEnvelope maps one (Item, score) pair to the SR-5.5 envelope
+// semanticEnvelope maps one (Item, score) pair to the envelope
 // for mode=semantic. Constructs a singleton via the shared constructor
 // in envelope.go; score is higher-is-better as produced by the store's
-// centralized distance→similarity transform. E7 folds singletons into
+// centralized distance→similarity transform. The chunkify stage folds singletons
+// into
 // chunk envelopes downstream when the underlying item belongs to a
 // chunk (see chunkify.go).
 func semanticEnvelope(it coretype.Item, score float64) coretype.Envelope {

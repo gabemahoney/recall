@@ -1,8 +1,7 @@
 package acceptance
 
-// Caller refusals and admin at the surfaces (Epic 12 AC 1 to 4; SR-11.1,
-// SR-11.2, SR-11.3 steps 1, 2, 4 and 5, SR-15.1, SR-17), over a real
-// serve and the real CLI in a connector deployment (Epic 10's connector
+// Caller refusals and admin at the surfaces, over a real
+// serve and the real CLI in a connector deployment (the connector
 // fixture over the testkit corpus), with fake sidecars only and every
 // admin secret generated at run time by testkit and declared only
 // through a run-time-named variable (`--principal-env <VAR>` on the CLI,
@@ -31,7 +30,7 @@ package acceptance
 //     browse, lexical, semantic, hybrid, a cursor continuation and
 //     annotate by internal and by external ID proceed on both surfaces,
 //     where an undeclared caller is refused for each (annotate, admin
-//     only since b.hat, with core.RefusalAdminCallerRequired); refused
+//     only, with core.RefusalAdminCallerRequired); refused
 //     annotates write nothing and admin's do. Under an invalid connectors.yaml the
 //     admin declaration gets the config error, byte-identical to an
 //     undeclared caller's. After a chmod 0644 on the secrets file the
@@ -46,7 +45,7 @@ package acceptance
 //     changes between calls (unknown, cleared, admin, unknown again),
 //     and two concurrent sessions with different headers, each call
 //     getting its own outcome.
-//   - Open mode (SR-17): with and without any declaration, the admin
+//   - Open mode: with and without any declaration, the admin
 //     secret's included, fresh pages are identical apart from request_id
 //     (and the cursor's minting time, see openModePageShape), and a
 //     continuation of one cursor is byte-identical, on both surfaces.
@@ -112,7 +111,7 @@ const (
 	callerConcurrentRounds = 4
 )
 
-// callerRefusalEnv is the serve and CLI env of these tests: Epic 10's
+// callerRefusalEnv is the serve and CLI env of these tests: the
 // connector env with the query log (and so the invocation log) on.
 func callerRefusalEnv(t *testing.T) []string {
 	t.Helper()
@@ -147,7 +146,7 @@ type callerDeployment struct {
 
 // startCallerDeployment loads the testkit corpus settled (loadSettled:
 // serve starts with no queued work, so admin's ranked pages read on the
-// two surfaces see one store state, b.8f6) and starts serve on it as a
+// two surfaces see one store state) and starts serve on it as a
 // connector deployment (one instance over a source path that need not
 // exist, as in connector_deployment_refusal_test.go) with secrets.
 func startCallerDeployment(t *testing.T, env []string, secrets testkit.SecretsFixture) *callerDeployment {
@@ -580,7 +579,7 @@ func hasRefusalTag(t *testing.T, ctx context.Context, stateDir string, it corety
 // TestCallerRefusal_AC4_WrongSecretIsAnUnknownCaller: a run-time wrong
 // secret and an unknown poster ID, declared in the same form, give
 // byte-identical CLI outcomes and identical MCP results, for a query and
-// an annotate (admin only, b.hat: "admin caller required" for both),
+// an annotate (admin only, "admin caller required" for both),
 // with no request_id anywhere.
 func TestCallerRefusal_AC4_WrongSecretIsAnUnknownCaller(t *testing.T) {
 	t.Parallel()
@@ -779,7 +778,7 @@ func openModePageShape(t *testing.T, what, text string) string {
 	return string(b)
 }
 
-// TestCallerRefusal_OpenModeIgnoresDeclaration (SR-17): in open mode, a
+// TestCallerRefusal_OpenModeIgnoresDeclaration: in open mode, a
 // secrets file present, every declaration, the admin secret's included,
 // gets the undeclared caller's pages on both surfaces.
 func TestCallerRefusal_OpenModeIgnoresDeclaration(t *testing.T) {
@@ -788,7 +787,7 @@ func TestCallerRefusal_OpenModeIgnoresDeclaration(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), callerRefusalTimeout)
 	defer cancel()
 	// Settled: the lexical pages of every declaration on both surfaces
-	// are compared exactly, so serve must write nothing meanwhile (b.8f6).
+	// are compared exactly, so serve must write nothing meanwhile.
 	stateDir := prepareSettledStateDir(t)
 	srv, err := testkit.StartServe(t, testkit.ServeOptions{StateDir: stateDir, Env: env, Secrets: &testkit.SecretsFixture{}})
 	if err != nil {
@@ -882,7 +881,7 @@ func TestCallerRefusal_OpenModeIgnoresDeclaration(t *testing.T) {
 
 // TestCallerRefusal_WritesNoInvocationLogRows: caller refusals are not
 // invocation-log rejections, and neither is annotate's admin-only
-// refusal (b.hat). With the log on, refused queries and annotates on
+// refusal. With the log on, refused queries and annotates on
 // both surfaces leave the invocation_log row count unchanged, while a
 // control rejection from admin adds one row per surface: --k 0 on the
 // CLI (cli_validation) and an out-of-enum mode over MCP (mcp_schema).

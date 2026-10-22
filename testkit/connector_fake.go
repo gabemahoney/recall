@@ -8,7 +8,7 @@ package testkit
 // conversation's membership, the poster reports it can give, and each
 // conversation's message log. A test changes the script between
 // cycles, the way a real source changes between polls; the connector
-// never keeps history (SR-4.1).
+// never keeps history.
 //
 //   - Messages are an append-only log per conversation (new, edited and
 //     deleted messages, in source order). Fetch pages through it from
@@ -447,7 +447,7 @@ func (f *FakeConnector) EndCycle(context.Context) error {
 }
 
 // ExternalID composes `<conversation-id>:<message-id>`, the JSONL
-// composition (SR-1.3), or with the WithFakeExternalIDs function.
+// composition, or with the WithFakeExternalIDs function.
 func (f *FakeConnector) ExternalID(conversationID, messageID string) (string, error) {
 	if f.externalID != nil {
 		return f.externalID(conversationID, messageID)

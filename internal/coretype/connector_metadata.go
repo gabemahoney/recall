@@ -1,6 +1,6 @@
 package coretype
 
-// Source-neutral metadata keys of connector items (SR-4.5). The
+// Source-neutral metadata keys of connector items. The
 // connector message path in internal/core writes them into an item's
 // metadata_json at ingest; `--filter` matches them like any other
 // metadata key; the chunker reads the conversation-kind and thread

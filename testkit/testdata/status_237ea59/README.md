@@ -3,8 +3,7 @@
 These files are the exact bytes that `recall status` printed at commit
 237ea59, before status had a supervisor block, with the deliberate
 baseline moves listed under "Baseline changes since 237ea59". With no
-supervisor state, current output must match them byte for byte
-(SR-14.1, SR-17).
+supervisor state, current output must match them byte for byte.
 `test/acceptance/cross_surface_status_test.go` checks this through
 `testkit.StatusGolden`.
 
@@ -24,11 +23,10 @@ There are two scenarios, which match the two in
 
 ## Baseline changes since 237ea59
 
-The files are the 237ea59 bytes except where a later bee moved the
-baseline on purpose. Each move is listed here, and each changes only
-the lines named.
+The files are the 237ea59 bytes except for the deliberate baseline changes
+listed below. Each changes only the lines named.
 
-- **b.u26 (decision C, SR-14.1/SR-17 baseline moves).** The legacy
+- **Slack Socket Mode removal.** The legacy
   Slack Socket Mode tail was removed, and with it the tail probe. In
   open mode the ingest path now reports `not_operational` with the
   reason `no ingest source configured` (`availability.ReasonNoIngestSource`),

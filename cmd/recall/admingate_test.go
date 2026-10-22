@@ -1,7 +1,7 @@
 package main
 
-// The registration-time mechanism of the admin gate (admingate.go;
-// SR-12.6): installAdminGate over a synthetic command tree, so a command
+// The registration-time mechanism of the admin gate (admingate.go):
+// installAdminGate over a synthetic command tree, so a command
 // added under an annotated ancestor is gated with no code at its
 // definition.
 //

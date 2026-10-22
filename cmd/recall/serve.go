@@ -1,6 +1,6 @@
 package main
 
-// `recall serve` binding (SR-7.2, E10 Task 1 subtask hk). This file
+// `recall serve` binding. This file
 // is pure wiring: parse the lifecycle-relevant flags, resolve the
 // state directory through the shared root-flag helper, hand off to
 // internal/serve to assemble the store + background workers, register
@@ -32,9 +32,7 @@ package main
 // upgrade engine stop → workers stop → store close), exit 0.
 //
 // Second SIGINT or SIGTERM, OR the bounded shutdown-grace timer:
-// abandon the drain, exit non-zero. The "second signal or bounded
-// drain timeout forces exit non-zero" pin comes from the ticket's
-// acceptance criteria.
+// abandon the drain, exit non-zero.
 
 import (
 	"context"
@@ -61,7 +59,7 @@ import (
 )
 
 // coreEmbedderProber adapts a core.Embedder to config.Prober. Startup
-// (E15 t3.o7w.zn.3b.fy) probes the TEI backend BEFORE the store is
+// probes the TEI backend BEFORE the store is
 // opened; the adapter lets the config loader stay decoupled from
 // internal/core while cmd/recall's existing embedder resolver stays the
 // single source of truth for backend selection.
@@ -71,11 +69,11 @@ import (
 // A core.BackendUnreachableError (dial refused, 5xx, TLS handshake,
 // context cancellation during dial, timeout) is a TRANSPORT failure,
 // not a "the backend cannot serve this model" verdict — see
-// team-lead's ruling on E15 fault iii. The adapter wraps unreachable
+// startup contract for fault iii. The adapter wraps unreachable
 // errors in config.ErrProbeUnreachable so the loader can detect the
 // case via errors.Is and skip fault iii/iv rather than refuse startup.
-// E14's availability aggregator then reports the embedder-down state
-// at runtime, matching the pre-E15 "come up degraded" contract.
+// The availability aggregator then reports the embedder-down state
+// at runtime, matching the "come up degraded" contract.
 // A failed resolver likewise supplies no backend verdict. Its nil client
 // lets the loader validate the declared model before runtime starts
 // degraded; it never substitutes a model ID for a missing configuration.
@@ -130,15 +128,15 @@ const DefaultHostShutdownTimeout = 10 * time.Second
 
 // newServeCmd registers the `serve` subcommand.
 //
-// Flag surface (t3.o7w.w7.8u.hk):
+// Flag surface:
 //
 //	--mcp-port    loopback TCP port for the MCP Streamable HTTP
 //	              surface. The bind host is hard-coded to 127.0.0.1
 //	              inside internal/mcp, so this flag names the port
 //	              ONLY — no non-loopback bind is expressible.
 //	--log-level   operator-visible log verbosity. Accepted today
-//	              for interface stability; wired into a structured
-//	              logger in a later task.
+//	              for interface stability; structured logging is not
+//	              wired yet.
 //
 // The global --state-dir flag is inherited from the root command. The
 // global --principal and --principal-env flags are refused.
@@ -164,14 +162,14 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 		// (principal.go).
 		Annotations: map[string]string{rejectsCallerFlagsAnnotation: ""},
 		RunE: func(cmd *cobra.Command, args []string) error {
-			_ = logLevel // accepted for interface stability; wired in a later task.
+			_ = logLevel // accepted for interface stability; structured logging is not wired yet.
 
 			stateDir, err := resolveStateDir(flags)
 			if err != nil {
 				return err
 			}
 
-			// E15 t3.o7w.zn.3b.fy: model_config.yaml is startup's
+			// model_config.yaml is startup's
 			// earliest failure gate — it fires BEFORE the store is
 			// opened and BEFORE any upgrade routing. Each of the four
 			// refusal cases prints an operator-facing stderr line and
@@ -183,10 +181,10 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			// resolving here and again inside OpenRuntime is a small
 			// double-cost paid once at startup so this file stays free
 			// of the *store.Store handle the routing decision needs.
-			// SR-3 query-log switch, resolved ONCE per process at
+			// query-log switch, resolved ONCE per process at
 			// startup. Unlike the embedder's degrade-and-continue
 			// posture, an invalid RECALL_QUERY_LOG HARD-FAILS the
-			// command here (SR-4): a misconfigured audit knob must not
+			// command here: a misconfigured audit knob must not
 			// silently fall through to the default. The resolved
 			// boolean threads into every surface's query closure below
 			// so every binding inherits the same capture setting.
@@ -195,7 +193,7 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 				return err
 			}
 
-			// SR-6.1 invocation-log retention cap, resolved ONCE per
+			// invocation-log retention cap, resolved ONCE per
 			// process at startup beside the query-log switch and BEFORE
 			// the store opens. Like RECALL_QUERY_LOG this is an
 			// UNCONDITIONAL hard-fail: a malformed RECALL_INVOCATION_LOG_CAP
@@ -219,7 +217,7 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 				return err
 			}
 
-			// SR-3.4 config gate (connectors.yaml, visibility.yaml and
+			// config gate (connectors.yaml, visibility.yaml and
 			// the cross-file rule between them), BEFORE the store is
 			// opened or migrated, before startup routing and before any
 			// worker or listener starts. The load is read-only:
@@ -234,19 +232,19 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			// invalid: ..." or the pair's line naming both files),
 			// naming the file or files and the problem, never a value
 			// from a file, and exits non-zero, and nothing has been
-			// written. Serve reads both files once, here (SR-3.2,
-			// SR-3.3): the snapshot rides on rt.Deployment for the
+			// written. Serve reads both files once, here: the snapshot rides on
+			// rt.Deployment for the
 			// process lifetime, and nothing re-reads, stats or watches
 			// either file afterwards, so an edit or a deletion changes
 			// nothing until the next start. The topics.yaml gate
-			// (SR-4.2) follows immediately, still before the store
+			// follows immediately, still before the store
 			// opens and before the embedder is first contacted.
 			deploymentConfig, err := core.LoadDeploymentConfig(cmd.Context(), stateDir)
 			if err != nil {
 				return err
 			}
 
-			// SR-4.2 topics.yaml gate (the per-owner Topic caps), read
+			// topics.yaml gate (the per-owner Topic caps), read
 			// ONCE here, immediately after the deployment-config gate,
 			// before the embedder is resolved for the model_config.yaml
 			// probe and before the runtime opens the store. The load is
@@ -335,7 +333,7 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 				_, _ = teardown.run(bound)
 			}()
 
-			// SR-13 deployment, resolved ONCE for the process lifetime
+			// deployment, resolved ONCE for the process lifetime
 			// from the config validated above: a valid file declaring an
 			// instance sets the enforcement latch durably. The result
 			// stays on rt.Deployment, fixed until the next start: the
@@ -344,7 +342,7 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			if _, err := rt.ResolveDeployment(runCtx, deploymentConfig); err != nil {
 				return err
 			}
-			// SR-15.1 admin secret, loaded ONCE at start and only in a
+			// admin secret, loaded ONCE at start and only in a
 			// connector deployment (open mode never touches the
 			// secrets file). A rejected or insecure secret writes its
 			// fixed message here and serve keeps running with admin
@@ -353,12 +351,12 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			// gate is its one reader, and recall_status reports its
 			// state; its value never renders (config.Secret).
 			rt.Deployment = loadAdminSecret(rt.Deployment, stateDir, stderr, "recall serve:")
-			// SR-13.1: in disabled mode (enforce: false in a connector
+			// in disabled mode (enforce: false in a connector
 			// deployment) every start writes the fixed warning line to
 			// stderr; recall_status carries it in-band.
 			warnDisabledMode(rt.Deployment, stderr, "recall serve:")
 
-			// SR-7 rejection recorder, gated on the SAME RECALL_QUERY_LOG
+			// rejection recorder, gated on the SAME RECALL_QUERY_LOG
 			// switch as the query log: the recorder is built ONLY when
 			// logging is enabled and stays nil otherwise, so with logging
 			// off no invocation-log machinery is constructed and the MCP
@@ -374,7 +372,7 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			// and passes the middleware-supplied raw arguments through
 			// verbatim, relying on the core builder's {} normalization for
 			// an empty payload. core.RecordRejection swallows every write
-			// failure (SR-1.3) so a bad record never disturbs the served
+			// failure so a bad record never disturbs the served
 			// invocation.
 			var recordRejection mcp.RejectionRecorderFunc
 			if queryLoggingEnabled {
@@ -391,10 +389,10 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 				}
 			}
 
-			// E15 t3.o7w.zn.3b.kc: startup routing. Now that the DB
+			// Startup routing. Now that the DB
 			// is open, compare the operator-declared config model
 			// against the DB's recorded active model and the durable
-			// upgrade-state row (owned by E14's schema). Route to one
+			// upgrade-state row. Route to one
 			// of five outcomes:
 			//
 			//   - normal        → orphan cleanup, then Host.Run below.
@@ -405,7 +403,7 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			//   - resume        → same as upgrade; the engine resumes
 			//                     from the durable progress.
 			//   - cancel        → the config was reverted to the active
-			//                     model mid-upgrade (b.8cm): clear the
+			//                     model mid-upgrade: clear the
 			//                     upgrade-state row, delete the abandoned
 			//                     target's partial vectors, and proceed
 			//                     as a normal startup.
@@ -418,10 +416,10 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			// E15 Task 3 (t3.o7w.zn.yg.e1): the upgrade engine runs
-			// concurrently with the host. SR-4.2 requires the surfaces
-			// to be up during the upgrade window so a caller
-			// (operator, dashboard, MCP client) receives the SR-8
+			// The upgrade engine runs
+			// concurrently with the host. The surfaces must stay
+			// up during the upgrade window so a caller
+			// (operator, dashboard, MCP client) receives the
 			// status (live done/total) and the byte-identical
 			// "upgrade in progress" refusal on every query / annotate
 			// hit. The sequence:
@@ -430,7 +428,7 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			//      available for upgrade paths).
 			//   2. Build availability probes, bind rt.Availability +
 			//      rt.SetSinkAvailability. This yields byte-identical
-			//      refusal reasons on both surfaces (SR-4.2 D4)
+			//      refusal reasons on both surfaces
 			//      including on the durable canonical record (live
 			//      done/total via UpgradeStateReader on every Status()).
 			//   3. Start the connector scheduler and launch host.Run in
@@ -449,22 +447,22 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			case startup.KindNormalStartup:
 				fmt.Fprintf(stderr, "recall serve: startup routing: normal (active=%q)\n",
 					decision.PriorActiveModelID)
-				// Orphan cleanup (E15 Epic Task 2, subtask 3p): a
+				// Orphan cleanup: a
 				// prior process may have crashed between the flip
 				// commit and the deferred deletion pass, leaving
 				// vec0 rows tagged with a superseded model_id. The
-				// SR-1.4 KNN filter keeps them unreachable, but the
-				// epic's "zero old-model rows" acceptance requires
-				// they be removed on the next boot. Idempotent — a
+				// KNN filter keeps them unreachable, but the
+				// "zero old-model rows" invariant requires
+				// their removal on the next boot. Idempotent — a
 				// no-op when nothing to clean.
 				if err := upgrade.OrphanCleanup(runCtx, rt.Store); err != nil {
 					fmt.Fprintf(stderr, "recall serve: orphan cleanup: %v\n", err)
 				}
 			case startup.KindFirstRunInit:
-				fmt.Fprintf(stderr, "recall serve: startup routing: first-run initialization (active=%q, D6)\n",
+				fmt.Fprintf(stderr, "recall serve: startup routing: first-run initialization (active=%q)\n",
 					decision.ConfigModelID)
 			case startup.KindCancelUpgrade:
-				// b.8cm rollback: the config names the active model,
+				// Rollback: the config names the active model,
 				// so abandon the pending target, cancel the upgrade
 				// and continue serving on the active model. A failure to
 				// clear the upgrade-state row is fatal: exit non-zero;
@@ -529,15 +527,15 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 				return fmt.Errorf("unrecognized startup decision: %s", decision.Kind)
 			}
 
-			// SR-8 availability provider for the resident-process
+			// availability provider for the resident-process
 			// surfaces. In a connector deployment the enabled
-			// instances' durable health drives the ingest path
-			// (SR-14.3); with no instance configured (open mode)
+			// instances' durable health drives the ingest path; with no instance
+			// configured (open mode)
 			// nothing ingests, and the ingest path reports
 			// ReasonNoIngestSource.
 			availProbes := rt.BuildAvailabilityProbes(stderr)
 
-			// Query gate wiring (SR-4.2): the serve path's query
+			// Query gate wiring: the serve path's query
 			// closure passes the same provider through
 			// core.WithAvailability so every query — on any binding —
 			// inherits the pre-dispatch refusal gate.
@@ -551,25 +549,25 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			rt.TopicDatabaseProbe = func(ctx context.Context) bool { return availProbes.ProbeDB(ctx).Up }
 			rt.TopicEmbedderProbe = func(ctx context.Context) bool { return availProbes.ProbeEmbedder(ctx).Up }
 
-			// SR-8 ingest-refusal gate wiring (E15 D4): bind the SAME
+			// ingest-refusal gate wiring: bind the SAME
 			// provider onto the runtime's canonical ingest sink, which
 			// the connector scheduler emits through, so ingest events
 			// are refused during the upgrade window with the SAME
 			// reason string every query mode returns.
 			rt.SetSinkAvailability(availProbes)
 
-			// SR-4.2 connector scheduler: one cycle loop per enabled
+			// connector scheduler: one cycle loop per enabled
 			// instance of the config loaded at start, emitting through
 			// the sink whose gate was just bound (on the upgrade paths
 			// too: the gate holds messages back during the window while
-			// membership and poster refresh continue, SR-4.4). Open
+			// membership and poster refresh continue). Open
 			// mode starts nothing. The scheduler is a runtime worker,
 			// so rt.Close stops it first, within the shutdown grace.
 			if err := rt.StartConnectors(runCtx, stderr, serve.WithConnectorBaseURL(connectorBaseURL)); err != nil {
 				return err
 			}
 
-			// Topic background work (SR-8.3, SR-8.4): the expired-lease
+			// Topic background work: the expired-lease
 			// sweep and the clean-up loop, in every serve with or without
 			// an embedder. They start here, after routing has finished its
 			// work (a cancelled upgrade's row is cleared, the normal
@@ -594,7 +592,7 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 				runDone <- host.Run(runCtx)
 			}()
 
-			// Upgrade engine goroutine (E15 Task 3 concurrent path).
+			// Upgrade engine goroutine (concurrent path).
 			// Only launched for KindUpgrade / KindResumeUpgrade; a nil
 			// channel in the Phase-1 select below is dead-branch for
 			// non-upgrade paths so we never spuriously observe
@@ -622,7 +620,7 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			// engine so a Phase 2 exit through the runDone / timer /
 			// second-signal paths still surfaces the causal error
 			// rather than a bland "context canceled": the engine
-			// returned a HaltError (SR-4.2 never-wedge exit — TEI
+			// returned a HaltError (never-wedge exit — TEI
 			// failure post-probe) or any other failure. Run returns an
 			// error only while the flip has not committed, so the
 			// active model is unchanged and, with model_config.yaml
@@ -676,7 +674,7 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 					}
 					// Upgrade failure: log, capture as the exit cause,
 					// drive graceful shutdown. HaltError gets the
-					// SR-4.2 never-wedge log line; every other error
+					// never-wedge log line; every other error
 					// surfaces verbatim through Phase 2. The flip has
 					// not committed (see upgradeErr above), so with
 					// model_config.yaml unchanged DecideStartup on the
@@ -759,7 +757,7 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 		fmt.Sprintf("loopback TCP port for the MCP Streamable HTTP surface (bind host hard-coded to %s; default %d)",
 			mcp.LoopbackHost, DefaultMCPPort))
 	f.StringVar(&logLevel, "log-level", "info",
-		"log verbosity (info, warn, error); reserved for the structured-logger wiring in a later task")
+		"log verbosity (info, warn, error); reserved for structured logging, which is not wired yet")
 	return cmd
 }
 
@@ -770,8 +768,8 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 // them failed after the cancellation took effect (the caller logs the
 // cause on its own line), so deleted may be incomplete.
 //
-// target is the target model the upgrade-state row recorded at entry
-// (b.uei). The summary always names it, and says whether its partial
+// target is the target model the upgrade-state row recorded at entry.
+// The summary always names it, and says whether its partial
 // vectors were deleted, there were none (no re-embed batch had
 // committed), or not all were deleted.
 //
@@ -806,7 +804,7 @@ func cancelledUpgradeSummary(target string, deleted []string, done, total int, c
 
 // buildQueryClosure binds the Runtime's store handle + resolved
 // embedder into a core.QueryPage closure. It is parameterized by
-// surface (SR-3.1): buildMCPDeps calls it with its own core.Surface
+// surface: buildMCPDeps calls it with its own core.Surface
 // constant, so each surface's closure is identical EXCEPT for the
 // surface label it attaches via core.WithSurface — one closure per
 // surface differing only in that label. The embedder is
@@ -817,41 +815,41 @@ func cancelledUpgradeSummary(target string, deleted []string, done, total int, c
 // workers).
 //
 // Keeping this closure construction in cmd/recall — not inside
-// internal/mcp — preserves the E10 binding constraint that a surface
+// internal/mcp — preserves the binding constraint that a surface
 // package imports only core + coretype + config + serve + stdlib
-// (+ the MCP SDK for internal/mcp), and is where SR-3.1 attaches the
+// (+ the MCP SDK for internal/mcp), and is where this binding attaches the
 // surface label so no label logic leaks into the surface package. The
 // store handle lives on the Runtime and
 // reaches the handlers through closure capture.
 func buildQueryClosure(rt *serve.Runtime, surface core.Surface, diag io.Writer, queryLoggingEnabled bool) func(ctx context.Context, req core.PageRequest) (*core.Page, error) {
 	return func(ctx context.Context, req core.PageRequest) (*core.Page, error) {
 		opts := []core.QueryOption{core.WithSurface(surface)}
-		// SR-3 query-log switch, resolved ONCE at serve startup and
+		// query-log switch, resolved ONCE at serve startup and
 		// threaded in here so every surface closure carries the same
 		// capture setting; RECALL_QUERY_LOG=off disables all writes.
 		opts = append(opts, core.WithQueryLogging(queryLoggingEnabled))
 		if rt.Embedder != nil {
 			opts = append(opts, core.WithEmbedder(rt.Embedder))
 		}
-		// SR-3.4 query-log diagnostics: the serve process's log stream
+		// query-log diagnostics: the serve process's log stream
 		// (stderr) receives at most one line when a query-log write fails.
 		// The enabled/disabled gate is threaded via WithQueryLogging above
 		// (RECALL_QUERY_LOG); no other logging logic lives in serve wiring.
 		if diag != nil {
 			opts = append(opts, core.WithQueryLogDiagnostics(diag))
 		}
-		// SR-4.2 pre-dispatch refusal gate. Passed at every query
+		// pre-dispatch refusal gate. Passed at every query
 		// call site so no mode (semantic, lexical, hybrid, browse)
 		// can bypass the gate when the query path is down. The
 		// deployment kind is the one serve resolved at start (a config
 		// edit reaches it only at the next start); core's served-modes
 		// rule decides from it which modes a degraded query path still
-		// serves (SR-14.4). The binding only forwards it.
+		// serves. The binding only forwards it.
 		if rt.Availability != nil {
 			opts = append(opts, core.WithAvailability(rt.Availability))
 		}
 		opts = append(opts, core.WithDeploymentKind(rt.Deployment.Kind))
-		// SR-11.3 caller gate and SR-12.1 visibility decision: this is the
+		// caller gate and visibility decision: this is the
 		// MCP query's one seam for them. The decision is the gate's outcome
 		// on the deployment serve resolved at start, with the admin secret
 		// and the visibility.yaml serve read once at start (a changed file
@@ -872,7 +870,7 @@ func buildQueryClosure(rt *serve.Runtime, surface core.Surface, diag io.Writer, 
 // as buildQueryClosure: keeping construction here means the surface
 // package doesn't need to import internal/store.
 //
-// The SR-8 ingest-refusal gate (E15 D4) is threaded through
+// The ingest-refusal gate is threaded through
 // core.WithIngestAvailability whenever the Runtime has an availability
 // provider bound — so the MCP recall_annotate tool refuses with the
 // SAME reason string the query gate returns during an upgrade window
@@ -884,7 +882,7 @@ func buildAnnotateClosure(rt *serve.Runtime) func(ctx context.Context, req core.
 		if rt.Availability != nil {
 			opts = append(opts, core.WithIngestAvailability(rt.Availability))
 		}
-		// Admin-only check, SR-11.3 caller gate and SR-12.1 visibility
+		// Admin-only check, caller gate and visibility
 		// decision: the MCP annotate's one seam for them. The decision is
 		// the gate's outcome on the deployment (with the admin secret and
 		// visibility.yaml) serve resolved at start, taken by core per
@@ -899,11 +897,11 @@ func buildAnnotateClosure(rt *serve.Runtime) func(ctx context.Context, req core.
 }
 
 // buildPosterListClosure binds the Runtime's store handle into the
-// core.PosterList closure recall_poster_list consumes (SR-8.4). Unlike
+// core.PosterList closure recall_poster_list consumes. Unlike
 // the query and annotate closures it attaches nothing else: poster
-// records are open (SR-8.3), so there is no deployment / access gate, no
+// records are open, so there is no deployment / access gate, no
 // visibility decision, no availability provider, no query-log capture
-// and no request ID (SR-8.1). The tool is served whenever the database
+// and no request ID. The tool is served whenever the database
 // is readable.
 func buildPosterListClosure(rt *serve.Runtime) func(ctx context.Context, req core.PosterListRequest) (*core.PosterPage, error) {
 	return func(ctx context.Context, req core.PosterListRequest) (*core.PosterPage, error) {
@@ -912,7 +910,7 @@ func buildPosterListClosure(rt *serve.Runtime) func(ctx context.Context, req cor
 }
 
 // buildPosterGetClosure binds the Runtime's store handle into the
-// core.PosterGet closure recall_poster_get consumes (SR-8.5), under the
+// core.PosterGet closure recall_poster_get consumes, under the
 // same open-records rules as buildPosterListClosure.
 func buildPosterGetClosure(rt *serve.Runtime) func(ctx context.Context, posterID string) (core.PosterRecord, error) {
 	return func(ctx context.Context, posterID string) (core.PosterRecord, error) {
@@ -921,7 +919,7 @@ func buildPosterGetClosure(rt *serve.Runtime) func(ctx context.Context, posterID
 }
 
 // buildPosterLookupClosure binds the Runtime's store handle into the
-// core.PosterLookup closure recall_poster_lookup consumes (SR-8.6),
+// core.PosterLookup closure recall_poster_lookup consumes,
 // under the same open-records rules as buildPosterListClosure.
 func buildPosterLookupClosure(rt *serve.Runtime) func(ctx context.Context, req core.PosterLookupRequest) (*core.PosterLookupPage, error) {
 	return func(ctx context.Context, req core.PosterLookupRequest) (*core.PosterLookupPage, error) {
@@ -931,7 +929,7 @@ func buildPosterLookupClosure(rt *serve.Runtime) func(ctx context.Context, req c
 
 // buildPosterConversationsClosure binds the Runtime's store handle into
 // the core.PosterConversations closure recall_poster_conversations
-// consumes (SR-8.7). Unlike the open poster closures it carries the
+// consumes. Unlike the open poster closures it carries the
 // caller gate: membership is protected. The decision is
 // core.GatedVisibility on the deployment serve resolved at start (with
 // the admin secret and visibility.yaml serve read once at start), taken
@@ -939,7 +937,7 @@ func buildPosterLookupClosure(rt *serve.Runtime) func(ctx context.Context, req c
 // from this request's X-Recall-Principal header) and the database as it
 // is now: open in open and disabled mode and for admin, an accepted
 // caller's visible set, or a refusal. There is no availability provider,
-// query-log capture or request ID (SR-8.1): the tool is served whenever
+// query-log capture or request ID: the tool is served whenever
 // the database is readable. The binding computes no visibility.
 func buildPosterConversationsClosure(rt *serve.Runtime) func(ctx context.Context, req core.PosterConversationsRequest) (*core.PosterConversationsPage, error) {
 	return func(ctx context.Context, req core.PosterConversationsRequest) (*core.PosterConversationsPage, error) {
@@ -949,7 +947,7 @@ func buildPosterConversationsClosure(rt *serve.Runtime) func(ctx context.Context
 
 // buildConversationMembersClosure binds the Runtime's store handle into
 // the core.ConversationMembers closure recall_conversation_members
-// consumes (SR-8.7), under the same caller gate as
+// consumes, under the same caller gate as
 // buildPosterConversationsClosure.
 func buildConversationMembersClosure(rt *serve.Runtime) func(ctx context.Context, req core.ConversationMembersRequest) (*core.ConversationMembersPage, error) {
 	return func(ctx context.Context, req core.ConversationMembersRequest) (*core.ConversationMembersPage, error) {
@@ -1102,7 +1100,7 @@ func topicOptions(rt *serve.Runtime, diag io.Writer, queryLoggingEnabled bool) [
 // on the resolved retention cap and the RECALL_QUERY_LOG gate, both of
 // which live in RunE. A nil recorder (logging off) threads straight into
 // mcp.Deps, where nil means NOT INSTALLED. diag also receives the MCP
-// surface's recovered-panic entries (b.f74).
+// surface's recovered-panic entries.
 func buildMCPDeps(rt *serve.Runtime, prov core.StatusProvider, diag io.Writer, queryLoggingEnabled bool, recordRejection mcp.RejectionRecorderFunc) mcp.Deps {
 	return mcp.Deps{
 		Query:               buildQueryClosure(rt, core.SurfaceMCP, diag, queryLoggingEnabled),
@@ -1129,12 +1127,12 @@ func buildMCPDeps(rt *serve.Runtime, prov core.StatusProvider, diag io.Writer, q
 	}
 }
 
-// buildStatusClosure binds the SR-8 provider into the shared
+// buildStatusClosure binds the provider into the shared
 // core.Status closure the MCP surface consumes. Kept alongside the
 // query / annotate closure builders so the surface Deps types stay
 // symmetric and the provider is threaded through a single seam.
 //
-// SR-14.2 caller scoping: the MCP status's one seam for it. Per request,
+// caller scoping: the MCP status's one seam for it. Per request,
 // core classifies the request's own declaration (caller, from this
 // request's X-Recall-Principal header) in the deployment serve resolved
 // at start (rt.Deployment, with the admin secret and visibility.yaml

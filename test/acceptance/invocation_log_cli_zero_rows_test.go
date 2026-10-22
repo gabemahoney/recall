@@ -1,9 +1,7 @@
 package acceptance
 
 // CLI invocation-log ZERO-ROW / SILENT-SKIP acceptance over the real recall
-// binary (SRD t1.pss.22 SR-8.1 bullets 2-4, SR-2.2 default-deny, SR-7 CLI
-// gating; Bee b.d9w Epic t1.d9w.i8, Task t2.d9w.i8.jx, subtask
-// t3.d9w.i8.jx.9h). Sibling of invocation_log_cli_rows_test.go, whose scope is
+// binary (default-deny and CLI gating). Sibling of invocation_log_cli_rows_test.go, whose scope is
 // the positive one-row-per-rejection witness: this file is its negative twin.
 // It proves the STRUCTURAL DEFAULT of the funnel write in cmd/recall/main.go
 // (Execute -> recordCLIRejection): a row is persisted ONLY when a rejection
@@ -22,7 +20,7 @@ package acceptance
 //   - Execution-time store-open failure on a VALID, well-formed command (a
 //     corrupt DB file in the state dir): the command fails at store.Open as it
 //     does today, and NO row is written. The command is well-formed, so no
-//     rejection class is stamped (SR-2.2 default-deny) and the funnel returns at
+//     rejection class is stamped (default-deny) and the funnel returns at
 //     its first gate before ever touching the store. Proof of "zero rows" here
 //     is BYTE-IDENTITY of the corrupt DB file across the run: the funnel could
 //     not have appended a row without rewriting the file, and a corrupt file is
@@ -45,7 +43,7 @@ package acceptance
 //     same malformed cap; the one-shot CLI never lets a bad cap disturb the
 //     rejection it is already reporting (cmd/recall/main.go recordCLIRejection
 //     gate 2).
-//   - Malformed RECALL_QUERY_LOG (the PM-required SR-7 CLI clause otherwise
+//   - Malformed RECALL_QUERY_LOG (the CLI clause otherwise
 //     untested): a rejected command with RECALL_QUERY_LOG=banana => ZERO rows
 //     and output BYTE-IDENTICAL to the logging-enabled run. The resolution error
 //     on the switch (recordCLIRejection gate 1) skips the write silently.
@@ -54,7 +52,7 @@ package acceptance
 // error_text) — that is the positive sibling's job. It asserts the ABSENCE of a
 // row and the unchanged failure posture. It also does not pin the exact stderr
 // message wording for the store-open and embedder cases (those failure strings
-// belong to their own subsystems); it asserts only the shape the ticket names:
+// belong to their own subsystems); it asserts only the shape the contract names:
 // non-zero exit with non-empty stderr.
 //
 // Shared scaffolding: runRecallCLI / recallCLIResult / prepareStateDir /
@@ -75,12 +73,12 @@ import (
 // corruptDBContents is the non-SQLite payload written over the state dir's DB
 // file to force an execution-time store.Open failure. Any bytes that are not a
 // valid SQLite header work; a short human-readable marker keeps the intent
-// obvious in a hex dump. Not a corpus literal, so SR-10.1 does not apply.
+// obvious in a hex dump. Not a corpus literal, so the corpus-literal lint does not apply.
 const corruptDBContents = "this is not a sqlite database"
 
 // browseQueryArgv is the well-formed browse query the store-open and no-op
 // contrast cases run: a valid command that reaches the store (browse needs the
-// store, not the embedder). Built from testkit corpus constants so SR-10.1's
+// store, not the embedder). Built from testkit corpus constants so the contract’s
 // no-literals rule is satisfied.
 func browseQueryArgv() []string {
 	return []string{"query", "--mode", "browse",
@@ -89,12 +87,12 @@ func browseQueryArgv() []string {
 	}
 }
 
-// TestInvocationLogCLI_StoreOpenFailureWritesZeroRows pins SR-8.1: an
+// TestInvocationLogCLI_StoreOpenFailureWritesZeroRows pins an
 // execution-time store-open failure on a VALID command records nothing. The
 // state dir's DB file is overwritten with non-SQLite bytes, so store.Open fails
 // when the browse query tries to open it; the command exits non-zero as it does
 // today. Because the command is well-formed, no rejection class is stamped and
-// the funnel's SR-2.2 default-deny returns before opening the store — so no row
+// the funnel's default-deny returns before opening the store — so no row
 // could be written even in principle.
 //
 // "Zero rows" is proven by BYTE-IDENTITY of the corrupt DB file across the run:
@@ -133,14 +131,14 @@ func TestInvocationLogCLI_StoreOpenFailureWritesZeroRows(t *testing.T) {
 	}
 }
 
-// TestInvocationLogCLI_EmbedderDownWritesZeroRows pins SR-8.1: an unreachable
+// TestInvocationLogCLI_EmbedderDownWritesZeroRows pins an unreachable
 // embedder on a valid well-formed semantic query fails the command and records
 // nothing. The embedder tier is forced OFF the fake default, with its
 // endpoint left on serveEnv's CLOSED loopback pin (testkit.ClosedSidecarEndpoint,
 // where nothing listens), so the semantic query's embed step fails end-to-end
 // — mirroring status_embedder_down_test.go's closed-backend approach but on
 // the one-shot CLI path. The query is well-formed, so no rejection class is
-// stamped and the funnel's SR-2.2 default-deny leaves the invocation_log
+// stamped and the funnel's default-deny leaves the invocation_log
 // empty.
 func TestInvocationLogCLI_EmbedderDownWritesZeroRows(t *testing.T) {
 	ctx := context.Background()
@@ -170,7 +168,7 @@ func TestInvocationLogCLI_EmbedderDownWritesZeroRows(t *testing.T) {
 	}
 }
 
-// TestInvocationLogCLI_UnresolvableStateDirWritesZeroRows pins SR-8.1: a usage
+// TestInvocationLogCLI_UnresolvableStateDirWritesZeroRows pins a usage
 // error where the bad --state-dir is ITSELF the rejection exits non-zero with
 // the established stderr shape, does not crash, and records ZERO rows. The
 // --state-dir points at a child path UNDER A FILE, so config.ResolveStateDir's
@@ -225,7 +223,7 @@ func TestInvocationLogCLI_UnresolvableStateDirWritesZeroRows(t *testing.T) {
 	}
 }
 
-// TestInvocationLogCLI_MalformedCapVsUnset pins SR-8.1: a malformed
+// TestInvocationLogCLI_MalformedCapVsUnset pins a malformed
 // RECALL_INVOCATION_LOG_CAP produces output byte-identical to the same
 // rejection with the cap unset, and records ZERO rows — the deliberate CLI
 // contrast with serve, which HARD-FAILS startup on the identical malformed cap.
@@ -279,7 +277,7 @@ func TestInvocationLogCLI_MalformedCapVsUnset(t *testing.T) {
 	}
 }
 
-// TestInvocationLogCLI_MalformedQueryLogVsEnabled pins the PM-required SR-7 CLI
+// TestInvocationLogCLI_MalformedQueryLogVsEnabled pins the CLI
 // clause: a malformed RECALL_QUERY_LOG (banana) produces output byte-identical
 // to the logging-enabled run and records ZERO rows. A resolution error on the
 // switch (recordCLIRejection gate 1) skips the write silently — a bad

@@ -1,7 +1,6 @@
 package testkit
 
-// Caller declaration for the surface runners (SR-11.1, SR-15.2, SR-18.2,
-// SR-18.3). A SurfaceCaller is what a test declares about the caller of
+// Caller declaration for the surface runners. A SurfaceCaller is what a test declares about the caller of
 // one operation; the runners in surfacerunner.go, statusrunner.go and
 // this file map it onto each surface, so no test hand-builds a flag, a
 // child environment or a header.
@@ -25,7 +24,7 @@ package testkit
 //     declaration.
 //
 // Usage rule: an admin secret is passed only through CallerEnv, never
-// CallerLiteral, so it never reaches argv (SR-15.2). CallerLiteral is
+// CallerLiteral, so it never reaches argv. CallerLiteral is
 // for non-secret values such as placeholder poster IDs and run-time
 // wrong secrets.
 //

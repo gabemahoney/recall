@@ -1,6 +1,6 @@
 package core
 
-// The selection view (SR-5.3) for connectors that decide what to
+// The selection view for connectors that decide what to
 // include from recall's own membership data (ingest.ConversationSelector).
 // Core builds it from the store's per-instance fresh-member read
 // (store.InstanceFreshMembers), which applies the one freshness predicate

@@ -1,10 +1,10 @@
 package testkit
 
-// Behavioral-test helpers for E7 chunk-envelope acceptance.
+// Behavioral-test helpers for chunk-envelope acceptance.
 //
 // The functions here are extraction points from the v3 behavioral test
 // file — factored into testkit so a future acceptance addition (or a
-// cross-surface E10 harness) can reuse the same helpers without a
+// cross-surface harness) can reuse the same helpers without a
 // second copy-of-copies drift risk. Nothing here mutates production
 // code paths; each helper reads envelopes / drives QueryPage.
 
@@ -17,8 +17,7 @@ import (
 	"github.com/gabemahoney/recall/internal/coretype"
 )
 
-// IsChunkEnvelope returns true iff env is a multi-item chunk envelope
-// (SR-5.5). The wire-visible signal is a non-nil TimestampRange.
+// IsChunkEnvelope returns true iff env is a multi-item chunk envelope. The wire-visible signal is a non-nil TimestampRange.
 func IsChunkEnvelope(env coretype.Envelope) bool {
 	return env.TimestampRange != nil
 }
@@ -49,7 +48,7 @@ func ExternalIDsByInternalID(h *Handle) map[int64]string {
 // each subsequent call from the prior page's NextCursor.
 //
 // vis is the visibility decision every page is queried under (cursors
-// carry none, SR-12.5). Pass OpenVisibility for an open walk.
+// carry none). Pass OpenVisibility for an open walk.
 func WalkAllPages(ctx context.Context, tb testing.TB, h *Handle, req core.PageRequest, vis core.Visibility, maxPages int, opts ...core.QueryOption) []*core.Page {
 	tb.Helper()
 	if req.Cursor != "" {
@@ -79,7 +78,7 @@ func WalkAllPages(ctx context.Context, tb testing.TB, h *Handle, req core.PageRe
 
 // UnionEnvelopes concatenates every page's Results in delivery order.
 // A convenience — behavioral tests inspect the union to assert
-// SR-5.4 cross-page dedup invariants.
+// cross-page dedup invariants.
 func UnionEnvelopes(pages []*core.Page) []coretype.Envelope {
 	n := 0
 	for _, p := range pages {
@@ -95,7 +94,7 @@ func UnionEnvelopes(pages []*core.Page) []coretype.Envelope {
 // AssertNoChunkConstituentCoOccurrence sweeps envs for any singleton
 // whose item ID is a constituent of a chunk envelope also present in
 // envs. Returns "" on pass or a description of the first violation.
-// Behavioral tests use this for SR-5.4 union-of-pages assertions.
+// Behavioral tests use this for union-of-pages assertions.
 func AssertNoChunkConstituentCoOccurrence(envs []coretype.Envelope, extByID map[int64]string) string {
 	chunkConstituent := map[int64][]string{}
 	for _, e := range envs {
@@ -120,7 +119,7 @@ func AssertNoChunkConstituentCoOccurrence(envs []coretype.Envelope, extByID map[
 		id := e.Constituents[0].ItemID
 		if label, hit := chunkConstituent[id]; hit {
 			return fmt.Sprintf(
-				"envelope[%d] (singleton %q) is a constituent of a co-present chunk [%v] — SR-5.4 dedup violated",
+				"envelope[%d] (singleton %q) is a constituent of a co-present chunk [%v] — dedup violated",
 				i, extByID[id], label)
 		}
 	}

@@ -1,6 +1,6 @@
 package harness
 
-// Planner guard (Bug b.s3d). `claude -p` exits 0 even when the planner
+// Planner guard. `claude -p` exits 0 even when the planner
 // ran degraded, and a degraded planner can still write a valid output
 // file: in the run that raised the bug the CLI resolved an unrecognized
 // default model, every exploration call the planner made was denied,

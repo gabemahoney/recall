@@ -1,10 +1,10 @@
 package store
 
-// The enforcement latch (SR-13.2, migration 009).
+// The enforcement latch (migration 009).
 //
 // The latch records that a recall process has seen a configured
 // connector instance. Once set, the state directory is a connector
-// deployment for good (SR-13.1): removing connectors.yaml never returns
+// deployment for good: removing connectors.yaml never returns
 // it to open mode. The store offers exactly three operations: an
 // idempotent set, a read over an open handle, and a read-only read by
 // state directory that runs no migration and creates nothing. There is

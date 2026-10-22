@@ -1,13 +1,12 @@
 package core
 
 // The Topic usage operation, and the request, option and result-encoding
-// shapes every Topic operation shares (SR-5.1, SR-5.9, SR-7.2, SR-7.5,
-// SR-14.1, SR-4.2; Resolutions 6, 12 and 35). Design:
+// shapes every Topic operation shares. Design:
 // docs/architecture/topics.md §4 and §5.
 //
 // # Two forms
 //
-// Core offers each Topic operation in two forms (SR-14.1):
+// Core offers each Topic operation in two forms:
 //
 //   - TopicUsage, over an open store: serve's closure calls it with the
 //     deployment and admin secret serve resolved and loaded at start, the
@@ -40,7 +39,7 @@ package core
 // Every refusal is a catalogue TopicError (topics_errors.go). An operation's
 // store error is dropped, never wrapped into its refusal: no submitted text
 // reaches a refusal. Owner text and the declaration never enter query-log
-// rows or diagnostics (SR-13.2). The shared Topic query-log step
+// rows or diagnostics. The shared Topic query-log step
 // (topics_querylog.go) captures only its allowed parameters; `intent` has no
 // effect on results and is recorded only there.
 //
@@ -52,7 +51,7 @@ package core
 // can be given to a Topic operation. The database probe is the only
 // signal consulted. A model upgrade, an upgrade-in-progress status, a
 // down chunker, a missing ingest source, connector health and the
-// embedder never refuse a Topic call (SR-7.5), and usage never embeds.
+// embedder never refuse a Topic call, and usage never embeds.
 //
 // # The CLI's Topic reads
 //
@@ -68,9 +67,9 @@ package core
 // EncodeTopicResult is the one JSON encoding of a Topic result. MCP
 // carries its bytes as the result's text content (with the same result
 // as structured content) and the CLI's --json prints them plus one
-// newline, so the two are the same bytes by construction (SR-14.2,
-// SR-14.3). No Topic result carries a request id, timestamp, author or
-// internal ID (SR-5.9).
+// newline, so the two are the same bytes by construction. No Topic result carries a
+// request id, timestamp, author or
+// internal ID.
 
 import (
 	"bytes"
@@ -83,8 +82,8 @@ import (
 	"github.com/gabemahoney/recall/internal/store"
 )
 
-// TopicRequest holds the parameters common to every Topic operation
-// (SR-5.1): the caller's declaration, the admin-only `owner` and
+// TopicRequest holds the parameters common to every Topic operation: the caller's
+// declaration, the admin-only `owner` and
 // `intent`. A parameter is supplied whenever it is present, the empty
 // string included: a property present in the MCP arguments, a flag given
 // on the CLI. Values are as given, never trimmed or normalized. Later
@@ -220,7 +219,7 @@ type TopicResult interface {
 	isTopicResult()
 }
 
-// TopicUsageResult is the usage result (SR-5.9): the acting owner's
+// TopicUsageResult is the usage result: the acting owner's
 // usage beside the limits of the Topics config the call was given, read
 // in one snapshot. For an admin call every figure describes the target
 // owner. The field order is the JSON order.

@@ -1,6 +1,6 @@
 package acceptance
 
-// Scope of this file: the E9 twin of queries_lexical_test.go and
+// Scope of this file: the twin of queries_lexical_test.go and
 // queries_semantic_test.go. It dynamically enumerates every shipped
 // annotation entry under testkit/testdata/queries/annotation/, runs
 // each through the shared testkit runner against a corpus loaded with
@@ -11,7 +11,7 @@ package acceptance
 // empty entry (the negative, evaluated as a real pass not a vacuous
 // skip), and at least one empty-value key-exists entry so a fixture
 // drop that regressed any of the three flavors trips here rather than
-// silently deflating the E9 gate.
+// silently deflating the gate.
 //
 // The suite uses testkit.EmbedderFake + DrainFull only — the unit
 // tier runs with no TEI process. Setup routes through the REAL
@@ -49,7 +49,7 @@ func loadAnnotationHandle(t *testing.T) *testkit.Handle {
 	})
 }
 
-// TestAcceptance_AllAnnotationQueriesPass is the E9 release-gate form
+// TestAcceptance_AllAnnotationQueriesPass is the release-gate form
 // of the "annotation entries pass" criterion. Runs every shipped entry
 // under testkit/testdata/queries/annotation/ as its own t.Run subtest
 // so a single failure names the exact entry and its file:line origin.
@@ -73,7 +73,7 @@ func TestAcceptance_AllAnnotationQueriesPass(t *testing.T) {
 	}
 }
 
-// TestAcceptance_AnnotationCoverage_SetupStepPresent enforces the E9
+// TestAcceptance_AnnotationCoverage_SetupStepPresent enforces the
 // criterion that at least one shipped entry carries a setup_annotations
 // block. Without at least one such entry the acceptance suite would
 // silently degrade into "browse pair-filter smoke test", masking a
@@ -87,12 +87,12 @@ func TestAcceptance_AnnotationCoverage_SetupStepPresent(t *testing.T) {
 			return
 		}
 	}
-	t.Fatalf("no shipped annotation entry carries a setup_annotations block — E9 acceptance requires ≥1")
+	t.Fatalf("no shipped annotation entry carries a setup_annotations block — acceptance requires ≥1")
 }
 
-// TestAcceptance_AnnotationCoverage_ExpectedEmpty enforces the E9
+// TestAcceptance_AnnotationCoverage_ExpectedEmpty enforces the
 // criterion that at least one shipped annotation entry expects an
-// empty result (the PRD's "value no item carries → empty" branch).
+// empty result (the "value no item carries → empty" branch).
 // Paired with the runner's ordering=empty semantics — empty in →
 // empty out is a real pass, not a skip.
 func TestAcceptance_AnnotationCoverage_ExpectedEmpty(t *testing.T) {
@@ -104,11 +104,11 @@ func TestAcceptance_AnnotationCoverage_ExpectedEmpty(t *testing.T) {
 			return
 		}
 	}
-	t.Fatalf("no shipped annotation entry uses ordering=empty — E9 acceptance requires ≥1")
+	t.Fatalf("no shipped annotation entry uses ordering=empty — acceptance requires ≥1")
 }
 
 // TestAcceptance_AnnotationCoverage_EmptyValueKeyExists enforces the
-// SR-1.6 marker-reachability pin: at least one shipped entry drives a
+// marker-reachability pin: at least one shipped entry drives a
 // filter whose pair value is the empty string (the "key exists" marker
 // form). A drop of this entry would leave the empty-value branch
 // unexercised by the release gate.
@@ -123,7 +123,7 @@ func TestAcceptance_AnnotationCoverage_EmptyValueKeyExists(t *testing.T) {
 			}
 		}
 	}
-	t.Fatalf("no shipped annotation entry filters on a pair with empty value — E9 marker-reachability requires ≥1")
+	t.Fatalf("no shipped annotation entry filters on a pair with empty value — marker-reachability requires ≥1")
 }
 
 // TestAcceptance_AnnotationExpectedEmptyIsRealPass complements the
@@ -158,9 +158,9 @@ func TestAcceptance_AnnotationExpectedEmptyIsRealPass(t *testing.T) {
 	}
 }
 
-// TestAcceptance_AnnotationKeyParityBranchExercised enforces the E9
+// TestAcceptance_AnnotationKeyParityBranchExercised enforces the
 // parity acceptance: at least one shipped annotation entry must
-// exercise the SR-1.6 provenance-independence proof — a single filter
+// exercise the provenance-independence proof — a single filter
 // pair whose expected set includes items from BOTH ingest-time
 // metadata AND setup-annotated post-hoc rows. Without such an entry
 // the runner's shared pair-evaluation path is not covered end-to-end.
@@ -187,5 +187,5 @@ func TestAcceptance_AnnotationKeyParityBranchExercised(t *testing.T) {
 			}
 		}
 	}
-	t.Fatalf("no shipped annotation entry exercises the parity branch (setup + ingest-time metadata under one filter) — E9 acceptance requires ≥1")
+	t.Fatalf("no shipped annotation entry exercises the parity branch (setup + ingest-time metadata under one filter) — acceptance requires ≥1")
 }

@@ -1,6 +1,6 @@
 package main
 
-// Wiring tests for the name-eval command (SR-10.3, SR-18.5): arm
+// Wiring tests for the name-eval command: arm
 // selection, the explicit -out path, flag refusals and a hermetic
 // embedding arm.
 //
@@ -72,7 +72,7 @@ func hermetic(t *testing.T) {
 }
 
 // closedLoopbackURL returns an http URL on a loopback port held closed
-// until the test ends (testkit.ReserveClosedPort, b.zjo), so a dial is
+// until the test ends (testkit.ReserveClosedPort), so a dial is
 // refused at once and no other test's listener can answer it.
 func closedLoopbackURL(t *testing.T) string {
 	t.Helper()

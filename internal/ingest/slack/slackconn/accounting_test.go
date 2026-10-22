@@ -1,6 +1,6 @@
 package slackconn_test
 
-// Scope: request accounting (SR-5.2; Epic 19 AC 5, the counts half),
+// Scope: request accounting (request counts),
 // in-process through the testkit Slack harness against the fake Slack
 // Web API, on the test clock. The fake's per-method counters and its
 // timestamped request log count every request it answers, injected 429s
@@ -22,7 +22,7 @@ package slackconn_test
 //     conversations, and in admin status the request block's entries
 //     carry only testkit.RequestCountKeys and the conversation rows only
 //     testkit.ConversationKeysAdmin;
-//   - the trailing rescan's calls (Epic 21 AC 3): over cycles spanning
+//   - the trailing rescan's calls: over cycles spanning
 //     two rescans of a source that does not change, the fake's log shows
 //     conversations.replies calls for roots whose latest_reply never
 //     advanced, which the per-cycle path alone (SlackOptions.NoRescan)

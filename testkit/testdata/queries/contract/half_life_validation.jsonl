@@ -1,4 +1,4 @@
-# SR-5.3 half-life validation rejection (t3.o7w.yr.sc.bw).
+# half-life validation rejection.
 #
 # The queries-schema loader rejects zero / negative / non-finite
 # half_life_days at load time (queries.go:validateAndResolve — a

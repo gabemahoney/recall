@@ -1,4 +1,4 @@
-# #zine — decisions-and-reversals storyline (b.55k, Epic t1.55k.ck).
+# #zine — decisions-and-reversals storyline.
 #
 # Grace (editor) sets standing rules for Frank (layout / zine site) and
 # later reverses some of them. Only grace and frank post here. This
@@ -64,7 +64,7 @@
 # Vocabulary isolation (keeps every legacy grade comparable): no token
 # here is a keyword of a pre-existing concept, no legacy content_check
 # term appears as a substring, and no token of a recorded legacy plan
-# text (test/eval/results/b.h7s-groom-run{1,2,3}.json) appears. The
+# text (test/eval/results/groom-run{1,2,3}.json) appears. The
 # zine-* concepts in concepts.json use only tokens that occur in no
 # legacy message and no legacy plan text. All #zine messages predate
 # 2026-09-05, so the recorded `--after 2026-09-05` legacy plan (an

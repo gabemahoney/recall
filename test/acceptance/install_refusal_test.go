@@ -1,7 +1,6 @@
 package acceptance
 
-// Tests: `make install` refusals (SR-16.1, Epic 2 Acceptance Criterion 1;
-// Epic 3 Acceptance Criterion 2 for the supervisor assets).
+// Tests: `make install` refusals (binary and supervisor assets).
 //
 // The install gate refuses when HEAD's commit is neither local main's nor
 // one an annotated vMAJOR.MINOR.PATCH release tag points at (another
@@ -48,7 +47,7 @@ import (
 )
 
 // TestInstallRefusals: every checkout state the gate must reject. The tag
-// cases (Bug b.f5v) put a stale local main behind a detached HEAD, so only
+// cases put a stale local main behind a detached HEAD, so only
 // a qualifying release tag at HEAD could let the install through.
 func TestInstallRefusals(t *testing.T) {
 	t.Parallel()

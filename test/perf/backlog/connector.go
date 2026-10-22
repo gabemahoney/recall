@@ -1,6 +1,6 @@
 package backlog
 
-// The connector shape (Epic 13, SR-18.4, SR-20): the corpus of the
+// The connector shape: the corpus of the
 // visibility-overhead measurement, by default 50,000 messages over 50
 // conversations with one designated caller who is a member of exactly
 // 10 of them.
@@ -119,7 +119,7 @@ const (
 	// DefaultInstance is the placeholder connector instance.
 	DefaultInstance = "work"
 	// DefaultCallerConversations is how many conversations the
-	// designated caller is a member of (SR-20).
+	// designated caller is a member of.
 	DefaultCallerConversations = 10
 )
 

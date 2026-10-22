@@ -29,7 +29,7 @@ const DefaultRequestTimeout = 90 * time.Second
 type Options struct {
 	// BaseURL is the llama-server root — scheme, host, port. Path
 	// is preserved so an operator can front the server behind a
-	// reverse proxy that adds a prefix, but SR-3.2's on-box posture
+	// reverse proxy that adds a prefix, but the on-box posture
 	// requires the host to be loopback (matches the TEI client's
 	// stance — one file owns the predicate, config.IsLoopbackHost).
 	BaseURL string
@@ -70,7 +70,7 @@ var _ Client = (*HTTPClient)(nil)
 
 // New constructs an HTTPClient. Loopback enforcement is structural: any
 // non-loopback host in opts.BaseURL is a constructor error, matching
-// SR-3.2's "the sidecar is on-box" posture. Accepted loopback
+// the "sidecar is on-box" posture. Accepted loopback
 // spellings are 127.0.0.1, ::1, and localhost (config package owns
 // the predicate — see internal/config.IsLoopbackHost).
 func New(opts Options) (*HTTPClient, error) {
@@ -90,7 +90,7 @@ func New(opts Options) (*HTTPClient, error) {
 	if !config.IsLoopbackHost(u.Host) {
 		return nil, fmt.Errorf(
 			"llm.New: BaseURL host %q is not loopback (allowed: 127.0.0.1, ::1, localhost) — "+
-				"SR-3.2 requires the llama-server sidecar to be on-box",
+				"the llama-server sidecar must be on-box",
 			u.Host,
 		)
 	}
@@ -121,7 +121,7 @@ type completionRequestWire struct {
 	Stop        []string `json:"stop,omitempty"`
 	Model       string   `json:"model,omitempty"`
 	// CachePrompt tells llama-server to reuse the KV cache across
-	// calls that share a prefix. Boundary-resolution prompts in E8
+	// calls that share a prefix. Boundary-resolution prompts
 	// share a long system template; this flag makes that reuse
 	// automatic without callers having to manage cache slots.
 	CachePrompt bool `json:"cache_prompt"`
@@ -313,7 +313,7 @@ func (c *HTTPClient) Complete(ctx context.Context, r CompletionRequest, dst any)
 
 	// The `content` string is grammar-constrained JSON. Unmarshal
 	// directly into dst; a failure here is the schema-violation case
-	// the ticket names (GBNF divergence, dst type mismatch). No
+	// covered here (GBNF divergence, dst type mismatch). No
 	// retry: return the typed error immediately.
 	if err := json.Unmarshal([]byte(wireResp.Content), dst); err != nil {
 		return &MalformedResponseError{

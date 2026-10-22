@@ -1,7 +1,6 @@
 package mcp
 
-// Scope: recall_topic_add's binding in topics.go (SR-5.1, SR-14.1, SR-14.3,
-// SR-14.4, SR-14.6, SR-7.3, SR-7.4, Resolution 29 and 30), through the real
+// Scope: recall_topic_add's binding in topics.go, through the real
 // in-process server and, for the bytes and the caller header, a loopback
 // Streamable HTTP server. The shared Topic helpers (callToolRawArgs, uEsc,
 // startTopicHTTP) are topics_schema_test.go's.

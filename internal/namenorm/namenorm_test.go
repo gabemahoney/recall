@@ -1,7 +1,7 @@
 package namenorm_test
 
-// Scope: the SR-8.6 lookup form (namenorm.Lookup), one named case per
-// transformation, plus the inputs that normalize to empty. The SR-7.2
+// Scope: the lookup form (namenorm.Lookup), one named case per
+// transformation, plus the inputs that normalize to empty. The
 // compare form (namenorm.Compare) is not tested here: it is exercised
 // through name accrual in internal/core/connector_posters_test.go.
 // Every input and expected form comes from testkit contract constants.
@@ -13,7 +13,7 @@ import (
 	"github.com/gabemahoney/recall/testkit"
 )
 
-func TestLookup_EachSR86Transformation(t *testing.T) {
+func TestLookup_EachNormalizationTransformation(t *testing.T) {
 	cases := []struct {
 		name string
 		in   string

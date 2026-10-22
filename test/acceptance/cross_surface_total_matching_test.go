@@ -1,6 +1,6 @@
 package acceptance
 
-// Cross-surface total_matching parity (b.b81). The browse-only
+// Cross-surface total_matching parity. The browse-only
 // total_matching magnitude hint must land IDENTICALLY on both co-equal
 // surfaces (CLI, MCP) — per engineering-best-practices, an envelope
 // change is not done until every surface carries it. The generic

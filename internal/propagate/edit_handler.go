@@ -1,8 +1,8 @@
-// Package propagate owns the queue-driven edit (E11 Task 1) and delete
-// (E11 Task 2, forthcoming) propagation handlers. It is consumed only
+// Package propagate owns the queue-driven edit and delete
+// propagation handlers. It is consumed only
 // by cmd/recall's server wiring — nothing in the query path (internal/
 // core query files, internal/mcp, cmd/recall query helpers) imports
-// it. SR-9 keeps propagation off the query path.
+// it. Query isolation keeps propagation off the query path.
 //
 // # Edit handler in one sentence
 //
@@ -18,10 +18,10 @@
 // workers: Options / New*, Start / Stop / Drain / DrainN / ProcessOne,
 // in-memory exponential backoff, RequeueInProgress on Start-side and
 // Stop-side unwind, malformed payload → FailPending, deleted / missing
-// item → complete-no-op. Copying that shape means the SR-9 crash-safety
+// item → complete-no-op. Copying that shape means the crash-safety
 // arguments written against the embed worker transfer verbatim.
 //
-// # SR-9 isolation
+// # Query isolation
 //
 //   - This file imports internal/store and internal/coretype (write path
 //     dependencies). It does NOT import internal/core, internal/mcp,
@@ -296,7 +296,7 @@ func (w *EditWorker) ProcessOne(ctx context.Context) (bool, error) {
 
 // editPayload mirrors the shape core.IngestSink writes into the
 // PendingEditPropagate payload (see internal/core/ingest.go). Adding
-// fields is safe; removing them is not — this is the E1/E11 contract.
+// fields is safe; removing them is not — this is the ingest-to-propagation contract.
 type editPayload struct {
 	Source     string `json:"source"`
 	ExternalID string `json:"external_id"`
@@ -351,7 +351,7 @@ func (w *EditWorker) processOne(ctx context.Context) (Stats, bool, error) {
 // Complete-no-op paths:
 //   - Payload marked Unresolved AND the item still cannot be resolved:
 //     the original ingest event referred to an item the store had
-//     never seen (per SR-2.1's park-and-preserve policy). Drop the
+//     never seen (per the park-and-preserve policy). Drop the
 //     signal now — a subsequent new-item event will land the canonical
 //     row fresh; nothing to re-play.
 //   - The item resolved cleanly at enqueue time but was deleted

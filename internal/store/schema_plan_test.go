@@ -2,12 +2,11 @@ package store
 
 // ---------------------------------------------------------------------
 // Access-path plans for migrations 015 and 016 (the Topic store) — the
-// Epic's "every access path has its index" guard (SR-2.1, SR-2.3,
-// SR-8.1, SR-17.5 part).
+// "every access path has its index" guard.
 //
 // Here: the plan-assertion helper (assertTopicPlan) every package store
 // test of a Topic statement uses; one EXPLAIN QUERY PLAN case per access
-// path the later Epics query (topicPlanCases), each run on a store
+// path the Topic operations query (topicPlanCases), each run on a store
 // opened by Open, migrated and holding cs015Seed's rows, with no
 // statistics tables (recall never runs ANALYZE, so plans are checked as
 // recall runs them); a plan check of every foreign key 015 and 016
@@ -18,8 +17,8 @@ package store
 //
 // The access-path table of record is topicPlanCases: each case names its
 // path, its canonical statement, the indexes its plan must use and the
-// Epic that first queries it. Owner-scoped statements carry the owner in
-// the same statement; the cross-owner paths SR-2.3 allows (worker
+// feature that queries it. Owner-scoped statements carry the owner in
+// the same statement; the allowed cross-owner paths (worker
 // selection, the phase-end check, clean-up, the expired-lease sweep, the
 // passes, admin's owners and totals) do not. Three statement rules are
 // part of the canonical statements, the first two from 015's header:
@@ -192,7 +191,7 @@ func topicPlanPartial(t *testing.T, db *sql.DB, index string) bool {
 // bare SCAN, or an automatic index, which SQLite builds by reading the
 // table); every real topic_values SCAN, including partial/covering indexes;
 // a read of a whole non-partial metadata index, except the outermost
-// loop of an ORDER BY ... LIMIT statement read in index order (no
+// loop of an ORDER BY... LIMIT statement read in index order (no
 // temporary B-tree); a temporary B-tree other than want.sort on an
 // ordered path; and an index of want.uses the plan does not use.
 func topicPlanProblems(t *testing.T, db *sql.DB, stmt string, want topicPlanWant) (plan, problems []string) {
@@ -274,16 +273,16 @@ func topicPlanProblems(t *testing.T, db *sql.DB, stmt string, want topicPlanWant
 // index (but an in-order read bounded by the statement's LIMIT) and, on
 // an ordered path, shows no temporary B-tree but want.sort.
 //
-// A later Epic that adds a statement on one of the access paths in
+// A change that adds a statement on one of the access paths in
 // topicPlanCases asserts its plan from a package store test with
 //
 //	assertTopicPlan(t, cs015SeededStore(t), "<path>", stmt, topicPlanWant{
 //		uses: []string{"<index> (<constraint>)"}, ordered: true})
 //
-// (a package store_test test reaches it through an export shim its Epic
+// (a package store_test test reaches it through an export shim it
 // adds). Migrations 015 and 016 are never edited once merged: a path
 // that needs an index they lack gets a new forward migration with the
-// next free number, recorded as an SRD deviation, and a new case here.
+// next free number, documented with its rationale, and a new case here.
 func assertTopicPlan(t *testing.T, db *sql.DB, path, stmt string, want topicPlanWant) {
 	t.Helper()
 	plan, problems := topicPlanProblems(t, db, stmt, want)
@@ -293,113 +292,113 @@ func assertTopicPlan(t *testing.T, db *sql.DB, path, stmt string, want topicPlan
 	}
 }
 
-// topicPlanCase is one access path: its name, the Epic that first
+// topicPlanCase is one access path: its name, the feature that
 // queries it, its canonical statement and what its plan must show.
 type topicPlanCase struct {
 	path string
-	epic string
+	role string
 	stmt string
 	want topicPlanWant
 }
 
 // topicPlanCases is the access-path table of record: every path the
-// later Epics query, sub-paths counted separately.
+// Topic operations query, sub-paths counted separately.
 var topicPlanCases = []topicPlanCase{
-	{"staged merge: source position continuation", "Epic 11", readTopicMergeSourceAfterSQL,
+	{"staged merge: source position continuation", "Topic merge", readTopicMergeSourceAfterSQL,
 		topicPlanWant{uses: []string{"sqlite_autoindex_topic_values_1 (topic_id=? AND position>?)"}, ordered: true}},
-	{"staged merge: collision bucket continuation", "Epic 11", readTopicMergeHashAfterSQL,
+	{"staged merge: collision bucket continuation", "Topic merge", readTopicMergeHashAfterSQL,
 		topicPlanWant{uses: []string{"topic_values_by_hash (topic_id=? AND hash=? AND rowid>?)"}, ordered: true}},
-	{"staged merge: persisted deltas by stage number", "Epic 11", recordMergeStageDeltasSQL,
+	{"staged merge: persisted deltas by stage number", "Topic merge", recordMergeStageDeltasSQL,
 		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
-	{"staged merge: collapse marks by value number set", "Epic 11", markTopicValuesCollapsedByStageSQL,
+	{"staged merge: collapse marks by value number set", "Topic merge", markTopicValuesCollapsedByStageSQL,
 		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
 
-	{"merge: outstanding moves on either live Topic", "Epic 11", readTopicMergeMovesSQL,
+	{"merge: outstanding moves on either live Topic", "Topic merge", readTopicMergeMovesSQL,
 		topicPlanWant{uses: []string{"topics_by_merged_into"}}},
-	{"merge: bounded stored source entries", "Epic 11", readTopicMergeSourceSQL,
+	{"merge: bounded stored source entries", "Topic merge", readTopicMergeSourceSQL,
 		topicPlanWant{uses: []string{"topic_values_by_hash (topic_id=?)", "INTEGER PRIMARY KEY (rowid=?)"}}},
-	{"merge: get keyset on each stored source", "Epic 11", topicGetValuesSQL,
+	{"merge: get keyset on each stored source", "Topic merge", topicGetValuesSQL,
 		topicPlanWant{uses: []string{"sqlite_autoindex_topic_values_1 (topic_id=? AND position>?)"}, ordered: true}},
 	// Owner records, stages and leases.
-	{"owner record by identity", "Epic 5b",
+	{"owner record by identity", "owner records",
 		`SELECT owner_id, topics_used, values_used, bytes_used, topic_counter, lease_stage_id, lease_expires_ms, awaiting_purge
 		 FROM topic_owners WHERE owner = ?`,
 		topicPlanWant{uses: []string{"sqlite_autoindex_topic_owners_1 (owner=?)"}}},
-	{"owner record by owner number", "Epic 6a",
+	{"owner record by owner number", "Topic store and leases",
 		`SELECT owner, lease_stage_id, lease_expires_ms FROM topic_owners WHERE owner_id = ?`,
 		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
-	{"owners keyset (admin: owners with a live Topic, by identity)", "Epic 7",
+	{"owners keyset (admin: owners with a live Topic, by identity)", "Topic reads",
 		`SELECT owner FROM topic_owners WHERE topics_used > 0 AND owner > ? ORDER BY owner LIMIT ?`,
 		topicPlanWant{uses: []string{"topic_owners_with_topics (owner>?)"}, ordered: true}},
-	{"expired-lease sweep (expiry passed, or more than two lease periods ahead)", "Epic 8",
+	{"expired-lease sweep (expiry passed, or more than two lease periods ahead)", "Topic cleanup",
 		`SELECT owner_id, lease_stage_id FROM topic_owners
 		 WHERE lease_expires_ms IS NOT NULL AND (lease_expires_ms <= ? OR lease_expires_ms > ?)`,
 		topicPlanWant{uses: []string{
 			"topic_owners_by_lease_expiry (lease_expires_ms<?)", "topic_owners_by_lease_expiry (lease_expires_ms>?)"}}},
-	{"an owner's stages by state", "Epic 6a",
+	{"an owner's stages by state", "Topic store and leases",
 		`SELECT stage_id, kind, topic_id, from_topic_id FROM topic_stages WHERE owner_id = ? AND state = ?`,
 		topicPlanWant{uses: []string{"topic_stages_by_owner_state (owner_id=? AND state=?)"}}},
 
 	// Topics.
-	{"get keyset: the Topic by owner and owner-local number", "Epic 7",
+	{"get keyset: the Topic by owner and owner-local number", "Topic reads",
 		`SELECT topic_id, state, merged_into, merge_offset, key_version, position_counter FROM topics
 		 WHERE owner_id = ? AND topic_number = ?`,
 		topicPlanWant{uses: []string{"sqlite_autoindex_topics_1 (owner_id=? AND topic_number=?)"}}},
-	{"merged-into lookup: merges awaiting their move into a Topic", "Epic 11",
+	{"merged-into lookup: merges awaiting their move into a Topic", "Topic merge",
 		`SELECT topic_id, merge_offset, position_counter FROM topics WHERE owner_id = ? AND merged_into = ?`,
 		topicPlanWant{uses: []string{"topics_by_merged_into (merged_into=?)"}}},
-	{"merged-into lookup: a merge awaiting its move out of a Topic", "Epic 11",
+	{"merged-into lookup: a merge awaiting its move out of a Topic", "Topic merge",
 		`SELECT merged_into, merge_offset FROM topics WHERE owner_id = ? AND topic_id = ? AND state = 'merged'`,
 		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
 
 	// Keys.
-	{"folded-key lookup", "Epic 6b",
+	{"folded-key lookup", "Topic add",
 		`SELECT topic_id, place FROM topic_keys WHERE owner_id = ? AND folded = ?`,
 		topicPlanWant{uses: []string{"sqlite_autoindex_topic_keys_1 (owner_id=? AND folded=?)"}}},
-	{"a Topic's keys in key order", "Epic 7",
+	{"a Topic's keys in key order", "Topic reads",
 		`SELECT written, folded, place, key_bytes FROM topic_keys WHERE owner_id = ? AND topic_id = ? ORDER BY place`,
 		topicPlanWant{uses: []string{"sqlite_autoindex_topic_keys_2 (topic_id=?)"}, ordered: true}},
-	{"a Topic's keys in key order: display-key promotion (alias remove)", "Epic 10",
+	{"a Topic's keys in key order: display-key promotion (alias remove)", "Topic aliases",
 		`UPDATE topic_keys SET place = 0
 		 WHERE key_id = (SELECT key_id FROM topic_keys WHERE owner_id = ? AND topic_id = ? ORDER BY place LIMIT 1)`,
 		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)", "sqlite_autoindex_topic_keys_2 (topic_id=?)"}, ordered: true}},
-	{"a Topic's keys in key order: a merge's key move", "Epic 11",
+	{"a Topic's keys in key order: a merge's key move", "Topic merge",
 		`UPDATE topic_keys SET topic_id = ?, place = place + ? WHERE owner_id = ? AND topic_id = ?`,
 		topicPlanWant{uses: []string{"sqlite_autoindex_topic_keys_2 (topic_id=?)"}}},
-	{"list keyset (an owner's live Topics by folded display key)", "Epic 7",
+	{"list keyset (an owner's live Topics by folded display key)", "Topic reads",
 		`SELECT k.written, t.topic_number FROM topic_keys k JOIN topics t ON t.topic_id = k.topic_id
 		 WHERE k.owner_id = ? AND k.place = 0 AND k.folded > ? AND t.state = 'live' ORDER BY k.folded LIMIT ?`,
 		topicPlanWant{uses: []string{"topic_keys_display (owner_id=? AND folded>?)", "INTEGER PRIMARY KEY (rowid=?)"}, ordered: true}},
 
 	// Value lookups and keysets.
-	{"get keyset: positions within a stored Topic", "Epic 7",
+	{"get keyset: positions within a stored Topic", "Topic reads",
 		`SELECT bytes, position FROM topic_values WHERE owner_id = ? AND topic_id = ? AND position > ? ORDER BY position LIMIT ?`,
 		topicPlanWant{uses: []string{"sqlite_autoindex_topic_values_1 (topic_id=? AND position>?)"}, ordered: true}},
-	{"get keyset: positions within a Topic merged into it, move outstanding", "Epic 11",
+	{"get keyset: positions within a Topic merged into it, move outstanding", "Topic merge",
 		`SELECT v.position + s.merge_offset, v.bytes FROM topics s CROSS JOIN topic_values v ON v.topic_id = s.topic_id
 		 WHERE s.owner_id = ? AND s.topic_id = ? AND s.merged_into = ? AND v.position > ? ORDER BY v.position LIMIT ?`,
 		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)", "sqlite_autoindex_topic_values_1 (topic_id=? AND position>?)"}, ordered: true}},
-	{"by-bytes lookup (stored Topic, hash)", "Epic 6a",
+	{"by-bytes lookup (stored Topic, hash)", "Topic store and leases",
 		`SELECT value_number, bytes FROM topic_values WHERE owner_id = ? AND topic_id = ? AND hash = ?`,
 		topicPlanWant{uses: []string{"topic_values_by_hash (topic_id=? AND hash=?)"}}},
-	{"largest live value (stored Topic, byte length, from the largest down)", "Epic 10",
+	{"largest live value (stored Topic, byte length, from the largest down)", "Topic aliases",
 		`SELECT value_number, byte_length, staged_by, removed, removed_by, collapsed, collapsed_by FROM topic_values
 		 WHERE owner_id = ? AND topic_id = ? ORDER BY byte_length DESC LIMIT ?`,
 		topicPlanWant{uses: []string{"topic_values_by_length (topic_id=?)"}, ordered: true}},
 
 	// Topic embed worker selection (cross-owner).
-	{"worker selection: pending values with no vector, oldest first", "Epic 15b",
+	{"worker selection: pending values with no vector, oldest first", "embedding selection",
 		`SELECT value_number, topic_id FROM topic_values
 		 WHERE vector_model IS NULL AND first_outcome_phase IS NULL AND failed = 0 ORDER BY value_number LIMIT ?`,
 		topicPlanWant{uses: []string{"topic_values_by_model (vector_model=? AND first_outcome_phase=?)"}, ordered: true}},
-	{"worker selection: pending values on a listed (abandoned upgrade's) model, per first-outcome group oldest first (groups merged in code)", "Epic 15c",
+	{"worker selection: pending values on a listed (abandoned upgrade's) model, per first-outcome group oldest first (groups merged in code)", "embedding worker",
 		`SELECT value_number, topic_id FROM topic_values
 		 WHERE vector_model = ? AND first_outcome_phase = ? AND failed = 0 ORDER BY value_number LIMIT ?`,
 		topicPlanWant{uses: []string{"topic_values_by_model (vector_model=? AND first_outcome_phase=?)"}, ordered: true}},
-	{"worker selection: pending values on a listed model, the next first-outcome group", "Epic 15c",
+	{"worker selection: pending values on a listed model, the next first-outcome group", "embedding worker",
 		`SELECT min(first_outcome_phase) FROM topic_values WHERE vector_model = ? AND first_outcome_phase > ?`,
 		topicPlanWant{uses: []string{"topic_values_by_model (vector_model=? AND first_outcome_phase>?)"}}},
-	{"worker selection: awaiting re-embedding, live Topics in key-version order, then position", "Epic 18",
+	{"worker selection: awaiting re-embedding, live Topics in key-version order, then position", "embedding selection",
 		`SELECT v.value_number, v.topic_id, v.position FROM topics t CROSS JOIN topic_values v ON v.topic_id = t.topic_id
 		 WHERE t.state = 'live' AND v.vector_model = ? AND v.vector_key_version < t.key_version
 		   AND v.failed = 0 AND v.removed = 0 AND v.collapsed = 0 AND v.staged_by IS NULL
@@ -407,7 +406,7 @@ var topicPlanCases = []topicPlanCase{
 		topicPlanWant{uses: []string{"topics_live_by_key_version",
 			"topic_values_nonfailed_by_topic_model (topic_id=? AND vector_model=? AND vector_key_version<?)"},
 			ordered: true, sort: planSortLastTerm}},
-	{"worker selection: awaiting re-embedding, the next live Topic in key-version order, through an outstanding merge", "Epic 18",
+	{"worker selection: awaiting re-embedding, the next live Topic in key-version order, through an outstanding merge", "embedding selection",
 		`SELECT t.topic_id, t.key_version FROM topics t
 		 WHERE t.state = 'live' AND t.key_version > ?
 		   AND EXISTS (SELECT 1 FROM topics s CROSS JOIN topic_values v ON v.topic_id = s.topic_id
@@ -419,7 +418,7 @@ var topicPlanCases = []topicPlanCase{
 			"INTEGER PRIMARY KEY (rowid=?)", "topics_by_merged_into (merged_into=?)",
 			"topic_values_nonfailed_by_topic_model (topic_id=? AND vector_model=? AND vector_key_version<?)"},
 			ordered: true}},
-	{"worker selection: awaiting re-embedding within one live Topic, through an outstanding merge", "Epic 18",
+	{"worker selection: awaiting re-embedding within one live Topic, through an outstanding merge", "embedding selection",
 		`SELECT v.value_number, v.position + coalesce(s.merge_offset, 0) AS p
 		 FROM topics t CROSS JOIN topics s CROSS JOIN topic_values v
 		 WHERE t.topic_id = ? AND t.state = 'live' AND (s.topic_id = t.topic_id OR s.merged_into = t.topic_id)
@@ -429,105 +428,105 @@ var topicPlanCases = []topicPlanCase{
 		topicPlanWant{uses: []string{"topics_by_merged_into (merged_into=?)",
 			"topic_values_nonfailed_by_topic_model (topic_id=? AND vector_model=? AND vector_key_version<?)"},
 			ordered: true, sort: planSortOneTopic}},
-	{"worker selection: failed values by retry due time", "Epic 15b",
+	{"worker selection: failed values by retry due time", "embedding selection",
 		`SELECT value_number FROM topic_values WHERE failed = 1 AND retry_due_ms <= ? ORDER BY retry_due_ms LIMIT ?`,
 		topicPlanWant{uses: []string{"topic_values_failed_by_state (failed=? AND retry_due_ms<?)"}, ordered: true}},
 
 	// The Topic re-embed phase (cross-owner).
-	{"phase-end check: backlog members without a new-model vector", "Epic 16",
+	{"phase-end check: backlog members without a new-model vector", "Topic re-embedding",
 		`SELECT 1 FROM topic_values
 		 WHERE (vector_model IS NULL OR vector_model < ? OR vector_model > ?) AND first_outcome_phase < ? AND failed = 0 LIMIT 1`,
 		topicPlanWant{uses: []string{"topic_values_by_model (vector_model=? AND first_outcome_phase<?)",
 			"topic_values_by_model (vector_model<?)", "topic_values_by_model (vector_model>?)"}}},
-	{"phase-end check: failed values whose latest attempt is below the phase", "Epic 16",
+	{"phase-end check: failed values whose latest attempt is below the phase", "Topic re-embedding",
 		`SELECT 1 FROM topic_values WHERE failed = 1 AND latest_attempt_phase < ? LIMIT 1`,
 		topicPlanWant{uses: []string{"topic_values_failed_by_phase (failed=? AND latest_attempt_phase<?)"}}},
-	{"backlog batch: backlog members in the backlog state", "Epic 16",
+	{"backlog batch: backlog members in the backlog state", "Topic re-embedding",
 		`SELECT value_number, topic_id FROM topic_values
 		 WHERE (vector_model IS NULL OR vector_model < ? OR vector_model > ?) AND first_outcome_phase < ? AND failed = 0 LIMIT ?`,
 		topicPlanWant{uses: []string{"topic_values_by_model (vector_model=? AND first_outcome_phase<?)",
 			"topic_values_by_model (vector_model<?)", "topic_values_by_model (vector_model>?)"}}},
-	{"backlog batch: failed backlog members by retry due time", "Epic 16",
+	{"backlog batch: failed backlog members by retry due time", "Topic re-embedding",
 		`SELECT value_number, topic_id FROM topic_values
 		 WHERE failed = 1 AND retry_due_ms <= ? AND first_outcome_phase < ? ORDER BY retry_due_ms LIMIT ?`,
 		topicPlanWant{uses: []string{"topic_values_failed_by_state (failed=? AND retry_due_ms<?)"}, ordered: true}},
-	{"admin phase figure: re-embedded", "Epic 16",
+	{"admin phase figure: re-embedded", "Topic re-embedding",
 		`SELECT count(*) FROM topic_values WHERE vector_model = ? AND first_outcome_phase < ? AND failed = 0`,
 		topicPlanWant{uses: []string{"topic_values_by_model (vector_model=? AND first_outcome_phase<?)"}}},
-	{"admin phase figure: awaiting the phase", "Epic 16",
+	{"admin phase figure: awaiting the phase", "Topic re-embedding",
 		`SELECT count(*) FROM topic_values
 		 WHERE (vector_model IS NULL OR vector_model < ? OR vector_model > ?) AND first_outcome_phase < ? AND failed = 0`,
 		topicPlanWant{uses: []string{"topic_values_by_model (vector_model=? AND first_outcome_phase<?)",
 			"topic_values_by_model (vector_model<?)", "topic_values_by_model (vector_model>?)"}}},
 
 	// Status figures: an owner's, then admin's cross-owner totals.
-	{"owner figure: not yet searchable (also semantic pages' count across Topics)", "Epic 12",
+	{"owner figure: not yet searchable (also semantic pages' count across Topics)", "Topic status",
 		`SELECT count(*) FROM topics t CROSS JOIN topic_values v ON v.topic_id = t.topic_id
 		 WHERE t.owner_id = ? AND t.state = 'live' AND (v.vector_model IS NULL OR v.vector_model < ? OR v.vector_model > ?)`,
 		topicPlanWant{uses: []string{"sqlite_autoindex_topics_1 (owner_id=?)", "topic_values_by_topic_model (topic_id=?)"}}},
-	{"owner figure: awaiting re-embedding", "Epic 12",
+	{"owner figure: awaiting re-embedding", "Topic status",
 		`SELECT count(*) FROM topics t CROSS JOIN topic_values v ON v.topic_id = t.topic_id
 		 WHERE t.owner_id = ? AND t.state = 'live' AND v.vector_model = ? AND v.vector_key_version < t.key_version AND v.failed = 0`,
 		topicPlanWant{uses: []string{"sqlite_autoindex_topics_1 (owner_id=?)",
 			"topic_values_nonfailed_by_topic_model (topic_id=? AND vector_model=? AND vector_key_version<?)"}}},
-	{"admin total: pending, values with no vector", "Epic 12",
+	{"admin total: pending, values with no vector", "Topic status",
 		`SELECT count(*) FROM topic_values WHERE vector_model IS NULL AND first_outcome_phase IS NULL AND failed = 0`,
 		topicPlanWant{uses: []string{"topic_values_by_model (vector_model=? AND first_outcome_phase=?)"}}},
-	{"admin total: pending, values on a listed model", "Epic 15c",
+	{"admin total: pending, values on a listed model", "embedding worker",
 		`SELECT count(*) FROM topic_values WHERE vector_model = ? AND failed = 0`,
 		topicPlanWant{uses: []string{"topic_values_by_model (vector_model=?)"}}},
-	{"admin total: failed", "Epic 12",
+	{"admin total: failed", "Topic status",
 		`SELECT count(*) FROM topic_values WHERE failed = 1`,
 		topicPlanWant{uses: []string{"topic_values_failed_by_state (failed=?)"}}},
-	{"admin total: awaiting re-embedding", "Epic 12",
+	{"admin total: awaiting re-embedding", "Topic status",
 		`SELECT count(*) FROM topics t CROSS JOIN topic_values v ON v.topic_id = t.topic_id
 		 WHERE t.state = 'live' AND v.vector_model = ? AND v.vector_key_version < t.key_version AND v.failed = 0`,
 		topicPlanWant{uses: []string{"topics_live_by_key_version",
 			"topic_values_nonfailed_by_topic_model (topic_id=? AND vector_model=? AND vector_key_version<?)"}}},
 
 	// Semantic candidates.
-	{"semantic candidates across an owner's Topics", "Epic 15a",
+	{"semantic candidates across an owner's Topics", "Topic vectors",
 		`SELECT v.value_number FROM topics t CROSS JOIN topic_values v ON v.topic_id = t.topic_id
 		 WHERE t.owner_id = ? AND t.state = 'live' AND v.vector_model = ?`,
 		topicPlanWant{uses: []string{"sqlite_autoindex_topics_1 (owner_id=?)", "topic_values_by_topic_model (topic_id=? AND vector_model=?)"}}},
-	{"semantic candidates within one Topic", "Epic 15a",
+	{"semantic candidates within one Topic", "Topic vectors",
 		`SELECT v.value_number FROM topics t CROSS JOIN topic_values v ON v.topic_id = t.topic_id
 		 WHERE t.owner_id = ? AND t.topic_number = ? AND v.vector_model = ?`,
 		topicPlanWant{uses: []string{"sqlite_autoindex_topics_1 (owner_id=? AND topic_number=?)",
 			"topic_values_by_topic_model (topic_id=? AND vector_model=?)"}}},
-	{"not-yet-searchable count within one Topic", "Epic 15a",
+	{"not-yet-searchable count within one Topic", "Topic vectors",
 		`SELECT count(*) FROM topics t CROSS JOIN topic_values v ON v.topic_id = t.topic_id
 		 WHERE t.owner_id = ? AND t.topic_number = ? AND (v.vector_model IS NULL OR v.vector_model < ? OR v.vector_model > ?)`,
 		topicPlanWant{uses: []string{"sqlite_autoindex_topics_1 (owner_id=? AND topic_number=?)", "topic_values_by_topic_model (topic_id=?)"}}},
 
 	// Clean-up candidates (cross-owner).
-	{"clean-up: removed-marked values", "Epic 8",
+	{"clean-up: removed-marked values", "Topic cleanup",
 		`SELECT value_number, owner_id, topic_id FROM topic_values WHERE removed = 1 LIMIT ?`,
 		topicPlanWant{uses: []string{"topic_values_removed_by_state (removed=?)"}}},
-	{"clean-up: collapsed-marked values", "Epic 11",
+	{"clean-up: collapsed-marked values", "Topic merge",
 		`SELECT value_number, owner_id, topic_id FROM topic_values WHERE collapsed = 1 LIMIT ?`,
 		topicPlanWant{uses: []string{"topic_values_collapsed_by_state (collapsed=?)"}}},
-	{"clean-up: values and marks by staging stage", "Epic 8",
+	{"clean-up: values and marks by staging stage", "Topic cleanup",
 		`SELECT value_number FROM topic_values WHERE staged_by = ? LIMIT ?`,
 		topicPlanWant{uses: []string{"topic_values_by_staging_stage (staged_by=?)"}}},
-	{"clean-up: marks by removing stage", "Epic 8",
+	{"clean-up: marks by removing stage", "Topic cleanup",
 		`SELECT value_number FROM topic_values WHERE removed_by = ? LIMIT ?`,
 		topicPlanWant{uses: []string{"topic_values_by_removing_stage (removed_by=?)"}}},
-	{"clean-up: values and marks by collapsing stage", "Epic 11",
+	{"clean-up: values and marks by collapsing stage", "Topic merge",
 		`SELECT value_number FROM topic_values WHERE collapsed_by = ? LIMIT ?`,
 		topicPlanWant{uses: []string{"topic_values_by_collapsing_stage (collapsed_by=?)"}}},
-	{"clean-up: deleted Topics with rows left", "Epic 8",
+	{"clean-up: deleted Topics with rows left", "Topic cleanup",
 		`SELECT t.topic_id FROM topics t
 		 WHERE t.state = 'deleted' AND EXISTS (SELECT 1 FROM topic_values v WHERE v.topic_id = t.topic_id) LIMIT ?`,
 		topicPlanWant{uses: []string{"topics_deleted"}}},
-	{"clean-up: merged-away Topics with rows left", "Epic 11",
+	{"clean-up: merged-away Topics with rows left", "Topic merge",
 		`SELECT t.topic_id, t.merged_into, t.merge_offset FROM topics t
 		 WHERE t.merged_into IS NOT NULL AND EXISTS (SELECT 1 FROM topic_values v WHERE v.topic_id = t.topic_id) LIMIT ?`,
 		topicPlanWant{uses: []string{"topics_by_merged_into"}}},
-	{"clean-up: values by stored Topic (deletes and moves)", "Epic 8",
+	{"clean-up: values by stored Topic (deletes and moves)", "Topic cleanup",
 		`SELECT value_number, position FROM topic_values WHERE topic_id = ? ORDER BY position LIMIT ?`,
 		topicPlanWant{uses: []string{"sqlite_autoindex_topic_values_1 (topic_id=?)"}, ordered: true}},
-	{"clean-up: deleted Topics left describing nothing", "Epic 8",
+	{"clean-up: deleted Topics left describing nothing", "Topic cleanup",
 		`SELECT t.topic_id FROM topics t WHERE t.state = 'deleted'
 		   AND NOT EXISTS (SELECT 1 FROM topic_values v WHERE v.topic_id = t.topic_id)
 		   AND NOT EXISTS (SELECT 1 FROM topics m WHERE m.merged_into = t.topic_id)
@@ -537,7 +536,7 @@ var topicPlanCases = []topicPlanCase{
 		topicPlanWant{uses: []string{"topics_deleted", "topics_by_merged_into (merged_into=?)",
 			"sqlite_autoindex_topic_keys_2 (topic_id=?)", "topic_stages_by_topic (topic_id=?)",
 			"topic_stages_by_from_topic (from_topic_id=?)"}}},
-	{"clean-up: merged-away Topics left describing nothing", "Epic 11",
+	{"clean-up: merged-away Topics left describing nothing", "Topic merge",
 		`SELECT t.topic_id FROM topics t WHERE t.merged_into IS NOT NULL
 		   AND NOT EXISTS (SELECT 1 FROM topic_values v WHERE v.topic_id = t.topic_id)
 		   AND NOT EXISTS (SELECT 1 FROM topic_keys k WHERE k.topic_id = t.topic_id)
@@ -545,18 +544,18 @@ var topicPlanCases = []topicPlanCase{
 		   AND NOT EXISTS (SELECT 1 FROM topic_stages f WHERE f.from_topic_id = t.topic_id) LIMIT ?`,
 		topicPlanWant{uses: []string{"topics_by_merged_into", "sqlite_autoindex_topic_keys_2 (topic_id=?)",
 			"topic_stages_by_topic (topic_id=?)", "topic_stages_by_from_topic (from_topic_id=?)"}}},
-	{"clean-up: finished stages", "Epic 8",
+	{"clean-up: finished stages", "Topic cleanup",
 		`SELECT stage_id, state, kind FROM topic_stages WHERE state <> 'staging' LIMIT ?`,
 		topicPlanWant{uses: []string{"topic_stages_finished"}}},
 
 	// The passes (cross-owner), in value-number order from their progress.
-	{"vector-deletion pass", "Epic 17",
+	{"vector-deletion pass", "vector maintenance",
 		selectTopicPassValuesSQL,
 		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid>?)"}, ordered: true}},
-	{"vector-deletion pass: a batch's clearing of listed models' vector records", "Epic 17",
+	{"vector-deletion pass: a batch's clearing of listed models' vector records", "vector maintenance",
 		clearTopicPassRecordsSQL,
 		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
-	{"stale-vector pass", "Epic 17",
+	{"stale-vector pass", "vector maintenance",
 		selectTopicPassValuesSQL,
 		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid>?)"}, ordered: true}},
 }
@@ -567,8 +566,8 @@ func TestTopicPlan_AccessPaths(t *testing.T) {
 	db := cs015SeededStore(t)
 	seen := map[string]bool{}
 	for _, tc := range topicPlanCases {
-		if seen[tc.path] || tc.epic == "" || len(tc.want.uses) == 0 {
-			t.Fatalf("access path %q: duplicate, or no first-querying Epic or index", tc.path)
+		if seen[tc.path] || tc.role == "" || len(tc.want.uses) == 0 {
+			t.Fatalf("access path %q: duplicate, or no feature role or index", tc.path)
 		}
 		seen[tc.path] = true
 		t.Run(tc.path, func(t *testing.T) {
@@ -734,214 +733,214 @@ func TestTopicPlan_PurgeCandidateStream(t *testing.T) {
 	}
 }
 
-// The Topic store's own statements (Epic 6a: topic_lookup.go,
+// The Topic store's own statements (topic_lookup.go,
 // topic_owner.go, topic_seed.go), each asserted with assertTopicPlan on
 // the same seeded store as topicPlanCases. Every statement is the
 // store's own constant, so a change to one is checked here.
 var topicStorePlanCases = []topicPlanCase{
-	{"by-bytes lookup (stored Topic, hash): the store's statement", "Epic 6a", lookupByBytesSQL,
+	{"by-bytes lookup (stored Topic, hash): the store's statement", "Topic store and leases", lookupByBytesSQL,
 		topicPlanWant{uses: []string{"topic_values_by_hash (topic_id=? AND hash=?)"}}},
-	{"owner record by identity: the store's statement", "Epic 6a", lookupTopicOwnerSQL,
+	{"owner record by identity: the store's statement", "Topic store and leases", lookupTopicOwnerSQL,
 		topicPlanWant{uses: []string{"sqlite_autoindex_topic_owners_1 (owner=?)"}}},
-	{"seed: the live Topic of an owner's folded key", "Epic 6a", seedFindTopicSQL,
+	{"seed: the live Topic of an owner's folded key", "Topic store and leases", seedFindTopicSQL,
 		topicPlanWant{uses: []string{"sqlite_autoindex_topic_keys_1 (owner_id=? AND folded=?)", "INTEGER PRIMARY KEY (rowid=?)"}}},
-	{"seed: recording a batch of vectors on value rows", "Epic 6a", seedRecordVectorsSQL,
+	{"seed: recording a batch of vectors on value rows", "Topic store and leases", seedRecordVectorsSQL,
 		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
-	{"seed: the ownership count of a batch of value numbers", "Epic 6a", seedCountOwnedValuesSQL,
+	{"seed: the ownership count of a batch of value numbers", "Topic store and leases", seedCountOwnedValuesSQL,
 		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
-	{"seed: a Topic's counters", "Epic 6a", seedUpdateTopicCountsSQL,
+	{"seed: a Topic's counters", "Topic store and leases", seedUpdateTopicCountsSQL,
 		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
-	{"seed: an owner's usage", "Epic 6a", seedUpdateOwnerUsageSQL,
+	{"seed: an owner's usage", "Topic store and leases", seedUpdateOwnerUsageSQL,
 		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
 
-	// The single-transaction add (Epic 6b: topic_add.go, topic_live.go).
-	{"add: the live Topic of an owner's folded key", "Epic 6b", findLiveTopicByKeySQL,
+	// The single-transaction add (topic_add.go, topic_live.go).
+	{"add: the live Topic of an owner's folded key", "Topic add", findLiveTopicByKeySQL,
 		topicPlanWant{uses: []string{"sqlite_autoindex_topic_keys_1 (owner_id=? AND folded=?)", "INTEGER PRIMARY KEY (rowid=?)"}}},
-	{"add: a Topic's key size", "Epic 6b", readTopicKeySizeSQL,
+	{"add: a Topic's key size", "Topic add", readTopicKeySizeSQL,
 		topicPlanWant{uses: []string{"sqlite_autoindex_topic_keys_2 (topic_id=?)"}}},
-	{"add: advance an existing Topic", "Epic 6b", advanceTopicForAddSQL,
+	{"add: advance an existing Topic", "Topic add", advanceTopicForAddSQL,
 		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
-	{"add: advance the owner's counters and usage", "Epic 6b", updateOwnerForAddSQL,
+	{"add: advance the owner's counters and usage", "Topic add", updateOwnerForAddSQL,
 		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
-	{"add: a stage's state, for a value's liveness", "Epic 6b", readTopicStageStateSQL,
+	{"add: a stage's state, for a value's liveness", "Topic add", readTopicStageStateSQL,
 		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
 
-	// The staged add (Epic 6b: topic_add.go). Inserts read no Topic table, so
+	// The staged add (topic_add.go). Inserts read no Topic table, so
 	// the Topic, the staged value rows and the stage have no plan case.
-	{"staged add: take an existing Topic's positions", "Epic 6b", advanceTopicPositionsSQL,
+	{"staged add: take an existing Topic's positions", "Topic add", advanceTopicPositionsSQL,
 		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
-	{"staged add: take the created Topic's number", "Epic 6b", bumpOwnerTopicCounterSQL,
+	{"staged add: take the created Topic's number", "Topic add", bumpOwnerTopicCounterSQL,
 		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
-	{"staged add: record the stage's deltas", "Epic 6b", recordStageDeltasSQL,
+	{"staged add: record the stage's deltas", "Topic add", recordStageDeltasSQL,
 		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
-	{"staged add: read the stage's deltas at publish", "Epic 6b", readStageDeltasSQL,
+	{"staged add: read the stage's deltas at publish", "Topic add", readStageDeltasSQL,
 		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
-	{"staged add: publish the stage", "Epic 6b", publishStageSQL,
+	{"staged add: publish the stage", "Topic add", publishStageSQL,
 		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
-	{"staged add: publish a created Topic", "Epic 6b", publishCreatedTopicSQL,
+	{"staged add: publish a created Topic", "Topic add", publishCreatedTopicSQL,
 		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
-	{"staged add: publish an existing Topic's counts", "Epic 6b", publishExistingTopicSQL,
+	{"staged add: publish an existing Topic's counts", "Topic add", publishExistingTopicSQL,
 		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
-	{"staged add: publish the owner's usage", "Epic 6b", publishOwnerUsageSQL,
+	{"staged add: publish the owner's usage", "Topic add", publishOwnerUsageSQL,
 		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
 
 	// The owner lease and stage statements (topic_lease.go). Each applies
 	// the owner's internal number in the statement. Inserting a stage reads
 	// no Topic table, so it has no plan case.
-	{"lease: an owner's lease by owner number", "Epic 6a", readOwnerLeaseSQL,
+	{"lease: an owner's lease by owner number", "Topic store and leases", readOwnerLeaseSQL,
 		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
-	{"lease: confirm (the holder's stage and the owner's lease)", "Epic 6a", confirmTopicLeaseSQL,
+	{"lease: confirm (the holder's stage and the owner's lease)", "Topic store and leases", confirmTopicLeaseSQL,
 		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
-	{"lease: take (set the holder and expiry)", "Epic 6a", setTopicLeaseSQL,
+	{"lease: take (set the holder and expiry)", "Topic store and leases", setTopicLeaseSQL,
 		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
-	{"lease: renew", "Epic 6a", renewTopicLeaseSQL,
+	{"lease: renew", "Topic store and leases", renewTopicLeaseSQL,
 		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
-	{"lease: clear", "Epic 6a", clearTopicLeaseSQL,
+	{"lease: clear", "Topic store and leases", clearTopicLeaseSQL,
 		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
-	{"stage: by stage number (abandonment reads it)", "Epic 6a", readLeaseStageSQL,
+	{"stage: by stage number (abandonment reads it)", "Topic store and leases", readLeaseStageSQL,
 		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
-	{"stage: record abandoned", "Epic 6a", abandonTopicStageSQL,
+	{"stage: record abandoned", "Topic store and leases", abandonTopicStageSQL,
 		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
-	{"abandoned add: delete the staged Topic's key rows", "Epic 6a", deleteStagedTopicKeysSQL,
+	{"abandoned add: delete the staged Topic's key rows", "Topic store and leases", deleteStagedTopicKeysSQL,
 		topicPlanWant{uses: []string{"sqlite_autoindex_topic_keys_2 (topic_id=?)", "INTEGER PRIMARY KEY (rowid=?)"}}},
-	{"abandoned add: record the staged Topic deleted", "Epic 6a", deleteStagedTopicSQL,
+	{"abandoned add: record the staged Topic deleted", "Topic store and leases", deleteStagedTopicSQL,
 		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
-	// The page reads (Epic 7: topic_read.go): the production statements,
+	// The page reads (topic_read.go): the production statements,
 	// each owner-scoped but the owners keyset (the one cross-owner read).
-	{"read: a live Topic by owner-local number", "Epic 7", findLiveTopicByNumberSQL,
+	{"read: a live Topic by owner-local number", "Topic reads", findLiveTopicByNumberSQL,
 		topicPlanWant{uses: []string{"sqlite_autoindex_topics_1 (owner_id=? AND topic_number=?)"}}},
-	{"read: a live Topic by folded key", "Epic 7", findLiveTopicNumberByKeySQL,
+	{"read: a live Topic by folded key", "Topic reads", findLiveTopicNumberByKeySQL,
 		topicPlanWant{uses: []string{"sqlite_autoindex_topic_keys_1 (owner_id=? AND folded=?)", "INTEGER PRIMARY KEY (rowid=?)"}}},
-	{"read: a Topic's keys in key order", "Epic 7", readTopicKeysSQL,
+	{"read: a Topic's keys in key order", "Topic reads", readTopicKeysSQL,
 		topicPlanWant{uses: []string{"sqlite_autoindex_topic_keys_2 (topic_id=?)"}, ordered: true}},
-	{"read: a Topic's live values after a position", "Epic 7", topicGetValuesSQL,
+	{"read: a Topic's live values after a position", "Topic reads", topicGetValuesSQL,
 		topicPlanWant{uses: []string{"sqlite_autoindex_topic_values_1 (topic_id=? AND position>?)"}, ordered: true}},
-	{"read: an owner's live Topics after a folded display key", "Epic 7", topicListSQL,
+	{"read: an owner's live Topics after a folded display key", "Topic reads", topicListSQL,
 		topicPlanWant{uses: []string{"topic_keys_display (owner_id=? AND folded>?)"}, ordered: true}},
-	{"read: a listed Topic's aliases", "Epic 7", topicListAliasesSQL,
+	{"read: a listed Topic's aliases", "Topic reads", topicListAliasesSQL,
 		topicPlanWant{uses: []string{"sqlite_autoindex_topic_keys_2 (topic_id=? AND place>?)"}, ordered: true}},
-	{"read: owners with a live Topic after an identity", "Epic 7", topicOwnersSQL,
+	{"read: owners with a live Topic after an identity", "Topic reads", topicOwnersSQL,
 		topicPlanWant{uses: []string{"topic_owners_with_topics (owner>?)"}, ordered: true}},
-	// The owner status counts (Epic 12: topic_status.go), from the owner's
+	// The owner status counts (topic_status.go), from the owner's
 	// covering indexes and the sparse partial ones, never value rows one by
 	// one. Admin's totals are TestTopicPlan_AdminStatusCountsFromIndexes.
-	{"status: an owner's not-yet-searchable and awaiting figures", "Epic 12", topicOwnerStatusSQL,
+	{"status: an owner's not-yet-searchable and awaiting figures", "Topic status", topicOwnerStatusSQL,
 		topicPlanWant{uses: []string{
 			"sqlite_autoindex_topics_1", "topic_values_removed_by_state (removed=? AND owner_id=?)", "topic_values_collapsed_by_state (collapsed=? AND owner_id=?)",
 			"topic_stages_by_owner_state (owner_id=? AND state=?)", "topic_values_by_staging_stage (staged_by=?)",
 			"topics_deleted (owner_id=?)"}}},
-	// The remove and delete (Epic 8: topic_remove.go, topic_purge.go,
+	// The remove and delete (topic_remove.go, topic_purge.go,
 	// topic_embedstate.go): the production statements. The two index
 	// deletes are asserted in TestTopicPlan_RemoveIndexDeletesAreRowidWrites.
-	{"remove: the live Topic of an owner's folded key, for a write", "Epic 8", findLiveTopicForWriteSQL,
+	{"remove: the live Topic of an owner's folded key, for a write", "Topic cleanup", findLiveTopicForWriteSQL,
 		topicPlanWant{uses: []string{"sqlite_autoindex_topic_keys_1 (owner_id=? AND folded=?)", "INTEGER PRIMARY KEY (rowid=?)"}}},
-	{"delete: the stored values of a Topic, up to a limit", "Epic 8", readTopicStoredValuesSQL,
+	{"delete: the stored values of a Topic, up to a limit", "Topic cleanup", readTopicStoredValuesSQL,
 		topicPlanWant{uses: []string{"topic_values_by_length (topic_id=?)"}}},
-	{"delete: a Topic's key rows", "Epic 8", deleteTopicKeysSQL,
+	{"delete: a Topic's key rows", "Topic cleanup", deleteTopicKeysSQL,
 		topicPlanWant{uses: []string{"sqlite_autoindex_topic_keys_2 (topic_id=?)"}}},
-	// The single-transaction alias add and remove (Epic 10: topic_keys.go,
+	// The single-transaction alias add and remove (topic_keys.go,
 	// topic_lookup.go): the production statements. The one multi-row key
 	// insert reads no Topic table, so it has no plan case.
-	{"alias: the largest live value of a Topic, bounded", "Epic 10", largestLiveValueSQL,
+	{"alias: the largest live value of a Topic, bounded", "Topic aliases", largestLiveValueSQL,
 		topicPlanWant{uses: []string{"topic_values_by_length (topic_id=?)"}, ordered: true}},
-	// The staged alias add's continuation of that walk (Epic 4 Part 10): the
+	// The staged alias add's continuation of that walk: the
 	// rest of the cursor's own length, then the shorter lengths, each one
 	// in-order range of the same index with no sort.
-	{"staged alias add: the rest of the cursor's length in the largest-value walk", "Epic 4", largestLiveSameLengthSQL,
+	{"staged alias add: the rest of the cursor's length in the largest-value walk", "staged alias writes", largestLiveSameLengthSQL,
 		topicPlanWant{uses: []string{"topic_values_by_length (topic_id=? AND byte_length=? AND rowid<?)"}, ordered: true}},
-	{"staged alias add: the shorter lengths in the largest-value walk", "Epic 4", largestLiveShorterSQL,
+	{"staged alias add: the shorter lengths in the largest-value walk", "staged alias writes", largestLiveShorterSQL,
 		topicPlanWant{uses: []string{"topic_values_by_length (topic_id=? AND byte_length<?)"}, ordered: true}},
-	{"alias: a Topic's key rows in key order", "Epic 10", readTopicKeyRowsSQL,
+	{"alias: a Topic's key rows in key order", "Topic aliases", readTopicKeyRowsSQL,
 		topicPlanWant{uses: []string{"sqlite_autoindex_topic_keys_2 (topic_id=?)"}, ordered: true}},
-	{"alias add: the Topics of a set of folded keys", "Epic 10", lookupTopicKeysByFoldedSQL,
+	{"alias add: the Topics of a set of folded keys", "Topic aliases", lookupTopicKeysByFoldedSQL,
 		topicPlanWant{uses: []string{"sqlite_autoindex_topic_keys_1 (owner_id=? AND folded=?)"}}},
-	{"alias remove: delete key rows by id", "Epic 10", deleteTopicKeysByIDSQL,
+	{"alias remove: delete key rows by id", "Topic aliases", deleteTopicKeysByIDSQL,
 		topicPlanWant{uses: []string{"sqlite_autoindex_topic_keys_2 (topic_id=?)"}}},
-	{"alias remove: promote the display key", "Epic 10", promoteTopicDisplayKeySQL,
+	{"alias remove: promote the display key", "Topic aliases", promoteTopicDisplayKeySQL,
 		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
-	{"alias: take the key version", "Epic 10", takeTopicKeyVersionSQL,
+	{"alias: take the key version", "Topic aliases", takeTopicKeyVersionSQL,
 		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
-	{"alias: read the key version", "Epic 10", readTopicKeyVersionSQL,
+	{"alias: read the key version", "Topic aliases", readTopicKeyVersionSQL,
 		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
-	{"alias: give the Topic its key version", "Epic 10", setTopicKeyVersionSQL,
+	{"alias: give the Topic its key version", "Topic aliases", setTopicKeyVersionSQL,
 		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
-	{"alias: change the owner's key bytes", "Epic 10", updateOwnerKeyBytesSQL,
+	{"alias: change the owner's key bytes", "Topic aliases", updateOwnerKeyBytesSQL,
 		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
-	{"delete: record the Topic deleted", "Epic 8", recordTopicDeletedSQL,
+	{"delete: record the Topic deleted", "Topic cleanup", recordTopicDeletedSQL,
 		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
-	{"delete: free the owner's usage", "Epic 8", freeOwnerUsageForDeleteSQL,
+	{"delete: free the owner's usage", "Topic cleanup", freeOwnerUsageForDeleteSQL,
 		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
-	{"remove: mark values removed by number", "Epic 8", markTopicValuesRemovedSQL,
+	{"remove: mark values removed by number", "Topic cleanup", markTopicValuesRemovedSQL,
 		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
-	{"staged remove: mark values removed by a stage", "Epic 8", markTopicValuesRemovedByStageSQL,
+	{"staged remove: mark values removed by a stage", "Topic cleanup", markTopicValuesRemovedByStageSQL,
 		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
-	{"staged remove: a Topic's live count after the publish's deltas", "Epic 8", readTopicLiveCountsSQL,
+	{"staged remove: a Topic's live count after the publish's deltas", "Topic cleanup", readTopicLiveCountsSQL,
 		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
-	{"remove: lower a Topic's counts", "Epic 8", lowerTopicCountsSQL,
+	{"remove: lower a Topic's counts", "Topic cleanup", lowerTopicCountsSQL,
 		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
-	{"remove: lower the owner's usage", "Epic 8", lowerOwnerUsageSQL,
+	{"remove: lower the owner's usage", "Topic cleanup", lowerOwnerUsageSQL,
 		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
-	{"purge: delete value rows by number", "Epic 8", deleteTopicValueRowsSQL,
+	{"purge: delete value rows by number", "Topic cleanup", deleteTopicValueRowsSQL,
 		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
-	// Clean-up discovery and batches, and the sweep (Epic 8: topic_purge.go,
+	// Clean-up discovery and batches, and the sweep (topic_purge.go,
 	// topic_lease.go): the production statements, so a change to one is
 	// planned here.
-	{"sweep: owners with an expired lease", "Epic 8", findExpiredTopicLeasesSQL,
+	{"sweep: owners with an expired lease", "Topic cleanup", findExpiredTopicLeasesSQL,
 		topicPlanWant{uses: []string{
 			"topic_owners_by_lease_expiry (lease_expires_ms<?)", "topic_owners_by_lease_expiry (lease_expires_ms>?)"}}},
-	{"clean-up discovery: merge moves", "Epic 11", findTopicMovesSQL,
+	{"clean-up discovery: merge moves", "Topic merge", findTopicMovesSQL,
 		topicPlanWant{uses: []string{"topics_by_merged_into", "topic_values_by_hash (topic_id=?)"}}},
-	{"clean-up batch: bounded merge move candidates", "Epic 11", readTopicCleanupMoveSQL,
+	{"clean-up batch: bounded merge move candidates", "Topic merge", readTopicCleanupMoveSQL,
 		topicPlanWant{uses: []string{"topic_values_by_hash (topic_id=?)", "INTEGER PRIMARY KEY (rowid=?)"}}},
-	{"clean-up batch: rediscover a stale move seed", "Epic 11", findTopicCleanupMoveSeedSQL,
+	{"clean-up batch: rediscover a stale move seed", "Topic merge", findTopicCleanupMoveSeedSQL,
 		topicPlanWant{uses: []string{"topic_values_by_hash (topic_id=?)", "INTEGER PRIMARY KEY (rowid=?)"}}},
-	{"clean-up discovery: abandoned merge marks", "Epic 11", findTopicMergeMarksSQL,
+	{"clean-up discovery: abandoned merge marks", "Topic merge", findTopicMergeMarksSQL,
 		topicPlanWant{uses: []string{"topic_stages_finished", "topic_values_by_collapsing_stage (collapsed_by=?)"}}},
-	{"clean-up batch: bounded merge mark candidates", "Epic 11", selectTopicMergeMarksSQL,
+	{"clean-up batch: bounded merge mark candidates", "Topic merge", selectTopicMergeMarksSQL,
 		topicPlanWant{uses: []string{"topic_stages_by_owner_state (owner_id=? AND state=?)", "topic_values_by_collapsing_stage (collapsed_by=?)"}}},
-	{"clean-up batch: clear abandoned merge marks", "Epic 11", clearTopicMergeMarksSQL,
+	{"clean-up batch: clear abandoned merge marks", "Topic merge", clearTopicMergeMarksSQL,
 		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
-	{"clean-up discovery: empty merged Topics", "Epic 11", findTopicMergedTopicsSQL,
+	{"clean-up discovery: empty merged Topics", "Topic merge", findTopicMergedTopicsSQL,
 		topicPlanWant{uses: []string{"topics_by_merged_into", "topic_stages_by_from_topic (from_topic_id=?)", "topic_stages_by_topic (topic_id=?)"}}},
-	{"clean-up batch: delete empty merged Topics", "Epic 11", deleteTopicMergedTopicsSQL,
+	{"clean-up batch: delete empty merged Topics", "Topic merge", deleteTopicMergedTopicsSQL,
 		topicPlanWant{uses: []string{"topics_by_merged_into", "sqlite_autoindex_topics_1 (owner_id=?)"}}},
-	{"clean-up discovery: values to purge", "Epic 8", findTopicPurgeSQL,
+	{"clean-up discovery: values to purge", "Topic cleanup", findTopicPurgeSQL,
 		topicPlanWant{uses: []string{"topics_deleted", "topic_values_removed_by_state (removed=?)",
 			"topic_values_by_removing_stage (removed_by=?)", "topic_values_by_staging_stage (staged_by=?)"}}},
-	{"clean-up discovery: abandoned remove stages' marks", "Epic 8", findTopicRemoveMarksSQL,
+	{"clean-up discovery: abandoned remove stages' marks", "Topic cleanup", findTopicRemoveMarksSQL,
 		topicPlanWant{uses: []string{"topic_values_by_removing_stage (removed_by=?)"}}},
-	{"clean-up discovery: published add stages' references", "Epic 8", findTopicStageRefsSQL,
+	{"clean-up discovery: published add stages' references", "Topic cleanup", findTopicStageRefsSQL,
 		topicPlanWant{uses: []string{"topic_values_by_staging_stage (staged_by=?)"}}},
-	{"clean-up discovery: finished unreferenced stages", "Epic 8", findTopicStagesSQL,
+	{"clean-up discovery: finished unreferenced stages", "Topic cleanup", findTopicStagesSQL,
 		topicPlanWant{uses: []string{"topic_stages_finished"}}},
-	{"clean-up discovery: deleted Topics describing nothing", "Epic 8", findTopicTopicsSQL,
+	{"clean-up discovery: deleted Topics describing nothing", "Topic cleanup", findTopicTopicsSQL,
 		topicPlanWant{uses: []string{"topics_deleted", "sqlite_autoindex_topic_keys_2 (topic_id=?)",
 			"topic_stages_by_topic (topic_id=?)", "topic_stages_by_from_topic (from_topic_id=?)"}}},
-	{"clean-up batch: select an owner's values to purge", "Epic 8", selectTopicPurgeValuesSQL,
+	{"clean-up batch: select an owner's values to purge", "Topic cleanup", selectTopicPurgeValuesSQL,
 		topicPlanWant{uses: []string{"topics_deleted (owner_id=?)", "topic_values_removed_by_state (removed=? AND owner_id=?)",
 			"topic_stages_by_owner_state (owner_id=? AND state=?)",
 			"topic_values_by_removing_stage (removed_by=?)", "topic_values_by_staging_stage (staged_by=?)"}}},
-	{"clean-up batch: clear an owner's abandoned remove marks", "Epic 8", clearTopicRemoveMarksSQL,
+	{"clean-up batch: clear an owner's abandoned remove marks", "Topic cleanup", clearTopicRemoveMarksSQL,
 		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
-	{"clean-up batch: bounded remove mark candidates", "Epic 8", selectTopicRemoveMarksSQL,
+	{"clean-up batch: bounded remove mark candidates", "Topic cleanup", selectTopicRemoveMarksSQL,
 		topicPlanWant{uses: []string{"topic_stages_by_owner_state (owner_id=? AND state=?)", "topic_values_by_removing_stage (removed_by=?)"}}},
-	{"clean-up batch: clear an owner's published stage references", "Epic 8", clearTopicStageRefsSQL,
+	{"clean-up batch: clear an owner's published stage references", "Topic cleanup", clearTopicStageRefsSQL,
 		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
-	{"clean-up batch: bounded stage reference candidates", "Epic 8", selectTopicStageRefsSQL,
+	{"clean-up batch: bounded stage reference candidates", "Topic cleanup", selectTopicStageRefsSQL,
 		topicPlanWant{uses: []string{"topic_stages_by_owner_state (owner_id=? AND state=?)", "topic_values_by_staging_stage (staged_by=?)"}}},
-	{"clean-up batch: delete an owner's finished stages", "Epic 8", deleteTopicStagesSQL,
+	{"clean-up batch: delete an owner's finished stages", "Topic cleanup", deleteTopicStagesSQL,
 		topicPlanWant{uses: []string{"topic_stages_by_owner_state (owner_id=?)", "topic_values_by_staging_stage (staged_by=?)",
 			"topic_values_by_removing_stage (removed_by=?)", "topic_owners_by_lease_stage (lease_stage_id=?)"}}},
-	{"clean-up batch: delete an owner's deleted Topics", "Epic 8", deleteTopicTopicsSQL,
+	{"clean-up batch: delete an owner's deleted Topics", "Topic cleanup", deleteTopicTopicsSQL,
 		topicPlanWant{uses: []string{"topics_deleted (owner_id=?)", "topic_stages_by_topic (topic_id=?)",
 			"sqlite_autoindex_topic_keys_2 (topic_id=?)"}}},
-	{"model upgrade: the embedding state record", "Epic 8", readTopicEmbeddingStateSQL,
+	{"model upgrade: the embedding state record", "model upgrade", readTopicEmbeddingStateSQL,
 		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
-	{"model upgrade: conditional phase start", "Epic 15c", startTopicReembedPhaseSQL,
+	{"model upgrade: conditional phase start", "embedding worker", startTopicReembedPhaseSQL,
 		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid=?)"}}},
 	// Test support (a read-only reader of testkit/topic_state.go, never a
 	// production path): any unexpired lease, by the sweep's expiry index.
-	{"test support: any unexpired lease", "Epic 6a", anyUnexpiredTopicLeaseSQL,
+	{"test support: any unexpired lease", "Topic store and leases", anyUnexpiredTopicLeaseSQL,
 		topicPlanWant{uses: []string{"topic_owners_by_lease_expiry (lease_expires_ms>? AND lease_expires_ms<?)"}}},
 }
 
@@ -982,8 +981,8 @@ func TestTopicPlan_TopicStoreStatements(t *testing.T) {
 
 // vec0 prints a primary-key equality delete as one point lookup ("INDEX
 // 1:") and every other predicate as a whole-table scan ("INDEX 0:"),
-// which at Topic scale reads every vector (SRD "vec0 deletes at Topic
-// scale"). The point-delete form is asserted from that plan line, and
+// which at Topic scale reads every vector (the documented vec0 deletion cost at Topic
+// scale). The point-delete form is asserted from that plan line, and
 // the key-set and partition-filter forms are shown to scan, so the
 // assertion would notice a change in vec0's printing or in the form.
 func TestTopicPlan_VectorPointDelete(t *testing.T) {
@@ -1008,7 +1007,7 @@ func TestTopicPlan_VectorPointDelete(t *testing.T) {
 	}
 }
 
-// Epic 17's near-cap admission probe must use vec0's derived-key lookup.
+// The near-cap admission probe must use vec0's derived-key lookup.
 // The generic Topic plan helper handles ordinary SQLite tables; vec0
 // announces its access strategy through its virtual-table index number.
 func TestTopicPlan_PassVectorPointProbe(t *testing.T) {
@@ -1021,7 +1020,7 @@ func TestTopicPlan_PassVectorPointProbe(t *testing.T) {
 		}
 	}
 	if len(probes) != 1 || !strings.HasPrefix(probes[0], "SCAN topic_vectors VIRTUAL TABLE INDEX 1:") {
-		t.Fatalf("Epic 17 vector admission probe lacks primary-key access: %v", plan)
+		t.Fatalf("vector-maintenance admission probe lacks primary-key access: %v", plan)
 	}
 }
 
@@ -1059,7 +1058,7 @@ func TestTopicPlan_MissingVectorDiagnostic(t *testing.T) {
 }
 
 // TestTopicPlan_AdminStatusCountsFromIndexes asserts the plan of admin's
-// status totals (topicAdminStatusSQL), the one cross-owner count (SR-2.3).
+// status totals (topicAdminStatusSQL), the one cross-owner count.
 // Missing-model totals use disjoint covering model seeks. Only the owners'
 // identity set may scan its covering index; every real value access must seek.
 func TestTopicPlan_AdminStatusCountsFromIndexes(t *testing.T) {
@@ -1127,7 +1126,7 @@ func TestTopicPlan_RemoveIndexDeletesAreRowidWrites(t *testing.T) {
 }
 
 // topicLexicalPlanStmt is the lexical read of one owner's indexes with each
-// numbered placeholder (?1 ... ?12) written as a plain ?, which is how
+// numbered placeholder (?1... ?12) written as a plain ?, which is how
 // topicPlan binds them (every ? to the value 1). The statement binds the
 // phrases (?2 as JSON, ?4 as a query) loosely: only the plan is read.
 func topicLexicalPlanStmt(names topicIndexNames) string {
@@ -1200,7 +1199,7 @@ func TestTopicPlan_LexicalRead(t *testing.T) {
 }
 
 // Record the statement the production scope dispatch actually executes. This
-// keeps the b.62o regression effective if scoped SQL exists but is not selected.
+// keeps the regression effective if scoped SQL exists but is not selected.
 type topicLexicalPlanQueryer struct {
 	*sql.DB
 	statement string
@@ -1211,10 +1210,10 @@ func (q *topicLexicalPlanQueryer) QueryContext(ctx context.Context, stmt string,
 	return q.DB.QueryContext(ctx, stmt, args...)
 }
 
-// b.62o: both matching and scoring must seek the scoped FTS rowid range;
+// both matching and scoring must seek the scoped FTS rowid range;
 // an owner-wide MATCH followed by a Topic filter misses the latency target.
 func TestTopicPlan_LexicalScopedRead(t *testing.T) {
-	s := openStoreB(t)
+	s := openSchemaStore(t)
 	const owner = "plan-owner"
 	if _, err := s.TestOnlySeedTopicValues(t.Context(), TopicSeed{
 		Owner: owner, Keys: []TopicSeedKey{{Written: "Plan Key", Folded: "plan key"}},
@@ -1288,12 +1287,12 @@ func TestTopicPlan_LexicalScopedRead(t *testing.T) {
 	}
 }
 
-// b.ctw: capture production's across-Topics dispatch. The ordinary value
+// capture production's across-Topics dispatch. The ordinary value
 // branch must use one combined MATCH, with no word-by-value expansion and
 // grouping. Only key-assisted candidates may enumerate indexed stored sources;
 // ranking must start from candidates and point-seek each value.
 func TestTopicPlan_LexicalAcrossRead(t *testing.T) {
-	s := openStoreB(t)
+	s := openSchemaStore(t)
 	const owner = "plan-owner"
 	if _, err := s.TestOnlySeedTopicValues(t.Context(), TopicSeed{
 		Owner: owner, Keys: []TopicSeedKey{{Written: "Plan Key", Folded: "plan key"}},
@@ -1360,10 +1359,10 @@ func TestTopicPlan_LexicalAcrossRead(t *testing.T) {
 	}
 }
 
-// b.ctw: when no owner key matches, capture production's actual direct value
+// when no owner key matches, capture production's actual direct value
 // cursor. Merely retaining an unused fast SQL builder must not satisfy this pin.
 func TestTopicPlan_LexicalAcrossValueOnlyRead(t *testing.T) {
-	s := openStoreB(t)
+	s := openSchemaStore(t)
 	const owner = "plan-owner"
 	if _, err := s.TestOnlySeedTopicValues(t.Context(), TopicSeed{
 		Owner: owner, Keys: []TopicSeedKey{{Written: "Plan Key", Folded: "plan key"}},
@@ -1439,7 +1438,7 @@ func TestTopicPlan_MergeCleanupCandidateStreams(t *testing.T) {
 }
 
 func TestTopicPlan_WorkerSelectionAndOutcomes(t *testing.T) {
-	s := openStoreB(t)
+	s := openSchemaStore(t)
 	db := s.DB()
 	cs015Seed(t, db)
 	for _, tc := range []struct {

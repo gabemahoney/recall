@@ -1,6 +1,6 @@
 package acceptance
 
-// SR-5.5 / SR-5.4 chunk-envelope acceptance coverage (E7). Runs every
+// Chunk-envelope acceptance coverage. Runs every
 // shipped entry under testkit/testdata/queries/chunking/ through the
 // shared testkit runner and asserts all pass. Per-entry t.Run so a
 // single failure names the exact entry and its file:line origin.
@@ -10,7 +10,7 @@ package acceptance
 //   - The chunker worker drains before queries fire. Load populates
 //     the store with items + pending_chunk rows; without a drain the
 //     chunks table is empty and every query behaves as if no item
-//     belonged to any chunk, silently defeating the entire Epic
+//     belonged to any chunk, silently defeating the entire chunk-envelope
 //     surface. testkit.DrainChunkQueue is the drain step.
 //
 //   - The runner honors expected_chunks entries (see testkit/queries.go)
@@ -30,7 +30,7 @@ import (
 // chunker drain step. Extracted so behavioral tests can reuse exactly
 // the same harness — a copy/paste would drift.
 //
-// E8 Task 3 extension: the handle now also arms a fake LLM client via
+// The handle also arms a fake LLM client via
 // Options.Chunker and drains PendingSummary rows so every chunk row
 // carries its TopicSummary. The fake is pinned to
 // testkit.TopicSummaryStandupChunk via StandupSummaryFakeOptions so

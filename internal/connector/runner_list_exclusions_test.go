@@ -1,6 +1,6 @@
 package connector_test
 
-// Scope: the cycle runner's list warning (SR-5.3, SR-14.3), driven with
+// Scope: the cycle runner's list warning, driven with
 // the testkit scripted fake connector (with the selection view hook)
 // wrapped in a test-local ingest.ListExclusionReporter, over a real
 // store: a cycle whose listing succeeded takes the connector's list

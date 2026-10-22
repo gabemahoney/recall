@@ -1,6 +1,6 @@
 package acceptance
 
-// Serve's probe deadline in tests of a real process (b.aws).
+// Serve's probe deadline in tests of a real process.
 //
 // A real `recall serve` and the built `recall` CLI run every availability
 // probe under serve's own deadline (availability.DefaultProbeTimeout,

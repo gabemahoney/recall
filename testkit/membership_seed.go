@@ -1,12 +1,12 @@
 package testkit
 
-// The membership seed (SR-8.7, SR-8.8, SR-12.4): posters,
+// The membership seed: posters,
 // conversations and memberships written straight into a store through
-// Epic 9's apply APIs at two fixed times, with the hand-derived pages
+// apply APIs at two fixed times, with the hand-derived pages
 // the membership reads must return. It serves the membership-read unit
 // tests only: internal/core's membership operations test and
 // internal/store's membership restriction test. Every ID is a
-// host-neutral placeholder (REQ-0).
+// host-neutral placeholder.
 //
 // Not the JSONL fixture: membership first- and last-seen are the
 // constants MembershipSeedEarlier and MembershipSeedLater, never the
@@ -38,7 +38,7 @@ package testkit
 //     between them case-insensitively.
 //
 // The distinctive native IDs, the bulk prefixes and the name stem are
-// registered in the SR-10.1 deny-set (AllMembershipSeedLiterals).
+// registered in the deny-set (AllMembershipSeedLiterals).
 
 import (
 	"context"
@@ -352,7 +352,7 @@ var MembershipSeedHubOverlap = []core.PosterConversation{
 // ---------------------------------------------------------------------
 
 // MembershipSeedMalformed is one malformed poster ID or conversation
-// reference (SR-1.2, SR-1.3): a validation error, never a page.
+// reference: a validation error, never a page.
 type MembershipSeedMalformed struct {
 	Name  string
 	Value string
@@ -437,7 +437,7 @@ func SeedMembershipBulk(tb testing.TB, s *store.Store) {
 // ---------------------------------------------------------------------
 
 // AllMembershipSeedLiterals enumerates the seed's distinctive literals
-// for the SR-10.1 deny-set: every native poster and conversation ID,
+// for the deny-set: every native poster and conversation ID,
 // the bulk prefixes and the name stem in both cases. The instance names
 // are generic and not listed.
 var AllMembershipSeedLiterals = []string{

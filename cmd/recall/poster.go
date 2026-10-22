@@ -1,16 +1,16 @@
 package main
 
-// `recall poster list|get|lookup|conversations` bindings (SR-8.1,
-// SR-8.4, SR-8.5, SR-8.6, SR-8.7). This file wires the flag surface
+// `recall poster list|get|lookup|conversations` bindings. This file
+// wires the flag surface
 // only: parse, validate through the core's exposed poster validation,
 // hand off to core.PosterListStateDir / core.PosterGetStateDir /
 // core.PosterLookupStateDir / core.PosterConversationsStateDir, delegate
 // to the renderer. No filter logic, no name normalization or matching,
 // no visibility, no pagination arithmetic and no internal/store or
-// internal/namematch import (SR-17: `cmd/` never imports
+// internal/namematch import (`cmd/` never imports
 // internal/store).
 //
-// # Open records (SR-8.3)
+// # Open records
 //
 // Poster records are not private, so list, get and lookup take no caller
 // input and pass through none of the message-read gates `recall query`
@@ -18,16 +18,16 @@ package main
 // no query-log write and no request_id, and no config state ever fails
 // them. They are served whenever the database is readable. The one
 // deployment evaluation they make is read-only and only for the
-// disabled-mode warning (warnDisabledModeStateDir, SR-13.1): it never
+// disabled-mode warning (warnDisabledModeStateDir): it never
 // sets the latch, never writes, and never changes the exit code or
 // stdout. They never read the secrets file.
 //
-// # Membership is protected (SR-8.7)
+// # Membership is protected
 //
 // `poster conversations` is a membership read (membership.go in this
 // package wires it with `conversation members`): it resolves the
 // deployment, reads the admin secret where the secrets file is read, and
-// runs the SR-11.3 caller gate in core, as `recall annotate` does.
+// runs the caller gate in core, as `recall annotate` does.
 //
 // # Error texts
 //
@@ -43,7 +43,7 @@ package main
 //
 // # Cursor offenders
 //
-// Epic 12's global caller-declaration flags are never cursor offenders:
+// Global caller-declaration flags are never cursor offenders:
 // the offenders are exactly each command's fresh flags, derived from
 // core.PosterListFreshParams / core.PosterLookupFreshParams /
 // core.PosterConversationsFreshParams /
@@ -63,7 +63,7 @@ import (
 
 // posterCLINames maps each canonical poster parameter to its CLI
 // spelling: kebab-case flags, and the positional <poster-id> for
-// poster_id (SR-8.1 naming conventions).
+// poster_id (naming conventions).
 var posterCLINames = map[core.PosterParam]string{
 	core.PosterParamPosterID:     "<poster-id>",
 	core.PosterParamConversation: "<conversation-ref>",
@@ -109,7 +109,7 @@ func posterCLIValidationError(err error) error {
 }
 
 // posterCLICoreError restates an error returned FROM a core poster call
-// in CLI spelling, unstamped (SR-2.2 default-deny, as annotate's
+// in CLI spelling, unstamped (default-deny, as annotate's
 // reshapeAnnotateError): a cursor the core cannot decode becomes
 // "--cursor: <codec text>", and a core validation failure — lookup's
 // empty-after-normalization name — "<param>: <reason>" in CLI spelling.
@@ -127,7 +127,7 @@ func posterCLICoreError(err error) error {
 }
 
 // posterPrivacyClause is the one wording of the privacy clause every
-// poster help text carries (SR-8.3, SR-15.2): what visibility protects,
+// poster help text carries: what visibility protects,
 // and that Topics are private to their owner. It is core's constant, which
 // the poster tool descriptions (internal/mcp) carry too.
 const posterPrivacyClause = core.PosterPrivacyClause
@@ -138,7 +138,7 @@ const posterNotPrivateSentence = core.PosterNotPrivateSentence
 
 // newPosterCmd registers the non-runnable `poster` parent. It defines
 // no hook of its own: only the root has a persistent pre-run hook
-// (SR-17, persistentprerun_guard_test.go).
+// (persistentprerun_guard_test.go).
 func newPosterCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "poster",
@@ -160,7 +160,7 @@ func newPosterCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 	return cmd
 }
 
-// newPosterListCmd registers `recall poster list` (SR-8.4).
+// newPosterListCmd registers `recall poster list`.
 //
 // Flag surface (CLI → MCP recall_poster_list):
 //
@@ -248,9 +248,9 @@ func newPosterListCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command
 			page, err := core.PosterListStateDir(cmd.Context(), stateDir, req)
 			if err != nil {
 				// BOUNDARY: everything below arrives FROM the core call
-				// and stays unstamped (SR-2.2 default-deny), as on
+				// and stays unstamped (default-deny), as on
 				// `recall query`. A cursor the core cannot decode —
-				// another operation's included (SR-8.8) — surfaces the
+				// another operation's included — surfaces the
 				// codec's re-issue guidance under the flag name.
 				return posterCLICoreError(err)
 			}
@@ -280,7 +280,7 @@ func newPosterListCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command
 	return cmd
 }
 
-// newPosterGetCmd registers `recall poster get <poster-id>` (SR-8.5).
+// newPosterGetCmd registers `recall poster get <poster-id>`.
 // The positional argument is the CLI form of recall_poster_get's
 // poster_id.
 func newPosterGetCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
@@ -333,7 +333,7 @@ func newPosterGetCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command 
 	return cmd
 }
 
-// newPosterLookupCmd registers `recall poster lookup <name>` (SR-8.6).
+// newPosterLookupCmd registers `recall poster lookup <name>`.
 // The positional argument is the CLI form of recall_poster_lookup's
 // name.
 //
@@ -422,9 +422,9 @@ func newPosterLookupCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Comma
 			page, err := core.PosterLookupStateDir(cmd.Context(), stateDir, req)
 			if err != nil {
 				// BOUNDARY: everything below arrives FROM the core call
-				// and stays unstamped (SR-2.2 default-deny): the
+				// and stays unstamped (default-deny): the
 				// empty-after-normalization name, and a cursor the core
-				// cannot decode — another operation's included (SR-8.8).
+				// cannot decode — another operation's included.
 				return posterCLICoreError(err)
 			}
 

@@ -1,10 +1,9 @@
 package acceptance
 
-// SR-10.4 browse-category coverage (t3.o7w.yr.sc.bw). Drives every
+// browse-category coverage. Drives every
 // entry under testkit/testdata/queries/browse/ through the shared
 // testkit runner. Includes the pre-existing sec-newest-first entry
-// plus the SR-10.4 filter-dimension positive/negative entries this
-// subtask authored (source / time-range / author / metadata).
+// plus the filter-dimension positive/negative entries (source / time-range / author / metadata).
 
 import (
 	"context"

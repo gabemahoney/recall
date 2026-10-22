@@ -6,7 +6,7 @@ import (
 	"strings"
 )
 
-// QueryLogEnvVar is the environment variable that gates the SR-3
+// QueryLogEnvVar is the environment variable that gates the
 // query-log capture stage across every surface (CLI one-shot, and the
 // resident MCP surface under `recall serve`). It is the single
 // operator knob for the feature — no CLI flag exists, matching the
@@ -35,19 +35,19 @@ import (
 // "ON", " off ", and "On" are all accepted. Any other value is a loud
 // resolution error naming this variable and both accepted values — the
 // serve startup path HARD-FAILS on it (a deliberate deviation from the
-// embedder's degrade-and-continue posture, per SR-4) and the CLI errors
+// embedder's degrade-and-continue posture) and the CLI errors
 // per invocation.
 const QueryLogEnvVar = "RECALL_QUERY_LOG"
 
 // Query-log switch values accepted by QueryLogEnvVar. Kept as constants
-// so the resolver, tests (SR-7.3), and any future selector code agree on
+// so the resolver, tests, and any future selector code agree on
 // the spelling; no package outside this file carries the literal.
 const (
 	QueryLogOn  = "on"
 	QueryLogOff = "off"
 )
 
-// ResolveQueryLogging reads QueryLogEnvVar and returns whether the SR-3
+// ResolveQueryLogging reads QueryLogEnvVar and returns whether the
 // query-log capture stage should run. Precedence + folding:
 //
 //   - unset / empty / "on" → true  (enabled; the default)
@@ -56,7 +56,7 @@ const (
 //
 // The raw value is trimmed and case-folded before comparison. Callers
 // resolve this ONCE at serve startup (hard-failing the command on the
-// error, per SR-4) or per invocation in the CLI one-shot path.
+// error) or per invocation in the CLI one-shot path.
 func ResolveQueryLogging() (bool, error) {
 	switch strings.ToLower(strings.TrimSpace(os.Getenv(QueryLogEnvVar))) {
 	case "", QueryLogOn:

@@ -1,14 +1,13 @@
 package testkit_test
 
-// Tests: harness wiring for the E8-Task-4 chunker fake seam
-// (t3.o7w.fq.27.nf).
+// Tests: harness wiring for the chunker fake seam.
 //
-// The harness surface introduced in Task 4:
+// The harness surface:
 //
 //   - Options.Chunker (nil by default): when non-nil selects a fake
 //     LLM Client + LLMBoundaryResolver and hangs the pair off the
 //     Handle. Load with Options.Chunker == nil MUST continue to work
-//     — pre-E8 chunker suites depend on the tier-1-only path
+//     — pre-chunker suites depend on the tier-1-only path
 //     (unresolved boundaries drop split).
 //
 //   - Handle.LLMClient: the SAME instance that backs
@@ -24,8 +23,8 @@ package testkit_test
 //     unbounded across a drain, and (b) a drain completes before the
 //     caller runs the next line.
 //
-// The recall-standup fixture (SR-10.1 constants — see
-// StandupChunkConstituentsInOrder, StandupSingletons) is the E7
+// The recall-standup fixture (constants — see
+// StandupChunkConstituentsInOrder, StandupSingletons) is the
 // chunker corpus. Its heuristic layout is CONFIDENT — no unresolved
 // boundaries fall out of the drain, which is exactly what makes the
 // harness-wiring check clean: we can prove Handle.Resolver and
@@ -66,10 +65,10 @@ func standupEmbedderOptions(tb testing.TB) *testkit.EmbedderOptions {
 }
 
 // TestChunkHarness_NilChunker_BackwardCompat: Load with Options.Chunker
-// left nil (the pre-E8 shape) still returns a working Handle whose
+// left nil (the pre-shape) still returns a working Handle whose
 // LLMClient / Resolver fields are nil, and DrainChunkQueue on that
 // Handle completes cleanly. This is the promise that every existing
-// chunker suite predates E8 and MUST NOT churn to opt in.
+// chunker suite predates and MUST NOT churn to opt in.
 func TestChunkHarness_NilChunker_BackwardCompat(t *testing.T) {
 	h := testkit.Load(t, testkit.Options{
 		Channels: []string{testkit.ChannelRecallStandup},
@@ -81,7 +80,7 @@ func TestChunkHarness_NilChunker_BackwardCompat(t *testing.T) {
 	if h.Resolver != nil {
 		t.Errorf("Options.Chunker=nil but Handle.Resolver is non-nil (%T)", h.Resolver)
 	}
-	// DrainChunkQueue MUST tolerate a nil Resolver (that's the pre-E8
+	// DrainChunkQueue MUST tolerate a nil Resolver (that's the pre-
 	// path): unresolved boundaries drop-split silently. The recall-
 	// standup fixture has no unresolved boundaries, so this is a
 	// pure-happy-path drain.
@@ -234,7 +233,7 @@ func TestChunkHarness_DrainSynchronous_NoBackgroundGoroutines(t *testing.T) {
 	}
 	// Threshold is generous: any positive drift beyond a small
 	// constant is a signal that the harness started a pool goroutine
-	// (which it must not — the SR-9 tier-2 promise + the drain-only
+	// (which it must not — the tier-2 promise + the drain-only
 	// contract on DrainChunkQueue both forbid it).
 	if after-before > goroutineSlack {
 		t.Errorf("goroutine count grew by %d across DrainChunkQueue (before=%d, after=%d) — synchronous drain contract broken?",

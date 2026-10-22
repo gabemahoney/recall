@@ -1,7 +1,7 @@
 package drainrun_test
 
 // Unit tests for the drain-run driver's pre-flight, refusals and exit
-// codes (SR-20 tooling). No test here gets as far as generating the
+// codes (tooling). No test here gets as far as generating the
 // backlog or starting a test serve: every Run stops at a refusal, at
 // the disk pre-flight, or at the sidecar check, and the recall binary
 // it is handed is a non-executable stand-in that would fail if it were

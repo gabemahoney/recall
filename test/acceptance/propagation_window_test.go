@@ -1,8 +1,7 @@
 package acceptance
 
-// E11 Task 3 acceptance: concurrent-query propagation-window
-// snapshot-isolation matrix (ticket t3.o7w.4m.tf.yc, parent
-// t2.o7w.4m.tf). Ingests two fresh annotated items sharing a scope,
+//   acceptance: concurrent-query propagation-window
+// snapshot-isolation matrix. Ingests two fresh annotated items sharing a scope,
 // fires an edit for one and a delete for the other, drains ONLY the
 // propagate workers (leaving the re-embed leg blocked via a testkit
 // BlockingEmbedder-wrapped embed worker so the propagation window
@@ -46,7 +45,7 @@ package acceptance
 //   unobservable; any hit at all with the pre-delete Text is a
 //   consistent pre-state read.
 //
-// SR-10.1: identifiers, sentinels, and metadata blobs below are
+// identifiers, sentinels, and metadata blobs below are
 // test-owned strings. The cost_surprise concept keywords are the
 // same tokens the fake concept table exposes as activation triggers
 // (see testkit/concepts.go); they are exercised here through the
@@ -74,7 +73,7 @@ import (
 	"github.com/gabemahoney/recall/testkit"
 )
 
-// Test-owned identifiers. These are NOT corpus rows (SR-10.1 clean).
+// Test-owned identifiers. These are NOT corpus rows (clean).
 const (
 	windowEditExternalID   = "e11-window-acceptance-edittarget"
 	windowDeleteExternalID = "e11-window-acceptance-deletetarget"
@@ -129,8 +128,8 @@ const (
 	windowQueryIterations = 40
 )
 
-// TestAcceptance_PropagationWindowSnapshotIsolation — SR-1.7 / SR-2.3
-// / SR-9 gate. See file header for the invariant under test.
+// TestAcceptance_PropagationWindowSnapshotIsolation — snapshot-isolation
+// gate. See file header for the invariant under test.
 func TestAcceptance_PropagationWindowSnapshotIsolation(t *testing.T) {
 	t.Parallel()
 	ct, err := testkit.NewFakeConceptTable()
@@ -248,7 +247,7 @@ func TestAcceptance_PropagationWindowSnapshotIsolation(t *testing.T) {
 
 	// ------------------------------------------------------------------
 	// Step 3: emit the edit + delete events. Sink.Emit is durable
-	// enqueue-as-ack (SR-1.7) — the pending_edit_propagate and
+	// enqueue-as-ack — the pending_edit_propagate and
 	// pending_delete_propagate rows are committed before Emit returns.
 	// ------------------------------------------------------------------
 	if err := h.Sink.Emit(ctx, ingest.Event{

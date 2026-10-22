@@ -1,7 +1,7 @@
 package store
 
-// Membership reads for the caller-facing membership operations (SR-8.7,
-// SR-12.2): the conversations a poster is a current member of, and the
+// Membership reads for the caller-facing membership operations: the
+// conversations a poster is a current member of, and the
 // current members of a conversation. Both are keyset-paged reads on the
 // 008 memberships table, restricted by core's ConversationRestriction.
 // This file is read-only; no migration backs it.

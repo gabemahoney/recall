@@ -1,7 +1,6 @@
 package testkit
 
-// The Topic transaction record's readers, checks and per-test hook (SR-17.3,
-// SR-17.4, SR-17.6, part). The record itself, its limits and the rules the
+// The Topic transaction record's readers, checks and per-test hook. The record itself, its limits and the rules the
 // checks apply are the store's: see the comments of
 // internal/store/topic_txrecord.go (the record, the row budget, the vector
 // cap, the inline vector limit, the lock hold) and
@@ -77,7 +76,7 @@ const (
 )
 
 // TopicRecordDeleteLimit is the most Topic records one transaction may
-// delete (SR-8.1: a Topic transaction changes at most two Topic records). The
+// delete (a Topic transaction changes at most two Topic records). The
 // store keeps its own copy unexported; the check restates it from the SR.
 const TopicRecordDeleteLimit = 2
 
@@ -119,7 +118,7 @@ func TopicTxViolations(err error) []*TopicTxViolation {
 // TopicStoreClockBase is the time a store test's fake Clock starts at.
 var TopicStoreClockBase = time.Date(2031, time.March, 4, 5, 6, 7, 0, time.UTC)
 
-// The module versions on which SR-8.1's busy-handler re-poll interval (at
+// The module versions on which the busy-handler re-poll interval (at
 // most 100 ms, the premise of the 150 ms batch spacing) was verified: the
 // SQLite runtime and the sqlite-vec bindings that embed its WASM build. A
 // store test pins the versions the binary links to these.
@@ -203,7 +202,7 @@ func SortTopicTxByBegin(recs []store.TopicTxStats) []store.TopicTxStats {
 // CheckTopicTxRowBudget fails a committed transaction that changed more
 // than store.TopicRowBudget rows in the value table, the value index and the
 // vector table (a chunk deletion's shadow rows too). Bookkeeping rows and
-// the key index's rows are outside the budget (SR-8.1). The sum is taken
+// the key index's rows are outside the budget. The sum is taken
 // here from the statements, not from the store's own BudgetRows, so the
 // check is independent of the store's backstop.
 func CheckTopicTxRowBudget(rec store.TopicTxStats) error {
@@ -292,7 +291,7 @@ func CheckTopicTxInlineLimit(rec store.TopicTxStats) error {
 }
 
 // CheckTopicTxChunkRules fails a committed transaction that deletes a chunk
-// other than as SR-8.4 allows: more than one per transaction, a chunk with a
+// outside the allowed form: more than one per transaction, a chunk with a
 // valid slot, a partition's newest chunk, or a chunk-id delete with no
 // recorded chunk facts.
 func CheckTopicTxChunkRules(rec store.TopicTxStats) error {
@@ -438,7 +437,7 @@ func checkEach(recs []store.TopicTxStats, checks []func(store.TopicTxStats) erro
 
 // CheckTopicTxLimits applies the row budget, one-set-statement, point-form,
 // vector cap, inline limit, chunk and compaction checks to every record: the
-// set SR-17.6 makes every Topic test fail on.
+// set makes every Topic test fail when those figures are exceeded.
 func CheckTopicTxLimits(recs []store.TopicTxStats) error {
 	return checkEach(recs, topicTxLimitChecks)
 }
@@ -542,7 +541,7 @@ func (r *TopicTxRecorder) Records() []store.TopicTxStats {
 }
 
 // RecordTopicTx records s's Topic transactions for the test and, at cleanup,
-// fails the test on any SR-17.6 violation (CheckTopicTxLimits). Holds and
+// fails the test on any violation (CheckTopicTxLimits). Holds and
 // spacing are not checked here. Install it once per store handle, right
 // after opening it; it replaces any observer the handle had.
 func RecordTopicTx(t testing.TB, s *store.Store) *TopicTxRecorder {
@@ -553,7 +552,7 @@ func RecordTopicTx(t testing.TB, s *store.Store) *TopicTxRecorder {
 }
 
 // LogTopicTxToFile points store.TopicTxLogEnvVar at a fresh file for the test
-// and, at cleanup, reads the file and fails the test on any SR-17.6
+// and, at cleanup, reads the file and fails the test on any
 // violation (CheckTopicTxLimits). Every store handle opened after the call
 // appends to it, so it sees what RecordTopicTx cannot: the transactions of a
 // state-directory (CLI-style) call, which opens its own handle. It returns
@@ -572,7 +571,7 @@ func LogTopicTxToFile(t testing.TB) string {
 			return
 		}
 		if err := CheckTopicTxLimits(recs); err != nil {
-			t.Errorf("Topic transaction log check (SR-17.6): %v", err)
+			t.Errorf("Topic transaction log check: %v", err)
 		}
 	})
 	return path
@@ -590,7 +589,7 @@ func newTopicTxRecorder(t testing.TB) *TopicTxRecorder {
 	r := &TopicTxRecorder{}
 	t.Cleanup(func() {
 		if err := CheckTopicTxLimits(r.Records()); err != nil {
-			t.Errorf("Topic transaction record check (SR-17.6): %v", err)
+			t.Errorf("Topic transaction record check: %v", err)
 		}
 	})
 	return r

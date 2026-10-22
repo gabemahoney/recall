@@ -1,7 +1,7 @@
 package slackconn_test
 
-// Scope: auth and rate-limit recovery end to end (SR-4.3 auth, SR-5.2,
-// Epic 19 AC 4), in-process through the testkit Slack harness against
+// Scope: auth and rate-limit recovery end to end, in-process through the
+// testkit Slack harness against
 // the fake Slack Web API, on the test clock:
 //
 //   - a token the fake revokes: the instance's state becomes auth (the

@@ -1,7 +1,7 @@
-# Labeled queries of the name-eval set (SR-10.1). Each query has exactly
+# Labeled queries of the name-eval set. Each query has exactly
 # one label (a poster ID from posters.yaml), one category and a source
-# from provenance.yaml. Queries whose source is "prd-examples" are the
-# PRD-named examples. Grouped by category in the fixed category order.
+# from provenance.yaml. Queries whose source is "project-examples" are the
+# project-authored examples. Grouped by category in the fixed category order.
 queries:
   - id: sa-001
     text: "Jonn"
@@ -157,7 +157,7 @@ queries:
     text: "mycc"
     category: sound-alike
     labels: [work:U0EXAMPLEV071]
-    source: prd-examples
+    source: project-examples
   - id: tr-001
     text: "Jamse"
     category: transposition
@@ -462,12 +462,12 @@ queries:
     text: "Bob"
     category: nickname
     labels: [work:U0EXAMPLEV082]
-    source: prd-examples
+    source: project-examples
   - id: nn-032
     text: "Liz"
     category: nickname
     labels: [work:U0EXAMPLEV029]
-    source: prd-examples
+    source: project-examples
   - id: pn-001
     text: "rob"
     category: partial-name

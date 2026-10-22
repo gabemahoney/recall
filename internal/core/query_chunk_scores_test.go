@@ -1,6 +1,6 @@
 package core_test
 
-// Scope: b.kvm's single-shot envelope count and b.qu7's score merge through
+// Scope: single-shot envelope count and score merge through
 // the public query pipeline. Bare stores give the item and chunk legs
 // independent scores, including negative cosine similarity, and keep a
 // nonmatching constituent as context. No backend or corpus dependency.
@@ -296,7 +296,7 @@ func TestQuery_ChunkLexicalScoreIsMaxAcrossFoldAndDirectLeg(t *testing.T) {
 }
 
 func TestQuery_HybridChunkScoresUseRRFBeforeMax(t *testing.T) {
-	// 60 is the SR-5.1 RRF constant; raw negative L2 and BM25 scores must
+	// 60 is the RRF constant; raw negative L2 and BM25 scores must
 	// never compete with these ~.03 fused item scores.
 	for _, tc := range []struct {
 		name, chunkText string

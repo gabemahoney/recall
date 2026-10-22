@@ -1,7 +1,7 @@
 # Runs recall's untagged test suite and `make fmt-check` in a container.
 #
 # Build context: the root of a self-contained recall checkout (a clone with
-# its own .git and full history; the REQ-0 host-neutrality test scans every
+# its own .git and full history; the host-neutrality test scans every
 # tracked file and commit message). Build with
 #   docker build -f deploy/jobsched/untagged/Dockerfile <checkout>
 # The build needs the network (base image, `go mod download`); the run does

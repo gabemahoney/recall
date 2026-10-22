@@ -1,7 +1,7 @@
 package main
 
-// CLI-surface --half-life-days validation tests (t3.o7w.8b.og.dt,
-// SR-5.3). Drives `recall query` in-process via Execute, asserting:
+// CLI-surface --half-life-days validation tests. Drives `recall query`
+// in-process via Execute, asserting:
 //
 //   - Every invalid numeric class (0, negative, ±Inf, NaN) is rejected
 //     with a non-zero exit whose stderr NAMES the flag AND echoes the
@@ -42,7 +42,7 @@ func runR(t *testing.T, args ...string) (int, string, string) {
 }
 
 // TestQueryFlags_HalfLifeInvalidRejected_R covers every invalid input
-// class SR-5.3 pins as rejected-at-surface. A bogus state-dir path is
+// class the contract pins as rejected-at-surface. A bogus state-dir path is
 // passed so the pre-DB-access invariant is observable: if the CLI ever
 // reached the store, the error would be about the missing state dir
 // rather than the flag, and the assertion here would fail loudly.
@@ -123,7 +123,7 @@ func TestQueryFlags_HalfLifeValidAccepted_R(t *testing.T) {
 	}
 }
 
-// TestQueryFlags_HalfLifeCursorConflict_R pins SR-5.4 exclusivity: a
+// TestQueryFlags_HalfLifeCursorConflict_R pins exclusivity: a
 // fresh --half-life-days alongside --cursor is a fresh-query parameter
 // conflict — the CLI must name BOTH flags so the operator knows which
 // to drop. A valid cursor is minted at test time (same pattern as

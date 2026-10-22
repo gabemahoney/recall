@@ -1,9 +1,9 @@
 package acceptance
 
-// Scope of this file: the E4 hybrid twin of queries_semantic_test.go and
+// Scope of this file: the hybrid twin of queries_semantic_test.go and
 // queries_lexical_test.go. It dynamically enumerates every shipped
 // hybrid entry under testkit/testdata/queries/hybrid/ and runs each
-// through the shared testkit runner (SR-10.4 three-hit-kinds mechanical
+// through the shared testkit runner (three-hit-kinds mechanical
 // gate), then layers on the behavioral assertions the runner's
 // schema cannot express (must-NOT-contain, pre-fusion filter, browse-
 // singleton equivalence for empty-text mode=hybrid).
@@ -19,7 +19,7 @@ package acceptance
 //
 // The suite uses testkit.EmbedderFake + DrainFull only — the unit tier
 // runs with no TEI process and no GPU. All corpus identity is reached
-// through testkit constants + Handle.Item so SR-10.1 lint stays green.
+// through testkit constants + Handle.Item so lint stays green.
 
 import (
 	"context"
@@ -49,8 +49,8 @@ func loadHybridHandle(t *testing.T) *testkit.Handle {
 	})
 }
 
-// TestAcceptance_AllHybridQueriesPass is the E4 release-gate form of
-// the SR-10.4 three-hit-kinds criterion. It runs every shipped entry
+// TestAcceptance_AllHybridQueriesPass is the release-gate form of
+// the three-hit-kinds criterion. It runs every shipped entry
 // under testkit/testdata/queries/hybrid/ as a t.Run subtest so a single
 // failure names the exact entry and its file:line origin without
 // masking the rest. The shipped set includes the load-bearing
@@ -112,7 +112,7 @@ func hybridQueryIDSet(
 	return set, envs
 }
 
-// TestAcceptance_HybridBothLegsAndNegatives is the SR-10.4 both-legs
+// TestAcceptance_HybridBothLegsAndNegatives is the both-legs
 // pin the runner schema cannot express. Pure-semantic top-k for
 // HybridQueryText must NOT contain B (HybridTrioBLexicalOnly activates
 // no concept — semantic dispatch cannot surface it); pure-lexical top-k
@@ -137,7 +137,7 @@ func TestAcceptance_HybridBothLegsAndNegatives(t *testing.T) {
 	idB := h.Item(testkit.HybridTrioBLexicalOnly).ID
 	idC := h.Item(testkit.HybridTrioCBoth).ID
 
-	// Hybrid top-k contains every trio member (positive form of SR-10.4).
+	// Hybrid top-k contains every trio member (positive form).
 	for _, tup := range []struct {
 		label string
 		id    int64
@@ -151,7 +151,7 @@ func TestAcceptance_HybridBothLegsAndNegatives(t *testing.T) {
 	// runner cannot mechanically assert through expected.set).
 	//
 	// Note on the pure-lexical branch: HybridQueryText is a multi-token
-	// query and pure `--mode lexical` retains E2's implicit-AND FTS5
+	// query and pure `--mode lexical` retains the implicit-AND FTS5
 	// semantics (see TestAcceptance_HybridPureLexicalMultiTokenIsAND
 	// below). Under AND, no corpus item carries every token of
 	// HybridQueryText, so `lex` is empty and this assertion holds
@@ -253,7 +253,7 @@ func TestAcceptance_HybridEmptyTextIsBrowse(t *testing.T) {
 	}
 }
 
-// TestAcceptance_HybridPureLexicalMultiTokenIsAND pins the E2 pure-
+// TestAcceptance_HybridPureLexicalMultiTokenIsAND pins the pure-
 // lexical contract that the hybrid-scoped OR fix does NOT touch: a
 // multi-token `--mode lexical` query retains implicit-AND FTS5
 // semantics. Under AND, no corpus item carries every token of
@@ -276,7 +276,7 @@ func TestAcceptance_HybridPureLexicalMultiTokenIsAND(t *testing.T) {
 	}
 }
 
-// TestAcceptance_HybridPreFusionScopeFilter pins SR-5.2's "one pre-
+// TestAcceptance_HybridPreFusionScopeFilter pins the contract’s "one pre-
 // filtered candidate population per query" contract at the fusion
 // layer. A scope filter on ChannelEngInfraEmberwatch constrains BOTH
 // legs before RRF sees any hit; the cross-channel trio member

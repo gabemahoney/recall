@@ -1,4 +1,4 @@
-// Tier-2 LLMBoundaryResolver unit tests (t3.o7w.fq.kn.oh). Pin the
+// Tier-2 LLMBoundaryResolver unit tests. Pin the
 // contract summary in boundary.go:
 //
 //   - Exactly ONE llm.Complete call per Resolve (batched dispatch).
@@ -14,10 +14,8 @@
 //   - Concurrency safety: parallel Resolve calls race-safe (the
 //     Resolver holds only an immutable client).
 //
-// Task 4's fake llm.Client (internal/llm/fake) is not yet in the tree;
-// per the ticket task-lead direction we stub llm.Client in-package
-// with a minimal recording implementation. When the fake lands, the
-// stub can be swapped for it without touching the assertions.
+// These resolver tests use an in-package recording llm.Client stub.
+// It can be replaced by a shared fake without changing the assertions.
 package worker_test
 
 import (

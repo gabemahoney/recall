@@ -1,8 +1,7 @@
 package core
 
 // The value-input accumulator: the one place the facts about a call's
-// value items are computed (SR-5.1, SR-4.5, SR-3.4, SR-7.2, SR-14.1,
-// SR-14.2; Resolution 30). Design: docs/architecture/topics.md.
+// value items are computed. Design: docs/architecture/topics.md.
 //
 // # Why it exists
 //
@@ -10,7 +9,7 @@ package core
 // and positions. The CLI streams positionals, then the content of
 // --values-file or standard input, possibly far past 1 MiB; the MCP handler
 // passes decoded items. Bindings only feed bytes: they never check
-// emptiness, UTF-8, U+0000 or sizes (SR-14.1). Because tier 5 outranks tier
+// emptiness, UTF-8, U+0000 or sizes. Because tier 5 outranks tier
 // 7, an empty or invalid item beyond either per-call limit must still be
 // reported at its position, so the accumulator checks every item whether or
 // not it keeps its bytes.
@@ -27,7 +26,7 @@ package core
 //     more is kept. Both bytes and per-item records stay bounded whatever
 //     the input size or item count;
 //   - the lowest-position tier-5 failure and its rule. Each item is checked
-//     in SR-3.4's order: empty, then not valid UTF-8 (validated correctly
+//     in the order: empty, then not valid UTF-8 (validated correctly
 //     across chunk boundaries), then contains U+0000. One predicate set
 //     serves retained and unretained items.
 //

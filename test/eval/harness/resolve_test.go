@@ -1,7 +1,6 @@
 package harness
 
-// Executor.Args-level tests for the roster-resolution seam extended in
-// t2.ou8.25.de: ResolveChannel / ResolveAuthor now accept a manifest
+// Executor.Args-level tests for the roster-resolution seam: ResolveChannel / ResolveAuthor now accept a manifest
 // entry's ID (verbatim pass-through) in addition to its Key or Name.
 // These are hermetic — no recall binary, no state build, no network —
 // so they exercise ONLY the Args rendering and the resolver closures.
@@ -191,7 +190,7 @@ func TestResolvUnknownAuthorErrors(t *testing.T) {
 	}
 }
 
-// TestResolvNonBrowseEmptyTextErrors — SR-5.3: a non-browse mode with
+// TestResolvNonBrowseEmptyTextErrors — a non-browse mode with
 // no text is rejected by Executor.Args before any resolution happens.
 func TestResolvNonBrowseEmptyTextErrors(t *testing.T) {
 	e, _ := newResolveExecutor(t)

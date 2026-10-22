@@ -1,13 +1,13 @@
 package acceptance
 
-// Pre-dispatch no-row acceptance (SR-9.4, epic t1.d9w.72). Proves that a
+// Pre-dispatch no-row acceptance. Proves that a
 // JSON-RPC frame rejected BEFORE the recorder-bearing dispatch middleware runs
 // writes ZERO invocation_log rows AND does not wedge the server — a subsequent
 // well-formed call still succeeds.
 //
 // # Why raw frames, and why a LOGGING-ON harness
 //
-// The recorder is installed only when logging is on (it rides the SR-7
+// The recorder is installed only when logging is on (it rides the
 // RECALL_QUERY_LOG gate — see cmd/recall/serve.go), so a zero-row assertion
 // against a logging-OFF server is vacuous: the middleware that would write a row
 // is not even present. These cases therefore run against a LOGGING-ON
@@ -19,7 +19,7 @@ package acceptance
 // (missing id, missing params, unknown JSON-RPC method, unmarshalable
 // tools/call params) can only be delivered over the raw JSON-RPC HTTP POST path
 // (mcp_helpers_test.go's rawFramePOST). Each shape is rejected by the transport
-// / JSON-RPC layer before the tool-dispatch middleware runs, so no row is
+// JSON-RPC layer before the tool-dispatch middleware runs, so no row is
 // recorded — the invocation-log capture is scoped to rejected TOOL invocations
 // that reached dispatch, not to protocol-framing faults the SDK server turns
 // away first.
@@ -41,12 +41,12 @@ import (
 // invocationLogCapBogusValue is a value config.ResolveInvocationLogCap rejects:
 // not unset/empty and not a positive decimal integer. Named (not inlined) so the
 // startup-failure test reads clearly and a future change to the accepted set has
-// one edit site. It is not a corpus literal, so the SR-10.1 no-literals lint
+// one edit site. It is not a corpus literal, so the no-literals lint
 // does not apply.
 const invocationLogCapBogusValue = "not-an-int"
 
 // TestInvocationLogPreDispatch_NoRowsAndServerKeepsServing table-drives the four
-// SR-9.4 pre-dispatch frames against ONE logging-on subprocess. Each frame is
+// pre-dispatch frames against ONE logging-on subprocess. Each frame is
 // POSTed raw; after each, the invocation_log carries zero rows (the frame was
 // turned away before the recorder-bearing dispatch middleware) and a well-formed
 // recall_query still succeeds on the same server. A single shared server is
@@ -94,7 +94,7 @@ func TestInvocationLogPreDispatch_NoRowsAndServerKeepsServing(t *testing.T) {
 			// Unknown JSON-RPC method: rejected at the method-routing layer,
 			// which is distinct from an unknown TOOL name (the latter reaches
 			// tools/call dispatch and DOES record a row — that is the dispatch
-			// subtask's case, not this one). The transport turns this away at the
+			// dispatch test's case, not this one). The transport turns this away at the
 			// HTTP layer with a plain-text 400 ("JSON RPC not handled: ...
 			// unsupported"), NOT a JSON-RPC error RESPONSE frame, so no error
 			// object comes back.
@@ -120,7 +120,7 @@ func TestInvocationLogPreDispatch_NoRowsAndServerKeepsServing(t *testing.T) {
 			// The raw POST is expected to be turned away; we assert on the
 			// invocation_log, not on the specific HTTP status, since the exact
 			// rejection framing (400 vs a JSON-RPC error body) is the
-			// transport's business and not what SR-9.4 pins.
+			// transport's business and not what the contract pins.
 			_, body := rawFramePOST(t, mt.MCPURL, tc.frame)
 
 			// For the id-bearing frames the transport answers with a JSON-RPC
@@ -161,7 +161,7 @@ func TestInvocationLogPreDispatch_NoRowsAndServerKeepsServing(t *testing.T) {
 
 // assertServerStillServes issues a well-formed browse recall_query on the live
 // session and fails if it does not return a schema-valid page. This is the
-// liveness half of the SR-9.4 claim: a rejected pre-dispatch frame must not
+// liveness half of the contract: a rejected pre-dispatch frame must not
 // crash the process or wedge the Streamable HTTP session.
 func assertServerStillServes(ctx context.Context, t *testing.T, mt *mcpTest, when string) {
 	t.Helper()
@@ -186,7 +186,7 @@ func assertServerStillServes(ctx context.Context, t *testing.T, mt *mcpTest, whe
 	}
 }
 
-// TestInvocationLogCap_InvalidValueStartupFailure pins the SR-6.1 serve hard-
+// TestInvocationLogCap_InvalidValueStartupFailure pins the serve hard-
 // fail: `recall serve` with config.InvocationLogCapEnvVar set to a non-integer
 // value exits non-zero and its output names the variable. This is the
 // invocation-log counterpart to TestQueryLogOffSwitch_InvalidValueStartupFailure
@@ -199,7 +199,7 @@ func assertServerStillServes(ctx context.Context, t *testing.T, mt *mcpTest, whe
 //
 // Serial: the picked port must stay unbound for the not-accepting check,
 // and in the band fallback the testkit/port_bands.go header describes the
-// kernel can hand it to a parallel test's :0 listener or outgoing
+// kernel can hand it to a parallel test's:0 listener or outgoing
 // connection.
 func TestInvocationLogCap_InvalidValueStartupFailure(t *testing.T) {
 	stateDir := prepareStateDir(t)
@@ -210,7 +210,7 @@ func TestInvocationLogCap_InvalidValueStartupFailure(t *testing.T) {
 	// serveEnv() strips any RECALL_INVOCATION_LOG_CAP on the developer's shell
 	// so the child env is neutral, and we append the bogus value LAST via
 	// extraEnv so os/exec's KEY=VALUE last-wins rule guarantees the subprocess
-	// resolves it (SR-6.1 hard-fail).
+	// resolves it (hard-fail).
 	cmd, buf, mcpPort, _ := startServe(t, ctx, stateDir,
 		config.InvocationLogCapEnvVar+"="+invocationLogCapBogusValue)
 	defer func() {

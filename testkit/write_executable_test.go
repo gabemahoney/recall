@@ -1,6 +1,6 @@
 package testkit
 
-// Tests: the writes of a file a test then runs at once (Bug b.z2x):
+// Tests: the writes of a file a test then runs at once:
 // WriteExecutable, InstallFixture.PlaceOldBinary, which writes with it,
 // and the eval harness's MaterializeWrapper, whose private
 // writeExecutable mirrors it (the eval programs link the harness, so the

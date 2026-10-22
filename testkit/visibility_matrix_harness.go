@@ -1,18 +1,18 @@
 package testkit
 
-// The visibility matrix harness (SR-18.6): a JSONL-only connector
+// The visibility matrix harness: a JSONL-only connector
 // deployment, with no network, served by the real `recall serve` and
 // read through the real CLI and MCP, for the end-to-end visibility
 // matrix in test/acceptance/visibility_matrix_test.go.
 //
 // # Scope
 //
-// This harness covers the message read paths of the matrix (Epic 13):
+// This harness covers the message read paths of the matrix:
 // queries in every mode (browse, lexical, semantic, hybrid, both chunk
 // legs), pagination and cursor replay, annotate by internal and by
 // external ID, poster reads, status, refusal texts, JSONL scripts
 // between queries, stale membership, and restarts after a config file
-// changed. Epic 14 extends it with status rows and membership reads
+// changed. It also covers status rows and membership reads
 // (the poster runners' PosterOpConversations and PosterOpMembers,
 // through Posters, PosterOn and PosterPages, with the expectations of
 // membership_expectations.go); it grows here, additively.
@@ -38,8 +38,7 @@ package testkit
 // ConnectorsServeCycleInterval. Nothing is
 // shared between two deployments, so callers run with t.Parallel().
 //
-// Every child, serve or CLI, gets sanitisedServeEnv plus MatrixDeployment
-// .Env, so no child reads a developer's secrets file, supervisor config
+// Every child, serve or CLI, gets sanitisedServeEnv plus MatrixDeployment.Env, so no child reads a developer's secrets file, supervisor config
 // or state directory. SetEnv adds entries (a down embedder or chunker
 // endpoint, say) while serve is stopped.
 //
@@ -110,7 +109,7 @@ package testkit
 // decode, a wait that times out) fail tb; a refusal is an outcome.
 //
 // The harness's one distinctive literal (the admin variable's name
-// prefix) is registered in the SR-10.1 deny-set
+// prefix) is registered in the deny-set
 // (AllVisibilityMatrixLiterals, see lint_test.go).
 
 import (
@@ -165,7 +164,7 @@ const (
 const matrixCallerVarPrefix = "RECALL_TEST_MATRIX_CALLER_"
 
 // AllVisibilityMatrixLiterals enumerates the harness's distinctive
-// literals for the SR-10.1 deny-set.
+// literals for the deny-set.
 var AllVisibilityMatrixLiterals = []string{matrixCallerVarPrefix}
 
 // MatrixModes are the four query modes, in the order the matrix crosses

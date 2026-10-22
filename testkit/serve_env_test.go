@@ -2,8 +2,8 @@ package testkit
 
 // Tests: the harness subprocess environment's builder, HermeticRecallEnv,
 // and its strips and pins over the base it is given, among them the
-// closed sidecar-endpoint pins (b.gbr, b.mzt, b.u7o); and, over the test
-// process's environment, the config-home and secrets-file pins (SR-18.3)
+// closed sidecar-endpoint pins; and, over the test
+// process's environment, the config-home and secrets-file pins
 // and the default-state-directory pin.
 //
 // sanitisedServeEnv, HermeticRecallEnv over the test process's

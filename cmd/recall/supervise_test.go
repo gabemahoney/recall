@@ -1,7 +1,6 @@
 package main
 
-// CLI wiring of `recall supervise run | stop | restart <child>` (SR-16.2,
-// SR-18.3), driven in-process through Execute.
+// CLI wiring of `recall supervise run | stop | restart <child>`, driven in-process through Execute.
 //
 // Covers the command tree and argument handling: `supervise` in root help
 // with exactly its three actions; the restart child-name and argument
@@ -316,8 +315,7 @@ func TestSupervise_StateDirFlagRefused(t *testing.T) {
 		{"restart embedder", func(d string) []string { return []string{"supervise", "restart", "embedder", "--state-dir", d} }},
 		{"run, empty value", func(string) []string { return []string{"supervise", "run", "--state-dir="} }},
 		// An empty or whitespace-only value gets this refusal too, not the
-		// empty-value refusal every other command gives (statedirflag.go;
-		// b.qsm).
+		// empty-value refusal every other command gives (statedirflag.go).
 		{"run, empty value before", func(string) []string { return []string{"--state-dir", "", "supervise", "run"} }},
 		{"stop, spaces", func(string) []string { return []string{"supervise", "stop", "--state-dir", "   "} }},
 		{"restart serve, tab before", func(string) []string { return []string{"--state-dir", "\t", "supervise", "restart", "serve"} }},

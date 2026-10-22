@@ -1,7 +1,7 @@
 package store
 
 // Batch spacing: 150 ms between Topic batch transactions, across
-// processes, on the store's Clock (SR-8.1, SR-2.3; Resolutions 42 and 62).
+// processes, on the store's Clock.
 //
 // A batch kind (TopicTxKind.IsBatch) changes nothing unless TopicBatchSpacing
 // has passed since the previous batch, in any process, ended; each records its
@@ -25,7 +25,7 @@ import (
 )
 
 // TopicBatchSpacing is the least time between the end of a Topic batch
-// transaction and the start of the next, in any process (SR-8.1).
+// transaction and the start of the next, in any process.
 const TopicBatchSpacing = 150 * time.Millisecond
 
 // sleepFunc waits d, or until ctx is done, and returns ctx's error in

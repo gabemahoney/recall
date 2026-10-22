@@ -1,6 +1,6 @@
 package config_test
 
-// Tests: the supervisor config (SR-3.5, SR-18.5) — its path helper,
+// Tests: the supervisor config — its path helper,
 // defaults, validation classes, refusal line and tracked template.
 //
 // Every config file comes from the testkit builder
@@ -25,7 +25,7 @@ package config_test
 //   - Validation: one row per refused testkit variant, at least one per
 //     class (serve-only and comments-only files lack required keys;
 //     libcuda.so* directly in runtime_lib_dir; model_id starting with /,
-//     . or ~, also after leading whitespace; ...); each gives exactly one fixed-form line naming the
+// or ~, also after leading whitespace; ...); each gives exactly one fixed-form line naming the
 //     file and the class label, never the variant's sentinel; the classes'
 //     documented precedence.
 //   - The chunker's device keys (TestLoadSupervisorConfig_ChunkerDevice):
@@ -38,7 +38,7 @@ package config_test
 //     refusal row), accepted once filled in (a defaults row); documents
 //     every key; holds no user-specific path, device UUID or
 //     secret-shaped key; tells a shared-mode operator to set the
-//     embedder's --max-batch-tokens to 4096 (b.88g).
+//     embedder's --max-batch-tokens to 4096.
 //
 // Not covered here: that a refused config starts no child (the supervisor
 // tests), the respawn loop's backoff on refusal (the loop tests) and the
@@ -63,7 +63,7 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// Documented defaults (SR-3.5), pinned here rather than read back from
+// Documented defaults, pinned here rather than read back from
 // the constants under test.
 const (
 	documentedMCPPort           = 7318
@@ -813,7 +813,7 @@ var documentedTemplateKeys = []string{
 }
 
 // sharedModeBatchTokens is the embedder's --max-batch-tokens for shared
-// mode on a 24 GB device (b.88g): the embedder peaks at about 7 GB at
+// mode on a 24 GB device: the embedder peaks at about 7 GB at
 // 4096 and about 20 GB at 8192, beside the chunker's 6 GB.
 // shared_mode_docs_test.go pins it in the install docs.
 const sharedModeBatchTokens = "4096"
@@ -827,7 +827,7 @@ var maxBatchTokensValue = regexp.MustCompile(`--max-batch-tokens\D{0,16}(\d+)`)
 // every key (live or commented out) in its section, names no
 // secret-shaped key and holds no user-specific path or device UUID. Its
 // chunker section tells a shared-mode operator to set the embedder's
-// --max-batch-tokens to 4096 (b.88g: at 8192 the embedder's peak and the
+// --max-batch-tokens to 4096 (at 8192 the embedder's peak and the
 // chunker overflow a 24 GB device). Loading it, verbatim and filled in, is
 // covered by the refusal and defaults tables.
 func TestSupervisorConfigTemplate_Content(t *testing.T) {

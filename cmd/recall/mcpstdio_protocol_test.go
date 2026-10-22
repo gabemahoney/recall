@@ -1,10 +1,10 @@
 package main
 
-// Tool results per MCP protocol revision (b.tzh), in process. Revision
+// Tool results per MCP protocol revision, in process. Revision
 // 2026-07-28 requires resultType on every result. The go-sdk (v1.8.0)
 // sets it on a tools/call result only inside its own Server.callTool,
 // which the `recall mcp-stdio` bridge's forwarding middleware bypasses,
-// so before b.tzh every tool result the bridge gave a 2026-07-28 client
+// so before every tool result the bridge gave a 2026-07-28 client
 // lacked it, and Claude Code 2.1.291 refused them all. Scope:
 //
 //   - the bridge (runMCPStdio over the pipes swapStdio puts in place of
@@ -26,7 +26,7 @@ package main
 //   - A legacy client initializes, asking 2025-11-25 or 2026-07-28. The
 //     bridge negotiates 2025-11-25 either way, and no result carries
 //     resultType: what a legacy client gets is relayed untouched.
-//   - The bridge's oversized-call refusal (b.f43), with serve down so it
+//   - The bridge's oversized-call refusal, with serve down so it
 //     can be neither serve's answer nor the unavailable error: a
 //     2026-07-28 client gets a valid CallToolResult with resultType
 //     "complete" and the bridge's serverInfo in _meta; both legacy
@@ -413,7 +413,7 @@ func startRecallSurface(t *testing.T) int {
 	return n
 }
 
-// TestMCPStdio_ResultsPerProtocolRevision is the b.tzh regression test:
+// TestMCPStdio_ResultsPerProtocolRevision is the regression test:
 // through the bridge, every tool result a 2026-07-28 client gets is a
 // valid CallToolResult of that revision, resultType "complete" included,
 // and nothing a legacy client gets carries a resultType. Each case is one
@@ -503,8 +503,8 @@ func TestMCPStdio_ResultsPerProtocolRevision(t *testing.T) {
 }
 
 // TestMCPStdio_OversizedCallRefusalPerProtocolRevision pins the labelling
-// of the bridge's oversized-call refusal (b.f43), like every other result
-// (b.tzh). A tools/call whose upstream request would exceed
+// of the bridge's oversized-call refusal, like every other result. A
+// tools/call whose upstream request would exceed
 // mcp.MaxRequestBytes (sizedArgs) is sent through the bridge with serve
 // down, so the mcp.RequestTooLargeText tool error it gets is the bridge's
 // own, neither serve's answer nor the unavailable error, and no dial
@@ -636,7 +636,7 @@ func TestMCPStdio_CompleteResultTypeChangesNothingElse(t *testing.T) {
 		{"text result", &sdk.CallToolResult{Content: text}, specResultComplete},
 		{"tool error", &sdk.CallToolResult{IsError: true, Content: text}, specResultComplete},
 		{"structured result with _meta", &sdk.CallToolResult{
-			Meta:              sdk.Meta{"b.tzh/key": "value"},
+			Meta:              sdk.Meta{"protocol-test/key": "value"},
 			Content:           text,
 			StructuredContent: map[string]any{"items": []any{map[string]any{"id": 7, "text": "x"}}, "has_more": false},
 		}, specResultComplete},

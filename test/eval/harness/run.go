@@ -25,7 +25,7 @@ type QueryResult struct {
 	Plan     Plan   `json:"plan"`
 	// RawInvocation is the verbatim `recall query ...` command string as
 	// the skill authored it (pre-resolution: IDs or names as written)
-	// — SR-9 additive field. Populated for EVERY designated question,
+	// — additive field. Populated for EVERY designated question,
 	// including those grading F on parse-error.
 	// Coexists with the post-resolution Argv below.
 	RawInvocation string   `json:"raw_invocation,omitempty"`
@@ -91,7 +91,7 @@ type Report struct {
 }
 
 // Runner wires the pieces together. The Planner field of the previous
-// per-question loop is replaced by the batch seam (SR-3.2): RunAll
+// per-question loop is replaced by the batch seam: RunAll
 // acquires every plan up front via Batch.Acquire, then the per-query
 // loop only executes and grades the ID-matched outcome.
 type Runner struct {
@@ -110,16 +110,16 @@ type Runner struct {
 	// budget onto EVERY invocation in the run, overriding the eval-planner's
 	// per-query Plan.MaxTotal. 0 means off (matching the Plan.MaxTotal
 	// absent sentinel). It exists so an operator can run the graded depth
-	// sweep the b.wxp evidence gate requires (PRD t1.wxp.7o), which the
+	// sweep, which the
 	// planner-chosen budget makes impossible.
 	//
 	// Semantics are DELIBERATELY mechanical: this forces the delivery budget
-	// (--max-total), NOT a "depth". Pre-b.wxp, budget and depth are the same
+	// (--max-total), NOT a "depth". Currently, budget and depth are the same
 	// knob (retrieval depth is maxTotal+1 envelopes, saturating at math.MaxInt
 	// — see internal/core/pagination_engine.go QueryPage "retrievalLimit :=
 	// maxTotal" and the guarded "retrievalLimit++" after it, and
 	// internal/core/item_legs.go foldItemHits), so forcing the budget is
-	// currently the ONLY way to reach a given depth. Post-b.wxp, once depth
+	// currently the ONLY way to reach a given depth. If depth
 	// and budget are separable, a depth override gets its OWN flag (e.g.
 	// -force-depth); this
 	// field's meaning ("every invocation runs with exactly this --max-total")
@@ -134,7 +134,7 @@ type Runner struct {
 // forcedGradeHead is the fixed number of leading result envelopes the grader
 // consumes when Runner.ForceMaxTotal is active. It is pinned to recall's
 // core.DefaultMaxTotal (internal/core/pagination.go: `const DefaultMaxTotal =
-// 100`, the SR-5.4 default delivery budget) so each deep sweep point is graded
+// 100`, the default delivery budget) so each deep sweep point is graded
 // as the best pre-change emulation of a POST-change run at floor=forced,
 // budget=100: the delivered head over a depth-(forced+1) ranked pool. Deriving
 // it from the exported constant (rather than a literal) makes drift impossible
@@ -157,9 +157,9 @@ type Runner struct {
 const forcedGradeHead = core.DefaultMaxTotal
 
 // RunAll acquires all plans in one batch seam call, then executes and
-// grades each ID-matched outcome. SR-6 per-question failures grade F
+// grades each ID-matched outcome. per-question failures grade F
 // with the seam's distinguishable error string and the run continues.
-// SR-7 whole-batch aborts return an error and no report — the caller
+// whole-batch aborts return an error and no report — the caller
 // surfaces the abort instead of producing a uniform-F report.
 func (r *Runner) RunAll(ctx context.Context, queries []Query, log io.Writer) (*Report, error) {
 	outcomes, err := r.Batch.Acquire(ctx, queries, r.Manifest, r.InputPath, r.OutputPath)
@@ -172,7 +172,7 @@ func (r *Runner) RunAll(ctx context.Context, queries []Query, log io.Writer) (*R
 	// QueryResult.Plan and the rendered Argv reflect what actually ran. First,
 	// though, fail loudly on any planner conflict: if the planner authored a
 	// non-zero Plan.MaxTotal that DIFFERS from the forced value, abort the
-	// WHOLE run (SR-7 style: error, no report) naming every conflicting query
+	// WHOLE run (error, no report) naming every conflicting query
 	// ID and both values. A silent override would make a sweep artifact look
 	// valid while the planner was fighting the forced value, and a per-query F
 	// would pollute rollups differently at each sweep point, making the depth
@@ -261,7 +261,7 @@ func (r *Runner) runOne(ctx context.Context, q Query, outcome BatchOutcome) Quer
 		Expected: q.Expected,
 	}
 	// raw_invocation is recorded whenever the seam preserved one — this
-	// covers OK plans AND parse-error F rows (SR-9).
+	// covers OK plans AND parse-error F rows.
 	res.RawInvocation = outcome.RawInvocation
 	if !outcome.OK {
 		res.Grade, res.Error = "F", outcome.Err
@@ -328,7 +328,7 @@ func plural(n int) string {
 // the permalink lookup, deduped in result order. Per-envelope constituent
 // selection lives in envelopeItemIDs.
 //
-// For chunk envelopes (b.dog): prefer MatchedConstituents when non-empty
+// For chunk envelopes: prefer MatchedConstituents when non-empty
 // so that item_set graders see only the precision-filtered subset of
 // constituents (FTS chunk hits report only token-matching items; KNN
 // chunk hits report all constituents). Singleton envelopes and legacy

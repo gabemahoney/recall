@@ -1,6 +1,6 @@
 package core
 
-// The connector message path (SR-4.2, SR-4.4). Every connector message
+// The connector message path. Every connector message
 // is emitted through IngestSink, whose ingest gate refuses it during
 // an upgrade window before any store read or write. The Emit path
 // (testingester, the eval and perf corpus loaders, testkit) is
@@ -28,7 +28,7 @@ package core
 // A deleted item leaves no trace (no tombstone), so a message whose
 // item was deleted is new again when re-delivered, exactly once.
 //
-// # Rendering (SR-4.2, SR-5.5)
+// # Rendering
 //
 // The text an item stores (and an edit's new text) is the message's
 // SearchText, or its raw Text when SearchText is empty, unless the
@@ -43,7 +43,7 @@ package core
 // (a referenced poster's rename) is never an edit. A step error writes
 // nothing and is returned as is.
 //
-// # Item metadata (SR-4.5)
+// # Item metadata
 //
 // A new connector item's metadata_json holds the source-neutral keys
 // defined in internal/coretype (connector_metadata.go), written once at
@@ -53,7 +53,7 @@ package core
 // omitted. Edits and re-deliveries do not rewrite metadata; the only
 // later metadata change is the late-root re-key below.
 //
-// # Thread keys (SR-4.5)
+// # Thread keys
 //
 // A thread key is a native message ID: the root's, which is unique
 // within the conversation and so within the item's (source, scope),
@@ -135,7 +135,7 @@ const (
 )
 
 // RawTextHash is the hash of a message's raw source text that edits
-// are decided on (SR-4.2): SHA-256, hex-encoded.
+// are decided on: SHA-256, hex-encoded.
 func RawTextHash(rawText string) string {
 	sum := sha256.Sum256([]byte(rawText))
 	return hex.EncodeToString(sum[:])

@@ -1,6 +1,6 @@
 package store_test
 
-// Opt-in b.jes regression: gate-size lexical/hybrid reads, logged core search,
+// Opt-in regression: gate-size lexical/hybrid reads, logged core search,
 // and lexical reads during real Topic re-embedding. Only fake inference runs.
 // The release fixture helpers are release-tagged, so their deterministic
 // text/alias shape is reproduced here. This is a gate predictor, not an RPC
@@ -42,10 +42,10 @@ import (
 func TestTopicLexicalLocalPerf(t *testing.T) {
 	shape := os.Getenv("RECALL_TOPIC_LEXICAL_PERF")
 	if shape == "" {
-		t.Skip("opt-in b.jes timing check: RECALL_TOPIC_LEXICAL_PERF=release-shape or single-topic")
+		t.Skip("opt-in Topic lexical timing check: RECALL_TOPIC_LEXICAL_PERF=release-shape or single-topic")
 	}
 	if shape != "release-shape" && shape != "single-topic" {
-		t.Fatalf("unknown b.jes timing fixture %q", shape)
+		t.Fatalf("unknown Topic lexical timing fixture %q", shape)
 	}
 	const samples = 100
 	const seed = 20261016 // testkit.TopicPerfSeed (release-only)
@@ -114,7 +114,7 @@ func TestTopicLexicalLocalPerf(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Logf("b.jes fixture=%s owners=%d topics/owner=%d values/owner=%d total-values/vectors=%d query=%q seed=%d fake-model=%s depth=%d take=%d", shape, len(owners), topics, values, len(owners)*values, query, seed, probe.ModelID, core.DefaultMaxTotal+1, core.DefaultK+1)
+	t.Logf("Topic lexical fixture=%s owners=%d topics/owner=%d values/owner=%d total-values/vectors=%d query=%q seed=%d fake-model=%s depth=%d take=%d", shape, len(owners), topics, values, len(owners)*values, query, seed, probe.ModelID, core.DefaultMaxTotal+1, core.DefaultK+1)
 	var load *tlxPerfLoad
 	for _, tc := range []struct {
 		name                                 string
@@ -268,7 +268,7 @@ func TestTopicLexicalLocalPerf(t *testing.T) {
 				if err != nil || pending.Done < int(messagesBefore+messages) || pending.Failed != 0 {
 					t.Fatalf("message outcomes=%+v: %v", pending, err)
 				}
-				t.Logf("b.jes concurrent applied=%d messages=%d durable-messages-done=%d worker-write-commits=%d writes-overlapping-reads=%d completed-backlog-gate-batches=%d completed-message-gate-batches=%d", progress, messages, pending.Done, writes, overlaps, batches, messageBatches)
+				t.Logf("Topic lexical concurrent applied=%d messages=%d durable-messages-done=%d worker-write-commits=%d writes-overlapping-reads=%d completed-backlog-gate-batches=%d completed-message-gate-batches=%d", progress, messages, pending.Done, writes, overlaps, batches, messageBatches)
 				if progress <= 0 || messages <= 0 || writes == 0 || overlaps == 0 || batches == 0 || messageBatches == 0 {
 					t.Fatal("measured reads did not overlap committed Topic/message progress and shared-gate admissions")
 				}
@@ -280,7 +280,7 @@ func TestTopicLexicalLocalPerf(t *testing.T) {
 			if tc.hybrid {
 				target = time.Second
 			}
-			t.Logf("b.jes GC operation=%s collections=%d pause=%s allocated=%d mallocs=%d", tc.name, after.NumGC-before.NumGC, time.Duration(after.PauseTotalNs-before.PauseTotalNs), after.TotalAlloc-before.TotalAlloc, after.Mallocs-before.Mallocs)
+			t.Logf("Topic lexical GC operation=%s collections=%d pause=%s allocated=%d mallocs=%d", tc.name, after.NumGC-before.NumGC, time.Duration(after.PauseTotalNs-before.PauseTotalNs), after.TotalAlloc-before.TotalAlloc, after.Mallocs-before.Mallocs)
 			tlxPerfReport(t, tc.name, durations, target, shape == "release-shape")
 		})
 	}
@@ -291,9 +291,9 @@ func tlxPerfReport(t *testing.T, operation string, durations []time.Duration, ta
 	sorted := slices.Clone(durations)
 	slices.Sort(sorted)
 	p95 := sorted[int(math.Ceil(0.95*float64(len(sorted))))-1]
-	t.Logf("b.jes operation=%s samples=%d p50=%s p95=%s max=%s target=%s enforce=%t", operation, len(sorted), sorted[len(sorted)/2-1], p95, sorted[len(sorted)-1], target, enforce)
+	t.Logf("Topic lexical operation=%s samples=%d p50=%s p95=%s max=%s target=%s enforce=%t", operation, len(sorted), sorted[len(sorted)/2-1], p95, sorted[len(sorted)-1], target, enforce)
 	if enforce && p95 > target {
-		t.Errorf("b.jes %s p95=%s exceeds target=%s", operation, p95, target)
+		t.Errorf("Topic lexical %s p95=%s exceeds target=%s", operation, p95, target)
 	}
 }
 

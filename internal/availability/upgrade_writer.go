@@ -1,21 +1,21 @@
 package availability
 
-// Canonical upgrade-state write path (E15 t3.o7w.zn.3b.kc). E14 owns
-// the schema declaration (upgrade_schema.go) and the read accessor
-// (upgrade_reader.go); this file lands the writer implementation the
+// Canonical upgrade-state write path. The schema declaration lives in
+// upgrade_schema.go and the read accessor in upgrade_reader.go;
+// this file holds the writer implementation the
 // upgrade engine calls as the upgrade lifecycle progresses.
 //
 // # Why in the availability package
 //
-// The canonical schema (D3, table/column identifiers, DDL) already
+// The canonical schema (table/column identifiers, DDL) already
 // lives here — putting the writer alongside means the two sides of the
 // contract cannot drift on identifiers. The engine's entry
 // (upgrade.EnterUpgradeMode) calls SetInProgressFor (or, resuming from
 // a saved resume key, SetInProgressAt) to publish the entry row with
-// the upgrade's target, so the SR-8 status endpoint answers with the
-// upgrade reason from the moment the upgrade enters (D7); its re-embed
+// the upgrade's target, so the status endpoint answers with the
+// upgrade reason from the moment the upgrade enters; its re-embed
 // loop calls SetInProgressAt to publish each batch's progress with the
-// resume key (b.7qq); its progress reset calls SetInProgress;
+// resume key; its progress reset calls SetInProgress;
 // cancelling a pending upgrade calls Clear.
 //
 // # Idempotence
@@ -31,8 +31,8 @@ package availability
 //
 // The table is installed idempotently on every write: each method runs
 // EnsureUpgradeStateSchema inside the transaction of its write, which
-// creates the table on first use and adds target_model (b.uei) and the
-// resume key columns (b.7qq) to a table created before they existed.
+// creates the table on first use and adds target_model and the
+// resume key columns to a table created before they existed.
 // Bundling the schema with the writes avoids a separate migration file
 // for a feature whose operational surface is entirely observable via
 // the reader.
@@ -44,8 +44,8 @@ import (
 )
 
 // UpgradeStateSQLWriter implements UpgradeStateWriter over a *sql.DB.
-// The interface it satisfies is declared in upgrade_schema.go so E14's
-// read side and E15's write side cannot drift on method signatures.
+// The interface it satisfies is declared in upgrade_schema.go so
+// the read side and write side cannot drift on method signatures.
 type UpgradeStateSQLWriter struct {
 	db *sql.DB
 }
@@ -64,7 +64,7 @@ func NewUpgradeStateWriter(db *sql.DB) *UpgradeStateSQLWriter {
 // SetInProgressFor installs (or rewrites) the singleton row with
 // InProgress=true, the upgrade's target model ID and the supplied
 // progress counters, in one statement: the target is recorded in the
-// same transaction that sets in_progress (b.uei). targetModelID must be
+// same transaction that sets in_progress. targetModelID must be
 // non-empty — an unrecorded target is what marks a legacy row. The row
 // it writes records no resume key: the columns it does not name are
 // NULL after the REPLACE.
@@ -89,7 +89,7 @@ func (w *UpgradeStateSQLWriter) SetInProgressFor(targetModelID string, done, tot
 
 // SetInProgressAt installs (or rewrites) the singleton row with
 // InProgress=true, the upgrade's target model ID, the supplied progress
-// counters and the resume key, in one statement (b.7qq). The re-embed
+// counters and the resume key, in one statement. The re-embed
 // loop calls it only after the batch the key covers has committed its
 // vectors, so the key never runs ahead of the pass: the pass is done
 // with every entry at or below it. That is not a guarantee that each

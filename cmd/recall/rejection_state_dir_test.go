@@ -1,14 +1,14 @@
 package main
 
 // The choice of the state dir a CLI rejection's invocation-log row is
-// written under (rejectionStateDirFlag, main.go; bug b.gqy), from argv and
+// written under (rejectionStateDirFlag, main.go), from argv and
 // what cobra's parse left of --state-dir (parsedStateDir). When the parse
 // set the flag or ran to the end, its answer stands and argv is not read,
 // so text that only looks like --state-dir (another flag's value, a
 // positional after `--`) never picks the directory. Cobra rejects an
 // unknown command before it parses any flag and stops at a flag error, so
 // then argv is read for the flag the parser never reached. Either way a
-// --state-dir with no usable value (empty or whitespace-only, b.qsm)
+// --state-dir with no usable value (empty or whitespace-only)
 // writes nothing rather than fall back to RECALL_STATE_DIR or the default,
 // or resolve a whitespace-named directory in the working directory.
 //
@@ -42,7 +42,7 @@ func TestRejectionStateDirFlag(t *testing.T) {
 		{"complete_parse_text_after_double_dash", []string{"query", "--", "--state-dir", "/a"}, parsedAbsent, "", true},
 		{"complete_parse_flag_given_empty", []string{"--state-dir=", "query", "--k", "0"}, parsedStateDir{changed: true, complete: true}, "", false},
 		{"set_empty_flag_wins_over_argv_after_flag_error", []string{"query", "--state-dir=", "--nope", "--state-dir=/b"}, parsedStateDir{changed: true}, "", false},
-		// A whitespace-only value is no usable value either (b.qsm): it
+		// A whitespace-only value is no usable value either: it
 		// would resolve to a whitespace-named directory in the cwd.
 		{"complete_parse_flag_given_spaces", []string{"--state-dir", "  ", "query", "--k", "0"}, parsedStateDir{value: "  ", changed: true, complete: true}, "", false},
 		{"set_tab_flag_wins_over_argv_after_flag_error", []string{"query", "--state-dir", "\t", "--nope", "--state-dir=/b"}, parsedStateDir{value: "\t", changed: true}, "", false},

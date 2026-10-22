@@ -1,12 +1,11 @@
 package harness
 
-// Real headless `claude -p` invoker implementing the Epic t1.ou8.1a
+// Real headless `claude -p` invoker implementing the
 // BatchInvoker seam. Runs the repo-local eval-planner skill over the
-// entire batch through the Epic t1.ou8.6v PATH-shadowing wrapper.
+// entire batch through the PATH-shadowing wrapper.
 //
-// Amended permission model (probed on CLI 2.1.187 — binding; see Epic
-// t1.ou8.y2 body's "Amended permission model"), plus the model pin and
-// stream-json guard added by Bug b.s3d (probed on CLI 2.1.280):
+// Amended permission model (probed on CLI 2.1.187 — binding), plus the model pin and
+// stream-json guard (probed on CLI 2.1.280):
 //
 //   claude -p "/eval-planner input=<abs> output=<abs>" \
 //       --permission-mode acceptEdits \
@@ -46,7 +45,7 @@ package harness
 //     protective posture we want.
 //
 //   - We deliberately do NOT grant bare `Read` / `Write`: that would
-//     permit arbitrary-path file I/O against SR-8.1's spirit. In-cwd
+//     permit arbitrary-path file I/O outside the intended workspace scope. In-cwd
 //     Read needs no grant. In-cwd Write is auto-accepted by
 //     acceptEdits. Path-scoped `Write(//abs)` was probed and returns
 //     DENIED on 2.1.187, so path-scoping is not an option.
@@ -90,12 +89,12 @@ package harness
 // error, or that had ANY tool call denied is returned as an error
 // wrapping ErrPlannerDegraded, which the seam surfaces as
 // ErrBatchInvokerFailed. A degraded planner can still write a valid
-// output file (Bug b.s3d: every exploration call was denied, the
+// output file (every exploration call was denied, the
 // planner guessed all 26 designations, and eval-live passed), so the
 // seam's output-missing and zero-designation aborts alone do not catch
 // it.
 //
-// Timeout ownership: the batch seam owns the SR-11.1 deadline via the
+// Timeout ownership: the batch seam owns the deadline via the
 // ctx it hands to Invoke. This invoker MUST NOT add a second timeout
 // layer. It honors ctx cancellation through exec.CommandContext. (Its
 // cmd.WaitDelay only bounds how long Wait drains the captured stdout
@@ -106,8 +105,7 @@ package harness
 // Env: the invoker copies the process env and prefixes PATH with the
 // wrapper dir (via the pathEnv value returned by MaterializeWrapper).
 // It NEVER reads the Anthropic API key / base URL / model env vars.
-// The signed-in Enterprise Claude login is the sole credential path
-// (SR-2.3).
+// The signed-in Enterprise Claude login is the sole credential path.
 
 import (
 	"bytes"
@@ -144,7 +142,7 @@ const plannerPipeDrain = 30 * time.Second
 
 // ClaudeInvoker is the production BatchInvoker: it runs `claude -p` on
 // the repo-local eval-planner skill for the entire batch under the
-// Epic t1.ou8.y2 pinned permission model.
+// pinned permission model.
 //
 // Construct with NewClaudeInvoker. All fields are set at construction;
 // Invoke has no side-configurable state.
@@ -174,7 +172,7 @@ type ClaudeInvoker struct {
 // pathEnv must be the value returned by MaterializeWrapper: wrapper
 // dir first, then the inherited PATH. Empty pathEnv is rejected —
 // without the wrapper on PATH the bare `recall` allow-rule would
-// resolve to the user's real binary, defeating SR-8 isolation.
+// resolve to the user's real binary, defeating isolation.
 func NewClaudeInvoker(pathEnv string) (*ClaudeInvoker, error) {
 	if strings.TrimSpace(pathEnv) == "" {
 		return nil, fmt.Errorf("harness: NewClaudeInvoker: pathEnv is empty (wrapper dir must be first)")
@@ -253,7 +251,7 @@ func (c *ClaudeInvoker) BuildCommand(inputPath, outputPath string) InvokerComman
 	// We deliberately do NOT read or set the Anthropic API key, base
 	// URL, or model env vars. Whatever the outer process env has for
 	// those is passed through unchanged (typically unset on the smoke
-	// host — see Epic body SR-2.3). The model comes from the --model
+	// host). The model comes from the --model
 	// flag above, which the CLI ranks above an inherited model env var.
 	env := make([]string, 0, len(os.Environ())+1)
 	for _, kv := range os.Environ() {
@@ -282,7 +280,7 @@ func (c *ClaudeInvoker) BuildCommand(inputPath, outputPath string) InvokerComman
 // pipes held open past the drain delay counts as a clean exit
 // (pipeDrainOverrun) and goes to the guard. A clean, healthy run with
 // a missing or bad output file is NOT this method's concern — the
-// batch seam classifies that via SR-7 (ErrBatchOutputMissing /
+// batch seam classifies that as (ErrBatchOutputMissing /
 // ErrBatchOutputUnparseable / ErrBatchZeroDesignations). See file
 // header on exit 0 semantics.
 func (c *ClaudeInvoker) Invoke(ctx context.Context, inputPath, outputPath string) error {
@@ -290,7 +288,7 @@ func (c *ClaudeInvoker) Invoke(ctx context.Context, inputPath, outputPath string
 
 	// exec.CommandContext honors ctx cancellation (kill on Done). We
 	// deliberately do NOT wrap ctx in a second WithTimeout here — the
-	// SR-11.1 deadline is applied by the batch seam.
+	// deadline is applied by the batch seam.
 	cmd := exec.CommandContext(ctx, spec.Argv[0], spec.Argv[1:]...)
 	cmd.Dir = spec.Dir
 	cmd.Env = spec.Env

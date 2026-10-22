@@ -1,9 +1,8 @@
 package core_test
 
-// Tests: SR-1.6 / SR-6 no-remove structural guarantees
-// (t3.o7w.hu.sg.9n, deliverable 2).
+// Tests: no-remove structural guarantees.
 //
-// The PRD forbids ANY runtime operation that removes an annotation
+// The contract forbids ANY runtime operation that removes an annotation
 // except the item-delete cascade. Runtime enforcement is easy to erode
 // silently — a "Delete tag" convenience export added later would pass
 // existing tests. This file locks the surface down structurally:
@@ -20,15 +19,15 @@ package core_test
 //      go/ast walk of the cmd/recall production sources. Any flag
 //      whose name matches remove/delete/untag/clear/detach/unset
 //      patterns fails the test. This covers cmd/recall's `query`
-//      today; when Task B lands the CLI annotate subcommand, its
-//      flag registrations are picked up automatically because the
-//      walk enumerates every flag literal in the package.
+//      and annotate commands; their flag registrations are picked up
+//      automatically because the walk enumerates every flag literal in
+//      the package.
 //
 //   3) The real production write path's cascade is re-checked
 //      end-to-end: annotate via core.Annotate, delete the item with
-//      a raw store-layer DELETE (item-delete propagation lives in
-//      E11 and is intentionally synthetic here), then assert the
-//      annotation rows are gone. E1's schema-level cascade test
+//      a raw store-layer DELETE (item-delete propagation is separate
+//      and is intentionally synthetic here), then assert the
+//      annotation rows are gone. The schema-level cascade test
 //      covers raw-insert plumbing; this one covers the same
 //      cascade over the production annotate write path.
 //
@@ -53,7 +52,7 @@ import (
 )
 
 // forbiddenAnnotateVerbRe matches an exported identifier or flag name
-// that would encode "remove-annotation-ness" — the vocabulary the PRD
+// that would encode "remove-annotation-ness" — the vocabulary the contract
 // bars from the annotate surface. Anchored to word boundaries via
 // case-insensitive substring matching (Go identifiers and CLI flag
 // names never contain spaces, so a plain contains-check suffices).
@@ -69,7 +68,7 @@ var forbiddenAnnotateVerbRe = regexp.MustCompile(
 // Symbols that happen to contain these substrings but are unrelated to
 // annotate (e.g. a future BatchTag on query, an EntryPoint helper)
 // would earn an allow-list entry. Enumerating rather than deny-listing
-// keeps the SR-1.6 promise on the offense side.
+// keeps the no-remove promise on the offense side.
 var annotateNameNamespaceRe = regexp.MustCompile(
 	`Annot|Tag|Entry|ItemRef`,
 )
@@ -79,16 +78,16 @@ var annotateNameNamespaceRe = regexp.MustCompile(
 // that lives in the annotate namespace requires an addition here; a
 // future maintainer who tries to add a remove-flavored export must
 // deliberately whitelist it (and thereby confront this file's header
-// comment reminding them SR-1.6 bans deletion).
+// comment reminding them the contract bans deletion).
 var allowedAnnotateExports = map[string]bool{
 	// Operation entry points.
 	"Annotate":         true,
 	"AnnotateStateDir": true,
 
-	// Variadic option seam for the SR-8 ingest-refusal gate (E15 D4).
+	// Variadic option seam for the ingest-refusal gate.
 	// Additive: the option installs a pre-store refusal check; it does
 	// not introduce a remove / mutate flavor. Callers that omit the
-	// option retain the exact pre-E15 behaviour.
+	// option retain the exact pre-gate behaviour.
 	"AnnotateOption":         true,
 	"WithIngestAvailability": true,
 
@@ -116,7 +115,7 @@ var allowedAnnotateExports = map[string]bool{
 	"ErrInvalidItemRef":             true,
 
 	// Not annotate: a read-only poster name-history value type
-	// (PosterRecord.Names, SR-8.2). It matches only the "Entry"
+	// (PosterRecord.Names). It matches only the "Entry"
 	// substring and carries no remove / mutate operation.
 	"PosterNameEntry": true,
 }
@@ -199,22 +198,22 @@ func TestAnnotate_NoRemoveExports(t *testing.T) {
 				// as the method name is not a forbidden verb.
 				if forbiddenAnnotateVerbRe.MatchString(short) {
 					offenders = append(offenders,
-						name+" (method name matches forbidden verb — SR-1.6 bans remove-flavored annotate ops)")
+						name+" (method name matches forbidden verb — the contract bans remove-flavored annotate ops)")
 				}
 				continue
 			}
 		}
 		if !allowedAnnotateExports[name] {
 			offenders = append(offenders,
-				name+" (not in allowedAnnotateExports — SR-1.6/SR-6 forbid new remove/mutate-flavored annotate exports; add a whitelist entry deliberately if this is a genuinely additive surface)")
+				name+" (not in allowedAnnotateExports — the contract forbids new remove/mutate-flavored annotate exports; add a whitelist entry deliberately if this is a genuinely additive surface)")
 		}
 		if forbiddenAnnotateVerbRe.MatchString(short) {
 			offenders = append(offenders,
-				name+" (identifier matches forbidden-verb pattern — SR-1.6 bans remove-flavored annotate ops)")
+				name+" (identifier matches forbidden-verb pattern — the contract bans remove-flavored annotate ops)")
 		}
 	}
 	if len(offenders) > 0 {
-		t.Errorf("internal/core exports violate SR-1.6/SR-6 no-remove rule:\n  %s",
+		t.Errorf("internal/core exports violate no-remove rule:\n  %s",
 			strings.Join(offenders, "\n  "))
 	}
 
@@ -264,9 +263,7 @@ func receiverTypeName(d *ast.FuncDecl) string {
 // if any matches the forbidden-verb pattern.
 //
 // Working over the source of the entire cmd/recall package makes this
-// check active TODAY (against `query`'s flags) and automatically covers
-// the future annotate subcommand Task B lands, without a second wiring
-// hook.
+// check cover both query and annotate flags without a second wiring hook.
 func TestAnnotate_NoRemoveCLIFlags(t *testing.T) {
 	pkg, err := build.Default.Import(
 		"github.com/gabemahoney/recall/cmd/recall", "", 0,
@@ -344,7 +341,7 @@ func TestAnnotate_NoRemoveCLIFlags(t *testing.T) {
 	for _, n := range flagNames {
 		if forbiddenAnnotateVerbRe.MatchString(n) {
 			offenders = append(offenders,
-				n+" (SR-1.6/SR-6 bar remove/delete/untag/clear/detach/unset flag surfaces on any recall command, including the future annotate subcommand)")
+				n+" (the contract bars remove/delete/untag/clear/detach/unset flag surfaces on any recall command, including the future annotate subcommand)")
 		}
 	}
 	if len(offenders) > 0 {
@@ -399,10 +396,10 @@ func unquote(lit string) (string, error) {
 }
 
 // TestAnnotate_CascadeOnItemDeleteViaProductionWritePath re-checks the
-// SR-1.6 "annotations survive nothing but item-delete cascade" contract
+// "annotations survive nothing but item-delete cascade" contract
 // against the actual production write path: attach via core.Annotate,
 // delete the item at the store layer with a raw DELETE (item-delete
-// propagation is E11's scope — the delete is deliberately synthetic
+// propagation is separate — the delete is deliberately synthetic
 // here), then verify the annotation rows are gone and other items'
 // annotation sets remain intact.
 func TestAnnotate_CascadeOnItemDeleteViaProductionWritePath(t *testing.T) {
@@ -441,9 +438,9 @@ func TestAnnotate_CascadeOnItemDeleteViaProductionWritePath(t *testing.T) {
 		t.Fatalf("precondition: keep item annotation count = %d, want 1", got)
 	}
 
-	// Delete the item at the store layer. This synthesises E11's
-	// item-delete propagation — the annotate task line does NOT own
-	// item deletion, but the cascade guarantee lives on the schema and
+	// Delete the item at the store layer. This synthesises item-delete
+	// propagation, which is separate from annotation. The cascade
+	// guarantee lives on the schema and
 	// must hold whenever the item row is removed.
 	if _, err := db.ExecContext(ctx, `DELETE FROM items WHERE id = ?`, drop.ID); err != nil {
 		t.Fatalf("synthetic item delete: %v", err)

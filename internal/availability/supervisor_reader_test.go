@@ -1,6 +1,6 @@
 package availability_test
 
-// Tests: the supervisor block reader (SR-16.2, SR-16.4) and its seam
+// Tests: the supervisor block reader and its seam
 // into Probes.Status.
 //
 // Coverage:

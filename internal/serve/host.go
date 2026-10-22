@@ -1,8 +1,7 @@
 package serve
 
 // Host coordinator: the surface-agnostic lifecycle owner for a set
-// of registered Server implementations (SR-7.2, E10 Task 1 subtask
-// g5). Host does three things:
+// of registered Server implementations. Host does three things:
 //
 //  1. Startup: launch every registered server concurrently, wait
 //     until every one closes its readiness channel. If any server's
@@ -12,7 +11,7 @@ package serve
 //     or any server exits early. A steady-state exit is treated as
 //     a fatal error for the whole host — one surface disappearing
 //     violates the "all registered surfaces up together or none"
-//     property (SR-7.2), so we stop the peers and return the
+//     property, so we stop the peers and return the
 //     causal error.
 //  3. Shutdown: fan Shutdown out to every server in parallel with a
 //     bounded per-server timeout, wait for all Start goroutines to
@@ -180,7 +179,7 @@ func (h *Host) Run(ctx context.Context) error {
 	// Phase 2: all ready. Block until ctx cancelled or any server
 	// exits. A steady-state exit is treated as a fatal for the
 	// whole host — one surface disappearing violates the "up
-	// together" property SR-7.2 promises.
+	// together" property.
 	var runErr error
 	received := 0
 	select {

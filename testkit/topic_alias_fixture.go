@@ -1,10 +1,10 @@
 package testkit
 
-// Fixtures for the Topic alias add and alias remove (Epic 4, Task t2.f43.fz.tt):
+// Fixtures for the Topic alias add and alias remove:
 // alias keys and their search words, request builders, the embedding-bound
 // scenario, the read helpers that observe a Topic's key version, key rows and
 // key document, and the character alphabet of the streaming validator's
-// fuzz-style table. Test files hold no literal (SR-17.6), so every key, size
+// fuzz-style table. Test files hold no literal, so every key, size
 // and figure they use comes from here or from core's and the store's
 // constants.
 
@@ -45,11 +45,11 @@ const (
 )
 
 // TopicAliasResultKeys are the alias add and alias remove results' keys in
-// SR-5.2's order: the whole object, nothing else.
+// the order: the whole object, nothing else.
 var TopicAliasResultKeys = []string{"outcomes"}
 
 // TopicAliasPaddedAddress surrounds a caller-provided alias with non-ASCII
-// White_Space, for AM-2 addressing through every key-taking operation.
+// White_Space, for addressing through every key-taking operation.
 func TopicAliasPaddedAddress(alias string) string {
 	return "\u00a0\u2003" + alias + "\u2003\u00a0"
 }
@@ -128,7 +128,7 @@ func TopicAliasKeysOfSize(count, size int) []string {
 	return out
 }
 
-// The sizes of the alias-bound scenario (CE-17): the Topic holds
+// The sizes of the alias-bound scenario: the Topic holds
 // topicAliasBoundKeys keys of topicAliasBoundKeySize bytes each, and the other
 // Topic's long key is topicAliasConflictSize bytes.
 const (
@@ -137,7 +137,7 @@ const (
 	topicAliasConflictSize = 200
 )
 
-// TopicAliasBound is the alias add's embedding-bound scenario (SR-4.4, CE-17),
+// TopicAliasBound is the alias add's embedding-bound scenario,
 // under the default caps: the Topic Key holds Keys (Key first, then Aliases;
 // KeySize bytes with the separators) and one value of ValueSize bytes (the
 // default value cap, its largest), so the alias FitAlias brings the size (the
@@ -180,14 +180,14 @@ func TopicAliasBoundScenario() TopicAliasBound {
 	}
 }
 
-// The full key set's sizes (SR-8.1): the one-byte keys one distinct folded
+// The full key set's sizes: the one-byte keys one distinct folded
 // form each, then two-byte keys.
 const (
 	topicAliasFullOneByte = 68
 	topicAliasFullTwoByte = 2600
 )
 
-// TopicAliasFullSet is the 2,668-key Topic (SR-8.1, CE-17's bound at its
+// TopicAliasFullSet is the 2,668-key Topic (bound at its
 // edge): Display (one byte) and Aliases (the other 2,667), distinct by folded
 // form, every one a valid key, 68 of one byte and 2,600 of two, with Value, a
 // one-byte value. Batches cut Aliases into calls of at most
@@ -278,7 +278,7 @@ func TopicAliasCallLimitCases() TopicAliasCallLimit {
 	}
 }
 
-// TopicAliasPair is one alias pair of CE-23: an alias add that two refusals
+// TopicAliasPair is one alias pair of : an alias add that two refusals
 // could report, the config it runs under, and the one error the tiers' order
 // says it gets. It runs against the bound scenario's Topic, in an owner that
 // also has a Topic keyed TopicAliasWombat (the other Topic) holding
@@ -321,23 +321,23 @@ func TopicAliasPairs() []TopicAliasPair {
 // fixture below; both threshold counts derive from the store's constant.
 const (
 	// TopicAliasAtThreshold is the most distinct folded aliases a single-transaction
-	// alias add takes (SR-8.2).
+	// alias add takes.
 	TopicAliasAtThreshold = store.TopicInlineAliasKeys
 	// TopicAliasOverThreshold is the least distinct folded aliases that make an
-	// alias add staged (SR-8.2).
+	// alias add staged.
 	TopicAliasOverThreshold = store.TopicInlineAliasKeys + 1
 )
 
 // TopicAliasRouteKeySize is the size in bytes of the fresh aliases of a route's
 // call (TopicAliasRouteItems), and TopicAliasRouteBigKeySize of the larger ones
-// that bring the call over the embedding bound (SR-4.4).
+// that bring the call over the embedding bound.
 const (
 	TopicAliasRouteKeySize    = 4
 	TopicAliasRouteBigKeySize = 8
 )
 
 // TopicAliasRouteItems returns the items of an alias add of ownKey's Topic that
-// names exactly distinct distinct folded keys (SR-8.2), whatever route it takes
+// names exactly distinct distinct folded keys, whatever route it takes
 // to the store: ownKey in upper case first (a key of the Topic already), then
 // distinct-1 fresh aliases of size bytes, then two repeats of fresh ones, one
 // of them in upper case (more items than distinct keys, all folding to ones
@@ -354,7 +354,7 @@ func TopicAliasRouteItems(ownKey string, distinct, size int) []string {
 func TopicAliasRouteOutcomes(distinct int) []string { return TopicSetOutcomes(distinct + 2) }
 
 // TopicAliasRepeated is an alias list of more items than the single-transaction
-// threshold whose distinct folded forms stay within it (SR-8.2): Distinct
+// threshold whose distinct folded forms stay within it: Distinct
 // distinct keys (TopicAliasAtThreshold), then repeats of them by exact copy and
 // by upper-case spelling, so Items has more than Distinct entries. This is a
 // store-threshold fixture; its unsplit public call exceeds the item bound.
@@ -372,7 +372,7 @@ func TopicAliasRepeatedItems() TopicAliasRepeated {
 	return TopicAliasRepeated{Items: items, Distinct: len(keys)}
 }
 
-// TopicAliasRefusal is an alias add that the checks refuse (SR-7), built to
+// TopicAliasRefusal is an alias add that the checks refuse, built to
 // compare permitted inline and read-bound staged routes: the same call at
 // each permitted distinct count gets the same error. Oversized public lists
 // receive the earlier count-limit error instead.
@@ -393,7 +393,7 @@ const (
 	topicAliasRefusalAt3 = 30
 )
 
-// TopicAliasRefusals returns the error-order cases (SR-7's tiers: the key cap
+// TopicAliasRefusals returns the error-order cases (the tiers: the key cap
 // by lowest position, then the bound, tier 8's conflict, tier 9's storage cap)
 // for a call of distinct distinct keys against ownKey's Topic, which holds the
 // alias fixture's value and no other key, in an owner whose other Topic is
@@ -435,7 +435,7 @@ func TopicAliasRefusals(ownKey string, distinct int) []TopicAliasRefusal {
 	}
 }
 
-// The read-bound scenario's sizes (SR-8.2, SR-17.4): dead values of two lengths,
+// The read-bound scenario's sizes: dead values of two lengths,
 // both above the live value's, so the largest-live-value walk crosses a length
 // boundary, resuming in the middle of one length and then entering the next.
 const (
@@ -443,7 +443,7 @@ const (
 	topicAliasDeadMid   = 32
 )
 
-// TopicAliasReadBound is the read-bound scenario's Topic (SR-8.2, Resolution 61):
+// TopicAliasReadBound is the read-bound scenario's Topic:
 // one live value, Live, below DeadLarge and DeadMid, each a list of removed
 // values, together more than store.TopicValueReadBound of them, so the largest
 // live value cannot be found within one transaction's reads. A permitted

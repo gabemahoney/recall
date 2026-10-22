@@ -1,7 +1,7 @@
 package store
 
 // Store-level contract of the author-set restriction, ListFilter.Authors
-// (SR-9.1; Epic 17 t2.4oh.j7.2d, the poster filter's resolved poster set).
+// (the poster filter's resolved poster set).
 //
 // Scope: the restriction as applied by every store primitive that reads
 // through the shared item predicates (itemPredicates): ListItems,
@@ -16,7 +16,7 @@ package store
 //   - a non-nil EMPTY set admits nothing from every primitive, without
 //     error (never "unrestricted");
 //   - an authorless item never matches a non-nil set, even one holding "";
-//   - the set ANDs with Author, Source, Scope and the Epic 8 conversation
+//   - the set ANDs with Author, Source, Scope and the conversation
 //     restriction; a non-overlapping combination is empty;
 //   - the set narrows the population before ORDER BY and LIMIT;
 //   - a set larger than SQLite's default bind-variable limit works (it
@@ -94,7 +94,7 @@ type asFixture struct {
 // would return nothing.
 func seedAuthorSetStore(t *testing.T) *asFixture {
 	t.Helper()
-	s := openStoreB(t)
+	s := openSchemaStore(t)
 	ctx := context.Background()
 	if err := s.SetActiveModelID(ctx, asModel); err != nil {
 		t.Fatalf("SetActiveModelID: %v", err)
@@ -243,7 +243,7 @@ func TestAuthorSet_PrimitivesHonourSet(t *testing.T) {
 			[]string{"p3-a2"}, []string{"c4"}},
 		{"set and non-overlapping source is empty", ListFilter{Source: asSourceB, Authors: []string{asPoster1}}, nil, nil},
 
-		// ANDs with the Epic 8 conversation restriction. A restricted
+		// ANDs with the conversation restriction. A restricted
 		// count is otherwise answered from item_conversation_counts,
 		// which has no author column: these cases fail if that fast path
 		// answers an author-set count.

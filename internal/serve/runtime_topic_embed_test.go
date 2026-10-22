@@ -1,6 +1,6 @@
 package serve_test
 
-// SR-10.1, SR-13.4 and Decision 19: Runtime owns Topic embedding, starts
+// Runtime owns Topic embedding, starts
 // after reconciliation on its resolved embedder and gate, and joins on Close.
 
 import (

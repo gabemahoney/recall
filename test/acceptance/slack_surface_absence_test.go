@@ -1,12 +1,11 @@
 package acceptance
 
-// Surface-absence acceptance for slack backfill (E1 subtask
-// t3.o7w.ve.cf.y4) and the forget command.
+// Surface-absence acceptance for slack backfill and the forget command.
 //
-// # What the ticket pins
+// # What the contract pins
 //
 // The cold-start hook in internal/serve was the ONLY runtime entry
-// point through which backfill could fire; b.u26 removed it, the
+// point through which backfill could fire; removing it removed the
 // legacy backfill and the `ingest slack forget` command. There must
 // NOT be:
 //
@@ -16,10 +15,10 @@ package acceptance
 //
 // # Why this file is structured for extension
 //
-// A sibling task (t3.o7w.ve.7z.4n / "forget command") will land a
+// The forget-command removal shares the
 // second no-runtime-surface invariant identical in shape: no `forget`
 // command / tool / route either. Every check here therefore drives off
-// bannedSurfaceSubstrings, a package-level slice that the forget task
+// bannedSurfaceSubstrings, a package-level slice that a future removal
 // can extend by appending a single entry — no new test function, no
 // new subprocess spin-up. The subprocess launch is amortised across
 // every substring via t.Run subtests inside one Test* per surface.
@@ -38,7 +37,7 @@ package acceptance
 //     socket, then substring-check each tool's Name and Description.
 //     The description is checked so a future tool named "recall_ingest"
 //     with a description mentioning backfill would still trip the
-//     pin — the ticket bans EXPOSING backfill as a runtime operation,
+//     pin — the contract bans EXPOSING backfill as a runtime operation,
 //     not merely naming it.
 //
 // # Sharing subprocesses across subtests
@@ -64,13 +63,13 @@ import (
 
 // bannedSurfaceSubstrings is the source-of-truth list of substrings
 // forbidden on the RUNTIME surface — the resident `recall serve`'s
-// MCP tool manifest. Both "backfill" (E1 cold-start, now removed) and
-// "forget" (E12 operator prune, now removed) share this pin.
+// MCP tool manifest. Both "backfill" (cold-start, now removed) and
+// "forget" (operator prune, now removed) share this pin.
 //
 // # Why the CLI has its own list
 //
-// Until b.u26 the forget command existed on the CLI, as `recall ingest
-// slack forget <channel-id>`, so the CLI list carved "forget" out. b.u26
+// Previously the forget command existed on the CLI, as `recall ingest
+// slack forget <channel-id>`, so the CLI list carved "forget" out.
 // removed it with the legacy Slack tail and its slackdump backfill, so
 // the CLI list bans both substrings again: no CLI subcommand named
 // `backfill` or `forget` at any depth. The list stays separate so a

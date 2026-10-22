@@ -1,9 +1,9 @@
 package core_test
 
-// Regression coverage for b.x4h: the two DIRECT chunk retrieval legs in
+// Regression coverage for the two DIRECT chunk retrieval legs in
 // query_chunk.go, the chunk FTS leg (appendChunkLexicalHits) and the
-// chunk KNN leg (appendChunkSemanticHits), must apply the SR-5.2
-// admission rule (chunkify.go "# Admission (SR-5.2)") for every active
+// chunk KNN leg (appendChunkSemanticHits), must apply the
+// admission rule (chunkify.go "# Admission") for every active
 // filter dimension, not only the chunk-level source/scope/time-span SQL
 // pre-filter:
 //
@@ -32,7 +32,7 @@ package core_test
 // stores of hand-written chunks. The admission matrix uses one chunk
 // {A, B, C} plus two singletons. No fixture uses the testkit corpus.
 //
-// # The poster dimension (SR-9.1)
+// # The poster dimension
 //
 // Every item's author is a poster ID, and each store also holds poster
 // records written through the store API (accrued names only), so a
@@ -308,7 +308,7 @@ func lettersCA(cs []coretype.Constituent, names map[int64]string) string {
 	return b.String()
 }
 
-// TestChunkAdmission_DirectLegsHonorAuthorAndFilter pins SR-5.2 chunk
+// TestChunkAdmission_DirectLegsHonorAuthorAndFilter pins chunk
 // admission on both direct chunk legs in lexical, semantic and hybrid
 // modes, for --author, --poster (by poster ID, by one poster's name and by
 // a name two posters share), --filter (bare key and key=value,
@@ -351,7 +351,7 @@ func TestChunkAdmission_DirectLegsHonorAuthorAndFilter(t *testing.T) {
 		{"window overlaps the chunk span but holds no constituent", core.FilterSpec{After: aTS.Add(time.Minute), Before: aTS.Add(2 * time.Minute)}, "", "", ""},
 		{"after later than before inside the chunk span", core.FilterSpec{After: cTS, Before: aTS}, "", "", ""},
 
-		// --poster (SR-9.1). Non-selected constituents stay as context
+		// --poster. Non-selected constituents stay as context
 		// (the Constituents check below), and MatchedConstituents is only
 		// the selected posters' constituents.
 		{"poster name on a token-matching constituent", core.FilterSpec{Poster: strPtrCA(nameBOnlyCA)}, "B", "B", "B"},

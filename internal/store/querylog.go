@@ -1,6 +1,6 @@
 package store
 
-// Query-log write API (SR-1.1, SR-3.3, SR-3.5). Migration 005 lays down
+// Query-log write API. Migration 005 lays down
 // query_log (one row per executed query or fresh-query refusal) and
 // query_results (one row per delivered envelope). This file is the sole
 // production write path for these tables. QueryPage writes message rows,
@@ -13,22 +13,22 @@ package store
 // # Caller-supplied time and counts
 //
 // Unlike annotations.go, this API does NOT stamp time.Now(): the
-// timestamp is caller-supplied (PM ruling). QueryPage owns time
+// timestamp is caller-supplied. QueryPage owns time
 // semantics, and injecting the timestamp keeps store tests deterministic
 // without an injectable clock. Likewise result_count and has_more are
 // caller-supplied ABSOLUTE values and ranks are caller-supplied — the
 // store performs no offset arithmetic and never increments a count.
 //
-// # Atomicity (SR-3.5)
+// # Atomicity
 //
 // Each write runs in ONE transaction via BeginTx with a deferred
 // rollback. A failure before commit leaves neither the query_log row nor
 // any query_results rows on disk — no half-written record is possible.
-// Both message operations tolerate zero result rows (a refusal carries none
-// per SR-3.2). A Topic write instead pairs its log row with its companion
+// Both message operations tolerate zero result rows (a refusal carries none).
+// A Topic write instead pairs its log row with its companion
 // row, and a failure before commit leaves neither row on disk.
 //
-// # Failure isolation (SR-3.4)
+// # Failure isolation
 //
 // UNIQUE violations on request_id and any other driver error surface as
 // wrapped errors; nothing is swallowed. Deciding whether a logging
@@ -41,13 +41,13 @@ import (
 	"fmt"
 )
 
-// QueryLogRecord is one query_log row (SR-1.1): the full column set for a
+// QueryLogRecord is one query_log row: the full column set for a
 // fresh query or a fresh-query refusal. Nullable columns use sql.Null*
 // wrappers (following items.go): an unset Intent/RefusalReason round-trips
 // as SQL NULL. Timestamp is caller-supplied unix seconds (the store never
 // calls time.Now()); ResultCount and HasMore are absolute values.
 type QueryLogRecord struct {
-	RequestID     string         // canonical UUIDv4 (SR-2.1); UNIQUE
+	RequestID     string         // canonical UUIDv4; UNIQUE
 	Timestamp     int64          // caller-supplied unix seconds
 	Surface       string         // cli | rest | mcp | direct
 	Text          string         // raw query text
@@ -63,7 +63,7 @@ type QueryLogRecord struct {
 	HasMore       bool           // more pages available
 }
 
-// QueryResultRow is one query_results row (SR-1.1): a delivered envelope
+// QueryResultRow is one query_results row: a delivered envelope
 // attributed to its query_log row. Rank is caller-supplied delivery
 // order (the store computes no offsets); ItemID is the envelope's
 // smallest constituent item id; Score is the final delivered score.
@@ -74,9 +74,9 @@ type QueryResultRow struct {
 }
 
 // InsertQueryLog writes one query_log row plus all its query_results rows
-// in a single transaction (SR-3.5): any error before commit leaves
+// in a single transaction: any error before commit leaves
 // neither the log row nor any result rows on disk. A caller may pass zero
-// result rows — a fresh-query refusal carries none (SR-3.2).
+// result rows — a fresh-query refusal carries none.
 //
 // The record's Timestamp, ResultCount, HasMore and each row's Rank are
 // used verbatim; the store performs no time or offset arithmetic.
@@ -84,7 +84,7 @@ type QueryResultRow struct {
 // A UNIQUE violation on request_id and any other driver error surface as
 // wrapped errors ("store.InsertQueryLog: step: %w") — nothing is
 // swallowed, so the caller decides whether a logging failure aborts the
-// surrounding query (SR-3.4).
+// surrounding query.
 func (s *Store) InsertQueryLog(ctx context.Context, rec QueryLogRecord, results []QueryResultRow) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -123,13 +123,13 @@ func (s *Store) InsertQueryLog(ctx context.Context, rec QueryLogRecord, results 
 
 // AppendQueryResults appends continuation-page result rows under an
 // existing query_log row (located by request_id) and updates that row's
-// result_count and has_more, all in one transaction (SR-3.3).
+// result_count and has_more, all in one transaction.
 //
 // # Not-found vs I/O
 //
 // If no query_log row has the given request_id, the operation returns
 // store.ErrNotFound (errors.Is-matchable) and writes nothing — the core
-// caller skips silently on not-found (SR-1.2/SR-3.4). Every other failure
+// caller skips silently on not-found. Every other failure
 // (I/O, driver, constraint) returns a wrapped error
 // ("store.AppendQueryResults: step: %w") that does NOT match the
 // not-found sentinel, so the two cases are distinguishable.
@@ -137,7 +137,7 @@ func (s *Store) InsertQueryLog(ctx context.Context, rec QueryLogRecord, results 
 // # Absolute update semantics
 //
 // resultCount and hasMore are set to the caller-supplied ABSOLUTE values,
-// not incremented (SR-3.3), so replaying a cursor cannot inflate them.
+// not incremented, so replaying a cursor cannot inflate them.
 // Each row's Rank is used verbatim (no offset computation). latency_ms is
 // never touched — it belongs to the originating fresh query. A caller may
 // pass zero result rows; the count/has_more update still applies.
@@ -167,7 +167,7 @@ func (s *Store) AppendQueryResults(ctx context.Context, requestID string, result
 		return err
 	}
 
-	// Absolute set (SR-3.3): result_count/has_more replace, never
+	// Absolute set: result_count/has_more replace, never
 	// accumulate. latency_ms is intentionally left untouched.
 	if _, err := tx.ExecContext(ctx,
 		`UPDATE query_log SET result_count = ?, has_more = ? WHERE id = ?`,

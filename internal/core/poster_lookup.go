@@ -1,6 +1,6 @@
 package core
 
-// Poster name lookup (SR-8.1, SR-8.3, SR-8.6, SR-8.8).
+// Poster name lookup.
 //
 // This is the ONE implementation behind `recall poster lookup` and
 // `recall_poster_lookup`; the bindings only parse and render. The CLI
@@ -8,7 +8,7 @@ package core
 // internal/store or internal/namematch); serve's MCP closure calls
 // PosterLookup with the resident store handle.
 //
-// # Open records (SR-8.3)
+// # Open records
 //
 // Lookup takes no caller and no Visibility, and is off every gate the
 // message reads pass through, exactly as poster list and get are
@@ -51,7 +51,7 @@ package core
 // strictly after that position, so a chain over unchanging data
 // delivers every candidate once in order, including across a page
 // boundary inside a group of equal scores; a poster whose names change
-// mid-chain may be skipped or repeated (SR-8.6, documented).
+// mid-chain may be skipped or repeated (documented).
 
 import (
 	"context"
@@ -130,7 +130,7 @@ func (r PosterLookupRequest) FreshParamsPresent() []PosterParam {
 	return out
 }
 
-// PosterLookupCandidate is one ranked poster of a lookup page (SR-8.6).
+// PosterLookupCandidate is one ranked poster of a lookup page.
 type PosterLookupCandidate struct {
 	// PosterID is the poster ID `<instance>:<native-id>`.
 	PosterID string `json:"poster_id"`
@@ -146,7 +146,7 @@ type PosterLookupCandidate struct {
 	// the float64 nearest the matcher's exact fraction, written as the
 	// shortest decimal that parses back to the same value.
 	Score float64 `json:"score"`
-	// MatchKind is the SR-8.6 match kind: exact, prefix, substring,
+	// MatchKind is the match kind: exact, prefix, substring,
 	// typo, phonetic or ngram.
 	MatchKind string `json:"match_kind"`
 }
@@ -170,7 +170,7 @@ const (
 )
 
 // ErrPosterLookupNameEmpty is wrapped by the one fixed validation error
-// for a lookup name that is empty after SR-8.6 normalization (for
+// for a lookup name that is empty after normalization (for
 // example whitespace only, or a lone '@'). That error is a
 // *PosterValidationError naming PosterParamName, so it also matches
 // ErrPosterValidation.
@@ -222,7 +222,7 @@ func ValidatePosterLookupRequest(req PosterLookupRequest) error {
 // be a poster-lookup cursor (any other is a *CursorError). A name empty
 // after normalization is the ErrPosterLookupNameEmpty validation error,
 // raised before any read. It takes no caller or visibility input
-// (SR-8.3) and writes nothing.
+// and writes nothing.
 func PosterLookup(ctx context.Context, s *store.Store, req PosterLookupRequest) (*PosterLookupPage, error) {
 	st, form, err := resolvePosterLookup(req)
 	if err != nil {

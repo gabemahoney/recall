@@ -1,8 +1,8 @@
-# Run outputs are ephemeral; keep the directory, ignore the reports.
+# Run outputs are ephemeral; commit only the golden test fixtures.
 *.json
-# Exception: b.dog acceptance artifact — 3-run 7B-planner eval protocol (see ticket b.dog).
-!b.dog-7b-chunks-run1.json
-!b.dog-7b-chunks-run2.json
-!b.dog-7b-chunks-run3.json
-# Exception: Epic t1.4oh.bn evidence — the single name-eval run with the embedding arm (SR-10.3).
-!b.4oh-name-eval.json
+!groom-run1.json
+!groom-run2.json
+!groom-run3.json
+!7b-chunks-run1.json
+!7b-chunks-run2.json
+!7b-chunks-run3.json

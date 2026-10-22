@@ -1,11 +1,11 @@
-// Package slackconn is the Slack connector (SR-5): an ingest.Connector
+// Package slackconn is the Slack connector: an ingest.Connector
 // for one `kind: slack` instance of connectors.yaml, reading Slack only
 // through the Web API with a user token. It maps messages with the
 // helpers of package slack, its parent directory: the closed skip list
 // (slack.IsSkippedMessage), the external ID (slack.ExternalID) and ts
 // parsing (slack.ParseTS). See History and threads.
 //
-// # Access (SR-5.1)
+// # Access
 //
 // The token comes from the secrets-file key the instance's token_key
 // names, through a TokenProvider the caller (serve) supplies; this
@@ -19,7 +19,7 @@
 // configured or hard-coded. The token value appears in no error, log,
 // health or status text.
 //
-// # The one path to Slack (SR-5.2)
+// # The one path to Slack
 //
 // Every Slack request goes through one Client, which is what makes the
 // request accounting exact by construction:
@@ -42,7 +42,7 @@
 //     structurally and confirmed with auth.test at the first cycle, and
 //     again only through Reauthenticate (ingest.Reauthenticator), which
 //     the cycle runner calls at most once every 5 minutes after an auth
-//     failure (SR-4.3). No error or health detail carries the token.
+//     failure. No error or health detail carries the token.
 //   - Pacing: each method is paced to at most its tier floor
 //     (Tier.Floor) in any one-minute window [t, t+1m) on the injectable
 //     clock. A burst waits rather than exceeds the floor, so a cycle may
@@ -57,7 +57,7 @@
 //     the cycle runner (ingest.RateLimitObserver), which shows the
 //     instance as rate limited at once. A context that ends while a call
 //     waits returns that error.
-//   - Errors: every failure is an *ingest.Error of Epic 9's closed
+//   - Errors: every failure is an *ingest.Error of the closed
 //     classes (ErrorCodeClasses documents the mapping): invalid,
 //     revoked, expired or missing-auth tokens, missing scopes and
 //     inactive accounts are auth; a conversation that is not found, not
@@ -70,7 +70,7 @@
 // The tier table is the one place a rate is written down; see Tiers for
 // the verification date.
 //
-// # Conversations (SR-5.3, channels)
+// # Conversations (channels)
 //
 // The included conversations are exactly the instance's channels
 // allowlist. Each allowlisted ID is described by conversations.info:
@@ -88,7 +88,7 @@
 // reports nothing. DMs enter only through the DM rule below, never
 // through the allowlist.
 //
-// # DMs (SR-5.3, SR-5.5, SR-7.1)
+// # DMs
 //
 // With dm_include on (Config.DMInclude), Conversations lists, after the
 // allowlisted channels, the token owner's 1:1 DMs that the DM rule
@@ -123,7 +123,7 @@
 // (DMBotsOnlyExcluded) are the connector's list warning (ListExcluded,
 // ingest.ListExclusionReporter): after each successful listing the
 // runner records them in the instance's health, and status shows their
-// number to every caller and their poster IDs to admin only (SR-14.2).
+// number to every caller and their poster IDs to admin only.
 // They get no descriptor, membership or poster report.
 //
 // The owner's self-DM, group DMs, DMs without the owner and every DM
@@ -139,7 +139,7 @@
 // channel member's DM is first listed from the cycle after the
 // channel's first membership snapshot.
 //
-// # History and threads (SR-5.4, SR-2.2, SR-4.5, SR-1.3)
+// # History and threads
 //
 // Messages map to contract messages as mapping.go describes: the ID is
 // the ts, the external ID channelID:ts (slack.ExternalID), a reply's
@@ -172,7 +172,7 @@
 //     it. It never re-delivers a message recall fetched, so an edit or
 //     delete is not seen here: that is the trailing rescan's (below). A
 //     parent older than D is not followed by the pass (inside the
-//     horizon, the Q32 band re-read below follows it), and the marks of
+//     horizon, the band re-read below follows it), and the marks of
 //     roots older than the horizon are pruned: replies to them are not
 //     tracked after backfill, the documented horizon gap.
 //
@@ -189,7 +189,7 @@
 // core (ingest.ThreadTracker, ingest.ThreadState); this package never
 // sees the store.
 //
-// # Trailing rescan (SR-5.4, SR-5.2)
+// # Trailing rescan
 //
 // With rescan_window and rescan_period set (Config.RescanWindow,
 // Config.RescanPeriod; serve always sets both), each included
@@ -224,7 +224,7 @@
 // the rescan's history pass without reporting the part not yet read,
 // which the next rescan reads again.
 //
-// # Q32 fallback (SR-5.4, SR-5.2)
+// # Older band fallback
 //
 // When D is shorter than the horizon, the part of the horizon older
 // than D (the band) is re-read once per rescan_period, on the rescan's
@@ -241,7 +241,7 @@
 // request. The connector never changes D, the horizon or the pacing: a
 // configuration whose re-reads exceed the budget still runs.
 //
-// # Posters, attribution and mentions (SR-5.5, SR-7.2, SR-9.2)
+// # Posters, attribution and mentions
 //
 // Poster reports come from users.info for a user ID and bots.info for a
 // bot ID (B…) (posters.go). A user's name follows the precedence
@@ -291,7 +291,7 @@
 // Posters call with its class, so the runner keeps the observed posters
 // and retries the refresh (a full one included) next cycle.
 //
-// # Membership (SR-5.5)
+// # Membership
 //
 // Membership is read with conversations.members, following its paging
 // cursor to the last page, and reported complete (membership.go). A
@@ -300,7 +300,7 @@
 //
 // # Package rules
 //
-// The package imports nothing from internal/store (SR-4.1) and reads no
+// The package imports nothing from internal/store and reads no
 // file and no environment variable: its token provider, base URL and
 // clock are passed in. Every Slack call, the rescan's included, goes
 // through Client.

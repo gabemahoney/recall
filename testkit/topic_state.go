@@ -1,6 +1,6 @@
 package testkit
 
-// Topic store state reads (SR-17.4, part): what a test or a launched
+// Topic store state reads : what a test or a launched
 // process left in a state directory, read through the store's read-only
 // test-support readers (store.ReadTopicStages, store.AnyTopicStageStaging,
 // store.AnyTopicLeaseUnexpired), never raw SQL, so the schema's table and
@@ -24,7 +24,7 @@ package testkit
 // and no lease. The readers span owners and return no owner, key, alias,
 // value or cursor text, and a failure here prints none.
 //
-// Clean-up reads (SR-17.4, part: Epic 8's clean-up-outstanding reads):
+// Clean-up reads (clean-up-outstanding reads):
 //
 //   - TopicCleanupOutstanding: whether any owner has clean-up outstanding
 //     (the rows of values no longer live, abandoned stages' included; the
@@ -688,7 +688,7 @@ func TopicVectorSpaceOutstanding(tb testing.TB, stateDir, owner string) bool {
 	return topicVectorSpace(tb, stateDir, owner).Outstanding
 }
 
-// CheckTopicChunkBound checks SR-8.4's shared exact integer bound. Models named
+// CheckTopicChunkBound checks the shared exact integer bound. Models named
 // empty must have exactly one chunk and no valid vectors. Diagnostics identify
 // partitions by position and model, never by owner text.
 func CheckTopicChunkBound(partitions []store.TopicVectorPartitionState, emptyModels ...string) error {

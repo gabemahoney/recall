@@ -1,6 +1,6 @@
 package ingest
 
-// The source-agnostic connector contract (SR-4.1). See the package
+// The source-agnostic connector contract. See the package
 // comment's "Connectors" section for the rules every implementation
 // follows; this file holds the types and the interface.
 
@@ -9,7 +9,7 @@ import (
 	"time"
 )
 
-// ConversationKind is one of the four conversation kinds (SR-2.2).
+// ConversationKind is one of the four conversation kinds.
 type ConversationKind string
 
 const (
@@ -72,8 +72,7 @@ func (f Flag) Value() (value, known bool) {
 }
 
 // PosterReport is what a connector currently knows about one poster.
-// Poster reports are the only source of a poster's current name
-// (SR-7.2).
+// Poster reports are the only source of a poster's current name.
 type PosterReport struct {
 	// ID is the poster's native ID. Required.
 	ID string
@@ -142,7 +141,7 @@ const (
 	MessageDelete MessageKind = "delete"
 )
 
-// Message is one message emission (SR-4.1). A MessageNew has exactly
+// Message is one message emission. A MessageNew has exactly
 // one author, one conversation, a timestamp and raw source text.
 type Message struct {
 	Kind MessageKind
@@ -157,8 +156,8 @@ type Message struct {
 	// Timestamp is when the message was posted. Required for
 	// MessageNew.
 	Timestamp time.Time
-	// Text is the raw source text. Edits are decided on its hash
-	// (SR-4.2). Required for MessageNew and MessageEdit (it may be
+	// Text is the raw source text. Edits are decided on its hash. Required
+	// for MessageNew and MessageEdit (it may be
 	// empty only when the source text is empty).
 	Text string
 	// SearchText is the searchable text recall stores. Optional:
@@ -217,7 +216,7 @@ type FetchResult struct {
 
 // PresenceReport says which messages are present, now, in one range of
 // one conversation that the connector has just read completely from its
-// source (SR-5.4, SR-2.2). It is how a connector whose source never
+// source. It is how a connector whose source never
 // states a delete (a polling connector that learns of a delete only by
 // a message's absence) gets recall to delete it, without seeing the
 // store: core deletes every stored item of the instance and
@@ -238,7 +237,7 @@ type FetchResult struct {
 // Only stored items of the instance's conversation ConversationID
 // whose whole stored timestamp is inside the range are candidates: for
 // a top-level range, those that are no reply (no thread key, or their
-// own message ID as thread key, SR-4.5); for a thread range, those
+// own message ID as thread key); for a thread range, those
 // whose thread key is ThreadRootID, other than the root. Items in other
 // conversations or instances, outside the range, or (for a thread
 // range) under another root are never touched. Recall stores item times
@@ -271,7 +270,7 @@ type PresenceReport struct {
 	Present []string
 }
 
-// ThreadMark is the thread state of one thread root (SR-2.2): the
+// ThreadMark is the thread state of one thread root: the
 // latest reply recall has fetched in that thread. Source-neutral: IDs
 // are native message IDs of one conversation, and only the times are
 // compared.
@@ -307,7 +306,7 @@ type ThreadState interface {
 }
 
 // ThreadTracker is an optional interface for a Connector that keeps
-// per-root thread state (SR-2.2), for example to fetch only the
+// per-root thread state, for example to fetch only the
 // replies of threads that moved since recall last fetched them. The
 // runner calls UseThreadState once, when it is built, before any cycle.
 type ThreadTracker interface {
@@ -315,7 +314,7 @@ type ThreadTracker interface {
 }
 
 // SelectionView is recall's own membership data for one connector
-// instance, as core holds it when a cycle starts listing (SR-5.3): for
+// instance, as core holds it when a cycle starts listing: for
 // each of the instance's conversations whose membership is fresh, its
 // current members and their stored bot flags. The cycle runner builds it
 // once per cycle, before Conversations, and hands it to a connector that
@@ -381,7 +380,7 @@ type ConversationSelector interface {
 
 // MessageRenderer is an optional interface for a Connector whose
 // searchable text is derived from the raw source text with the help of
-// the source (SR-4.2), for example by replacing references to posters
+// the source, for example by replacing references to posters
 // with their current names. Core, not the connector, decides when it
 // runs: the runner hands it to core when it is built, and core calls
 // RenderMessage for a MessageNew or MessageEdit only after the ingest
@@ -402,7 +401,7 @@ type MessageRenderer interface {
 	RenderMessage(ctx context.Context, m Message) (string, error)
 }
 
-// Connector is the source-agnostic connector contract (SR-4.1). The
+// Connector is the source-agnostic connector contract. The
 // core cycle runner (internal/connector) drives it; a connector never
 // sees the store, the sink or the clock, and keeps no history.
 //
@@ -543,13 +542,13 @@ type Connector interface {
 	// instead; work already done stands.
 	EndCycle(ctx context.Context) error
 
-	// ExternalID composes the item external ID of a message
-	// (SR-1.3). It is stable and unique within the instance.
+	// ExternalID composes the item external ID of a message. It is stable
+	// and unique within the instance.
 	ExternalID(conversationID, messageID string) (string, error)
 }
 
 // RequestCount is the number of requests a connector sent to its
-// source with one method during one minute (SR-5.2 request
+// source with one method during one minute (request
 // accounting). It is per instance and per method only: it never names
 // a conversation.
 type RequestCount struct {
@@ -576,7 +575,7 @@ type RequestCounter interface {
 }
 
 // Reauthenticator is an optional interface for a Connector whose source
-// can refuse its credentials (SR-4.3). Once any call of a cycle fails
+// can refuse its credentials. Once any call of a cycle fails
 // with ClassAuth, from the next cycle on the runner calls none of the
 // connector's cycle methods for the instance (see Connector for what the
 // failing cycle still calls), and at most once per the runner's auth
@@ -600,7 +599,7 @@ type Reauthenticator interface {
 // connector then calls report every time the source asks it to slow
 // down, from the goroutine running the connector method that met the
 // limit, before it waits. report records the instance as rate limited
-// at once (SR-4.3: status shows that it is being limited), and the
+// at once (status shows that it is being limited), and the
 // cycle's health keeps it until a cycle completes unlimited. Whether or
 // not a connector implements this interface, a call that fails with
 // ClassRateLimited, even one conversation's, marks the instance the same
@@ -614,12 +613,12 @@ type RateLimitObserver interface {
 // can find a condition worth showing in the instance's health that is
 // not a failure of the cycle: for example a configured conversation that
 // the source reports unavailable while every other conversation was read
-// (SR-4.3: a failure in one conversation never stops the others). The
+// (a failure in one conversation never stops the others). The
 // runner calls CycleCondition once per cycle, after EndCycle. The
 // condition is recorded as the instance's health state without failing
 // the cycle, so it never stops the cycle counting as successful. It
 // ranks below an instance-wide failure of the same cycle and below
-// backfilling (SR-14.3: while any conversation is backfilling, the
+// backfilling (while any conversation is backfilling, the
 // instance reports backfilling); when backfilling outranks it, its
 // health detail is still recorded.
 type ConditionReporter interface {
@@ -630,11 +629,11 @@ type ConditionReporter interface {
 
 // ListExclusionReporter is an optional interface for a Connector whose
 // selection applies an operator-configured list that can leave out a
-// partner whose conversation would otherwise be included (SR-5.3's list
+// partner whose conversation would otherwise be included (the list
 // warning): for example a list that, when set, limits included
 // conversations to the partners it names. Status warns while any partner
 // is excluded that way: every caller sees the warning and the number of
-// partners, and only admin sees their poster IDs (SR-14.2).
+// partners, and only admin sees their poster IDs.
 //
 // The runner calls ListExcluded once per cycle, after EndCycle, and only
 // in a cycle whose Conversations succeeded (and whose listing core

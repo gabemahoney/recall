@@ -1,4 +1,4 @@
-# Posters of the name-eval labeled set (SR-10.1). See provenance.yaml for
+# Posters of the name-eval labeled set. See provenance.yaml for
 # the sources and the rules that chose every name; README.md in
 # test/eval documents the set. Poster IDs are placeholders on the
 # placeholder instance "work". A poster no query labels is a distractor.
@@ -350,16 +350,16 @@ posters:
           - {text: Michelle, source: ssa-babynames}
           - {text: Peterson, source: census-2010-surnames}
   - id: work:U0EXAMPLEV070
-    note: sound-alike distractor named by the SRD
+    note: sound-alike distractor included in the fixture
     names:
       - parts:
-          - {text: Mick, source: prd-examples}
+          - {text: Mick, source: project-examples}
           - {text: Bailey, source: census-2010-surnames}
   - id: work:U0EXAMPLEV071
-    note: target of the PRD example query
+    note: target of the project example query
     names:
       - parts:
-          - {text: Mike, source: prd-examples}
+          - {text: Mike, source: project-examples}
           - {text: Reed, source: census-2010-surnames}
   - id: work:U0EXAMPLEV072
     names:

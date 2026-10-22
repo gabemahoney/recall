@@ -1,8 +1,7 @@
 package acceptance
 
 // Scope: one served A-to-B upgrade, searches on both surfaces while obsolete
-// vectors remain, a confirmed kill mid-deletion and normal restart to completion
-// (EA-12, SR-11.5/11.6). SR-17.5 placement follows Plan Decision 18. Stale and
+// vectors remain, a confirmed kill mid-deletion and normal restart to completion. Stale and
 // cancelled-upgrade passes, individual batch effects and KNN forms are covered
 // in process. All children retain the shared Topic transaction recorder.
 
@@ -105,7 +104,7 @@ func TestTopicsPasses_UpgradeKillAndNormalRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// b.cda explicitly enforces SR-16.2 for this served worker workload.
+	// explicitly enforces for this served worker workload.
 	// Other transaction kinds retain the ordinary hold reporting.
 	defer func() {
 		all, err := testkit.ReadTopicTxLog(path)

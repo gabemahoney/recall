@@ -1,6 +1,6 @@
 package core_test
 
-// b.xtx end to end through core.Query, in semantic and hybrid mode, for the
+// Tests end to end through core.Query, in semantic and hybrid mode, for the
 // upgrade window: a KNN candidate, item or chunk, whose only vector is under
 // the superseded embedding model (written during an upgrade's re-embed pass
 // and not yet re-embedded after the flip). That candidate must not rank, and
@@ -8,13 +8,13 @@ package core_test
 // fix, one such candidate emptied the item or chunk KNN leg with no error, so
 // semantic mode returned nothing and hybrid kept only its lexical legs.
 //
-// The ingest-lag half of b.xtx (an item whose embed row is still pending) is
-// pinned against the testkit corpus in sr9_race_test.go, and KNNSearch's own
+// The ingest-lag half (an item whose embed row is still pending) is
+// pinned against the testkit corpus in query_race_test.go, and KNNSearch's own
 // contract in internal/store/modelid_test.go.
 //
-// The file also runs b.e4t end to end on the same fixture: QueryPage with a
+// The file also runs KNN paging end to end on the same fixture: QueryPage with a
 // max_total that puts the KNN k past vec0's limit, for both kinds in semantic
-// and hybrid mode. KNNSearch's side of b.e4t is also in modelid_test.go.
+// and hybrid mode. KNNSearch's paging is also in modelid_test.go.
 //
 // # Fixture
 //
@@ -179,8 +179,8 @@ func TestSemantic_SupersededCandidateDoesNotHideEmbeddedOnes(t *testing.T) {
 	}
 }
 
-// TestQueryPage_MaxTotalPastVec0KLimit is b.e4t end to end. QueryPage asks
-// every leg for max_total+1 candidates (saturating at math.MaxInt, b.im2)
+// TestQueryPage_MaxTotalPastVec0KLimit checks paging end to end. QueryPage asks
+// every leg for max_total+1 candidates (saturating at math.MaxInt)
 // so it can tell whether more remain, and max_total has no upper bound.
 // From max_total 4096 up, the item and chunk KNN legs therefore asked
 // vec0 for a k past its limit of 4096 (SQLITE_VEC_VEC0_K_MAX in

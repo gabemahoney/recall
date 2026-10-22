@@ -106,7 +106,7 @@ type ClientConfig struct {
 
 // Client is the one path from the connector to Slack: it checks the
 // token, counts and paces every request, honours Retry-After and maps
-// every failure to Epic 9's classes (see the package comment). Safe for
+// every failure to the connector error classes (see the package comment). Safe for
 // concurrent use. Construct with NewClient.
 type Client struct {
 	base          string
@@ -179,7 +179,7 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 }
 
 // countingTransport counts every request it carries by Web API method:
-// the transport-level count of SR-5.2, so a retry, a 429, a 5xx and a
+// the transport-level count, so a retry, a 429, a 5xx and a
 // failed request each count once.
 type countingTransport struct {
 	client    *Client

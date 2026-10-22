@@ -17,11 +17,11 @@ package main
 // resolves the default inside that dir. t.Setenv in a test still
 // overrides it and restores this pin afterwards.
 //
-// The package-wide closed-sidecar pin (b.gbr).
+// The package-wide closed-sidecar pin.
 //
 // The in-process CLI resolves the embedder and chunker endpoints from
 // RECALL_TEI_ENDPOINT and RECALL_LLM_ENDPOINT, falling back to the
-// production defaults (127.0.0.1:8080 and :8081), the live sidecars of a
+// production defaults (127.0.0.1:8080 and:8081), the live sidecars of a
 // host running a recall stack: every status and query probes the chunker
 // whatever the embedder tier, an in-process serve's chunk and summary
 // workers call it, and a test without the fake tier embeds through the
@@ -32,7 +32,7 @@ package main
 // (testkit.StartFakeLlamaServer, StartFakeTEIServer) with t.Setenv, which
 // restores this pin afterwards.
 //
-// The package-wide one-shot probe deadline (b.aws).
+// The package-wide one-shot probe deadline.
 //
 // `recall query`, `recall annotate` and `recall status` (with the
 // secrets-exposure check's CLI status) build their availability provider
@@ -144,7 +144,7 @@ func TestPackageEnv_DefaultStateDirIsTestOwned(t *testing.T) {
 // so on a loaded host no healthy DB or embedder probe times out and hides
 // the chunker's reason (D5 precedence), and the chunker probe reports the
 // refused connection, which ClosedSidecarEndpoint gives at once, rather
-// than a timeout (b.aws).
+// than a timeout.
 func TestPackageEnv_SidecarEndpointsClosed(t *testing.T) {
 	resolvers := []struct {
 		name    string
@@ -167,7 +167,7 @@ func TestPackageEnv_SidecarEndpointsClosed(t *testing.T) {
 }
 
 // TestOneshotAvailability_ProbeTimeoutSeam pins the seam behind TestMain's
-// one-shot probe deadline (b.aws). TestMain has set oneshotProbeTimeout to
+// one-shot probe deadline. TestMain has set oneshotProbeTimeout to
 // testkit.ProbeBackstopTimeout. Unset, as in every production process, or
 // not positive, openOneshotAvailability adds no deadline, so the
 // provider's Probes.Timeout stays zero and every probe runs on serve's

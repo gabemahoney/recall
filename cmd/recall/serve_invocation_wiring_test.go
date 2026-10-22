@@ -1,7 +1,7 @@
 package main
 
-// Serve-wiring unit pins (t3.d9w.72.8i.21) for the SR-6.1 invocation-log
-// retention cap and the SR-7 rejection-recorder gate. These are the
+// Serve-wiring unit pins for the invocation-log
+// retention cap and the rejection-recorder gate. These are the
 // UNIT-tier half of the serve wiring, driven in-process (run() + isolate()
 // with t.Setenv, the query_log_switch_test.go precedent) — no subprocess,
 // no port bind. The malformed-cap in-process run refuses at
@@ -11,12 +11,12 @@ package main
 // so the nil-vs-non-nil recorder is observed at the buildMCPDeps seam
 // without standing up the whole host.
 //
-// Scope split (the other half is Task ys acceptance-tier):
+// Scope split (the other half is acceptance-tier):
 //   - The subprocess raw-exec startup REFUSAL (recall serve exits non-zero
 //     on a malformed cap when launched as a child process) is acceptance
-//     scope (t3.d9w.72.ys.3i).
+//     startup behavior.
 //   - The structural control-server comparison (a nil recorder yields a
-//     server bit-for-bit the pre-feature server) is also acceptance scope.
+//     server bit-for-bit the pre-feature server) is also acceptance startup behavior.
 // These unit pins cover the resolution + wiring seams that feed those
 // acceptance assertions.
 //
@@ -38,7 +38,7 @@ import (
 	"github.com/gabemahoney/recall/internal/serve"
 )
 
-// TestServeInvocationCapMalformedHardFails pins SR-6.1: a non-integer
+// TestServeInvocationCapMalformedHardFails pins a non-integer
 // RECALL_INVOCATION_LOG_CAP refuses to start with a non-zero exit and a
 // stderr line naming the variable. The cap is resolved UNCONDITIONALLY —
 // so this asserts the refusal fires even with query logging OFF (the
@@ -132,7 +132,7 @@ func TestServeInvocationCapValidDoesNotFailAtCapGate(t *testing.T) {
 	}
 }
 
-// TestServeInvocationRecorderGating pins SR-7: the rejection recorder is
+// TestServeInvocationRecorderGating pins the rejection recorder is
 // built ONLY when query logging is enabled (nil otherwise). buildMCPDeps
 // takes *serve.Runtime, so the gate is exercised at that seam over a real
 // runtime opened on a temp state dir (isolate() primes the fake embedder
@@ -144,7 +144,7 @@ func TestServeInvocationCapValidDoesNotFailAtCapGate(t *testing.T) {
 // seam RunE uses: the recorder closure itself is constructed in RunE (it
 // captures the resolved cap, rt.Store, and stderr), so the unit-tier pin
 // asserts the gate that decides whether that closure is threaded through —
-// nil vs non-nil — which is the SR-7 "built only when logging enabled"
+// nil vs non-nil — which is the "built only when logging enabled"
 // invariant.
 func TestServeInvocationRecorderGating(t *testing.T) {
 	for _, tc := range []struct {

@@ -1,7 +1,7 @@
 package main
 
 // The startup-routing log line for a pending upgrade that serve cancels
-// because model_config.yaml was set back to the active model (b.8cm).
+// because model_config.yaml was set back to the active model.
 // Scope: cancelledUpgradeSummary, the part of that line that names the
 // abandoned target and the upgrade's progress, for each outcome of
 // upgrade.CancelPendingUpgrade: partial vectors deleted, none to delete,
@@ -9,7 +9,7 @@ package main
 //
 // Two kinds of upgrade-state row reach it:
 //
-//   - A row that recorded its target at entry (b.uei): the summary
+//   - A row that recorded its target at entry: the summary
 //     always names that target, whatever was deleted, and says whether
 //     its partial vectors were deleted, there were none, or not all
 //     were deleted.

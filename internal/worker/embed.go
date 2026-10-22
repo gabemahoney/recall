@@ -6,7 +6,7 @@
 // Ingest is durably complete at enqueue: core.IngestSink writes the
 // canonical row + the embed pending row inside one transaction, and
 // returns. The embed worker drains those rows asynchronously; its
-// slowness or failure can never block or fail a query (SR-9). The
+// slowness or failure can never block or fail a query. The
 // only observable coupling with ingest is the pending_work row shape,
 // which is defined in coretype/store and NOT re-invented here.
 //
@@ -19,26 +19,25 @@
 // too. On restart, Worker.Start calls RequeueInProgress to move both
 // back to 'pending', and the next drain re-processes them. Because
 // WriteEmbedding is replace-not-duplicate at the vec0 primary key,
-// re-processing produces no duplicate rows and no corrupt state
-// (SR-1.4).
+// re-processing produces no duplicate rows and no corrupt state.
 //
 // # Active model and the upgrade window
 //
 // The store write path deliberately does NOT auto-bootstrap the
 // active model ID (see internal/store/embeddings.go's DESIGN NOTE).
-// Per E15 t3.o7w.zn.3b.9m, the worker itself no longer sets the
+// The worker itself never sets the
 // active model ID. Startup's config-driven routing owns the lifecycle
 // (config loader validates + first-run initialization writes; the
-// upgrade flip is E15's Epic Task 2). Before each claim, writeModel in
+// upgrade flip changes the model atomically). Before each claim, writeModel in
 // this file reads the upgrade gate and the active model afresh, never
-// caching either (b.i64): while an upgrade is in progress the worker
+// caching either: while an upgrade is in progress the worker
 // claims nothing, so its rows wait for the flip (or a cancel); then
 // it writes under the active model of that moment, the new one after a
 // flip in this process. If no active ID is recorded, the worker
 // refuses to run (startup must run first).
 //
 // WriteEmbedding's ErrActiveModelUnset / ErrModelInactive /
-// ErrUpgradeInProgress remain the store's structural gate under SR-1.4,
+// ErrUpgradeInProgress remain the store's structural gate,
 // read in the write's own transaction. A refusal that only says the
 // model the attempt read is no longer the one to write under
 // (heldWrite) returns the row unchanged, as no failure.
@@ -55,11 +54,11 @@
 // # The embedder gate
 //
 // In recall serve the worker is a message producer of the embedder
-// gate (Options.Gate, internal/embedgate, SR-10.5). Each attempt opens
+// gate (Options.Gate, internal/embedgate). Each attempt opens
 // one stretch (embedgate.ProducerItemEmbed) once a nonempty item text is resolved and
 // closes it, deferred, after the row's outcome is recorded: complete
-// (a vector the store's re-check skipped because the item changed,
-// b.ug1, included), retry, or the row returned for a model upgrade
+// (including a vector the store's re-check skipped because the item
+// changed), retry, or the row returned for a model upgrade
 // (heldWrite). Deleted-item, empty-text and malformed-payload attempts
 // open no stretch: they have no embedding work. This prevents overlapping
 // no-op attempts in a pool from indefinitely holding Topic work behind
@@ -101,7 +100,7 @@ import (
 )
 
 // DefaultBatchSize is the number of texts the worker sends to the
-// embedder per Embed call. Tuned small because SR-4.1's TEI server
+// embedder per Embed call. Tuned small because the TEI server
 // batches internally; a fat outer batch would only serialise our
 // error handling. Overridable via Options.BatchSize.
 const DefaultBatchSize = 8
@@ -187,7 +186,7 @@ type Stats struct {
 	// The no-op path for a since-deleted item counts as Processed
 	// too: the row moved to 'done' and there is no work left for it.
 	// So does an embed row whose write the store skipped because the
-	// item was deleted or edited after the worker read it (b.ug1).
+	// item was deleted or edited after the worker read it.
 	Processed int
 	// Failed counts attempts that ended with a typed-unreachable
 	// error (or another retryable error) and were returned to
@@ -563,7 +562,7 @@ var errMalformedPayload = errors.New("worker: malformed embed payload")
 // deleted-item no-op path is handled here — a missing item is not an
 // error, it is a completed row with no side effect, and so is an item
 // deleted or edited between the read and the write, whose vector the
-// store skips (store.WriteEmbedding, b.ug1). Retryable errors
+// store skips (store.WriteEmbedding). Retryable errors
 // (typed-unreachable) are returned so processOne can drive the retry
 // transition; errMalformedPayload signals the terminal-failure
 // transition.
@@ -584,7 +583,7 @@ func (w *Worker) processRow(ctx context.Context, row store.PendingRow, model str
 	it, err := w.store.LookupItemByExternalID(ctx, payload.Source, payload.ExternalID)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
-			// Deleted-item no-op: nothing to embed, and E11's
+			// Deleted-item no-op: nothing to embed, and the
 			// delete-propagate path already handles vector
 			// cleanup. Complete the row.
 			return nil
@@ -599,9 +598,8 @@ func (w *Worker) processRow(ctx context.Context, row store.PendingRow, model str
 	startStretch()
 
 	// Batching: the embed pending row is one item, so a single
-	// call is one text. BatchSize matters for E7 chunk batching
-	// later; keeping the Embed call shape here means the batch
-	// path is exercised even in the item-only world of E3.
+	// call is one text. Keeping the batch-shaped Embed call here
+	// exercises that path even for individual items.
 	//
 	// The call is one message batch of the embedder gate, admitted
 	// immediately before it and completed as soon as it returns, before
@@ -621,9 +619,8 @@ func (w *Worker) processRow(ctx context.Context, row store.PendingRow, model str
 		// Typed-unreachable → retry. Rejected-input on the
 		// item's own text is a permanent problem (unlikely, but
 		// possible if the model has a hard input-length ceiling
-		// beyond our chunking). Treat rejected as a retry too
-		// for now; E14 will refine to a terminal transition
-		// once the availability surface exists.
+		// beyond our chunking). Rejected input is retried for now;
+		// terminal handling remains pending.
 		return err
 	}
 	if len(vectors) != 1 {
@@ -632,7 +629,7 @@ func (w *Worker) processRow(ctx context.Context, row store.PendingRow, model str
 
 	// The skipped report is not needed: a write the store skipped
 	// because the item was deleted or edited since the read above
-	// (b.ug1) completes the row like a written one. Nothing is left to
+	// completes the row like a written one. Nothing is left to
 	// do for it: a deleted item needs no vector, and an edit enqueued
 	// its own re-embed of the current text in the transaction that
 	// changed it.
@@ -656,14 +653,14 @@ func (w *Worker) processRow(ctx context.Context, row store.PendingRow, model str
 }
 
 // writeModel is the embed and chunk workers' check before they claim a
-// row (b.i64): may they write vectors now, and under which model? It
+// row: may they write vectors now, and under which model? It
 // reports held while the upgrade_state row marks an upgrade in
 // progress, read through the reader the query and ingest gates use, so
 // the worker claims nothing: its pending rows wait for the flip (or a
 // cancel), and the chunk worker sends the chunker nothing for chunks it
 // could not write. Otherwise it reads the active model afresh, never
 // caching it, so the first attempt after a flip in this process writes
-// under the new model. Per E15 t3.o7w.zn.3b.9m the worker NEVER sets
+// under the new model. The worker NEVER sets
 // the active model ID — startup's config-driven routing (first-run
 // initialization + upgrade flip) is the sole owner of that row. A DB
 // with no active ID recorded means startup routing has not run yet, so

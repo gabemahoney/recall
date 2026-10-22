@@ -3,9 +3,8 @@ package harness
 // The recall child's environment as Executor.Run builds it
 // (sanitizedEnv): the config isolation pins replace whatever the
 // parent holds, so an eval query can never read the developer's real
-// secrets file (SR-15.1), and the sidecar-endpoint pins replace it too,
-// so the query's chunker probe never reaches the host's live sidecars
-// (b.gbr). Hermetic: no binary, no subprocess. The fake-tier pins Run
+// secrets file, and the sidecar-endpoint pins replace it too,
+// so the query's chunker probe never reaches the host's live sidecars. Hermetic: no binary, no subprocess. The fake-tier pins Run
 // appends after it are covered end to end by the e2e and isolation
 // tests.
 

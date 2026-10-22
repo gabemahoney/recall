@@ -1,6 +1,6 @@
 package store
 
-// Thread keys of connector items (SR-4.5). The connector message path
+// Thread keys of connector items. The connector message path
 // in internal/core decides an item's thread key at ingest and writes
 // it, with the other source-neutral keys, into the item's
 // metadata_json (key coretype.MetaThreadKey). A root and its replies
@@ -63,7 +63,7 @@ package store
 // that reply is new and so uncovered, and dissolving the root's chunks
 // leaves no item of the thread covered for the re-chunk.
 //
-// # A chunk in flight (b.4xb)
+// # A chunk in flight
 //
 // Dissolving reaches only chunks already written. The chunk worker reads
 // a (source, scope)'s items, builds its spans, embeds them, and only

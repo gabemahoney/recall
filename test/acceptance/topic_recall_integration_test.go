@@ -1,6 +1,6 @@
 //go:build integration
 
-// Release-tier topic-recall acceptance test (E8 Task 3, t3.o7w.fq.t8.qd).
+// Release-tier topic-recall acceptance test.
 // Excluded from the unit tier by the `integration` build tag: only
 // runs when the caller opts in with
 // `go test -tags integration ./test/acceptance/...`.
@@ -13,7 +13,7 @@
 //
 // # What the release tier checks
 //
-// The unit-tier test (topic_recall_test.go) proves the SR-3.3
+// The unit-tier test (topic_recall_test.go) proves the
 // materialisation → persistence → envelope-population chain with a
 // canned fake. This release-tier variant re-proves the same chain
 // end-to-end against a real llama-server:
@@ -56,7 +56,7 @@ import (
 
 // topicRecallIntegrationEnvVar lets a maintainer point the release-tier
 // suite at a scratch llama-server. Falls through to
-// config.ResolveLLMEndpoint's default (loopback :8081) when unset —
+// config.ResolveLLMEndpoint's default (loopback:8081) when unset —
 // matches internal/llm/localhost_test.go's convention so the same
 // scratch endpoint works for both suites.
 const topicRecallIntegrationEnvVar = "RECALL_LLM_INTEGRATION_URL"
@@ -124,12 +124,12 @@ func TestAcceptanceIntegration_TopicRecall_LiveLLMSummaryProbe(t *testing.T) {
 	// Shape pins: non-empty, single-line. Exact bytes are model-version
 	// dependent so we do NOT assert them.
 	if out.Summary == "" {
-		t.Fatalf("%s: summary is empty; grammar accepted an empty string but SR-3.3 promises a non-empty summary",
+		t.Fatalf("%s: summary is empty; grammar accepted an empty string but the contract promises a non-empty summary",
 			endpoint)
 	}
 	for _, r := range out.Summary {
 		if r == '\n' || r == '\r' {
-			t.Fatalf("%s: summary contains a newline (%q); SR-3.3 promises single-line",
+			t.Fatalf("%s: summary contains a newline (%q); the contract promises single-line",
 				endpoint, out.Summary)
 		}
 	}

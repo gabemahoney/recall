@@ -1,7 +1,7 @@
 package store
 
 // Topic reads: one owner's usage, and the get, list and owners page reads
-// (SR-1.5, SR-2.3, SR-5.9, SR-7.2 tier 2; migration 015). Design:
+// (tier 2; migration 015). Design:
 // docs/architecture/topics.md, the "Reads and Topic cursors" section.
 //
 // # Concern
@@ -16,11 +16,11 @@ package store
 // # Owner scoping
 //
 // Every statement here but one takes the owner and applies it in the
-// statement itself (SR-2.3). The owner record is found by identity through
+// statement itself. The owner record is found by identity through
 // topic_owners' UNIQUE (owner) index (sqlite_autoindex_topic_owners_1,
 // the "owner record by identity" access path of schema_plan_test.go),
 // so those statements read no other owner's row. The one exception is
-// topicOwnersSQL, the owners listing SR-2.3 sanctions: it is the one
+// topicOwnersSQL, the owners listing: it is the one
 // cross-owner read, and reads the owner table through its partial index.
 // lookupTopicOwner is the one owner-record lookup by identity: every
 // Topic path that resolves an owner record by identity uses it.
@@ -39,14 +39,14 @@ package store
 // # The read-only form and its version rule
 //
 // ReadTopicUsage serves the CLI, which reads without opening the
-// database for writing, creating it or migrating it (SR-1.1). It opens
+// database for writing, creating it or migrating it. It opens
 // the existing database read-only through withReadOnlyDB (readonly.go).
 // A missing database, or one whose user_version is below
 // topicSchemaVersion (15, where 015 creates the owner table), reads as
 // an owner with no Topics: all zero, no error, nothing created and the
 // file's bytes and user_version left as they were. An existing database
 // that cannot be opened or read is an error, which the caller reports
-// as tier 2 (SR-7.2).
+// as tier 2.
 
 import (
 	"context"
@@ -62,7 +62,7 @@ import (
 // reads as one with no Topics.
 const topicSchemaVersion = 15
 
-// TopicUsage is one owner's usage counters (SR-5.9's usage figures; the
+// TopicUsage is one owner's usage counters (usage figures; the
 // limits are configuration, not store data). An owner with no owner
 // record has the zero value.
 type TopicUsage struct {
@@ -71,7 +71,7 @@ type TopicUsage struct {
 	// ValuesUsed is the owner's live values.
 	ValuesUsed int64
 	// BytesUsed is the owner's storage bytes: its live values' bytes plus
-	// every key of every live Topic (SR-3.5).
+	// every key of every live Topic.
 	BytesUsed int64
 }
 
@@ -160,8 +160,7 @@ func ReadTopicUsage(ctx context.Context, stateDir, owner string) (TopicUsage, er
 	return u, nil
 }
 
-// The get, list and owners page reads (SR-1.5, SR-2.3, SR-2.5, SR-5.9,
-// SR-9.5; Resolutions 37 and 46). Design: docs/architecture/topics.md.
+// The get, list and owners page reads. Design: docs/architecture/topics.md.
 //
 // # One snapshot per page
 //
@@ -169,8 +168,7 @@ func ReadTopicUsage(ctx context.Context, stateDir, owner string) (TopicUsage, er
 // readTopicList, readTopicOwners) and returns everything its page needs
 // from it: the Topic's display key, aliases and values; the list rows and
 // the owner's usage; the owner rows. Reads take no lease and never wait for
-// one: a staged write's rows are simply not live until its publish
-// (SR-8.3).
+// one: a staged write's rows are simply not live until its publish.
 //
 // # Liveness and owner scoping
 //
@@ -179,7 +177,7 @@ func ReadTopicUsage(ctx context.Context, stateDir, owner string) (TopicUsage, er
 // for values), so staged, removed, collapsed and deleted rows never appear.
 // The owners read is the exception: it decides liveness from the owner
 // record's live-Topic counter (topics_used > 0, changed only in visible
-// commits) through Epic 3's partial index topic_owners_with_topics, and
+// commits) through the partial index topic_owners_with_topics, and
 // reads no Topic row. Every statement except the owners read names the owner (the internal owner number found by
 // lookupTopicOwner, which never leaves the store) in the same statement as
 // its match, order and LIMIT. An owner with no record reads as an owner

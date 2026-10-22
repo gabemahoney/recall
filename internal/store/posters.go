@@ -1,11 +1,11 @@
 package store
 
-// Posters and name accrual (SR-2.2, SR-7) on the 007 tables.
+// Posters and name accrual on the 007 tables.
 //
 // Every name observation takes the next value of the durable
 // observation sequence, inside the same transaction as the name write,
 // so first-seen and last-seen order comes from sequence numbers and
-// observations within one second still order correctly (SR-7.2).
+// observations within one second still order correctly.
 //
 // Names are normalized here, through internal/namenorm, and nowhere
 // else: the stored name is its compare form (trimmed, NFC, case kept)
@@ -14,7 +14,7 @@ package store
 //
 // There are no delete or rename methods: posters and names are never
 // deleted, and a name row only ever gets a later last-seen time and
-// sequence number (SR-2.3; the 007 triggers abort anything else).
+// sequence number (the 007 triggers abort anything else).
 
 import (
 	"context"
@@ -44,18 +44,18 @@ type Poster struct {
 }
 
 // EffectiveIsBot is the bot flag where a rule needs a value: unknown
-// counts as not a bot (SR-7.3).
+// counts as not a bot.
 func (p Poster) EffectiveIsBot() bool { return p.IsBot != nil && *p.IsBot }
 
 // EffectiveGone is the gone flag where a rule needs a value: unknown
-// counts as not gone (SR-7.3).
+// counts as not gone.
 func (p Poster) EffectiveGone() bool { return p.Gone != nil && *p.Gone }
 
 // PosterName is one accrued name of a poster.
 type PosterName struct {
 	// Name is the compare form (trimmed, NFC, case preserved).
 	Name string
-	// LookupForm is the SR-8.6 lookup form of Name.
+	// LookupForm is the lookup form of Name.
 	LookupForm   string
 	FirstSeen    time.Time
 	LastSeen     time.Time
@@ -124,7 +124,7 @@ func (s *Store) ApplyPosterReport(ctx context.Context, posterID, name string, is
 // ApplyPosterObservations applies a batch of observations in slice
 // order within one transaction. Each name observation takes the next
 // observation sequence number, so the batch order is the sequence
-// order (SR-7.2: within one cycle, observations follow the connector's
+// order (within one cycle, observations follow the connector's
 // report order). Any failure rolls the whole batch back.
 func (s *Store) ApplyPosterObservations(ctx context.Context, obs []PosterObservation) error {
 	if len(obs) == 0 {
@@ -288,7 +288,7 @@ func (s *Store) applyPosterObservationTx(ctx context.Context, tx *sql.Tx, o Post
 	return nil
 }
 
-// ensurePosterTx validates posterID (SR-1.2) and creates the poster if
+// ensurePosterTx validates posterID and creates the poster if
 // absent, with no current name and unknown flags. It never rewrites an
 // existing poster.
 func ensurePosterTx(ctx context.Context, tx *sql.Tx, posterID string) (bool, error) {

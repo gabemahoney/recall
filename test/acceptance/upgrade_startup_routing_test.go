@@ -1,19 +1,19 @@
 package acceptance
 
-// E15 SR-4.2 startup-routing acceptance suite (t3.o7w.zn.3b.3t).
+//   startup-routing acceptance suite.
 //
 // # Contract under test
 //
 //   - Match (config model ID == DB active model ID): serve reaches
 //     readiness and both query + ingest paths report Operational on
 //     the first status poll — no upgrade-mode entry.
-//   - Mismatch (config != active): serve reaches readiness (D7: status
+//   - Mismatch (config != active): serve reaches readiness (status
 //     is answerable from the moment of upgrade entry) and both paths
 //     report NotOperational with a reason containing the upgrade-in-
 //     progress prefix. The Upgrade progress block is present with
-//     Done+Total accessible (Total=0 is legal — E15's upgrade engine
-//     has not counted yet; Task 2 lands the counting).
-//   - Config reverted mid-upgrade (b.8cm): an upgrade interrupted after
+//     Done+Total accessible (Total=0 is legal — the upgrade engine
+//     has not counted yet; the engine supplies the count).
+//   - Config reverted mid-upgrade: an upgrade interrupted after
 //     its first re-embed batch, then model_config.yaml set back to the
 //     active model. The restart cancels the pending upgrade and serves
 //     on the active model: upgrade_state cleared, the abandoned
@@ -22,29 +22,22 @@ package acceptance
 //     instead (the pre-fix routing) drove an upgrade to the model
 //     already active, which can never finish, so serve exited on every
 //     restart.
-//   - Config reverted before the first re-embed batch (b.uei): the
+//   - Config reverted before the first re-embed batch: the
 //     upgrade-state row records the target and no target vectors
 //     exist. The cancel line still names the target, from the row.
 //   - Never-wedge: mismatch + RECALL_FAKE_FAIL_AFTER_PROBE=1 arms a
 //     backend that responds to the loader's probe but subsequently
 //     refuses embed calls. Expected: the resident process either
-//     completes the upgrade (impossible — engine is Task 2) OR exits
-//     with a non-zero code and an identifying error. NOT: idles
+//     exits with a non-zero code and an identifying error: embedding
+//     cannot complete while the backend refuses calls. It must not idle
 //     forever in NotOperational.
 //
-// # Deferred sub-case
+// # Failure after probing
 //
-// The never-wedge test's asserted "exits non-zero" behavior requires
-// the E15 upgrade engine (Task 2 of the epic) to actually drive the
-// re-embed pass so a FAIL_AFTER_PROBE fault surfaces to the process's
-// exit path. Today the KindUpgrade routing publishes the upgrade_state
-// row and continues serve without an engine — an embedding failure
-// downstream is absorbed by the embed worker's retry loop. Rather
-// than write a passing-but-vacuous test against that shape (or a
-// failing test that reddens the suite), the never-wedge case is
-// skipped with an explicit reason. When Task 2 lands, remove the
-// skip and the assertion below will run untouched: it asserts what
-// SR-4.2 promises, not what today's placeholder does.
+// The never-wedge test requires the upgrade engine to drive the re-embed
+// pass so a FAIL_AFTER_PROBE fault reaches the process exit path. Publishing
+// an upgrade_state row while absorbing every embedding failure into a retry
+// loop is insufficient: the process must exit non-zero within the bound.
 
 import (
 	"context"
@@ -88,7 +81,7 @@ func TestUpgrade_StartupRouting_Match(t *testing.T) {
 	// a fake llama-server that reports healthy — otherwise a match
 	// startup would report Ingest.NotOperational with chunker-down,
 	// which is orthogonal to the routing signal under test but would
-	// mask the D7 "operational on match" clause.
+	// mask the "operational on match" clause.
 	llmSrv := startFakeLlamaServer(t)
 
 	h, err := testkit.StartServe(t, testkit.ServeOptions{
@@ -137,14 +130,14 @@ func TestUpgrade_StartupRouting_Match(t *testing.T) {
 	}
 }
 
-// TestUpgrade_StartupRouting_Mismatch pins the D7 clause: on
+// TestUpgrade_StartupRouting_Mismatch pins the routing rule: on
 // config/active mismatch, serve enters upgrade mode and status
 // answers with reason + progress DURING the engine's run — an
 // operator inspecting the state directory while the engine is
 // mid-lifecycle sees the upgrade signal on both paths and the
 // Upgrade progress block populated with the durable counters.
 //
-// # Adaptation (E15 t3.o7w.zn.r4)
+// # Adaptation
 //
 // The empty-DB shape the original test relied on now completes
 // instantly (total=0 → straight to flip) — status would race the
@@ -166,7 +159,7 @@ func TestUpgrade_StartupRouting_Mismatch(t *testing.T) {
 		t.Fatalf("NewFakeConceptTable: %v", err)
 	}
 	// Seed under the active (old) model so the engine has something
-	// to re-embed. 4 items + 1 chunk = 5 entries — one D1 batch.
+	// to re-embed. 4 items + 1 chunk = 5 entries — one re-embed batch.
 	testkit.WithActiveModelInDB(t, dir, activeModelID)
 	seed := testkit.SeedUpgradeCorpus(t, dir, ct, activeModelID, testkit.DefaultUpgradeCorpusItems())
 	wantTotal := seed.EmbeddingCount
@@ -200,8 +193,8 @@ func TestUpgrade_StartupRouting_Mismatch(t *testing.T) {
 	insp := testkit.OpenStateForInspection(t, dir)
 	waitForDurableDone(t, runCtx, insp.DB(), wantTotal, wantTotal, subprocessDone, buf)
 
-	// (a) Durable row present with populated counters — the D7
-	// signal an operator's SR-8 status render pulls its Done/Total
+	// (a) Durable row present with populated counters — the status
+	// signal an operator's status render pulls its Done/Total
 	// from.
 	row := testkit.ReadUpgradeStateRow(t, insp.DB())
 	if !row.InProgress {
@@ -215,7 +208,7 @@ func TestUpgrade_StartupRouting_Mismatch(t *testing.T) {
 	}
 
 	// (b) One-shot CLI status: both paths not_operational with the
-	// upgrade reason (D5 aggregator precedence). Runs against the
+	// upgrade reason (aggregator precedence). Runs against the
 	// same state dir via testkit.SpawnStandaloneCLI so the wire
 	// contract is identical to what an operator would see.
 	statusCtx, statusCancel := context.WithTimeout(runCtx, upgradeRoutingStatusPollTimeout)
@@ -247,7 +240,7 @@ func TestUpgrade_StartupRouting_Mismatch(t *testing.T) {
 	}
 }
 
-// TestUpgrade_StartupRouting_FirstRunInit pins D6: an empty DB (no
+// TestUpgrade_StartupRouting_FirstRunInit pins first-run initialization: an empty DB (no
 // recorded active model) is initialized from the config's model ID
 // and serve reaches Operational — NOT an upgrade.
 func TestUpgrade_StartupRouting_FirstRunInit(t *testing.T) {
@@ -281,7 +274,7 @@ func TestUpgrade_StartupRouting_FirstRunInit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("StatusSnapshot: %v", err)
 	}
-	// D6: first-run init is NOT an upgrade. Observable signal:
+	// First-run init is NOT an upgrade. Observable signal:
 	// Query.State = Operational, no upgrade reason on either path.
 	// Ingest.State's tail-dependence is asserted only NOT to be
 	// upgrade-related (same rationale as the Match test).
@@ -290,15 +283,15 @@ func TestUpgrade_StartupRouting_FirstRunInit(t *testing.T) {
 			s.Query.State, availability.StateOperational, s.Query.Reason)
 	}
 	if strings.Contains(s.Query.Reason, availability.ReasonUpgradeInProgress) {
-		t.Errorf("Query.Reason = %q contains upgrade-in-progress on first-run init; D6 violation",
+		t.Errorf("Query.Reason = %q contains upgrade-in-progress on first-run init; init must not enter upgrade mode",
 			s.Query.Reason)
 	}
 	if strings.Contains(s.Ingest.Reason, availability.ReasonUpgradeInProgress) {
-		t.Errorf("Ingest.Reason = %q contains upgrade-in-progress on first-run init; D6 violation",
+		t.Errorf("Ingest.Reason = %q contains upgrade-in-progress on first-run init; init must not enter upgrade mode",
 			s.Ingest.Reason)
 	}
 	if s.Upgrade != nil && s.Upgrade.InProgress {
-		t.Errorf("Upgrade.InProgress = true on first-run init path (D6 says init is NOT an upgrade)")
+		t.Errorf("Upgrade.InProgress = true on first-run init path (init is NOT an upgrade)")
 	}
 
 	// Confirm the DB now records the config's model ID as active.
@@ -310,7 +303,7 @@ func TestUpgrade_StartupRouting_FirstRunInit(t *testing.T) {
 }
 
 // TestUpgrade_StartupRouting_ConfigRevertedMidUpgrade_CancelsAndServes
-// is the b.8cm regression: start an upgrade, set the config back to the
+// is the regression: start an upgrade, set the config back to the
 // old model, restart serve. Serve must come up healthy on the old
 // (still active) model with no pending upgrade left. See the file
 // comment, "Config reverted mid-upgrade".
@@ -402,7 +395,7 @@ func TestUpgrade_StartupRouting_ConfigRevertedMidUpgrade_CancelsAndServes(t *tes
 }
 
 // TestUpgrade_StartupRouting_ConfigRevertedBeforeFirstBatch_NamesRecordedTarget
-// is the b.uei regression on the cancel route: an upgrade whose entry
+// is the regression on the cancel route: an upgrade whose entry
 // recorded its target but whose re-embed wrote nothing yet (no target
 // vectors to name it by), then the config set back to the active model.
 // Serve's cancel line names the target from the upgrade-state row, not
@@ -466,15 +459,10 @@ func TestUpgrade_StartupRouting_ConfigRevertedBeforeFirstBatch_NamesRecordedTarg
 	}
 }
 
-// TestUpgrade_NeverWedge_FailAfterProbeDuringUpgradeEntry — deferred
-// until E15 Epic Task 2's upgrade engine lands. See file-header
-// deferral comment for full context.
-//
-// The test body below asserts the SR-4.2 non-wedge contract as written:
-// a fault after successful probe during upgrade-mode entry must exit
-// non-zero rather than idle NotOperational forever. Once the engine
-// drives the re-embed pass, the FAIL_AFTER_PROBE arm below will
-// surface to the process's exit path and this test will run untouched.
+// TestUpgrade_NeverWedge_FailAfterProbeDuringUpgradeEntry asserts that a
+// fault after successful probing during upgrade entry exits non-zero
+// rather than idling NotOperational forever. The non-empty seeded corpus
+// forces the re-embed pass to reach the injected fault.
 func TestUpgrade_NeverWedge_FailAfterProbeDuringUpgradeEntry(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()

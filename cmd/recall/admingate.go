@@ -1,7 +1,6 @@
 package main
 
-// The admin gate on operator commands (SR-12.6, SR-3.4, SR-13.1,
-// SR-15.1).
+// The admin gate on operator commands.
 //
 // In every connector deployment, enforced or disabled, and whenever a
 // recall config file is invalid, every command under a command carrying
@@ -41,8 +40,8 @@ package main
 // loads the admin secret through loadAdminSecret (adminsecret.go), which
 // writes the secret's fixed message when the file is rejected or the
 // secret insecure; in open mode nothing reads the secrets file and the
-// gate writes nothing, so open-mode output and exit codes are unchanged
-// (SR-17). A failure to resolve the state directory or probe the
+// gate writes nothing, so open-mode output and exit codes are
+// unchanged. A failure to resolve the state directory or probe the
 // database fails the call closed with that error.
 //
 // # The refusal
@@ -50,8 +49,8 @@ package main
 // core.OperatorRefusalError, rendered by the execute seam as
 // `recall: admin caller required` on stderr, exit code 1, nothing on
 // stdout (the gate silences cobra's usage block on any error it
-// returns). It is unstamped, so it is no invocation-log rejection class
-// (SR-11.3), and it never echoes the declared value.
+// returns). It is unstamped, so it is no invocation-log rejection
+// class, and it never echoes the declared value.
 
 import (
 	"io"

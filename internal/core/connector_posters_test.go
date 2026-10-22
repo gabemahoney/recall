@@ -1,7 +1,6 @@
 package core_test
 
-// Scope: the poster and membership recorder (SR-7, SR-4.1, Epic 9 AC 2
-// and 3), the single home of the poster rules and the membership
+// Scope: the poster and membership recorder, the single home of the poster rules and the membership
 // snapshot semantics: which observations create posters, name accrual
 // in the compare form with test-clock times, the current name, the
 // A->B->A rename (across seconds and within one held second), the
@@ -10,7 +9,7 @@ package core_test
 // partial reports from a failed read, and failed refreshes.
 //
 // Not here: store round-trips (internal/store/connector_store_test.go),
-// the SR-8.6 lookup form (internal/namenorm), the message path's
+// the lookup form (internal/namenorm), the message path's
 // effects on items (connector_messages_test.go, whose connectorInstance
 // helper this file uses) and the runner's failure isolation
 // (internal/connector/runner_test.go).
@@ -215,7 +214,7 @@ func TestCurrentName_OnlyPosterReportsSetIt(t *testing.T) {
 	}
 }
 
-// TestRename_ABA is Epic 9 AC 2: A->B->A leaves exactly two names, A
+// TestRename_ABA proves A->B->A leaves exactly two names, A
 // current and A's last-seen sequence after B's, across seconds, with
 // the clock held for all three reports, and within one batch (one
 // cycle), where report order decides.
@@ -335,7 +334,7 @@ func TestPosterIdentity_SharedNamesNeverMerge(t *testing.T) {
 
 type memberState = map[string]bool // native ID -> current
 
-// TestMembership_Reports is Epic 9 AC 3 for successful reports: joins
+// TestMembership_Reports covers successful reports: joins
 // and leaves flip the current flag and keep every row. A complete
 // report makes every unlisted member not current. An incomplete report
 // makes its confirmed non-members not current and, per the accepted

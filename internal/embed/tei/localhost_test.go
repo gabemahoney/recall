@@ -1,5 +1,5 @@
-// Loopback-enforcement tests for tei.New (t3.o7w.cc.v8.jp acceptance
-// criteria). SR-7.1 forbids off-box embedding traffic; New refuses
+// Loopback-enforcement tests for tei.New. Off-box embedding traffic
+// is forbidden; New refuses
 // non-loopback base URLs at construction — this file pins the
 // accepted spellings and pins that a rejected URL causes no dial.
 package tei
@@ -13,7 +13,7 @@ import (
 )
 
 // TestNew_AcceptsLoopbackForms pins the three loopback spellings
-// documented in the E3 breakdown (127.0.0.1, ::1, localhost) — all of
+// supported by the constructor (127.0.0.1,::1, localhost) — all of
 // which the config package's IsLoopbackHost accepts. A regression that
 // stops accepting one of these silently breaks operator config.
 func TestNew_AcceptsLoopbackForms(t *testing.T) {

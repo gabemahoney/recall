@@ -1,7 +1,6 @@
 package store
 
-// FTS5/BM25 lexical retrieval primitive (SR-5.1 lexical, SR-5.2
-// filter-first).
+// FTS5/BM25 lexical retrieval primitive with filter-first retrieval.
 //
 // # Discipline
 //
@@ -11,7 +10,7 @@ package store
 //     input can inject operators, prefix matches, column filters, or
 //     boolean grouping into the underlying MATCH expression, and no user
 //     input can cause an FTS syntax error. (unicode61 with
-//     remove_diacritics=2, the E1 schema tokenizer, does the actual term
+//     remove_diacritics=2, the schema tokenizer, does the actual term
 //     splitting inside the quoted string.)
 //   - The filter constrains the population BEFORE k. We evaluate the
 //     first-class ListFilter dimensions (source/scope/after/before/
@@ -22,14 +21,14 @@ package store
 //     Go-side rejections.
 //   - SQLite bm25() is lower-is-better. We transform to higher-is-
 //     better here — this is the SINGLE documented site for the
-//     transform; E4 RRF and E6 recency inherit whatever comes out of
+//     transform; RRF and recency inherit whatever comes out of
 //     Score. The chosen mapping is score = -bm25(...): monotone,
 //     preserves ordering, and keeps 0 as "no signal" for well-known
 //     comparison points.
-//   - Deterministic tiebreak on item ID DESC matches E1 browse's
-//     `ORDER BY timestamp DESC, id DESC` convention so E5 keyset
+//   - Deterministic tiebreak on item ID DESC matches browse's
+//     `ORDER BY timestamp DESC, id DESC` convention so keyset
 //     pagination has a total order.
-//   - The FTS row is filtered by `kind = 'item'` so E7's chunk rows can
+//   - The FTS row is filtered by `kind = 'item'` so chunk rows can
 //     coexist in the same index without leaking into lexical item
 //     search additively.
 
@@ -59,8 +58,8 @@ type LexicalHit struct {
 //
 // A limit <= 0 means "no LIMIT clause" — return the full ranked
 // population. Core uses this when pair predicates are present so
-// filtering-then-capping in Go honors SR-5.2 ("k against the filtered
-// candidate population"). Callers with no post-filter step should
+// filtering-then-capping in Go applies k against the filtered
+// candidate population. Callers with no post-filter step should
 // always pass a positive limit.
 //
 // Whitespace-only text yields an empty result without querying (defence
@@ -76,17 +75,15 @@ func (s *Store) LexicalSearch(ctx context.Context, text string, f ListFilter, li
 // AND, so an item counts as a hit if it contains ANY of the query
 // tokens. BM25 still ranks items with more overlapping tokens higher.
 //
-// This variant exists SOLELY for E4 hybrid's lexical leg. Rationale:
-// RRF (SR-5.1 hybrid) expects each leg to return a ranked candidate
+// This variant exists SOLELY for hybrid's lexical leg. Rationale:
+// RRF (hybrid) expects each leg to return a ranked candidate
 // population where recall-heavy retrieval is preferred and ranking
 // discriminates within it — an all-token-AND leg zeroes-out on any
-// multi-word natural-language query (e.g. corp-scale mixed queries per
-// the PRD's mixed-query criterion) and degenerates RRF to
+// multi-word natural-language query (including corpus-scale mixed queries) and
+// degenerates RRF to
 // semantic-only. Pure `--mode lexical` retains the exact-token AND
-// contract (E2) via LexicalSearch and MUST route through that function
-// unchanged; this sibling is not a general replacement. See decision
-// note t2.o7w.id.ot for the escalation record and SR-5.1 for the
-// hybrid contract this satisfies.
+// contract via LexicalSearch and MUST route through that function
+// unchanged; this sibling is not a general replacement.
 //
 // Quoting/escaping discipline is byte-identical to LexicalSearch: each
 // whitespace token is wrapped as an FTS5 double-quoted literal with
@@ -98,8 +95,8 @@ func (s *Store) LexicalSearchAny(ctx context.Context, text string, f ListFilter,
 
 // lexicalSearchImpl is the shared body of LexicalSearch and
 // LexicalSearchAny. anyToken selects the FTS5 token joiner: false is
-// implicit-AND (E2 exact-token contract, pure lexical mode); true is
-// explicit-OR (hybrid's lexical leg, per t2.o7w.id.ot). Everything
+// implicit-AND (exact-token contract, pure lexical mode); true is
+// explicit-OR (hybrid's lexical leg). Everything
 // downstream of the match expression — filter application, BM25
 // negation, tiebreak, annotation attach — is identical between the two
 // callers, so keeping this in one place preserves LexicalSearch's
@@ -217,8 +214,8 @@ type ChunkLexicalHit struct {
 // that matched. A cf with a present but empty ItemIDs set returns no hits
 // without querying.
 //
-// f.Conversations restricts the chunks on their own (source, scope)
-// (SR-12.4 item 7), in the same WHERE as MATCH, so an invisible chunk
+// f.Conversations restricts the chunks on their own (source, scope),
+// in the same WHERE as MATCH, so an invisible chunk
 // never takes a rank or a LIMIT slot. Restricted-empty returns no hits.
 // f.Author and f.Authors are ignored (a chunk has no single author; use
 // cf, whose Items carries them per constituent). Unrestricted adds no SQL.
@@ -311,9 +308,8 @@ func buildFTSMatchExpr(text string) (string, bool) {
 
 // buildFTSMatchExprWith is the joiner-parameterized form of
 // buildFTSMatchExpr. anyToken=false yields implicit-AND (same string
-// as buildFTSMatchExpr — pure lexical / E2); anyToken=true joins with
-// ` OR ` between the quoted phrases (hybrid's lexical leg, per
-// decision t2.o7w.id.ot; SR-5.1 hybrid contract).
+// as buildFTSMatchExpr — pure lexical); anyToken=true joins with
+// ` OR ` between the quoted phrases (hybrid's lexical leg).
 //
 // The per-token quoting/escaping is IDENTICAL in both modes: each
 // token becomes a double-quoted FTS5 phrase with internal `"` doubled.

@@ -1,6 +1,6 @@
 package acceptance
 
-// Regression guard for b.r1z: the acceptance suite's build helpers must
+// Regression guard: the acceptance suite's build helpers must
 // not leave fresh `recall-*` scratch directories behind in os.TempDir().
 //
 // Background. Two `sync.Once` build helpers used to mint a fresh
@@ -19,7 +19,7 @@ package acceptance
 // violated (a new recall-serve-lifecycle-* dir per run) and the new code
 // upholds (the build output lives under the cache dir, not TempDir).
 //
-// WHICH DIR. Since b.hwb, os.TempDir() in this process is not the shared
+// WHICH DIR. With the per-process temp root, os.TempDir() in this process is not the shared
 // $TMPDIR but the process's private instance from testkit/proctmp
 // (<$TMPDIR>/recall-tmp/proc-*/, linked through testkit), where every
 // os.MkdirTemp("", ...) of the run lands; the next recall test process
@@ -43,7 +43,7 @@ import (
 )
 
 // recallTempPrefixes are the os.MkdirTemp("", ...) prefixes that an
-// ACCEPTANCE run can itself produce — restricted deliberately (b.r1z test
+// ACCEPTANCE run can itself produce — restricted deliberately (test
 // review item 4) to prefixes reachable from this package's build helpers:
 //
 //   - recall-testkit-surface-   — testkit.EnsureRecallBinary, reached via
@@ -99,7 +99,7 @@ func snapshotRecallTempDirs() (map[string]struct{}, error) {
 	return out, nil
 }
 
-// TestMain wraps the acceptance suite with the b.r1z leak guard. It
+// TestMain wraps the acceptance suite with the leak guard. It
 // snapshots recall-* entries in os.TempDir() before and after the run and
 // reports (via a non-zero exit) any that the run newly created. Parallel
 // tests finish inside m.Run, so the after-snapshot sees their output too.
@@ -130,7 +130,7 @@ func TestMain(m *testing.M) {
 				// suite's exit code: a failing run that also leaked scratch
 				// should still surface the leak (otherwise the report is
 				// suppressed exactly when things are already going wrong).
-				println("b.r1z leak guard: acceptance run left new recall-* dirs in os.TempDir() (" + os.TempDir() + "):")
+				println("leak guard: acceptance run left new recall-* dirs in os.TempDir() (" + os.TempDir() + "):")
 				for _, name := range leaked {
 					println("  " + name)
 				}

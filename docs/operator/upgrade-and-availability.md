@@ -185,7 +185,7 @@ When the upgrade completes:
 - Both paths return to their state without an upgrade: `operational` when
   healthy, except that with no connector instance configured (as in open
   mode) the ingest path reads `not_operational` with
-  `no ingest source configured` ([Failure matrix](#failure-matrix-sr-8)).
+  `no ingest source configured` ([Failure matrix](#failure-matrix)).
 - Connector instances resume message ingest at their next cycle, from their
   stored cursors. A page cut short by the window is fetched again;
   re-delivery is idempotent, so that is harmless.
@@ -747,7 +747,7 @@ makes the query path `not_operational`, so it never affects queries.
 becomes a connector deployment gets this rule on the MCP surface at the next
 serve start; a one-shot `recall query` resolves the kind on each invocation.
 
-### Failure matrix (SR-8)
+### Failure matrix
 
 | Failure condition | Query path | Ingest path | Notes |
 |-------------------|-----------|-------------|-------|

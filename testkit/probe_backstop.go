@@ -10,7 +10,7 @@ import "time"
 // full-suite load even a local fake, an in-process store read or an
 // in-memory SQLite ping can miss it, and the probe then reports its
 // timeout result, so the test would fail on host speed rather than on
-// what it checks (b.vya). A minute is a backstop far beyond what such a
+// what it checks. A minute is a backstop far beyond what such a
 // probe needs: a hung probe still fails the test, only later. It is also
 // the context bound of a health check a harness runs itself, outside
 // availability.Probes, whose answer must not depend on host speed

@@ -1,13 +1,13 @@
 package core_test
 
-// Query-log capture tests (t3.vfd.ii.q8.2q, SR-7.4). This file is the
-// core-tier witness that core.QueryPage writes the SR-1.1 query_log /
+// Query-log capture tests. This file is the
+// core-tier witness that core.QueryPage writes the query_log /
 // query_results rows with the right shape on every path — fresh execution,
 // fresh refusal, continuation append, replay, and forced write failure —
-// plus the SR-3.3 no-write paths (refused continuation, validation
+// plus the no-write paths (refused continuation, validation
 // failure, pre-feature cursor).
 //
-// # Conventions (deliberate, per the subtask)
+// # Conventions (deliberate, for these tests)
 //
 //   - package core_test, not in-package: testkit imports core, so an
 //     in-package test would cycle through the testkit querylog reader.
@@ -15,7 +15,7 @@ package core_test
 //   - ALL query_log / query_results reads and the forced-failure fixture go
 //     through the testkit helpers (ReadQueryLog / ReadQueryResults /
 //     BreakQueryLog). No test here hand-writes SQL against those tables
-//     (SR-7.3) and no corpus/label/SQL literal appears (SR-10.1 lint).
+//      and no corpus/label/SQL literal appears (lint).
 //   - Surface labels come through the core.Surface* constants; refusal
 //     reasons through availability.Reason* constants; query text through
 //     testkit.Token* constants. Nothing is spelled as a bare literal.
@@ -30,9 +30,9 @@ package core_test
 //   - contains (pagination_engine_test.go): tiny substring shim.
 // They are NOT redefined here.
 //
-// # Logging-OFF zero-writes (t3.vfd.ke.ou.nt, SR-7.4)
+// # Logging-OFF zero-writes
 //
-// The SR-3 logging-OFF scenarios live below as siblings of the fresh /
+// The logging-OFF scenarios live below as siblings of the fresh /
 // continuation capture tests, driving the same browseCaptureRequest helper
 // with core.WithQueryLogging(false): a fresh page leaves query_log AND
 // query_results empty; a continuation (including one whose fresh page also
@@ -138,9 +138,9 @@ func emptyFilterJSON(t *testing.T) string {
 	return string(b)
 }
 
-// TestQueryLogCapture_FreshRow_AllColumns is the SR-3.1 fresh-executed
+// TestQueryLogCapture_FreshRow_AllColumns is the fresh-executed
 // witness: one browse page through core.QueryPage writes exactly ONE
-// query_log row whose every SR-1.1 column matches the resolved query, plus
+// query_log row whose every column matches the resolved query, plus
 // one query_results row per delivered envelope (ranks 1..n, item_id =
 // smallest constituent id, delivered score). Surface is stamped via the
 // core constant (WithSurface). Latency is asserted non-null and bounded,
@@ -172,7 +172,7 @@ func TestQueryLogCapture_FreshRow_AllColumns(t *testing.T) {
 	if !testkit.WellFormedRequestID(row.RequestID) {
 		t.Errorf("row request_id %q is not a well-formed v4 UUID", row.RequestID)
 	}
-	// surface: the resolved SR-3.1 label, compared via the core constant.
+	// surface: the resolved label, compared via the core constant.
 	if row.Surface != core.SurfaceCLI {
 		t.Errorf("row surface = %q, want %q", row.Surface, core.SurfaceCLI)
 	}
@@ -213,9 +213,9 @@ func TestQueryLogCapture_FreshRow_AllColumns(t *testing.T) {
 	if row.LatencyMS.Int64 < 0 || row.LatencyMS.Int64 > latencyCeilingMS {
 		t.Errorf("row latency_ms = %d, want 0..%d", row.LatencyMS.Int64, latencyCeilingMS)
 	}
-	// Intent NULL (Epic 5 fills it).
+	// No intent was supplied, so it remains NULL.
 	if row.Intent.Valid {
-		t.Errorf("row intent = %q, want NULL (Epic 5 territory)", row.Intent.String)
+		t.Errorf("row intent = %q, want NULL", row.Intent.String)
 	}
 
 	// One query_results row per delivered envelope: ranks 1..n contiguous,
@@ -240,7 +240,7 @@ func TestQueryLogCapture_FreshRow_AllColumns(t *testing.T) {
 	}
 }
 
-// TestQueryLogCapture_RefusalRow is the SR-3.2 fresh-refusal witness: a
+// TestQueryLogCapture_RefusalRow is the fresh-refusal witness: a
 // fresh query the availability gate refuses writes ONE refused=1 row
 // (reason set, result_count=0, has_more=0, zero result rows, latency set),
 // and the refusal error still propagates unchanged. Continuation refusals
@@ -292,7 +292,7 @@ func TestQueryLogCapture_RefusalRow(t *testing.T) {
 	}
 }
 
-// TestQueryLogCapture_ContinuationAppend is the SR-3.3 continuation
+// TestQueryLogCapture_ContinuationAppend is the continuation
 // witness: a second page appends its result rows under the SAME query_log
 // row with ranks continuing Delivered+1.., result_count updated to the
 // cumulative ABSOLUTE count, has_more to the page value, while the
@@ -375,7 +375,7 @@ func TestQueryLogCapture_ContinuationAppend(t *testing.T) {
 	}
 }
 
-// TestQueryLogCapture_ReplayDoesNotInflate is the SR-3.3 replay-safety
+// TestQueryLogCapture_ReplayDoesNotInflate is the replay-safety
 // witness: re-serving the SAME continuation cursor appends duplicate
 // result rows but leaves the absolute counters (result_count, has_more)
 // STABLE — the store SETs them, never accumulates.
@@ -435,7 +435,7 @@ func TestQueryLogCapture_ReplayDoesNotInflate(t *testing.T) {
 	}
 }
 
-// TestQueryLogCapture_RefusedContinuation_WritesNothing pins SR-3.3: a
+// TestQueryLogCapture_RefusedContinuation_WritesNothing pins a
 // refused CONTINUATION (the refusal write is fresh-only) leaves the store
 // exactly as the fresh page left it — no new row, no counter/latency
 // change, no result rows appended.
@@ -532,7 +532,7 @@ func TestQueryLogCapture_ValidationFailure_WritesNothing(t *testing.T) {
 // no-write path.
 const cursorGarbage = "!!!not-a-valid-cursor!!!"
 
-// TestQueryLogCapture_PreFeatureCursor_SilentSkip pins SR-1.2/SR-3.4: a
+// TestQueryLogCapture_PreFeatureCursor_SilentSkip pins a
 // continuation of a pre-feature cursor (a cursor whose decoded request_id
 // is empty) serves normally but the append is a SILENT skip — the
 // originating row is absent (store.ErrNotFound), so nothing is written and
@@ -574,7 +574,7 @@ func TestQueryLogCapture_PreFeatureCursor_SilentSkip(t *testing.T) {
 	}
 }
 
-// TestQueryLogCapture_FailureIsolation_BrokenTable is the SR-3.4 witness:
+// TestQueryLogCapture_FailureIsolation_BrokenTable is the witness:
 // with the query_log table renamed out from under the live handle
 // (BreakQueryLog), a fresh query's returned Page is EQUAL to a healthy
 // run's Page on every field EXCLUDING request_id (each fresh run mints its
@@ -604,7 +604,7 @@ func TestQueryLogCapture_FailureIsolation_BrokenTable(t *testing.T) {
 	reqBroken := browseCaptureRequest(t, 4, 100)
 	broken, err := core.QueryPage(ctx, hBroken.Store, reqBroken, testkit.OpenVisibility,
 		core.WithQueryLogDiagnostics(&diag))
-	// SR-3.4: the write failure is swallowed — no error reaches the caller.
+	// the write failure is swallowed — no error reaches the caller.
 	if err != nil {
 		t.Fatalf("broken-table fresh page: err = %v, want nil (write failure must be isolated)", err)
 	}
@@ -644,16 +644,15 @@ func TestQueryLogCapture_FailureIsolation_BrokenTable(t *testing.T) {
 	// writer it is handed, never to stdout — so there is nothing to assert
 	// here; CLI-tier stdout cleanliness is covered by the acceptance suite.)
 	if diag.Len() == 0 {
-		t.Errorf("diagnostics writer got no failure line; SR-3.4 requires one on a write failure")
+		t.Errorf("diagnostics writer got no failure line; a diagnostic is required on a write failure")
 	}
 	if broken.RequestID != nil && !contains(diag.String(), *broken.RequestID) {
 		t.Errorf("diagnostics line %q must name the request_id %q", diag.String(), *broken.RequestID)
 	}
 }
 
-// TestQueryLogCapture_LoggingOff_FreshWritesNothing is the SR-3 / SR-7.4
-// logging-OFF fresh witness (Epic 3 option landed, default enabled;
-// t3.vfd.ke.ou.nt handoff): a fresh browse page run with
+// TestQueryLogCapture_LoggingOff_FreshWritesNothing is the
+// logging-OFF fresh witness: a fresh browse page run with
 // core.WithQueryLogging(false) leaves BOTH query_log and query_results
 // empty, yet the served Page is otherwise identical to the enabled path —
 // an ephemeral request_id is still minted, well-formed, and rides the
@@ -677,7 +676,7 @@ func TestQueryLogCapture_LoggingOff_FreshWritesNothing(t *testing.T) {
 	if !testkit.WellFormedRequestID(*page.RequestID) {
 		t.Errorf("logging-off fresh page: request_id %q is not a well-formed v4 UUID", *page.RequestID)
 	}
-	// The minted id rides the emitted cursor (SR-2.1/2.2): decode it back and
+	// The minted id rides the emitted cursor: decode it back and
 	// compare — the chain carries the id even though nothing was persisted.
 	if page.NextCursor != nil {
 		payload, err := core.DecodeCursor(*page.NextCursor)
@@ -704,7 +703,7 @@ func TestQueryLogCapture_LoggingOff_FreshWritesNothing(t *testing.T) {
 }
 
 // TestQueryLogCapture_LoggingOff_ContinuationWritesNothing pins the
-// logging-OFF CONTINUATION zero-writes contract (SR-3 / SR-7.4): a chain
+// logging-OFF CONTINUATION zero-writes contract: a chain
 // whose fresh page ALSO ran with logging off appends nothing on
 // continuation — no row created, no counter mutated — while the Page
 // semantics are unchanged. The ephemeral request_id minted on the fresh
@@ -770,7 +769,7 @@ func TestQueryLogCapture_LoggingOff_ContinuationWritesNothing(t *testing.T) {
 }
 
 // TestQueryLogCapture_LoggingOn_ThenOff_MutatesNothing pins the mixed-mode
-// contract (SR-3 / SR-7.4): a chain whose FRESH page ran with logging ON,
+// contract: a chain whose FRESH page ran with logging ON,
 // then continued with logging OFF, mutates NOTHING on the continuation —
 // the fresh row is byte-identical before and after, no result rows are
 // appended — while the Page semantics (echoed request_id, cursor carriage,
@@ -831,16 +830,16 @@ func TestQueryLogCapture_LoggingOn_ThenOff_MutatesNothing(t *testing.T) {
 	}
 }
 
-// # Intent capture (t3.vfd.g3.zy.qk, SR-5.1)
+// # Intent capture
 //
-// The tests below witness the Epic-5 core intent contract via the same
+// The tests below witness the core intent contract via the same
 // browseCaptureRequest fixture and the testkit querylog reader — no
 // hand-rolled SQL, NULL asserted as sql.NullString.Valid==false (never
 // ""). The intent literals here are DIAGNOSTIC strings — a
 // natural-language "question behind the query" — not corpus data: they
 // name no channel/author/external-id and share no corpus text fragment,
 // so they sit inline (like samplePayloadRequestID in cursor_test.go)
-// rather than in testkit and stay outside the SR-10.1 deny-set.
+// rather than in testkit and stay outside the deny-set.
 
 // intentQuestion is the canonical well-formed intent literal: a trimmed
 // diagnostic sentence with interior spacing preserved. Persisted verbatim.
@@ -855,7 +854,7 @@ const intentPadded = "  \t why did the nightly rollup job stall \n "
 // same as an absent intent.
 const intentWhitespaceOnly = " \t\n  "
 
-// TestQueryLogCapture_Intent_PersistsAndNormalizes is the SR-5.1
+// TestQueryLogCapture_Intent_PersistsAndNormalizes is the
 // fresh-executed intent witness: a fresh browse page carrying an intent
 // stamps query_log.intent per the core normalization — exact string
 // persisted, leading/trailing whitespace trimmed, empty / whitespace-only
@@ -907,7 +906,7 @@ func TestQueryLogCapture_Intent_PersistsAndNormalizes(t *testing.T) {
 	}
 }
 
-// TestQueryLogCapture_Intent_RefusedFreshRowPersists is the SR-5.1
+// TestQueryLogCapture_Intent_RefusedFreshRowPersists is the
 // refused-fresh witness: a fresh query the availability gate refuses,
 // supplying a padded intent, writes its refused=1 row with the TRIMMED
 // intent — not NULL. Intent is consumed on BOTH fresh-row writes, so the
@@ -940,7 +939,7 @@ func TestQueryLogCapture_Intent_RefusedFreshRowPersists(t *testing.T) {
 }
 
 // TestQueryLogCapture_Intent_ContinuationPreservesAndCursorCarriesNone
-// pins two halves of the SR-5.1 continuation contract: (1) a continuation
+// pins two halves of the continuation contract: (1) a continuation
 // does NOT re-write or clear the originating row's intent — the fresh
 // query's trimmed value survives byte-identically on the row after
 // page 2; and (2) the emitted cursor carries NO intent (intent is not a
@@ -1005,7 +1004,7 @@ func TestQueryLogCapture_Intent_ContinuationPreservesAndCursorCarriesNone(t *tes
 	}
 }
 
-// TestQueryLogCapture_Intent_NoBehaviorChange pins the SR-5.1 isolation
+// TestQueryLogCapture_Intent_NoBehaviorChange pins the isolation
 // guarantee: intent has NO effect on the served response. The returned
 // core.Page — result identity, ordering, scores, has_more, cursor
 // presence — is byte-identical whether or not a fresh query supplies an
@@ -1059,16 +1058,16 @@ func TestQueryLogCapture_Intent_NoBehaviorChange(t *testing.T) {
 	}
 }
 
-// # Poster filter capture (t3.4oh.j7.2d.14, SR-9.1 / SR-17)
+// # Poster filter capture
 //
 // query_log.filters_json records the poster filter like any other filter
-// (SR-9.1), and a query that does not use it records no poster key at all
-// (SR-17: byte-identical to before the filter existed). The rows are read
+// and a query that does not use it records no poster key at all
+// (byte-identical to before the filter existed). The rows are read
 // through the same testkit querylog reader; filters_json is DECODED and
 // its key set asserted, never compared against the codec's own output, so
 // a codec change that leaks a poster key onto an unfiltered query (or
 // drops it from a filtered one) fails here. The poster-carrying store is
-// Epic 9's JSONL main fixture (testkit.Load with Options.JSONL), whose
+// JSONL main fixture (testkit.Load with Options.JSONL), whose
 // posters and names are testkit constants.
 
 // filterSpecKeysUnused is the decoded key set of filters_json for a query
@@ -1079,7 +1078,7 @@ var filterSpecKeysUnused = []string{"Source", "Scope", "Author", "After", "Befor
 // value (FilterSpec.Poster, no JSON tag name of its own).
 const filterSpecKeyPoster = "Poster"
 
-// loadPosterCaptureStore loads Epic 9's JSONL main fixture: a store whose
+// loadPosterCaptureStore loads the JSONL main fixture: a store whose
 // poster records the poster filter resolves against.
 func loadPosterCaptureStore(t *testing.T) *testkit.Handle {
 	t.Helper()
@@ -1162,7 +1161,7 @@ func assertFiltersJSONPoster(t *testing.T, row testkit.QueryLogEntry, value stri
 	}
 }
 
-// TestQueryLogCapture_PosterFilter_FreshRowRecordsValue pins SR-9.1: a
+// TestQueryLogCapture_PosterFilter_FreshRowRecordsValue pins a
 // fresh query with the poster filter writes one row whose filters_json
 // carries the poster value beside the other filter keys — whether the
 // value resolves by poster ID, by an accrued name, or to nobody (a
@@ -1268,7 +1267,7 @@ func TestQueryLogCapture_PosterFilter_ContinuationLeavesFiltersJSON(t *testing.T
 	}
 }
 
-// TestQueryLogCapture_PosterFilter_UnusedHasNoPosterKey pins SR-17: a
+// TestQueryLogCapture_PosterFilter_UnusedHasNoPosterKey pins a
 // query that does not use the poster filter records filters_json with
 // exactly the pre-existing keys and no poster key — on the legacy corpus
 // and on a store that holds poster records alike.

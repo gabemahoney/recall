@@ -23,8 +23,7 @@ doc gives the rules those values sit in, not the values themselves.
 - Poster records are public. Lookup applies no visibility filter.
 - There are **no name embeddings** and **no nickname table**. A
   nickname that shares no spelling or sound with the name is not
-  found. Either would be adopted only if it clears the SR-10.4
-  adoption bar in the
+  found. Either would be adopted only if it clears the adoption bar in the
   [name-matching eval](../../test/eval/README.md#the-name-matching-eval),
   whose embedding arm runs against the live embedding sidecar. The
   embedding arm does not clear it, so names are not embedded
@@ -248,11 +247,11 @@ embedding arm's run leaves the table and threshold unchanged
 
 Embeddings are **not adopted** for name matching. The embedding arm of
 the [name-matching eval](../../test/eval/README.md#the-name-matching-eval)
-is run once, in the default variant, against the live embedding
-sidecar, and does not meet the SR-10.4 adoption bar. The evidence is
-[`test/eval/results/b.4oh-name-eval.json`](../../test/eval/results/b.4oh-name-eval.json),
-written from a clean tree (`run.dirty` is `false`); every number below
-is copied from it.
+was evaluated in the default variant against the live embedding sidecar
+and did not meet the adoption bar. The recorded comparison below came
+from a clean tree (`run.dirty` was `false`). Its raw output is not a test
+fixture and is not retained in the repository. These historical results
+do not establish validation of the current revision.
 
 ### The set
 
@@ -302,7 +301,7 @@ total is the count of wrong-poster candidates.
 
 ### The bar and the verdict
 
-- **Bar (SR-10.4, kept strict):** the embedding arm must raise the
+- **Bar:** the embedding arm must raise the
   overall top-5 hit rate by at least 5 points and must not raise the
   overall wrong-person rate.
 - **Verdict:** `top5_delta_points` 0, `wrong_person_rate_delta`

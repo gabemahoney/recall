@@ -1,15 +1,15 @@
 package store_test
 
 // Scope: the connector persistence primitives on the 007 and 008
-// tables (SR-2.2, SR-2.3): posters and their tri-state flags, accrued
+// tables: posters and their tri-state flags, accrued
 // name rows and the observation sequence, conversations and the
 // included set, ingest state, memberships and snapshots (including a
 // partial report recorded as a failed attempt), per-item connector data
 // and connector health. Each is pinned as a round-trip that survives a real close
 // and reopen of the same state directory (testkit.Restart), plus the
-// SR-2.3 lifetime rule for the store's item delete path.
+// The lifetime rule for the store's item delete path.
 //
-// Not here: the SR-7 rules (current name, A->B->A ordering, which
+// Not here: the rules (current name, A->B->A ordering, which
 // observations create posters) and the membership complete/incomplete
 // semantics live in internal/core/connector_posters_test.go.
 
@@ -83,7 +83,7 @@ func TestPosters_EnsureIsIdempotentAndIdentityIsTheID(t *testing.T) {
 	}
 	p, err := h.Store.GetPoster(ctx, testkit.ContractPosterID)
 	must(t, err, "GetPoster")
-	// The one linked source identity is the poster's own ID (SR-7.3);
+	// The one linked source identity is the poster's own ID;
 	// it is derived from the immutable ID and its two parts.
 	if p.ID != testkit.ContractPosterID || p.Instance != testkit.ContractInstance || p.NativeID != testkit.ContractPosterNative {
 		t.Fatalf("poster identity = (%q, %q, %q), want (%q, %q, %q)",
@@ -449,7 +449,7 @@ func TestMembership_PartialReportAppliesRowsAndRecordsAFailedAttempt(t *testing.
 	}
 }
 
-// TestLifetimes_ItemDeleteKeepsPostersNamesAndMemberships pins SR-2.3
+// TestLifetimes_ItemDeleteKeepsPostersNamesAndMemberships pins
 // for the store's delete path: propagating an item's delete removes
 // the item and its connector data, and leaves every poster, name and
 // membership row as it was.

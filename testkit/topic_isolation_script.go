@@ -1,6 +1,6 @@
 package testkit
 
-// The Topic isolation script (SR-17.6's isolation rule, II-7, SR-2.3): the
+// The Topic isolation script (the isolation rule, ): the
 // ordered requests of one bot (bot A) and the data of another (bot B), defined
 // once as data, so the in-process isolation test (internal/core
 // topics_isolation_test.go) and the acceptance isolation test run the same
@@ -26,7 +26,7 @@ package testkit
 //   - A step's caps, when set, are the caps of that one call; every other call
 //     runs under the defaults.
 //
-// # How a later Epic appends steps
+// # How to append steps
 //
 // Append a TopicIsolationStep to the end of a script (or a new script for
 // another owner) in the order the run must execute it; give it its expected
@@ -57,7 +57,7 @@ package testkit
 // # The status step
 //
 // Bot A's script ends with a status read (TopicIsolationStatusOwner): the
-// owner block of status's `topics` element (SR-12) for bot A, which must be
+// owner block of status's `topics` element for bot A, which must be
 // the step's WantTopicsStatus (bot A's own Topics, values and bytes, none
 // searchable yet because no model is recorded, none awaiting re-embedding)
 // and, like every other response, the same whether or not bot B's data is
@@ -66,7 +66,7 @@ package testkit
 // acceptance run also compares the CLI's table line and, with serve, MCP's
 // block with the CLI's.
 //
-// # The core script (remove and delete, Epic 8)
+// # The core script (remove and delete)
 //
 // TopicIsolationBotACoreScript is bot A's script followed by remove and delete
 // steps. The surfaces have no remove or delete yet, so the acceptance isolation
@@ -78,7 +78,7 @@ package testkit
 // be bot B's. When the surfaces gain remove and delete, the acceptance runner
 // takes the new operations and this script replaces the old one there.
 //
-// # The search script (lexical Topic search, Epic 3)
+// # The search script (lexical Topic search)
 //
 // TopicIsolationBotACoreSearchScript is the core script followed by bot A's
 // searches, read at the script's end state (two Topics: the re-created
@@ -100,7 +100,7 @@ package testkit
 // TopicSearchHit (a within-Topic step's rows carry no display key, so its
 // hits carry none).
 //
-// # The alias script (alias add and alias remove, Epic 4)
+// # The alias script (alias add and alias remove)
 //
 // TopicIsolationBotACoreAliasScript is the search script followed by bot A's
 // key changes on its companion Topic: an alias add (one alias a Topic of bot B
@@ -118,7 +118,7 @@ package testkit
 // surfaces, as does the in-process test.
 //
 // Values are the placeholders of topic_add_fixture.go, never a real person's
-// text (REQ-0).
+// text.
 
 import (
 	"fmt"
@@ -403,7 +403,7 @@ func isoACoreStatus() *availability.TopicsOwnerStatus {
 
 // isoAStatus is bot A's owner block at the end of its script: three Topics,
 // every value (none has a vector, no model being recorded: all not yet
-// searchable) and the storage bytes SR-3.5 counts, the live values' bytes
+// searchable) and the storage bytes counts, the live values' bytes
 // plus each live Topic's keys (one each: the fold-equal spelling adds none).
 func isoAStatus() *availability.TopicsOwnerStatus {
 	capKeys := TopicAddCapKeys()

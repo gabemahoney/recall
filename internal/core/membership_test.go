@@ -1,6 +1,6 @@
 package core_test
 
-// Scope: the core membership reads (SR-8.7, SR-8.8; SR-12.2, SR-12.4),
+// Scope: the core membership reads,
 // the one implementation behind `recall poster conversations`,
 // `recall conversation members` and their MCP tools, tested here with
 // explicit decisions (testkit.OpenVisibility and the membership seed's
@@ -32,7 +32,7 @@ package core_test
 //   - a call without a decision fails with no data, before validation
 //     and before the store is opened.
 //
-// Not here: the SR-11.3 caller checks and what each caller state sees
+// Not here: the caller checks and what each caller state sees
 // (caller_visibility_test.go, the read path x caller state table); the
 // cursor codec and its operation binding (cursor_test.go); the store's
 // empty-set restriction (internal/store/memberships_read_test.go);

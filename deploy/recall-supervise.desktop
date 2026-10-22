@@ -1,5 +1,5 @@
 [Desktop Entry]
-# recall's own autostart entry (SR-16.2). At login it runs the documented
+# recall's own autostart entry. At login it runs the documented
 # start command, which clears recall's explicit-stop marker and starts
 # recall's respawn loop in a new session with a minimal environment.
 # `make install` writes this file into its autostart directory, putting its

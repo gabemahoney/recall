@@ -1,6 +1,6 @@
 package core_test
 
-// Pagination engine tests (t3.o7w.4z.ez.yg ACs). Cover:
+// Pagination engine tests. Cover:
 //   - Full corpus walk in pages of k: union equals N, no dups, no gaps,
 //     final page HasMore=false / NextCursor==nil. Browse AND lexical
 //     pinned so both sort keys (timestamp DESC + ID DESC, score DESC +
@@ -12,7 +12,7 @@ package core_test
 //     MaxTotal<0 all rejected; K absent → DefaultK; MaxTotal=0 →
 //     DefaultMaxTotal.
 //
-// Request-id plumbing (SR-2.1/2.2, t3.vfd.1g.27.g5). Cover:
+// Request-id plumbing. Cover:
 //   - Fresh QueryPage mints a canonical LOWERCASE v4 UUID (8-4-4-4-12,
 //     version nibble 4, variant [89ab]) and mints a fresh unique id per
 //     repeated identical fresh query;
@@ -222,12 +222,12 @@ func TestQueryPage_CleanBoundary_MaxTotalAtPageEnd(t *testing.T) {
 		t.Errorf("page 2: NextCursor=%v; clean-boundary requires nil (design pin: absent)",
 			*page2.NextCursor)
 	}
-	// b.rgh: this is a budget-exhausted terminal page — delivered==max_total
+	// this is a budget-exhausted terminal page — delivered==max_total
 	// (8) while the corpus still has candidates (N>=9). The chain stopped on
 	// the delivery budget, not genuine exhaustion, so the truthful-truncation
 	// boolean must be true.
 	if !page2.MoreBeyondBudget {
-		t.Errorf("page 2: MoreBeyondBudget=false; budget exhausted at page end with candidates remaining must carry true (b.rgh)")
+		t.Errorf("page 2: MoreBeyondBudget=false; budget exhausted at page end with candidates remaining must carry true")
 	}
 }
 
@@ -547,7 +547,7 @@ func TestQueryPage_QuotaExhaustedEarlyReturn_EchoesChainID(t *testing.T) {
 
 // TestQueryPage_PreFeatureCursor_ServesWithoutRequestID pins the
 // backward-compat contract: a request-id-free cursor (a chain minted
-// before the SR-2.1 feature) serves normally, but its Page carries a
+// before query logging) serves normally, but its Page carries a
 // nil RequestID, the marshaled Page JSON OMITS the request_id key
 // entirely, and every downstream cursor stays id-free (continuations
 // never mint).

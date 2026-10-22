@@ -7,12 +7,12 @@ import (
 )
 
 // Embedder is the core-level contract every embedding backend
-// implements (SR-4.1). Two backends live behind it in E3: the TEI
+// implements. Two backends live behind it: the TEI
 // HTTP client (internal/embed/tei) that talks to the localhost model
 // server, and the deterministic fake (internal/embed/fake) that
 // powers unit-tier ranking tests. The seam is deliberately narrow —
-// batch, single, probe — so E14's availability signals and E15's
-// upgrade lifecycle can bolt on without churning the shape.
+// batch, single, probe — so availability signals and the upgrade
+// lifecycle can use it without churning the shape.
 //
 // All three methods must respect ctx cancellation. Implementations
 // return one of the typed errors below (BackendUnreachableError vs
@@ -20,7 +20,7 @@ import (
 // programmer errors (empty input, invalid model, etc.) may return
 // plain errors.
 //
-// No truncation (SR-10.8): a caller forbids truncation for one call by
+// No truncation: a caller forbids truncation for one call by
 // passing a context derived with WithNoTruncation to Embed or
 // EmbedOne. When NoTruncation reports true for the call's context, a
 // backend able to truncate input must refuse an over-limit input
@@ -55,8 +55,8 @@ type Embedder interface {
 
 	// Probe returns the served model identity and the dimension the
 	// backend produces. Probe does NOT refuse a non-1024 dimension —
-	// SR-4.1's dimension gate is owned by the E15 config loader
-	// (t3.o7w.zn.3b.fy), which consumes ProbeResult.Dim. Probe returns
+	// the dimension gate is owned by the config loader, which consumes ProbeResult.Dim.
+	// Probe returns
 	// BackendUnreachableError when the backend is not reachable so the
 	// bootstrap can distinguish that from a genuine identity report.
 	Probe(ctx context.Context) (ProbeResult, error)
@@ -87,7 +87,7 @@ func NoTruncation(ctx context.Context) bool {
 }
 
 // ProbeResult carries what the embed worker's bootstrap needs to
-// populate the DB's active-model row (SR-1.4) and what E15 needs to
+// populate the DB's active-model row and what the config loader needs to
 // validate the served dimension against store.EmbeddingDim.
 type ProbeResult struct {
 	// ModelID is the served model's canonical identity string. For
@@ -97,15 +97,15 @@ type ProbeResult struct {
 	ModelID string
 	// Dim is the vector dimension the backend produces. Reported
 	// as-is even when it disagrees with store.EmbeddingDim — the
-	// refusal lives in E15's config loader, not here.
+	// refusal lives in the config loader, not here.
 	Dim int
 }
 
 // BackendUnreachableError signals that the embedding backend could
 // not be contacted: DNS failure, connection refused, TLS handshake
 // failure, context cancellation while dialing, HTTP 5xx from the
-// server, request timeout. E14 will wire an availability surface
-// off this class of error; E3 only names it.
+// server, request timeout. Availability reporting can classify this
+// error without depending on a particular backend implementation.
 //
 // Callers should test with errors.As on the pointer type, or via
 // IsBackendUnreachable, so future fields on the struct do not force
@@ -136,7 +136,7 @@ func IsBackendUnreachable(err error) bool {
 // deliberately refused the request — HTTP 4xx, unparseable response
 // shape, batch entry too long, etc. It is distinct from
 // BackendUnreachableError because the corrective action is
-// different: unreachable is an ops problem (E14), rejected-input is
+// different: unreachable is an ops problem, rejected-input is
 // a caller problem (validate before send, or bug in the request
 // builder).
 type BackendRejectedInputError struct {

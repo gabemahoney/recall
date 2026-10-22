@@ -1,7 +1,6 @@
 package main
 
-// The `recall topic search` binding (SR-5.1, SR-5.9, SR-7.1, SR-7.3, SR-7.4,
-// SR-13.3, SR-14.2), driven in-process through Execute under isolate() over
+// The `recall topic search` binding, driven in-process through Execute under isolate() over
 // the deployment and Topics of topic_read_test.go (readStateRT), whose
 // helpers it reuses. Keys, values, owners and limits come from testkit; the
 // run-time tokens in the parse cases are generated.

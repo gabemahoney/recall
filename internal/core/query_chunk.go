@@ -1,26 +1,25 @@
 package core
 
-// Chunk-direct retrieval legs (b.dog productionization of spike b.hpq).
+// Chunk-direct retrieval legs.
 //
 // # Purpose
 //
 // The chunkify fold (foldItemHits; chunkify.go) promotes item hits to
 // their containing chunk. That path misses items whose vocabulary does NOT
-// match the query but whose CHUNK TEXT does (the b.56k vocabulary-mismatch
+// match the query but whose CHUNK TEXT does (a vocabulary-mismatch
 // failure). This file adds DIRECT chunk retrieval: FTS on chunk rows and/or
 // KNN on chunk embeddings, producing chunk envelopes that are merged with
 // whatever the existing item-side retrieval produced.
 //
 // # Integration model
 //
-// Unlike the spike (query_chunk_direct.go bolt-on), chunk legs are integrated
-// as first-class retrieval steps:
+// Chunk legs are integrated as first-class retrieval steps:
 //
 //   - Lexical mode: appendChunkLexicalHits adds FTS chunk hits after item hits
 //     have been collected and chunkified.
 //   - Semantic mode: the item semantic leg (semanticLeg) shares its SINGLE
 //     EmbedOne call with the chunk semantic leg via appendChunkSemanticHits —
-//     satisfying TestSR9_ExactlyOneEmbedderCallPerSemanticQuery.
+//     satisfying TestExactlyOneEmbedderCallPerSemanticQuery.
 //   - Hybrid mode: Query takes the query vector from hybridLegs' semantic leg
 //     and calls appendChunkLexicalHits (OR semantics) and appendChunkSemanticHits
 //     — sharing the single embed call that already served the item semantic leg.
@@ -49,9 +48,9 @@ package core
 // semantic meaning; all constituents are marked as matched (the semantic
 // relevance of the chunk implies all its content is relevant).
 //
-// # Filter admission (SR-5.2)
+// # Filter admission
 //
-// Both legs apply chunkify.go's "# Admission (SR-5.2)" rule, deciding
+// Both legs apply chunkify.go's "# Admission" rule, deciding
 // "passed all active filters" per constituent (passingConstituents /
 // Filter.admitsItem): ONE constituent must pass every active filter at
 // once. Specific to this file: the admitted list is the leg's hit list
@@ -85,7 +84,7 @@ package core
 // ranked list uncapped and admits k at a time until k slots fill
 // (appendChunkLexicalHits).
 //
-// # Visibility (SR-12.4 items 6-8)
+// # Visibility
 //
 // A chunk is visible if and only if its conversation is. Both legs push
 // the converted visibility decision into the same store calls as the
@@ -113,7 +112,7 @@ package core
 // When retrievalLimit == 0 (single-shot), chunkRetrievalK = k (the per-
 // request k after DefaultK/MaxK resolution). This matches chunk depth to
 // the item legs' base depth instead of the spike's hardcoded 30. The item
-// legs may then be deepened past it (foldItemHits, b.vwm); the chunk legs
+// legs may then be deepened past it (foldItemHits); the chunk legs
 // are not, because their hits are chunks and the depth already counts
 // envelopes (Query).
 //
@@ -125,7 +124,7 @@ package core
 // pending_chunk row that is processed on the next ChunkWorker drain. No
 // separate backfill path is needed; draining the chunk queue is sufficient.
 //
-// # SR-9 isolation
+// # Isolation
 //
 // This file imports store only. No worker imports. No pending_work reads.
 
@@ -144,7 +143,7 @@ import (
 // semantics: true = OR (all callers — lexical and hybrid — pass true for
 // recall-oriented chunk matching); false = AND is never used by callers but
 // remains available for completeness. All production call sites pass true:
-// the chunk leg is recall-oriented, matching the spike's proven b.56k
+// the chunk leg is recall-oriented, addressing the
 // vocabulary-mismatch win (a chunk containing "ECONNREFUSED" surfaces for
 // "deploy failure" via the token "deploy" alone). Per-constituent precision
 // is protected by lexicalMatchedConstituents, not by AND-ing the chunk FTS
@@ -154,8 +153,8 @@ import (
 // constituents whose own item text contains at least one of the query tokens
 // (case-insensitive). This is the precision-regression fix for exact-token
 // item_set queries. That list is then narrowed to the constituents passing
-// every active filter, and a chunk with none is suppressed (SR-5.2
-// admission, see the file header and chunkify.go).
+// every active filter, and a chunk with none is suppressed
+// (admission, see the file header and chunkify.go).
 //
 // k is the leg's depth: it fills at most k slots, walking the FTS ranking
 // in order, where a slot is one hit that is admitted (a new envelope) or
@@ -169,7 +168,7 @@ import (
 // the item lexical leg's cap-after-filtering, and hydration stops as soon as k
 // slots fill.
 //
-// restr, the converted visibility decision (SR-12.4 item 7), restricts
+// restr, the converted visibility decision, restricts
 // the FTS candidate chunks on their own (source, scope) in the same
 // statement as MATCH, so an invisible chunk never takes a rank, a LIMIT
 // slot or a leg slot; every hydration read takes it too, so no chunk row,
@@ -283,7 +282,7 @@ func appendChunkLexicalWindow(
 		}
 	}
 
-	// SR-2.3: fetch only the new chunks and their constituent items in a
+	// fetch only the new chunks and their constituent items in a
 	// single WAL read snapshot so a PropagateDelete between the two reads
 	// cannot yield a chunk row referencing a missing constituent (the
 	// "constituent missing from hydration set" invariant in
@@ -329,7 +328,7 @@ func appendChunkLexicalWindow(
 		// MatchedConstituents: for FTS hits, only include constituents
 		// whose own text contains at least one query token. This restricts
 		// the grader-visible set to the directly-matching items, fixing
-		// the precision regression on exact-token queries (b.dog scope 4).
+		// the precision regression on exact-token queries (by matching constituent text).
 		matched := lexicalMatchedConstituents(ch, items, queryTokens)
 		if len(matched) == 0 {
 			// Fallback: if token matching found nothing (e.g. the query
@@ -340,7 +339,7 @@ func appendChunkLexicalWindow(
 			// on edge cases.
 			matched = allConstituents(ch, items)
 		}
-		// SR-5.2 admission (chunkify.go "# Admission (SR-5.2)"): keep only
+		// admission (chunkify.go "# Admission"): keep only
 		// the hit constituents that pass every active filter; suppress the
 		// chunk when none do. The fallback above is deliberately decided
 		// BEFORE filtering, on token matches alone, so a filter can never
@@ -360,12 +359,12 @@ func appendChunkLexicalWindow(
 
 // appendChunkSemanticHits adds direct KNN chunk hits to the envelope list
 // using the provided pre-computed query vector (shared with the item semantic
-// leg to satisfy the single-EmbedOne-per-query invariant, SR-9).
+// leg to satisfy the single-EmbedOne-per-query invariant).
 //
 // MatchedConstituents is set to all constituents: a KNN hit on a chunk means
 // the whole chunk's semantic content is relevant. That list is then narrowed
 // to the constituents passing every active filter, and a chunk with none is
-// suppressed (SR-5.2 admission, see the file header and chunkify.go). With
+// suppressed (admission, see the file header and chunkify.go). With
 // no filter dimension active every constituent passes.
 //
 // cf is the constituent restriction from chunkConstituentFilter (nil when
@@ -373,7 +372,7 @@ func appendChunkLexicalWindow(
 // open). It narrows the KNN candidate set, so the top-k is taken over
 // admissible chunks only.
 //
-// restr, the converted visibility decision (SR-12.4 item 8), restricts the
+// restr, the converted visibility decision, restricts the
 // KNN candidate chunks (ListChunkIDs) on their own (source, scope) before
 // the top-k, so the KNN depth counts visible chunks only and pages past
 // the vector index's per-statement limit within them; every hydration
@@ -457,7 +456,7 @@ func appendChunkSemanticHits(
 		return envs, nil
 	}
 
-	// SR-2.3: fetch only the new chunks and their constituent items in a
+	// fetch only the new chunks and their constituent items in a
 	// single WAL read snapshot so a PropagateDelete between the two reads
 	// cannot yield a chunk row referencing a missing constituent (the
 	// "constituent missing from hydration set" invariant in
@@ -481,7 +480,7 @@ func appendChunkSemanticHits(
 		}
 		env.Score = scoreByChunkID[chunkID]
 		// KNN hit: whole chunk is semantically relevant — every constituent
-		// is a hit. SR-5.2 admission (chunkify.go "# Admission (SR-5.2)"):
+		// is a hit. Admission (chunkify.go "# Admission"):
 		// keep only those passing every active filter; suppress the chunk
 		// when none do.
 		matched := passingConstituents(allConstituents(ch, items), items, req.Filter)
@@ -505,7 +504,7 @@ func appendChunkSemanticHits(
 //
 // The smallest constituent ID is the stable, unique per-chunk key used
 // throughout the pagination pipeline (smallestConstituentID in
-// pagination_engine.go). The non-overlapping constituent policy (SR-1.3)
+// pagination_engine.go). The non-overlapping constituent policy
 // guarantees two different chunks never share a smallest constituent ID.
 func existingChunkEnvelopes(envs []coretype.Envelope) map[int64]*coretype.Envelope {
 	byID := make(map[int64]*coretype.Envelope)
@@ -591,9 +590,9 @@ func allConstituents(ch *coretype.Chunk, items map[int64]coretype.Item) []corety
 	return matched
 }
 
-// chunkAdmissionFiltered reports whether f has a dimension that SR-5.2
+// chunkAdmissionFiltered reports whether f has a dimension that
 // chunk admission evaluates per constituent beyond what the chunk-level
-// pre-filter already decides: --author, --poster (SR-9.1) or a --filter
+// pre-filter already decides: --author, --poster or a --filter
 // pair. Source and
 // scope cannot fail a constituent (WriteChunk keeps a chunk's constituents
 // in its source and scope), and time alone keeps the chunk-level span
@@ -603,7 +602,7 @@ func chunkAdmissionFiltered(f Filter) bool {
 	return f.author != "" || f.posterActive() || f.HasPairs()
 }
 
-// chunkConstituentFilter builds the SR-5.2 filter-first restriction both
+// chunkConstituentFilter builds the filter-first restriction both
 // direct chunk legs push into their store call: only chunks with >= 1
 // constituent passing every active filter on its own are candidates (file
 // header, "Filter-first retrieval"). Under the open decision it returns
@@ -614,12 +613,12 @@ func chunkAdmissionFiltered(f Filter) bool {
 // First-class dimensions (source, scope, after, before, author) and the
 // poster filter's resolved set (as the store's author set) are evaluated
 // per constituent in SQL. Pair predicates are evaluated only in
-// Go (SR-1.6), so with pairs the restriction also carries the IDs of the
+// Go, so with pairs the restriction also carries the IDs of the
 // items passing every filter. passingIDs is that population when the item
 // semantic leg already resolved it (semantic and hybrid modes); when nil it
 // is resolved here through the same filteredItems path.
 //
-// restr, the converted visibility decision (SR-12.4 item 7), rides on the
+// restr, the converted visibility decision, rides on the
 // filter's Items as the per-constituent conversation restriction, so it
 // intersects with every other constituent predicate and with ItemIDs.
 // Under a restricted decision a filter is returned even with no --author
@@ -674,8 +673,8 @@ func chunkConstituentFilter(ctx context.Context, s *store.Store, f Filter, restr
 	return cf, nil
 }
 
-// passingConstituents is the SR-5.2 admission step shared by both direct
-// chunk legs (chunkify.go "# Admission (SR-5.2)"). It returns the subset of
+// passingConstituents is the admission step shared by both direct
+// chunk legs (chunkify.go "# Admission"). It returns the subset of
 // hits whose item passes EVERY active filter dimension on that one item
 // (Filter.admitsItem), preserving the input's constituent order. An empty
 // result means the chunk has zero passing constituents and the caller must

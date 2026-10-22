@@ -1,6 +1,6 @@
 package store_test
 
-// Scope: the keyset-paged poster list read of posters_list.go (SR-8.4)
+// Scope: the keyset-paged poster list read of posters_list.go
 // at the store level. Order is poster ID ascending and bytewise, never
 // case-insensitive or locale order; a page resumes strictly after its
 // anchor, honours its limit and reports whether a further matching
@@ -20,8 +20,7 @@ package store_test
 // testkit.OpenEmptyStore; no testkit poster-paging fixture.
 //
 // Not here: poster creation, name accrual and the single-poster read
-// (connector_store_test.go and internal/core/connector_posters_test.go,
-// Epic 9); the record shape, validation, the pagination contract and
+// (connector_store_test.go and internal/core/connector_posters_test.go); the record shape, validation, the pagination contract and
 // cursor chains, including posters created or changed mid-chain
 // (internal/core poster tests); the cursor codec
 // (internal/core/cursor_test.go).

@@ -1,17 +1,17 @@
 package core_test
 
 // Tests: lexical pre-filter proof and k-honoring against the filtered
-// candidate population (t3.o7w.co.d4.xj).
+// candidate population.
 //
-// The most-likely-to-regress contract in SR-5.2 is "filters are
+// The most-likely-to-regress contract is "filters are
 // pre-filters, k is applied to the filtered candidates" — swapping to
 // rank-then-filter would show up here as either padding from outside
 // the filter or as an off-by-one on top-k under a scope narrow. Each
 // test below fails under that regression.
 //
-// Every filter dimension from the E1 grammar is exercised in lexical
+// Every filter dimension from the grammar is exercised in lexical
 // mode with a positive AND a negative case. Corpus knowledge lives in
-// testkit constants and Handle lookups; SR-10.1 lint enforces.
+// testkit constants and Handle lookups; the fixture-literal lint enforces this.
 //
 // Helpers use the F suffix to keep clear of the Ka (browse) / B
 // (filters) / M (mode) / L (lexical ranking) helpers already living in
@@ -105,7 +105,7 @@ func mustParseTsF(t *testing.T, s string) time.Time {
 }
 
 // insertAnnotationF seeds an annotation on itemID via raw SQL. The
-// annotate write path lands in E9; direct-store use here is the same
+// annotate write path lands; direct-store use here is the same
 // sanctioned pattern used by browse_filters_test.go's insertAnnotationKa
 // for cross-dimension proofs.
 func insertAnnotationF(t *testing.T, h *testkit.Handle, itemID int64, key, value string) {
@@ -364,8 +364,8 @@ func TestLexicalFilters_MetadataPairComposition(t *testing.T) {
 
 // TestLexicalFilters_AnnotationPairComposition seeds an annotation on
 // one TokenBeacon item and asserts the pair narrows the lexical result
-// to exactly that item. Proves SR-1.6 (metadata∪annotation share ONE
-// evaluation path) also holds under lexical mode. Negative case uses a
+// to exactly that item. Proves that the metadata∪annotation shared
+// evaluation path also holds under lexical mode. Negative case uses a
 // key no item carries.
 func TestLexicalFilters_AnnotationPairComposition(t *testing.T) {
 	h := testkit.Load(t)

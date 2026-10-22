@@ -1,13 +1,13 @@
 package core
 
-// Pagination math + cap-enforcement unit tests (ticket t3.o7w.4z.p1.z5).
+// Pagination math + cap-enforcement unit tests.
 //
 // This file pins the ARITHMETIC of pagination — validation of PageRequest
 // knobs, the keyset "at-or-before" predicate, the resume-slice function,
 // the keyset-position builder, and the smallest-constituent tiebreak —
 // with NO store, NO corpus, NO cursor codec. Every envelope is synthesized
 // inline; every ID is an arbitrary int64 unrelated to any corpus row so
-// the SR-10.1 no-literals rule is trivially satisfied (see fusion_test.go
+// the no-literals rule is trivially satisfied (see fusion_test.go
 // header for the precedent — pure-math tables are outside the ban).
 //
 // In-package (package core) so tests exercise the unexported
@@ -55,7 +55,7 @@ func envBrowse(id int64, ts time.Time) coretype.Envelope {
 //   - KHasValue=true, K>MaxK → validation error.
 //   - KHasValue=true, K in (0, MaxK] → K passes through verbatim.
 //
-// The explicit-0-rejected case is the SR-5.4 pin: "K absent" and "K=0"
+// The explicit-0-rejected case is the pin: "K absent" and "K=0"
 // are distinct inputs that MUST NOT collapse to the same behavior.
 func TestValidatePageRequest_KContract(t *testing.T) {
 	cases := []struct {
@@ -253,7 +253,7 @@ func TestAtOrBefore_RankedLexicalSemantic(t *testing.T) {
 }
 
 // TestAtOrBefore_RankedHybrid pins the hybrid tie direction: fused
-// score DESC with item-ID ASC on ties (E4 pin, internal/core/fusion.go).
+// score DESC with item-ID ASC on ties (pin, internal/core/fusion.go).
 // This is the inverse of the lexical/semantic direction — hybrid RRF
 // ranks the fused pool with ascending IDs on ties, so the keyset
 // compare drops the smaller-or-equal IDs at the same fused score.
@@ -401,7 +401,7 @@ func TestDropAtOrBefore_RankedLexicalSemanticSuffix(t *testing.T) {
 }
 
 // TestDropAtOrBefore_RankedHybridSuffix pins the hybrid variant:
-// fused DESC + ID ASC on ties (E4 fusion pin). Input order is inverse
+// fused DESC + ID ASC on ties (fusion pin). Input order is inverse
 // on the equal-score group compared to lexical/semantic.
 func TestDropAtOrBefore_RankedHybridSuffix(t *testing.T) {
 	// Sorted in hybrid total order: score DESC, ID ASC on ties.

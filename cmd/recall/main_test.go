@@ -12,11 +12,11 @@ import (
 	"github.com/gabemahoney/recall/testkit"
 )
 
-// unmarshalQueryPage decodes the E5 page-shaped `recall query --json`
+// unmarshalQueryPage decodes the page-shaped `recall query --json`
 // stdout and returns the results array as []map[string]any — the shape
 // every existing envelope-level assertion in this package works
-// against. Pre-E5 tests unmarshaled stdout directly as an array; the
-// new wire shape wraps it under "results" (SR-5.4 pagination). All
+// against. Earlier tests unmarshaled stdout directly as an array; the
+// new wire shape wraps it under "results" (pagination). All
 // legacy call sites route through this helper so the wrapper key stays
 // centralized.
 func unmarshalQueryPage(t testing.TB, stdout string) []map[string]any {
@@ -31,7 +31,7 @@ func unmarshalQueryPage(t testing.TB, stdout string) []map[string]any {
 		t.Fatalf("query --json parse: %v (%q)", err, stdout)
 	}
 	if page.Results == nil {
-		// Preserve the pre-E5 invariant that an empty envelope list
+		// Preserve the existing invariant that an empty envelope list
 		// serializes as `[]` not `null`; a nil Results after decoding
 		// means the "results" key was missing, which is a wire-shape
 		// bug worth failing loudly.
@@ -40,7 +40,7 @@ func unmarshalQueryPage(t testing.TB, stdout string) []map[string]any {
 	return page.Results
 }
 
-// queryPageRequestID is the CENTRALIZED sibling accessor for the SR-2.2
+// queryPageRequestID is the CENTRALIZED sibling accessor for the
 // request_id echoed on the `recall query --json` page (core.Page.RequestID,
 // `json:"request_id,omitempty"`). It decodes the same page envelope as
 // unmarshalQueryPage but returns the request_id under the absent-not-empty
@@ -100,12 +100,12 @@ func queryPageResultsRaw(t testing.TB, stdout string) []byte {
 //
 // After scrubbing, isolate primes the fake embedder tier — RECALL_EMBEDDER=fake
 // plus the process-wide testkit concept table path — so every in-process CLI
-// test defaults to a self-contained, network-free embedder. Rationale: E14
-// t2.o7w.kh.33 Task 1 introduced a query-refusal gate that fires when the
-// SR-8 embedder probe reports down. A one-shot CLI without a primed fake tier
+// test defaults to a self-contained, network-free embedder. Rationale:
+// A query-refusal gate fires when the
+// embedder probe reports down. A one-shot CLI without a primed fake tier
 // resolves the default TEI endpoint, dials the loopback default, the probe
 // reports down (no TEI process on this VM), and every query — including
-// browse — refuses. Priming the fake tier here matches SR-10.2's unit-tier
+// browse — refuses. Priming the fake tier here matches the unit-tier
 // CLI seam convention (see primeFakeEmbedderEnvM in query_semantic_e2e_test.go)
 // so a caller relying on `isolate` alone gets the same green-by-default
 // behaviour without every test file re-priming.
@@ -113,7 +113,7 @@ func queryPageResultsRaw(t testing.TB, stdout string) []byte {
 // A test that WANTS a different tier can override with t.Setenv after
 // calling isolate — later Setenv wins.
 //
-// isolate also pins the two XDG homes the supervisor resolves (SR-18.3):
+// isolate also pins the two XDG homes the supervisor resolves:
 // XDG_CONFIG_HOME, so no CLI test reads a developer's supervisor.yaml, and
 // XDG_STATE_HOME, so the supervisor control directory (lock, control
 // record, explicit-stop marker, restart requests) lives in a test-owned
@@ -121,7 +121,7 @@ func queryPageResultsRaw(t testing.TB, stdout string) []byte {
 // a fresh, empty temp dir rather than "" so a value in the developer's
 // shell can't leak through and the fallback below $HOME is never needed.
 // RECALL_SECRETS_FILE (config.SecretsFileEnvVar) is pinned to empty, so
-// the secrets file resolves inside that fresh config home (SR-18.3).
+// the secrets file resolves inside that fresh config home.
 //
 // The sidecar endpoints (RECALL_TEI_ENDPOINT, RECALL_LLM_ENDPOINT) need no
 // pin here: TestMain pins them package-wide to
@@ -139,7 +139,7 @@ func isolate(t *testing.T) {
 	// reads a developer's secrets file. A test that wants one writes it
 	// with testkit.WriteSecretsFile and applies WrittenSecrets.Setenv.
 	t.Setenv(config.SecretsFileEnvVar, "")
-	// Pin the SR-3 query-log switch to its unset-equivalent so a value in
+	// Pin the query-log switch to its unset-equivalent so a value in
 	// the developer's shell can't flip existing CLI tests (empty==unset
 	// ruling — config.ResolveQueryLogging treats "" as the enabled
 	// default). t.Setenv can only SET, not unset, so "" is the strongest
@@ -285,10 +285,10 @@ func TestExecute_QuerySurfacesStateDirError(t *testing.T) {
 }
 
 func TestExecute_QueryAcceptsRepeatableFilter(t *testing.T) {
-	// Guards the flag surface promised by t3.o7w.ad.pz.q9: --filter
+	// Guards the flag surface promised by --filter
 	// key=value is repeatable. If a future refactor drops StringArray,
 	// parsing fails and this test catches it before feature work piles on.
-	// Uses synthetic (non-corpus) keys/values to stay clear of SR-10.1.
+	// Uses synthetic (non-corpus) keys/values to avoid corpus literals.
 	isolate(t)
 	stateDir := filepath.Join(t.TempDir(), "s")
 

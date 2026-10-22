@@ -1,6 +1,6 @@
 package core
 
-// Query-refusal gate seam (SR-8, E14 t3.o7w.kh.r3.on).
+// Query-refusal gate seam.
 //
 // The core owns the single-point query-refusal decision so every mode
 // that refuses — semantic, lexical, hybrid or browse — refuses with
@@ -8,10 +8,10 @@ package core
 // is the one served-modes rule (served_modes.go, ServedQueryModes): in
 // open mode all four refuse together; in a connector deployment (enforced or disabled) an
 // embedder-only outage still serves browse and lexical and refuses
-// semantic and hybrid (SR-14.4). The gate sits in Query itself
+// semantic and hybrid. The gate sits in Query itself
 // (query.go), before mode dispatch, so a caller that skips QueryPage
 // (a one-shot CLI, an integration test) still inherits the refusal
-// discipline in any process that opens the store (SR-4.2).
+// discipline in any process that opens the store.
 //
 // # Why an interface, not a package import
 //
@@ -28,8 +28,8 @@ package core
 //
 // A Query call without WithAvailability set has no gate — the caller
 // (unit test, browse_filters_test.go, worker/chunk_worker_test.go)
-// gets exactly the pre-gate behaviour. Production bindings and Task 2
-// surface wiring ALWAYS pass the option, so end users always get the
+// gets exactly the pre-gate behaviour. Production surface bindings
+// ALWAYS pass the option, so end users always get the
 // gate; test-only entry points keep their in-process short-path.
 
 import (
@@ -47,8 +47,8 @@ import (
 // alongside AvailabilityChecker so surface code can hold ONE
 // dependency and get both the full Status object (for /status
 // rendering), the projected query refusal decision (for the gate),
-// AND the ingest-side sibling projection (E15 D4 — see
-// IngestChecker). Both surfaces (MCP, CLI standalone)
+// AND the ingest-side sibling projection (see IngestChecker). Both surfaces (MCP,
+// CLI standalone)
 // hold a StatusProvider and thread the same instance into every
 // refusal gate the core exposes.
 type StatusProvider interface {
@@ -57,11 +57,11 @@ type StatusProvider interface {
 	Status(ctx context.Context) availability.Status
 }
 
-// Status returns the current SR-8 status by fanning out through the
-// provider, scoped to aud (SR-14.1, SR-14.2). Bindings (MCP recall_status,
+// Status returns the current status by fanning out through the
+// provider, scoped to aud. Bindings (MCP recall_status,
 // CLI `recall status`) call this rather than availability.Probes.Status
 // directly so the core stays the single import surface every binding
-// shares (SR-7.2). The fan-out discipline (concurrency, per-probe
+// shares. The fan-out discipline (concurrency, per-probe
 // timeouts, aggregation) is owned by the availability package; this
 // function owns the scoping, in one place, for every audience:
 //
@@ -71,7 +71,7 @@ type StatusProvider interface {
 //     "visibility config missing"), the admin-secret state, per-instance
 //     connector health (which carries no conversation identity) and the
 //     upgrade in-progress flag;
-//   - open mode: the provider's status exactly, nothing added (SR-14.1);
+//   - open mode: the provider's status exactly, nothing added;
 //   - admin: a caller block (admin), every included conversation's row
 //     with lag, the upgrade done and total counts, and each connector
 //     instance's per-method request counts and the poster IDs behind its
@@ -102,9 +102,9 @@ type StatusProvider interface {
 // element (availability.Status.QueryModesServed) while the deployment is
 // degraded: the query path down because of the embedder alone. It comes
 // from the same rule as the query gate (ServedQueryModes) and is absent
-// otherwise, and always in open mode (SR-14.4, SR-14.2, SR-14.1).
+// otherwise, and always in open mode.
 //
-// Status always answers (SR-14.1): it never errors and never refuses.
+// Status always answers: it never errors and never refuses.
 // The zero StatusAudience has no deployment; it is never read as open, and
 // gets the provider's status with every admin-only field withheld and
 // nothing added. The provider's unserialized embedder-only fact
@@ -140,8 +140,8 @@ func (aud StatusAudience) scope(st availability.Status) availability.Status {
 	if aud.caller.kind == audienceOpen {
 		return st
 	}
-	// Every caller: the served-modes element, from the gate's own rule
-	// (SR-14.4). Outside withholdAdminOnly, which never touches it.
+	// Every caller: the served-modes element, from the gate's own rule. Outside
+	// withholdAdminOnly, which never touches it.
 	st.QueryModesServed = statusQueryModesServed(d.Kind, st)
 	st.Mode = d.Mode()
 	st.ModeWarnings = d.StatusModeWarnings()
@@ -165,7 +165,7 @@ func (aud StatusAudience) scope(st availability.Status) availability.Status {
 	return withholdAdminOnly(st)
 }
 
-// withholdAdminOnly is the one admin-only field selection (SR-14.2): it
+// withholdAdminOnly is the one admin-only field selection: it
 // removes from st every field reserved for admin, for every audience but
 // admin and open mode.
 //
@@ -175,10 +175,10 @@ func (aud StatusAudience) scope(st availability.Status) availability.Status {
 //     availability.ReasonUpgradeInProgress (withholdUpgradeReason);
 //   - each conversation row loses its lag;
 //   - each connector instance loses its per-method request counts
-//     (SR-5.2; availability.ConnectorStatus.RequestCounts: the key is
+//     (availability.ConnectorStatus.RequestCounts: the key is
 //     absent). Its state, rate-limited flag and thread windows stay;
 //   - each connector instance's DM-list warning loses its poster IDs
-//     (SR-5.3; availability.ConnectorDMListWarning.PosterIDs: the key is
+//     (availability.ConnectorDMListWarning.PosterIDs: the key is
 //     absent). The warning and its bot count stay.
 //
 // Every other field is returned as is. The upgrade block and the
@@ -269,10 +269,10 @@ func WithDeploymentKind(k DeploymentKind) QueryOption {
 // the refusal shape appropriate to their protocol (MCP → structured
 // error; CLI → non-zero exit with Reason on stderr). Every refused mode
 // returns this exact error type with the exact same Reason for a given
-// status snapshot — that identity is the SR-8 property.
+// status snapshot — that identity keeps refusal text consistent with status.
 type QueryRefusalError struct {
 	Reason string
-	// RequestID is the SR-2.3 request-id, ADJACENT metadata stamped by
+	// RequestID is the request-id, ADJACENT metadata stamped by
 	// QueryPage after checkAvailabilityGate constructs the error — it is
 	// NEVER part of the reason string and is EXCLUDED from Error(), so the
 	// byte-identical refusal-reason invariant (Reason and Error() output
@@ -297,11 +297,11 @@ var ErrQueryRefused = errors.New("recall: query refused by availability gate")
 func (e *QueryRefusalError) Unwrap() error { return ErrQueryRefused }
 
 // IngestChecker is the ingest-side sibling of AvailabilityChecker
-// (E15 D4). Every ingest entry point — core.IngestSink (Emit and the
+// Every ingest entry point — core.IngestSink (Emit and the
 // connector message path) and core.Annotate (CLI, MCP) — consults
 // this ONE shape before touching the store, so a down ingest path
 // refuses ALL entry points with byte-identical text. The reason
-// string is the SAME string the SR-8 aggregator produces for the
+// string is the SAME string the aggregator produces for the
 // ingest path (see availability.IngestRefusalReason), which is the
 // SAME family of strings the query gate uses when the failure is
 // shared (upgrade-in-progress in particular is byte-identical across
@@ -351,7 +351,7 @@ func checkIngestGate(ctx context.Context, c IngestChecker) error {
 
 // checkCallerIngestGate is checkIngestGate for annotate, the one ingest
 // entry point a caller reaches: when withhold is set (the caller's
-// audience may not see the upgrade counts, SR-14.2) an upgrade reason is
+// audience may not see the upgrade counts) an upgrade reason is
 // the bare availability.ReasonUpgradeInProgress. Every other reason, and
 // every reason when withhold is unset, is verbatim.
 func checkCallerIngestGate(ctx context.Context, c IngestChecker, withhold bool) error {
@@ -379,8 +379,8 @@ func checkCallerIngestGate(ctx context.Context, c IngestChecker, withhold bool) 
 // Mode has no effective mode and is refused, in every deployment kind,
 // keeping the gate-before-validation order. A refusal is
 // *QueryRefusalError with the verbatim reason string, except that when
-// withhold is set (the caller's audience may not see the upgrade counts,
-// SR-14.2) an upgrade reason is the bare
+// withhold is set (the caller's audience may not see the upgrade counts)
+// an upgrade reason is the bare
 // availability.ReasonUpgradeInProgress. Every mode (browse, lexical,
 // semantic, hybrid) inherits the same call site inside Query so the
 // "identical reason across refused modes" property holds by

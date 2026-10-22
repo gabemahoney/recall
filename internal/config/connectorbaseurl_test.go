@@ -1,6 +1,6 @@
 package config_test
 
-// Tests: the connector base-URL override (SR-18.1, SR-15.3) —
+// Tests: the connector base-URL override —
 // CheckLoopbackHTTPURL's accepted and refused URLs, and
 // ResolveConnectorBaseURL over the variable unset, empty, loopback and
 // not loopback. Every refusal is ErrConnectorBaseURLNotLoopback, whose

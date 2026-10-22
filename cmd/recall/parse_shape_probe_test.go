@@ -1,9 +1,8 @@
 package main
 
-// Scope: INVESTIGATION probe (subtask t3.d9w.4i.3s.az of Task t2.d9w.4i.3s,
-// Epic t1.d9w.4i, SRD t1.pss.22 SR-3.2). Empirically pins, on the pinned
+// Scope: command-parse investigation. Empirically pins, on the pinned
 // cobra v1.10.2 (go.mod) and on the WIRED tree returned by newRootCmd, which
-// half of the SR-3.2 cli_parse/cli_validation discriminator observes each
+// half cli_parse/cli_validation discriminator observes each
 // real parse-rejection shape this CLI can produce:
 //
 //   - the flag-error hook (cobra SetFlagErrorFunc), which fires only for
@@ -12,9 +11,9 @@ package main
 //     => "cobra never reached execution" => cli_parse).
 //
 // It also confirms the no-error paths return nil error so the marker rule
-// cannot misfire, and it demonstrates the SR-3.2 ordering claim that
+// cannot misfire, and it demonstrates the ordering claim that
 // Args/ValidateArgs rejections run BEFORE any persistent-pre-run hook on
-// v1.10.2. Two shapes the ticket framed as rejections turned out empirically
+// v1.10.2. Two shapes the contract framed as rejections turned out empirically
 // to be NO-ERROR paths on v1.10.2: `help <badtopic>` (help's Run prints
 // "Unknown help topic" but returns nil) and `completion <badshell>` (resolves
 // to the non-runnable completion parent, which prints usage and returns nil).
@@ -39,7 +38,7 @@ import (
 	"github.com/spf13/cobra"
 )
 
-// probeResult records what the two SR-3.2 mechanism halves observed for one
+// probeResult records what the two mechanism halves observed for one
 // invocation of the wired tree.
 type probeResult struct {
 	// flagHookSaw is true iff cobra routed the failure through the root
@@ -55,7 +54,7 @@ type probeResult struct {
 }
 
 // runProbe builds a fresh wired tree via newRootCmd, attaches temporary
-// SR-3.2 probes to its ROOT (the flag-error func propagates to children via
+// probes to its ROOT (the flag-error func propagates to children via
 // cobra's FlagErrorFunc() parent walk, and a root PersistentPreRun is the
 // exact marker site the mechanism will use), and executes args in-process.
 // It returns which half observed the outcome. Output is discarded; this probe
@@ -92,8 +91,8 @@ func runProbe(t *testing.T, args ...string) probeResult {
 	return res
 }
 
-// classify names the SR-3.2 outcome class implied by a probeResult, using the
-// exact discriminator Task 2 will implement:
+// classify names the outcome class implied by a probeResult, using the
+// exact discriminator:
 //   - err==nil                         => no-row  (marker rule cannot misfire)
 //   - flag hook saw it                 => cli_parse (flag-parse rejection)
 //   - err!=nil && preRun did NOT run   => cli_parse (unset-marker rule)
@@ -111,7 +110,7 @@ func classify(r probeResult) string {
 	}
 }
 
-// TestParseShapeProbe_ClassificationTable pins, per real shape, which SR-3.2
+// TestParseShapeProbe_ClassificationTable pins, per real shape, which
 // mechanism half observes it and the resulting class. The want* fields encode
 // the empirically pinned determination; a cobra upgrade that shifts any shape
 // fails here loudly.
@@ -151,7 +150,7 @@ func TestParseShapeProbe_ClassificationTable(t *testing.T) {
 		// PersistentPreRun loop (so the marker stays unset). Unset-marker
 		// rule owns every one -> cli_parse.
 		//
-		// noargs_status is ALSO the SR-3.2 ordering canary: wantPreRun=false on
+		// noargs_status is ALSO the ordering canary: wantPreRun=false on
 		// a NoArgs rejection pins that the Args validator fires BEFORE any root
 		// PersistentPreRun. A future cobra that reversed this ordering would set
 		// the marker at rejection time, flip preRun to true, and misclassify the
@@ -163,7 +162,7 @@ func TestParseShapeProbe_ClassificationTable(t *testing.T) {
 		// the `poster` grouping command: `poster` is a non-runnable parent
 		// (see below). Probe the real ExactArgs shape at the leaf,
 		// too-few and too-many. (The leaf was `ingest slack forget
-		// <channel-id>` until b.u26 removed it.)
+		// <channel-id>` before its removal.)
 		{"exactargs_poster_get_zero", []string{"poster", "get"}, false, false, true, "cli_parse"},          // ExactArgs(1), too few
 		{"exactargs_poster_get_two", []string{"poster", "get", "a", "b"}, false, false, true, "cli_parse"}, // ExactArgs(1), too many
 		{"maxnargs_query", []string{"query", "a", "b"}, false, false, true, "cli_parse"},                   // cobra.MaximumNArgs(1)

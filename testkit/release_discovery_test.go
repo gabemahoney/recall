@@ -61,7 +61,7 @@ func TestListEmbeddedQueryFiles_NonEmptyAndAllCategories(t *testing.T) {
 			t.Errorf("COVERAGE.md leaked into discovery: %q", p)
 		}
 	}
-	// Every SR-10.4 category directory that ships an entry must be
+	// Every category directory that ships an entry must be
 	// represented — a fixture drop that killed a category should fail
 	// this test before the release suite silently under-covers.
 	wantCategories := []string{

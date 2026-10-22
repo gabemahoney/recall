@@ -1,6 +1,6 @@
 package core
 
-// The Topic help and tool descriptions (SR-14.6, SR-15.2, Resolution 38).
+// The Topic help and tool descriptions.
 // Design: docs/architecture/topics.md §6.
 //
 // One description per Topic operation, defined once here, is both the
@@ -11,7 +11,7 @@ package core
 // Each description is written for both surfaces: parameters are named by
 // their MCP property names, with the CLI flag alongside where the text
 // needs it. Each states what the operation does, its parameters in
-// documented order (SR-5.1) with their defaults, its result shape, its
+// documented order with their defaults, its result shape, its
 // refusals in tier order, the admin `owner` rule, that Topics are private
 // to their owner, and that Topics are unrelated to the topic_summary
 // field of message results. Every refusal text quoted is the catalogue's
@@ -52,7 +52,7 @@ const TopicGroupHelp = "A Topic is a named list of text values that one bot keep
 	topicWriteChunkRules + "\n\n" +
 	"Topics are unrelated to the topic_summary field of message search results."
 
-// topicValueInputRules is the value-input guidance (SR-14.6): in the
+// topicValueInputRules is the value-input guidance: in the
 // group help and in add's description, the first operation that takes
 // values.
 const topicValueInputRules = "Value input: a value is exact text, kept byte for byte with no trimming or repair. " +

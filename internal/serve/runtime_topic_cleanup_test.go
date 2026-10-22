@@ -1,23 +1,22 @@
 package serve_test
 
-// Scope: the Runtime's Topic background start (Epic 8 Task 3; SR-8.4 part,
-// Plan Decision 19): StartTopicBackground and ReleaseTopicUpgradeHold in
+// Scope: the Runtime's Topic background start: StartTopicBackground and ReleaseTopicUpgradeHold in
 // runtime.go. In process, over a state directory seeded with work for the
 // loop (testkit.SeedTopicBackgroundWork), on the wall clock.
 //
 // Covered, each case naming what it proves:
 //   - the method runs the sweep and the clean-up loop in a serve with no
-//     embedder resolved (Decision 19: every serve, with or without an
+//     embedder resolved (every serve, with or without an
 //     embedder), the sweep's fixed-text line reaching the log sink behind the
 //     serve prefix;
-//   - OpenRuntime alone starts neither (Decision 19: they start only when the
+//   - OpenRuntime alone starts neither (they start only when the
 //     method is called, after routing): after a signal that the runtime's
 //     other workers ran, the expired lease and the clean-up are untouched and
 //     no Topic transaction was recorded;
-//   - Close stops the loop before the store closes (SR-8.4: stopped as a
+//   - Close stops the loop before the store closes (stopped as a
 //     runtime worker): a batch in flight when Close is called is let finish,
 //     and the log sink shows no failure line from a store closed under it;
-//   - the routing decision decides the upgrade hold (Decision 19): an upgrade
+//   - the routing decision decides the upgrade hold: an upgrade
 //     or resume decision holds clean-up batches, not the sweep, until
 //     ReleaseTopicUpgradeHold, and a normal, first-run or cancelled-upgrade
 //     decision does not hold them;

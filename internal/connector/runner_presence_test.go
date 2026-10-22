@@ -1,7 +1,6 @@
 package connector_test
 
-// Scope: presence reports through the cycle runner (SR-5.4, SR-2.2,
-// SR-4.4): a page's reports (ingest.FetchResult.Presence) are applied
+// Scope: presence reports through the cycle runner: a page's reports (ingest.FetchResult.Presence) are applied
 // after every message of the page is stored and before its cursor is
 // recorded. A page whose message fails to store, or that the ingest
 // gate refuses, applies no report; a report that is refused (gate,

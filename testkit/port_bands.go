@@ -1,6 +1,6 @@
 package testkit
 
-// Port bands for subprocess ports (b.wi1).
+// Port bands for subprocess ports.
 //
 // A harness picks a port for a subprocess that binds it only later,
 // after its own startup (seconds, for serve), and again after every
@@ -43,7 +43,7 @@ package testkit
 // the bands overlap, or that leaves the default E less than portBandSpan
 // ports per band above portBandsFloor, does not compile.
 //
-// # Reservation across test processes (b.y35)
+// # Reservation across test processes
 //
 // `go test ./...` runs each package's tests in a process of its own, all
 // drawing from the same bands, and portsPicked keeps a port only from the

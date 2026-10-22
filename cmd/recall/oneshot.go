@@ -19,7 +19,7 @@ import (
 // call is exactly serve.OpenOneshotAvailability(stateDir, stderr,
 // opts...). This package's TestMain sets it once, before any test runs,
 // so a probe of a healthy dependency on a loaded host does not time out
-// in an in-process query or status (b.aws). Re-executed children of the
+// in an in-process query or status. Re-executed children of the
 // test binary run TestMain too and get the same value.
 var oneshotProbeTimeout time.Duration
 

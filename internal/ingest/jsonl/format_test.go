@@ -1,6 +1,6 @@
 package jsonl_test
 
-// Scope: JSONL format v1 parsing (SR-6.2): the header rule with blank
+// Scope: JSONL format v1 parsing: the header rule with blank
 // lines ignored but counted, line endings, a parser left unchanged by
 // a failed line, the one table of malformed cases, each asserted
 // for its class, 1-based line and fixed reason, both from Parse and
@@ -51,7 +51,7 @@ func isHeaderRefusal(reason string) bool {
 	return false
 }
 
-// TestMalformedCases_ClassAndLine is the SR-6.2 malformed table
+// TestMalformedCases_ClassAndLine is the malformed table
 // (testkit.JSONLMalformedCases): unknown fields on every kind, unknown
 // kinds, a missing or unknown conversation_kind on a first record, an
 // undeclared conversation for message, edit and delete, ':' in every

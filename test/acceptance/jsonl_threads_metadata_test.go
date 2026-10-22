@@ -1,7 +1,7 @@
 package acceptance
 
-// JSONL threads and source-neutral metadata end to end (Epic 9 AC 6,
-// SR-4.5): the main JSONL fixture loaded in-process through the cycle
+// JSONL threads and source-neutral metadata end to end: the main JSONL
+// fixture loaded in-process through the cycle
 // runner and core sink (testkit Options.JSONL, with the fake chunker),
 // its queues drained with the fakes (Handle.JSONL.DrainQueues), then:
 //
@@ -150,7 +150,7 @@ func TestJSONLThreads_FixtureThreadGroupsByThreadKey(t *testing.T) {
 	}
 }
 
-// TestJSONLThreads_LateRootRegroupsWithItsReply is Epic 9 AC 6's late
+// TestJSONLThreads_LateRootRegroupsWithItsReply checks late
 // root: the chunk composition changes, not just the queued work.
 func TestJSONLThreads_LateRootRegroupsWithItsReply(t *testing.T) {
 	t.Parallel()

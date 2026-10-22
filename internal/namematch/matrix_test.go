@@ -1,6 +1,6 @@
 package namematch_test
 
-// Scope: the SR-8.6 table-driven matrix (SR-18.4, SR-18.5), the one
+// Scope: the table-driven matrix, the one
 // place where the scoring table, the multi-token rule, the poster
 // score and its name tie-breaks, the threshold and the order are
 // tested. Every poster, name and query comes from the testkit
@@ -17,7 +17,7 @@ package namematch_test
 //
 // One row leaves the fixture: the determinism check across goroutines
 // needs an input large enough for Rank to score on several, so it ranks
-// the SR-20 query mix (testkit.PosterPerfLookupQueries) over a seeded
+// the query mix (testkit.PosterPerfLookupQueries) over a seeded
 // poster plan (testkit.PlanPosterPerfDataset) and compares the result at
 // GOMAXPROCS 1 with the result on many goroutines, not with literals.
 //
@@ -38,7 +38,7 @@ import (
 	"github.com/gabemahoney/recall/testkit"
 )
 
-// threshold is SR-8.6's candidate threshold, written out by hand.
+// threshold is the candidate threshold, written out by hand.
 const threshold = 0.30
 
 // sameScore compares a score with its hand-derived value: exactly for
@@ -161,7 +161,7 @@ func TestMatrixNameScores(t *testing.T) {
 // possible score is above the next lower kind's highest, which is what
 // lets the scorer report the first kind that matches. Each edge is
 // formed from the exported table and must equal its hand-written
-// SR-8.6 value; a retuned table that makes two bands overlap fails here
+// value; a retuned table that makes two bands overlap fails here
 // even when the hand-written values are updated with it.
 func TestMatrixBandsDisjoint(t *testing.T) {
 	// maxTypoDistance is the largest allowance (from 6 code points).
@@ -370,7 +370,7 @@ func TestMatrixDeterministic(t *testing.T) {
 	}
 }
 
-// TestMatrixDeterministicAcrossGoroutines ranks the SR-20 query mix over
+// TestMatrixDeterministicAcrossGoroutines ranks the query mix over
 // an input large enough to be scored on several goroutines (the fixture
 // sets are far too small for that) and checks the result is identical
 // whether Rank may use one goroutine or many.
@@ -401,7 +401,7 @@ func TestMatrixDeterministicAcrossGoroutines(t *testing.T) {
 	}
 }
 
-// multiWorkerPosters returns the posters of a seeded SR-20 poster plan
+// multiWorkerPosters returns the posters of a seeded poster plan
 // (testkit.PlanPosterPerfDataset), an input large enough for Rank to
 // score on at least workers goroutines, and its distinct non-empty
 // lookup forms in input order. It fails the test if the plan has too

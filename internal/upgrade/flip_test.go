@@ -1,20 +1,20 @@
 package upgrade
 
-// Unit tests for E15 t3.o7w.zn.r4.af — atomic flip, deferred old-vector
+// Unit tests for atomic flip, deferred old-vector
 // deletion, and startup orphan cleanup — and for the cancellation of an
-// upgrade whose config was reverted mid-flight (b.8cm).
+// upgrade whose config was reverted mid-flight.
 //
 // Coverage:
 //
 //   - Flip happy path: active model becomes newModelID; the durable
 //     upgrade_state singleton is cleared; the two writes land inside
-//     ONE real-table transaction (D2).
+//     ONE real-table transaction.
 //   - Nothing to flip (recorded active already equals newModelID,
 //     whatever the expected old): a finished upgrade, not a failure — Flip
 //     returns ErrNothingToFlip, clears upgrade_state and keeps the
 //     active model.
 //   - An upgrade_state table created before it recorded the target
-//     (b.uei): Flip adds the column in its transaction and clears the
+//     Flip adds the column in its transaction and clears the
 //     row, on both the flip and the nothing-to-flip path.
 //   - Flip guardrail failures never yield a mixed state — active
 //     model_id and upgrade_state row are BOTH byte-identical to their
@@ -88,12 +88,12 @@ func openFlipStore(t *testing.T) *store.Store {
 // seedVecUnderModel writes one item embedding row under modelID, the
 // active model or any other, with or without an upgrade in progress.
 // openFlipStore's in-progress row makes WriteEmbedding refuse every
-// write (store.ErrUpgradeInProgress, b.i64), so the row goes through the
+// write (store.ErrUpgradeInProgress), so the row goes through the
 // upgrade engine's write path, WriteUpgradeEmbeddings, which the upgrade
 // does not gate and which writes the same row. That path refuses the
 // active model, so the active model is pointed at seedPlaceholderModel
 // for the write and restored after. That path also writes an entry only
-// while its row still holds the text passed with it (b.kvg), so the
+// while its row still holds the text passed with it, so the
 // item's stored text is read first, and a skip fails the test.
 func seedVecUnderModel(t *testing.T, s *store.Store, modelID string, id int64, coord int) {
 	t.Helper()
@@ -174,7 +174,7 @@ func snapshotFlipState(t *testing.T, s *store.Store) flipSnap {
 	return flipSnap{active: active, ok: ok, row: row, topic: string(encoded)}
 }
 
-// SR-2.4: model-switch fixtures use the real start writes and retain Topic
+// model-switch fixtures use the real start writes and retain Topic
 // vectors of both the active message model and its upgrade target.
 func seedFlipTopicData(t *testing.T, s *store.Store) map[string]string {
 	t.Helper()
@@ -193,7 +193,7 @@ func seedFlipTopicData(t *testing.T, s *store.Store) map[string]string {
 func requireFlipTopicData(t *testing.T, s *store.Store, want map[string]string) {
 	t.Helper()
 	if got := testkit.ReadTopicDataSnapshot(t, s); !reflect.DeepEqual(got, want) {
-		t.Fatal("SR-2.4: message upgrade changed Topic values, indexes, vectors, leases or spacing")
+		t.Fatal("message upgrade changed Topic values, indexes, vectors, leases or spacing")
 	}
 }
 
@@ -201,7 +201,7 @@ func requireFlipTopicData(t *testing.T, s *store.Store, want map[string]string) 
 // Flip — happy path + atomicity
 // -----------------------------------------------------------------------------
 
-// TestFlip_HappyPath_ActiveSwitchedAndStateCleared pins the D2 flip:
+// TestFlip_HappyPath_ActiveSwitchedAndStateCleared pins the flip:
 // active model becomes newModelID AND upgrade_state singleton is
 // cleared, both in one transaction.
 func TestFlip_HappyPath_ActiveSwitchedAndStateCleared(t *testing.T) {
@@ -228,7 +228,7 @@ func TestFlip_HappyPath_ActiveSwitchedAndStateCleared(t *testing.T) {
 	}
 	after, err := s.ReadTopicEmbeddingState(context.Background())
 	if err != nil || !reflect.DeepEqual(after, want) {
-		t.Fatalf("SR-11.3: phase state=%+v, %v; want %+v", after, err, want)
+		t.Fatalf("phase state=%+v, %v; want %+v", after, err, want)
 	}
 	requireFlipTopicData(t, s, data)
 }
@@ -345,7 +345,7 @@ func TestFlip_ActiveEqualsNew_NothingToFlip(t *testing.T) {
 				}
 				got, err := s.ReadTopicEmbeddingState(ctx)
 				if err != nil || !reflect.DeepEqual(got, want) {
-					t.Fatalf("SR-11.3 nothing-to-flip state=%+v, %v; want %+v", got, err, want)
+					t.Fatalf("nothing-to-flip state=%+v, %v; want %+v", got, err, want)
 				}
 				requireFlipTopicData(t, s, data)
 			})
@@ -353,7 +353,7 @@ func TestFlip_ActiveEqualsNew_NothingToFlip(t *testing.T) {
 	}
 }
 
-// SR-11.3: a completed message upgrade starts no unrelated Topic phase.
+// a completed message upgrade starts no unrelated Topic phase.
 func TestFlip_OtherTopicStatesAreKept(t *testing.T) {
 	for _, record := range []string{"steady", "different incoming model", "already reembedding"} {
 		t.Run(record, func(t *testing.T) {
@@ -379,14 +379,14 @@ func TestFlip_OtherTopicStatesAreKept(t *testing.T) {
 				t.Fatal(err)
 			}
 			if got := snapshotFlipState(t, s); got.topic != before || got.active != testkit.UpgradeFakeModelIDBeta || got.row != (availability.UpgradeStateRow{}) {
-				t.Fatalf("SR-11.3 unrelated state changed or message flip failed: %+v", got)
+				t.Fatalf("unrelated state changed or message flip failed: %+v", got)
 			}
 			requireFlipTopicData(t, s, data)
 		})
 	}
 }
 
-// SR-11.3: fail after the phase UPDATE actually reaches SQLite, with a
+// fail after the phase UPDATE actually reaches SQLite, with a
 // live context. Both flip branches must roll back the already executed
 // message-row changes along with the attempted Topic phase write.
 func TestFlip_TopicPhaseWriteFailureRollsBackSharedTransaction(t *testing.T) {
@@ -438,7 +438,7 @@ func TestFlip_TopicPhaseWriteFailureRollsBackSharedTransaction(t *testing.T) {
 }
 
 // TestFlip_PreTargetUpgradeStateTable_MigratesAndClears pins Flip on an
-// upgrade_state table created before it recorded the target (b.uei): the
+// upgrade_state table created before it recorded the target: the
 // flip transaction adds the target_model column and clears the row, so
 // a later write finds the current schema. Both clearing paths are
 // covered: a real flip and nothing to flip.
@@ -458,7 +458,7 @@ func TestFlip_PreTargetUpgradeStateTable_MigratesAndClears(t *testing.T) {
 
 			err := Flip(context.Background(), s.DB(), testkit.UpgradeFakeModelIDAlpha, tc.newModel)
 			if !errors.Is(err, tc.wantErr) { // errors.Is(err, nil) holds only for a nil err
-				t.Fatalf("Flip on a pre-b.uei upgrade_state table: err = %v; want %v", err, tc.wantErr)
+				t.Fatalf("Flip on a pre-target-model upgrade_state table: err = %v; want %v", err, tc.wantErr)
 			}
 			got := snapshotFlipState(t, s)
 			if !got.ok || got.active != tc.wantActive {
@@ -499,7 +499,7 @@ func TestFlip_ActiveUnset_Errors(t *testing.T) {
 		t.Fatalf("active model became set on failed Flip: %+v", got)
 	}
 	if got != before {
-		t.Fatalf("SR-11.3: failed flip changed state: before=%+v after=%+v", before, got)
+		t.Fatalf("failed flip changed state: before=%+v after=%+v", before, got)
 	}
 	requireFlipTopicData(t, s, data)
 }
@@ -574,7 +574,7 @@ func TestFlip_ClosedDB_NoPartialState(t *testing.T) {
 // DeleteSupersededVectors — deferred deletion
 // -----------------------------------------------------------------------------
 
-// TestDeleteSupersededVectors_RemovesExactlyTargetModel proves the D2
+// TestDeleteSupersededVectors_RemovesExactlyTargetModel proves the
 // deferred-deletion contract: rows tagged with the superseded model
 // are removed; rows tagged with anything else (including the new
 // active model) are byte-identical afterwards.
@@ -617,7 +617,7 @@ func TestDeleteSupersededVectors_RemovesExactlyTargetModel(t *testing.T) {
 	}
 	requireFlipTopicData(t, s, data)
 	if got := snapshotFlipState(t, s).topic; got != topicBefore {
-		t.Fatal("SR-2.4: cleanup changed Topic model state")
+		t.Fatal("cleanup changed Topic model state")
 	}
 }
 
@@ -706,7 +706,7 @@ func TestOrphanCleanup_RemovesEveryNonActiveModel(t *testing.T) {
 	}
 	requireFlipTopicData(t, s, data)
 	if got := snapshotFlipState(t, s).topic; got != topicBefore {
-		t.Fatal("SR-2.4: cleanup changed Topic model state")
+		t.Fatal("cleanup changed Topic model state")
 	}
 }
 
@@ -828,7 +828,7 @@ func (f *failingVectorDeleter) DeleteEmbeddingsByModel(ctx context.Context, mode
 }
 
 // -----------------------------------------------------------------------------
-// CancelPendingUpgrade — config reverted mid-upgrade (b.8cm)
+// CancelPendingUpgrade — config reverted mid-upgrade
 // -----------------------------------------------------------------------------
 
 // tModelGamma is a third model ID, neither the active (Alpha) model nor
@@ -894,7 +894,7 @@ func TestCancelPendingUpgrade_ClearsStateAndDeletesNonActiveVectors(t *testing.T
 
 			requireFlipTopicData(t, s, data)
 			if snapshotFlipState(t, s).topic != topicBefore {
-				t.Fatal("SR-2.4: cancel changed Topic model state")
+				t.Fatal("cancel changed Topic model state")
 			}
 			again, err := CancelPendingUpgrade(ctx, s, state)
 			if err != nil || len(again) != 0 {
@@ -902,7 +902,7 @@ func TestCancelPendingUpgrade_ClearsStateAndDeletesNonActiveVectors(t *testing.T
 			}
 			requireFlipTopicData(t, s, data)
 			if snapshotFlipState(t, s).topic != topicBefore {
-				t.Fatal("SR-2.4: repeated cancel changed Topic model state")
+				t.Fatal("repeated cancel changed Topic model state")
 			}
 		})
 	}

@@ -1,8 +1,7 @@
 package acceptance
 
-// Scope: Topic isolation over the real binaries (PRD II-7 for add, remove,
-// delete, usage, search, alias add and alias remove, SR-17.6; Epics 6b, 8, 9
-// and 4): bot A's responses to
+// Scope: Topic isolation over the real binaries (add, remove, delete, usage,
+// search, alias add and alias remove): bot A's responses to
 // the shared script (testkit.TopicIsolationBotACoreAliasScript: bot A's adds,
 // reads and status, then removes and deletes of keys and values bot B holds
 // too, then lexical searches whose words bot B's rows hold as well, then alias
@@ -36,7 +35,7 @@ package acceptance
 // for no staged write and no clean-up outstanding, so its scores are taken
 // from the settled index on both surfaces.
 //
-// The script's last step reads bot A's status: its owner block (SR-12) on
+// The script's last step reads bot A's status: its owner block on
 // the run's surface (the CLI's --json, or MCP's recall_status, equal to the
 // CLI's) and the CLI table's topics line, which are bot A's own figures in
 // every run.

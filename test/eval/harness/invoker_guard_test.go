@@ -1,6 +1,6 @@
 package harness
 
-// Hermetic unit tests for the planner guard (Bug b.s3d, see
+// Hermetic unit tests for the planner guard (see
 // invoker_guard.go) and for ClaudeInvoker.Invoke's use of it.
 //
 // The pure half (ParsePlannerTranscript, CheckPlannerTranscript,
@@ -42,7 +42,7 @@ const (
 	// guardSession is the session_id every canned event carries.
 	guardSession = "guard-test-session"
 	// guardBadModel is the unpinned CLI default the planner ran on in
-	// the run that raised Bug b.s3d; the CLI did not recognize it.
+	// the run that raised the CLI did not recognize it.
 	guardBadModel = "claude-sonnet-5-5[1m]"
 	// guardDeniedCmd is the shape of call the planner made in that run:
 	// `recall` behind an `export`, which Bash(recall:*) does not cover.
@@ -147,7 +147,7 @@ func healthyStream(t *testing.T) string {
 	)
 }
 
-// bugStream is the Bug b.s3d run: the planner ran on the unrecognized
+// bugStream is the run: the planner ran on the unrecognized
 // CLI default, its export-prefixed recall call was denied, and it still
 // finished "successfully".
 func bugStream(t *testing.T) string {
@@ -243,7 +243,7 @@ func TestCheckPlannerTranscript(t *testing.T) {
 			want: []string{"Bash", guardDeniedReason},
 		},
 		{
-			name:   "Bug b.s3d run reports every problem",
+			name:   "run reports every problem",
 			stdout: bugStream(t),
 			stderr: guardMarkerLine + "\n",
 			want:   []string{guardBadModel, guardMarkerLine, guardDeniedCmd, guardDeniedReason},
@@ -564,7 +564,7 @@ func stubClaude(t *testing.T, stdout, stderr string, code int, extra string) (bi
 }
 
 // TestInvoke_PlannerGuard runs Invoke against a stand-in CLI. The
-// Bug b.s3d row is the regression: before the guard, Invoke returned
+// row is the regression: before the guard, Invoke returned
 // nil for any exit-0 run, so a planner on an unrecognized model whose
 // exploration was denied still produced a gradeable batch. Every row
 // also checks the stand-in received exactly BuildCommand's argv, so the
@@ -582,7 +582,7 @@ func TestInvoke_PlannerGuard(t *testing.T) {
 		check    func(t *testing.T, err error)
 	}{
 		{
-			name:   "Bug b.s3d: unrecognized default model and denied exploration fail the run despite exit 0",
+			name:   "unrecognized default model and denied exploration fail the run despite exit 0",
 			stdout: bugStream,
 			stderr: guardStdinWarning + "\n" + guardMarkerLine + "\n",
 			check: func(t *testing.T, err error) {

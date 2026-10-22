@@ -1,7 +1,7 @@
 package store
 
 // Store-level contract of the two batched reads behind the posters on
-// query hits (hit_posters.go; SR-9.2, SR-12.4; Epic 17 t2.4oh.j7.31).
+// query hits (hit_posters.go).
 //
 // Scope:
 //
@@ -93,7 +93,7 @@ type hpFixture struct {
 // another source, so a conv-1 restriction must still omit them.
 func seedHitPostersStore(t *testing.T) *hpFixture {
 	t.Helper()
-	s := openStoreB(t)
+	s := openSchemaStore(t)
 	ctx := context.Background()
 	fx := &hpFixture{S: s, Ctx: ctx, Items: map[string]int64{}}
 	base := time.Unix(1_700_000_000, 0).UTC()

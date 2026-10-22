@@ -1,6 +1,5 @@
-# SR-10.4 filter-dimension time-range coverage (t3.o7w.yr.sc.bw / audit
-# routing). Positive uses the full-corpus after/before pair (inclusive
-# on both ends per SR-5.1) narrowed by scope=sec-triage-ring so the
+# filter-dimension time-range coverage. Positive uses the full-corpus after/before pair (inclusive
+# on both ends) narrowed by scope=sec-triage-ring so the
 # result set is small and stable. Negative uses TimestampAfterAll to
 # prove an above-range After returns empty.
 {"name":"browse-time-range-positive-full","mode":"browse","k":10,"filter":{"scope":"sec-triage-ring","after":"2027-01-10T09:12:03Z","before":"2027-02-15T16:45:00Z"},"expected":{"ordering":"set","items":["corp-sec-vuln-report","corp-sec-token-rotate","corp-sec-phish-report","corp-sec-audit-scope"]}}

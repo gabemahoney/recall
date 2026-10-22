@@ -1,6 +1,6 @@
 package serve
 
-// Host coordinator unit tests (SR-7.2, E10 Task 1 subtask ou). Pins
+// Host coordinator unit tests. Pins
 // the four lifecycle-shaped promises the coordinator makes, using
 // race-safe fake serve.Server implementations that never touch a
 // listener, a socket, or a store. The whole point of the surface-
@@ -16,7 +16,7 @@ package serve
 //     peer that DID reach ready gets Shutdown (compensation path).
 //  3. Steady-state exit: after all servers ready, one server's Start
 //     returns nil on its own — the coordinator treats it as fatal and
-//     shuts down the peers (SR-7.2 "up together" property).
+//     shuts down the peers ("up together" property).
 //  4. Empty server set: Run blocks on ctx and returns nil when the
 //     caller cancels — an empty host is a legitimate configuration,
 //     not an error.
@@ -192,7 +192,7 @@ func TestHost_StartupFailure(t *testing.T) {
 // TestHost_SteadyStateExitAborts pins scenario 3: after all servers
 // reach ready, one server's Start returns (whether nil or error). The
 // coordinator treats that as a fatal for the whole host — the peer is
-// stopped so the "up together" SR-7.2 property is upheld.
+// stopped so the "up together" property is upheld.
 func TestHost_SteadyStateExitAborts(t *testing.T) {
 	t.Parallel()
 	quitter := newFakeServer("quitter")

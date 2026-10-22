@@ -17,12 +17,12 @@ import (
 var ErrNotFound = errors.New("store: not found")
 
 // searchKindItem is the value written to the FTS `kind` UNINDEXED
-// column for item-text rows. E7 will add a separate kind for chunk text.
+// column for item-text rows. Chunk text uses a separate kind.
 const searchKindItem = "item"
 
 // InsertItem inserts one canonical item, its FTS row, and optionally a
 // pending-work entry, all inside a single transaction. This is the
-// SR-1.5 guarantee in code form: a rolled-back insert leaves NO FTS
+// guarantee in code form: a rolled-back insert leaves NO FTS
 // residue because there was never a separate commit for it.
 //
 // The passed-in Item.ID is ignored on entry; the assigned rowid is
@@ -77,7 +77,7 @@ func (s *Store) insertItemTx(ctx context.Context, tx *sql.Tx, it coretype.Item, 
 	it.ID = id
 
 	// FTS row shares the item rowid, tagged as an "item" row so chunks
-	// can later coexist in the same index (SR-1.5 forward-compat).
+	// can later coexist in the same index (forward-compat).
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO search_fts (rowid, text, kind, ref_id)
 		VALUES (?, ?, ?, ?)`,
@@ -118,7 +118,7 @@ func (s *Store) LookupItemByExternalID(ctx context.Context, source, externalID s
 }
 
 // LookupItemByExternalIDWithin is LookupItemByExternalID under a
-// conversation restriction (SR-12.4 item 9, annotate's external-ID
+// conversation restriction (annotate's external-ID
 // reference). The restriction is applied in the same statement, so an
 // item outside a restricted set yields exactly what a nonexistent one
 // yields: ErrNotFound. Unrestricted issues the same SQL, and returns the
@@ -166,7 +166,7 @@ func (s *Store) ItemsByIDs(ctx context.Context, ids []int64) (map[int64]coretype
 // so snapshot-spanning read paths (see ReadChunkifySnapshot) can hydrate
 // items in the same WAL read snapshot as the ChunksForItems lookup.
 //
-// r is the conversation restriction (SR-12.4 items 6-8), applied in the
+// r is the conversation restriction, applied in the
 // same statement: an item outside a restricted set is absent from the map
 // exactly as a nonexistent one is. The snapshot readers pass the caller's
 // restriction so a chunk hydration never returns an invisible item, even
@@ -208,7 +208,7 @@ func itemsByIDsOn(ctx context.Context, qer queryer, ids []int64, r ConversationR
 	return out, nil
 }
 
-// ListFilter captures the predicates the browse query (Task 5) needs.
+// ListFilter captures the predicates the browse query needs.
 // Zero-value fields are treated as "no restriction" — Source == "" means
 // any source, After.IsZero() means no lower bound, etc.
 type ListFilter struct {
@@ -228,7 +228,7 @@ type ListFilter struct {
 	// it's cheap to ask for.
 	WithAnnotations bool
 
-	// Conversations restricts rows to a conversation set (SR-12.4). It is
+	// Conversations restricts rows to a conversation set. It is
 	// applied in the shared item predicates (itemPredicates), so ListItems,
 	// CountItems, the lexical search and the chunk constituent existence
 	// check all inherit it from one construction, before ORDER BY, LIMIT
@@ -237,14 +237,14 @@ type ListFilter struct {
 	Conversations ConversationRestriction
 
 	// Authors restricts rows to items whose author is one of these IDs
-	// (SR-9.1, the poster filter's resolved poster set). It has three
+	// (the poster filter's resolved poster set). It has three
 	// states, told apart by presence rather than length:
 	//
 	//   - nil: unused. No SQL text and no bind parameter are added, so the
 	//     statement is identical to one built without the field.
 	//   - non-nil, non-empty: only items authored by one of the IDs match.
 	//   - non-nil, empty: nothing matches. An empty set is never "no
-	//     restriction" (the SR-12.4 empty-set rule, as for Conversations).
+	//     restriction" (the empty-set rule, as for Conversations).
 	//
 	// Like Conversations it is applied in the shared item predicates
 	// (itemPredicates), so ListItems, CountItems, the lexical search and

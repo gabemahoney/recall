@@ -6,8 +6,7 @@ package store
 // the count may include rows without vectors but never undercounts them.
 // Design: docs/architecture/topics.md.
 
-// The one place Topic rows are deleted (SR-5.4, SR-5.5, SR-8.1, SR-8.4;
-// Resolutions 42 and 52). Design: this comment and docs/architecture/topics.md,
+// The one place Topic rows are deleted. Design: this comment and docs/architecture/topics.md,
 // section "Remove, delete and deferred physical work".
 //
 // Several transactions delete the same rows: a delete, a single-transaction
@@ -204,7 +203,7 @@ func (t *topicTx) deleteTopicValueRows(ctx context.Context, ownerID int64, names
 	return t.deleteTopicVectors(ctx, keys)
 }
 
-// # Clean-up (SR-8.4, SR-2.4, SR-2.3; Resolutions 46 and 63)
+// # Clean-up
 //
 // The Topic clean-up loop (internal/worker/topic_cleanup.go) reclaims what the
 // visible commits and the abandoned stages leave behind. Design: this
@@ -508,7 +507,7 @@ const (
 const topicCleanupRecordBatch = TopicRowBudget
 
 // topicCleanupTopicBatch is the most Topic records one delete-Topics batch
-// deletes: SR-8.1 lets any Topic transaction change at most two Topic records,
+// deletes: any Topic transaction may change at most two Topic records,
 // and a clean-up batch is a Topic transaction. (The sweep's abandon of an add
 // changes one Topic record, its staged Topic; the other kinds change value or
 // stage rows, which are not Topic records.)

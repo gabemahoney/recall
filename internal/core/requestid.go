@@ -1,8 +1,8 @@
 package core
 
-// Request-id minting (SR-2.1). Each fresh query mints an RFC 4122
+// Request-id minting. Each fresh query mints an RFC 4122
 // version-4 UUID in canonical lowercase 8-4-4-4-12 form so the id can
-// ride the cursor (SR-2.2) and stamp refusals (SR-2.3), independent of
+// ride the cursor and stamp refusals, independent of
 // any logging or config state.
 //
 // # Why hand-rolled
@@ -10,7 +10,7 @@ package core
 // The repo is deliberately stdlib-lean and carries no UUID dependency.
 // A v4 UUID is 16 crypto-random bytes with two fixed bit-fields, so the
 // generator is a dozen lines on crypto/rand rather than a new module in
-// go.mod. core is the ONLY minting point (SRD terminology pin), so the
+// go.mod. core is the ONLY minting point, so the
 // helper is unexported.
 //
 // # rand-failure handling

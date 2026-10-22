@@ -3,11 +3,11 @@ package main
 // Startup of the resident `recall serve`, in four scopes:
 //
 //   - Teardown when startup fails after the runtime has started its
-//     background workers (b.pea): the first part of this file.
-//   - The topics.yaml start gate (SR-4.2, CE-15): serve refuses an invalid
+//     background workers: the first part of this file.
+//   - The topics.yaml start gate (before startup): serve refuses an invalid
 //     topics.yaml before anything is written, and passes a valid or
 //     absent one: the second part.
-//   - No legacy Slack path (b.u26): a start that passes every gate writes
+//   - No legacy Slack path: a start that passes every gate writes
 //     no line about the removed Socket Mode tail or its slackdump
 //     cold-start backfill, whatever legacy variables the environment
 //     holds: the last part.
@@ -42,7 +42,7 @@ package main
 // while the store is open, is gone once serve has returned, which SQLite
 // does when the store's last connection closes.
 //
-// Until b.u26 a refused Slack tail credential was an early return after
+// Previously, a refused Slack tail credential was an early return after
 // the runtime opened; no such return is left that a test can cause, so
 // the panic row exercises the deferred teardown. The teardown's own
 // order is pinned in serve_teardown_test.go.
@@ -64,7 +64,7 @@ package main
 // a writer (holdingStderr) whose write of that line returns (in the panic
 // row, panics) only once the fake LLM has received the summary request,
 // or half of startupFailureBackstop has passed. (The legacy slackdump
-// cold-start backfill held it until b.u26 removed it.) Each row checks
+// cold-start backfill held it until its removal.) Each row checks
 // that the hold happened and that the request, not the give-up, released
 // it, so a reordered startup fails on that premise rather than on a
 // request that was or was not in flight by chance.
@@ -108,8 +108,8 @@ package main
 // slackdump, the cold-start backfill, the "slack backfill", "slack
 // gaprepair" and "slack workspace" prefixes, Socket Mode, a RECALL_SLACK_
 // variable, the tail); every line that path wrote holds one of them.
-// Until b.u26 every such start logged "slack cold-start backfill skipped
-// ... slackdump not found" (b.u26 part 1), and the wrong-kind tokens
+// Previously, every such start logged "slack cold-start backfill skipped
+// slackdump not found", and the wrong-kind tokens
 // stopped it with a tail error. The scan does not look for the bare word
 // "slack": serve's lines can name the test's temp directories, whose
 // names hold the test's own name.
@@ -180,7 +180,7 @@ const startupHoldLine = "recall serve: startup routing: "
 // with it once the hold is released.
 var errInjectedStartupPanic = errors.New("test-injected panic at serve's startup routing line")
 
-// TestServeStartupFailureCancelsInFlightWorkerRequest pins b.pea: when
+// TestServeStartupFailureCancelsInFlightWorkerRequest pins when
 // serve's startup fails after the runtime is up, by a refused MCP bind
 // or by a panic in RunE, the summary worker's in-flight LLM request is
 // cancelled, serve returns well within one worker stop budget of that
@@ -318,7 +318,7 @@ const (
 	holdReleasedByGiveUp  = "give-up"
 )
 
-// holdingStderr is serve's stderr in the b.pea test. Its first write of a
+// holdingStderr is serve's stderr in the test. Its first write of a
 // line starting startupHoldLine waits, in the goroutine that writes it
 // (serve's RunE), until release closes or giveUp passes, and records
 // which came first; so serve's startup is held there. Every write is
@@ -459,7 +459,7 @@ func prepareSummaryPendingState(t *testing.T) string {
 }
 
 // ---------------------------------------------------------------------
-// The topics.yaml start gate (SR-4.2, CE-15)
+// The topics.yaml start gate (before startup)
 // ---------------------------------------------------------------------
 
 // topicsGateTier is an embedder tier serve runs under.
@@ -559,7 +559,7 @@ func assertTopicsRefusal(t *testing.T, stateDir string, f testkit.TopicsConfigFi
 // refuses every invalid topics.yaml with the loader's one line and exit
 // 1, writing nothing, over a fresh state directory and over one holding
 // a database, with the embedder up (fake tier) and down (TEI tier on the
-// closed pin): validation never depends on the embedder (CE-15).
+// closed pin): validation never depends on the embedder.
 //
 // Serial: it sets the environment with t.Setenv.
 func TestServeStartup_InvalidTopicsConfigRefusedWritingNothing(t *testing.T) {
@@ -807,17 +807,17 @@ func TestServeStartup_UnresolvedEmbedderUpgradeRoutes(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------
-// No legacy Slack path (b.u26)
+// No legacy Slack path
 // ---------------------------------------------------------------------
 
 // removedSlackPathRE matches the removed legacy Slack path's own text in
-// a line of serve's output (b.u26): every line the cold-start backfill,
+// a line of serve's output: every line the cold-start backfill,
 // the Socket Mode tail and its gap repair wrote holds one of these.
 var removedSlackPathRE = regexp.MustCompile(`(?i)slackdump|cold-?start ?backfill|slack (backfill|gap-?repair|workspace)|socket mode|RECALL_SLACK_|\btail\b`)
 
-// TestServeStartup_NoLegacySlackPath pins b.u26: an open-mode serve start
+// TestServeStartup_NoLegacySlackPath pins an open-mode serve start
 // reaches the MCP bind and writes no line of the removed legacy Slack
-// path, with every variable that path read set. Before b.u26 it logged
+// path, with every variable that path read set. Previously it logged
 // the cold-start backfill's "slack cold-start backfill skipped" line on
 // every start (part 1 of the bug), and the tail refused the wrong-kind
 // tokens and stopped serve. The values are user tokens generated at run

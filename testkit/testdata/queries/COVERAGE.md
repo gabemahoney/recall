@@ -1,28 +1,18 @@
-# SR-10.4 Coverage Audit (Epic E16 / t3.o7w.yr.sc.xv)
+# Query coverage map
 
-Authoritative map of every SR-10.4 release-validation category against the
-existing test corpus (`testkit/testdata/corpus/`), the seed query set
-(`testkit/testdata/queries/<category>/*.jsonl`), and the acceptance suite
-(`test/acceptance/`). Each row is **PRESENT**, **PARTIAL**, or **MISSING**,
-with pointers to satisfying files and — where not PRESENT — concrete fill
-requirements the downstream fill subtasks (`t3.o7w.yr.sc.bw`, `.wu`, `.fb`,
-`.g1`) must satisfy before the E16 gate can close.
+Release-validation categories mapped to the test corpus
+(`testkit/testdata/corpus/`), seed queries
+(`testkit/testdata/queries/<category>/*.jsonl`) and acceptance tests
+(`test/acceptance/`). Coverage is listed with explicit exceptions.
 
-Category order follows SR-10.4 (PRD release-validation categories first,
-then SRD-added behaviors, then the SR-8 failure matrix).
-
-Read `SR-10.4` in `Ideas/b.iib/t1.iib.mv/t1.iib.mv.md` and the PRD's
-Release Validation section (`Ideas/b.iib/t1.iib.gf/t1.iib.gf.md` line 185+)
-alongside this file.
-
-## PRD categories
+## Search and filter behavior
 
 ### 1. Pure semantic — PRESENT
 
 Satisfying entries:
 
 - `semantic/conceptual_positive.jsonl` — `semantic-conceptual-positive-cost-surprise`
-- `semantic/default_mode.jsonl` — `semantic-default-mode-db-cleanup` (also locks the SR-5.1 default-mode sentinel-removal)
+- `semantic/default_mode.jsonl` — `semantic-default-mode-db-cleanup` (also locks the default-mode sentinel-removal)
 - `semantic/filter_positive.jsonl`, `semantic/filter_negative.jsonl` — semantic + filter interactions
 
 Ordering is `set` per the tier-portability rule in `testkit/queries.go`;
@@ -46,7 +36,7 @@ Satisfying entries:
 
 ### 4. Hybrid (three-hit-kinds) — PRESENT
 
-- `hybrid/three_hit_kinds.jsonl` — three entries: hybrid positive (all three items in top-20), pure-semantic baseline (A+C only, differentiator asserted in Go), pure-lexical baseline (B+C only). Load-bearing SR-10.4 acceptance.
+- `hybrid/three_hit_kinds.jsonl` — three entries: hybrid positive (all three items in top-20), pure-semantic baseline (A+C only, differentiator asserted in Go), pure-lexical baseline (B+C only).
 
 ### 5. Topic recall (with summary) — PRESENT
 
@@ -59,17 +49,17 @@ Satisfying entries:
 
 ### 7. Filter dimensions — mixed
 
-Every dimension needs a positive and a negative case (PRD line 197).
+Every dimension needs a positive and a negative case.
 
 | Dimension              | Positive                                                                                                | Negative                                                                                                        | Status  |
 |------------------------|----------------------------------------------------------------------------------------------------------|-----------------------------------------------------------------------------------------------------------------|---------|
 | `source`               | `browse/source_positive_negative.jsonl` — `browse-source-positive-slackfake` (SourceSlackfake + sec-triage-ring narrow, ordering=set). | `browse/source_positive_negative.jsonl` — `browse-source-negative-unknown` (SourceUnknown, ordering=empty).      | PRESENT |
-| Time range (`after`/`before`) | `browse/time_range_positive_negative.jsonl` — `browse-time-range-positive-full` (TimestampRangeStart..TimestampRangeEnd + sec-triage-ring narrow, ordering=set). Also `recency/time_range_noop.jsonl` for the SR-5.3 no-op. | `browse/time_range_positive_negative.jsonl` — `browse-time-range-negative-after-all` (TimestampAfterAll, ordering=empty). | PRESENT |
+| Time range (`after`/`before`) | `browse/time_range_positive_negative.jsonl` — `browse-time-range-positive-full` (TimestampRangeStart..TimestampRangeEnd + sec-triage-ring narrow, ordering=set). Also `recency/time_range_noop.jsonl` for the no-op. | `browse/time_range_positive_negative.jsonl` — `browse-time-range-negative-after-all` (TimestampAfterAll, ordering=empty). | PRESENT |
 | `author`               | `browse/author_positive_negative.jsonl` — `browse-author-positive-sanjay` (AuthorSanjayNair, ordering=set across two scopes). | `browse/author_positive_negative.jsonl` — `browse-author-negative-unknown` (AuthorUnknown, ordering=empty).      | PRESENT |
-| Ingest-attached metadata (`severity` on ItemInfraRedisFail; per-item `metadata_json`) | `browse/metadata_positive_negative.jsonl` — `browse-metadata-positive-severity-sev3` (matches ItemInfraRedisFail's ingest metadata). Also `annotation/key_parity.jsonl` (SR-1.6 provenance-independence). | `browse/metadata_positive_negative.jsonl` — `browse-metadata-negative-unknown-key` (MetadataUnknownKey, ordering=empty).                                                                                                         | PRESENT |
+| Ingest-attached metadata (`severity` on ItemInfraRedisFail; per-item `metadata_json`) | `browse/metadata_positive_negative.jsonl` — `browse-metadata-positive-severity-sev3` (matches ItemInfraRedisFail's ingest metadata). Also `annotation/key_parity.jsonl` (provenance-independence). | `browse/metadata_positive_negative.jsonl` — `browse-metadata-negative-unknown-key` (MetadataUnknownKey, ordering=empty).                                                                                                         | PRESENT |
 | Post-ingest annotation | `annotation/tag_positive.jsonl`, `annotation/empty_marker.jsonl`, `annotation/browse_and_scope.jsonl`, `annotation/semantic_with_tag.jsonl` | `annotation/negative.jsonl` — AnnotationTagUnmatched empty result. | PRESENT |
 
-Fill CLOSED (t3.o7w.yr.sc.bw). Every dimension has a queries-tier
+Every dimension has a queries-tier
 positive AND negative entry; the release-validation gate now proves
 each dimension at the queries-file tier. Running:
 
@@ -98,7 +88,7 @@ and asserts identical IDs, order, and scores. `test/acceptance/cross_surface_equ
 holds the harness-level assertion. Coverage is therefore automatic on
 every entry present in this document.
 
-## SRD-introduced behaviors (SR-10.4)
+## Pagination and query contracts
 
 ### 10. Cursor round-trip across surfaces — PRESENT
 
@@ -117,7 +107,7 @@ Satisfying entries: `contract/cursor_rejection.jsonl` —
 - `cursor-rejection-version-mismatched-v0` — hand-crafted `[0x00, '{',
   '}']` payload, asserts `CursorErrVersion`.
 
-Schema extension (t3.o7w.yr.sc.bw): `OrderingCursorRejection`
+Schema: `OrderingCursorRejection`
 (`"cursor_rejection"`) plus `invalid_cursor` (`*string` so `""` is
 authorable) and `expected_cursor_error_kind` (one of
 `CursorErrorKindEmpty` / `CursorErrorKindMalformed` /
@@ -175,7 +165,7 @@ Satisfying entries: `contract/half_life_validation.jsonl` —
 The runner's `runErrorCaseEntry` dispatches each entry through the
 in-process MCP `recall_query` binding (`mcp.NewInProcess` over the
 SDK's in-memory transport pair, feeding the real `handleQuery`
-validation — an exported testing seam added on this subtask),
+validation — an exported testing seam),
 threading `raw_half_life_days` verbatim from disk. The handler's
 `"half_life_days must be"` phrasing (`internal/mcp/server.go:464-468`)
 is asserted as a substring of the error-shaped tool result
@@ -210,19 +200,19 @@ reason.
 
 ### 17. Chunk-vs-constituent dedup across page boundaries — PRESENT
 
-- `chunking/dedup_cross_page.jsonl` — TokenChunkPeak, k=1 paginated. Page-1 chunk envelope + page-2 SingleAlpha singleton; SR-5.4 within-page and across-page dedup pinned via `expected_chunks` constituent-co-occurrence sweep.
+- `chunking/dedup_cross_page.jsonl` — TokenChunkPeak, k=1 paginated. Page-1 chunk envelope + page-2 SingleAlpha singleton; within-page and across-page dedup pinned via `expected_chunks` constituent-co-occurrence sweep.
 
-### 18. SR-8 failure matrix — PRESENT with documented exception
+### 18. Failure matrix — PRESENT with documented exception
 
-SR-8 lists four rows (embedder down, chunker down, upgrade in progress,
+The availability matrix has four rows (embedder down, chunker down, upgrade in progress,
 SQLite unavailable). Coverage today:
 
-| Row                             | Queries-tier entry (t3.o7w.yr.sc.wu)                                        | Acceptance-tier                                                                                                |
+| Row                             | Queries-tier entry                                        | Acceptance-tier                                                                                                |
 |---------------------------------|-----------------------------------------------------------------------------|----------------------------------------------------------------------------------------------------------------|
 | Embedding backend down          | `failure_matrix/embedder_down.jsonl` (`failure-matrix-embedder-down`)       | `test/acceptance/status_embedder_down_test.go` + `queries_semantic_test.go` refusal assertions.               |
 | Chunking backend down           | `failure_matrix/chunker_down.jsonl` (`failure-matrix-chunker-down`)         | `test/acceptance/status_chunker_down_test.go`; query path unaffected (asserted in same file).                 |
 | Upgrade in progress             | `failure_matrix/upgrade_in_progress.jsonl` (`failure-matrix-upgrade-in-progress`) | `test/acceptance/status_upgrade_in_progress_test.go` + the upgrade_*_test.go family.                          |
-| SQLite unavailable              | — (documented exception below)                                              | `test/acceptance/status_sqlite_down_and_hang_test.go` — DOCUMENTED EXCEPTION, unit-tier only per E14 and the E16 amendment. |
+| SQLite unavailable              | — (documented exception below)                                              | `test/acceptance/status_sqlite_down_and_hang_test.go` — DOCUMENTED EXCEPTION, unit-tier only. |
 
 Each queries-tier entry names its fault via a `testkit.FaultMode`
 constant (`FaultModeEmbedderDown`, `FaultModeChunkerDown`,
@@ -240,106 +230,53 @@ rather than at the release-validation gate. Unit-tier proof of the
 schema + shipped entries lives in
 `testkit/queries_failure_matrix_test.go`.
 
-Task-2 (`t2.o7w.yr.sc` runner wiring) is responsible for driving
-these entries end-to-end: inject-fault → assert triple across CLI /
-MCP → execute query (refusal-with-reason OR success) →
-remove-fault. Per design decision D4, execution happens inside the
-main one-command release-validation suite; per D6, no re-
-architecture of the runner surface is required — the failure-matrix
-handler is an additive branch alongside the existing entry
-dispatch.
+The release-validation runner drives these entries end to end: inject the
+fault, assert the status triple across CLI and MCP, execute the query
+(refusal with reason or success), then remove the fault. The failure-matrix
+handler is a branch of the existing one-command release suite.
 
-> **Documented exception (per team-lead amendment 2026-09-17).** The
-> SR-8 SQLite-down row is deliberately covered at unit tier only. E14
-> established that faulting the DB underneath a live binary is
-> impractical, and the acceptance test above uses the fault-sidecar
-> infra (`testkit/faultsidecars.go`, `testkit/dbfault.go`) to prove
-> the row's contract at the seam level. The failure-matrix category
-> reads PRESENT with this exception, never silently on 4/5 coverage.
+**SQLite exception.** SQLite unavailability is covered only at unit tier.
+Faulting the database underneath a live binary is impractical, so
+`test/acceptance/status_sqlite_down_and_hang_test.go` uses
+`testkit/faultsidecars.go` and `testkit/dbfault.go` to prove the contract
+at the seam. The coverage status explicitly includes this exception.
 
-## SR-10.1 test-file literal violations
+## Corpus literal enforcement
 
-`testkit/lint_test.go:TestSR10_1_NoCorpusLiteralsOutsideTestkit` sweeps
+`testkit/lint_test.go:TestNoCorpusLiteralsOutsideTestkit` sweeps
 every `*_test.go` outside `testkit/` for corpus literals (external IDs,
 channel names, author handles, distinctive first-40-rune text fragments,
 and every `AllAnnotationTagLiterals` entry). The lint enforces itself
 mechanically; a violation fails the build and names the offending file
 and line.
 
-At the time of this audit (2026-09-17, post-E15):
+The deny-set is derived from `AllItemExternalIDs`, `AllChannels`,
+`AllAuthors`, `AllAnnotationTagLiterals` and loaded corpus text. Add new
+external IDs, tags and keys to `testkit/constants.go`, and tag-shaped
+literals to `AllAnnotationTagLiterals`, so the lint catches literals in
+tests. Corpus edits update the deny-set automatically.
 
-- The lint is green (no violations across `cmd/`, `internal/`, `test/`).
-- No hand-maintained deny-set exists; the deny-set is derived from
-  `AllItemExternalIDs`, `AllChannels`, `AllAuthors`,
-  `AllAnnotationTagLiterals`, and the loaded corpus text — so corpus
-  edits update the lint automatically.
+## Optional corpus and recency coverage
 
-If a downstream fill subtask (`t3.o7w.yr.sc.bw / .wu / .fb / .g1`)
-authors a new queries entry that references a new external ID, tag, or
-key, the corresponding constant must be added to `testkit/constants.go`
-and (for tag-shaped literals) to `AllAnnotationTagLiterals` so the lint
-catches any hand-typed literal in downstream tests. This is a
-mechanical rule, not judgment — the lint enforces both directions.
+`testkit/testdata/corpus_optional/bulk-noise-fanout.jsonl` contains 110
+items in `ChannelBulkNoiseFanout`, authored by `AuthorOrionMatsuda`, each
+carrying `TokenBulkNoiseSentinel55`. Their timestamps are strictly after
+`TimestampAfterAll`. `Options.IncludeOptionalChannels` opts in; its nil
+default preserves the base corpus and its at-most-`MaxK` candidate pool.
+Bidirectional drift checks use `AllOptionalChannels` and
+`AllOptionalItemExternalIDs` when enabled.
 
-## Deferred corpus fill
+The release-validation loader must pass `AllOptionalChannels` to
+`testkit.Options.IncludeOptionalChannels`, as
+`test/acceptance/queries_contract_test.go` does. Otherwise the default-cap
+and per-request-override checks lack enough candidates: `max_total_cap`
+fails because the delivered total does not reach `expected_total=100`.
 
-Two corpus channels were considered by this audit and deferred:
-
-1. **≥110-message homogeneous channel (`bulk-noise-fanout`)** — LANDED
-   in `t3.o7w.yr.sc.bw` via **option (a): Load-tier opt-in**.
-
-   Chosen option (a) was the audit's Load-tier opt-in path:
-
-   - New embedded FS `testkit/testdata/corpus_optional/` (see
-     `testkit/testkit.go`'s `corpusOptionalFS` / `corpusOptionalDir`).
-   - `bulk-noise-fanout.jsonl` — 110 items in scope
-     `ChannelBulkNoiseFanout`, authored by `AuthorOrionMatsuda`, each
-     carrying `TokenBulkNoiseSentinel55`. Timestamps sit strictly
-     AFTER `TimestampAfterAll` so no legacy time-range test picks
-     them up when the caller opts in.
-   - New `Options.IncludeOptionalChannels []string`. Default (nil)
-     leaves the corpus byte-identical to the pre-E16 population — no
-     unit-tier test needs a fix.
-   - Bidirectional drift enforcement runs against
-     `AllOptionalChannels` / `AllOptionalItemExternalIDs` only when
-     the caller opts in.
-
-   Rationale for option (a) over option (b): the 5 affected unit
-   tests would each need per-test scope narrowing to survive a
-   >MaxK corpus, and future contributors would keep tripping on the
-   same invariant. Isolating the fixture behind an opt-in keeps the
-   unit tier's "≤MaxK candidate pool" mental model intact while
-   making the contract entries deterministic. The amendment's
-   "release-tier full-corpus load must include it" requirement is
-   satisfied by `test/acceptance/queries_contract_test.go` which
-   opts in explicitly — the load path that runs the SR-10.4 gate
-   entries is the release-tier load.
-
-   **Hand-off contract for `t3.o7w.yr.qt.3y` (Task 2 runner).** The
-   release-validation corpus loader (Task 2's `LoadAndDrainCorpus`
-   or its equivalent) MUST pass `AllOptionalChannels` through to
-   `testkit.Options.IncludeOptionalChannels` (or otherwise ensure
-   every channel in `AllOptionalChannels` is present in the loaded
-   store). A release run that skips the opt-in leaves the SR-5.4
-   default-cap and per-request-override entries with a candidate
-   pool below 100 — the max_total_cap ordering would then FAIL
-   loudly (total delivered != expected_total=100), not silently
-   pass; still, the contract belongs on-disk here so the hand-off
-   is machine-visible.
-
-2. **≥90-day timestamp-spread channel** for category #6 (recency
-   delta swap). Not required today: `recency/on_off_delta.jsonl`
-   already asserts the swap using ItemAlphaFreqTriple (2027-01-13,
-   TF=3) vs ItemAlphaFreqSingle (2027-01-14, TF=1) with
-   `half_life_days=1`. The 1-day gap is sufficient — the ticket's
-   "≥90-day" figure was a design starting point, not a hard
-   requirement. `t3.o7w.yr.sc.g1` can either extend the existing
-   entry into a full ranking-delta pin or, if a wider timestamp
-   spread is needed for a real-embedder swap, revisit the corpus
-   fill then.
-
-The ≥90-day timestamp-spread channel remains deferred (not needed
-today per the note above).
+No 90-day timestamp-spread channel is needed for the recency swap.
+`recency/on_off_delta.jsonl` uses `ItemAlphaFreqTriple` (2027-01-13, TF=3)
+and `ItemAlphaFreqSingle` (2027-01-14, TF=1) with `half_life_days=1`.
+The one-day gap suffices. Revisit a wider spread only if a real-embedder
+ranking check needs it.
 
 ## Summary matrix
 
@@ -362,4 +299,4 @@ today per the note above).
 | 15 | Recency no-op under explicit time range      | PRESENT                        |
 | 16 | Recency no-op under browse                   | PRESENT                        |
 | 17 | Chunk-vs-constituent dedup across pages      | PRESENT                        |
-| 18 | SR-8 failure matrix                          | PRESENT with documented exception (four non-SQLite rows shipped in `failure_matrix/`; SQLite-down unit-tier only) |
+| 18 | Failure matrix                          | PRESENT with documented exception (three non-SQLite rows shipped in `failure_matrix/`; SQLite-down unit-tier only) |

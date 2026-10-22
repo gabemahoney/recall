@@ -1,18 +1,18 @@
 package testkit
 
-// E15 upgrade-test fake embedder (t3.o7w.zn.3b.f1).
+// upgrade-test fake embedder.
 //
 // # Purpose
 //
-// E15's model-upgrade acceptance tests need an in-process embedder that
+// model-upgrade acceptance tests need an in-process embedder that
 // can (a) pretend to be three distinguishable models that produce
 // different deterministic vector spaces — so a "config names model B,
 // DB records model A" mismatch is visible in rankings and by identity
-// string — and (b) simulate the four backend failure modes E15 must
+// string — and (b) simulate the four backend failure modes must
 // route around at startup and during upgrade entry:
 //
-//   - probe refuses (SR-4.2 "unservable" refusal case);
-//   - probe reports an arbitrary dimension (SR-4.2 "dimension mismatch");
+//   - probe refuses ("unservable" refusal case);
+//   - probe reports an arbitrary dimension ("dimension mismatch");
 //   - embedding is slow (drives the "upgrade in progress, progress
 //     ticks" acceptance);
 //   - embedding pauses at a chosen call count so a test can freeze the
@@ -28,11 +28,11 @@ package testkit
 // unit-tier tests using the fake directly) can wire the faults
 // straight in.
 //
-// The E15 acceptance tests that drive the resident `recall serve`
+// The acceptance tests that drive the resident `recall serve`
 // subprocess (StartServe) will need parallel env-var seams landing in
 // `internal/embed/fake` so the subprocess's fake reports the requested
 // model ID and enters the requested fault mode — that piece is scoped
-// to a follow-up landing (Engineer-owned when Task 2 lands) because it
+// to the production loader integration because it
 // requires a change under internal/. Until then, this file gives the
 // unit-tier tests all their needed knobs, and the exported model
 // IDs / seeds pin the identifiers the subprocess seams must honour so
@@ -46,7 +46,7 @@ package testkit
 // the same concept table but different bases, the same query text
 // ranks corpus items in a different order under each space — the
 // self-test in upgrade_embedder_test.go pins that property against
-// the E14 corpus fixtures.
+// the corpus fixtures.
 
 import (
 	"context"
@@ -62,9 +62,9 @@ import (
 )
 
 // UpgradeFakeModelIDAlpha / UpgradeFakeModelIDBeta / UpgradeFakeModelIDGamma are named
-// model modes E15 upgrade tests use. Deliberately prefixed
+// model modes upgrade tests use. Deliberately prefixed
 // "recall-fake-upgrade-" so the identifiers cannot collide with the
-// default fake.ModelID ("recall-fake-embedder-v1") that the SR-8
+// default fake.ModelID ("recall-fake-embedder-v1") that the
 // unit-tier tests already exercise — an accidental cross-wire between
 // suites shows up as a fatal test-time refusal rather than a silent
 // pass.
@@ -127,7 +127,7 @@ type upgradeFakeConfig struct {
 
 // UpgradeFakeWithProbeDimension makes Probe report d as the served
 // dimension regardless of the underlying fake's basis dimension. Used
-// to drive the SR-4.2 dimension-mismatch refusal at startup (E15
+// to drive the dimension-mismatch refusal at startup (
 // config loader): a d that differs from store.EmbeddingDim triggers
 // the refusal path deterministically.
 //
@@ -144,7 +144,7 @@ func UpgradeFakeWithProbeDimension(d int) UpgradeFakeOption {
 // UpgradeFakeRefuseProbeForModel arms the fake to refuse Probe with a
 // BackendUnreachableError when the resident-process's configured model
 // ID (recorded on the embedder at construction) matches configModelID.
-// Semantics mirror the SR-4.2 "unservable" refusal case: the backend
+// Semantics mirror the "unservable" refusal case: the backend
 // is reachable in principle but has no such model.
 //
 // This variant is the natural shape for a subprocess seam later:
@@ -215,10 +215,10 @@ func (e *UpgradeFakeEmbedder) ReleaseInjection() { e.inner.ReleaseInjection() }
 
 // UpgradeFakeEmbedder is a testkit-side core.Embedder that impersonates
 // one of the named model modes and can be armed with the fault modes
-// E15 acceptance tests need. Constructed via NewUpgradeFakeEmbedder.
+// acceptance tests need. Constructed via NewUpgradeFakeEmbedder.
 type UpgradeFakeEmbedder struct {
 	// servedModelID is the identity Probe reports and the identity
-	// against which the SR-1.4 active-model gate compares. One of
+	// against which the active-model gate compares. One of
 	// UpgradeFakeAllModelIDs.
 	servedModelID string
 
@@ -323,7 +323,7 @@ func (e *UpgradeFakeEmbedder) WithConfiguredModelID(configModelID string) *Upgra
 }
 
 // ServedModelID returns the model ID this embedder reports through
-// Probe (and the identity the SR-1.4 active-model gate will observe).
+// Probe (and the identity the active-model gate will observe).
 // Exposed so tests do not repeat a literal.
 func (e *UpgradeFakeEmbedder) ServedModelID() string { return e.servedModelID }
 

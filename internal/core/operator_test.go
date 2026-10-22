@@ -1,7 +1,7 @@
 package core_test
 
 // Scope: the operator-command check, core.Deployment.AuthorizeOperator
-// (operator.go; SR-12.6, SR-3.4, SR-13.1), as a pure function of a
+// (operator.go), as a pure function of a
 // hand-built deployment value and a declaration.
 //
 //   - Every deployment kind (open, connector enforced, connector
@@ -19,7 +19,7 @@ package core_test
 //     core.ErrAdminCallerRequired, is exactly
 //     core.RefusalAdminCallerRequired, and its every rendering is free
 //     of the declared value.
-//   - Annotate's admin-only check (annotate.go, b.hat: bots are
+//   - Annotate's admin-only check (annotate.go, bots are
 //     read-only on messages), through Annotate and AnnotateStateDir on
 //     the corpus store, by mode and by the way the call carries its
 //     deployment (the gated decision, the WithWriteDeployment option,
@@ -174,7 +174,7 @@ const (
 )
 
 // TestAnnotateAdminOnly_ByMode: annotate is admin only in a connector
-// deployment (b.hat). Every mode x carrier x declaration runs through
+// deployment. Every mode x carrier x declaration runs through
 // both annotate entry points against the corpus store; a call that
 // proceeds attaches a fresh tag (one annotations row), and a refused one
 // returns no result and writes nothing. Before the fix a disabled-mode

@@ -1,18 +1,18 @@
 package store
 
 // Scope: the instance fresh-member read of connector_state.go
-// (InstanceFreshMembers, SR-5.3), the store input of the connector
+// (InstanceFreshMembers), the store input of the connector
 // selection view. One table of snapshot states, each built through
-// Epic 9's membership apply APIs with explicit timestamps and read at
+// membership apply APIs with explicit timestamps and read at
 // fmNow under fmMaxAge: per state, which conversations and members come
 // back, with each member's stored bot flag; and, for the same state,
 // that a poster is a member of a returned conversation exactly when
-// Epic 13's per-poster read (FreshCurrentMemberships) returns that
+// per-poster read (FreshCurrentMemberships) returns that
 // conversation for it. Then: no qualifying conversation is an empty,
 // non-nil result; a non-positive maximum age is an error.
 //
 // Reuses the fixtures of fresh_memberships_test.go (fmOpen, fmReport,
-// fmNow, fmMaxAge, ...) and the schema-local placeholders of
+// fmNow, fmMaxAge,...) and the schema-local placeholders of
 // schema_test.go: package store cannot import testkit.
 //
 // Not here: the freshness predicate's own edge cases beyond the states
@@ -49,7 +49,7 @@ func ifmFlag(t *testing.T, s *Store, posterID string, isBot bool) {
 }
 
 // ifmRender renders a read result one line per conversation:
-// "<ref> <native-id> <poster>=<flag> ...", the flag being bot, human or
+// "<ref> <native-id> <poster>=<flag>...", the flag being bot, human or
 // unknown.
 func ifmRender(got []FreshConversationMembers) []string {
 	out := make([]string, 0, len(got))

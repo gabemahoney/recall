@@ -1,6 +1,6 @@
 package fakeslack_test
 
-// Tests: the fake Slack Web API's own behaviour (SR-18.4), driven with a
+// Tests: the fake Slack Web API's own behaviour, driven with a
 // raw HTTP client and no recall connector code: paging and cursors on
 // every paged method (the replies root heading every page, the forward
 // history walk with only `oldest`, cursors refused across walk
@@ -17,7 +17,7 @@ package fakeslack_test
 // bot-to-bot DM the owner cannot see, each partner's channels and bot
 // flag, an absent `is_bot` really omitted, the `types` log record), the
 // bot-flag control, the rescan variant (each message's place against the
-// rescan window, the Q32 band's existing data) and its controls (an
+// rescan window, the older band's existing data) and its controls (an
 // `edited` marker with the text kept, deletes of a message, a reply and
 // a parent that becomes a tombstone, a whole-thread delete), the
 // controls' failure on misuse, and that the package imports only the
@@ -1862,7 +1862,7 @@ func TestRescanScenario_PlacesTheFamilyAgainstTheWindow(t *testing.T) {
 	// window's start, the newest minutes, the end of the test D.
 	const clear = 24 * time.Hour
 	if !(fakeslack.RescanWindow+clear < fakeslack.ShortRereadWindow && fakeslack.ShortRereadWindow+clear < fakeslack.Horizon) {
-		t.Fatalf("the Q32 band's test D %v is not between the rescan window %v and the horizon %v",
+		t.Fatalf("the older band's test D %v is not between the rescan window %v and the horizon %v",
 			fakeslack.ShortRereadWindow, fakeslack.RescanWindow, fakeslack.Horizon)
 	}
 	age := func(k fakeslack.MessageKey) time.Duration {
@@ -1887,7 +1887,7 @@ func TestRescanScenario_PlacesTheFamilyAgainstTheWindow(t *testing.T) {
 	if a := age(fakeslack.MsgThreadBeyondHorizon); a < fakeslack.Horizon+clear {
 		t.Errorf("%s is %v old; want beyond the horizon %v, %v clear", fakeslack.MsgThreadBeyondHorizon, a, fakeslack.Horizon, clear)
 	}
-	// The Q32 band's existing data lies between the test D and the
+	// The older band's existing data lies between the test D and the
 	// horizon.
 	for _, k := range []fakeslack.MessageKey{fakeslack.MsgThreadBetween, fakeslack.MsgThreadBetweenReply} {
 		if a := age(k); a < fakeslack.ShortRereadWindow+clear || a > fakeslack.Horizon-clear {

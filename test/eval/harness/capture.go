@@ -2,19 +2,18 @@ package harness
 
 // Capture parser: turns a designated `recall query ...` invocation —
 // recorded AS THE AGENT AUTHORED IT, one verbatim command-line string
-// per query ID (SR-1.5) — into the existing Plan struct with two
+// per query ID — into the existing Plan struct with two
 // programmatically distinguishable outcomes:
 //
 //   - CaptureOK: a Plan, ready to feed Executor.Run.
 //   - CaptureParseError: unparseable argv, unknown flag, missing flag
 //     value, a stray --state-dir, a second positional, non-integer --k,
-//     unsupported shell syntax, or a non-`recall query` command
-//     (SR-4.4).
+//     unsupported shell syntax, or a non-`recall query` command.
 //
 // Nothing is ever executed or shelled out — the tokenizer is a pure,
-// hand-rolled POSIX subset (SR-11.2: no new dependencies). The input
+// hand-rolled POSIX subset (no new dependencies). The input
 // string is never modified or normalized; the batch seam persists it
-// verbatim as raw_invocation (SR-9.3).
+// verbatim as raw_invocation.
 
 import (
 	"fmt"
@@ -43,7 +42,7 @@ type CaptureResult struct {
 }
 
 // ParseInvocation is the pinned seam contract consumed by the batch
-// seam Epic (t1.ou8.1a): one verbatim command-line string in, one
+// seam: one verbatim command-line string in, one
 // classified CaptureResult out (two classes: OK / parse error).
 // Callers must not tokenize.
 func ParseInvocation(cmdline string) CaptureResult {
@@ -64,7 +63,7 @@ func ParseInvocation(cmdline string) CaptureResult {
 // tokens into a CaptureResult. Exported for tests and for callers
 // that already have an argv slice in hand.
 //
-// Rules (SR-4.1..SR-4.4):
+// Rules:
 //   - one positional  -> Plan.Text; a second positional is a parse error
 //   - --mode VAL      -> Plan.Mode verbatim (no enum check)
 //   - --scope VAL     -> Plan.Channel verbatim (IDs or names)
@@ -87,7 +86,7 @@ func ParseInvocation(cmdline string) CaptureResult {
 //   - both `--flag value` and `--flag=value` spellings parse
 //   - any other flag (including --state-dir), missing value, or a
 //     bare `-x` short option -> CaptureParseError
-//   - absent --mode leaves Plan.Mode EMPTY (SR-4.2): the round-trip
+//   - absent --mode leaves Plan.Mode EMPTY: the round-trip
 //     through Executor.Args re-derives it.
 func MapArgv(argv []string) CaptureResult {
 	var plan Plan

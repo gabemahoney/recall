@@ -1,8 +1,8 @@
 package main
 
-// Tests: SR-3.2 marker-hook guard (t3.d9w.4i.3s.8x).
+// Tests: marker-hook guard.
 //
-// SR-3.2's run-phase marker mechanism depends on the ROOT command's
+// The run-phase marker mechanism depends on the ROOT command's
 // PersistentPreRun always running so run-phase errors are classified
 // correctly (not misfiled as cli_parse). With cobra's default
 // EnableTraverseRunHooks=false, only the nearest PersistentPreRun in the
@@ -10,7 +10,7 @@ package main
 // PersistentPreRun/PersistentPreRunE would silently shadow the root
 // marker and break the classification.
 //
-// The SRD names two resolutions. Option (a) — THIS guard test — was
+// A guard test or a recursive hook installer can enforce this. This test was
 // chosen over option (b) EnableTraverseRunHooks. EnableTraverseRunHooks
 // is a process-global cobra package variable: flipping it changes hook
 // semantics for every cobra.Command in the process and hides the
@@ -25,7 +25,7 @@ package main
 // commands lazily (InitDefaultHelpCmd / InitDefaultCompletionCmd run
 // inside ExecuteC), so the guard primes those before walking — otherwise
 // the runtime tree would be under-covered. The walk carries no hardcoded
-// command list, so subcommands added in future Epics are covered
+// command list, so subcommands added in future changes are covered
 // automatically.
 
 import (
@@ -34,7 +34,7 @@ import (
 	"github.com/spf13/cobra"
 )
 
-// TestNoNonRootPersistentPreRun asserts the SR-3.2 invariant: only the
+// TestNoNonRootPersistentPreRun asserts the invariant: only the
 // root command may define a PersistentPreRun/PersistentPreRunE hook. See
 // the file header for why option (a) (this guard) was chosen over option
 // (b) (the process-global EnableTraverseRunHooks).
@@ -66,7 +66,7 @@ func TestNoNonRootPersistentPreRun(t *testing.T) {
 
 	if len(offenders) > 0 {
 		t.Errorf("non-root command(s) define a PersistentPreRun hook, "+
-			"which shadows the root SR-3.2 marker when "+
+			"which shadows the root marker when "+
 			"EnableTraverseRunHooks is false (cobra default):\n  %v\n"+
 			"Move the logic into the root hook or reconsider the "+
 			"marker design — do NOT flip EnableTraverseRunHooks (see "+

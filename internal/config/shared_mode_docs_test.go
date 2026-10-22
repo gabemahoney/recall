@@ -1,11 +1,11 @@
 package config_test
 
 // Shared-mode docs pin: the install docs give the embedder's
-// --max-batch-tokens for chunker.device_mode shared (b.88g).
+// --max-batch-tokens for chunker.device_mode shared.
 //
 // Scope: README.md's step 5 and docs/operator/setup.md's §5, where an
 // installer fills in the sidecar args and picks the chunker's device mode.
-// b.88g: both gave only the embedder args with --max-batch-tokens 8192,
+// both gave only the embedder args with --max-batch-tokens 8192,
 // whose warm-up peak (about 20 GB) beside the chunker's 6 GB runs a 24 GB
 // device out of memory in shared mode.
 //
@@ -99,7 +99,7 @@ func sharedModeDocProblem(doc, heading string) string {
 			}
 		}
 	}
-	return fmt.Sprintf("no paragraph under %q names shared mode and --max-batch-tokens %s (b.88g: at 8192 the embedder's peak beside the chunker overflows a 24 GB device)", heading, sharedModeBatchTokens)
+	return fmt.Sprintf("no paragraph under %q names shared mode and --max-batch-tokens %s (at 8192 the embedder's peak beside the chunker overflows a 24 GB device)", heading, sharedModeBatchTokens)
 }
 
 // docSection returns the markdown section that opens with the line

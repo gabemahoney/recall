@@ -1,8 +1,6 @@
 package core
 
-// The Topic get, list and owners operations (SR-1.2, SR-1.4, SR-1.5,
-// SR-2.3, SR-5.1, SR-5.9, SR-7.1 to SR-7.3, SR-9.1 to SR-9.5, SR-14.1,
-// SR-14.3). Design: docs/architecture/topics.md.
+// The Topic get, list and owners operations. Design: docs/architecture/topics.md.
 //
 // # What they do
 //
@@ -80,7 +78,7 @@ package core
 // found, and the display key and aliases are re-read on every page. A list
 // chain is keyed on the last folded display key, so a Topic deleted and
 // re-created with the same folded display key keeps its place. An owners
-// chain is keyed on owner identity. No merge handling is here (Epic 11).
+// chain is keyed on owner identity. No merge handling is here.
 //
 // # Availability
 //
@@ -114,7 +112,7 @@ type TopicPageParams struct {
 	CursorSupplied bool
 }
 
-// TopicGetRequest is the get operation's request (SR-5.1): the common
+// TopicGetRequest is the get operation's request: the common
 // parameters (`owner`, `intent`), the paging parameters, and `key`.
 type TopicGetRequest struct {
 	TopicRequest
@@ -140,12 +138,12 @@ type TopicOwnersRequest struct {
 }
 
 // TopicGetValue is one value of a get page: its exact text. No result
-// field carries a value's position (SR-5.9).
+// field carries a value's position.
 type TopicGetValue struct {
 	Value string `json:"value"`
 }
 
-// TopicGetResult is the get page (SR-5.9), its field order the JSON order.
+// TopicGetResult is the get page, its field order the JSON order.
 // Not found: Found false, DisplayKey and Aliases absent, Results empty,
 // both flags false, no cursor. Results is never nil; Cursor is absent on a
 // final page.
@@ -169,7 +167,7 @@ type TopicListRow struct {
 	Values int64 `json:"values"`
 }
 
-// TopicListResult is the list page (SR-5.9). Usage is the usage result's
+// TopicListResult is the list page. Usage is the usage result's
 // own object, with the limits of the loaded Topics config.
 type TopicListResult struct {
 	Results          []TopicListRow   `json:"results"`
@@ -189,7 +187,7 @@ type TopicOwnerRow struct {
 	BytesUsed  int64  `json:"bytes_used"`
 }
 
-// TopicOwnersResult is the owners page (SR-5.9).
+// TopicOwnersResult is the owners page.
 type TopicOwnersResult struct {
 	Results          []TopicOwnerRow `json:"results"`
 	HasMore          bool            `json:"has_more"`

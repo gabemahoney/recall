@@ -1,6 +1,6 @@
 package store_test
 
-// Scope: store.InstanceDataNames (SR-1.1, SR-3.1, SR-3.4, SR-17) over
+// Scope: store.InstanceDataNames over
 // databases written the way production writes them: in-process JSONL
 // connector cycles report exactly their instances, sorted, including
 // while a store holds the database open; the testkit corpus and legacy

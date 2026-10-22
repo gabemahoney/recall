@@ -521,7 +521,7 @@ func TestTopicsBulk_CrashAfterPublishKeepsEveryValue(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------
-// Abandonment and clean-up across processes (Epic 3)
+// Abandonment and clean-up across processes
 // ---------------------------------------------------------------------
 
 // bulkCleanupBatches is how many clean-up batches' worth of values the stage
@@ -890,7 +890,7 @@ func TestTopicsBulk_CleanupHoldFileHoldsBatchesUntilItExists(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------
-// Staged remove and deferred physical work (Epic 8)
+// Staged remove and deferred physical work
 // ---------------------------------------------------------------------
 
 // bulkAbsent is a value no Topic of these tests stores.
@@ -1397,8 +1397,7 @@ func TestTopicsBulk_OneShotCLILeavesDeferredRowsToTheNextServe(t *testing.T) {
 	}
 }
 
-// Staged alias add (Epic 10, Task t2.f43.fz.mb; SR-8.2, SR-8.3, SR-17.4,
-// SR-17.5), in the section at the end of the file. An alias add of more than
+// Staged alias add, in the section at the end of the file. An alias add of more than
 // testkit.TopicAliasAtThreshold distinct folded keys is staged under the
 // owner's lease but writes no staging batch: it reads under the lease and then
 // publishes in one transaction, so a hold is waited for on the stage alone.
@@ -1413,7 +1412,7 @@ func bulkAliasItems(t testing.TB) []string {
 }
 
 // bulkAliasUsage is the usage of an owner of one Topic of key holding values
-// and the aliases (SR-4.5: every key's bytes count).
+// and the aliases (every key's bytes count).
 func bulkAliasUsage(key string, values []string, aliases []string) core.TopicUsageResult {
 	adds := testkit.TopicBulkAdd{Key: key}
 	for _, v := range values {

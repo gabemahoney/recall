@@ -1,7 +1,7 @@
 // Tests for the eval corpus generator against the committed corpus:
 // byte-identical regeneration, structural shape invariants, and that
 // the legacy storylines alone regenerate to the committed corpus minus
-// the #zine channel (b.55k append-only storyline contract).
+// the #zine channel (append-only storyline contract).
 package gen
 
 import (
@@ -14,7 +14,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/gabemahoney/recall/test/eval/corpusfmt"
-	_ "github.com/gabemahoney/recall/testkit/proctmp" // a private, reaped TMPDIR for this test binary (b.hwb)
+	_ "github.com/gabemahoney/recall/testkit/proctmp" // a private, reaped TMPDIR for this test binary
 )
 
 const (
@@ -24,7 +24,7 @@ const (
 	indexPath    = "../corpus/index.json"
 
 	// appendedChannelKey is the manifest key of the channel whose
-	// storyline was appended after the legacy corpus (b.55k).
+	// storyline was appended after the legacy corpus.
 	appendedChannelKey = "zine"
 )
 
@@ -174,7 +174,7 @@ func TestCorpusShape(t *testing.T) {
 // #zine channel) and asserts the output equals the committed corpus
 // with #zine records removed (same order, all fields) and the
 // committed index without its #zine refs. This is the "corpus minus
-// #zine equals the pre-b.3pi corpus" premise of the legacy
+// #zine equals the original corpus" premise of the legacy
 // non-perturbation test: it fails if the #zine source sorted before
 // any legacy file (shifting the global ts sequence) or if any legacy
 // record or ts moved.

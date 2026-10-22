@@ -1,7 +1,7 @@
 package acceptance
 
 // The visibility.yaml lifecycle through the real `recall serve` and the
-// real CLI (Epic 13 T1; SR-3.3, SR-3.4, SR-13.1, SR-14.2, SR-17), with
+// real CLI, with
 // fake sidecars only (connectorServeEnv), every file built by the
 // testkit visibility and connectors builders, and every admin secret
 // generated at run time and declared only through a run-time-named
@@ -37,19 +37,18 @@ package acceptance
 //     surfaces, over a serve), every invalid visibility.yaml variant and
 //     every invalid pair (CLI, since serve refuses to start), with the
 //     same status for an undeclared, a refused and an admin caller apart
-//     from the caller block each reads (missing, not_recognized, admin;
-//     SR-14.2) and admin's zero Topic block (SR-12), naming the file and key (both files and both keys for a
+//     from the caller block each reads (missing, not_recognized, admin) and admin's zero Topic block, naming the file and key (both files and both keys for a
 //     pair), and
 //     no output holds a planted file value, the admin secret or the
 //     declared ID.
-//   - Open mode (TestVisibilityConfig_OpenMode, SR-17): an absent, an
+//   - Open mode (TestVisibilityConfig_OpenMode): an absent, an
 //     empty and an enforce: false file give byte-identical status (CLI
 //     JSON and table, MCP) and query pages (browse and lexical, both
 //     surfaces, request_id aside) with an empty CLI stderr and no serve
 //     warning; then an invalid file stops serve, and CLI query fails
 //     with serve's line for an undeclared, a refused and an admin
 //     caller, as does admin's CLI annotate, while the other two callers'
-//     annotate, admin only (b.hat), fails with "admin caller required"
+//     annotate, admin only, fails with "admin caller required"
 //     (no annotate writes anything); poster list and status keep
 //     working and status reports the problem.
 //
@@ -107,7 +106,7 @@ func visEnv(t *testing.T) []string {
 // now, for the work t runs next, cancelled when t ends. A parallel
 // subtest waits for a free slot after its parent's body returns, so a
 // deadline its parent set runs down while it waits: each parallel
-// subtest takes its own right after t.Parallel (b.h7h).
+// subtest takes its own right after t.Parallel.
 func visContext(t *testing.T) context.Context {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), visibilityConfigTimeout)
@@ -341,7 +340,7 @@ func visTopicsOf(name string) *availability.TopicsStatus {
 }
 
 // visRefusedCallerState is the caller block a visCallers caller reads
-// under a config problem or with visibility.yaml missing (SR-14.2):
+// under a config problem or with visibility.yaml missing:
 // admin is recognised, nothing declared reads missing, and every other
 // declaration reads not_recognized. No conversation row is shown to
 // anyone here: these deployments hold no connector conversation.
@@ -365,7 +364,7 @@ func TestVisibilityConfig_DisabledMode(t *testing.T) {
 
 	// Settled: admin's and the undeclared caller's lexical pages on both
 	// surfaces are compared exactly, so serve must write nothing
-	// meanwhile (b.8f6).
+	// meanwhile.
 	stateDir := prepareSettledStateDir(t)
 	srv, err := testkit.StartServe(t, testkit.ServeOptions{
 		StateDir:   stateDir,
@@ -843,10 +842,10 @@ func visCollectOpen(t *testing.T, ctx context.Context, srv *testkit.ServeHarness
 	return out
 }
 
-// TestVisibilityConfig_OpenMode (SR-17): in open mode an absent, an empty
+// TestVisibilityConfig_OpenMode: in open mode an absent, an empty
 // and an enforce: false visibility.yaml are indistinguishable; an invalid
 // one is a config error for every caller's query and admin's annotate
-// (every other caller's annotate is refused as admin only, b.hat), while
+// (every other caller's annotate is refused as admin only), while
 // poster reads and status keep working.
 func TestVisibilityConfig_OpenMode(t *testing.T) {
 	t.Parallel()
@@ -855,7 +854,7 @@ func TestVisibilityConfig_OpenMode(t *testing.T) {
 	env = append(env, w.Env...)
 
 	// Settled: the three serves' lexical pages are compared exactly, so
-	// none of them may find queued work to write (b.8f6).
+	// none of them may find queued work to write.
 	h := loadSettled(t)
 	target := h.Item(testkit.ItemInfraOncallBoot)
 	stateDir := h.StateDir

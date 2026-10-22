@@ -1,12 +1,11 @@
 package acceptance
 
 // mcp_stdio_failure_test.go — the `recall mcp-stdio` bridge's
-// AVAILABILITY and EXIT posture against the real binary (E2 Task 7
-// subtask t3.8ym.ak.7e.zt; bug b.5ja). Scope: a bridge outlives every
+// AVAILABILITY and EXIT posture against the real binary. Scope: a bridge outlives every
 // outage of the resident `recall serve` on its port, never needs its
 // stdio client to reconnect, and exits 0 when that client disconnects:
 //
-//   - Boot order and restart (the b.5ja regression): a bridge started
+//   - Boot order and restart (the regression): a bridge started
 //     while nothing serves its port answers initialize and tools/list at
 //     once, with the very tool list serve advertises once it is up; a tool
 //     call is the "recall serve unavailable, retrying" tool error naming
@@ -45,7 +44,7 @@ package acceptance
 // itself, which would race the transport's own Wait. Until the test
 // closes the session, a background session.Wait() that returns
 // (watchBridgeExit) means the bridge closed its stdio side by itself —
-// the exit b.5ja was about — and assertBridgeUp fails on it.
+// the exit was about — and assertBridgeUp fails on it.
 
 import (
 	"context"
@@ -89,7 +88,7 @@ const bridgeOutageDeadline = time.Minute
 // bridgePoll is how often a bridge wait re-reads stderr or calls again.
 const bridgePoll = 20 * time.Millisecond
 
-// TestMCPStdioFailure_BootOrderAndRestart is the b.5ja regression test:
+// TestMCPStdioFailure_BootOrderAndRestart is the regression test:
 // the bots' bridges started at boot before serve was up exited at once,
 // and their host never restarted them. Here the bridge starts on a port
 // nothing serves yet, and its one stdio session lives through serve's

@@ -1,9 +1,9 @@
-// Package names loads the name-eval labeled set (SR-10.1, SR-18.4): the
+// Package names loads the name-eval labeled set: the
 // posters, the labeled queries and the provenance record committed in
 // this directory. It also holds the eval over the set: the two arms
 // (phonetic.go: the shipping matcher; embedding.go: the default
-// embedding variant and its label-free threshold), the SR-10.2 metrics
-// and SR-10.4 bar (metrics.go) and the results document (results.go).
+// embedding variant and its label-free threshold), the metrics
+// and bar (metrics.go) and the results document (results.go).
 // The eval command, test/eval/cmd/name-eval, runs them.
 //
 // The set has four categories in a fixed order (Categories): sound-alikes,
@@ -50,7 +50,7 @@ const (
 // SchemaVersion is the provenance record schema this loader reads.
 const SchemaVersion = 1
 
-// The SR-10.1 targets. A count below its target is a shortfall, reported
+// The targets. A count below its target is a shortfall, reported
 // and never padded.
 const (
 	TargetOverall     = 100
@@ -87,20 +87,20 @@ func (c Category) Valid() bool {
 	return false
 }
 
-// Source kinds. A corpus source is third-party real-world data; the prd
-// source holds the PRD-named examples, which are marked by it.
+// Source kinds. A corpus source is third-party real-world data; the project-example
+// source holds the project-authored examples, which are marked by it.
 const (
-	KindCorpus = "corpus"
-	KindPRD    = "prd"
+	KindCorpus         = "corpus"
+	KindProjectExample = "project-example"
 )
 
 // ScopePosterNames is the feeds entry of a source that supplies poster
 // name parts. The other feeds entries are categories.
 const ScopePosterNames = "poster-names"
 
-// LicensePRD is the licence value of the PRD source: written for the
-// project, accepted only on a source of kind prd.
-const LicensePRD = "project-internal"
+// LicenseProjectExample is the licence value of the project source: written for the
+// project, accepted only on a source of kind project-example.
+const LicenseProjectExample = "project-internal"
 
 // AcceptedLicenses returns the licence values the policy accepts for a
 // corpus source: public domain, CC0, MIT, BSD, Apache-2.0, CC BY and OGL
@@ -189,7 +189,7 @@ type SelectionRule struct {
 
 // UncappedRow is one category's yield before the cap: the number of
 // eligible real entries, and the number of targets with at least one.
-// PRD examples are not counted.
+// project examples are not counted.
 type UncappedRow struct {
 	Category         Category `yaml:"category"`
 	EligibleEntries  int      `yaml:"eligible_entries"`
@@ -312,11 +312,11 @@ func (s *Set) Source(id string) (Source, bool) {
 	return s.Provenance.Sources[i], true
 }
 
-// IsPRDExample reports whether q is a PRD-named example: its source is of
-// kind prd.
-func (s *Set) IsPRDExample(q Query) bool {
+// IsProjectExample reports whether q is a project-authored example: its source is of
+// kind project-example.
+func (s *Set) IsProjectExample(q Query) bool {
 	src, ok := s.Source(q.Source)
-	return ok && src.Kind == KindPRD
+	return ok && src.Kind == KindProjectExample
 }
 
 // QueriesIn returns the queries of category c, in file order.
@@ -595,12 +595,12 @@ func (v *validator) source(entry string, s Source) {
 		if s.License != "" && !accepted(s.License) {
 			v.add(f, entry, ErrLicense, "licence %q (accepted: %s)", s.License, strings.Join(AcceptedLicenses(), ", "))
 		}
-	case KindPRD:
-		if s.License != "" && s.License != LicensePRD {
-			v.add(f, entry, ErrLicense, "a prd source has licence %q, got %q", LicensePRD, s.License)
+	case KindProjectExample:
+		if s.License != "" && s.License != LicenseProjectExample {
+			v.add(f, entry, ErrLicense, "a project-example source has licence %q, got %q", LicenseProjectExample, s.License)
 		}
 	default:
-		v.add(f, entry, ErrInvalid, "kind %q, want %q or %q", s.Kind, KindCorpus, KindPRD)
+		v.add(f, entry, ErrInvalid, "kind %q, want %q or %q", s.Kind, KindCorpus, KindProjectExample)
 	}
 	for _, fd := range s.Feeds {
 		if fd != ScopePosterNames && !Category(fd).Valid() {
@@ -792,7 +792,7 @@ func (v *validator) uncapped() {
 			rowEntry := fmt.Sprintf("%s: category %q", entry, row.Category)
 			corpus := 0
 			for _, q := range v.set.QueriesIn(row.Category) {
-				if !v.set.IsPRDExample(q) {
+				if !v.set.IsProjectExample(q) {
 					corpus++
 				}
 			}

@@ -2,9 +2,9 @@
 
 package testkit
 
-// Release-tier TEI no-truncation probe kit (SR-17.5, SR-10.8; Epic 13).
+// Release-tier TEI no-truncation probe kit.
 //
-// test/acceptance/topics_release_test.go pins the SRD's verified behaviour
+// test/acceptance/topics_release_test.go pins the specified verified behaviour
 // "TEI truncation" against the real TEI that `make release-validate` names:
 // a no-truncation batch holding one over-limit input is refused whole, and
 // the same batch with truncation allowed gets one vector per input. This
@@ -40,7 +40,7 @@ import (
 
 // ReleaseTEICallTimeout bounds each call the probe makes to TEI (the
 // /info read and each embed). It is above the TEI client's own request
-// time-out (tei.DefaultRequestTimeout), so that time-out, which SR-10.8
+// time-out (tei.DefaultRequestTimeout), so that time-out, which
 // says a no-truncation call keeps, is the one that fires on a wedged TEI.
 const ReleaseTEICallTimeout = 30 * time.Second
 
@@ -67,7 +67,7 @@ var teiShortInputs = []string{
 // (config.TEIEndpointEnvVar). An unset or empty variable is the release
 // harness's required-env error: the release tier never falls back to a
 // default endpoint. The URL must be http or https with a loopback host
-// (SR-7.1; tei.New refuses any other).
+// (tei.New refuses any other).
 func ReleaseTEIEndpoint() (string, error) {
 	endpoint, err := requiredEnv(config.TEIEndpointEnvVar)
 	if err != nil {

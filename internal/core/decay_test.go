@@ -1,11 +1,10 @@
 package core
 
-// Unit tests for the SR-5.3 recency-bias decay stage (ticket
-// t3.o7w.8b.og.7u). Pure-algorithmic pins: no store, no embedder, no
-// filter — every test drives decayFactor / applyRecencyDecay directly on
+// Unit tests for the recency-bias decay stage. Pure-algorithmic pins:
+// no store, no embedder, no filter — every test drives decayFactor / applyRecencyDecay directly on
 // synthetic envelopes with fixed timestamps and reference times.
 //
-// SR-10.1 note (mirrors the fusion_test header): synthetic numeric
+// Fixture-literal note (mirrors the fusion_test header): synthetic numeric
 // ItemIDs, ages, and half-lives used here are NOT corpus literals. The
 // literal ban covers corpus text / external IDs / channel names / query
 // strings; pure-math tables of int64 IDs and float64 knobs are outside
@@ -113,7 +112,7 @@ func TestDecayFactor_FormulaPrecision(t *testing.T) {
 	}
 }
 
-// TestApplyRecencyDecay_UsesInjectedReferenceTime proves the SR-5.3
+// TestApplyRecencyDecay_UsesInjectedReferenceTime proves the
 // pure-function contract: applyRecencyDecay computes age against the
 // SUPPLIED reference time and NEVER reads the wall clock.
 //
@@ -153,7 +152,7 @@ func TestApplyRecencyDecay_UsesInjectedReferenceTime(t *testing.T) {
 	}
 }
 
-// TestApplyRecencyDecay_CrossPageDeterminism pins the E5+E6 chain
+// TestApplyRecencyDecay_CrossPageDeterminism pins the cursor-chain
 // invariant: the reference time frozen at page 1 (and round-tripped
 // through the cursor) makes per-document decay scores identical on
 // every page of the same cursor sequence — even if wall time advances
@@ -215,7 +214,7 @@ func TestApplyRecencyDecay_CrossPageDeterminism(t *testing.T) {
 		t.Fatalf("cursor round-trip lost ref time precision: got %v, want %v",
 			decoded.ReferenceTime, page1Ref)
 	}
-	// The E6 half-life field must also survive the round-trip; a caller
+	// The half-life field must also survive the round-trip; a caller
 	// that mutated it mid-chain would produce non-deterministic decay.
 	if decoded.Query.HalfLifeDays != halfLife {
 		t.Fatalf("cursor round-trip lost HalfLifeDays: got %v, want %v",
@@ -251,7 +250,7 @@ func TestApplyRecencyDecay_CrossPageDeterminism(t *testing.T) {
 // TestApplyRecencyDecay_PostFusionOrdering pins the post-decay ordering
 // contract: with a suitable half-life, a more-recent document with a
 // LOWER raw score outranks an older document with a HIGHER raw score.
-// This is the SR-5.3 acceptance criterion — recency actively re-orders
+// This is the acceptance criterion — recency actively re-orders
 // the ranked slice, not just re-weights it.
 //
 // Also pins that pure semantic and lexical modes decay their raw scores

@@ -1,6 +1,6 @@
 package supervise_test
 
-// Scope: start order and the readiness bound (SR-16.4, Epic 4 AC 1). A
+// Scope: start order and the readiness bound. A
 // real supervisor (the testkit hook binary) runs the fake as serve and as
 // both sidecars; each sidecar fake's health is set per case (ready after
 // a delay, never ready, ready on command). Asserted from the fakes'

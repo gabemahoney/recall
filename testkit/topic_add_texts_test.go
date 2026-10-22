@@ -1,17 +1,16 @@
 package testkit
 
-// Scope: the one place the Topics SRD's add wording and figures are spelled
-// out as literals (SR-3.4, SR-4.3, SR-4.5, SR-5.1, SR-5.2, SR-7.2, SR-7.3,
-// SR-8.2, Resolutions 30 and 31). Every other test compares a text through
+// Scope: the one place the Topics contract's add wording and figures are spelled
+// out as literals. Every other test compares a text through
 // the production constant or constructor; this pin ties those constants to
-// the SRD, so a drifted constant fails here and nowhere else, and so the
+// the contract, so a drifted constant fails here and nowhere else, and so the
 // figures the builders in topic_add_fixture.go derive their sizes from are
-// the SRD's.
+// the specified values.
 //
 // Pinned: the per-call limit, the embedding bound and its overhead, the
 // single-transaction add's distinct-value limit and the store's row
 // budget it derives from, the figures of the embedding-bound bypass
-// scenario (PRD CE-16), the outcome texts, the add result's keys, the
+// scenario, the outcome texts, the add result's keys, the
 // fixed tier-5 texts and the three parameterized-text frames of tiers 5, 7
 // and 9, and the topickey texts they compose from.
 //
@@ -28,9 +27,9 @@ import (
 	"github.com/gabemahoney/recall/internal/topickey"
 )
 
-// TestTopicAddTexts_FiguresAreTheSRDs: each figure is the SRD's number, and
+// TestTopicAddTexts_LimitsAndDerivedSizes: each figure is the specified number, and
 // the figures that derive from others still do.
-func TestTopicAddTexts_FiguresAreTheSRDs(t *testing.T) {
+func TestTopicAddTexts_LimitsAndDerivedSizes(t *testing.T) {
 	sc := TopicAddBypassScenario()
 	for _, c := range []struct {
 		name      string
@@ -42,7 +41,7 @@ func TestTopicAddTexts_FiguresAreTheSRDs(t *testing.T) {
 		{"embedding overhead (bytes)", core.TopicEmbeddingOverhead, 64},
 		{"row budget of one transaction", store.TopicRowBudget, 1000},
 		{"distinct values in a single-transaction add", store.TopicInlineAddValues, 500},
-		// PRD CE-16: caps 4,096 and 1,024, a 4,000-byte key and a 1,000-byte
+		// caps 4,096 and 1,024, a 4,000-byte key and a 1,000-byte
 		// first value; caps then 256 and 7,000; 4,500 refused reporting
 		// 8,564 (4,500 + 4,000 + 64), 3,000 accepted.
 		{"bypass: creating key cap", int(sc.CreateCaps.MaxKeyBytes), 4096},
@@ -61,8 +60,8 @@ func TestTopicAddTexts_FiguresAreTheSRDs(t *testing.T) {
 	}
 }
 
-// TestTopicAddTexts_OutcomesAndResultKeys: the outcome texts of SR-5.2 and
-// the add result's two keys, in the SRD's order.
+// TestTopicAddTexts_OutcomesAndResultKeys: the outcome texts and
+// the add result's two keys, in the specified order.
 func TestTopicAddTexts_OutcomesAndResultKeys(t *testing.T) {
 	for _, c := range []struct{ name, got, want string }{
 		{"stored", core.TopicOutcomeStored, "stored"},
@@ -80,7 +79,7 @@ func TestTopicAddTexts_OutcomesAndResultKeys(t *testing.T) {
 	}
 }
 
-// TestTopicAddTexts_CatalogueWording: the add catalogue's texts, as the SRD
+// TestTopicAddTexts_CatalogueWording: the add catalogue's texts, as specified
 // words them.
 func TestTopicAddTexts_CatalogueWording(t *testing.T) {
 	const i, n, limit = 3, 11, 22
@@ -117,7 +116,7 @@ func TestTopicAddTexts_CatalogueWording(t *testing.T) {
 }
 
 // TestTopicAddTexts_TopickeyTexts: the key rule texts internal/topickey owns,
-// and the label the key errors carry, as the SRD words them; the exported
+// and the label the key errors carry, as specified; the exported
 // constants the key tests compare through are these.
 func TestTopicAddTexts_TopickeyTexts(t *testing.T) {
 	for _, c := range []struct{ name, got, want string }{

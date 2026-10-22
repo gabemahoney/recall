@@ -1,6 +1,6 @@
 package store_test
 
-// Scope: the store side of thread keys (SR-4.5, thread_keys.go),
+// Scope: the store side of thread keys (thread_keys.go),
 // through the path the connector message path takes: InsertConnectorItem
 // with ConnectorItemInsert.ThreadRoot (late-root re-key) or
 // RegroupThreadKey (root stored after its replies) set.
@@ -21,7 +21,7 @@ package store_test
 //     replies' metadata, FTS rows and item vectors are kept; no pending
 //     row is written; a failure while dissolving rolls back the root's
 //     insert, every chunk already dissolved and the generation's advance;
-//   - the thread grouping generation (b.4xb): per (source, scope), it
+//   - the thread grouping generation: per (source, scope), it
 //     counts the regroups that found a stored reply, and a root with no
 //     reply or a late-root re-key leaves it alone. WriteChunk's use of it
 //     is internal/store/write_text_check_test.go's;

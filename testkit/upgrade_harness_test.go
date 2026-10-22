@@ -1,7 +1,6 @@
 package testkit
 
-// Self-tests for the E15 upgrade-test harness helpers
-// (t3.o7w.zn.3b.f1).
+// Self-tests for the upgrade-test harness helpers.
 //
 // Coverage:
 //
@@ -204,7 +203,7 @@ func TestCountEmbeddingsByModel_AfterDrain(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewFakeConceptTable: %v", err)
 	}
-	// E15 t3.o7w.zn.3b.9m removed the embed worker's auto-bootstrap.
+	// removed the embed worker's auto-bootstrap.
 	// The active model ID must be set BEFORE the drain claims its
 	// first row. Load builds a shared temp dir; pre-seed the row via
 	// a stateDir override so WithActiveModelInDB and Load share the

@@ -1,6 +1,6 @@
 package acceptance
 
-// SR-10.4 contract coverage (t3.o7w.yr.sc.bw). Drives every entry
+// contract coverage. Drives every entry
 // under testkit/testdata/queries/contract/ through the shared testkit
 // runner. The category carries:
 //

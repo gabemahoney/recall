@@ -1,8 +1,8 @@
 package testkit
 
 // CLI-tier bridge that hands the canonical fake concept table to
-// cmd/recall via the RECALL_FAKE_CONCEPT_TABLE JSON file (SR-10.2
-// unit-tier CLI seam, t3.o7w.cc.6t.k5).
+// cmd/recall via the RECALL_FAKE_CONCEPT_TABLE JSON file (
+// unit-tier CLI seam).
 //
 // # Why a JSON file, not an in-process factory?
 //
@@ -65,7 +65,7 @@ func WriteFakeConceptTableJSON(tb testing.TB) string {
 // invocation into a STABLE, reused directory (StableBuildDir) rather than
 // a fresh os.MkdirTemp tree per test process: a random dir per invocation
 // is never removed, and $TMPDIR is not reaped by the OS on the shared VM
-// this repo is developed on (b.r1z). A single reused location is
+// this repo is developed on. A single reused location is
 // self-limiting at one directory. Same discipline as EnsureRecallBinary.
 //
 // The stable dir is shared across every worktree and parallel `go test`
@@ -74,7 +74,7 @@ func WriteFakeConceptTableJSON(tb testing.TB) string {
 // process's serve children load, and writing it never waits on another
 // process. Every spawned recall reaches this through sanitisedServeEnv, so a
 // shared copy guarded by a process-lifetime lock would make each test
-// package wait out every other package that has spawned one (b.514).
+// package wait out every other package that has spawned one.
 var (
 	sharedFakeConceptTableOnce sync.Once
 	sharedFakeConceptTablePath string
@@ -87,7 +87,7 @@ var (
 // caller (not fatalled) so it's usable from callers without a
 // testing.TB — sanitisedServeEnv() being the primary consumer.
 //
-// The default-priming purpose (E14 t2.o7w.kh.33 rework — fake-tier
+// The default-priming purpose (rework — fake-tier
 // probes need a table to load): serve subprocesses started via
 // StartServe or the acceptance test/serve_lifecycle_test.go harness
 // inherit RECALL_EMBEDDER=fake plus RECALL_FAKE_CONCEPT_TABLE=<this

@@ -1,6 +1,6 @@
 package acceptance
 
-// SR-5.3 no-op equality tier (ticket t3.o7w.8b.og.q5). Behavioral pins
+// no-op equality tier. Behavioral pins
 // for the two documented no-op conditions on the recency-bias decay
 // stage:
 //
@@ -16,7 +16,7 @@ package acceptance
 // regression where the decay stage ran anyway with a factor near 1 —
 // that is the exact bug this tier catches.
 //
-// SR-10.1: no corpus literals here — every fixture reference goes
+// no corpus literals here — every fixture reference goes
 // through testkit constants (TokenBeacon, TimestampRangeStart, ...)
 // and the numeric half-life knob is a decay parameter, not a corpus
 // literal (see the fusion_test.go / decay_test.go header pattern for
@@ -112,7 +112,7 @@ func assertEnvelopesEqual(t *testing.T, baseline, armed []coretype.Envelope, sce
 	}
 }
 
-// TestAcceptance_Recency_TimeRangeNoOp pins the SR-5.3 no-op contract
+// TestAcceptance_Recency_TimeRangeNoOp pins the no-op contract
 // for the time-range branch: an after / before / both filter present
 // alongside --half-life-days must silently skip the decay stage.
 // Uses lexical mode + TokenBeacon (three hits across two channels)
@@ -162,10 +162,10 @@ func TestAcceptance_Recency_TimeRangeNoOp(t *testing.T) {
 	}
 }
 
-// TestAcceptance_Recency_BrowseNoOp pins the SR-5.3 no-op contract for
+// TestAcceptance_Recency_BrowseNoOp pins the no-op contract for
 // the browse branch: --half-life-days on a browse (no-text) query is
 // silently ignored because browse never dispatches through the decay
-// stage. Browse ordering is timestamp DESC + item-ID DESC per SR-5.4;
+// stage. Browse ordering is timestamp DESC + item-ID DESC
 // the equality assertion pins that ordering (via envelope equality)
 // alongside score-untouched (score=0 for browse envelopes, byte-
 // identical across the two runs).

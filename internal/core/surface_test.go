@@ -1,10 +1,8 @@
 package core
 
 // Unit-level pins for the surface-label QueryOption mechanics
-// (SR-3.1, Task 1: internal/core/surface.go). Task 1's surface label
-// has no observable query behavior yet — the query-log capture stage
-// that reads it lands in Task 2 — so the ONLY honest test seam is the
-// functional-option plumbing at the queryConfig level: does WithSurface
+// (internal/core/surface.go). Query-log capture is exercised separately;
+// this file checks the functional-option plumbing at the queryConfig level: does WithSurface
 // stamp the field, does resolveSurface apply the reserved SurfaceDirect
 // default when omitted, and does the option compose with the other
 // config-mutating options without either side clobbering the other's
@@ -90,7 +88,7 @@ func TestResolveSurfaceEachConstant(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			// via resolveSurface (the SR-3.1 single resolution seam)
+			// via resolveSurface (the single resolution seam)
 			if got := resolveSurface([]QueryOption{WithSurface(tc.want)}); got != tc.want {
 				t.Fatalf("resolveSurface(WithSurface(%q)) = %q, want %q", tc.want, got, tc.want)
 			}

@@ -1,11 +1,11 @@
 package acceptance
 
-// The query poster filter through the real surfaces (SR-9.1, SR-18.2,
-// SR-18.3): `recall query --poster` and recall_query's poster over a
-// real serve and the real CLI, on a connector deployment (Epic 10's
+// The query poster filter through the real surfaces: `recall query --poster`
+// and recall_query's poster over a
+// real serve and the real CLI, on a connector deployment (the
 // connector serve env) loaded with the testkit poster-filter fixture
-// (testkit.PreparePosterFilterState), enforced visibility (Epic 13), two
-// declared bot callers and admin through a run-time secret (Epic 12).
+// (testkit.PreparePosterFilterState), enforced visibility, two
+// declared bot callers and admin through a run-time secret.
 // Every request goes through the testkit runners with
 // SurfaceRequest.Poster; no argv or tool argument is built here.
 //
@@ -19,7 +19,7 @@ package acceptance
 //   - cursor resume across surfaces: page 1 on one surface resumed on the
 //     other equals that surface's native page 2, both directions, with
 //     page 1's matched_posters;
-//   - visibility (SR-9.1: matched_posters depends only on poster records,
+//   - visibility (matched_posters depends only on poster records,
 //     messages are still filtered): the two bot callers (each a member of
 //     one conversation) and admin run the same filter over the renamed
 //     bot, which posts in both; each sees exactly that bot's messages in

@@ -1,6 +1,6 @@
 package acceptance
 
-// Annotate is admin only in a connector deployment (b.hat: bots are
+// Annotate is admin only in a connector deployment (bots are
 // read-only on messages; what they want to keep goes in Topics), at the
 // surfaces, on a deployment of its own from the testkit matrix harness
 // (testkit.StartVisibilityMatrix: the JSONL fixture, enforced, served by
@@ -36,7 +36,7 @@ import (
 	"github.com/gabemahoney/recall/testkit"
 )
 
-// TestAnnotateAdminOnly_BotRefusedAdminWritesBotStillFilters is b.hat's
+// TestAnnotateAdminOnly_BotRefusedAdminWritesBotStillFilters checks the
 // acceptance test (see the file comment).
 func TestAnnotateAdminOnly_BotRefusedAdminWritesBotStillFilters(t *testing.T) {
 	t.Parallel()

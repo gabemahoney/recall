@@ -1,6 +1,6 @@
 package store
 
-// Topic vector passes (SR-11.2, SR-11.5; Resolution 60) walk all owners'
+// Topic vector passes walk all owners'
 // value rows, live or not, by the primary key. Each batch reads at most
 // TopicValueReadBound rows and writes its last completed row as progress in
 // the same spaced transaction as its point deletes. Deletion may commit an

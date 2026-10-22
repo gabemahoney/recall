@@ -1,6 +1,6 @@
 package acceptance
 
-// E15 SR-4.2 re-embed correctness acceptance (t3.o7w.zn.r4.gc).
+//   re-embed correctness acceptance.
 //
 // # Contract under test
 //
@@ -9,7 +9,7 @@ package acceptance
 //
 //   - The DB's active_embedding_model_id equals the NEW model.
 //   - vec0 holds zero rows tagged with the OLD model — the flip's
-//     deferred deletion pass (D2 backstopped by SR-1.4) provably
+//     deferred deletion pass (failure injected) provably
 //     removed every superseded vector.
 //   - vec0 holds one row per seeded item AND one row for the
 //     aggregate chunk, all tagged with the NEW model — the engine's
@@ -19,16 +19,16 @@ package acceptance
 //     dropped the upgrade precedence branch because upgrade_state is
 //     absent. (The serve runs in open mode, so Ingest reports no
 //     ingest source configured; as in TestUpgrade_StartupRouting_Match
-//     / FirstRunInit, the routing acceptance asserts "no upgrade reason
+// FirstRunInit, the routing acceptance asserts "no upgrade reason
 //     on either path" rather than an operational ingest path.)
 //   - A known-text semantic query against the resident MCP surface
 //     returns items from the seeded corpus and NEVER surfaces an
 //     upgrade reason.
 //
-// When the deferred deletion fails after the flip committed (b.qob),
+// When the deferred deletion fails after the flip committed,
 // the upgrade is still complete: serve logs the engine's
 // deletion-failure line and the exact line "recall serve: upgrade
-// complete" (b.u26 dropped its "; releasing Slack tail"), never "upgrade
+// complete" (dropped its "; releasing Slack tail"), never "upgrade
 // failed" or "upgrade halted", keeps serving on the new model and
 // exits 0 on SIGTERM. The old-model rows stay until the next start on
 // the new model deletes them (OrphanCleanup), which internal/upgrade's
@@ -42,7 +42,7 @@ package acceptance
 // pass produces mutually-independent vectors. This means "a
 // post-upgrade query that succeeds against the new vectors" is
 // structurally distinct from "a query that survived because the old
-// vectors were still there" — the SR-1.4 model-ID filter guarantees
+// vectors were still there" — the model-ID filter guarantees
 // the latter is impossible, but the distinct spaces make the first
 // case observable through ranking as well.
 //
@@ -84,7 +84,7 @@ const reembedStatusPollTimeout = 10 * time.Second
 
 // TestUpgrade_Reembed_Correctness_AndOldVectorDeletion drives the
 // full A→B upgrade lifecycle and asserts the correctness invariants
-// from the t3.o7w.zn.r4.gc spec.
+// from the spec.
 func TestUpgrade_Reembed_Correctness_AndOldVectorDeletion(t *testing.T) {
 	t.Parallel()
 	const oldModel = testkit.UpgradeFakeModelIDAlpha
@@ -143,7 +143,7 @@ func TestUpgrade_Reembed_Correctness_AndOldVectorDeletion(t *testing.T) {
 		t.Fatalf("StartServe (post-swap): %v", err)
 	}
 
-	// The E15 Task-3 concurrent-host restructure means the MCP host comes
+	// The concurrent-host restructure means the MCP host comes
 	// up BEFORE upgrade.Run finishes — StartServe returning ready does
 	// NOT imply the flip has committed. Poll until the active model in
 	// the DB has flipped to newModel AND upgrade_state is absent so
@@ -255,7 +255,7 @@ func TestUpgrade_Reembed_Correctness_AndOldVectorDeletion(t *testing.T) {
 //
 // # Why active-model polling is more robust than InProgress polling
 //
-// The E15 Task-3 concurrent-host restructure launches the MCP
+// The concurrent-host restructure launches the MCP
 // surface concurrently with upgrade.Run. StartServe polls TCP + unix
 // socket readiness, so it returns "ready" while upgrade.Run is still
 // running — or, in a loaded suite, while upgrade.Run has already
@@ -296,7 +296,7 @@ func waitForUpgradeAbsent(t *testing.T, h *testkit.ServeHarness, wantModel strin
 }
 
 // TestUpgrade_OldVectorDeletionFails_ServeReportsComplete pins serve's
-// side of b.qob: a failed deletion of the old model's vectors after the
+// side of a failed deletion of the old model's vectors after the
 // flip committed does not fail the upgrade. The fault is a permanent
 // trigger in the database file (testkit.BlockVectorDeletes), installed
 // before serve starts; on a fresh upgrade nothing deletes a vector
@@ -306,7 +306,7 @@ func TestUpgrade_OldVectorDeletionFails_ServeReportsComplete(t *testing.T) {
 	t.Parallel()
 	const oldModel = testkit.UpgradeFakeModelIDAlpha
 	const newModel = testkit.UpgradeFakeModelIDBeta
-	// completeLine is serve's whole success line. Until b.u26 removed the
+	// completeLine is serve's whole success line. Before removal of the
 	// legacy Slack tail it read "...; releasing Slack tail"; the wait
 	// matches it as a prefix, and the exact line is checked once seen.
 	const completeLine = "recall serve: upgrade complete"
@@ -360,7 +360,7 @@ func TestUpgrade_OldVectorDeletionFails_ServeReportsComplete(t *testing.T) {
 		time.Sleep(25 * time.Millisecond)
 	}
 	if lines := strings.Split(h.Output.String(), "\n"); !slices.Contains(lines, completeLine) {
-		t.Errorf("serve logged no line that is exactly %q (b.u26: no Slack tail to release)\n--- subprocess output ---\n%s",
+		t.Errorf("serve logged no line that is exactly %q (no Slack tail to release)\n--- subprocess output ---\n%s",
 			completeLine, h.Output.String())
 	}
 

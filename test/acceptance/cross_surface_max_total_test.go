@@ -1,6 +1,6 @@
 package acceptance
 
-// Cross-surface max_total math.MaxInt (b.im2). That max_total must deliver
+// Cross-surface max_total math.MaxInt. That max_total must deliver
 // every matching item on the CLI and MCP surfaces, including when a chain's
 // cursor, minted with that max_total, is resumed on the same or the other
 // surface. Before the fix, QueryPage's max_total+1 retrieval depth wrapped

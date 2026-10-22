@@ -1,7 +1,6 @@
 package main
 
-// The `recall topic get`, `list` and `owners` bindings (SR-5.1, SR-5.9,
-// SR-7.1, SR-7.3, SR-7.4, SR-14.2), driven in-process through Execute under
+// The `recall topic get`, `list` and `owners` bindings, driven in-process through Execute under
 // isolate() over the enforced connector deployment of topic_test.go. The
 // Topics are made through `recall topic add`, a bot's own and, for another
 // owner, admin's with --owner. Keys, values, owners and limits come from

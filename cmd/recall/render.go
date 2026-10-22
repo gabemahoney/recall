@@ -5,7 +5,7 @@ package main
 // pagination trailer). Two paths:
 //
 //   - renderJSON serializes the shared coretype.Envelope slice DIRECTLY
-//     — no field renaming, no wrapper object. SR-5.5's "single
+//     — no field renaming, no wrapper object. The "single
 //     serialization source" is the tag set on the envelope struct;
 //     rewriting it in the binding would defeat the point.
 //   - renderTable emits a human-friendly table. Deliberately terse: the
@@ -34,7 +34,7 @@ import (
 // realities; JSON callers see the full text.
 const textPreviewLimit = 80
 
-// renderJSON writes the page as a JSON object with the SR-5.4 page
+// renderJSON writes the page as a JSON object with the page
 // shape: `{ "results": [...], "has_more": bool, "more_beyond_budget": bool, "cursor": "..." }`.
 // The cursor field is ABSENT on the final page (design pin: omitempty
 // on a nil pointer, never present-but-empty). Results is always a
@@ -54,7 +54,7 @@ func renderJSON(w io.Writer, page *core.Page) error {
 //	Text query (any mode):   SCORE | TIMESTAMP | SCOPE | AUTHOR | TEXT | ITEM
 //
 // The score column is added only for text queries so browse rows keep
-// the E1 presentation byte-identical (score would be a degenerate 0
+// the browse presentation byte-identical (score would be a degenerate 0
 // column and the JSON path is the machine contract anyway).
 func renderTable(w io.Writer, page *core.Page, withScore bool) error {
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
@@ -95,13 +95,13 @@ func renderTable(w io.Writer, page *core.Page, withScore bool) error {
 	if err := tw.Flush(); err != nil {
 		return err
 	}
-	// Posters on hits (SR-9.2), right under the rows they describe. The
+	// Posters on hits, right under the rows they describe. The
 	// block prints only when at least one result carries posters; without
 	// any the table is byte-identical to before.
 	if err := renderHitPosters(w, page.Results); err != nil {
 		return err
 	}
-	// Browse truncation magnitude (b.b81). On a browse response the core
+	// Browse truncation magnitude. On a browse response the core
 	// attaches total_matching — the full count of filter matches, of
 	// which this page shows only the newest len(results). Surface it as
 	// "showing newest N of TOTAL" so an operator SEES that older matches
@@ -114,7 +114,7 @@ func renderTable(w io.Writer, page *core.Page, withScore bool) error {
 			return err
 		}
 	}
-	// Matched-posters line (SR-9.1). Printed only when the query used
+	// Matched-posters line. Printed only when the query used
 	// --poster (the page then carries matched_posters, possibly empty);
 	// without it the page has none and this prints nothing, so the table
 	// is byte-identical to before.
@@ -126,7 +126,7 @@ func renderTable(w io.Writer, page *core.Page, withScore bool) error {
 	if err := renderPaginationTrailer(w, page.HasMore, page.NextCursor, page.MoreBeyondBudget); err != nil {
 		return err
 	}
-	// Request-id footer (SR-2.2). Printed LAST in the trailer block so
+	// Request-id footer. Printed LAST in the trailer block so
 	// the pagination marker stays adjacent to the results. Emitted only
 	// when the page carries a non-empty id; a pre-feature-cursor
 	// continuation leaves RequestID nil/empty and prints no footer at all
@@ -168,7 +168,7 @@ func renderMatchedPosters(w io.Writer, matched []core.MatchedPoster) error {
 	return err
 }
 
-// renderHitPosters writes the posters-on-hits block (SR-9.2) in the query
+// renderHitPosters writes the posters-on-hits block in the query
 // table's "--- " trailer convention, leaving the table and its AUTHOR
 // column untouched. One line per result that carries posters, in result
 // order, keyed by the row's ITEM cell; each poster shows its ID, the
@@ -212,9 +212,9 @@ func renderHitPosters(w io.Writer, results []coretype.Envelope) error {
 }
 
 // renderPaginationTrailer writes the shared pagination trailer line of
-// every paged table (SR-5.4): `recall query`, `recall poster list`
-// (SR-8.4), `recall poster lookup` (SR-8.6), `recall poster
-// conversations` and `recall conversation members` (SR-8.7) print
+// every paged table: `recall query`, `recall poster list`, `recall
+// poster lookup`, `recall poster
+// conversations` and `recall conversation members` print
 // exactly these strings. A non-final page shows the
 // resume cursor; the final page shows a terminal marker so an operator
 // can distinguish "done" from "output was truncated by their pager".
@@ -227,11 +227,11 @@ func renderPaginationTrailer(w io.Writer, hasMore bool, nextCursor *string, more
 		return err
 	}
 	if moreBeyondBudget {
-		// b.rgh: the chain stopped because the delivery budget (max_total)
+		// The chain stopped because the delivery budget (max_total)
 		// was exhausted while matching items remain — NOT genuine
 		// completion. The old "(no more results)" marker lied here; say so
 		// truthfully so an operator knows raising --max-total retrieves the
-		// rest. (Exact remaining count on ranked modes is deferred to b.wxp.)
+		// rest. (Ranked modes do not report an exact remaining count.)
 		_, err := fmt.Fprintln(w, "\n--- delivery budget (max-total) reached; more matching results exist — raise --max-total to retrieve them")
 		return err
 	}
@@ -280,9 +280,9 @@ func oneLine(s string) string {
 	return strings.TrimSpace(s)
 }
 
-// renderAnnotateJSON serialises the AnnotateResult verbatim. E10's
+// renderAnnotateJSON serialises the AnnotateResult verbatim. The
 // structured annotate binding is required to produce the same shape, so
-// SR-5.5's single-serialization-source rule applies: the JSON tags on
+// the single-serialization-source rule applies: the JSON tags on
 // core.AnnotateResult are the contract, not a wrapper defined here.
 func renderAnnotateJSON(w io.Writer, res core.AnnotateResult) error {
 	enc := json.NewEncoder(w)
@@ -331,7 +331,7 @@ func renderAnnotateText(w io.Writer, res core.AnnotateResult) error {
 // conversations` or the *core.ConversationMembersPage of `recall
 // conversation members` — verbatim, with the encoder settings of `recall
 // query --json` (renderJSON). The JSON tags on the core types are the
-// contract (SR-8.1, SR-8.2, SR-8.6, SR-8.7); recall_poster_list /
+// contract; recall_poster_list /
 // recall_poster_get / recall_poster_lookup / recall_poster_conversations
 // / recall_conversation_members carry the same bytes.
 func renderPosterJSON(w io.Writer, v any) error {
@@ -512,7 +512,7 @@ func posterNameCell(name *string) string {
 	return nonEmpty(oneLine(*name))
 }
 
-// triState renders a tri-state poster flag (SR-8.2): true, false, or
+// triState renders a tri-state poster flag: true, false, or
 // unknown when the flag is null.
 func triState(b *bool) string {
 	switch {

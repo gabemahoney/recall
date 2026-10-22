@@ -1,5 +1,5 @@
-# SR-8 failure-matrix row: chunking backend down (t3.o7w.yr.sc.wu).
-# The llama-server /health probe fails; SR-8 D5 gates ingest only —
+# failure-matrix row: chunking backend down.
+# The llama-server /health probe fails; the aggregator gates ingest only —
 # query path stays operational. Ingest reports
 # availability.ReasonChunkerDown ("chunking backend unavailable").
 # A lexical query issued during the outage MUST succeed: TokenSolo

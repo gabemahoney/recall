@@ -1,6 +1,6 @@
 package core_test
 
-// Scope: the core poster reads (SR-8.2–SR-8.5), the one implementation
+// Scope: the core poster reads, the one implementation
 // behind `recall poster get|list` and `recall_poster_get|list`, tested
 // once here through the state-dir seams PosterGetStateDir and
 // PosterListStateDir over the testkit poster-paging fixture, loaded by
@@ -48,7 +48,7 @@ import (
 	"github.com/gabemahoney/recall/testkit"
 )
 
-// SR-8.4 contract numbers, stated here rather than read from core, so
+// Paging contract numbers, stated here rather than read from core, so
 // a changed default or bound fails.
 const (
 	wantDefaultKPR        = 25
@@ -97,7 +97,7 @@ func listPR(t *testing.T, stateDir string, req core.PosterListRequest) *core.Pos
 	return page
 }
 
-// checkPageInvariantsPR asserts the SR-8.4 page shape: results,
+// checkPageInvariantsPR asserts the page shape: results,
 // has_more and more_beyond_budget on every page; cursor present iff
 // has_more; more_beyond_budget only on a terminal page.
 func checkPageInvariantsPR(t *testing.T, page *core.PosterPage) {
@@ -216,7 +216,7 @@ func flagJSONPR(v *bool) string {
 }
 
 // TestPosterRecord_Shape checks every fixture poster's record, read
-// through get, against SR-8.2. Every name was observed in one second
+// through get. Every name was observed in one second
 // of the test clock, so first-seen sequence alone orders them: the
 // A->B->A history of testkit.PosterPagingWorkMultiID lists A before B
 // although A was last seen after B, and neither name order nor

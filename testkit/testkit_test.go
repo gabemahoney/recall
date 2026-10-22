@@ -1,7 +1,6 @@
 package testkit
 
-// Tests: testkit Handle accessors and constant-surface coverage
-// (t3.o7w.ad.xg.ia).
+// Tests: testkit Handle accessors and constant-surface coverage.
 //
 // corpus_test.go owns the loader / drift / row-shape assertions.
 // This file focuses on Handle behavior and on the exported constant
@@ -31,7 +30,7 @@ func mustParseRFC3339(t *testing.T, s string) time.Time {
 // TestHandle_ItemForEveryExternalID: every ItemExternalID constant
 // resolves via Handle.Item to a non-zero row. Combined with
 // TestLoad_ItemIdentityMatchesConstants in corpus_test.go this pins
-// SR-10.1's rule that "reachable via a named constant" holds for the
+// the rule that "reachable via a named constant" holds for the
 // entire constant surface.
 func TestHandle_ItemForEveryExternalID(t *testing.T) {
 	h := Load(t)
@@ -100,7 +99,7 @@ func TestConstants_AllChannelsCoverage(t *testing.T) {
 	}
 }
 
-// TestConstants_AllAuthorsAppearInCorpus: SR-10.1's constant-surface
+// TestConstants_AllAuthorsAppearInCorpus: the constant-surface
 // rule only enforces that a constant IS the reference. This test
 // asserts the softer "every Author constant is actually used by at
 // least one row" property — a dead author constant is a test-code

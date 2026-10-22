@@ -1,6 +1,6 @@
 package slackconn
 
-// Slack messages to contract messages (SR-5.4, SR-1.3, SR-4.5).
+// Slack messages to contract messages.
 //
 // One history or replies message maps to at most one ingest.Message:
 //
@@ -145,8 +145,8 @@ func (c *Connector) mapMessage(ctx context.Context, method, channelID string, m 
 	return msg, true, nil
 }
 
-// attribute resolves a message's author and its author name at ingest
-// (SR-5.5, SR-9.2): the connector's current name for the author now,
+// attribute resolves a message's author and its author name at ingest:
+// the connector's current name for the author now,
 // from the directory, looked up when the directory has none, and never
 // a name embedded in the message. "" means none (no name, or a failed
 // lookup); the name is never a raw ID.
@@ -159,8 +159,7 @@ func (c *Connector) mapMessage(ctx context.Context, method, channelID string, m 
 //     author is the bot ID, with the bot's name when bots.info answered;
 //   - neither: the author is UnattributedAuthor, with no name. The
 //     message is not on the skip list, so it is fetched and stored
-//     like any other (SR-5.4), and never fails its conversation
-//     (SR-4.3).
+//     like any other, and never fails its conversation.
 func (c *Connector) attribute(ctx context.Context, m apiMessage) (authorID, authorName string, err error) {
 	switch {
 	case m.User != "":

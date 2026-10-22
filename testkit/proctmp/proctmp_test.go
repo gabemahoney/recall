@@ -1,7 +1,6 @@
 package proctmp
 
-// Tests: proctmp, the private, reaped temp dir of every recall test process
-// (b.hwb).
+// Tests: proctmp, the private, reaped temp dir of every recall test process.
 //
 // What is covered:
 //
@@ -30,7 +29,7 @@ package proctmp
 // helper reports what it saw as one JSON line on stdout.
 //
 // Fails before / passes after: with proctmp's init made a no-op (TMPDIR left
-// as inherited, as before b.hwb), both cases of
+// as inherited, as before), both cases of
 // TestProctmp_DeadProcessTempDirsReaped fail: the dead child's Test* dir and
 // os.MkdirTemp dir sit directly in the scratch TMPDIR and are still there
 // after the second child has run. Verified with a go -overlay that replaced
@@ -86,12 +85,12 @@ type helperReport struct {
 	MkdirTemp   string // an os.MkdirTemp("", ...) dir (modeBlock)
 }
 
-// TestProctmpHelper is the child process of the tests below (b.hwb); it
+// TestProctmpHelper is the child process of the tests below; it
 // runs only when they set helperModeEnv.
 func TestProctmpHelper(t *testing.T) {
 	mode := os.Getenv(helperModeEnv)
 	if mode == "" {
-		t.Skip("child process of the b.hwb proctmp tests; runs only with " + helperModeEnv + " set")
+		t.Skip("child process of the proctmp tests; runs only with " + helperModeEnv + " set")
 	}
 	r := helperReport{Base: Base(), Dir: Dir()}
 	r.TMPDIR, r.TMPDIRSet = os.LookupEnv("TMPDIR")
@@ -364,7 +363,7 @@ func plantForeign(t *testing.T, scratch string) []string {
 	return append(dirs, file)
 }
 
-// TestProctmp_DeadProcessTempDirsReaped is the b.hwb regression test. A
+// TestProctmp_DeadProcessTempDirsReaped is the regression test. A
 // test process that dies without running its cleanups (SIGKILL; the panic of
 // a `go test -timeout`) leaves its t.TempDir and os.MkdirTemp dirs on disk.
 // The next recall test process with the same TMPDIR must remove them.
@@ -448,7 +447,7 @@ func TestProctmp_DeadProcessTempDirsReaped(t *testing.T) {
 
 			for _, p := range leftovers {
 				if exists(p) {
-					t.Errorf("%s survived the next recall test process; a dead test process's temp dirs must be reaped (b.hwb)", p)
+					t.Errorf("%s survived the next recall test process; a dead test process's temp dirs must be reaped", p)
 				}
 			}
 			for _, p := range foreign {
@@ -548,7 +547,7 @@ func TestProctmp_ClaimFailureLeavesTMPDIR(t *testing.T) {
 		}},
 		{"read-only", func(t *testing.T, parent string) (string, func() error) {
 			if os.Geteuid() == 0 {
-				t.Skip("root writes into a read-only dir; this b.hwb case needs a non-root user")
+				t.Skip("root writes into a read-only dir; this case needs a non-root user")
 			}
 			p := filepath.Join(parent, "read-only")
 			if err := os.Mkdir(p, 0o555); err != nil {

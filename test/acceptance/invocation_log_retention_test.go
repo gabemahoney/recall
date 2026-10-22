@@ -1,18 +1,18 @@
 package acceptance
 
-// Retention acceptance over the real wire (SR-8.4/SR-6.2, epic t1.d9w.72).
+// Retention acceptance over the real wire.
 // Proves the invocation_log cap is enforced end-to-end by a resident
 // `recall serve` subprocess whose cap is set ONLY through the
 // config.InvocationLogCapEnvVar environment variable — never a code-constant
 // edit — and that when more rejection rows are produced than the cap allows,
 // the table holds EXACTLY the cap and keeps the NEWEST rows (oldest-first
-// eviction, SR-6.2).
+// eviction).
 //
 // # Why unknown-tool calls, and why a LOGGING-ON harness
 //
-// mcp_dispatch is the only rejection class this epic can mint over the wire:
+// mcp_dispatch is the only rejection class the unknown-tool dispatch hook can mint over the wire:
 // a tools/call for a name absent from the canonical registered set records one
-// mcp_dispatch row (internal/mcp/middleware.go). The recorder rides the SR-7
+// mcp_dispatch row (internal/mcp/middleware.go). The recorder rides the
 // query-log gate, so the row-writing middleware is only installed when logging
 // is on (config.QueryLogEnvVar=config.QueryLogOn); a retention assertion
 // against a logging-off server would be vacuous. Each unknown-tool call carries
@@ -34,11 +34,11 @@ import (
 	"github.com/gabemahoney/recall/testkit"
 )
 
-// retentionCap is the SR-6.2 cap imposed on the subprocess via
+// retentionCap is the cap imposed on the subprocess via
 // config.InvocationLogCapEnvVar. Small so the test issues a handful of calls;
 // the single source of truth for both the env-var value and the expected
 // surviving row count. Not a corpus literal — it is a retention bound — so the
-// SR-10.1 no-literals lint does not apply.
+// no-literals lint does not apply.
 const retentionCap = 3
 
 // retentionOverflow is how many calls beyond the cap are issued, so the table
@@ -91,7 +91,7 @@ func TestInvocationLogRetention_CapEnforcedOverWire(t *testing.T) {
 	}
 
 	// Count is exactly the cap: the table never exceeds retentionCap despite
-	// total > retentionCap calls (SR-6.2).
+	// total > retentionCap calls.
 	if len(rows) != retentionCap {
 		t.Fatalf("invocation_log has %d row(s), want exactly the cap %d after %d calls",
 			len(rows), retentionCap, total)

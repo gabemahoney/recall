@@ -1,8 +1,8 @@
 package ingest_test
 
-// Tests: core-owned durable enqueue at ingest time (t3.o7w.ad.oi.y9).
+// Tests: core-owned durable enqueue at ingest time.
 //
-// SR-1.7 says ingest acknowledgment is complete at durable enqueue,
+// the contract says ingest acknowledgment is complete at durable enqueue,
 // with no worker execution required. This file exercises that property
 // directly:
 //
@@ -90,7 +90,7 @@ func TestEnqueue_AckAtDurableEnqueue(t *testing.T) {
 
 	// No row should have been touched post-insert; enqueued_at must
 	// equal the new-item / edit event's own timestamp for the two
-	// in-item pending rows (SR-1.7 preserves upstream time). The
+	// in-item pending rows (preserves upstream time). The
 	// edit-propagate and delete-propagate rows go through
 	// EnqueuePending (no explicit EnqueuedAt), so their times are
 	// "now" — assert only that they're >= the ingest run start.
@@ -104,7 +104,7 @@ func TestEnqueue_AckAtDurableEnqueue(t *testing.T) {
 	}
 }
 
-// TestEnqueue_CrashSafetyProxyReopen is the durability half of SR-1.7:
+// TestEnqueue_CrashSafetyProxyReopen is the durable-acknowledgment guarantee:
 // after commit, close the store (simulating a crash) and re-Open the
 // same state directory. Every pending row from the pre-close state
 // must reappear byte-identical.
@@ -159,7 +159,7 @@ func TestEnqueue_CrashSafetyProxyReopen(t *testing.T) {
 	}
 }
 
-// TestEnqueue_PayloadShapes pins the E1 → E11 payload contract for each
+// TestEnqueue_PayloadShapes pins the enqueue → worker payload contract for each
 // pending kind. The contract from core/ingest.go:
 //
 //   - chunk / embed: {"source", "external_id"}

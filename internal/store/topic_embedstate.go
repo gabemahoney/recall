@@ -1,6 +1,6 @@
 package store
 
-// The Topic embedding state singleton (SR-8.4, SR-11.1, SR-11.2) holds the
+// The Topic embedding state singleton holds the
 // current model, phase and phase/start numbers, model list, stale-vector note
 // and both vector-pass progress positions. Its writes record normal starts,
 // upgrade starts, superseding upgrades, phase starts and abandoned upgrades.

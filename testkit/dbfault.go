@@ -1,6 +1,6 @@
 package testkit
 
-// DBFault is the fault control the SR-8 acceptance suite uses to make
+// DBFault is the fault control the acceptance suite uses to make
 // availability.ProbeDB report down while the status path itself stays
 // answerable.
 //

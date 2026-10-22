@@ -8,8 +8,7 @@ package upgrade
 //
 // # Ownership
 //
-// This is the "engine" from the epic's title (t2.o7w.zn.r4
-// "Re-embed engine"). It does not know about the surrounding process
+// The engine does not know about the surrounding process
 // (workers, MCP host, availability provider) — the caller
 // gives it a store handle, an embedder bound to the incoming model,
 // the durable state accessors, the two model IDs, a log sink for
@@ -17,7 +16,7 @@ package upgrade
 //
 // # Embedder gate
 //
-// EngineDeps.EmbedGate (SR-10.5; not the flip pause gate of stage 3)
+// EngineDeps.EmbedGate (not the flip pause gate of stage 3)
 // reaches the two stages that make Embed calls, the re-embed loop
 // (stage 2) and the pre-flip coverage check (stage 2b), whose embed
 // calls pass it as message work. No other stage touches it: the entry,
@@ -59,7 +58,7 @@ type EngineDeps struct {
 	Embedder Embedder
 
 	// StateReader / StateWriter are the canonical durable
-	// upgrade-state accessors (E14 D3). The StateWriter also acts as
+	// upgrade-state accessors. The StateWriter also acts as
 	// the ReEmbed loop's progress publisher (SetInProgressAt), and
 	// resets the progress of a cancelled upgrade (SetInProgress).
 	StateReader StateReader
@@ -71,7 +70,7 @@ type EngineDeps struct {
 
 	Log io.Writer
 
-	// EmbedGate is serve's embedder gate (SR-10.5), not the flip pause
+	// EmbedGate is serve's embedder gate, not the flip pause
 	// gate. Optional: nil means ungated, which tests use. Run passes it
 	// to the re-embed loop (ReEmbedConfig.EmbedGate) and the pre-flip
 	// coverage check (CoverageConfig.EmbedGate) only; no other stage
@@ -106,7 +105,7 @@ type Params struct {
 // model is unchanged. The caller (cmd/recall/serve.go) inspects the
 // return via errors.As(*HaltError) to decide the operator-facing
 // diagnostic and the exit posture (non-zero on halt to satisfy the
-// SR-4.2 never-wedge contract).
+// never-wedge contract).
 //
 // Run refuses to start — an error, with nothing written or deleted —
 // unless the DB records an active model and it equals p.OldModelID
@@ -159,8 +158,8 @@ func Run(ctx context.Context, deps EngineDeps, p Params) error {
 	}
 
 	// Stage 0: is the durable progress this run's own? When
-	// model_config.yaml was changed to a third model mid-upgrade
-	// (b.8cm), the saved progress was made toward a DIFFERENT target:
+	// model_config.yaml was changed to a third model mid-upgrade,
+	// the saved progress was made toward a DIFFERENT target:
 	// Done counts entries re-embedded under that other model, and
 	// resuming from it would leave the first Done entries with no
 	// NewModelID vector after the flip. abandonedTargets decides from
@@ -220,11 +219,10 @@ func Run(ctx context.Context, deps EngineDeps, p Params) error {
 	// active model (nothing to upgrade; the store refuses upgrade
 	// writes under the active model, and the flip below finishes the
 	// upgrade as nothing-to-flip), or the corpus is empty, or resume
-	// is already complete (Done >= Total). Empty-corpus fast-path per
-	// subtask 3b acceptance: "Empty-corpus upgrade completes trivially
-	// (total=0 → straight to flip)."
+	// is already complete (Done >= Total). An empty-corpus upgrade completes
+	// trivially (total=0 → straight to flip).
 	//
-	// A resume continues after the saved resume key (b.7qq), so
+	// A resume continues after the saved resume key, so
 	// entries deleted or created between runs cannot shift it; a row
 	// saved before the key existed falls back to the positional seek,
 	// whose skips stage 2b repairs.
@@ -265,7 +263,7 @@ func Run(ctx context.Context, deps EngineDeps, p Params) error {
 			fmt.Fprintf(log, "recall serve: upgrade engine: nothing to re-embed (done=%d/%d)\n", entry.Done, entry.Total)
 		}
 
-		// Stage 2b: pre-flip coverage check (b.7qq). The flip's
+		// Stage 2b: pre-flip coverage check. The flip's
 		// deferred deletion removes every old-model vector, so first
 		// re-embed any entry of the pass that still exists with no
 		// vector under the target. Writes vectors only, no progress.
@@ -281,7 +279,7 @@ func Run(ctx context.Context, deps EngineDeps, p Params) error {
 		return fmt.Errorf("upgrade.Run: pause-before-flip: %w", err)
 	}
 
-	// Stage 4: atomic flip (D2 single real-table tx). Nothing to flip
+	// Stage 4: atomic flip (single real-table tx). Nothing to flip
 	// (the target is already active) is a finished upgrade, not a
 	// failure: Flip has cleared the durable row. The superseded-model
 	// deletion below must NOT run then — its "old" model may be the
@@ -380,7 +378,7 @@ func foreignModelIDs(ctx context.Context, s *store.Store, p Params) ([]string, e
 // newModelID, and returns nil when there is no upgrade in progress or
 // the progress is newModelID's own.
 //
-// A row that recorded its target at entry (b.uei) is compared
+// A row that recorded its target at entry is compared
 // directly; vectors play no part. A legacy row, written before the
 // target was recorded (an upgrade in flight across the version that
 // added it), falls back to the vector evidence: while an upgrade is in

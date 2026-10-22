@@ -30,7 +30,7 @@ make release-validate
 ```
 
 The gate runs under `RELEASE_TEST_TIMEOUT`, default `12h` in the Makefile,
-and ends with `release-validate: OK`. The ceiling covers SR-16.2's independent
+and ends with `release-validate: OK`. The ceiling covers the write-lock test’s independent
 [workload-derived fixture budget](guides/test-writing-guide.md#topics), which
 includes its own 1.5x margin, plus 1.5 times the observed remaining gate work
 and additional headroom. The combined reservation is about 10h4m within the
@@ -68,7 +68,7 @@ Migrations are forward-only, and Topics cannot be rebuilt from any source;
 take a backup before the new binary first opens the database.
 
 Use the actual [supervised state directory](operator/setup.md#supervised-state-directory)
-and follow the [backup rule](operator/setup.md#backup-rule-sr-11). For the
+and follow the [backup rule](operator/setup.md#backup-rule). For the
 stopped-directory copy below, choose a new backup path outside the state
 directory whose parent exists; the backup path itself must not exist.
 

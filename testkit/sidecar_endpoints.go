@@ -1,6 +1,6 @@
 package testkit
 
-// Closed sidecar endpoints (b.gbr, b.mzt).
+// Closed sidecar endpoints.
 //
 // The untagged suite never contacts a real sidecar. recall resolves the
 // embedder's URL from RECALL_TEI_ENDPOINT (config.TEIEndpointEnvVar) and

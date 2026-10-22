@@ -1,24 +1,24 @@
 package ingest_test
 
-// Tests: testingester determinism and JSONL fidelity (t3.o7w.ad.oi.y9).
+// Tests: testingester determinism and JSONL fidelity.
 //
 // The testingester is the deterministic scripted-replay ingester the
-// Task 4 testkit will build on. Two things must hold about it:
+// testkit builds on. Two things must hold about it:
 //
-//  1. Replay determinism. The same scripted event slice, run into two
+// 1. Replay determinism. The same scripted event slice, run into two
 //     independently-opened fresh state directories, produces byte-equal
 //     items, annotations, and pending_work table contents. Any drift
 //     here means a future acceptance suite cannot compare runs. This
 //     requires a frozen clock on the store: the pending-enqueue zero-value
 //     fallback stamps EnqueuedAt via the store's injectable clock, so both
 //     runs must share one fixed instant or they diverge across a unix-second
-//     boundary (b.gyu). runScriptedY9 installs frozenClockY9 for exactly
+//     boundary. runScriptedY9 installs frozenClockY9 for exactly
 //     this reason.
 //
-//  2. JSONL fidelity. FromJSONL over an authored corpus (with # comments
+// 2. JSONL fidelity. FromJSONL over an authored corpus (with # comments
 //     and blank lines, per format.go's contract) yields the same events
 //     as an in-memory New(...) constructor over the equivalent slice.
-//     This is the input path Task 4 will use to load its seed corpus.
+//     This is the input path testkit uses to load its seed corpus.
 //
 // Both tests are external to the ingest package (package ingest_test)
 // because they import core and store — the same reason the sibling
@@ -45,7 +45,7 @@ import (
 // scriptedEventsY9Det builds a mixed sequence covering all three event
 // kinds against multiple external IDs — same-ID edits, unrelated news,
 // a delete. Deterministic timestamps ensure equal enqueued_at values
-// across runs (SR-1.7 requires enqueued_at to inherit the event
+// across runs (the contract requires enqueued_at to inherit the event
 // timestamp — see core/ingest.go's InsertItem call).
 func scriptedEventsY9Det() []ingest.Event {
 	ts := func(offset int) time.Time {
@@ -88,7 +88,7 @@ func scriptedEventsY9Det() []ingest.Event {
 // replay/roundtrip tests build (see runScriptedY9). It is truncated to a
 // whole second because pending_work.enqueued_at is a unix-seconds integer,
 // so callers can assert byte-equal EnqueuedAt across runs without off-by-one
-// flake (b.gyu).
+// flake.
 var frozenClockY9 = time.Date(2026, 9, 16, 0, 0, 0, 0, time.UTC)
 
 // runScriptedY9 opens a fresh store at a t.TempDir(), replays the given
@@ -102,7 +102,7 @@ func runScriptedY9(t *testing.T, events []ingest.Event) *store.Store {
 	// (Store.SetClock; nil restores time.Now UTC). The determinism contract
 	// below compares pending_work rows byte-equal across two independently
 	// opened stores, so a wall-clock-derived EnqueuedAt would diverge by one
-	// whenever the two runs straddle a unix-second boundary (b.gyu). The same
+	// whenever the two runs straddle a unix-second boundary. The same
 	// fixed instant is used everywhere; mirror internal/core/annotate_test.go.
 	s.SetClock(func() time.Time { return frozenClockY9 })
 	sink := core.NewIngestSink(s)
@@ -144,7 +144,7 @@ type annotationSnapY9 struct {
 }
 
 // pendingSnapY9 mirrors pending_work. Rowid is included on purpose:
-// the ticket calls for "row-by-row ... IDs included" comparison so a
+// the contract calls for "row-by-row ... IDs included" comparison so a
 // non-determinism in insert order shows up as an id mismatch.
 type pendingSnapY9 struct {
 	ID          int64
@@ -257,7 +257,7 @@ func (n *nullStringY9) Scan(v any) error {
 }
 
 // TestTestIngester_ReplayDeterminism is the acceptance criterion from
-// the ticket: two runs of the same scripted sequence into two fresh
+// the contract: two runs of the same scripted sequence into two fresh
 // state dirs produce identical items, annotations, and pending_work
 // table contents (rows compared with IDs).
 //

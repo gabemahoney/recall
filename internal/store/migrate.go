@@ -21,8 +21,8 @@ var migrationsFS embed.FS
 
 // Migrate advances the database schema to the latest embedded migration
 // version. Version tracking uses SQLite's built-in `user_version` pragma
-// rather than a bespoke schema_migrations table — SR-1.1 only requires
-// versioned migrations, and `user_version` is atomic with the surrounding
+// rather than a bespoke schema_migrations table — migrations need only version
+// tracking, and `user_version` is atomic with the surrounding
 // transaction, keeping the schema-plus-version step naturally idempotent.
 //
 // This function is safe to call on every Open. If the DB is already at

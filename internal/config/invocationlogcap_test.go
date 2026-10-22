@@ -17,13 +17,13 @@ func clearInvocationLogCapEnv(t *testing.T) {
 }
 
 // TestResolveInvocationLogCap table-drives the InvocationLogCapEnvVar
-// resolution contract (SR-6.1): default-on-unset, empty==unset, a valid
+// resolution contract: default-on-unset, empty==unset, a valid
 // positive integer overriding the default, whitespace-trimming, and the loud
 // resolution error on any other value (non-numeric, zero, negative).
 //
 // This file covers ONLY resolution. It deliberately does not exercise the
 // surface-specific handling of a resolution error — serve hard-fail
-// (epic t1.d9w.72) and CLI silent skip (epic t1.d9w.i8) — which later epics
+// and CLI silent skip — which surface tests
 // wire and test.
 //
 // Two behaviours stay visible as NAMED cases rather than being implied:

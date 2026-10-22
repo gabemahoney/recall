@@ -1,7 +1,7 @@
 package config
 
 // The chunker's device mode and the llama-server device flags
-// chunker.args may carry (SR-3.5).
+// chunker.args may carry.
 //
 // # Modes
 //

@@ -1,7 +1,6 @@
 package mcp
 
-// Scope: request-end cancellation of Topic writes (requestend.go; SR-8.3,
-// SR-15.1), through a loopback Streamable HTTP server and raw HTTP clients so
+// Scope: request-end cancellation of Topic writes (requestend.go), through a loopback Streamable HTTP server and raw HTTP clients so
 // a POST can be dropped without the SDK client sending notifications/cancelled.
 //
 //   - A recall_topic_add whose POST ends mid-call has its closure's context
@@ -327,7 +326,7 @@ func TestRequestEnd_DroppedTopicReadIsNotCancelled(t *testing.T) {
 			waitClosed(t, g.started, "the read closure to start")
 			f.cancel()
 			waitClosed(t, f.done, "the dropped request to finish")
-			assertStillOpen(t, g.ctxDone, "a dropped "+tc.tool+" call had its context cancelled; only Topic writes are tied to the request (SR-15.1)")
+			assertStillOpen(t, g.ctxDone, "a dropped "+tc.tool+" call had its context cancelled; only Topic writes are tied to the request")
 			g.unblock()
 			waitClosed(t, g.ended, "the read closure to return after release")
 			waitNoRequestEnds(t)

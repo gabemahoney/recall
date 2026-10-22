@@ -1,6 +1,6 @@
 package core
 
-// The caller declaration (SR-11.1, SR-11.4, SR-15.2).
+// The caller declaration.
 //
 // A caller declares who it is: on the CLI with --principal or
 // --principal-env, over MCP with the X-Recall-Principal header that the
@@ -82,7 +82,7 @@ type CallerDeclaration struct {
 }
 
 // DeclareCaller returns the declaration of value. An empty value is no
-// declaration (SR-11.1: an absent or empty header, an empty --principal
+// declaration (an absent or empty header, an empty --principal
 // and an unset or empty --principal-env variable all count as nothing
 // declared).
 func DeclareCaller(value string) CallerDeclaration {

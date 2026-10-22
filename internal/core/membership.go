@@ -1,7 +1,7 @@
 package core
 
 // Membership reads: the conversations a poster is in, and the members of
-// a conversation (SR-8.1, SR-8.7, SR-8.8, SR-11.3, SR-12.2).
+// a conversation.
 //
 // This is the ONE implementation behind `recall poster conversations`,
 // `recall conversation members`, `recall_poster_conversations` and
@@ -11,9 +11,9 @@ package core
 // internal/store); serve's MCP closures call PosterConversations /
 // ConversationMembers with the resident store handle.
 //
-// # Membership is protected (SR-8.7, SR-12.2)
+// # Membership is protected
 //
-// Unlike poster records (poster_read.go, SR-8.3), membership answers only
+// Unlike poster records (poster_read.go), membership answers only
 // within the caller's visible set: the same set its message reads see.
 // Every entry point takes a required Visibility and the request's caller
 // declaration. The bindings validate first, through the exposed
@@ -22,7 +22,7 @@ package core
 // well-formed request the entry point runs the shared caller gate
 // (access.go) first, before its own re-validation, cursor decode and any
 // read but the gate's own. Surfaces
-// pass GatedVisibility(deployment), so the SR-11.3 steps apply in order:
+// pass GatedVisibility(deployment), so the steps apply in order:
 // a config error refuses every caller, admin included; admin proceeds
 // over everything; a connector deployment without visibility.yaml
 // refuses every non-admin caller; no declaration and an unrecognized one
@@ -40,7 +40,7 @@ package core
 //
 // # Unknown, invisible and nonexistent inputs
 //
-// A malformed poster ID or conversation reference (SR-1.2, SR-1.3 syntax)
+// A malformed poster ID or conversation reference (syntax)
 // is a validation error. Any well-formed one gives a page: an unknown
 // poster, a conversation the caller cannot see and a conversation that
 // does not exist all give the empty page. For conversation members the
@@ -54,7 +54,7 @@ package core
 // whatever the state of the embedder, chunker, connectors or an
 // upgrade.
 //
-// # Pagination (SR-8.8)
+// # Pagination
 //
 // The shared contract: k defaults to DefaultK (max MaxK), max_total to
 // DefaultMaxTotal, one membership is one result, has_more and
@@ -222,7 +222,7 @@ func membershipFreshPresent(positional PosterParam, hasPositional bool, k, maxTo
 }
 
 // ValidateConversationRef checks the shape of a conversation reference
-// `<instance>:<native-conversation-id>` (SR-1.3). A malformed reference
+// `<instance>:<native-conversation-id>`. A malformed reference
 // is a *PosterValidationError naming PosterParamConversation and quoting
 // the value.
 func ValidateConversationRef(ref string) error {

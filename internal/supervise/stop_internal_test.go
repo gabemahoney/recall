@@ -27,7 +27,7 @@ func TestRecordedStopOrder(t *testing.T) {
 			want:     []string{"serve", "chunker", "embedder"},
 		},
 		{
-			name:     "serve only (an Epic 3 state)",
+			name:     "serve only",
 			recorded: []string{"serve"},
 			want:     []string{"serve"},
 		},

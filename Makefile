@@ -1,15 +1,14 @@
 # semantic-search / recall — Makefile
 #
-# The ONE documented release-validation entry point (Epic E16 / SR-10.3):
+# The ONE documented release-validation entry point:
 #
 #   make release-validate
 #
 # Runs the release-tier acceptance suite against real TEI + llama-server
 # sidecars that MUST already be running on the loopback interface. The
-# target NEVER launches or manages sidecars — per Epic E16 design decision
-# D1 they are expected running; this target validates their reachability
-# and fails fast (within ~10s) naming the missing backend when it cannot
-# reach one.
+# target NEVER launches or manages sidecars — by design they are expected
+# running; this target validates their reachability and fails fast (within
+# ~10s) naming the missing backend when it cannot reach one.
 #
 # ---------------------------------------------------------------------------
 # Usage
@@ -63,11 +62,11 @@ RELEASE_PROBE_TIMEOUT ?= 5
 # query so the budget is generous; a wedged test still surfaces via this
 # ceiling rather than hanging CI indefinitely. The target requires real local
 # sidecars and is NOT part of untagged CI runs (untagged `go test ./...`
-# never dials backends). SR-16.2's workload-derived fixture budget is about
-# 6h10m, including its own 1.5x margin. Gate #5 measured about 2h36m for the
-# rest of the command; reserving 1.5x that remainder brings the combined
-# reservation to about 10h4m. Twelve hours leaves nearly two further hours
-# for probes, build, slower backends and cleanup. This is a ceiling, not a
+# never dials backends). The Topic lock fixture's workload-derived budget is
+# about 6h10m, including its own 1.5x margin. An earlier run measured about
+# 2h36m for the rest of the command; reserving 1.5x that remainder brings the
+# combined reservation to about 10h4m. Twelve hours leaves nearly two further
+# hours for probes, build, slower backends and cleanup. This is a ceiling, not a
 # measured complete runtime. Reconcile it to >=1.5x a COMPLETE authorized run
 # before establishing the final full-workload budget.
 RELEASE_TEST_TIMEOUT ?= 12h
@@ -76,7 +75,7 @@ RELEASE_TEST_TIMEOUT ?= 12h
 RELEASE_TEST_PKG ?= ./test/acceptance/
 
 # ---------------------------------------------------------------------------
-# eval-live: live Claude smoke gate (Epic E-ou8 / SR-13.5, SR-2.3)
+# eval-live: live Claude smoke gate
 # ---------------------------------------------------------------------------
 #
 # Sequenced: probe (claude CLI on PATH) → build recall binary → run the
@@ -86,7 +85,7 @@ RELEASE_TEST_PKG ?= ./test/acceptance/
 # stubs in batch_stub_test.go and skips the live smoke entirely. This
 # target flips the tag.
 #
-# SR-2.3 enforcement: the run stage explicitly UNSETS ANTHROPIC_API_KEY,
+# Subscription-auth enforcement: the run stage explicitly UNSETS ANTHROPIC_API_KEY,
 # ANTHROPIC_BASE_URL, and ANTHROPIC_MODEL in the child env (env -u style)
 # so the smoke exercises the OAuth / subscription auth path against the
 # default Anthropic endpoint deterministically, regardless of the
@@ -100,7 +99,7 @@ RELEASE_TEST_PKG ?= ./test/acceptance/
 # re-injected key would. env -u tolerates any of them
 # being already unset. This is a hermetic guarantee, not a fail-loud
 # check on the operator — silently re-injecting any of these would defeat
-# SR-2.3 and is out of scope here.
+# the subscription-auth guarantee and is out of scope here.
 #
 # Login-failure semantics: if `claude` is on PATH but the CLI is not
 # logged in (or the session is expired), the probe cannot cheaply tell
@@ -126,8 +125,8 @@ EVAL_LIVE_TEST_PKG ?= ./test/eval/harness/
 # two supervisor scripts into RECALL_INSTALL_BIN_DIR and recall's autostart
 # entry into RECALL_INSTALL_AUTOSTART_DIR. Into RECALL_INSTALL_STATE_DIR it
 # writes only an empty visibility.yaml, and only when that file is absent
-# and the state directory is not a connector deployment (SR-16.1; the
-# visibility step in the install section below).
+# and the state directory is not a connector deployment (the visibility step
+# in the install section below).
 #
 # RECALL_INSTALL_HELPER_BIN is the binary that runs the visibility step
 # (`<binary> install visibility-config --state-dir <state dir>`). Empty, the
@@ -153,7 +152,7 @@ RECALL_INSTALL_AUTOSTART_DIR ?= $(or $(value XDG_CONFIG_HOME),$(value HOME)/.con
 RECALL_INSTALL_STATE_DIR ?= $(or $(value RECALL_STATE_DIR),$(if $(value XDG_DATA_HOME),$(value XDG_DATA_HOME)/recall),$(value HOME)/.local/share/recall)
 RECALL_INSTALL_HELPER_BIN ?=
 
-# Supervisor assets install places (SR-16.1). These are not overrides: the
+# Supervisor assets install places. These are not overrides: the
 # names are fixed, and the supervisor config goes where `recall supervise
 # run` reads it, $XDG_CONFIG_HOME/recall/supervisor.yaml, or
 # $HOME/.config/recall/supervisor.yaml when XDG_CONFIG_HOME is unset or
@@ -291,7 +290,7 @@ release-validate-build:
 # release-validate-run executes the release-tagged acceptance suite. The
 # build tag `release` gates every release-tier test; untagged `go test`
 # runs skip them entirely. Env vars are propagated so the testkit release
-# harness reads endpoints from process env (subtask t3.o7w.yr.qt.5m).
+# harness reads endpoints from process env.
 release-validate-run:
 	@echo "release-validate: running release-tagged acceptance suite (timeout $(RELEASE_TEST_TIMEOUT))..."
 	@RECALL_TEI_ENDPOINT="$(RECALL_TEI_ENDPOINT)" \
@@ -333,8 +332,8 @@ eval-live-build:
 # eval-live-run executes the eval_live-tagged smoke. The build tag
 # `eval_live` gates the live-Claude smoke; untagged `go test` never
 # dials Claude. ANTHROPIC_API_KEY, ANTHROPIC_BASE_URL, and
-# ANTHROPIC_MODEL are UNSET in the child env via `env -u` so SR-2.3
-# (subscription auth path, default endpoint) is exercised
+# ANTHROPIC_MODEL are UNSET in the child env via `env -u` so the
+# subscription auth path against the default endpoint is exercised
 # deterministically regardless of the caller's shell state; the planner
 # model is pinned by the invoker's --model, not left to a default. -count=1
 # defeats go test result caching: without it a repeat run with no
@@ -346,7 +345,7 @@ eval-live-run:
 	 go test -tags eval_live -count=1 -timeout $(EVAL_LIVE_TEST_TIMEOUT) -v $(EVAL_LIVE_TEST_PKG)
 
 # ---------------------------------------------------------------------------
-# fmt-check: repo-wide gofmt gate (Bug b.vor)
+# fmt-check: repo-wide gofmt gate
 # ---------------------------------------------------------------------------
 #
 # `gofmt -l .` lists every Go file under the repo root whose formatting
@@ -354,7 +353,7 @@ eval-live-run:
 # the tree is clean. This target turns a non-empty listing into a loud,
 # non-zero failure that NAMES the offending files.
 #
-# Unparseable files fail too (Bug b.qx5). gofmt cannot format-check a file
+# Unparseable files fail too. gofmt cannot format-check a file
 # that does not parse: it writes the parse error to STDERR, exits 2, and
 # lists nothing on stdout for that file, so a stdout-only check passed it.
 # This target merges gofmt's stderr into the captured output (`2>&1`) and
@@ -365,7 +364,7 @@ eval-live-run:
 # Why this exists: `go vet` does not check formatting, so the repo's standard
 # verification path (`go build ./... && go vet ./... && go test ./...`) cannot
 # catch unformatted committed code on its own. Prior format drift accumulated
-# silently because each bee's own check was scoped to the files that bee
+# silently because each change's own check was scoped to the files that change
 # touched — repo-wide drift was invisible by construction. This gate is
 # deliberately REPO-WIDE (the `.` argument walks the whole tree), never
 # file-scoped, closing exactly that hole.
@@ -374,8 +373,8 @@ eval-live-run:
 # so the fix is a deliberate `gofmt -w` by a human/agent, not a silent
 # in-place rewrite mid-verification. Run `gofmt -w .` to fix, then re-run.
 #
-# Complementary to the Go test enforcing the same invariant (added by the
-# Test Writer role) so that untagged `go test ./...` also catches drift:
+# Complementary to the Go test enforcing the same invariant so that
+# untagged `go test ./...` also catches drift:
 # both read the same `gofmt -l` signal (combined stdout+stderr, non-zero
 # exit fails) over the same tree, so they agree by construction and never
 # conflict. The test makes drift fail the standard suite; this target gives
@@ -401,7 +400,7 @@ fmt-check:
 # ---------------------------------------------------------------------------
 # install: build recall from main's commit, or from a commit an annotated
 # vX.Y.Z release tag points at, into the install directory and install the
-# supervisor assets (SR-16.1; release-tag acceptance: Bug b.f5v)
+# supervisor assets
 # ---------------------------------------------------------------------------
 #
 #   make install
@@ -439,7 +438,7 @@ fmt-check:
 # running process keeps the binary it exec'd.
 #
 # What it writes into the state directory (<state> =
-# RECALL_INSTALL_STATE_DIR), through the visibility step (SR-16.1):
+# RECALL_INSTALL_STATE_DIR), through the visibility step:
 #   <state>/visibility.yaml            empty (every visibility default), only
 #                                      when absent and <state> is not a
 #                                      connector deployment: no instance in
@@ -489,8 +488,8 @@ fmt-check:
 #      - HEAD must resolve to a commit, and that commit (the accepted
 #        commit) must be either:
 #          (a) the commit the local branch `main` resolves to, or
-#          (b) the commit an annotated release tag points at directly
-#              (Bug b.f5v): a ref refs/tags/<name> whose object is a tag
+#          (b) the commit an annotated release tag points at directly:
+#              a ref refs/tags/<name> whose object is a tag
 #              object (a lightweight tag never qualifies) that names
 #              <name> and whose own header says it tags HEAD's commit
 #              (type commit; a tag of a tag never qualifies, whatever

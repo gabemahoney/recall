@@ -1,4 +1,4 @@
-// Tests: designed-similarity property (t3.o7w.cc.v8.vj part 2).
+// Tests: designed-similarity property.
 //
 // This file's whole reason for existing: prove that the fake
 // embedder's cosine similarity is a designed function of concept

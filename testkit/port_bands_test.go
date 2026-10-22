@@ -1,7 +1,7 @@
 package testkit
 
 // Tests: the port bands the subprocess-port pickers draw from
-// (port_bands.go) and StartServe's use of the serve band (b.wi1).
+// (port_bands.go) and StartServe's use of the serve band.
 //
 // Pinned here:
 //
@@ -23,7 +23,7 @@ package testkit
 //     bind) 127.0.0.2, and pickPortIn then picks nothing. Only ports
 //     this test holds are probed. The pickers' claim (claimBandPort)
 //     refuses such a port too and gives up the reservation it took;
-//   - the reservation across test processes (b.y35), for each picker: a
+//   - the reservation across test processes, for each picker: a
 //     port another live test process picked with PickServePort or
 //     PickSupervisorPort is never picked here, though nothing binds it,
 //     and is picked once that process has exited, the pick then holding
@@ -378,7 +378,7 @@ func TestPickPortIn_PortHeldNow(t *testing.T) {
 	}
 }
 
-// Reservation holder (b.y35): TestPortReservationHolder, run in a child
+// Reservation holder: TestPortReservationHolder, run in a child
 // process that startHolder starts by re-running this test binary with
 // holderModeEnv set, picks a port with the band picker its mode names and
 // reports the pick on stdout.
@@ -423,11 +423,11 @@ type holderReport struct {
 }
 
 // TestPortReservationHolder is the child process of the reservation tests
-// below (b.y35); it runs only when they set holderModeEnv.
+// below; it runs only when they set holderModeEnv.
 func TestPortReservationHolder(t *testing.T) {
 	mode := os.Getenv(holderModeEnv)
 	if mode == "" {
-		t.Skip("child process of the b.y35 reservation tests; runs only with " + holderModeEnv + " set")
+		t.Skip("child process of the reservation tests; runs only with " + holderModeEnv + " set")
 	}
 	var action string
 	var picker func() (int, error)
@@ -580,7 +580,7 @@ func (h *holder) end(t *testing.T) {
 }
 
 // TestPickPortIn_ReservedByAnotherProcess pins the reservation across
-// test processes (b.y35), once per band picker. Another test process
+// test processes, once per band picker. Another test process
 // picks a port with the picker, from the picker's band, and holds it,
 // binding nothing on it, so the bind probe alone would accept it here.
 // While that process lives, a pick here over that port alone, with the

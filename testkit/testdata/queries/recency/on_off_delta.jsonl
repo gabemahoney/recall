@@ -1,8 +1,8 @@
-# SR-10.4 recency-bias on/off delta entry (t3.o7w.8b.og.ep + E16 t3.o7w.yr.sc.g1).
+# recency-bias on/off delta entry.
 #
 # Query: TokenFreq (lexical). Exactly two corpus items carry it, and
 # their (timestamp, TF) shape is engineered so the biased vs unbiased
-# rank ORDERS are manually derivable from the SR-5.3 formula
+# rank ORDERS are manually derivable from the formula
 # score × 2^(−age_days / half_life_days). See
 # FreqRelativeOrder in testkit/constants.go for the constant surface.
 #
@@ -20,12 +20,11 @@
 # order to
 #   [ItemAlphaFreqSingle, ItemAlphaFreqTriple]
 # — a clean two-item swap that a reviewer can derive with pen and
-# paper from the (timestamp, TF) pair and the SR-5.3 formula. The
+# paper from the (timestamp, TF) pair and the formula. The
 # swapping pair is (ItemAlphaFreqSingle, ItemAlphaFreqTriple);
 # expected.items records the RISER (ItemAlphaFreqSingle), so the
 # baseline ordinal-rank check "biased rank < unbiased rank" fires on
-# the single riser and the strengthened per-leg pins (added E16
-# t3.o7w.yr.sc.g1) fire on the exact orders.
+# the single riser and the strengthened per-leg pins fire on the exact orders.
 #
 # Lexical mode is chosen deliberately: BM25 scores are strictly
 # positive, so the multiplicative decay direction is unambiguous.

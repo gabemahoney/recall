@@ -1,6 +1,6 @@
 package slackconn
 
-// User mentions (SR-5.5): the render step core runs for a message that
+// User mentions: the render step core runs for a message that
 // is new to recall or whose raw text changed (ingest.MessageRenderer).
 //
 // Slack writes a user mention in a message's text as `<@ID>` or
@@ -20,8 +20,8 @@ package slackconn
 // mapped (ingest.Message.MentionIDs), whether or not they render, so
 // core records each mentioned poster on the item. Edits are decided on
 // the raw text's hash, so a mentioned user's rename never re-renders a
-// stored message: only a source edit does, seen by a later rescan
-// (SR-5.4), which also retries a mention left raw.
+// stored message: only a source edit does, seen by a later rescan,
+// which also retries a mention left raw.
 
 import (
 	"context"

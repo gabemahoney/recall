@@ -3,7 +3,7 @@
 package testkit
 
 // Tests: the production-port rule outside the release and integration
-// tiers (b.gbr, b.mzt, b.u7o), for CheckSidecarEnv, for
+// tiers, for CheckSidecarEnv, for
 // checkSupervisedSidecarEnv (the endpoints a supervisor config gives
 // serve) and for the supervisor launchers that run it. Its twin,
 // sidecar_tier_exempt_test.go, pins those tiers' exemption; the cases

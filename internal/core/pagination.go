@@ -1,8 +1,8 @@
 package core
 
-// Pagination types and service constants for E5 (SR-5.4). One page of
+// Pagination types and service constants. One page of
 // query results is emitted by the core; the cursor is the ONLY piece of
-// state carried between pages (SR-5.4: stateless server, self-contained
+// state carried between pages (stateless server, self-contained
 // cursor). The CLI (and any future surface) is parse/call/render only —
 // pagination arithmetic never leaves this package.
 //
@@ -18,7 +18,7 @@ package core
 //
 //   - Ranked modes (lexical, semantic, hybrid): score DESC with a
 //     smallest-constituent-item-ID ASC tiebreak (matches the existing
-//     pipeline's per-mode ordering; E2/E3/E4 pin this).
+//     pipeline's per-mode ordering, pinned by tests).
 //   - Browse: timestamp DESC with a smallest-constituent-item-ID DESC
 //     tiebreak (matches the existing pinned browse order —
 //     `ORDER BY timestamp DESC, id DESC` at internal/core/query.go).
@@ -34,7 +34,7 @@ package core
 // encoder omits the field, a new decoder reads its zero value, so tokens
 // minted before the field existed decode and page unchanged, and a token
 // that does not use the field is byte-identical to one minted before it.
-// E6's NormalizedQuery.HalfLifeDays, CursorPayload.RequestID, Epic 17's
+// NormalizedQuery.HalfLifeDays, CursorPayload.RequestID,
 // FilterSpec.Poster and NormalizedQuery.MatchedPosters are such fields.
 // The version byte is bumped only for a wire-incompatible change (a
 // rename, a type change, a removed field, a changed meaning). No field is
@@ -46,7 +46,7 @@ import (
 	"github.com/gabemahoney/recall/internal/coretype"
 )
 
-// DefaultMaxTotal is the SR-5.4 service constant capping the total
+// DefaultMaxTotal is the service constant capping the total
 // results a single cursor chain will deliver. Documented on every
 // surface (CLI --max-total help, future JSON surface schema): the
 // default is 100 and the value is a hard ceiling — quota exhaustion
@@ -75,8 +75,8 @@ type PageRequest struct {
 	Text      string
 	Mode      coretype.RetrievalMode
 
-	// MaxTotal is the cumulative delivery cap for this cursor chain
-	// (SR-5.4). Zero means "apply DefaultMaxTotal"; negative is
+	// MaxTotal is the cumulative delivery cap for this cursor chain. Zero means "apply
+	// DefaultMaxTotal"; negative is
 	// rejected at the surface. The value is captured in the outgoing
 	// cursor's normalized query so a mid-chain change is observable.
 	MaxTotal int
@@ -86,8 +86,8 @@ type PageRequest struct {
 	// decode + validation; the CLI only surfaces the typed error.
 	Cursor string
 
-	// HalfLifeDays > 0 arms the SR-5.3 recency-bias decay stage; <= 0
-	// is the disabled sentinel (E6). Surface validation (rejecting
+	// HalfLifeDays > 0 arms the recency-bias decay stage; <= 0
+	// is the disabled sentinel. Surface validation (rejecting
 	// zero / negative / non-finite / non-numeric input naming the flag)
 	// is the CLI's job — see cmd/recall/query.go — so QueryPage trusts
 	// the value it receives here as already-finite and non-negative.
@@ -96,7 +96,7 @@ type PageRequest struct {
 	// query captured.
 	HalfLifeDays float64
 
-	// Intent is the SR-5.1 fresh-query diagnostic parameter: the
+	// Intent is the fresh-query diagnostic parameter: the
 	// natural-language question behind the query, recorded ONLY in
 	// query_log.intent. It is whitespace-trimmed at the core (empty
 	// after trim ⇒ SQL NULL) and has NO effect on validation, ranking,
@@ -105,10 +105,10 @@ type PageRequest struct {
 	// the cursor v1 wire shape is unchanged: continuations update the
 	// originating row where the fresh query's intent already lives.
 	// Only the two FRESH-row writes (the executed-query row and the
-	// SR-3.2 refused fresh-query row) consume it.
+	// refused fresh-query row) consume it.
 	Intent string
 
-	// Caller is the caller's declaration (SR-11.1; see caller.go): the
+	// Caller is the caller's declaration (see caller.go): the
 	// CLI's --principal / --principal-env, or MCP's X-Recall-Principal
 	// header read on this request. It is an input to the access gate
 	// only: it is never part of the normalized query, the cursor or any
@@ -122,7 +122,7 @@ type PageRequest struct {
 // last envelope's ordering scalar (score for ranked modes, unix-nanos
 // for browse); ItemID is the smallest constituent item ID on that
 // envelope (matches the existing pipeline's tiebreak). Together they
-// name a unique point in the deterministic total order (SR-5.4).
+// name a unique point in the deterministic total order.
 //
 // Browse rows carry a real timestamp on the envelope, so we store the
 // timestamp separately (Timestamp) rather than shoving it into
@@ -136,8 +136,8 @@ type KeysetPosition struct {
 	// Zero for ranked pages — ranked resume compares on SortKey.
 	Timestamp time.Time
 	// ItemID is the smallest constituent item ID on the last delivered
-	// envelope. Item-shaped envelopes (E1-E4) have exactly one
-	// constituent, so this is that item's ID. E7 chunk envelopes carry
+	// envelope. Item-shaped envelopes have exactly one
+	// constituent, so this is that item's ID. Chunk envelopes carry
 	// multiple constituents and the smallest ID wins as tiebreak.
 	ItemID int64
 }
@@ -146,19 +146,19 @@ type KeysetPosition struct {
 // pages. Fields:
 //
 //   - Query: the normalized query blob (mode, text, filters, k,
-//     max_total, E6's half-life and, with a poster filter, the frozen
+//     max_total, half-life and, with a poster filter, the frozen
 //     matched-poster list). It grows by additive omitempty fields under
 //     the unchanged version byte (see "Forward compatibility" above).
 //   - ReferenceTime: frozen when page 1 is served, round-tripped
-//     verbatim in every subsequent cursor. E6 consumes it; E5 only
-//     preserves it.
+//     verbatim in every subsequent cursor. Recency decay consumes it;
+//     the pagination codec preserves it.
 //   - Position: the keyset anchor for resuming after the last
 //     delivered envelope.
 //   - Delivered: running count of envelopes delivered across all
 //     previous pages of THIS cursor chain. Used to compute the
 //     remaining max_total quota.
-//   - RequestID: the SR-2.1 request-id minted when the chain's fresh
-//     query ran (SR-2.2). Round-tripped verbatim so every continuation
+//   - RequestID: the request-id minted when the chain's fresh
+//     query ran. Round-tripped verbatim so every continuation
 //     echoes the originating id. omitempty tagged: this is an ADDITIVE
 //     v1 extension (cursor.go's version-byte rule) — pre-feature cursors
 //     omit it and decode to the empty string with no version bump.
@@ -185,15 +185,15 @@ type NormalizedQuery struct {
 	Filter   FilterSpec
 	K        int
 	MaxTotal int
-	// HalfLifeDays is the SR-5.3 decay parameter frozen at page 1 (E6).
+	// HalfLifeDays is the decay parameter frozen at page 1.
 	// The zero value is the disabled sentinel — omitempty keeps the
-	// cursor wire compact for pre-E6-style queries so a caller that
+	// cursor wire compact for queries without recency decay so a caller that
 	// never passes --half-life-days sees no bloat on the token. Every
 	// page in a chain reads this field from the cursor VERBATIM so
 	// resumption decays against the same half-life the fresh query
 	// captured.
 	HalfLifeDays float64 `json:",omitempty"`
-	// MatchedPosters is the poster filter's resolved poster set (SR-9.1),
+	// MatchedPosters is the poster filter's resolved poster set,
 	// the complete matched-poster list, frozen when the fresh query
 	// resolved Filter.Poster (ResolvePosterFilter). Every page of the
 	// chain filters by it and reports it verbatim as matched_posters; it
@@ -211,7 +211,7 @@ type NormalizedQuery struct {
 // available under the current cursor chain. NextCursor is a POINTER so
 // the final page can serialize with the cursor field ENTIRELY ABSENT
 // (encoding/json + omitempty on a nil pointer omits the key).
-// TotalMatching is the browse-only magnitude hint (b.b81). On a browse
+// TotalMatching is the browse-only magnitude hint. On a browse
 // response it is the COUNT of items matching the filter's first-class
 // predicates (and, when pair predicates are present, the pair filter),
 // independent of k/max_total — so a caller reading "showing newest 30 of
@@ -222,15 +222,15 @@ type NormalizedQuery struct {
 // entire filtered population). nil == "not a browse response". A browse
 // response over an empty population carries a non-nil *0.
 //
-// RequestID is the SR-2.1 request-id echoed on every page of a chain
-// (SR-2.2), the SINGLE serialization source for all surfaces. It
+// RequestID is the request-id echoed on every page of a chain, the SINGLE
+// serialization source for all surfaces. It
 // is a POINTER with omitempty following the SAME absent-not-empty pin
 // as NextCursor/TotalMatching: nil (key ENTIRELY ABSENT in JSON) when
 // the chain has no id — the pre-feature-cursor continuation case —
 // non-nil holding the id otherwise. The final page still carries it;
 // absence signals "no id", never "final page".
 //
-// MoreBeyondBudget is the b.rgh truthful truncation signal. It is TRUE
+// MoreBeyondBudget is the truthful truncation signal. It is TRUE
 // exactly when this page is the last page of the chain (HasMore=false,
 // no cursor) BECAUSE the delivery quota (max_total) was exhausted while
 // the store still had matching candidates — i.e. "delivered N, there
@@ -240,12 +240,11 @@ type NormalizedQuery struct {
 // "you hit your delivery budget and there is more". It is a plain bool
 // (NOT omitempty): the field is present on EVERY page as `false` until
 // the budget-exhausted terminal page flips it true, so a caller never
-// has to infer completion from an absent key. Raising --max-total (or,
-// per b.h7s, a larger page budget) on a fresh chain retrieves the rest.
-// The exact remaining/total count on ranked modes is deferred to b.wxp;
-// this field is the boolean half only.
+// has to infer completion from an absent key. Raising --max-total on
+// a fresh chain retrieves the rest. Ranked modes do not report an exact
+// remaining/total count; this field reports only whether more remain.
 //
-// MatchedPosters is the SR-9.1 poster filter's resolved poster set, in
+// MatchedPosters is the poster filter's resolved poster set, in
 // poster ID order: present on every page of a chain whose fresh query
 // used the filter, identical on each (taken from the cursor-frozen
 // NormalizedQuery.MatchedPosters), and `[]` (never null) when nothing

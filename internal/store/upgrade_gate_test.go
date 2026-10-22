@@ -1,6 +1,6 @@
 package store_test
 
-// The upgrade gate on the store's ordinary vector writes (b.i64).
+// The upgrade gate on the store's ordinary vector writes.
 // WriteEmbedding and WriteChunk read the upgrade_state row in their own
 // transaction and, while it marks a model upgrade in progress, refuse
 // with ErrUpgradeInProgress and write nothing: no vector, and for a
@@ -59,7 +59,7 @@ func TestVectorWrites_UpgradeGate(t *testing.T) {
 		{"upgrade in progress", func(t *testing.T, db *sql.DB) {
 			testkit.SeedUpgradeStateFor(t, db, gateNewModel, 0, 2)
 		}, true},
-		{"upgrade in progress, pre-b.uei table", func(t *testing.T, db *sql.DB) {
+		{"upgrade in progress, pre-target-model table", func(t *testing.T, db *sql.DB) {
 			testkit.SeedLegacyUpgradeState(t, db, 0, 2)
 		}, true},
 		{"upgrade ended, row cleared", func(t *testing.T, db *sql.DB) {

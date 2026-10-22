@@ -1,14 +1,13 @@
 package testkit
 
-// Chunk-worker drain step for the acceptance harness (E7).
+// Chunk-worker drain step for the acceptance harness.
 //
 // The seed corpus enqueues one pending_chunk row per ingested new_item.
 // The chunker worker rewrites those rows into `chunks` table entries
 // that internal/core's chunkify fold then reads via
 // store.ReadChunkifySnapshot. Until the drain runs, the chunks table is
 // empty and every query behaves as if no item belonged to any chunk —
-// silently defeating the chunk-envelope contract this Epic exists to
-// prove.
+// silently defeating the chunk-envelope contract this harness verifies.
 //
 // Load's existing Drain option targets pending_embed only. This helper
 // runs a second drain pass over pending_chunk on a Handle that Load
@@ -42,7 +41,7 @@ func DrainChunkQueue(tb testing.TB, h *Handle) {
 			"Load with Options.Embedder set (the chunker embeds each derived chunk_text)")
 	}
 	// A Handle loaded with Options.Chunker exposes a Resolver here;
-	// callers who leave Chunker unset get the exact pre-E8 behaviour
+	// callers who leave Chunker unset get the exact pre-behaviour
 	// (nil Resolver → unresolved boundaries drop-split), preserving
 	// every existing chunker test's expectations.
 	cw, err := worker.NewChunkWorker(worker.ChunkOptions{

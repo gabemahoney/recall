@@ -1,6 +1,6 @@
 package slackconn
 
-// Posters and the directory of current names (SR-5.5, SR-7.2). See the
+// Posters and the directory of current names. See the
 // package comment's "Posters, attribution and mentions" section for the
 // rules; this file holds the lookups, the directory and Posters.
 //
@@ -51,8 +51,7 @@ type UserInfo struct {
 }
 
 // BotFlag is the user's bot flag: true or false as is_bot says, unknown
-// when the answer carries no is_bot. An unknown flag is never a bot
-// (SR-5.3).
+// when the answer carries no is_bot. An unknown flag is never a bot.
 func (u UserInfo) BotFlag() ingest.Flag {
 	if u.IsBot == nil {
 		return ingest.FlagUnknown
@@ -60,7 +59,7 @@ func (u UserInfo) BotFlag() ingest.Flag {
 	return ingest.FlagOf(*u.IsBot)
 }
 
-// CurrentName is the user's name by the precedence (SR-5.5): the
+// CurrentName is the user's name by the precedence: the
 // display name, then the real name (the profile's, else the top-level
 // one), then the username, skipping empty and whitespace-only values.
 // "" means unknown.
@@ -240,7 +239,7 @@ func (c *Connector) userName(ctx context.Context, id string) (string, error) {
 // reported with a made-up name or flag. A bot ID whose lookup fails
 // that way (bot_not_found included) is still reported with the bot
 // flag true, no name and gone unknown: the B prefix is Slack's own
-// type tag, so the bot flag is the source's (SR-1.2, SR-5.5), and an
+// type tag, so the bot flag is the source's, and an
 // empty name and unknown gone leave what recall stored as it was.
 // UnattributedAuthor is omitted without a lookup. DM selection's
 // lookups (dms.go) fill the directory too, but a report is made only for

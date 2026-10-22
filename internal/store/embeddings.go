@@ -1,20 +1,20 @@
 package store
 
-// Embedding write/read primitives (SR-1.4). This file owns:
+// Embedding write/read primitives. This file owns:
 //
 //   • WriteEmbedding — replace-not-duplicate upsert into the vec0
 //     table. Rejects any write whose model ID is not the DB's
 //     recorded active model ID; if no active ID is recorded, the
-//     write is refused rather than silently bootstrapping. Per E15
-//     t3.o7w.zn.3b.9m the active model ID is set ONLY by startup's
+//     write is refused rather than silently bootstrapping.
+//     The active model ID is set ONLY by startup's
 //     first-run initialization and the upgrade flip; no worker or
 //     write path may set it implicitly. While a model upgrade is in
-//     progress every write is refused (ErrUpgradeInProgress, b.i64).
+//     progress every write is refused (ErrUpgradeInProgress).
 //     A vector is written only while its entry still holds the text
-//     it was embedded from (b.ug1); otherwise the write is skipped.
+//     it was embedded from; otherwise the write is skipped.
 //
 //   • DeleteEmbedding / HasEmbedding — pure vec0 operations. They do
-//     NOT touch canonical rows (SR-1.2 separation): an embedding is
+//     NOT touch canonical rows (separation): an embedding is
 //     data ABOUT an item, never state OF it.
 //
 //   • Get/SetActiveModelID — the singleton service_metadata row that
@@ -23,7 +23,7 @@ package store
 //   • KNNSearch — the SINGLE construction site for message vec0 KNN SQL
 //     (grep-audit target). Structural, not conventional, active-model
 //     enforcement: the query builder ALWAYS adds `model_id = <active>`
-//     and ALWAYS applies a kind constraint (the ticket's requirement).
+//     and ALWAYS applies a kind constraint (required for every KNN read).
 //     Message scoring paths route through here; Topic KNN is constructed
 //     separately in topic_knn.go, under its owner and Topic model partitions.
 
@@ -41,17 +41,17 @@ import (
 	"github.com/gabemahoney/recall/internal/availability"
 )
 
-// EmbeddingDim is the vector length that recall's SR-4.1 embedding
+// EmbeddingDim is the vector length that recall's embedding
 // model produces. The 002_embeddings migration hardcodes the same
 // number in its `embedding float[1024]` column declaration; keep in
 // lockstep — a mismatch would surface as vec0 "wrong dimension" at
-// first write. A future model with a different dimension is an E15
+// first write. A future model with a different dimension is a
 // startup refusal, not a runtime rebuild.
 const EmbeddingDim = 1024
 
 // EmbeddingKind discriminates the two things that get embedded: raw
-// items today (E3) and chunk aggregates when E7 lands. The vec0
-// schema carries the column now so chunks slot in without a rebuild.
+// items and chunk aggregates. The vec0 schema carries the kind column
+// so both families coexist without a rebuild.
 type EmbeddingKind string
 
 const (
@@ -65,7 +65,7 @@ const (
 const activeModelKey = "active_embedding_model_id"
 
 // ErrModelInactive is returned by WriteEmbedding when its ModelID is
-// not the DB's recorded active model ID. Startup routing (E15) is
+// not the DB's recorded active model ID. Startup routing is
 // responsible for keeping the DB's active ID in sync with the operator-
 // declared config model; a worker whose probed embedder identity has
 // drifted from the DB's active ID hits this sentinel and its write is
@@ -75,14 +75,14 @@ var ErrModelInactive = errors.New("store: embedding model ID is not the active m
 
 // ErrActiveModelUnset is returned when a write or read is attempted
 // against a DB that has no active model ID recorded. Fresh DBs start
-// here; per E15 t3.o7w.zn.3b.kc startup's first-run initialization
-// (D6) writes the config's model as the initial active ID before any
+// here; startup's first-run initialization
+// writes the config's model as the initial active ID before any
 // worker runs, so an unset ID reaching this path is a startup-order
 // bug (workers running before startup routing).
 var ErrActiveModelUnset = errors.New("store: active embedding model ID is unset")
 
 // ErrUpgradeInProgress is returned by WriteEmbedding and WriteChunk while
-// the upgrade_state row marks a model upgrade in progress (b.i64). Until
+// the upgrade_state row marks a model upgrade in progress. Until
 // the flip the active model is the old one, and the flip's superseded
 // deletion removes every vector under it: an item's comes back only from
 // the re-embed, and a chunk created during the window lies past the
@@ -101,7 +101,7 @@ var ErrUpgradeInProgress = errors.New("store: a model upgrade is in progress; or
 // Text is the text Vector was embedded from: the item's text, or the
 // chunk's stored chunk_text, as read before the embed. It is required:
 // WriteEmbedding writes the row only while the entry still holds
-// exactly this text, and skips it otherwise (b.ug1).
+// exactly this text, and skips it otherwise.
 type Embedding struct {
 	ID      int64
 	Kind    EmbeddingKind
@@ -113,7 +113,7 @@ type Embedding struct {
 }
 
 // entryTextQuery reads, per kind, the text an entry's vector is
-// embedded from: an item's text, a chunk's stored chunk_text (D3). They
+// embedded from: an item's text, a chunk's stored chunk_text. They
 // are the columns the embed worker, the chunk worker and
 // internal/upgrade's enumerator and coverage check read the text from.
 var entryTextQuery = map[EmbeddingKind]string{
@@ -123,8 +123,8 @@ var entryTextQuery = map[EmbeddingKind]string{
 
 // entryHoldsText reports whether the entry (kind, id) still exists and
 // holds exactly text, read inside tx, the vector write's own
-// transaction: the write-time check of WriteEmbedding (b.ug1) and
-// WriteUpgradeEmbeddings (b.kvg). An entry deleted since its text was
+// transaction: the write-time check of WriteEmbedding and
+// WriteUpgradeEmbeddings. An entry deleted since its text was
 // read has no row; one edited since holds another text. Either way the
 // caller skips its vector. Store transactions begin IMMEDIATE, so the
 // check and the write that follows it are serialized against
@@ -170,7 +170,7 @@ func (s *Store) GetActiveModelID(ctx context.Context) (string, bool, error) {
 
 // SetActiveModelID records id as the active embedding model ID. An
 // empty id clears the record. The store never sets this row
-// implicitly during a WriteEmbedding; per E15 t3.o7w.zn.3b.9m the
+// implicitly during a WriteEmbedding; the
 // only production caller is startup routing's first-run
 // initialization (startup.DecideStartup), so the lifecycle decision
 // stays grep-visible. The upgrade flip (upgrade.Flip) does not call
@@ -200,12 +200,12 @@ func (s *Store) SetActiveModelID(ctx context.Context, id string) error {
 // skipped the write because the entry no longer holds the text the
 // vector was embedded from (see below). Idempotent on the vec0
 // primary key: a rewrite REPLACES rather than duplicating. Rejects
-// any ModelID that is not the current active model ID (SR-1.4);
+// any ModelID that is not the current active model ID;
 // startup routing keeps the DB's active ID authoritative. Refuses
 // every write while a model upgrade is in progress
 // (ErrUpgradeInProgress).
 //
-// SR-1.2 separation is preserved: no row in items/chunks/annotations
+// Separation is preserved: no row in items/chunks/annotations
 // is written here, and the entry's row is read only for the text
 // check below. An embedding is data ABOUT an item, not state OF it.
 //
@@ -216,7 +216,7 @@ func (s *Store) SetActiveModelID(ctx context.Context, id string) error {
 // message re-parented to a new thread by an edit) — a plain UPDATE
 // would have failed the partition-key rewrite.
 //
-// # Only current entries are written (b.ug1)
+// # Only current entries are written
 //
 // The embed worker reads an item's text, embeds it, and only then
 // calls this, so an edit (PropagateEdit) or a delete (PropagateDelete)
@@ -260,14 +260,14 @@ func (s *Store) WriteEmbedding(ctx context.Context, e Embedding) (skipped bool, 
 	if err != nil {
 		return false, fmt.Errorf("store.WriteEmbedding: serialize vector: %w", err)
 	}
-	// row_key now embeds model_id (E15 upgrade coexistence) — the
+	// row_key now embeds model_id (upgrade coexistence) — the
 	// DELETE + INSERT below therefore only touches THIS entry's row
 	// under THIS model. An old-model row for the same (kind, id) — if
 	// one exists during an in-progress upgrade — lives at a different
 	// row_key and is left untouched by this write.
 	rowKey := embeddingRowKey(e.Kind, e.ID, e.ModelID)
 
-	// SR-1.4 write-side atomicity: the active-model ID read must
+	// Write-side atomicity: the active-model ID read must
 	// share the write's transaction so a concurrent SetActiveModelID
 	// cannot slip between guard and insert. The store DSN opens
 	// writers with `_txlock=immediate`, so BeginTx acquires the
@@ -329,7 +329,7 @@ func (s *Store) WriteEmbedding(ctx context.Context, e Embedding) (skipped bool, 
 
 // refuseDuringUpgrade returns ErrUpgradeInProgress while the
 // upgrade_state row marks an upgrade in progress, read inside tx, the
-// write's own transaction (b.i64). The upgrade's entry writes the row
+// write's own transaction. The upgrade's entry writes the row
 // under the same write lock, so a write either commits before it, inside
 // the snapshot the entry takes once the row is up, or sees it and is
 // refused. op names the caller in a read error.
@@ -346,13 +346,13 @@ func refuseDuringUpgrade(ctx context.Context, tx *sql.Tx, op string) error {
 
 // DeleteEmbedding removes EVERY embedding row for (kind, id),
 // regardless of the model_id the row was written under. A missing row
-// is not an error: E11's delete-propagation queue calls this
+// is not an error: the delete-propagation queue calls this
 // speculatively and prefers an idempotent no-op over a ErrNotFound
-// branch. Only the vec0 table is touched (SR-1.2).
+// branch. Only the vec0 table is touched.
 //
 // # Why "every model"
 //
-// After the E15 row_key refactor (kind:id:model_id), an entry can have
+// After the row_key refactor (kind:id:model_id), an entry can have
 // coexisting rows under multiple model_ids during an upgrade window.
 // A forget/edit that would leave one model's vector behind is a
 // correctness bug: the deleted item must be provably absent from
@@ -430,7 +430,7 @@ type sqlExecutor interface {
 
 // HasEmbedding reports whether an embedding row exists for (kind,
 // id). It intentionally does NOT constrain on the active model ID —
-// E11's propagation flow uses this to detect stale rows written
+// The propagation flow uses this to detect stale rows written
 // under a since-deactivated model. Read paths that need the
 // active-model guarantee use KNNSearch (which enforces it
 // structurally).
@@ -438,10 +438,10 @@ func (s *Store) HasEmbedding(ctx context.Context, kind EmbeddingKind, id int64) 
 	if kind != EmbeddingKindItem && kind != EmbeddingKindChunk {
 		return false, fmt.Errorf("store.HasEmbedding: invalid kind %q", kind)
 	}
-	// After the E15 row_key refactor (kind:id:model_id), any-model
+	// After the row_key refactor (kind:id:model_id), any-model
 	// presence needs an enumerate-and-prefix-match rather than an
 	// exact row_key lookup — model_id is unknown at this call site
-	// by design (E11 uses HasEmbedding to detect stale-model rows
+	// by design (propagation uses HasEmbedding to detect stale-model rows
 	// before an active-model write path). We scan the kind partition
 	// and short-circuit at the first prefix hit.
 	prefix := embeddingRowKeyPrefix(kind, id)
@@ -475,7 +475,7 @@ const vec0MaxK = 4096
 
 // KNNHit is one result of a vec0 KNN. Distance is vec0's L2 output —
 // lower-is-better. Score normalisation (higher-is-better, fusion
-// with lexical) is downstream in E4 RRF; this layer emits the raw
+// with lexical) is downstream in RRF; this layer emits the raw
 // distance so no signal is lost.
 type KNNHit struct {
 	Kind     EmbeddingKind
@@ -487,7 +487,7 @@ type KNNHit struct {
 //
 //   - Vector is the query embedding (must be EmbeddingDim floats).
 //   - Kind picks the row family. It is REQUIRED — an empty value is
-//     rejected. That enforces the ticket contract that the single
+//     rejected. That enforces the contract that the single
 //     KNN SQL always applies a kind constraint, and it stops a
 //     caller from accidentally scoring item and chunk vectors in
 //     the same result set (their distances live in different spaces
@@ -495,7 +495,7 @@ type KNNHit struct {
 //   - Source / Scope are optional partition-key filters. They are
 //     added when non-empty. Leave them empty to search across a
 //     partition axis.
-//   - CandidateIDs is the SR-5.2 filter-first pushdown: when non-empty
+//   - CandidateIDs is the filter-first pushdown: when non-empty
 //     the KNN is constrained to row_key IN (candidate row-keys), so
 //     the vec0 result set is the top-K of the caller-supplied
 //     population rather than the top-K of the world post-filtered.
@@ -507,7 +507,7 @@ type KNNHit struct {
 //     KNN statement, so the result is the top-K of the embedded
 //     candidates, and an all-unembedded set yields no hits and no
 //     error. A nil or empty slice is an empty population: KNNSearch
-//     returns no hits without touching vec0 (SR-12.4: an empty
+//     returns no hits without touching vec0 (an empty
 //     candidate set never means an unconstrained search). A nil and an
 //     empty slice behave the same, because a filtered population that
 //     collects zero IDs may yield either.
@@ -530,7 +530,7 @@ type KNNQuery struct {
 }
 
 // KNNSearch is the SINGLE construction site for message vec0 KNN SQL.
-// The SR-1.4 grep audit for "embedding MATCH" permits this file and
+// The grep audit for "embedding MATCH" permits this file and
 // topic_knn.go only. Message retrieval paths route here; Topic retrieval
 // uses its own owner and current-model partitions in topic_knn.go.
 //
@@ -539,18 +539,17 @@ type KNNQuery struct {
 //   - `embedding MATCH ?` — the vec0 KNN primitive
 //   - `k = ?`             — vec0 result cap, never above vec0MaxK
 //     (see Paging below)
-//   - `model_id = ?`      — the DB's active model ID (SR-1.4:
-//     structural, not conventional)
+//   - `model_id = ?`      — the DB's active model ID (structural, not conventional)
 //   - `kind = ?`          — required; item vs chunk
 //   - `source = ?`        — optional partition filter
 //   - `scope = ?`         — optional partition filter
 //   - `row_key IN (SELECT value FROM json_each(?) WHERE value IN
-//     (SELECT id FROM embeddings_rowids))` — SR-5.2 filter-first
+//     (SELECT id FROM embeddings_rowids))` — filter-first
 //     pushdown, which vec0 applies before the top-k; added when
 //     q.CandidateIDs is non-empty. The IN-set is composed of row keys
 //     built from q.Kind + q.CandidateIDs (see embeddingRowKey) and
 //     bound as one JSON array, so the vec0 layer never sees raw item
-//     IDs — the encoding stays inside this file per SR-1.4. Keys with
+//     IDs — the encoding stays inside this file. Keys with
 //     no vec0 row are dropped from the set in the same statement (see
 //     the comment at the predicate for why, and for the vec0 shadow-
 //     table dependency this introduces).
@@ -565,7 +564,7 @@ type KNNQuery struct {
 // q.Unconstrained, with no candidates, issues the KNN without the IN
 // predicate.
 //
-// # Paging (b.e4t)
+// # Paging
 //
 // vec0 refuses a k above vec0MaxK, but K has no upper bound of its own:
 // QueryPage asks each leg for at least max_total+1 hits (saturating at
@@ -608,7 +607,7 @@ func (s *Store) KNNSearch(ctx context.Context, q KNNQuery) ([]KNNHit, error) {
 		return nil, fmt.Errorf("store.KNNSearch: Unconstrained and CandidateIDs are mutually exclusive")
 	}
 	// An empty candidate set is an empty population, never "no
-	// constraint" (SR-12.4): no hits, and nothing is read.
+	// constraint": no hits, and nothing is read.
 	if !q.Unconstrained && len(q.CandidateIDs) == 0 {
 		return []KNNHit{}, nil
 	}
@@ -660,7 +659,7 @@ func (s *Store) KNNSearch(ctx context.Context, q KNNQuery) ([]KNNHit, error) {
 	}
 	keysArg := -1
 	if len(q.CandidateIDs) > 0 {
-		// SR-5.2 pushdown: constrain vec0 to the caller-supplied
+		// Filter pushdown: constrain vec0 to the caller-supplied
 		// candidate row-key set. Building the keys inside the single
 		// KNN constructor keeps the row_key encoding (see
 		// embeddingRowKey) grep-audited to this file; core never
@@ -693,7 +692,7 @@ func (s *Store) KNNSearch(ctx context.Context, q KNNQuery) ([]KNNHit, error) {
 		// looks keys up in, so it cannot disagree with vec0 about which
 		// keys exist. Recall keeps no bookkeeping of its own that could
 		// stand in: pending_work is a queue, not a record of live vec0
-		// rows, and SR-9 keeps the query path off it. The filter runs in
+		// rows, and query isolation keeps the query path off it. The filter runs in
 		// the same statement as the KNN, so it sees the same snapshot as
 		// vec0's own lookup and a concurrent DeleteEmbedding cannot slip
 		// between them.
@@ -784,7 +783,7 @@ func (s *Store) KNNSearch(ctx context.Context, q KNNQuery) ([]KNNHit, error) {
 func candidateKeysJSON(kind EmbeddingKind, ids []int64, modelID string) (string, error) {
 	keys := make([]string, len(ids))
 	for i, id := range ids {
-		// row_key encodes model_id (E15 coexistence). KNNSearch builds
+		// row_key encodes model_id (coexistence). KNNSearch builds
 		// the candidate keys under the currently-active model — its
 		// model_id filter already scopes to `active`, so old-model
 		// rows can never leak in regardless of the caller's
@@ -831,12 +830,12 @@ func appendKNNRows(ctx context.Context, db queryer, query string, args []any, hi
 // vec0 primary key. vec0 permits exactly one primary-key column, so a
 // natural (kind, id, model_id) composite must be flattened.
 //
-// # Why model_id is in the key (E15 upgrade coexistence)
+// # Why model_id is in the key (upgrade coexistence)
 //
-// The E15 model-upgrade acceptance (t3.o7w.zn.r4.je) asserts that
+// The model-upgrade acceptance asserts that
 // during an upgrade, old-model and new-model vector rows for the same
 // canonical (kind, id) entry COEXIST until the deferred deletion pass
-// runs — SR-1.4's KNN model-ID filter (see KNNSearch) keeps the
+// runs — the KNN model-ID filter (see KNNSearch) keeps the
 // old-model rows unreachable, so the mixed state is safe. The row_key
 // primary key is what makes coexistence possible: two different
 // model_ids produce two different row_keys and neither displaces the

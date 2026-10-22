@@ -29,9 +29,9 @@ recall's checklist for reviewing test changes. Writing conventions live in
       [test-writing-guide.md](test-writing-guide.md#where-tests-live).
 - [ ] **Uses testkit.** Shared harnesses/fixtures/factories instead of
       copy-pasted setup; new reusable setup was promoted into `testkit/`.
-- [ ] **No corpus literals (SR-10.1).** Scope: the testkit acceptance
+- [ ] **No corpus literals.** Scope: the testkit acceptance
       corpus. Corpus references go through testkit named constants.
-- [ ] **Core reads pass `testkit.OpenVisibility` (SR-18.2).** In-process
+- [ ] **Core reads pass `testkit.OpenVisibility`.** In-process
       calls to `core.Query`, `core.QueryPage`, `core.QueryPageStateDir`,
       `core.Annotate` or `core.AnnotateStateDir` with the open decision pass
       `testkit.OpenVisibility`, not an ad hoc `core.OpenVisibility()`.
@@ -39,14 +39,14 @@ recall's checklist for reviewing test changes. Writing conventions live in
       `core.RestrictedVisibility`, from testkit constants or the test's
       own seeded fixture; the zero `core.Visibility{}` appears only in
       missing-decision tests.
-- [ ] **New read paths join the visibility matrix (SR-18.6).** A change
+- [ ] **New read paths join the visibility matrix.** A change
       that adds a message read path or an annotate reference form adds
       its rows to `test/acceptance/visibility_matrix_test.go`, on both
       surfaces, for every caller state of the caller roster, through
       the testkit matrix harness
       (`testkit/visibility_matrix_harness.go`) and its runners; see
       [test-writing-guide.md](test-writing-guide.md).
-- [ ] **Secrets generated, never shown (SR-15.1, SR-15.2).** Every
+- [ ] **Secrets generated, never shown.** Every
       secret comes from a testkit generator at run time (no constant or
       literal), is never printed or put in a failure message, reaches
       the CLI only through `--principal-env` (`testkit.CallerEnv`), and
@@ -54,9 +54,9 @@ recall's checklist for reviewing test changes. Writing conventions live in
       `testkit.WriteSecretsFile`, never one built by hand; process
       launchers keep the `XDG_CONFIG_HOME` and `RECALL_SECRETS_FILE`
       pins.
-- [ ] **Expected corpus IDs derived, not pinned (SR-13).** Scope:
-      eval-corpus fixtures under `test/eval/`, where the named-constant
-      rule of SR-10.1 does not apply. Expected result item IDs are resolved
+- [ ] **Expected corpus IDs derived, not pinned.** Scope:
+      eval-corpus fixtures under `test/eval/`, where the corpus named-constant
+      rule does not apply. Expected result item IDs are resolved
       from the loaded fixture by a stable human-readable key at setup, not
       hardcoded as raw external IDs (even via constants); the resolver
       fails loudly on zero/multiple matches.
@@ -325,8 +325,8 @@ recall's checklist for reviewing test changes. Writing conventions live in
       strict; freshness tests record write-lock hold without asserting a
       per-transaction bound. Real-backend evidence
       requires an authorized release run: compilation/vetting alone proves no
-      freshness or ranking result. Measurements belong only in the ticket.
-      SR-16.1 timing uses the shared full-workload performance dataset and
+      freshness or ranking result. Measurements belong only in the external run record.
+      Operation timing uses the shared full-workload performance dataset and
       constants, restores full live state while cleanup is held, and restores
       every destructive sample outside timing. All six mutation classes require
       exact independent before/after keys, values and usage outside the timed
@@ -335,7 +335,7 @@ recall's checklist for reviewing test changes. Writing conventions live in
       after joined shutdown; assert per-operation p95 holds, give reads no
       hold samples, and log the absolute transaction ceiling only. Follow the
       [performance dataset conventions](test-writing-guide.md#topics).
-      SR-16.2 uses the shared full-scale write-lock fixtures and independent
+      Write-lock timing uses the shared full-scale write-lock fixtures and independent
       probe, asserts layout and work premises, and joins all work before full
       record checks. Check the release hold ceiling separately from the
       probe's whole-call wait upper bound, which has no ceiling. Require
@@ -440,6 +440,6 @@ recall's checklist for reviewing test changes. Writing conventions live in
   it is asserted byte for byte through core's constants (never a retyped
   string), because both surfaces must return the same bytes and the parity
   checks compare them.
-- `t.Skip` without a linked bee/issue.
+- `t.Skip` without a linked issue.
 - Tests that pass with the code change reverted (test the fix, not the
   scaffolding).

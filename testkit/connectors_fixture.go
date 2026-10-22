@@ -1,6 +1,6 @@
 package testkit
 
-// The connectors.yaml fixture family (SR-18.2, SR-18.3): builders that
+// The connectors.yaml fixture family: builders that
 // render the file from constants (connectors_constants.go), so no test
 // file holds inline YAML. A ConnectorsFixture is written into a state
 // directory with Write, or handed to StartServe through
@@ -447,7 +447,7 @@ func ConnectorsInvalidRelativePath() ConnectorsFixture {
 }
 
 // ConnectorsInvalidMalformedName has an entry whose name breaks the
-// SR-1.1 rule.
+// rule.
 func ConnectorsInvalidMalformedName() ConnectorsFixture {
 	return connectorsInvalid("malformed-name", config.ConnectorsConfigMalformedName, connectorsEntryKey(0, connectorsKeyName), ConnectorsSpec{
 		Instances: []ConnectorsInstanceSpec{connectorsPlantedEntry(ConnectorsPlantMalformedName)},

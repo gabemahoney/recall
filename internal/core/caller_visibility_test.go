@@ -1,7 +1,6 @@
 package core_test
 
-// Scope: the read path x caller state table (SR-18.5; SR-11.2, SR-11.3,
-// SR-12.2, SR-12.3, SR-8.7): what each caller state sees on every core
+// Scope: the read path x caller state table: what each caller state sees on every core
 // message read path, annotate and both membership reads, through the caller gate's own decision
 // (core.GatedVisibility, the one every surface passes), over the JSONL
 // main fixture with every admin-only population (testkit
@@ -35,7 +34,7 @@ package core_test
 //     The never-snapshotted conversation, the unscoped item and the
 //     legacy-tail and corpus-source items in a connector conversation's
 //     scope are admin-only for every state. Annotate is admin only
-//     (b.hat): outside open mode every caller state but admin, an
+//     outside open mode every caller state but admin, an
 //     accepted one included, gets *core.OperatorRefusalError ("admin
 //     caller required") on both annotate paths, ahead of the gate, and
 //     writes nothing; admin and every open-mode state annotate as
@@ -55,11 +54,11 @@ package core_test
 //     legacy-tail item. The bot's annotates get the admin-only refusal.
 //
 // Not here: restriction mechanics (KNN paging, max_total, counts, cursor
-// replay, empty-set primitives) are Epic 8's internal/core/visibility_test.go
+// replay, empty-set primitives) are internal/core/visibility_test.go
 // (read path x decision); the membership reads' content, paging and
 // validation under explicit decisions are membership_test.go's, and their
 // store-level empty-set restriction internal/store's
-// memberships_read_test.go; every SR-11.2 resolution sub-cause is
+// memberships_read_test.go; every resolution sub-cause is
 // access_precedence_test.go's; snapshot-state classification is
 // internal/store's fresh-membership tests; the real serve and CLI are
 // the end-to-end matrix's (test/acceptance/visibility_matrix_test.go).
@@ -284,7 +283,7 @@ type callerStateCV struct {
 	// sees exactly tokens.
 	refusal *core.AccessRefusalError
 	tokens  []string
-	// annotateRefused: an annotate gets the admin-only refusal (b.hat),
+	// annotateRefused: an annotate gets the admin-only refusal,
 	// whatever refusal or tokens say for the reads. Set for every caller
 	// state but admin outside open mode.
 	annotateRefused bool

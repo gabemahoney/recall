@@ -1,18 +1,17 @@
 package acceptance
 
-// Poster read parity between the CLI and MCP (SR-8.1, SR-18.5; Epic 11
-// AC 1, Epic 16 AC 1–4, Epic 14 AC 4): all five SR-8.1 operations,
+// Poster read parity between the CLI and MCP: all five operations,
 // `recall poster list|get|lookup|conversations` and `recall
 // conversation members`, and recall_poster_list|get|lookup|conversations
 // and recall_conversation_members, take the same parameters under the
-// SR-8.1 names, and return byte-identical results and the same error
+// names, and return byte-identical results and the same error
 // texts, apart from the per-surface conventions of the testkit poster
 // runners (testkit/posterrunner.go).
 //
 // Covered here, through one serve of the testkit poster-paging fixture
 // as a connector deployment (connectorServeEnv's fake sidecars):
 //
-//   - name pins: the SR-8.1 table, stated here, against the runners'
+//   - name pins: the table, stated here, against the runners'
 //     name table, each command's --help flags and positional, and each
 //     tool's schema properties and required list (lookup's included);
 //   - result parity: list with no filters, each filter, the combined
@@ -26,7 +25,7 @@ package acceptance
 //     alternating surfaces deliver each poster once, in ID order.
 //
 // Lookup (TestPosterSurfaceParity_Lookup) serves the name-lookup
-// fixture's twin set (testkit.NameLookupTwinSet): the Epic 16 demo
+// fixture's twin set (testkit.NameLookupTwinSet): the demo
 // queries (each logging both surfaces' JSON), fuzzy against exact mode,
 // the largest k and max_total, and a multi-token query; error parity for a missing or
 // empty-after-normalization name, the k and max_total bounds and a
@@ -42,16 +41,16 @@ package acceptance
 // expectations: populated pages and empty pages (an unknown poster, a
 // member of nothing, a nonexistent conversation, a conversation the bot
 // cannot see), the largest k and max_total (each logging both surfaces'
-// JSON, Epic 14 AC 4); multi-page chains resumed CLI to MCP and MCP to
+// JSON); multi-page chains resumed CLI to MCP and MCP to
 // CLI, chains alternating surfaces, and a chain cut by the budget, all
 // with the bot's declaration beside every --cursor; the pagination
 // bounds, malformed and missing positionals and a cursor carrying the
 // positional, k or max_total, named as offenders, rejected identically;
 // no page carries request_id and no read writes a query_log row. The
-// names subtest pins both operations' SR-8.1 names with the others.
+// names subtest pins both operations' names with the others.
 // TestPosterSurfaceParity_MembershipServedWhileQueriesAreNot serves the
 // same reads with the embedder and the chunker down and then with an
-// upgrade row seeded (SR-8.1's availability rule).
+// upgrade row seeded (the contract’s availability rule).
 //
 // Not covered here: the matcher's scores and ranking
 // (internal/namematch), the core's lookup semantics (internal/core),
@@ -141,13 +140,13 @@ func expectedPosterIDs(keep func(testkit.PosterPagingPoster) bool) []string {
 func posterFlagTrue(b *bool) bool  { return b != nil && *b }
 func posterFlagFalse(b *bool) bool { return b != nil && !*b }
 
-// posterSR81 is the SR-8.1 name table of the five poster operations,
+// posterOperationNames is the name table of the five poster operations,
 // stated independently of testkit: CLI command, tool, each parameter's
 // CLI spelling (flag, or positional usage) and MCP name, and the
 // schema's required parameters (lookup's name and the membership reads'
 // positionals are required only without a cursor, which a flat schema
 // cannot say, so none is).
-var posterSR81 = []struct {
+var posterOperationNames = []struct {
 	op       testkit.PosterOp
 	command  string
 	tool     string
@@ -202,10 +201,10 @@ func TestPosterSurfaceParity(t *testing.T) {
 	srv, _ := startPosterServe(t, env)
 
 	t.Run("names", func(t *testing.T) {
-		if len(posterSR81) != len(testkit.PosterOperations) {
-			t.Errorf("the SR-8.1 table has %d operations; the runners have %d", len(posterSR81), len(testkit.PosterOperations))
+		if len(posterOperationNames) != len(testkit.PosterOperations) {
+			t.Errorf("the table has %d operations; the runners have %d", len(posterOperationNames), len(testkit.PosterOperations))
 		}
-		for _, want := range posterSR81 {
+		for _, want := range posterOperationNames {
 			t.Run(want.command, func(t *testing.T) {
 				op, err := testkit.PosterOperationFor(want.op)
 				if err != nil {
@@ -310,7 +309,7 @@ func TestPosterSurfaceParity(t *testing.T) {
 					}
 				}
 				if tc.req.Bot != nil && *tc.req.Bot && tc.req.Source == nil {
-					// Epic 11 AC 1: recall poster list --bot.
+					// AC 1: recall poster list --bot.
 					t.Logf("recall poster list --bot --json:\n%s", results[testkit.StatusSurfaceCLI].Output)
 					t.Logf("recall_poster_list {bot: true}:\n%s", results[testkit.StatusSurfaceMCP].Output)
 				}
@@ -341,7 +340,7 @@ func TestPosterSurfaceParity(t *testing.T) {
 					}
 				}
 				if tc.id == testkit.ContractPosterID {
-					// Epic 11 AC 1: recall poster get <testkit.ContractPosterID> --json.
+					// AC 1: recall poster get <testkit.ContractPosterID> --json.
 					t.Logf("recall poster get %s --json:\n%s", tc.id, results[testkit.StatusSurfaceCLI].Output)
 					t.Logf("recall_poster_get {poster_id: %s}:\n%s", tc.id, results[testkit.StatusSurfaceMCP].Output)
 				}
@@ -547,7 +546,7 @@ func assertLookupKeys(t *testing.T, surface string, output []byte) {
 	}
 }
 
-// TestPosterSurfaceParity_Lookup is lookup's parity (Epic 16 AC 1–4)
+// TestPosterSurfaceParity_Lookup is lookup's parity
 // over the demo's twin set (testkit.NameLookupTwinSet),
 // plus an exact chain over the main set, whose one shared name is the
 // fixture's only exact match held by two posters. Each AC case logs the
@@ -629,8 +628,8 @@ func TestPosterSurfaceParity_Lookup(t *testing.T) {
 				}
 				if tc.ac != "" {
 					exact := tc.req.Exact != nil && *tc.req.Exact
-					t.Logf("Epic 16 %s: recall poster lookup %s --json (exact %v):\n%s", tc.ac, *tc.req.Name, exact, results[testkit.StatusSurfaceCLI].Output)
-					t.Logf("Epic 16 %s, AC 4: recall_poster_lookup {name %q, exact %v}:\n%s", tc.ac, *tc.req.Name, exact, results[testkit.StatusSurfaceMCP].Output)
+					t.Logf("%s: recall poster lookup %s --json (exact %v):\n%s", tc.ac, *tc.req.Name, exact, results[testkit.StatusSurfaceCLI].Output)
+					t.Logf("%s: recall_poster_lookup {name %q, exact %v}:\n%s", tc.ac, *tc.req.Name, exact, results[testkit.StatusSurfaceMCP].Output)
 				}
 			})
 		}
@@ -799,7 +798,7 @@ func membershipKeysFor(m testkit.MembershipSet, req testkit.PosterRequest, scope
 }
 
 // Page and entry keys of a membership page: nothing else, request_id
-// above all, may appear (SR-8.1, SR-8.7).
+// above all, may appear.
 var (
 	membershipFinalPageKeys    = []string{"has_more", "more_beyond_budget", "results"}
 	membershipConversationKeys = []string{"conversation", "current_name", "first_seen", "kind", "last_seen"}
@@ -835,7 +834,7 @@ func assertMembershipKeys(t *testing.T, surface string, op testkit.PosterOp, out
 }
 
 // TestPosterSurfaceParity_Membership is the membership reads' parity
-// (SR-8.1, SR-8.7, SR-8.8; Epic 14 AC 4) over the status fixture, as
+// over the status fixture, as
 // admin and as an accepted bot (see the file comment). Each subtest
 // bounds its reads with its own membershipStepCtx.
 func TestPosterSurfaceParity_Membership(t *testing.T) {
@@ -908,7 +907,7 @@ func TestPosterSurfaceParity_Membership(t *testing.T) {
 						}
 					}
 					if strings.HasSuffix(rd.name, ", populated") {
-						// Epic 14 AC 4: the parity paste.
+						// AC 4: the parity paste.
 						op, err := testkit.PosterOperationFor(rd.req.Op)
 						if err != nil {
 							t.Fatal(err)
@@ -1103,7 +1102,7 @@ func TestPosterSurfaceParity_Membership(t *testing.T) {
 
 // TestPosterSurfaceParity_MembershipServedWhileQueriesAreNot serves the
 // membership reads with the embedder and the chunker down, and then
-// with an upgrade row seeded too (SR-8.1: served whenever the database
+// with an upgrade row seeded too (served whenever the database
 // is readable), as admin and as an accepted bot: each read is accepted
 // and byte-identical across surfaces, with the expected entries, while
 // status reports the query and ingest paths not operational. Each

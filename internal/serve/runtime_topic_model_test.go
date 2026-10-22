@@ -1,7 +1,7 @@
 package serve_test
 
-// Scope: SR-11.1 and SR-8.4's post-routing model reconciliation before
-// cleanup, and Decision 19's failed-start teardown. OpenRuntime's lack of
+// Scope: post-routing model reconciliation before
+// cleanup, and failed-start teardown. OpenRuntime's lack of
 // Topic work is checked in runtime_topic_cleanup_test.go.
 
 import (
@@ -122,7 +122,7 @@ func TestRuntimeTopicModel_FailureStartsNoTopicWorkAndCloses(t *testing.T) {
 	}
 }
 
-// SR-11.1: routing's incoming model is durable when the Runtime method
+// routing's incoming model is durable when the Runtime method
 // returns, before a caller can launch the message upgrade engine.
 func TestRuntimeTopicModel_UpgradeResumeCancelAreCommittedBeforeReturn(t *testing.T) {
 	for _, tc := range []struct {

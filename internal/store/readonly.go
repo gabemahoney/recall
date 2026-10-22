@@ -1,7 +1,6 @@
 package store
 
-// Read-only, no-migrate, no-create access to the database (SR-1.1,
-// SR-3.1, SR-3.4, SR-13).
+// Read-only, no-migrate, no-create access to the database.
 //
 // # Why this file exists
 //
@@ -114,7 +113,7 @@ func readOnlyDSN(dbPath string) string {
 
 // InstanceDataNames returns, sorted and without duplicates, the names
 // of the connector instances for which the database of stateDir holds
-// instance data: any connector item, poster or membership (SR-1.1).
+// instance data: any connector item, poster or membership.
 //
 // It reads only the connector-owned tables: a connector item's
 // instance is its items.source, reached through connector_items;
@@ -230,8 +229,8 @@ func queryStrings(ctx context.Context, db *sql.DB, query string, args ...any) ([
 }
 
 // ReadOnlyRecords reads, from an existing database opened read-only, the
-// records core's caller gate resolves a declaration against (SR-11.2,
-// SR-12.2): poster records (GetPoster) and a poster's fresh current
+// records core's caller gate resolves a declaration against: poster records
+// (GetPoster) and a poster's fresh current
 // memberships (FreshCurrentMemberships), with the same results as the
 // *Store methods of those names. WithReadOnlyRecords hands one out.
 //

@@ -1,7 +1,7 @@
 package testkit
 
 // Untagged round-trip test for the release-tier upgrade-state fault
-// path (Epic E16 / t3.o7w.yr.qt.3y, team-lead follow-up 2026-09-17).
+// path.
 //
 // The release-tagged injectUpgradeInProgress helper writes the
 // singleton upgrade_state row via availability.NewUpgradeStateWriter
@@ -13,7 +13,7 @@ package testkit
 // and assert the state transitions the aggregator will observe at
 // release tier.
 //
-// Also answers the PM aggregator-staleness concern at the writer level:
+// Also answers the aggregator-staleness concern at the writer level:
 // the row is committed on SetInProgress return, so a resident-side
 // aggregator that re-reads the row on each Status call sees the new
 // state on its next probe cadence. This test doesn't drive the

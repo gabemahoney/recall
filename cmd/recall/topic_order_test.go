@@ -1,8 +1,8 @@
 package main
 
 // The order of a one-shot Topic call's reads and its effects on the state
-// directory (SR-4.2 part, SR-7.1 on the CLI, SR-7.2 CLI tier 2, SR-1.1 and
-// SR-1.2 read-only resolution; PRD CE-15 and CE-22), driven in-process
+// directory (CLI tier 2 and
+// read-only resolution), driven in-process
 // through Execute under isolate(). A separate file from topic_test.go: its
 // subject is cross-input ordering and the state directory, not rendering.
 //
@@ -21,10 +21,10 @@ package main
 // Add's input. TestTopicOrder_AddValuesFile places the --values-file read
 // after topics.yaml and RECALL_QUERY_LOG and before tier 2, and checks that
 // an invalid topics.yaml is reported ahead of `database unavailable` on add
-// (CE-23).
+//
 //
 // Next call. An edit of topics.yaml between two calls changes the limits
-// the second call reports (CE-22); caps are read on every call.
+// the second call reports; caps are read on every call.
 //
 // Read-only effects. Over an existing database, and over a state directory
 // with no database at all, a tier-3 refusal, a tier-4 refusal and a
@@ -88,7 +88,7 @@ func removeDBTT(t *testing.T, dir string) {
 }
 
 // TestTopicOrder_FirstErrorWins: every row combines faults and prints only
-// the earliest one's error (SR-7.1).
+// the earliest one's error.
 func TestTopicOrder_FirstErrorWins(t *testing.T) {
 	topicSecretsTT(t)
 	tpl := prepareTopicStateTT(t, deployEnforcedTT)
@@ -262,7 +262,7 @@ func TestTopicOrder_ReadOnlyEffects(t *testing.T) {
 }
 
 // TestTopicOrder_AddValuesFile: add reads --values-file after topics.yaml
-// and RECALL_QUERY_LOG and before tier 2 (SR-7.1, SR-7.2): an unreadable
+// and RECALL_QUERY_LOG and before tier 2: an unreadable
 // file is reported over a database that is down, an undeclared caller and
 // an invalid key, and after an invalid topics.yaml and an invalid
 // RECALL_QUERY_LOG. The rows with a readable input check CE-23: an invalid

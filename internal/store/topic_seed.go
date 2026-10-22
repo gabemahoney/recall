@@ -1,6 +1,6 @@
 package store
 
-// The test-only seeding entry points (SR-16.1, SR-17.3). TEST ONLY: no
+// The test-only seeding entry points. TEST ONLY: no
 // production code calls anything in this file, and a grep of non-test
 // files for the TestOnly names must find only their definitions.
 //

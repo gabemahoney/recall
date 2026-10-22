@@ -9,7 +9,7 @@
 # YAMLs in corpus/src/ against it; the harness resolves planner output
 # (channel/user names) back to IDs through it.
 #
-# #zine (b.55k) is appended LAST in channels: so the planner roster
+# #zine is appended LAST in channels: so the planner roster
 # stays legacy-first. Only grace and frank post there (decisions-and-
 # reversals storyline, src/zine.yaml).
 

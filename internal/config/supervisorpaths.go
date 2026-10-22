@@ -1,6 +1,6 @@
 package config
 
-// Supervisor locations other than supervisor.yaml (SR-16.2, SR-16.4).
+// Supervisor locations other than supervisor.yaml.
 //
 // # Durable supervisor state
 //

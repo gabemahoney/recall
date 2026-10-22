@@ -226,7 +226,7 @@ const (
 	BotLookupFailingName = "vexmoor-vanished"
 )
 
-// DMListScenario's DM family (Epic 20, SR-18.4; not in DefaultScenario).
+// DMListScenario's DM family (not in DefaultScenario).
 // Its IDs are in the 9x block (C0EXAMPLE90 is testkit's and unused
 // here). Each partner below except UserDMBotRoster has a 1:1 DM with the
 // token owner (UserOwner) holding one message, authored by the partner,
@@ -401,7 +401,7 @@ const (
 	RecentWindow = 7 * 24 * time.Hour
 	// RescanWindow is the rescan window RescanScenario assumes, the
 	// connector's default rescan_window (7 days). ShortRereadWindow lies
-	// between it and Horizon, so it is also the test D of the Q32 band
+	// between it and Horizon, so it is also the test D of the older band
 	// (see RescanScenario).
 	RescanWindow = 7 * 24 * time.Hour
 )
@@ -515,7 +515,7 @@ const (
 	MsgDMBotToBot        MessageKey = "dmlist-bot-to-bot"
 	MsgGroupDMBots       MessageKey = "dmlist-groupdm-bots"
 
-	// RescanScenario's ChannelPublic messages (Epic 21; not in
+	// RescanScenario's ChannelPublic messages (not in
 	// DefaultScenario), by age against RescanWindow. Inside the window,
 	// days clear of both its start and the rescan's trailing lag:
 	//

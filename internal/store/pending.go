@@ -12,9 +12,9 @@ import (
 )
 
 // PendingWork is the untyped payload the store persists for background
-// work. E1 does not drain the queue — this is the input side only. The
+// work. The store does not drain the queue — this is the input side only. The
 // worker-facing type (which owns retry/status transitions) lives with
-// the drainer implementation in E3+.
+// the drainer implementation in internal/worker.
 type PendingWork struct {
 	Kind        coretype.PendingKind
 	PayloadJSON string
@@ -23,8 +23,8 @@ type PendingWork struct {
 	EnqueuedAt time.Time
 }
 
-// EnqueuePending inserts one pending-work row and commits. Durable in
-// the SR-1.7 sense: after this returns, a crash-and-reopen still sees
+// EnqueuePending inserts one pending-work row and commits. Durable: after this
+// returns, a crash-and-reopen still sees
 // the row. For the "insert item + enqueue in one transaction" case,
 // pass the entry through InsertItem's variadic tail instead.
 func (s *Store) EnqueuePending(ctx context.Context, p PendingWork) error {
@@ -99,7 +99,7 @@ type PendingRow struct {
 //
 // The claim is a single write transaction — SQLite's write lock plus
 // BusyTimeout serialize concurrent claimers so no two workers observe
-// the same row as pending (SR-1.7). The transition is deliberately
+// the same row as pending. The transition is deliberately
 // simple: pending → in_progress → done|failed|(back to pending on
 // retry). No distributed-lock ambition; the pod is single-process.
 //
@@ -190,7 +190,7 @@ func (s *Store) RetryPending(ctx context.Context, id int64) error {
 // every other pending row of its kind. ClaimPending takes the oldest
 // enqueued_at first, so a row retried in place stays at the head of
 // its queue: when a few head rows keep failing and one pass over them
-// outlasts their backoff, no younger row is ever claimed (b.pg9).
+// outlasts their backoff, no younger row is ever claimed.
 // RetryPendingLast sets the row's enqueued_at to one second past the
 // newest pending row of its kind (never earlier than its own value),
 // so every row already pending is claimed before it. enqueued_at is

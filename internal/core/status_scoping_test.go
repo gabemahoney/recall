@@ -1,6 +1,6 @@
 package core_test
 
-// Scope: caller-scoped status (SR-14.1, SR-14.2, SR-14.3; status.go and
+// Scope: caller-scoped status (status.go and
 // audience.go) at the unit level: core.Status under the audience
 // Deployment.StatusAudience builds over a store, asserted on the Go
 // struct. The store holds the JSONL main fixture with every admin-only
@@ -32,7 +32,7 @@ package core_test
 //     count; disabled-mode
 //     non-admin every row without lag, counts or poster IDs, with the identity
 //     enforced mode would give; open mode the provider's status exactly.
-//     The provider axis also carries the Epic 15 outages (SR-14.4): the
+//     The provider axis also carries the outages: the
 //     embedder down (plain and probe-timeout reason), the database down,
 //     and the database or an upgrade with the embedder down, each
 //     aggregated by availability.Aggregate. Every row checks the
@@ -53,7 +53,7 @@ package core_test
 //     audience, never more, and a declared caller whose resolution cannot
 //     complete reads not_recognized.
 //   - TestStatusScoping_TopicsBlockByStateAndRoster, _TopicsBlockIndependentOfCallerBlock
-//     and _TopicsBlockReadFailure (Epic 12, SR-12): the Topic block, over a
+//     and _TopicsBlockReadFailure: the Topic block, over a
 //     Topic fixture (topics_identity_test.go's), per Topic deployment state
 //     x roster caller, its independence from the caller block, and a failed,
 //     panicking, overrunning or cancelled read omitting it while the status
@@ -348,7 +348,7 @@ type statusExpectSS struct {
 	admin bool
 }
 
-// expectSS is the SR-14.2 rule for class c in state st.
+// expectSS is the rule for class c in state st.
 func (fx *statusFixtureSS) expectSS(st statusStateSS, c statusClassSS) statusExpectSS {
 	if st.name == stOpenSS {
 		return statusExpectSS{open: true}
@@ -447,13 +447,13 @@ func TestStatusScoping_CallerByStateTable(t *testing.T) {
 			})
 		}},
 		{"upgrade in progress", visUpgradeStatusV},
-		// Epic 15 (SR-14.4): the outages around the embedder-only one.
-		{"embedder down", e15statusAggregatedSS(true, availability.ProbeResult{Reason: availability.ReasonEmbedderDown}, false)},
-		{"embedder probe timeout", e15statusAggregatedSS(true,
+		// the outages around the embedder-only one.
+		{"embedder down", modeStatusAggregatedSS(true, availability.ProbeResult{Reason: availability.ReasonEmbedderDown}, false)},
+		{"embedder probe timeout", modeStatusAggregatedSS(true,
 			availability.ProbeResult{Reason: availability.FormatTimeoutReason(availability.ReasonEmbedderDown, availability.DefaultProbeTimeout)}, false)},
-		{"database down", e15statusAggregatedSS(false, availability.ProbeResult{Up: true}, false)},
-		{"database and embedder down", e15statusAggregatedSS(false, availability.ProbeResult{Reason: availability.ReasonEmbedderDown}, false)},
-		{"upgrade and embedder down", e15statusAggregatedSS(true, availability.ProbeResult{Reason: availability.ReasonEmbedderDown}, true)},
+		{"database down", modeStatusAggregatedSS(false, availability.ProbeResult{Up: true}, false)},
+		{"database and embedder down", modeStatusAggregatedSS(false, availability.ProbeResult{Reason: availability.ReasonEmbedderDown}, false)},
+		{"upgrade and embedder down", modeStatusAggregatedSS(true, availability.ProbeResult{Reason: availability.ReasonEmbedderDown}, true)},
 	}
 
 	for _, st := range states {
@@ -471,11 +471,11 @@ func TestStatusScoping_CallerByStateTable(t *testing.T) {
 						t.Fatalf("scoping changed the provider's status\n got: %s\nwant: %s", statusJSONV(t, prov.st), statusJSONV(t, fresh))
 					}
 					testkit.AssertNoSecrets(t, "status", []byte(statusJSONV(t, got)), sec.all()...)
-					// Epic 15 (SR-14.4): the served-modes element, then the
+					// the served-modes element, then the
 					// provider's embedder-only fact, which Status consumes and
 					// returns cleared; the comparisons below are against the
 					// provider's status without it.
-					if wantServed := e15statusWantServedSS(st.name, prov.st); !slices.Equal(got.QueryModesServed, wantServed) {
+					if wantServed := modeStatusWantServedSS(st.name, prov.st); !slices.Equal(got.QueryModesServed, wantServed) {
 						t.Errorf("served modes %q, want %q", got.QueryModesServed, wantServed)
 					}
 					if got.EmbedderOnlyOutage {
@@ -603,11 +603,11 @@ func assertUpgradeSS(t *testing.T, got, prov availability.Status, counts bool) {
 	}
 }
 
-// e15statusAggregatedSS is a provider status Aggregate computes, with
+// modeStatusAggregatedSS is a provider status Aggregate computes, with
 // the supervisor and connector blocks: the database up or down as given,
 // the embedder as given, the chunker and ingest source up, and an upgrade with
 // counts in progress when upgrading.
-func e15statusAggregatedSS(dbUp bool, embedder availability.ProbeResult, upgrading bool) func() availability.Status {
+func modeStatusAggregatedSS(dbUp bool, embedder availability.ProbeResult, upgrading bool) func() availability.Status {
 	return func() availability.Status {
 		db := availability.ProbeResult{Up: true}
 		if !dbUp {
@@ -623,11 +623,11 @@ func e15statusAggregatedSS(dbUp bool, embedder availability.ProbeResult, upgradi
 	}
 }
 
-// e15statusWantServedSS is the served-modes element state stName must
+// modeStatusWantServedSS is the served-modes element state stName must
 // show over the provider's status prov: browse and lexical in a connector
 // deployment (enforced, disabled, or without visibility.yaml) while the
 // provider reports the embedder alone down; nil (absent) otherwise.
-func e15statusWantServedSS(stName string, prov availability.Status) []string {
+func modeStatusWantServedSS(stName string, prov availability.Status) []string {
 	switch stName {
 	case stEnforcedSS, stDisabledSS, stMissingSS:
 		if prov.EmbedderOnlyOutage {
@@ -639,10 +639,10 @@ func e15statusWantServedSS(stName string, prov availability.Status) []string {
 
 // withConnectorHealthSS returns st with its connector entries (a copy)
 // carrying the request-accounting fields: the rate-limited flag, the
-// thread windows and the rescan window and period (SR-5.4) every caller
+// thread windows and the rescan window and period every caller
 // sees, and the per-method request counts
-// that only admin and open mode see (SR-5.2, SR-14.2); and a DM-list
-// warning (SR-5.3), whose count every caller sees and whose poster IDs
+// that only admin and open mode see; and a DM-list
+// warning, whose count every caller sees and whose poster IDs
 // only admin and open mode see.
 func withConnectorHealthSS(st availability.Status) availability.Status {
 	conns := make([]availability.ConnectorStatus, len(st.Connectors))
@@ -948,7 +948,7 @@ func TestStatusScoping_RowReadFailure(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// The Topic block (Epic 12, SR-12; status_topics.go)
+// The Topic block (status_topics.go)
 // ---------------------------------------------------------------------------
 
 // topicsWorldSS is a Topic fixture whose owners hold values through core's
@@ -1613,7 +1613,7 @@ func TestStatusScoping_TopicsReembedPhaseAudienceAndPresence(t *testing.T) {
 	}
 }
 
-// Resolution 65 is observable through core: current-vector backlog members
+// Backlog accounting is observable through core: current-vector backlog members
 // can also await newer keys, while no-vector backlog and failures stay exclusive.
 func TestStatusScoping_TopicsKeyChangePhaseMembership(t *testing.T) {
 	for _, phase := range []string{store.TopicPhaseMessageUpgrade, store.TopicPhaseReembed} {

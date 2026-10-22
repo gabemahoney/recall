@@ -1,7 +1,7 @@
 package store
 
 // Scope: lock contention between connections and processes on one
-// database (b.2az). Open waits out another connection creating the
+// database. Open waits out another connection creating the
 // database or holding it exclusively, and then succeeds. Every
 // read-only access (InstanceDataNames, ReadEnforcementLatch,
 // WithReadOnlyRecords, ScanLogTable, the reads of an OpenReadOnly
@@ -18,7 +18,7 @@ package store
 // and opened by a first one, again and again), and an existing one
 // while a writer commits.
 //
-// Package store, for the schema-test seams (openStoreBAt,
+// Package store, for the schema-test seams (openSchemaStoreAt,
 // latestMigrationVersion, the cs* placeholders), readOnlyDSN and raw
 // SQL. The other processes are this test binary re-run as
 // TestConcurrentOpenStressHelperProcess; unsizedWALIndex stands in for
@@ -234,7 +234,7 @@ type walIndexContention func(t *testing.T, stateDir string) (want contentionSeed
 // read, which rebuilds the index (rebuildWALIndex), and returns it.
 func stalledWALIndex(t *testing.T, stateDir string) (want contentionSeed, end func() (*Store, error)) {
 	t.Helper()
-	s := openStoreBAt(t, stateDir)
+	s := openSchemaStoreAt(t, stateDir)
 	t.Cleanup(func() { _ = s.Close() })
 	want = seedContention(t, s)
 	stallWALIndex(t, s.Path())
@@ -261,7 +261,7 @@ const walIndexDMSByte = 128
 // builds the index, and returns that Store.
 func unsizedWALIndex(t *testing.T, stateDir string) (want contentionSeed, end func() (*Store, error)) {
 	t.Helper()
-	s := openStoreBAt(t, stateDir)
+	s := openSchemaStoreAt(t, stateDir)
 	want = seedContention(t, s)
 	if err := s.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
@@ -440,7 +440,7 @@ func TestOpen_WaitsOutAnotherConnectionsLock(t *testing.T) {
 			t.Parallel()
 			dir := t.TempDir()
 			if tc.existing {
-				if err := openStoreBAt(t, dir).Close(); err != nil {
+				if err := openSchemaStoreAt(t, dir).Close(); err != nil {
 					t.Fatalf("Close: %v", err)
 				}
 			}
@@ -517,7 +517,7 @@ func TestLockContention_FailsAfterBusyTimeoutGenuineErrorsAtOnce(t *testing.T) {
 	ctx := context.Background()
 	held := func(t *testing.T) (string, contentionSeed) {
 		dir := t.TempDir()
-		if err := openStoreBAt(t, dir).Close(); err != nil {
+		if err := openSchemaStoreAt(t, dir).Close(); err != nil {
 			t.Fatalf("Close: %v", err)
 		}
 		holdDatabaseExclusive(t, config.DBPath(dir))
@@ -981,7 +981,7 @@ func TestConcurrentOpenStress(t *testing.T) {
 	for i := range helpers {
 		helpers[i] = startStressHelper(t, stressGoroutines+i)
 	}
-	seeder := openStoreBAt(t, existingDir)
+	seeder := openSchemaStoreAt(t, existingDir)
 	t.Cleanup(func() { _ = seeder.Close() })
 	want := seedContention(t, seeder)
 	if _, err := seeder.DB().ExecContext(ctx, "CREATE TABLE stress_writes (b BLOB)"); err != nil {
@@ -1001,7 +1001,7 @@ func TestConcurrentOpenStress(t *testing.T) {
 		t.Errorf("%d of %d concurrent Opens of a new database failed:\n%s",
 			len(failures), workers, strings.Join(failures, "\n"))
 	}
-	fresh := openStoreBAt(t, freshDir)
+	fresh := openSchemaStoreAt(t, freshDir)
 	if v := csUserVersion(t, fresh.DB()); v != latestMigrationVersion(t) {
 		t.Errorf("new database user_version = %d, want %d", v, latestMigrationVersion(t))
 	}
@@ -1026,7 +1026,7 @@ func TestConcurrentOpenStress(t *testing.T) {
 	churn := stressOrder{Phase: stressPhaseChurn, StateDir: existingDir, Want: want}
 	rounds(churn, stressOpsPerWorker, "accesses to an existing database no other connection held")
 
-	writer := openStoreBAt(t, existingDir)
+	writer := openSchemaStoreAt(t, existingDir)
 	t.Cleanup(func() { _ = writer.Close() })
 	stopWriter := commitWithoutPause(t, writer)
 	rounds(churn, stressOpsPerWorker, "accesses to an existing database while it was written")

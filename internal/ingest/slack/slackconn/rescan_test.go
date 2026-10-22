@@ -1,7 +1,6 @@
 package slackconn_test
 
-// Scope: the trailing rescan end to end (SR-5.4 rescan, SR-4.2, SR-2.2;
-// Epic 21 AC 1), in-process through the testkit Slack harness, core and
+// Scope: the trailing rescan end to end, in-process through the testkit Slack harness, core and
 // the store, against the fake's rescan variant (fakeslack.RescanScenario)
 // at the default rescan settings, on the test clock. Every test
 // backfills in one cycle, runs the first steady-state pass (which the
@@ -60,9 +59,9 @@ package slackconn_test
 //
 // Not here: the per-cycle path never re-delivering an edit inside D
 // (history_threads_test.go); core's render-on-change seam
-// (internal/core); raw-hash semantics (Epic 9's core tests); the
+// (internal/core); raw-hash semantics (core tests); the
 // presence diff in isolation (internal/core); the rescan's requests in
-// the per-method counts (accounting_test.go); the Q32 band re-read
+// the per-method counts (accounting_test.go); the older-band fallback re-read
 // (band_test.go).
 
 import (

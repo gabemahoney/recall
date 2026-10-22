@@ -1,4 +1,4 @@
-# SR-10.4 cursor round-trip across surfaces (t3.o7w.yr.sc.bw).
+# cursor round-trip across surfaces.
 #
 # Two entries name the CLI→MCP and MCP→CLI round-trip legs
 # EXPLICITLY on-disk via issuing_surface / resuming_surface. At the

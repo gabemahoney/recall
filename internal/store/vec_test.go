@@ -1,24 +1,22 @@
 package store
 
-// Vec0 embedding schema + write-path tests (t3.o7w.cc.gg.pc).
+// Vec0 embedding schema + write-path tests.
 //
-// Scope: the shape guarantees of the E3 embedding store — vec0 rows
+// Scope: the shape guarantees of the embedding store — vec0 rows
 // carry the source/scope/kind partition keys plus the item ID and
 // model ID; vectors are 1024-dim; embedding writes never touch the
 // canonical items table; the active-model row is a singleton; a
 // re-embed replaces rather than duplicates; DeleteEmbedding cleans the
 // vec0 row; EmbeddingIDsByModel lists, ascending and split by kind,
 // exactly the IDs with a vector under one model (the upgrade's pre-flip
-// coverage check, b.7qq); the upgrade write (WriteUpgradeEmbeddings)
+// coverage check); the upgrade write (WriteUpgradeEmbeddings)
 // writes only the entries still holding the text they were embedded
-// from, skipping and counting the rest, behind its active-model guard
-// (b.kvg). It also pins the one sqlite-vec internal
+// from, skipping and counting the rest, behind its active-model guard.
+// It also pins the one sqlite-vec internal
 // recall reads: the vec0 rowids shadow table that KNNSearch's candidate
-// filter (b.xtx) and EmbeddingIDsByModel (b.7qq) depend on.
+// filter and EmbeddingIDsByModel depend on.
 //
-// Helpers here are file-local and suffixed `Vec` to avoid colliding
-// with parallel test files in the same package (schema_test.go uses
-// `B`, store_test.go uses `A6`, etc.).
+// Helpers here use the `Vec` suffix to identify vector fixtures.
 
 import (
 	"context"
@@ -207,7 +205,7 @@ func readVecEmbedding(t *testing.T, s *Store, rowKey string) []float32 {
 // one transaction, straight into the embeddings table: no item or chunk
 // row is checked and no active-model guard runs (entry.Text is unused).
 // It seeds vectors for IDs with no row, which WriteUpgradeEmbeddings
-// skips (b.kvg), for tests of reads that look at vec0 alone.
+// skips, for tests of reads that look at vec0 alone.
 func insertRawVectorsVec(t *testing.T, s *Store, modelID string, entries []UpgradeEmbedding) {
 	t.Helper()
 	ctx := context.Background()
@@ -238,12 +236,12 @@ func insertRawVectorsVec(t *testing.T, s *Store, modelID string, entries []Upgra
 }
 
 // -----------------------------------------------------------------------------
-// sqlite-vec shadow-table dependency (b.xtx)
+// sqlite-vec shadow-table dependency
 // -----------------------------------------------------------------------------
 
 // TestVec0RowidsShadowTableMirrorsRowKeys pins the sqlite-vec internal
-// that KNNSearch's candidate filter (b.xtx) and EmbeddingIDsByModel
-// (b.7qq) read. KNNSearch drops every candidate key absent from
+// that KNNSearch's candidate filter and EmbeddingIDsByModel
+// read. KNNSearch drops every candidate key absent from
 // embeddings_rowids.id before handing the set to vec0, because vec0
 // v0.1.6 returns an empty KNN, with no error, when one key in its
 // IN-set has no row; EmbeddingIDsByModel lists a model's vectors from
@@ -255,7 +253,7 @@ func insertRawVectorsVec(t *testing.T, s *Store, modelID string, entries []Upgra
 // fails before the KNN starts dropping or blanking results, or the
 // coverage check starts missing entries.
 func TestVec0RowidsShadowTableMirrorsRowKeys(t *testing.T) {
-	const dependency = "b.xtx, b.7qq: store.KNNSearch filters candidate keys, and " +
+	const dependency = "store.KNNSearch filters candidate keys, and " +
 		"store.EmbeddingIDsByModel lists a model's vectors, through sqlite-vec's vec0 " +
 		"shadow table embeddings_rowids, whose id column must hold exactly the " +
 		"embeddings.row_key values; rework both before changing sqlite-vec"
@@ -274,7 +272,7 @@ func TestVec0RowidsShadowTableMirrorsRowKeys(t *testing.T) {
 	}
 	// A chunk over a and b, so its chunk-kind vector has a chunk row
 	// holding its text (WriteEmbedding writes no vector for an entry
-	// without one, b.ug1). WriteChunk writes the chunk's vector; the
+	// without one). WriteChunk writes the chunk's vector; the
 	// write below replaces it.
 	ch := writeChunkVec(t, s, ctx, "rowids chunk", a, b)
 	write(a.ID, EmbeddingKindItem, a.Text, mkVec(0, 1.0))
@@ -324,12 +322,12 @@ func TestVec0RowidsShadowTableMirrorsRowKeys(t *testing.T) {
 // Constants / dim
 // -----------------------------------------------------------------------------
 
-// TestEmbeddingDimIs1024 pins SR-4.1's 1024-dim constant so any silent
+// TestEmbeddingDimIs1024 pins the 1024-dim constant so any silent
 // bump to the Go const (or the vec0 column declaration) fails a test
 // rather than diverging from the migration.
 func TestEmbeddingDimIs1024(t *testing.T) {
 	if EmbeddingDim != 1024 {
-		t.Fatalf("EmbeddingDim = %d, want 1024 (SR-4.1)", EmbeddingDim)
+		t.Fatalf("EmbeddingDim = %d, want 1024", EmbeddingDim)
 	}
 }
 
@@ -340,7 +338,7 @@ func TestEmbeddingDimIs1024(t *testing.T) {
 // TestWriteEmbedding_RowShape verifies every column landed by
 // WriteEmbedding on the vec0 table: row_key ("<kind>:<id>:<model_id>"
 // — the model_id tail lets old and new model rows coexist during an
-// E15 upgrade), source/scope/kind partition keys, model_id metadata,
+// upgrade), source/scope/kind partition keys, model_id metadata,
 // and a 1024-dim vector body.
 func TestWriteEmbedding_RowShape(t *testing.T) {
 	s, ctx := openVecStore(t)
@@ -451,7 +449,7 @@ func TestWriteEmbedding_ScopeEmptyStringPersistsAsPartition(t *testing.T) {
 }
 
 // -----------------------------------------------------------------------------
-// Canonical-row isolation (SR-1.2 separation)
+// Canonical-row isolation (separation)
 // -----------------------------------------------------------------------------
 
 // TestWriteEmbedding_LeavesItemsBytewiseIdentical proves an embedding
@@ -538,7 +536,7 @@ func TestDeleteEmbedding_LeavesItemsBytewiseIdentical(t *testing.T) {
 // -----------------------------------------------------------------------------
 
 // TestActiveModelID_IsSingleton pins that SetActiveModelID cannot
-// produce a second active_embedding_model_id row — SR-1.4's "one
+// produce a second active_embedding_model_id row — "one
 // active model" invariant lives in the DB, not in convention.
 func TestActiveModelID_IsSingleton(t *testing.T) {
 	dir := t.TempDir()
@@ -603,7 +601,7 @@ func assertActiveKeyRowCount(t *testing.T, s *Store, want int) {
 
 // TestWriteEmbedding_ReEmbedReplaces asserts that re-embedding the
 // same (kind, id) leaves exactly ONE vec0 row whose vector is the
-// most recent write, not two rows (E11 delete-propagation would leak
+// most recent write, not two rows (delete-propagation would leak
 // vectors otherwise).
 func TestWriteEmbedding_ReEmbedReplaces(t *testing.T) {
 	s, ctx := openVecStore(t)
@@ -804,7 +802,7 @@ func TestWriteEmbedding_RefusesWhenActiveModelUnset(t *testing.T) {
 
 // TestWriteEmbedding_RefusesWrongModelID: the write model ID must
 // equal the DB's active ID. A mismatch returns ErrModelInactive — the
-// structural SR-1.4 gate that startup routing (E15) keeps authoritative.
+// structural gate that startup routing keeps authoritative.
 func TestWriteEmbedding_RefusesWrongModelID(t *testing.T) {
 	s, ctx := openVecStore(t)
 	it := seedItemVec(t, s, ctx, "wrong-mid-1", "wrong model body")
@@ -825,8 +823,7 @@ func TestWriteEmbedding_RefusesWrongModelID(t *testing.T) {
 }
 
 // TestHasEmbedding_IgnoresActiveModel documents the deliberate quirk
-// that HasEmbedding does NOT filter by the active model ID — E11's
-// delete-propagation uses it to detect rows written under a
+// that HasEmbedding does NOT filter by the active model ID — delete-propagation uses it to detect rows written under a
 // since-deactivated model. This is different from the KNN read path,
 // which does enforce active-model refusal (see modelid_test.go).
 func TestHasEmbedding_IgnoresActiveModel(t *testing.T) {
@@ -858,7 +855,7 @@ func TestHasEmbedding_IgnoresActiveModel(t *testing.T) {
 
 // TestEmbeddingIDsByModel_SplitsKindsByModelAscending pins the listing
 // the upgrade's pre-flip coverage check compares the pass against
-// (b.7qq): for one model, exactly the item IDs and the chunk IDs with a
+// For one model, exactly the item IDs and the chunk IDs with a
 // vector, each in ascending numeric order (2 before 10, which a row_key
 // order would reverse, and written out of order so an insertion order
 // would too), whether the model is active or not. A vector under
@@ -942,11 +939,11 @@ func TestEmbeddingIDsByModel_SplitsKindsByModelAscending(t *testing.T) {
 }
 
 // -----------------------------------------------------------------------------
-// Upgrade write: only entries still holding their text (b.kvg)
+// Upgrade write: only entries still holding their text
 // -----------------------------------------------------------------------------
 
 // TestWriteUpgradeEmbeddings_WritesOnlyEntriesStillHoldingTheirText pins
-// the upgrade write's check (b.kvg). The upgrade reads an entry's text,
+// the upgrade write's check. The upgrade reads an entry's text,
 // embeds it and only then writes, so an edit or a delete can land in
 // between; an entry's vector is written only while its item's text, or
 // its chunk's chunk_text, is still exactly the Text it was embedded
@@ -1054,7 +1051,7 @@ func TestWriteUpgradeEmbeddings_WritesOnlyEntriesStillHoldingTheirText(t *testin
 
 // Topic vector-space layout pins. These use raw SQL, independently of the
 // reclamation primitives, on the same pinned WASM runtime Store.Open uses.
-const topicSpaceDependencyVec = "sqlite-vec v0.1.6 / SR-8.4: rework Topic vector-space reclamation and backup advice before changing this layout"
+const topicSpaceDependencyVec = "sqlite-vec v0.1.6: rework Topic vector-space reclamation and backup advice before changing this layout"
 const topicSpaceOwnerVec = "vec-layout-owner"
 
 func execTopicSpaceVec(t *testing.T, db *sql.DB, query string, args ...any) {
@@ -1093,7 +1090,7 @@ func insertTopicSpaceVec(t *testing.T, db *sql.DB, first, count int) {
 // A cold pooled connection must read a vector chunk once, rather than
 // rereading its overflow pages for every point insert near its last slot.
 // Page misses measure work in the shipped SQLite runtime, independently of
-// the host speed that made b.b1p's small worker writes exceed their hold bound.
+// the host speed that made small worker writes exceed their hold bound.
 func TestTopicVectorSpace_BoundedColdBatchPageReads(t *testing.T) {
 	s, _ := openVecStore(t)
 	ctx := checkpointContext(t)

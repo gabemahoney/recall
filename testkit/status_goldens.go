@@ -1,6 +1,6 @@
 package testkit
 
-// Status byte-identity baseline (SR-14.1, SR-17). With no supervisor
+// Status byte-identity baseline. With no supervisor
 // state, `recall status` output on both surfaces must be byte-identical
 // to commit 237ea59's. testdata/status_237ea59/ holds that commit's
 // exact bytes for the cross-surface status scenarios (see its

@@ -1,6 +1,6 @@
 package store_test
 
-// Scope: the store side of migration 013 (SR-5.2, SR-4.3): per-instance,
+// Scope: the store side of migration 013: per-instance,
 // per-method request counts by UTC minute (AddRequestCounts sums into a
 // minute's row and never replaces it, refuses an invalid count whole, and
 // prunes only that instance's minutes before the window in the same

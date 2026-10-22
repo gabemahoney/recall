@@ -1,8 +1,8 @@
 package core_test
 
 // Scope: alias add's and alias remove's rows of the shared Topic tier table
-// (Topics SRD SR-7.1 to SR-7.4, SR-17.5, SR-5.6, SR-5.7), kept apart from
-// topics_errors_test.go (whose Epic sections it continues) so that file stays
+// kept apart from
+// topics_errors_test.go (whose operation sections it continues) so that file stays
 // the add, read and search rows. Tier 5 is key, aliases (none given, then the
 // lowest-position failure of the key rules, found by the streaming check even
 // past the per-call limit), owner, intent (no refusal). Tier 7 is the per-call
@@ -11,11 +11,11 @@ package core_test
 // (lowest position) and remove's last-key refusal; tier 9 is add's storage
 // cap, only when it adds a key. Each row is one refusal, byte-identical for
 // admin (a fresh owner) and the owner itself, on both forms. The staged
-// routing point is not asserted (Task 2 replaces it).
+// routing point is not asserted here.
 //
 //   - TestTopicsErrors_AliasRows: every tier and the order within and between
 //     tiers 5, 7, 8 and 9, with no change after a refusal.
-//     Its alias pairs are testkit.TopicAliasPairs (CE-23).
+//     Its alias pairs are testkit.TopicAliasPairs.
 //   - TestTopicsErrors_AliasTier2WhenTheWriteLockOutlastsTheBusyTimeout:
 //     tier 2 mid-call, both operations.
 //   - TestTopicsErrors_AliasFullKeySetIsAtTheBound: the 2,668-key Topic
@@ -24,7 +24,7 @@ package core_test
 //   - TestTopicsErrors_AliasPairsReportTheEarlierTier: tiers 2, 3 and 4 over
 //     the later ones.
 //   - TestTopicsErrors_AliasNoSubmittedTextInErrors: no error echoes the
-//     request (CE-25).
+//     request.
 //
 // Helpers use the TE suffix or the `al` prefix; the request and world helpers
 // are topics_alias_test.go's (talFormsTO, talSnap) and the assertion is
@@ -216,7 +216,7 @@ func alRowsTE(t *testing.T) []alRowTE {
 	add(alRowTE{name: "tier 7: one byte over the embedding bound", addOnl: true, mod: setAliases(sc.OverAlias), want: fixed(core.TopicAliasesBoundError(sc.OverSize))})
 	for _, p := range testkit.TopicAliasPairs() {
 		caps := p.Caps
-		add(alRowTE{name: "CE-23: " + p.Name, addOnl: true, caps: &caps, mod: setAliases(p.Aliases...), want: fixed(p.Want)})
+		add(alRowTE{name: "alias pair: " + p.Name, addOnl: true, caps: &caps, mod: setAliases(p.Aliases...), want: fixed(p.Want)})
 	}
 	add(alRowTE{name: "tier 7 over 9: the bound, a zero storage cap", addOnl: true, caps: &storageZero, mod: setAliases(sc.OverAlias),
 		want: fixed(core.TopicAliasesBoundError(sc.OverSize))})

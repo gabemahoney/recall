@@ -1,7 +1,7 @@
 package acceptance
 
-// Upgrade-count redaction in connector deployments (SR-14.2, SR-17,
-// Epic 14): during an upgrade window the done and total counts reach only
+// Upgrade-count redaction in connector deployments: during an upgrade window
+// the done and total counts reach only
 // admin; every other caller gets the bare "upgrade in progress" in status
 // (JSON and table) and in query and annotate refusal texts.
 //
@@ -24,7 +24,7 @@ package acceptance
 //     the same reason line on both surfaces;
 //   - annotate refusals by internal and by external ID: admin the counted
 //     reason, byte-identical on both surfaces; an accepted bot, refused
-//     as admin only (b.hat) before the upgrade gate, "admin caller
+//     as admin only before the upgrade gate, "admin caller
 //     required" and no upgrade text;
 //   - an undeclared caller's query in enforced mode gets its caller
 //     refusal, never an upgrade text.
@@ -181,7 +181,7 @@ func TestUpgradeRedaction_ConnectorDeployment(t *testing.T) {
 			}
 			item := d.ConversationItems(testkit.JSONLChannelOne)[0]
 			for _, q := range queriers {
-				// Annotate is admin only (b.hat): a non-admin is refused
+				// Annotate is admin only: a non-admin is refused
 				// before the upgrade gate.
 				want := core.RefusalAdminCallerRequired
 				if q.admin {

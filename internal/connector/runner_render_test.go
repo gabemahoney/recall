@@ -1,7 +1,7 @@
 package connector_test
 
 // Scope: the cycle runner and a connector's optional render step
-// (ingest.MessageRenderer; SR-4.2, SR-5.5), driven with testkit's
+// (ingest.MessageRenderer), driven with testkit's
 // scripted fake connector and FakeRenderer over a real store: the
 // runner hands a connector's render step to core, which runs it once
 // per new message and per raw-text change and never for a re-delivery

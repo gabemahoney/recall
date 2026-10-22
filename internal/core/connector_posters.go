@@ -1,16 +1,16 @@
 package core
 
-// The poster and membership recorder (SR-7, SR-4.1). Neither is gated
+// The poster and membership recorder. Neither is gated
 // by the ingest gate: poster and membership refresh continue during an
-// upgrade window (SR-4.4).
+// upgrade window.
 //
-// SR-7 rules, and where each is enforced:
+// Recorder rules, and where each is enforced:
 //
 //   - a poster is created only from a poster report, or from an author,
 //     member or mention of an included conversation (here and in the
 //     message path; ApplyMembership refuses a conversation that is not
 //     included);
-//   - names are accrued in the SR-7.2 compare form and an empty name is
+//   - names are accrued in the compare form and an empty name is
 //     never accrued (internal/store, through internal/namenorm);
 //   - only a poster report sets the current name; a message's author
 //     name accrues but never sets it (store.PosterObservation.FromReport);

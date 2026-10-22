@@ -1,7 +1,6 @@
 package connector_test
 
-// Scope: the cycle runner's conversation selection (SR-5.3, SR-2.2,
-// Q22, Q34), driven with the testkit scripted fake connector (with its
+// Scope: the cycle runner's conversation selection, driven with the testkit scripted fake connector (with its
 // optional selection view hook) and test clock over a real store:
 //
 //   - the selection view handed to an ingest.ConversationSelector each

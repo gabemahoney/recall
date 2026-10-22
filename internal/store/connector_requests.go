@@ -1,6 +1,6 @@
 package store
 
-// Per-instance, per-method request accounting on the 013 table (SR-5.2):
+// Per-instance, per-method request accounting on the 013 table:
 // for each connector instance, source method and UTC minute, the number
 // of requests the instance sent. Nothing is kept per conversation.
 //
@@ -20,7 +20,7 @@ import (
 )
 
 // RequestWindowMinutes is the length of the accounting window in whole
-// minutes: the current minute and the 59 before it (SR-5.2's "last 60
+// minutes: the current minute and the 59 before it ("last 60
 // minutes").
 const RequestWindowMinutes = 60
 

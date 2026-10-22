@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # recall-supervise-start: the documented start command for recall's
-# supervisor (SR-16.2). recall's autostart entry runs it at login, and an
+# supervisor. recall's autostart entry runs it at login, and an
 # operator runs it by hand after `recall supervise stop` or an install:
 #
 #   <install bin dir>/recall-supervise-start

@@ -1,7 +1,6 @@
 package testkit
 
-// Fixtures of the Topic add parity acceptance rows (PRD SD-1, CE-5, CE-8,
-// CE-23, CE-24, SD-4): the oversized inputs and their refusals under the
+// Fixtures of the Topic add parity acceptance rows: the oversized inputs and their refusals under the
 // default caps, the lowered-cap scenarios whose last add breaks one or more
 // limits at once, and the CLI argument order that puts a flag before the
 // positionals.
@@ -82,7 +81,7 @@ func topicAddSeed(key string, values ...string) TopicCoreSeed {
 }
 
 // TopicAddCapCases returns the tier-9 refusals, one per cap, and the
-// co-occurrences of CE-23 and CE-24: a Topic that breaks the Topic, value
+// co-occurrences of and : a Topic that breaks the Topic, value
 // and storage caps reports the Topic cap; one that breaks the value and
 // storage caps reports the value cap; the storage cap alone reports itself;
 // a tier-7 value over a full Topic cap reports tier 7.

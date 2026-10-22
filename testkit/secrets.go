@@ -1,7 +1,6 @@
 package testkit
 
-// Run-time test secrets and the test-owned secrets file (SR-15.1,
-// SR-11.2, SR-18.2, SR-18.3). Every admin secret a test uses comes from
+// Run-time test secrets and the test-owned secrets file. Every admin secret a test uses comes from
 // here: generated at run time with crypto/rand, never a constant, never
 // printed, written only to a test-owned mode-0600 file outside the state
 // directory, and never read from a developer's real secrets file.

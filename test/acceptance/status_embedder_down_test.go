@@ -1,23 +1,23 @@
 package acceptance
 
-// SR-8 failure-matrix row: embedder down (E14 Task 3, t3.o7w.kh.hh.jc),
+// failure-matrix row: embedder down,
 // in its two rules: the open-mode rule (every mode fails together) and
 // the connector-deployment rule (browse and lexical are still served,
-// SR-14.4, PRD Q31).
+// lexical and browse remain available).
 //
 // # The open-mode rule: TestStatus_EmbedderDown_Row
 //
-// Contract (from the ticket / SR-8 no-partial-degradation rule, which
-// SR-14.4 and SR-17 keep for open mode):
+// Contract (no-partial-degradation rule, which
+// the availability contract keeps for open mode):
 //
 //   - BOTH paths report not_operational with availability.ReasonEmbedderDown
 //     on every surface (CLI, MCP), byte-identical reason across surfaces.
 //   - EVERY query mode — semantic, hybrid, lexical, browse — refuses with
 //     the exact same embedder reason string on every surface. Lexical and
-//     browse do NOT need the embedder, but the SR-8 gate sits before mode
+//     browse do NOT need the embedder, but the gate sits before mode
 //     dispatch so a partial query surface would silently drop the semantic
 //     half of a hybrid intent. This file pins the identity property with
-//     dedicated per-mode assertions per the ticket.
+//     dedicated per-mode assertions by design.
 //
 // The scenario drives a real `recall serve` subprocess (testkit.StartServe)
 // on an open install, wired to a FakeTEIServer with SetHealthy(false) so
@@ -25,7 +25,7 @@ package acceptance
 // tei.Client.Probe → availability.ProbeEmbedder). The chunker fake stays
 // healthy so the down signal is unambiguously the embedder.
 //
-// # The connector-deployment rule (SR-18.5, Epic 15 AC 1 to 3)
+// # The connector-deployment rule
 //
 // TestStatus_EmbedderDown_ConnectorDeployment runs the same outage on a
 // hermetic JSONL connector deployment, enforced, from the testkit
@@ -33,7 +33,7 @@ package acceptance
 // `recall serve` on the TEI tier with the FakeTEIServer's health switch
 // off), its embed outage on too for the while-down reads
 // (SetEmbedOutage, so /embed fails as well), reading as its accepted
-// bot (testkit.DegradedAcceptedBot). One subtest per Epic acceptance
+// bot (testkit.DegradedAcceptedBot). One subtest per acceptance case
 // criterion and per further property:
 //
 //   - AC3: status is equivalent on both surfaces (CheckStatusEquivalence,
@@ -59,7 +59,7 @@ package acceptance
 //     one-page read, no cursor on the last page.
 //   - Poster list and get by the bot, and annotate of a visible item by
 //     admin, succeed on both surfaces; the bot's annotate of it is
-//     refused with "admin caller required" (admin only, b.hat), as it
+//     refused with "admin caller required" (admin only), as it
 //     is when the embedder is up.
 //   - A lexical chain spanning the outage: page 1 with the health switch
 //     on, the continuation served after it is turned off.
@@ -97,7 +97,7 @@ import (
 // but keeping the constant here makes the mode table self-describing.
 const embedderDownQueryText = "hello"
 
-// TestStatus_EmbedderDown_Row exercises the whole SR-8 row in one file:
+// TestStatus_EmbedderDown_Row exercises the whole row in one file:
 // status parity and per-mode refusal on every surface (CLI, MCP).
 func TestStatus_EmbedderDown_Row(t *testing.T) {
 	t.Parallel()
@@ -169,7 +169,7 @@ func TestStatus_EmbedderDown_Row(t *testing.T) {
 	// asserted by walking a shared mode table and matching the SAME
 	// reason constant across CLI and MCP for every mode.
 	//
-	// Mode table is intentionally explicit — the ticket calls out
+	// Mode table is intentionally explicit — the contract calls out
 	// "EXPLICIT dedicated assertions that lexical and browse also fail
 	// with the embedder reason", so per-mode subtests carry those
 	// names in the failure output.
@@ -186,7 +186,7 @@ func TestStatus_EmbedderDown_Row(t *testing.T) {
 			req:  testkit.SurfaceRequest{Text: embedderDownQueryText, Mode: "hybrid"},
 		},
 		{
-			// Lexical does NOT touch the embedder, but the SR-8 gate
+			// Lexical does NOT touch the embedder, but the gate
 			// sits BEFORE mode dispatch — the whole query path is
 			// refused when the embedder is down. This subtest pins
 			// that no-partial-degradation rule.
@@ -194,7 +194,7 @@ func TestStatus_EmbedderDown_Row(t *testing.T) {
 			req:  testkit.SurfaceRequest{Text: embedderDownQueryText, Mode: "lexical"},
 		},
 		{
-			// Browse does NOT touch the embedder either. Same SR-8
+			// Browse does NOT touch the embedder either. Same
 			// no-partial-degradation rule as lexical.
 			name: "browse",
 			req:  testkit.SurfaceRequest{Mode: "browse"},
@@ -204,7 +204,7 @@ func TestStatus_EmbedderDown_Row(t *testing.T) {
 	// Subtests run sequentially: each takes ~1-3s (CLI subprocess is
 	// the long tail), 8 subtests total. Parallel subtests would race
 	// the outer function's ctx cancel (fired by t.Cleanup on return);
-	// the epic gate's 600s timeout comfortably covers a serial pass
+	// the acceptance gate's 600s timeout comfortably covers a serial pass
 	// and the failure output stays readable.
 	for _, m := range modes {
 		m := m
@@ -231,7 +231,7 @@ func TestStatus_EmbedderDown_Row(t *testing.T) {
 func assertRefusedWithEmbedderReason(t *testing.T, surface, mode string, err error) {
 	t.Helper()
 	if err == nil {
-		t.Fatalf("surface %q mode %q: expected refusal, got success (SR-8 no-partial-degradation)",
+		t.Fatalf("surface %q mode %q: expected refusal, got success (no-partial-degradation)",
 			surface, mode)
 	}
 	if !strings.Contains(err.Error(), availability.ReasonEmbedderDown) {

@@ -1,7 +1,6 @@
 package core_test
 
-// Scope: the deployment resolver (deployment.go; SR-13, SR-3.3, SR-3.4,
-// SR-3.2). One mode table runs every state-directory input
+// Scope: the deployment resolver (deployment.go). One mode table runs every state-directory input
 // (connectors.yaml, visibility.yaml, instance data and the latch)
 // through both forms of the resolver: ResolveDeploymentStateDir
 // (one-shot CLI commands) and LoadDeploymentConfig + ResolveDeployment
@@ -219,7 +218,7 @@ type modeCaseD struct {
 	cliCreatesNoDB bool
 }
 
-// modeCasesD is the mode table: every SR-13 input, plus each
+// modeCasesD is the mode table: every input, plus each
 // file-level invalid variant of either file and each invalid pair over
 // a database (so the latch is really read and must stay unset).
 func modeCasesD() []modeCaseD {
@@ -677,7 +676,7 @@ func checkConfigProblemD(t *testing.T, dir string, d core.Deployment, tc modeCas
 // TestResolveDeployment_ServeKeepsTheLoadedVisibilityConfig: serve
 // resolves from the configuration it loaded at start, so editing or
 // deleting visibility.yaml afterwards changes neither the mode nor the
-// condition (SR-3.3); the CLI form, which reads on every invocation,
+// condition; the CLI form, which reads on every invocation,
 // sees the change.
 func TestResolveDeployment_ServeKeepsTheLoadedVisibilityConfig(t *testing.T) {
 	t.Parallel()
@@ -739,7 +738,7 @@ func TestResolveDeployment_ServeKeepsTheLoadedVisibilityConfig(t *testing.T) {
 }
 
 // TestResolveDeploymentStateDir_LatchSurvivesFileRemoval walks the
-// SR-13.2 sequence one state directory goes through: an instance is
+// The sequence one state directory goes through: an instance is
 // configured (the latch is set), then connectors.yaml is removed, then
 // it comes back empty. Neither later state is ever open again.
 func TestResolveDeploymentStateDir_LatchSurvivesFileRemoval(t *testing.T) {

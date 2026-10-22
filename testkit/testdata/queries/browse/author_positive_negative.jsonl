@@ -1,5 +1,4 @@
-# SR-10.4 filter-dimension author coverage (t3.o7w.yr.sc.bw / audit
-# routing). Positive uses AuthorSanjayNair — three or more items across
+# filter-dimension author coverage. Positive uses AuthorSanjayNair — three or more items across
 # two scopes today, exercising the "author matches spanning scope
 # boundaries" invariant. Negative uses AuthorUnknown — no corpus item
 # is authored by it.

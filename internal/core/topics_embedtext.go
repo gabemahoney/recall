@@ -7,7 +7,7 @@ import "strings"
 // bytes of TopicEmbeddingOverhead; the remainder covers special tokens.
 const TopicMaxEmbeddingTextBytes = TopicEmbeddingBound - TopicEmbeddingOverhead + 2
 
-// TopicEmbeddingText builds SR-3.4's embedding text: each written key, in key
+// TopicEmbeddingText builds the embedding text: each written key, in key
 // order, followed by U+000A, then one more U+000A, then the exact value bytes.
 // Keys exclude Cc, so a line feed cannot be confused with part of a key.
 // The size is the value's bytes plus the key size (including inter-key

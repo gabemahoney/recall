@@ -540,8 +540,8 @@ minutes at the defaults.
 
 D (`thread_reread_window`) is the per-cycle thread re-read window: each cycle
 picks up new replies in threads inside D, which is at most the horizon and
-equal to it by default. Under the Q32 fallback, D is shorter than the horizon,
-and a reply to a thread older than D is findable within the rescan period plus
+equal to it by default. Under the older band fallback, D is shorter than the
+horizon, and a reply to a thread older than D is findable within the rescan period plus
 one cycle, about 17 minutes at the defaults; threads inside the horizon are
 still all followed.
 

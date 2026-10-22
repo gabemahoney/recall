@@ -1,12 +1,12 @@
 package testkit
 
-// Tests: repo-wide gofmt cleanliness meta-lint (Bug b.vor).
+// Tests: repo-wide gofmt cleanliness meta-lint.
 //
-// The load-bearing defect in b.vor was not the whitespace itself but that
+// The defect was not the whitespace itself but that
 // NOTHING in the repo's standard verification path
 // (`go build ./... && go vet ./... && go test ./...`) caught repo-wide
-// gofmt drift: `go vet` does not check formatting, and each bee's own
-// formatting check was scoped to the files that bee touched, so repo-wide
+// gofmt drift: `go vet` does not check formatting, and each change's own
+// formatting check was scoped to the files that change touched, so repo-wide
 // drift was invisible by construction and accumulated silently across
 // merges. The Makefile `fmt-check` target closes the CI/local hole; this
 // test closes the `go test ./...` hole, so untagged `go test ./...` fails
@@ -40,11 +40,11 @@ package testkit
 // stale. Fresh checkouts, CI runs, and `-count=1` always re-execute and
 // catch such drift; `make fmt-check` is the always-fresh standalone gate.
 //
-// This test doubles as the regression test for b.vor: it fails (naming the
+// This test doubles as the regression test: it fails (naming the
 // file) when any committed Go file is not gofmt-clean, and passes on a
 // clean tree.
 //
-// TestFmtCheckMakeTarget (Bug b.qx5) exercises the Makefile `fmt-check`
+// TestFmtCheckMakeTarget exercises the Makefile `fmt-check`
 // gate itself, running `make -f <repo>/Makefile fmt-check` against
 // throwaway trees in t.TempDir(). The deliberately broken Go sources are
 // string literals written outside the repo at runtime — never committed,
@@ -97,7 +97,7 @@ func TestGofmtCleanRepoWide(t *testing.T) {
 		len(rel), strings.Join(rel, "\n  "))
 }
 
-// TestFmtCheckMakeTarget is the regression test for b.qx5: `make fmt-check`
+// TestFmtCheckMakeTarget is the regression test: `make fmt-check`
 // read only gofmt's stdout, so a file that does not parse (gofmt writes the
 // parse error to stderr and exits 2) or a missing gofmt binary (shell exit
 // 127) passed the gate with exit 0. The gate must fail on any gofmt stderr
@@ -107,7 +107,7 @@ func TestGofmtCleanRepoWide(t *testing.T) {
 func TestFmtCheckMakeTarget(t *testing.T) {
 	makeBin, err := exec.LookPath("make")
 	if err != nil {
-		t.Skipf("b.qx5: make not on PATH, cannot exercise the fmt-check target: %v", err)
+		t.Skipf("make not on PATH, cannot exercise the fmt-check target: %v", err)
 	}
 	makefile := filepath.Join(moduleRoot(t), "Makefile")
 	// os.Stat is recorded by the go test cache, so editing the Makefile

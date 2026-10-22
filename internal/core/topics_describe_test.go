@@ -1,7 +1,6 @@
 package core_test
 
-// Content of the shared Topic help texts (SR-14.6, Resolution 38, PRD
-// SD-4): the usage operation's description (TopicUsageDescription, both
+// Content of the shared Topic help texts: the usage operation's description (TopicUsageDescription, both
 // the recall_topic_usage tool description and `recall topic usage`'s long
 // help), the add operation's description (TopicAddDescription(), likewise),
 // the `recall topic` group help (TopicGroupHelp) and the one-line
@@ -33,12 +32,12 @@ import (
 	"github.com/gabemahoney/recall/testkit"
 )
 
-// describeUsageParams is usage's parameters in SR-5.1's documented
+// describeUsageParams is usage's parameters in the documented
 // order, by MCP property name.
 var describeUsageParams = []string{"owner", "intent"}
 
 // describeUsageRefusals is usage's refusals in tier order, and within a
-// tier in the order SR-7.2 checks them, each with its catalogue error.
+// tier in the order the core checks them, each with its catalogue error.
 var describeUsageRefusals = []struct {
 	text string
 	err  *core.TopicError
@@ -166,7 +165,7 @@ func describeParamSegmentContains(text, param string, wants ...string) error {
 }
 
 // describeUsageResultKeys is the usage result's keys in field order, read from
-// TopicUsageResult's JSON tags (SR-5.9's order).
+// TopicUsageResult's JSON tags (in order).
 func describeUsageResultKeys(t *testing.T) []string {
 	t.Helper()
 	rt := reflect.TypeOf(core.TopicUsageResult{})
@@ -208,7 +207,7 @@ func describeQuotedTextsAllowed(text string, allowed []string) error {
 // a colon and a Slack-style native ID) or a bare native ID.
 var describeExamplePosterIDPattern = regexp.MustCompile(`\b(?:[a-z][a-z0-9_-]*:)?[UW][0-9A-Z]{8,}\b`)
 
-// describeExamplesArePlaceholder requires every example owner to be the REQ-0
+// describeExamplesArePlaceholder requires every example owner to be the
 // placeholder poster ID.
 func describeExamplesArePlaceholder(text string) error {
 	for _, m := range describeExamplePosterIDPattern.FindAllString(text, -1) {
@@ -219,7 +218,7 @@ func describeExamplesArePlaceholder(text string) error {
 	return nil
 }
 
-// TestTopicsDescribe_UsageDescription pins what SR-14.6 requires of the
+// TestTopicsDescribe_UsageDescription pins the requirements of the
 // usage operation's description.
 func TestTopicsDescribe_UsageDescription(t *testing.T) {
 	desc := core.TopicUsageDescription
@@ -287,12 +286,12 @@ func TestTopicsDescribe_UsageDescription(t *testing.T) {
 	})
 }
 
-// describeAddParams is add's parameters in SR-5.1's documented order, by
+// describeAddParams is add's parameters in the documented order, by
 // MCP property name.
 var describeAddParams = []string{"key", "values", "owner", "intent"}
 
 // describeAddQuoted is every catalogue text TopicAddDescription quotes, in
-// the order it quotes them (tier order, then SR-7.2's order within a
+// the order it quotes them (tier order, then check order within a
 // tier). A text that carries numbers is the constructor's output over
 // sentinel numbers, with each sentinel renamed to the placeholder the
 // description uses.
@@ -324,7 +323,7 @@ func describeAddQuoted() []string {
 	}
 }
 
-// TestTopicsDescribe_AddDescription pins what SR-14.6 requires of the add
+// TestTopicsDescribe_AddDescription pins the requirements of the add
 // operation's description.
 func TestTopicsDescribe_AddDescription(t *testing.T) {
 	desc := core.TopicAddDescription()
@@ -437,7 +436,7 @@ func TestTopicsDescribe_AddDescription(t *testing.T) {
 	})
 }
 
-// TestTopicsDescribe_GroupHelp pins what SR-14.6 and the Subtask require
+// TestTopicsDescribe_GroupHelp pins what the contract requires
 // of the `recall topic` group help.
 func TestTopicsDescribe_GroupHelp(t *testing.T) {
 	allowedQuotes := []string{

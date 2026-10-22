@@ -1,14 +1,14 @@
 package harness
 
-// batch_test.go — SR-3.1/3.2/6/7/9/12 batch-seam wiring, correlation,
+// Batch-seam wiring, correlation,
 // failure semantics, and reporting. Driven off the manifest-fed stub
 // invoker in batch_stub_test.go so every case is hermetic and untagged.
 //
-// This file covers the batch halves of SR-13.3/13.5. Parser-structure
+// This file covers the batch path. Parser-structure
 // tests live in capture_test.go and resolution tests in resolve_test.go
 // — nothing is re-asserted here.
 //
-// All test function names begin with TestBatch so the Epic's
+// All test function names begin with TestBatch so the
 // `-run 'TestBatch|TestEndToEnd'` gate picks them up.
 
 import (
@@ -57,7 +57,7 @@ func batchSeam(inv BatchInvoker, stateDir, conceptsPath string, log *bytes.Buffe
 }
 
 // batchQueries composes a fixed set of Query rows so tests share a
-// consistent input surface. Each ID lines up with one of the SR-6 cases
+// consistent input surface. Each ID lines up with one of the cases
 // exercised below; the Expected fields are minimal — no execution is
 // performed in the pure seam tests.
 func batchQueries() []Query {
@@ -78,7 +78,7 @@ func batchQueries() []Query {
 }
 
 // -----------------------------------------------------------------------------
-// SR-1.2/1.3 input file content
+// Input file content
 // -----------------------------------------------------------------------------
 
 // TestBatchInputFileContent asserts every pinned field of the JSON the
@@ -220,13 +220,13 @@ func TestBatchInputFileContent(t *testing.T) {
 	for _, s := range forbidden {
 		if strings.Contains(in.OutputContract, s) {
 			t.Errorf("OutputContract contains forbidden CLI-usage substring %q; "+
-				"skill must author argv from workspace context (SR-1.5)", s)
+				"skill must author argv from workspace context", s)
 		}
 	}
 }
 
 // -----------------------------------------------------------------------------
-// SR-3.1 -query one-question batch composition
+// -query one-question batch composition
 // -----------------------------------------------------------------------------
 
 // TestBatchQueryFilterOneQuestion drives the pre-filtered single-ID
@@ -272,15 +272,15 @@ func TestBatchQueryFilterOneQuestion(t *testing.T) {
 }
 
 // -----------------------------------------------------------------------------
-// SR-6 per-question failure classes (via BatchSeam.Acquire directly)
+// per-question failure classes (via BatchSeam.Acquire directly)
 // -----------------------------------------------------------------------------
 
 // TestBatchPerQuestionFailureClassesAllDistinguishable drives every
-// SR-6 per-question F class in one Acquire call together with two OK
+// per-question F class in one Acquire call together with two OK
 // rows. The OK rows prove the run continues; each F row's error string
 // prefix is pairwise-distinct from all others; the OK rows' Plans are
 // populated exactly as ParseInvocation would emit. The q-filter row is a
-// b.uez regression guard at the seam layer: a --filter invocation that
+// regression guard at the seam layer: a --filter invocation that
 // once classified BatchFailUnmappedFlag now grades OK with the filter on
 // the Plan and the raw preserved.
 func TestBatchPerQuestionFailureClassesAllDistinguishable(t *testing.T) {
@@ -321,7 +321,7 @@ func TestBatchPerQuestionFailureClassesAllDistinguishable(t *testing.T) {
 		t.Errorf("q-ok outcome bad: %+v", o)
 	}
 
-	// b.uez regression guard: the --filter row grades OK (was auto-F'd as
+	//  regression guard: the --filter row grades OK (was auto-F'd as
 	// unmapped-flag), carries the filter on its Plan, and keeps its raw.
 	if o := byID["q-filter"]; !o.OK || o.FailClass != BatchFailNone || o.RawInvocation != filterInv {
 		t.Errorf("q-filter outcome bad (must be OK, was once auto-F unmapped-flag): %+v", o)
@@ -386,10 +386,10 @@ func TestBatchPerQuestionFailureClassesAllDistinguishable(t *testing.T) {
 }
 
 // TestBatchUnknownScopeAndAuthorAreSeamOKThenParserDependent covers the
-// remaining SR-6 "non-browse empty text" and "unknown scope/author"
+// remaining "non-browse empty text" and "unknown scope/author"
 // per-question cases. Unknown scope/author values that STILL tokenize
 // cleanly parse to a Plan at the seam layer (the resolver runs later
-// inside Executor.Args, per Epic t1.ou8.25); the seam therefore returns
+// inside Executor.Args); the seam therefore returns
 // OK for them. The non-browse-empty-text case (`recall query` alone)
 // also parses OK — Plan.Text is empty and Plan.Mode is empty, both
 // executor/grader concerns. This test pins the seam's contract for
@@ -445,7 +445,7 @@ func TestBatchUnknownScopeAuthorAndBareBrowseSeamPassthrough(t *testing.T) {
 }
 
 // TestBatchByIDScopeAuthorAndJSONDesignations covers the two remaining
-// SR-6 well-formed designation shapes at the seam layer: scope/author
+// well-formed designation shapes at the seam layer: scope/author
 // supplied as manifest IDs (rather than names), and a --json-bearing
 // designation. Both must grade OK, and the parser's contract must hold
 // through the seam: the ID values land verbatim on Plan.Channel/Author
@@ -497,7 +497,7 @@ func TestBatchByIDScopeAuthorAndJSONDesignations(t *testing.T) {
 	}
 
 	// --json-bearing: OK, raw preserved verbatim (incl. --json), but the
-	// flag left no trace on the Plan — no field carries it (SR-4.4 strip).
+	// flag left no trace on the Plan — no field carries it (strip).
 	oj := byID["q-json"]
 	if !oj.OK {
 		t.Errorf("q-json not OK: FailClass=%q Err=%q", oj.FailClass, oj.Err)
@@ -575,10 +575,10 @@ func TestBatchToleratesUnknownTopLevelOutputKey(t *testing.T) {
 }
 
 // -----------------------------------------------------------------------------
-// SR-7 whole-batch aborts (each distinguishable via errors.Is)
+// whole-batch aborts (each distinguishable via errors.Is)
 // -----------------------------------------------------------------------------
 
-// TestBatchAbortsAllDistinguishable drives every SR-7 abort — invoker
+// TestBatchAbortsAllDistinguishable drives every abort — invoker
 // error, timeout, output missing, output unparseable, zero designations
 // — through the same seam and confirms each returns a distinct sentinel
 // via errors.Is with no fallback outcome set.
@@ -692,7 +692,7 @@ func TestBatchAbortsAllDistinguishable(t *testing.T) {
 // -----------------------------------------------------------------------------
 
 // TestBatchPartialDesignationDoesNotAbort pins the boundary between the
-// SR-7 zero-designations abort and the SR-6 per-question no-designation
+// zero-designations abort and the per-question no-designation
 // F. With ONE designated invocation and ONE empty designation across
 // the input set the run continues: the designated ID grades OK, the
 // empty one grades F with FailClass=no-designation.
@@ -734,7 +734,7 @@ func TestBatchPartialDesignationDoesNotAbort(t *testing.T) {
 }
 
 // -----------------------------------------------------------------------------
-// SR-12.1 unmatched output ID: ignored and noted, run continues.
+// unmatched output ID: ignored and noted, run continues.
 // -----------------------------------------------------------------------------
 
 // TestBatchUnmatchedOutputIDIgnoredAndNoted plants an extra output row
@@ -776,7 +776,7 @@ func TestBatchUnmatchedOutputIDIgnoredAndNoted(t *testing.T) {
 }
 
 // -----------------------------------------------------------------------------
-// SR-12.2 output order independence.
+// output order independence.
 // -----------------------------------------------------------------------------
 
 // TestBatchOutputOrderIndependence acquires the same designated set
@@ -846,11 +846,11 @@ func TestBatchOutputOrderIndependence(t *testing.T) {
 }
 
 // -----------------------------------------------------------------------------
-// SR-9 reporting: PlannerBackend / Transport / raw_invocation-vs-Argv.
+// reporting: PlannerBackend / Transport / raw_invocation-vs-Argv.
 // -----------------------------------------------------------------------------
 
 // TestBatchReportPlannerBackendFromSeam pins Report.PlannerBackend to
-// the invoker Name() (SR-3.1: no per-question call) and confirms the
+// the invoker Name() (no per-question call) and confirms the
 // wiring flows through Runner.RunAll's report header without executing
 // any real query.
 func TestBatchReportPlannerBackendFromSeam(t *testing.T) {
@@ -901,7 +901,7 @@ func TestBatchReportPlannerBackendFromSeam(t *testing.T) {
 	}
 }
 
-// TestBatchAbortReturnsErrorNotUniformFReport confirms SR-3.2's
+// TestBatchAbortReturnsErrorNotUniformFReport confirms the
 // contract: whole-batch aborts propagate as a run-level error from
 // RunAll and NEVER produce a uniform-F report.
 func TestBatchAbortReturnsErrorNotUniformFReport(t *testing.T) {
@@ -936,7 +936,7 @@ func TestBatchAbortReturnsErrorNotUniformFReport(t *testing.T) {
 }
 
 // -----------------------------------------------------------------------------
-// SR-9 raw_invocation-vs-Argv distinctness (real execution: name-valued
+// raw_invocation-vs-Argv distinctness (real execution: name-valued
 // scope in raw, resolved-to-ID in Argv). Guarded by testing.Short() —
 // this is the ONE case that needs BuildState/BuildRecallBinary because
 // it must observe Executor.Args's resolver output on a real run.

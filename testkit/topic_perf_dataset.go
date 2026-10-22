@@ -2,7 +2,7 @@
 
 package testkit
 
-// SR-16.1 and SR-16.2's release-only Topic workloads and observations. Timing
+// and the release-only Topic workloads and observations. Timing
 // work is serial because it shares the real query embedder. This file builds
 // the unchanged latency plan and the write-lock scenarios using its shared
 // stopped-store API, plus the existing full-record vector-pass seed form.
@@ -39,7 +39,7 @@ import (
 	"github.com/gabemahoney/recall/test/perf/drainrun"
 )
 
-// The full PF-1 workload and unchanged SR-16.1 targets. Counts are shared
+// The full workload and unchanged targets. Counts are shared
 // with acceptance, so no test file creates a smaller timing workload.
 const (
 	TopicPerfSeed               uint64 = 20261016
@@ -201,7 +201,7 @@ func NewTopicPerfDataset(tb testing.TB) *TopicPerfDataset {
 }
 
 // A positive budget starts with this fixture, independently of time spent in
-// earlier tests. Zero retains the suite-bound SR-16.1 measurement deadline.
+// earlier tests. Zero retains the suite-bound measurement deadline.
 func newTopicPerfDataset(tb testing.TB, budget time.Duration) *TopicPerfDataset {
 	tb.Helper()
 	tb.Setenv(topicwritecontrol.EnvVar, "")
@@ -813,7 +813,8 @@ func TopicPerfCallHolds(recs []store.TopicTxStats, sample TopicPerfSample) []tim
 
 // CheckRecords consumes complete logs after all workers/processes have stopped.
 // The per-kind maxima include background work; only deterministic limits and
-// spacing are asserted here. SR-16.2 owns the absolute 250 ms ceiling.
+// spacing are asserted here. The lock measurements own the absolute
+// 250 ms ceiling.
 func (d *TopicPerfDataset) CheckRecords(tb testing.TB, paths []string) []store.TopicTxStats {
 	tb.Helper()
 	var recs []store.TopicTxStats
@@ -927,7 +928,7 @@ type TopicLockHandle struct {
 	Values               int
 }
 
-// TopicLockDataset extends the unchanged seven-owner SR-16.1 plan. Every live
+// TopicLockDataset extends the unchanged seven-owner plan. Every live
 // initial value has a recorded vector at its final keys/current real model.
 // The same stopped-store seeder also restores the complete pass population.
 type TopicLockDataset struct {
@@ -1032,8 +1033,8 @@ func (d *TopicLockDataset) WithStoppedStore(tb testing.TB, h *ReleaseHarness, wo
 }
 
 // TopicLockValuesOf returns exact, distinct byte-sized values. The large
-// Topics use the same English builder as SR-16.1; short/inline payloads derive
-// their lengths from the named SR-16.2 sizes and carry disjoint number prefixes.
+// Topics use the same English builder as short/inline payloads and derive
+// their lengths from the named sizes and carry disjoint number prefixes.
 func TopicLockValuesOf(scenario TopicLockScenario) []string {
 	count, size := TopicLockValues, TopicReleaseValueBytes
 	switch scenario {
@@ -1067,7 +1068,7 @@ func TopicLockValuesOf(scenario TopicLockScenario) []string {
 	return out
 }
 
-// Build first reuses SR-16.1's exact 7x100x250 seeding. Extra foreground
+// Build first reuses the exact 7x100x250 seeding. Extra foreground
 // Topics use the authorized seed forms, then record every current-key vector.
 // The killed-add Topic starts with collision padding from SeedTopicReadBoundSplit
 // and absent requested values: a permitted later call stages real mutations.

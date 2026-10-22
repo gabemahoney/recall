@@ -1,6 +1,6 @@
 package config_test
 
-// Tests: topics.yaml, the per-owner Topic caps (SR-4.1, SR-4.4), and the
+// Tests: topics.yaml, the per-owner Topic caps, and the
 // embedding-bound constants it shares with internal/core — the path
 // helper, the documented keys and defaults, every valid form, every
 // invalid class with its problem text, which problem a file with
@@ -37,11 +37,11 @@ package config_test
 //     visibility.yaml's, compared through those loaders' own error
 //     lines.
 //   - The bound constants: config's copies equal internal/core's, and
-//     core's equal SR-4.4's documented values.
+//     core's equal the documented values.
 //
 // Not covered here: serve's start gate, the commands that must not read
 // the file, and the testkit options that write it (cmd/recall,
-// test/acceptance, testkit); the one-shot Topic CLI load (Epic 5b).
+// test/acceptance, testkit); the one-shot Topic CLI load (cmd/recall).
 
 import (
 	"errors"
@@ -176,7 +176,7 @@ func TestTopicsConfigPath(t *testing.T) {
 }
 
 // TestTopicsConfigSchema pins the keys, their order and the defaults to
-// SR-4.1's table.
+// the contract’s table.
 func TestTopicsConfigSchema(t *testing.T) {
 	if got, want := config.TopicsConfigKeys(), testkit.TopicsConfigKeys(); !slices.Equal(got, want) {
 		t.Errorf("TopicsConfigKeys = %q, want %q", got, want)
@@ -207,7 +207,7 @@ func TestTopicsConfigSchema(t *testing.T) {
 
 // TestTopicsEmbeddingBoundConstants pins config's copies of B and the
 // overhead to internal/core's, the source of truth, and core's to
-// SR-4.4's documented values. Changing either copy fails here.
+// the contract’s documented values. Changing either copy fails here.
 func TestTopicsEmbeddingBoundConstants(t *testing.T) {
 	cases := []struct {
 		name               string

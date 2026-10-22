@@ -211,7 +211,7 @@ func SeedTopicMergeState(tb testing.TB, stateDir, owner string, moved, collapsed
 	return
 }
 
-// SeedTopicMergeBoundState seeds the named CE-18 scenario before caps are
+// SeedTopicMergeBoundState seeds the named scenario before caps are
 // lowered; each original Topic is valid under the ordinary defaults.
 func SeedTopicMergeBoundState(tb testing.TB, stateDir, owner string, sc TopicMergeBound) {
 	tb.Helper()

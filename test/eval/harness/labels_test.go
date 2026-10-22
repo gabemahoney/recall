@@ -108,8 +108,8 @@ func TestQuerySetCoverage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Upper bound raised from 25 to 30 by b.3pi (plan b.55k), which
-	// appends the six current-decision queries to the 20 legacy ones.
+	// The upper bound is 30 to accommodate the six current-decision
+	// queries appended to the 20 legacy ones.
 	if n := len(queries); n < 15 || n > 30 {
 		t.Fatalf("query count = %d, want 15..30", n)
 	}
@@ -135,7 +135,7 @@ func TestQuerySetCoverage(t *testing.T) {
 }
 
 // TestLabelsCurrentDecisionShape pins the current-decision labeling
-// rules from Epic t1.55k.ck:
+// rules:
 //   - kind current_decision is used exactly by category current-decision;
 //   - every current and stale label is a #zine message (by manifest key);
 //   - chronology: every stale label is earlier than every current label

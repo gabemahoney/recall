@@ -1,7 +1,6 @@
 package store
 
-// The value hash, by-bytes lookups and the Topic vector primitives (SR-2.1,
-// SR-8.1; Resolutions 41, 42 and 61; migration 015).
+// The value hash, by-bytes lookups and the Topic vector primitives (migration 015).
 //
 // # The value hash and by-bytes lookups
 //
@@ -33,8 +32,8 @@ package store
 //
 // vec0 (v0.1.6) answers a delete whose predicate is a key set or a
 // partition filter by scanning the whole table (about 375 ms at 200,000
-// rows and 0.6 s at 351,400, whatever the set's size; SRD "vec0 deletes
-// at Topic scale"). Vector rows are therefore deleted only by primary
+// rows and 0.6 s at 351,400, whatever the set's size). Vector rows are
+// therefore deleted only by primary
 // key: deleteTopicVectors prepares one `DELETE ... WHERE vector_key = ?`
 // and runs it once per derived key, and no key-set or partition-filtered
 // vector delete exists anywhere in the store. vec0 reads a vector before
@@ -252,7 +251,7 @@ type topicLargestStep struct {
 
 // largestLiveTopicValue returns the byte length of the largest live value
 // belonging to topicID, a Topic of ownerID the caller resolved as live (the
-// alias-add and merge bounds, SR-4.4). Outstanding merged sources share the
+// alias-add and merge bounds). Outstanding merged sources share the
 // same counter. It reads the stored sources' entries of
 // topic_values_by_length from the largest down, skips every row that is no
 // longer live (topicValueLive, the shared definition) and stops at the first

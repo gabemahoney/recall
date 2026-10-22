@@ -1,20 +1,19 @@
 package acceptance
 
 // Forced-write-failure and logging-off invocation-log acceptance for the MCP
-// side of SR-8.4 / SR-5.1 (epic t1.d9w.ph, task t2.d9w.ph.s7, subtask
-// t3.d9w.ph.s7.q8). This file proves TWO negative postures about the SR-5
+// side. This file proves TWO negative postures about the
 // invocation-log recorder as seen across a LIVE `recall serve` Streamable HTTP
 // surface: a forced write failure is invisible to the client, and a
 // logging-off server is structurally the pre-feature server.
 //
-// # What "byte-identical (scoped per SR-8.3)" means here (PM-pinned)
+// # What "byte-identical (scoped)" means here
 //
 // The two rejections this file drives — a schema-boundary violation
 // (RejectionMCPSchema) and a handler-level validation rejection
 // (RejectionMCPHandler) — surface as tool errors: CallToolResult.IsError=true
 // with a self-descriptive TextContent block, NOT JSON-RPC error objects (that
 // is the mcp_dispatch / unknown-tool shape covered by
-// invocation_log_dispatch_test.go). SR-8.3's "byte-identical" principle is
+// invocation_log_dispatch_test.go). The contract’s "byte-identical" principle is
 // therefore applied to the TOOL-ERROR RESULT CONTENT — the IsError flag plus
 // the concatenated TextContent bytes — and NOT to any JSON-RPC error object
 // (there is none) or the session / SSE transport framing (excluded by
@@ -28,7 +27,7 @@ package acceptance
 // # Forced write failure (the logging-on-broken half)
 //
 // A LOGGING-ON resident subprocess has the recorder-bearing middleware
-// installed (it rides the SR-7 RECALL_QUERY_LOG gate — config.QueryLogOn), so a
+// installed (it rides the RECALL_QUERY_LOG gate — config.QueryLogOn), so a
 // schema or handler rejection WOULD write an invocation_log row. We force that
 // write to fail by renaming the table out from under the resident's shared
 // SQLite file:
@@ -48,7 +47,7 @@ package acceptance
 //
 // With the table broken, each rejection response must be identical (scoped as
 // above) to the SAME call against a LOGGING-OFF control run — the recorder's
-// write failure is swallowed (SR-1.3) and cannot perturb the client-visible
+// write failure is swallowed and cannot perturb the client-visible
 // tool error. The server keeps serving (a well-formed browse still succeeds),
 // and zero rows persist from the broken window.
 //
@@ -83,15 +82,15 @@ import (
 
 // invocationRejectionCase names a tool-error-producing recall_query call and
 // the rejection class it exercises. Both cases reach the handler as fresh
-// (cursorless) queries via callRecallQuery — which injects the SR-5.2 default
+// (cursorless) queries via callRecallQuery — which injects the default
 // intent — so neither trips the intent-required refusal before its intended
 // gate. schema fires at the registration boundary (mode enum) BEFORE the
 // handler runs; handler fires inside handleQuery (k over the cap). The args
 // carry no corpus literals (a bogus mode value and an out-of-range k), so the
-// SR-10.1 no-literals lint does not apply.
+// no-literals lint does not apply.
 type invocationRejectionCase struct {
 	name string
-	// class is documentary: it records which SR-5 rejection class the call
+	// class is documentary: it records which rejection class the call
 	// exercises so a reader can map the case to core.RejectionMCPSchema /
 	// core.RejectionMCPHandler without re-deriving it from the args.
 	class core.RejectionClass
@@ -123,7 +122,7 @@ func invocationRejectionCases() []invocationRejectionCase {
 	}
 }
 
-// toolErrorSnapshot is the SR-8.3-scoped view of a rejection response: the
+// toolErrorSnapshot is the content-scoped view of a rejection response: the
 // IsError flag and the concatenated TextContent bytes, and NOTHING else (no
 // StructuredContent, no session/SSE framing, no JSON-RPC envelope). Two
 // snapshots comparing equal is the "byte-identical (scoped)" claim for a
@@ -219,7 +218,7 @@ func assertNoInvocationRows(t *testing.T, label, stateDir string) {
 
 // assertServerServes issues a well-formed browse recall_query on the live
 // session and fails if it does not return a non-error page. This is the
-// liveness half of SR-8.4: a swallowed recorder write failure must not crash
+// liveness half of a swallowed recorder write failure must not crash
 // the process or wedge the Streamable HTTP session.
 func assertServerServes(t *testing.T, label string, mt *mcpTest) {
 	t.Helper()
@@ -235,13 +234,13 @@ func assertServerServes(t *testing.T, label string, mt *mcpTest) {
 	}
 }
 
-// TestInvocationLogForcedWriteFailureAndLoggingOff is the combined SR-8.4 /
-// SR-5.1 negative witness. Two residents answer the SAME two rejection calls: a
+// TestInvocationLogForcedWriteFailureAndLoggingOff is the combined
+// negative witness. Two residents answer the SAME two rejection calls: a
 // LOGGING-ON resident whose invocation_log table has been renamed away (so every
-// recorder write fails and is swallowed per SR-1.3), and a LOGGING-OFF control
+// recorder write fails and is swallowed), and a LOGGING-OFF control
 // resident whose nil recorder never writes. For each rejection, the two
 // tool-error results must be identical — scoped to IsError + TextContent bytes
-// (SR-8.3 principle applied to tool-error content). Both servers keep serving
+// (principle applied to tool-error content). Both servers keep serving
 // after the rejections, and BOTH persist zero rows: the logging-off run because
 // the nil recorder writes nothing, and the broken run because its writes
 // targeted the absent invocation_log name (the table is restored in cleanup

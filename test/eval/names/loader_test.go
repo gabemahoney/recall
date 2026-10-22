@@ -1,12 +1,11 @@
 package names
 
-// Tests: the name-eval loader's contract on synthetic sets (SR-10.1,
-// SR-18.4): validation (every rejection class, each naming its file and
+// Tests: the name-eval loader's contract on synthetic sets: validation (every rejection class, each naming its file and
 // entry) and the per-category counts and shortfall it reports. Every set
 // here comes from the synthetic builder (synthset_test.go), in memory or
 // under t.TempDir().
 //
-// Out of scope: the committed set's own content and integrity (PRD
+// Out of scope: the committed set's own content and integrity (contract
 // examples, distractors, counts), which the committed-set integrity test
 // covers.
 
@@ -127,7 +126,7 @@ func TestLoaderRejectsInvalidSets(t *testing.T) {
 	q0 := fmt.Sprintf("query %q", synthQueryID(SoundAlike, 0))
 	part := fmt.Sprintf("poster %q: name #1: part #2", synthPosterID(1))
 	corpusSrc := fmt.Sprintf("source %q", synthCorpusSource)
-	prdSrc := fmt.Sprintf("source %q", synthPRDSource)
+	projectSrc := fmt.Sprintf("source %q", synthProjectSource)
 
 	distractorPoster := fmt.Sprintf("poster %q", synthPosterID(distractor))
 	q1 := fmt.Sprintf("query %q", synthQueryID(SoundAlike, 1))
@@ -194,18 +193,18 @@ func TestLoaderRejectsInvalidSets(t *testing.T) {
 		},
 		{
 			name:   "query source that does not feed the query's category",
-			mutate: func(t *testing.T, s *synthSet) { s.Queries[0].Source = synthPRDSource },
+			mutate: func(t *testing.T, s *synthSet) { s.Queries[0].Source = synthProjectSource },
 			want:   []synthViolation{{ErrSourceScope, QueriesFile, q0}},
 		},
 		{
 			name:   "name part source that does not feed poster names",
-			mutate: func(t *testing.T, s *synthSet) { s.Posters[1].Names[0].Parts[1].Source = synthPRDSource },
+			mutate: func(t *testing.T, s *synthSet) { s.Posters[1].Names[0].Parts[1].Source = synthProjectSource },
 			want:   []synthViolation{{ErrSourceScope, PostersFile, part}},
 		},
 		{
 			name:   "source retrieval date that is not YYYY-MM-DD",
-			mutate: func(t *testing.T, s *synthSet) { s.source(t, synthPRDSource).Retrieved = "02/01/2026" },
-			want:   []synthViolation{{ErrIncompleteSource, ProvenanceFile, prdSrc}},
+			mutate: func(t *testing.T, s *synthSet) { s.source(t, synthProjectSource).Retrieved = "02/01/2026" },
+			want:   []synthViolation{{ErrIncompleteSource, ProvenanceFile, projectSrc}},
 		},
 		{
 			name:   "corpus source with a share-alike licence",
@@ -218,14 +217,14 @@ func TestLoaderRejectsInvalidSets(t *testing.T) {
 			want:   []synthViolation{{ErrLicense, ProvenanceFile, corpusSrc}},
 		},
 		{
-			name:   "corpus source with the prd-only licence",
-			mutate: func(t *testing.T, s *synthSet) { s.source(t, synthCorpusSource).License = LicensePRD },
+			name:   "corpus source with the project-example-only licence",
+			mutate: func(t *testing.T, s *synthSet) { s.source(t, synthCorpusSource).License = LicenseProjectExample },
 			want:   []synthViolation{{ErrLicense, ProvenanceFile, corpusSrc}},
 		},
 		{
-			name:   "prd source with a corpus licence",
-			mutate: func(t *testing.T, s *synthSet) { s.source(t, synthPRDSource).License = "CC0-1.0" },
-			want:   []synthViolation{{ErrLicense, ProvenanceFile, prdSrc}},
+			name:   "project-example source with a corpus licence",
+			mutate: func(t *testing.T, s *synthSet) { s.source(t, synthProjectSource).License = "CC0-1.0" },
+			want:   []synthViolation{{ErrLicense, ProvenanceFile, projectSrc}},
 		},
 		{
 			name: "query with an unknown category",
@@ -238,10 +237,10 @@ func TestLoaderRejectsInvalidSets(t *testing.T) {
 		{
 			name: "source feeding an unknown category",
 			mutate: func(t *testing.T, s *synthSet) {
-				src := s.source(t, synthPRDSource)
+				src := s.source(t, synthProjectSource)
 				src.Feeds = append(src.Feeds, "misspelling")
 			},
-			want: []synthViolation{{ErrUnknownCategory, ProvenanceFile, prdSrc + `: feeds "misspelling"`}},
+			want: []synthViolation{{ErrUnknownCategory, ProvenanceFile, projectSrc + `: feeds "misspelling"`}},
 		},
 		{
 			name:   "recorded category count disagrees with the data",
@@ -309,7 +308,7 @@ func TestLoaderRejectsInvalidSets(t *testing.T) {
 			},
 		},
 	}
-	// A source missing any one required field; the prd source is used by
+	// A source missing any one required field; the project-example source is used by
 	// no entry, so the incompleteness is the only violation.
 	for _, f := range []struct {
 		field string
@@ -325,8 +324,8 @@ func TestLoaderRejectsInvalidSets(t *testing.T) {
 	} {
 		cases = append(cases, rejectCase{
 			name:   "source missing " + f.field,
-			mutate: func(t *testing.T, s *synthSet) { f.clear(s.source(t, synthPRDSource)) },
-			want:   []synthViolation{{ErrIncompleteSource, ProvenanceFile, prdSrc}},
+			mutate: func(t *testing.T, s *synthSet) { f.clear(s.source(t, synthProjectSource)) },
+			want:   []synthViolation{{ErrIncompleteSource, ProvenanceFile, projectSrc}},
 		})
 	}
 
@@ -367,20 +366,20 @@ func TestLoaderRejectsInvalidSets(t *testing.T) {
 		},
 		{
 			name:   "source with no id",
-			mutate: func(t *testing.T, s *synthSet) { s.source(t, synthPRDSource).ID = "" },
+			mutate: func(t *testing.T, s *synthSet) { s.source(t, synthProjectSource).ID = "" },
 			want:   []synthViolation{{ErrInvalid, ProvenanceFile, "source #2"}},
 		},
 		{
 			name: "duplicate source id",
 			mutate: func(t *testing.T, s *synthSet) {
-				s.Provenance.Sources = append(s.Provenance.Sources, *s.source(t, synthPRDSource))
+				s.Provenance.Sources = append(s.Provenance.Sources, *s.source(t, synthProjectSource))
 			},
-			want: []synthViolation{{ErrInvalid, ProvenanceFile, prdSrc}},
+			want: []synthViolation{{ErrInvalid, ProvenanceFile, projectSrc}},
 		},
 		{
 			name:   "source of an unknown kind",
-			mutate: func(t *testing.T, s *synthSet) { s.source(t, synthPRDSource).Kind = "dictionary" },
-			want:   []synthViolation{{ErrInvalid, ProvenanceFile, prdSrc}},
+			mutate: func(t *testing.T, s *synthSet) { s.source(t, synthProjectSource).Kind = "dictionary" },
+			want:   []synthViolation{{ErrInvalid, ProvenanceFile, projectSrc}},
 		},
 		{
 			name:   "poster with no id",
@@ -594,8 +593,8 @@ func TestLoaderAcceptsNearMisses(t *testing.T) {
 			},
 		},
 		{
-			name:   "query from the prd source in a category it feeds",
-			mutate: func(t *testing.T, s *synthSet) { s.Queries[4].Source = synthPRDSource },
+			name:   "query from the project-example source in a category it feeds",
+			mutate: func(t *testing.T, s *synthSet) { s.Queries[4].Source = synthProjectSource },
 		},
 		{
 			// Each category's corpus-sourced queries equal its targets
@@ -611,11 +610,11 @@ func TestLoaderAcceptsNearMisses(t *testing.T) {
 			},
 		},
 		{
-			// Query 4 is the first nickname query; from the prd source it
+			// Query 4 is the first nickname query; from the project-example source it
 			// leaves 1 corpus-sourced nickname query, which 1 target covers.
-			name: "prd query not counted against its category's uncapped targets",
+			name: "project-example query not counted against its category's uncapped targets",
 			mutate: func(t *testing.T, s *synthSet) {
-				s.Queries[4].Source = synthPRDSource
+				s.Queries[4].Source = synthProjectSource
 				s.addUncapped().Uncapped[2].TargetsWithEntry = 1
 			},
 		},

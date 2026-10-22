@@ -5,7 +5,7 @@ package testkit
 // (availability.DefaultProbeTimeout) still gives the status a prompt read
 // gives, connector block included. Under full-suite load such a read
 // once missed that deadline, the block was dropped and admin status had
-// no entry for the instance (b.r4f).
+// no entry for the instance.
 //
 // In package testkit (not testkit_test): the slow read (a
 // SlowConnectorHealth over Status's own source) is injected through the

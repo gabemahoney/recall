@@ -1,6 +1,6 @@
 package supervise_test
 
-// Scope: the restart policy (SR-16.2) as pure logic driven by the
+// Scope: the restart policy as pure logic driven by the
 // package's FakeClock — the relaunch delay after successive quick exits
 // (first relaunch bound, exponential growth, the 2 min cap), the reset
 // after a long healthy run, and the restarts-in-the-last-hour window as

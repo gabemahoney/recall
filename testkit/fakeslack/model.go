@@ -164,7 +164,7 @@ type Message struct {
 }
 
 // Scenario is the whole data set a fake serves. DefaultScenario returns
-// the Epic 19 data; a test may extend a copy before Start, using
+// the default scenario data; a test may extend a copy before Start, using
 // constants only.
 type Scenario struct {
 	Team Team

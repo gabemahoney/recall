@@ -1,6 +1,6 @@
 package main
 
-// -force-max-total flag-boundary validation (bee b.vo2). Scope: the
+// -force-max-total flag-boundary validation . Scope: the
 // negative-value rejection that run() performs immediately after
 // flag.Parse(), before any corpus load. A negative value must return the
 // "must be >= 1" error; 0 and positive values are accepted by the
@@ -14,7 +14,7 @@ import (
 	"strings"
 	"testing"
 
-	_ "github.com/gabemahoney/recall/testkit/proctmp" // a private, reaped TMPDIR for this test binary (b.hwb)
+	_ "github.com/gabemahoney/recall/testkit/proctmp" // a private, reaped TMPDIR for this test binary
 )
 
 // withArgs installs args as os.Args and a fresh flag.CommandLine for the

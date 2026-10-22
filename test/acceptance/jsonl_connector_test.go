@@ -1,7 +1,6 @@
 package acceptance
 
-// JSONL connector end to end (Epic 9 AC 1, 3 for a failed read, and 4;
-// SR-6.3): fixture cycles run in-process through the real cycle runner
+// JSONL connector end to end: fixture cycles run in-process through the real cycle runner
 // and core sink into a real store (testkit Options.JSONL), and the
 // stored outcome is asserted:
 //
@@ -31,9 +30,9 @@ package acceptance
 //     error, member rows unchanged.
 //
 // Every expected value comes from testkit constants. Not here: parsing
-// classification (internal/ingest/jsonl), the SR-7 poster rules and
+// classification (internal/ingest/jsonl), the poster rules and
 // cycle mechanics (internal/core, internal/connector), and thread keys
-// and metadata (a later Task).
+// and metadata (a later).
 
 import (
 	"context"
@@ -203,7 +202,7 @@ func jsonlBoolEq(a, b *bool) bool {
 	return (a == nil) == (b == nil) && (a == nil || *a == *b)
 }
 
-// TestJSONL_FixtureInventory is Epic 9 AC 1: one cycle over the main
+// TestJSONL_FixtureInventory checks inventory: one cycle over the main
 // fixture stores exactly the items, posters, accrued names,
 // conversations and memberships the constants declare; a later cycle
 // with nothing appended is a fresh, complete snapshot that stores no
@@ -351,7 +350,7 @@ func TestJSONL_AppendScriptsLeaveTheDeclaredEndState(t *testing.T) {
 	}
 }
 
-// TestJSONL_RestartRebuildsMembershipWithNoNewItems is Epic 9 AC 4: a
+// TestJSONL_RestartRebuildsMembershipWithNoNewItems checks restart behavior: a
 // restart drops the connector's in-memory view; the next cycle rebuilds
 // posters and membership from the whole file (records long before the
 // stored position included), applies a record appended meanwhile, and
@@ -394,7 +393,7 @@ func TestJSONL_RestartRebuildsMembershipWithNoNewItems(t *testing.T) {
 	}
 }
 
-// TestJSONL_ShrinkOrReplacementIsReReadWithoutDuplicates is Epic 9 AC 4:
+// TestJSONL_ShrinkOrReplacementIsReReadWithoutDuplicates checks restart behavior:
 // a file that shrinks, or is rewritten in place or replaced without
 // shrinking, is read again from the start; re-delivered messages are
 // absorbed, new ones stored once, and membership follows the new file.
@@ -470,8 +469,8 @@ func jsonlWantMalformedLineState(t *testing.T, h *testkit.Handle, j *testkit.JSO
 	}
 }
 
-// TestJSONL_MalformedLineStopsIngestThenResumesWhenFixed is Epic 9 AC 4
-// and the PM decision for a malformed line mid-file: the records before
+// TestJSONL_MalformedLineStopsIngestThenResumesWhenFixed checks recovery after a
+// and the mapping rule for a malformed line mid-file: the records before
 // it are stored, membership changes included, and nothing at or after
 // it; health reports malformed_source with the 1-based line; every
 // snapshot attempt is an error. The state holds on a further cycle, and
@@ -726,7 +725,7 @@ func TestJSONL_RefusalsStoreNothingFromTheRefusedLineOn(t *testing.T) {
 	}
 }
 
-// TestJSONL_MissingFileIsSourceUnavailable is Epic 9 AC 3 for a failed
+// TestJSONL_MissingFileIsSourceUnavailable checks a failed
 // read: a missing file records source_unavailable, marks every
 // conversation's snapshot attempt as an error with the last success
 // kept, and leaves member rows and items unchanged; once the file is

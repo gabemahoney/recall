@@ -58,7 +58,7 @@ the late-root thread. `JSONLHarness.AppendScript` appends them.
 
 No test file outside `testkit` may contain a fixture ID, name or
 token as a literal; use the constants. The distinctive literals are in
-the SR-10.1 deny-set (`AllJSONLIDLiterals` and `AllJSONLTextLiterals`).
+the corpus-literal deny-set (`AllJSONLIDLiterals` and `AllJSONLTextLiterals`).
 No test file contains inline JSONL either: build records with
 `JSONLRecord` and render them with the helpers in
 `testkit/jsonl_records.go`.

@@ -1,10 +1,10 @@
 package propagate_test
 
-// Crash-restart durability tests for the E11 propagation queue
-// (t3.o7w.4m.tf.ta). SR-1.7 guarantees that an accepted-but-unprocessed
+// Crash-restart durability tests for the propagation queue.
+// An accepted-but-unprocessed
 // edit or delete event survives a process crash and is drained exactly
 // once on the next boot. These tests exercise that guarantee end-to-end
-// against BOTH edit and delete work items (PM-required: both kinds
+// against BOTH edit and delete work items (required: both kinds
 // covered).
 //
 // Placement rationale: this file lives with the propagate handlers —
@@ -18,7 +18,7 @@ package propagate_test
 // store handle and re-opens the SAME on-disk SQLite file — modelling a
 // SIGKILL exactly at the boundary of the durability contract (WAL
 // committed, in-memory state lost). No filesystem corruption injection
-// is needed; SR-1.7 is about durability across process death, not
+// is needed; the contract is about durability across process death, not
 // about storage-tier failure.
 
 import (
@@ -167,7 +167,7 @@ func buildWorkers(t *testing.T, s *store.Store) (*propagate.EditWorker, *propaga
 }
 
 // TestCrashRestart_EditAndDelete_SurviveAndDrainExactlyOnce is the
-// primary SR-1.7 acceptance:
+// primary acceptance:
 //
 //  1. Load a fresh corpus.
 //  2. Emit one edit and one delete event via the sink; do NOT drain.
@@ -325,7 +325,7 @@ func TestCrashRestart_InProgressRowReplayed(t *testing.T) {
 	_ = row // ID not asserted directly; the count discipline covers it.
 
 	// Restart WITHOUT completing/retrying. A naive queue would leave
-	// the row claimed forever; the SR-1.7 contract is that the next
+	// the row claimed forever; the contract is that the next
 	// process moves it back to 'pending' on start.
 	testkit.Restart(t, h)
 

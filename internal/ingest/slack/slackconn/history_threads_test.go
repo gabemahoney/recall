@@ -1,8 +1,8 @@
 package slackconn_test
 
-// Scope: thread tracking across cycles after the backfill (SR-5.4
-// thread tracking, SR-4.5 Slack thread keys, the emission rule; Epic 19
-// AC 2), in-process through the testkit Slack harness against the fake
+// Scope: thread tracking across cycles after the backfill (thread tracking,
+// Slack thread keys, the emission rule), in-process through the testkit Slack
+// harness against the fake
 // Slack Web API's default scenario. Each test backfills in one cycle
 // (the clock stands still during it), then moves the clock by the
 // default cycle interval before every later cycle, so "within five
@@ -41,7 +41,7 @@ package slackconn_test
 // the mark when a thread's fetch finds no reply up to its latest_reply
 // (history_thread_marks_test.go); the trailing rescan (its own tests
 // next to rescan.go; tests here that pin per-cycle request counts or
-// "never re-delivered" run with SlackOptions.NoRescan) and the Q32
+// "never re-delivered" run with SlackOptions.NoRescan) and the older-band fallback
 // band re-read (band_test.go); store-level thread state
 // (internal/store).
 
@@ -417,7 +417,7 @@ func TestThreads_LateRootKeyedWithoutAnEdit(t *testing.T) {
 }
 
 // TestThreads_SourceEditOfAFetchedMessageIsNotSeen pins a property of
-// the per-cycle path alone (Epic 19's emission rule): it emits only
+// the per-cycle path alone (the emission rule): it emits only
 // messages recall has not fetched, so it never re-delivers a source
 // edit. With the trailing rescan on, as in production, an edit inside
 // rescan_window is picked up by the rescan; that is covered by the

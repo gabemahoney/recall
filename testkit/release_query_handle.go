@@ -2,7 +2,7 @@
 
 package testkit
 
-// OpenReleaseQueryHandle (Epic E16 / t3.o7w.yr.qt.3y) returns a
+// OpenReleaseQueryHandle returns a
 // *Handle suitable for LoadQueries's external-ID resolution against a
 // state dir the release harness already populated via
 // LoadAndDrainCorpus. It does NOT re-ingest — that would trip UNIQUE
@@ -14,7 +14,7 @@ package testkit
 //
 // The optional bulk channel (AllOptionalItemExternalIDs) is included
 // because LoadAndDrainCorpus opts in to AllOptionalChannels — the
-// SR-5.4 contract entries reference those items.
+// contract entries reference those items.
 //
 // The returned Handle is release-tier enriched:
 //
@@ -37,7 +37,7 @@ import (
 )
 
 // releaseQueryAvailability is the release-tier core.AvailabilityChecker
-// used by RunEntry via Handle.Availability. It applies the same SR-8
+// used by RunEntry via Handle.Availability. It applies the same
 // precedence as the full availability.Probes fan-out for the two fault
 // signals that fault-matrix RunEntry calls must see:
 //
@@ -47,12 +47,12 @@ import (
 //     ReasonEmbedderDown, reporting the embedder-only fact. Tested at
 //     the point where RunEntry dispatches core.Query, which passes no
 //     deployment kind, so the query is open mode's: mode=browse queries
-//     that hit the embedder_down fault are correctly refused (SR-8
-//     no-partial-degradation, which SR-14.4 keeps for open mode; a
+//     that hit the embedder_down fault are correctly refused (
+//     no-partial-degradation, which keeps for open mode; a
 //     connector deployment would still serve browse and lexical).
 //
 // The chunker is NOT checked: chunker-down leaves the query path up
-// (SR-8 D5 ingest-only signal).
+// (ingest-only signal).
 //
 // DB and chunker probes are also omitted because the Handle's store
 // connection is a read-only reader opened for query purposes only; the
@@ -64,7 +64,7 @@ import (
 // behaviour for a live process; the check here is the test's own, an
 // /info and an /embed round trip to a real TEI, and on a loaded host a
 // slow but healthy TEI can miss 500ms, so a query would be refused as
-// embedder down on host speed (b.eft). The TEI client's own per-request
+// embedder down on host speed. The TEI client's own per-request
 // timeout still ends a hung round trip sooner than the backstop. The
 // embedder_down fault does not wait on it: the blocked TCPFaultProxy
 // closes each connection at once, so the check fails at once.
@@ -73,7 +73,7 @@ type releaseQueryAvailability struct {
 	teiHealth     availability.HealthChecker
 }
 
-// QueryVerdict implements core.AvailabilityChecker following SR-8
+// QueryVerdict implements core.AvailabilityChecker following
 // precedence (upgrade > embedder) for the signals this checker covers.
 func (c *releaseQueryAvailability) QueryVerdict(ctx context.Context) availability.QueryVerdict {
 	// 1. Upgrade in progress — highest precedence.

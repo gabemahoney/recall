@@ -2,11 +2,10 @@ package testkit
 
 // Tests: engineered lexical fixtures — corpus token distributions
 // match the constants that name them, and every seeded lexical query
-// entry passes the runner against a freshly-loaded corpus
-// (t3.o7w.co.f3.e2).
+// entry passes the runner against a freshly-loaded corpus.
 //
 // These live in `package testkit` on the same terms as corpus_test.go:
-// SR-10.1 forbids corpus literals outside testkit, and pinning token
+// The fixture rule forbids corpus literals outside testkit, and pinning token
 // distributions requires reaching into item text — the one place that
 // is legal.
 

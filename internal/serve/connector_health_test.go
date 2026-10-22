@@ -1,7 +1,7 @@
 package serve_test
 
 // Connector health and the ingest source as serve wires them into
-// status (SR-14.3, b.u26).
+// status.
 //
 // Scope: what the store-backed health source hands the aggregator (one
 // record per enabled instance, sorted by name; a disabled instance's
@@ -20,7 +20,7 @@ package serve_test
 // dial sidecars.
 // The connector read runs under testkit.ProbeBackstopTimeout, not serve's
 // per-probe deadline, so a read slower than serve's deadline on a loaded
-// host still hands over its records (b.eft).
+// host still hands over its records.
 //
 // Not here: the aggregation rules themselves
 // (internal/availability/aggregator_test.go), the per-probe deadline
@@ -193,7 +193,7 @@ func TestConnectorHealthSource_EnabledInstancesOnly(t *testing.T) {
 
 // TestConnectorHealthSource_LineOnlyForMalformedSource pins that a line
 // in the stored detail reaches status only for a malformed_source
-// state: the same "line N; ..." detail under another state yields no
+// state: the same "line N;..." detail under another state yields no
 // line.
 func TestConnectorHealthSource_LineOnlyForMalformedSource(t *testing.T) {
 	const (
@@ -256,7 +256,7 @@ func TestConnectorHealthSource_NoBlockWithoutEnabledInstances(t *testing.T) {
 }
 
 // TestIngestSourceConfigured pins the ingest-source rule on both
-// providers (b.u26): a deployment has an ingest source exactly when at
+// providers: a deployment has an ingest source exactly when at
 // least one connector instance, enabled or not, is configured. Open
 // mode, a config error (its instances are unknown) and a latch with no
 // instance have none, so their ingest path reports ReasonNoIngestSource,
@@ -297,7 +297,7 @@ func TestIngestSourceConfigured(t *testing.T) {
 }
 
 // TestConnectorHealthSource_RateLimitAndRequestCounts pins the request
-// accounting both providers read (SR-4.3, SR-5.2): an enabled
+// accounting both providers read: an enabled
 // instance's recorded rate-limited flag, and its per-method figures over
 // the 60-minute window judged on the probes' clock (the stored minutes
 // are months before the wall clock, so a wall-clock window would show
@@ -358,7 +358,7 @@ func TestConnectorHealthSource_RateLimitAndRequestCounts(t *testing.T) {
 }
 
 // TestConnectorHealthSource_SlowReadKeepsTheRecords pins that readHealth,
-// the read every case here makes, does not depend on host speed (b.eft):
+// the read every case here makes, does not depend on host speed:
 // on both providers a connector-health read that takes twice serve's
 // per-probe deadline gives the records a prompt read gives, with no
 // error.

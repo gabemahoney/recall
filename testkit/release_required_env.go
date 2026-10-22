@@ -1,6 +1,6 @@
 package testkit
 
-// requiredEnv (Epic E16 / t3.o7w.yr.qt.3y) lives in an UNTAGGED file so
+// requiredEnv lives in an UNTAGGED file so
 // the release harness's env-var error text is pinnable by a plain
 // (untagged) unit test — no `-tags release` build, no live dial. The
 // helper is release-tier logic (only called from release_harness.go's

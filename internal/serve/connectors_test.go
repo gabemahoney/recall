@@ -1,6 +1,6 @@
 package serve_test
 
-// Scope: the connector scheduler (SR-4.2 serve wiring) through its
+// Scope: the connector scheduler (serve wiring) through its
 // seams: the runner factory, the scheduler clock and log, and
 // Runtime.StartConnectors. Pinned here:
 //
@@ -20,7 +20,7 @@ package serve_test
 //
 // End-to-end cycling of real instances, disabled instances and health
 // in status are pinned in test/acceptance. The runner's own cycle
-// rules (budget, poster refresh, health) are Epic 9's, pinned in
+// rules (budget, poster refresh, health) are pinned in
 // internal/connector.
 
 import (
@@ -422,7 +422,7 @@ func TestConnectorScheduler_MembershipMaxAgeReachesEveryEnabledInstance(t *testi
 // production factory's half of the pass-through: the runner it builds
 // cycles on the scheduler clock, with the instance's backfill_budget
 // and poster_refresh_period. Each is observed through one rule of the
-// runner (Epic 9): a zero budget starts no backfill page, and a full
+// runner: a zero budget starts no backfill page, and a full
 // poster refresh recurs once the period has passed on the clock.
 func TestNewConnectorRunner_HandsSettingsAndClockToTheCycleRunner(t *testing.T) {
 	const refresh = 7 * time.Minute

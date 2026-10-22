@@ -1,7 +1,7 @@
 package store_test
 
 // Scope: the per-root thread state accessors on migration 012's table
-// (SR-2.2, thread_state.go), on a real store:
+// (thread_state.go), on a real store:
 //
 //   - a mark round-trips (root time at whole seconds, reply time at
 //     nanoseconds, both UTC) and survives a real close and reopen;

@@ -18,14 +18,14 @@ func ftsItemRowCount(t *testing.T, s *Store) int {
 }
 
 // TestFTS_GainsEntryOnInsert confirms InsertItem writes an FTS row whose
-// rowid == the item's id and kind == 'item' (SR-1.5).
+// rowid == the item's id and kind == 'item'.
 func TestFTS_GainsEntryOnInsert(t *testing.T) {
-	s := openStoreB(t)
+	s := openSchemaStore(t)
 	ctx := context.Background()
 
 	before := ftsItemRowCount(t, s)
 
-	it, err := s.InsertItem(ctx, makeItemB("ext-fts-1", "hello searchable world"))
+	it, err := s.InsertItem(ctx, makeSchemaItem("ext-fts-1", "hello searchable world"))
 	if err != nil {
 		t.Fatalf("InsertItem: %v", err)
 	}
@@ -55,14 +55,14 @@ func TestFTS_GainsEntryOnInsert(t *testing.T) {
 }
 
 // TestFTS_LosesEntryOnItemDeleteSameTx exercises the "delete item +
-// delete FTS row in the SAME transaction" pattern that SR-1.5 requires.
-// The store has no DeleteItem API yet (E11); the schema-level invariant
+// delete FTS row in the SAME transaction" pattern that atomicity requires.
+// The store has no DeleteItem API yet; the schema-level invariant
 // is what we're proving, so raw SQL is fair game.
 func TestFTS_LosesEntryOnItemDeleteSameTx(t *testing.T) {
-	s := openStoreB(t)
+	s := openSchemaStore(t)
 	ctx := context.Background()
 
-	it, err := s.InsertItem(ctx, makeItemB("ext-fts-del", "delete me"))
+	it, err := s.InsertItem(ctx, makeSchemaItem("ext-fts-del", "delete me"))
 	if err != nil {
 		t.Fatalf("InsertItem: %v", err)
 	}
@@ -104,20 +104,20 @@ func TestFTS_LosesEntryOnItemDeleteSameTx(t *testing.T) {
 	}
 }
 
-// TestFTS_RolledBackInsertLeavesNoResidue: SR-1.5's atomicity story.
+// TestFTS_RolledBackInsertLeavesNoResidue: atomicity story.
 // A failed InsertItem (here forced by a UNIQUE(source, external_id)
 // collision) must leave FTS row count exactly unchanged.
 func TestFTS_RolledBackInsertLeavesNoResidue(t *testing.T) {
-	s := openStoreB(t)
+	s := openSchemaStore(t)
 	ctx := context.Background()
 
-	if _, err := s.InsertItem(ctx, makeItemB("ext-fts-dup", "first")); err != nil {
+	if _, err := s.InsertItem(ctx, makeSchemaItem("ext-fts-dup", "first")); err != nil {
 		t.Fatalf("first insert: %v", err)
 	}
 	baseline := ftsItemRowCount(t, s)
 
 	// Second insert with same (source, external_id) must fail.
-	if _, err := s.InsertItem(ctx, makeItemB("ext-fts-dup", "second")); err == nil {
+	if _, err := s.InsertItem(ctx, makeSchemaItem("ext-fts-dup", "second")); err == nil {
 		t.Fatalf("expected duplicate insert to fail")
 	}
 
@@ -130,7 +130,7 @@ func TestFTS_RolledBackInsertLeavesNoResidue(t *testing.T) {
 // TestFTS_RowCountTracksItemCount inserts several items and asserts the
 // FTS item-row count matches the items table item count throughout.
 func TestFTS_RowCountTracksItemCount(t *testing.T) {
-	s := openStoreB(t)
+	s := openSchemaStore(t)
 	ctx := context.Background()
 
 	check := func(label string) {
@@ -149,7 +149,7 @@ func TestFTS_RowCountTracksItemCount(t *testing.T) {
 
 	ids := make([]int64, 0, 3)
 	for i, ext := range []string{"ext-fts-c-1", "ext-fts-c-2", "ext-fts-c-3"} {
-		it, err := s.InsertItem(ctx, makeItemB(ext, "row"))
+		it, err := s.InsertItem(ctx, makeSchemaItem(ext, "row"))
 		if err != nil {
 			t.Fatalf("insert %d: %v", i, err)
 		}
@@ -178,12 +178,12 @@ func TestFTS_RowCountTracksItemCount(t *testing.T) {
 
 // TestFTS_MatchQueryHitsInsertedItem — light end-to-end proof that the
 // FTS index is actually searchable (not just row-counted). We're not
-// exercising ranking (E2 territory), only that MATCH surfaces the row.
+// exercising ranking, only that MATCH surfaces the row.
 func TestFTS_MatchQueryHitsInsertedItem(t *testing.T) {
-	s := openStoreB(t)
+	s := openSchemaStore(t)
 	ctx := context.Background()
 
-	it, err := s.InsertItem(ctx, makeItemB("ext-fts-match", "the quick brown fox jumps"))
+	it, err := s.InsertItem(ctx, makeSchemaItem("ext-fts-match", "the quick brown fox jumps"))
 	if err != nil {
 		t.Fatalf("InsertItem: %v", err)
 	}

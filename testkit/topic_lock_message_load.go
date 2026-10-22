@@ -16,7 +16,7 @@ type TopicLockMessageLoadResult struct {
 	Err      error
 }
 
-// StartTopicLockMessageLoad starts SR-16.2's message queries with an independent
+// StartTopicLockMessageLoad starts the message queries with an independent
 // TopicPerfCallTimeout per call. The ready channel reports the first query's
 // result. The caller must invoke join on shutdown, including fixture expiry:
 // join prevents another query, waits for the in-flight query and closes the

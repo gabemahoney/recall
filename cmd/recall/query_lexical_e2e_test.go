@@ -1,10 +1,10 @@
 package main
 
 // End-to-end CLI tests for `recall query <text> --mode lexical`
-// (t3.o7w.co.d4.kq). Drives Execute in-process against a testkit-loaded
-// state directory — the same harness E1 uses for the browse acceptance
+// Drives Execute in-process against a testkit-loaded
+// state directory — the same harness used for the browse acceptance
 // (query_e2e_test.go). Text queries only use testkit token constants so
-// SR-10.1 lint stays green.
+// corpus-literal lint stays green.
 //
 // Pins covered:
 //   - Exact-token invocation + --json: exit 0, IDs equal to constant
@@ -17,7 +17,7 @@ package main
 //     no shell / cobra reinterpretation, no FTS syntax error;
 //   - Invalid --mode exits non-zero, stderr names --mode.
 //
-// Suffix L keeps helpers clear of the E1 suffix B helpers in the same
+// Suffix L keeps helpers clear of the suffix B helpers in the same
 // package.
 
 import (
@@ -149,7 +149,7 @@ func TestQueryLexicalE2E_NegativeFilterEmptyList(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("negative filter must exit 0, got %d. stderr=%q", code, stderr)
 	}
-	// E5: `--json` emits the page shape; empty results is
+	// `--json` emits the page shape; empty results is
 	// {"results":[],"has_more":false} with no cursor field.
 	envs := unmarshalQueryPage(t, stdout)
 	if len(envs) != 0 {

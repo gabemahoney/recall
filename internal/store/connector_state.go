@@ -1,6 +1,6 @@
 package store
 
-// Connector state on the 008 tables (SR-2.2, SR-2.3, SR-4.2):
+// Connector state on the 008 tables:
 // conversations, per-conversation ingest state, memberships with their
 // snapshot state, and per-instance connector health.
 //
@@ -8,7 +8,7 @@ package store
 // states) are validated by the caller (internal/core), as the 008
 // header records; the store persists them verbatim.
 //
-// Nothing here deletes a conversation or a membership (SR-2.3).
+// Nothing here deletes a conversation or a membership.
 
 import (
 	"context"
@@ -196,7 +196,7 @@ type IngestState struct {
 	// LastErrorClass is the class of the last failed sync, or empty.
 	LastErrorClass string
 	// FetchedCount is the number of distinct messages fetched and not
-	// since seen deleted (SR-2.2).
+	// since seen deleted.
 	FetchedCount int64
 }
 
@@ -398,7 +398,7 @@ type MembershipSnapshot struct {
 }
 
 // ApplyMembershipReport applies one successful membership report for
-// a conversation in one transaction (SR-2.2, SR-2.3, SR-4.1):
+// a conversation in one transaction:
 //
 //   - every listed member is current afterwards: a new member gets a
 //     row (first and last seen at), a known one gets last seen bumped;
@@ -636,7 +636,7 @@ type MemberConversation struct {
 }
 
 // FreshCurrentMemberships returns the conversations posterID is a fresh
-// current member of (SR-12.2, SR-12.3), ordered by conversation
+// current member of, ordered by conversation
 // reference ascending (bytewise). A conversation counts when both hold:
 //
 //   - the poster's membership row is current (is_current = 1). Every
@@ -656,7 +656,7 @@ type MemberConversation struct {
 // snapshot (never attempted, or only failed attempts) is never returned,
 // whatever its rows say.
 //
-// One nuance follows from Epic 9's partial reports
+// One nuance follows from partial reports
 // (ApplyPartialMembershipReport): the rows reflect the partial report
 // while freshness follows the older last success. A poster the partial
 // report lists is therefore current, and counts while that older success
@@ -754,7 +754,7 @@ type FreshConversationMembers struct {
 
 // InstanceFreshMembers returns, for each conversation of instance whose
 // membership is fresh at now under maxAge, its fresh current members
-// with their stored bot flags (SR-5.3 condition 1 and 3 inputs). A
+// with their stored bot flags (inputs to the DM inclusion rules). A
 // member counts exactly when FreshCurrentMemberships would return that
 // conversation for it: the same predicate (freshCurrentMembershipsFrom)
 // over the same rows, so a complete snapshot gives its current members,
@@ -867,7 +867,7 @@ func (s *Store) listMemberships(ctx context.Context, op, q string, arg string) (
 // ConnectorHealth is one instance's stored health.
 type ConnectorHealth struct {
 	Instance string
-	// State is ok, backfilling or an SR-4.3 error class.
+	// State is ok, backfilling or an error class.
 	State string
 	// ErrorDetail is the detail of an error state (for example
 	// "line 12"), or under backfilling the detail of a condition that

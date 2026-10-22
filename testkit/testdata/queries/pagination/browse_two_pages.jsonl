@@ -1,4 +1,4 @@
-# Pagination two-page walk (SR-10.4). A browse over sec-triage-ring
+# Pagination two-page walk. A browse over sec-triage-ring
 # (7 items) at k=4 must deliver exactly two pages: page 1 with
 # has_more=true and a resume cursor, page 2 (resumed via that cursor)
 # with has_more=false and cursor ABSENT. The union of the two pages

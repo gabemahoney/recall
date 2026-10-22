@@ -1,7 +1,6 @@
 package mcp
 
-// Serve's request-body check on the Streamable HTTP transport (SR-14.5,
-// SR-15.2, SR-17.5, Resolution 33, PRD CE-6). Every test here but one starts
+// Serve's request-body check on the Streamable HTTP transport. Every test here but one starts
 // serve's real MCP surface (New on port 0 over loopback, through Start and
 // Shutdown) and talks to it over HTTP, so the check is exercised exactly as
 // serve mounts it in front of the go-sdk handler. The id-extraction table
@@ -43,7 +42,7 @@ package mcp
 //     a following ordinary request normally.
 //   - A real go-sdk client (the SDK's default protocol revision) that makes
 //     an oversized call gets an error carrying the refusal text, not a bare
-//     transport failure, and keeps its session for the next call (CE-6).
+//     transport failure, and keeps its session for the next call.
 //   - Traffic the check must leave alone: requests without a body (the
 //     standalone stream GET and the closing DELETE), and a client session
 //     that initializes, calls a tool and closes, under both the SDK's
@@ -62,7 +61,7 @@ package mcp
 // keeps sending after the server stops reading at the limit plus one byte,
 // so no chunked body over HTTP is far over the limit.
 //
-// Covered elsewhere: the SRD's figures (the 16 MiB limit, the refusal text,
+// Covered elsewhere: the specified figures (the 16 MiB limit, the refusal text,
 // the 128 MiB response floor) are pinned once against the exported
 // constants in testkit/mcp_sizes_test.go; the `recall mcp-stdio` bridge's
 // own size check, refusal and per-revision labelling are tested in
@@ -886,7 +885,7 @@ func TestTransport_RefusalEchoesOnlyAnUnambiguousID(t *testing.T) {
 	}
 }
 
-// TestTransport_SDKClientSurfacesRefusalAndKeepsSession pins PRD CE-6 for a
+// TestTransport_SDKClientSurfacesRefusalAndKeepsSession pins refusal handling for a
 // real go-sdk client on the SDK's default protocol revision: an oversized
 // call fails with serve's JSON-RPC refusal, which the client matches to the
 // call by its id and surfaces with the limit named, not as a bare transport

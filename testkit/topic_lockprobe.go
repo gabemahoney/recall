@@ -2,7 +2,7 @@
 
 package testkit
 
-// Scope: SR-16.2's independent message-log writer. Release-only measurement
+// Scope: the independent message-log writer. Release-only measurement
 // support; see docs/architecture/topics.md and the testkit package comment.
 // Whole InsertQueryLog call duration is an upper bound on lock wait, never
 // a latency pass condition. The release test proves its writes by row counts.

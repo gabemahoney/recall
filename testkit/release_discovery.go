@@ -1,6 +1,6 @@
 package testkit
 
-// Release-tier query-file discovery (Epic E16 / t3.o7w.yr.qt.3y).
+// Release-tier query-file discovery.
 //
 // The release suite must produce ONE named subtest per .jsonl entry
 // file under testkit/testdata/queries/ (recursively, including every

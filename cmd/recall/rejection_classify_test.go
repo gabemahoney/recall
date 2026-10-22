@@ -1,15 +1,15 @@
 package main
 
-// SR-3.2 classification-table pin. This file exercises the package-internal
+// Rejection classification-table pin. This file exercises the package-internal
 // `execute` seam (main.go) — the entry point that runs the REAL ExecuteC path
 // and returns the exit code PLUS the classification outcome — and asserts the
-// three-way SR-3.2 rule end to end at the funnel:
+// three-way rule end to end at the funnel:
 //
 //   - cli_parse for pflag ParseFlags failures (unknown flag, missing flag
 //     value, invalid int value) AND for the unset-marker shapes (unknown
 //     command, positional-Args rejection);
 //   - cli_parse, too, for every unknown-name shape whose recorded row
-//     SR-13.3 cuts after the name: an unknown root command followed by
+//      cuts after the name: an unknown root command followed by
 //     positionals and flags, or after the root flags (--state-dir and
 //     --principal, bare and `=`, and --principal-env); an unknown
 //     subcommand under `topic`, `secrets` and `supervise` followed by more
@@ -21,13 +21,13 @@ package main
 //     stamped inside query.go, annotate.go, poster.go and membership.go;
 //   - NO classification (present==false) for an unstamped run-phase error
 //     (environment resolution failing on a state-dir that is a regular file,
-//     unwrapped per SR-3.3), for the poster and membership core results
+//     unwrapped), for the poster and membership core results
 //     (an unknown poster ID, a cursor another operation issued, a lookup
 //     name empty after normalization), and for every exit-0 path.
 //
 // Every class assertion compares against internal/core typed constants
 // (core.RejectionCLIParse / core.RejectionCLIValidation), NEVER a string
-// literal or error prose (SR-2.1). For each error row the test asserts exit
+// literal or error prose. For each error row the test asserts exit
 // code 1 and that requesting the classification through `execute` produces
 // byte-identical stdout/stderr to the exit-code-only `Execute` wrapper on the
 // same argv (classification must never perturb output).
@@ -54,7 +54,7 @@ import (
 )
 
 // runExecute drives the package-internal `execute` seam in-process, returning
-// the exit code, captured stdout/stderr, and the SR-3.2 classification. It is
+// the exit code, captured stdout/stderr, and the classification. It is
 // the classification-aware sibling of main_test.go's run helper (which routes
 // through the exit-code-only Execute wrapper).
 func runExecute(t *testing.T, args ...string) (int, string, string, classification) {
@@ -69,7 +69,7 @@ func runExecute(t *testing.T, args ...string) (int, string, string, classificati
 // after `--state-dir=`) before running the row.
 const classifyStateDirToken = "<state-dir>"
 
-// TestExecute_ClassificationTable pins the full SR-3.2 classification table at
+// TestExecute_ClassificationTable pins the full classification table at
 // the execute funnel: each error row names its expected class via a core
 // constant, and the no-class rows assert present==false.
 func TestExecute_ClassificationTable(t *testing.T) {
@@ -143,7 +143,7 @@ func TestExecute_ClassificationTable(t *testing.T) {
 		{
 			// Pre-core annotate validation stamped inside parseSetEntries
 			// (--set with no '='). The "neither --tag nor --set" case is a
-			// POST-core EmptyAnnotateError (unstamped by design, SR-3.3), so
+			// POST-core EmptyAnnotateError (unstamped by design), so
 			// it is deliberately NOT the row exercised here.
 			name:        "cli_validation/annotate_set_missing_equals",
 			args:        []string{"annotate", "1", "--set", "novalue"},
@@ -414,7 +414,7 @@ func TestExecute_ClassificationTable(t *testing.T) {
 			want:        core.RejectionCLIValidation,
 			wantPresent: true,
 		},
-		// --- cli_parse: unknown-name shapes whose row SR-13.3 cuts after
+		// --- cli_parse: unknown-name shapes whose row cuts after
 		// the name (rejection_unknown_name_test.go pins the row) ---
 		{
 			name:        "cli_parse/unknown_command_then_positionals_and_flags",
@@ -532,7 +532,7 @@ func TestExecute_ClassificationTable(t *testing.T) {
 	}
 }
 
-// TestExecute_UnstampedRunPhaseErrorNoClass pins the SR-3.3 default-deny edge
+// TestExecute_UnstampedRunPhaseErrorNoClass pins the default-deny edge
 // separately because it needs on-disk setup: a --state-dir pointing at a
 // regular file. Environment resolution (resolveStateDir) fails in the run
 // phase AFTER the marker is set, and the error is left UNWRAPPED, so the

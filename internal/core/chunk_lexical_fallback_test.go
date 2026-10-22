@@ -33,7 +33,7 @@ package core_test
 // This test asserts that the envelope is not dropped and carries all
 // constituents, verifying the fallback path end-to-end.
 //
-// # With a filter active (b.x4h, SR-5.2)
+// # With a filter active
 //
 // The fallback is decided on token matches alone, BEFORE admission, so a
 // filter can only narrow the fallback's all-constituents list to the

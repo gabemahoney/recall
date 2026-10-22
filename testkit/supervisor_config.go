@@ -1,7 +1,6 @@
 package testkit
 
-// Supervisor config builder (SR-18.2) and the harness config home
-// (SR-18.3).
+// Supervisor config builder and the harness config home.
 //
 // Scope. This file owns every supervisor.yaml a test uses. No test file
 // outside testkit writes supervisor YAML inline: it asks for a
@@ -49,7 +48,7 @@ package testkit
 //   - HarnessConfigHome is the empty, read-only config home the serve
 //     harness pins XDG_CONFIG_HOME to (see sanitisedServeEnv).
 //
-// Extending (later Epics): add a variant constant, its slug in
+// Extending: add a variant constant, its slug in
 // supervisorVariantSlugs, its content in supervisorConfigDoc, and, for a
 // refused variant, a SupervisorConfigRefusalCases row. New keys get a
 // supervisorDoc field and a line in render.
@@ -314,7 +313,7 @@ const (
 	SupervisorVariantEmptyValue
 
 	// SupervisorVariantServeOnly is the full variant without its embedder
-	// and chunker sections (an Epic 3 era file): required keys missing.
+	// and chunker sections (an older file): required keys missing.
 	SupervisorVariantServeOnly
 
 	// SupervisorVariantRelativePath sets log_dir to a relative path.

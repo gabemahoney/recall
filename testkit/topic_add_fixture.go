@@ -1,12 +1,12 @@
 package testkit
 
-// The Topic add fixtures (Epic 6b; SR-17.4, part; SR-17.6): the one source of
+// The Topic add fixtures: the one source of
 // add test literals outside the store-test placeholders in topics_fixture.go.
 // No test file outside testkit holds a key, alias, value, owner, size or limit
-// literal for add; the SRD's figures and texts are spelled only by the pin test
+// literal for add; the specified figures and texts are spelled only by the pin test
 // topic_add_texts_test.go.
 //
-//   - Placeholder values (REQ-0): "Example value ..." text, never a real
+//   - Placeholder values: "Example value..." text, never a real
 //     person's text.
 //   - Value-rule refusals (TopicAddValueRefusals): items with the tier-5
 //     rule and the 0-based position the lowest failure reports.
@@ -17,7 +17,7 @@ package testkit
 //   - Per-call-limit cases (TopicAddCallLimitCases): at the limit, one byte
 //     over with duplicates counted, several times over, and just under it in
 //     escape-heavy text whose JSON encoding is several times its bytes.
-//   - The embedding-bound scenario (TopicAddBypass): PRD CE-16's figures, a
+//   - The embedding-bound scenario (TopicAddBypass): figures, a
 //     Topic whose key is long enough that a value passing its caps still
 //     passes the bound only when it is small enough, and the direct config a
 //     Topic the call creates needs.
@@ -69,7 +69,7 @@ const (
 // and nobody's.
 var TopicMistypedBotOneOwner = TopicUsageBotOne.Owner + "X"
 
-// TopicAddResultKeys are the add result's keys in SR-5.2's order: the whole
+// TopicAddResultKeys are the add result's keys in their wire order: the whole
 // object, nothing else.
 var TopicAddResultKeys = []string{"outcomes"}
 
@@ -135,7 +135,7 @@ func TopicAddBytes(items ...string) [][]byte {
 }
 
 // TopicAddValueRefusal is a list of items whose lowest-position failure is
-// the value rule Rule at Pos (tier 5, SR-3.4).
+// the value rule Rule at Pos (tier 5).
 type TopicAddValueRefusal struct {
 	Name  string
 	Items [][]byte
@@ -246,7 +246,7 @@ func (c TopicsCaps) Config() config.TopicsConfig {
 	}
 }
 
-// The figures of PRD CE-16 (embedding-bound bypass): a Topic is created
+// The embedding-bound bypass figures: a Topic is created
 // under key and value caps of 4,096 and 1,024 with a 4,000-byte key and a
 // 1,000-byte first value, then the caps become 256 and 7,000.
 const (
@@ -261,7 +261,7 @@ const (
 	topicAddBypassAliasSize      = 10
 )
 
-// TopicAddBypass is the embedding-bound scenario (PRD CE-16): a Topic is
+// TopicAddBypass is the embedding-bound scenario: a Topic is
 // created under caps that pass the loader's bound rule with a long key, then
 // a later call, under other caps that also pass it, adds a value that passes
 // the value-size cap but not the bound, because the existing Topic's key is
@@ -292,7 +292,7 @@ type TopicAddBypass struct {
 	FitSize, OverSize int
 	OverBound         int64
 
-	// The alias part (PRD CE-16): Alias is a key of AliasSize bytes added to
+	// The alias  Alias is a key of AliasSize bytes added to
 	// the long Topic after the caps change (it passes AddCaps' key cap). With
 	// it a value of AliasFitSize bytes added through it passes the bound and
 	// one of AliasOverSize bytes fails it, reporting AliasOverBound. Sizes are
@@ -388,7 +388,7 @@ func TopicAddCapKeys() [3]string {
 	return [3]string{TopicStoreKeys[0].Written, TopicStoreKeys[1].Written, TopicStoreKeys[2].Written}
 }
 
-// TopicAddValueCase is a valid value (SR-3.4: only an empty value, invalid
+// TopicAddValueCase is a valid value (only an empty value, invalid
 // UTF-8 and U+0000 are refused) and its form with surrounding White_Space
 // trimmed. Trimmed is nil when no distinct trimmed form can be added: the
 // value is whitespace only (its trimmed form is empty) or has nothing at its
@@ -721,7 +721,7 @@ func SeedTopicReadBoundSplit(tb testing.TB, s *store.Store, owner string, key st
 }
 
 // TopicInputFileCase is one input-file content (a --values-file or standard
-// input) with the items SR-5.1's splitting rule gives it: split on U+0000,
+// input) with the items the splitting rule gives it: split on U+0000,
 // one trailing U+0000 dropped, bytes exact.
 type TopicInputFileCase struct {
 	Name    string
@@ -762,7 +762,7 @@ func TopicStoredOutcomes(n int) []string {
 }
 
 // TopicRemoveResultKeys and TopicDeleteResultKeys are the remove and delete
-// results' keys in SR-5.2's order: the whole of each result.
+// results' keys in their wire order: the whole of each result.
 var (
 	TopicRemoveResultKeys = []string{"outcomes"}
 	TopicDeleteResultKeys = []string{"state"}

@@ -1,6 +1,6 @@
 package core_test
 
-// Scope: SR-3.4's embedding-text layout, exact byte preservation, bound,
+// Scope: embedding-text layout, exact byte preservation, bound,
 // written-key order and owner independence. Model bookkeeping is tested at
 // store and worker level; this is the sole layout and size assertion.
 

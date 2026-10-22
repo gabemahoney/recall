@@ -1,6 +1,6 @@
 // Command recall is the semantic-recall service CLI.
 //
-// This package is a binding layer per SR-7.1: it parses arguments and
+// This package is a binding layer: it parses arguments and
 // renders results only. All data-touching work is dispatched through
 // internal/core. No package under cmd/ may import a store package directly.
 package main
@@ -22,14 +22,14 @@ import (
 )
 
 // rejectionError is the cmd/recall binding-layer typed stamp that carries a
-// core.RejectionClass alongside the underlying error (SR-3.1). It is the ONLY
+// core.RejectionClass alongside the underlying error. It is the ONLY
 // mechanism by which a parse/validation outcome names its class: the class is
-// stamped as data at the hook site (SR-2.2 default-deny), never derived from
+// stamped as data at the hook site (default-deny), never derived from
 // error prose. Error() returns the wrapped error's text byte-for-byte so the
 // stamp is invisible to operators — the "recall: <err>" line is unchanged —
 // and Unwrap()/errors.As reach the class and the underlying error.
 //
-// Validation-layer stamping (t2.d9w.4i.7z, SR-3.3): pre-core input-validation
+// Validation-layer stamping: pre-core input-validation
 // raise sites are stamped core.RejectionCLIValidation at the point the error
 // value is constructed — inside parse helpers (query.go parseTimeFlag/
 // parseFilterPairs, annotate.go parseAnnotateRef/parseSetEntries) or at the
@@ -40,7 +40,7 @@ import (
 // command's RunE; statedirflag.go's refusal of a --state-dir given empty, which
 // runs before those; mcpstdio.go's refusal of an unsendable declaration, via
 // principal.go's errPrincipalNotSendable). Environment resolution, core-call errors, and post-core reshapes stay
-// UNWRAPPED (SR-2.2 default-deny: no stamp => no row). Audit result: status.go
+// UNWRAPPED (default-deny: no stamp => no row). Audit result: status.go
 // and serve.go contain NO pre-core input validation of their own — nothing to
 // stamp there, so a future subcommand author touching them adds none.
 type rejectionError struct {
@@ -48,7 +48,7 @@ type rejectionError struct {
 	err   error
 }
 
-// Error returns exactly the wrapped error's text (SR-3.1: byte-identical). The
+// Error returns exactly the wrapped error's text (byte-identical). The
 // stamp adds classification data, never a prefix or suffix.
 func (e *rejectionError) Error() string { return e.err.Error() }
 
@@ -57,7 +57,7 @@ func (e *rejectionError) Unwrap() error { return e.err }
 
 // classOf reports the RejectionClass an errors.As match on *rejectionError
 // yields, if the error (or anything it wraps) is a stamp. When no stamp is
-// present, ok is false and the caller applies SR-2.2 default-deny (no class).
+// present, ok is false and the caller applies default-deny (no class).
 func classOf(err error) (class core.RejectionClass, ok bool) {
 	var re *rejectionError
 	if errors.As(err, &re) {
@@ -71,7 +71,7 @@ func classOf(err error) (class core.RejectionClass, ok bool) {
 // secrets exposure report on stdout, secrets.go); the execute seam
 // prints nothing more for it and exits 1. It carries no rejection
 // class: like any unstamped error after the run phase is reached, it
-// records nothing (SR-2.2 default-deny).
+// records nothing (default-deny).
 type reportedError struct {
 	err error
 }
@@ -83,7 +83,7 @@ func (e *reportedError) Error() string { return e.err.Error() }
 func (e *reportedError) Unwrap() error { return e.err }
 
 // classification is the outcome the package-internal seam returns alongside
-// the exit code. When present is false there is no class (SR-2.2 default-deny:
+// the exit code. When present is false there is no class (default-deny:
 // nil error, or an unstamped error under a set marker). The funnel write
 // (Execute) consumes this outcome together with the row rejectionRowInput
 // derives (redacted argv, cut after an unknown name, and the error text).
@@ -133,7 +133,7 @@ type rejectionRow struct {
 // Execute builds the root command with the given I/O and runs it against
 // args. It returns a process exit code. Tests drive the CLI in-process
 // through this entry point; main() is a thin wrapper. Execute is the PUBLIC
-// funnel and the SOLE CLI invocation-log write site (SR-3.4/SR-7): after the
+// funnel and the SOLE CLI invocation-log write site: after the
 // package-internal seam has run and printed, and INDEPENDENTLY of that print,
 // it records a classified rejection through the core state-dir seam. The write
 // never changes the exit code, stdout, or stderr on any path.
@@ -141,7 +141,7 @@ type rejectionRow struct {
 // The row records argv with --principal values redacted, as before, and the
 // printed message, except when the invocation names an unknown command at
 // the root or an unknown subcommand of a group, whatever error cobra
-// reported (SR-13.3): argv is then cut after the unknown name, and a flag
+// reported: argv is then cut after the unknown name, and a flag
 // error's message is replaced by a fixed unknown-command form
 // (rejectionRowInput). A rejection of a Topic command (the `topic`
 // subtree, topic.go) records instead argv with every token but recall's
@@ -166,7 +166,7 @@ func Execute(args []string, stdout, stderr io.Writer) int {
 // the state database, creating and migrating it when absent, and the
 // marked command must never do that. Set only by the hidden `recall install`
 // group and its helper `recall install visibility-config`, which `make
-// install` runs before any database may exist (SR-16.1).
+// install` runs before any database may exist.
 const invocationLogExemptAnnotation = "recall/invocation-log-exempt"
 
 // invocationLogExempt reports whether cmd or an ancestor carries
@@ -181,7 +181,7 @@ func invocationLogExempt(cmd *cobra.Command) bool {
 }
 
 // execute is the package-internal classification seam: it returns the exit
-// code PLUS the SR-3.2 classification outcome and nothing else. It stays
+// code PLUS the classification outcome and nothing else. It stays
 // write-free so same-package classification tests (rejection_classify_test.go)
 // need no store. It is a thin wrapper over executeWithDetails; Execute uses the
 // extended seam directly for the funnel write.
@@ -192,7 +192,7 @@ func execute(args []string, stdout, stderr io.Writer) (int, classification) {
 
 // executeWithDetails is the extended package-internal seam: it runs the REAL
 // ExecuteC path with the per-invocation marker and flag-error hook installed
-// and returns the exit code, the SR-3.2 classification outcome, the row a
+// and returns the exit code, the classification outcome, the row a
 // rejection records (rejectionRowInput, from the printed error text — the
 // message after the "recall: " prefix, the typed stamp's Error() being
 // byte-identical to the wrapped text — the resolved command and the marker's
@@ -229,7 +229,7 @@ func executeWithDetails(args []string, stdout, stderr io.Writer) (int, classific
 	// nothing, so surface a usage block on stderr here to help the operator.
 	//
 	// usageAugmentPrefix is a USAGE-PRINTING check ONLY — it is deliberately
-	// NOT the classifier (SR-3.1 bans prose from the classification path). It
+	// NOT the classifier (the classification path forbids prose inspection). It
 	// exists because unknown-command and positional-Args rejections are
 	// mechanically indistinguishable (both marker-unset, unstamped) yet only
 	// unknown-command gets a usage block today; the prefix keeps that byte-
@@ -239,7 +239,7 @@ func executeWithDetails(args []string, stdout, stderr io.Writer) (int, classific
 	}
 	// err.Error() is exactly the text printed after the "recall: " prefix
 	// above (fmt.Fprintln adds only the prefix and trailing newline); the typed
-	// stamp's Error() returns the wrapped text byte-for-byte (SR-3.1). The row
+	// stamp's Error() returns the wrapped text byte-for-byte. The row
 	// records it unless rejectionRowInput replaced it for an unknown name.
 	return 1, classifyOutcome(marker, err), row, stateDir, exempt
 }
@@ -263,21 +263,21 @@ func parsedStateDirOf(cmd *cobra.Command, marker *invocationMarker, flags *rootF
 // site. It runs AFTER and INDEPENDENTLY of the stderr print in Execute and
 // adds zero bytes to any stream on every path — it takes a NIL diagnostics
 // writer, so the core seam swallows every failure (store open, write, close)
-// silently (SR-1.3). Each gating step below is a SILENT skip on failure: no
-// output, no exit-code change. Only a present class is a candidate; SR-2.2
+// silently. Each gating step below is a SILENT skip on failure: no
+// output, no exit-code change. Only a present class is a candidate;
 // default-deny (no class) never records.
 //
 // The row's argv and error text are row, from rejectionRowInput: argv with
 // every --principal value replaced by core.CallerPlaceholder
-// (redactPrincipalArgs, SR-11.4, unchanged); --principal-env variable names
+// (redactPrincipalArgs, unchanged); --principal-env variable names
 // are kept, and argv without --principal is recorded verbatim. Its error
 // text is the printed message. When the invocation names an unknown command
-// at the root or an unknown subcommand of a group (SR-13.3), whatever error
+// at the root or an unknown subcommand of a group, whatever error
 // cobra reported, argv is recorded only up to and including that name, and
 // a flag error's message is replaced by `unknown command "<name>" for
 // "<command path>"`, so no text typed after the name reaches the row.
 //
-// A rejection of a Topic command (SR-13.3) is recorded by the Topic
+// A rejection of a Topic command is recorded by the Topic
 // keep-rule (topicRejectionArgs, called from rejectionRowInput): argv read
 // as the parser reads it, keeping only recall's own names (the command
 // path, defined flag names where a flag can stand, `--`) and replacing
@@ -304,7 +304,7 @@ func parsedStateDirOf(cmd *cobra.Command, marker *invocationMarker, flags *rootF
 // this function (Execute, invocationLogExemptAnnotation).
 func recordCLIRejection(args []string, cls classification, row rejectionRow, parsed parsedStateDir) {
 	if !cls.present {
-		return // SR-2.2 default-deny: no class, no row.
+		return // default-deny: no class, no row.
 	}
 	// (1) Query-log switch, resolved per invocation exactly as query.go does.
 	// Disabled OR a resolution error => skip entirely; no store is opened.
@@ -338,8 +338,8 @@ func recordCLIRejection(args []string, cls classification, row rejectionRow, par
 	// input as a string and its {} normalization is an MCP rule (no
 	// arguments, and every mcp_dispatch row). Empty argv marshals to "[]" (non-empty), so the {} normalization
 	// can never fire on a CLI row. Marshaling a []string cannot error.
-	// row.args is already redacted (SR-11.4) and, for an unknown name, cut
-	// (SR-13.3) by rejectionRowInput.
+	// row.args is already redacted and, for an unknown name, cut
+	// by rejectionRowInput.
 	rawInput, _ := json.Marshal(row.args)
 	core.RecordRejectionStateDir(context.Background(), stateDir, nil, core.InvocationLogInputs{
 		Surface:        core.SurfaceCLI,
@@ -404,15 +404,15 @@ func rejectionStateDirFlag(args []string, parsed parsedStateDir) (value string, 
 	return value, true
 }
 
-// classifyOutcome implements the SR-3.2 three-way rule as data-driven reads —
+// classifyOutcome implements the three-way rule as data-driven reads —
 // no string/prefix/substring inspection anywhere in this classification path.
 //
-// SR-3.2 classification determination (durable anchor; empirically pinned on
+// Classification determination (durable anchor; empirically pinned on
 // cobra v1.10.2 by cmd/recall/parse_shape_probe_test.go — read that file's
 // docstring and table first, it is the source of truth). The rule applies IN
 // ORDER:
 //
-//  1. err == nil                          => no class (SR-2.2 default-deny).
+//  1. err == nil => no class (default-deny).
 //  2. marker UNSET (execution not reached) AND err != nil => cli_parse. This
 //     covers pflag ParseFlags failures (also stamped cli_parse at the flag-
 //     error hook), unknown command (rejected in Find/legacyArgs before
@@ -421,7 +421,7 @@ func rejectionStateDirFlag(args []string, parsed parsedStateDir) (value string, 
 //     marker stays unset).
 //  3. marker SET => classify ONLY by the typed stamp via errors.As:
 //     cli_validation (or whatever class a run function stamped) when stamped;
-//     unstamped => no class (SR-2.2 default-deny).
+//     unstamped => no class (default-deny).
 //
 // Which real shapes each half observes:
 //   - Flag-error hook (SetFlagErrorFunc, wired in buildRootCmd) stamps
@@ -441,7 +441,7 @@ func rejectionStateDirFlag(args []string, parsed parsedStateDir) (value string, 
 // parent, prints usage, returns nil), __complete, and bare non-runnable
 // grouping commands (e.g. `poster`).
 //
-// Hazard pin: the marker mechanism is guarded by the SRD option (a) approach —
+// Hazard pin: the marker mechanism uses a signature guard —
 // a root PersistentPreRun guard (see persistentprerun_guard_test.go) — chosen
 // over EnableTraverseRunHooks, which is process-global and would leak across
 // invocations. Validation-layer cli_validation stamping lives at the pre-core
@@ -466,8 +466,8 @@ func classifyOutcome(marker *invocationMarker, err error) classification {
 // get NO usage block, so we augment only the unknown-command case where cobra
 // stays silent. THIS IS NOT THE CLASSIFIER — the classifier is classifyOutcome
 // and is entirely data-driven; this prefix check exists solely to preserve the
-// byte-exact usage-block split (SR-3.1 bans prose only as the classification
-// mechanism, not for output shaping).
+// byte-exact usage-block split (prose inspection is forbidden for classification,
+// but allowed for output shaping).
 func usageAugmentPrefix(err error) bool {
 	return strings.HasPrefix(err.Error(), "unknown command")
 }
@@ -489,7 +489,7 @@ type rootFlags struct {
 	// body reads it (statedirflag.go).
 	stateDir string
 	// principal and principalEnv are the raw --principal value and the
-	// --principal-env variable name (SR-11.1). Neither is ever printed.
+	// --principal-env variable name. Neither is ever printed.
 	principal    string
 	principalEnv string
 	// declared is the caller's declaration, resolved once per invocation
@@ -508,9 +508,9 @@ func (f *rootFlags) callerDeclaration() core.CallerDeclaration {
 }
 
 // newRootCmd wires the root command, its global flags, and the subcommand
-// tree, including the SR-3.2 flag-error hook and per-invocation marker. It
+// tree, including the flag-error hook and per-invocation marker. It
 // returns only the command; callers that need the marker (the execute seam)
-// use buildRootCmd. This narrower signature is what the SR-3.2 guard test
+// use buildRootCmd. This narrower signature is what the guard test
 // (persistentprerun_guard_test.go) walks. `query` and `annotate` are
 // registered here; sibling subcommands (status, serve, ...) slot in
 // without restructuring.
@@ -534,7 +534,7 @@ func buildRootCmd(stdout, stderr io.Writer) (*cobra.Command, *invocationMarker, 
 		Short:         "Semantic recall service",
 		Long:          "recall is a local semantic-recall service backed by a single SQLite database.",
 		SilenceErrors: true,
-		// Execution-reached marker (SR-3.2). Running proves cobra advanced past
+		// Execution-reached marker. Running proves cobra advanced past
 		// parse and Args validation into the run phase. Kept on the ROOT only:
 		// the guard test forbids any non-root PersistentPreRun (option (a) over
 		// the process-global EnableTraverseRunHooks — see classifyOutcome).
@@ -543,7 +543,7 @@ func buildRootCmd(stdout, stderr io.Writer) (*cobra.Command, *invocationMarker, 
 		},
 	}
 
-	// Flag-error hook (SR-3.2): stamp every pflag ParseFlags failure with
+	// Flag-error hook: stamp every pflag ParseFlags failure with
 	// cli_parse as DATA. Mechanical — it never inspects error text. Cobra calls
 	// FlagErrorFunc()(c, err) only from the ParseFlags failure branch of
 	// Command.execute; setting it on the root covers every subcommand because

@@ -1,6 +1,6 @@
 package names
 
-// Tests: the embedding arm's default variant (SR-10.3, PRD Q17) as unit
+// Tests: the embedding arm's default variant as unit
 // behaviour: the label-free threshold rule (CalibrateThreshold), the list
 // composition (ComposeEmbeddingLists) and the whole arm (RunEmbeddingArm)
 // over an in-process fake embedder that maps each text to a fixed

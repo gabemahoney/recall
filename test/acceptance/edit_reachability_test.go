@@ -1,16 +1,16 @@
 package acceptance
 
-// E11 Task 1 acceptance: post-edit reachability across every query mode
-// and filter combination (ticket t3.o7w.4m.qq.dy). Ingests a fresh
+//   acceptance: post-edit reachability across every query mode
+// and filter combination. Ingests a fresh
 // annotated item through the fake ingester, fires an ingest.KindEdit
 // through the same Sink, drains every queue (edit-propagate → embed →
 // chunk → summary), and then runs a matrix of core.Query calls to
-// prove the Epic's DONE criteria on the shipped query pipeline.
+// prove the post-edit criteria on the shipped query pipeline.
 //
 // # Fixture strategy — how "pre-edit token" is proved unreachable in
 // # semantic / hybrid modes without begging the question
 //
-// The Epic's DONE clause reads "pre-edit content unreachable via any
+// The post-edit requirement reads "pre-edit content unreachable via any
 // surface, mode, or filter, and post-edit content matched". Semantic
 // mode is not a lexical index — a raw pre-edit LEXICAL token as
 // semantic query text embeds to an arbitrary vector and the assertion
@@ -28,7 +28,7 @@ package acceptance
 // mechanical: for a cost_surprise semantic query, the edited item must
 // NOT rank inside the cluster's top-K anymore.
 //
-// SR-10.1: the fresh item's identifiers + tokens are NOT corpus
+// the fresh item's identifiers + tokens are NOT corpus
 // literals; they are test-owned strings. The concept-activation
 // KEYWORDS are the same tokens the fake concept table exposes as
 // activation triggers — testkit lists them in concepts.go — and are
@@ -53,7 +53,7 @@ const (
 	editReachSourceRef  = "https://example.test/e11-acceptance"
 
 	// Unique lexical sentinels — one per side of the edit. Neither is
-	// a testkit corpus literal (SR-10.1 clean).
+	// a testkit corpus literal (clean).
 	editReachPreToken  = "PreEditReachabilityTokenAlpha77"
 	editReachPostToken = "PostEditReachabilityTokenBeta88"
 
@@ -81,7 +81,7 @@ const (
 	editReachKVV = "e11-acceptance-annvalue"
 )
 
-// TestAcceptance_EditReachabilityMatrix — SR-2.3 / SR-1.6 gate.
+// TestAcceptance_EditReachabilityMatrix — reachability gate.
 func TestAcceptance_EditReachabilityMatrix(t *testing.T) {
 	t.Parallel()
 	// Full corpus so the cost_surprise / cred_rotation clusters exist
@@ -181,7 +181,7 @@ func TestAcceptance_EditReachabilityMatrix(t *testing.T) {
 	// Step 3a: LEXICAL matrix. Pre-edit token → zero hits across every
 	// filter combo (unfiltered / scope / metadata / annotation). This is
 	// the strict "no query surface returns pre-edit content" proof for
-	// the lexical mode — the E11 handler dropped the pre-edit tokens
+	// the lexical mode — the handler dropped the pre-edit tokens
 	// from the FTS row and from search_fts_content, so no filter combo
 	// can resurrect them.
 	// ------------------------------------------------------------------
@@ -221,7 +221,7 @@ func TestAcceptance_EditReachabilityMatrix(t *testing.T) {
 	// the item used to activate. Filter is source-only so top-K is
 	// bounded by the concept cluster (~3 corpus rows) — an annotation-
 	// or key-narrowing filter would trivially match the sole in-filter
-	// candidate, which is a corpus-shape artifact and not the SR-2.3
+	// candidate, which is a corpus-shape artifact and not the
 	// invariant we are pinning. K deliberately equals the cluster size:
 	// pre-edit the fresh item shared cluster membership and would rank
 	// in top-K; post-edit the item's cred_rotation-flavoured embedding
@@ -282,7 +282,7 @@ func TestAcceptance_EditReachabilityMatrix(t *testing.T) {
 
 	// ------------------------------------------------------------------
 	// Step 3d: BROWSE with annotation filters + metadata filters.
-	// Proves annotations byte-identical (SR-1.6) and metadata_json
+	// Proves annotations byte-identical and metadata_json
 	// untouched by an edit that carried no NewMetadataJSON.
 	// ------------------------------------------------------------------
 	browseFilters := map[string]core.FilterSpec{

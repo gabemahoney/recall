@@ -1,7 +1,7 @@
 package testkit
 
 // Helpers for the acceptance tests of Topic remove and delete over raw MCP
-// arguments (Epic 8, Task t2.f43.6i.3j; PRD KV-8, KV-10). They sit apart from
+// arguments. They sit apart from
 // topic_accept_values.go so they are only this lane's.
 //
 //   - TopicRawRemoveCLIRequests and TopicRawDeleteCLIRequests: the CLI request

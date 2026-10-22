@@ -1,16 +1,16 @@
 package main
 
-// `recall status` binding (SR-7.2 + SR-7.1, E14 t3.o7w.kh.33.1w). This
+// `recall status` binding. This
 // file is pure wiring + rendering: resolve the state directory, open
 // the one-shot availability provider (whose store open + probe seams
-// live in internal/serve — SR-7.1 keeps cmd/ free of internal/store),
+// live in internal/serve to keep cmd/ free of internal/store),
 // call the shared core.Status entry point, and render.
 //
 // # Two render modes, one logical shape
 //
 // The table mode is the operator affordance: one row per path, then,
 // only while a connector deployment is degraded (its embedder alone
-// down, SR-14.4), the "query modes served: browse, lexical" line, plus an
+// down), the "query modes served: browse, lexical" line, plus an
 // optional upgrade progress line (without counts when they are withheld
 // from the caller), then, only in a connector deployment
 // or under a config problem, the mode line, one line per mode warning
@@ -27,7 +27,7 @@ package main
 // then, only when a supervisor has
 // written state to the state directory, the supervisor block (verdict
 // line and one row per child). The --json mode emits the shared
-// availability.Status struct verbatim (SR-5.5 single serialization
+// availability.Status struct verbatim (single serialization
 // source). Both carry byte-identical logical content — reasons and
 // state names come from availability.Reason* / availability.PathState
 // constants; no wording lives here.
@@ -62,7 +62,7 @@ func newStatusCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "status",
 		Short: "Report the query and ingest path availability",
-		Long: "Report the SR-8 availability of the query and ingest paths as observed from a one-shot CLI process. " +
+		Long: "Report the availability of the query and ingest paths as observed from a one-shot CLI process. " +
 			"Two paths are reported independently: query (database + embedder) and ingest (chunker, plus the enabled connector instances' health in a connector deployment). " +
 			"When an upgrade is in progress the reason includes the re-embed progress fraction in open mode and for admin; " +
 			"any other caller in a connector deployment, or while a recall config file is invalid, sees the bare \"upgrade in progress\" reason. " +
@@ -118,9 +118,9 @@ func newStatusCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 // database is an error wrapping core.ErrNoDatabase. The status is the
 // same either way.
 func buildStatus(ctx context.Context, stateDir string, readOnly bool, caller core.CallerDeclaration, stderr io.Writer) (availability.Status, error) {
-	// SR-13 deployment, resolved on every invocation like any one-shot
+	// deployment, resolved on every invocation like any one-shot
 	// command (outside readOnly it may set the latch). Status never
-	// refuses on it (SR-14.1): a config problem is reported, with the
+	// refuses on it: a config problem is reported, with the
 	// mode undetermined. Open mode adds nothing.
 	resolve := core.ResolveDeploymentStateDir
 	var opts []serve.OneshotOption
@@ -132,7 +132,7 @@ func buildStatus(ctx context.Context, stateDir string, readOnly bool, caller cor
 	if err != nil {
 		return availability.Status{}, err
 	}
-	// SR-15.1: in a connector deployment or under a config problem,
+	// in a connector deployment or under a config problem,
 	// status reads the admin secret on every invocation and reports its
 	// state; a rejected or insecure secret also writes its fixed message
 	// to stderr. Open mode reads nothing and adds nothing.
@@ -144,7 +144,7 @@ func buildStatus(ctx context.Context, stateDir string, readOnly bool, caller cor
 	}
 	defer func() { _ = av.Close() }()
 
-	// SR-14.2 caller scoping: the CLI status's one seam for it. Core
+	// caller scoping: the CLI status's one seam for it. Core
 	// classifies the declaration in this invocation's deployment (admin
 	// first, under a config error too), resolves it against the database
 	// as it is now and reads the conversation rows it may see, all from
@@ -156,7 +156,7 @@ func buildStatus(ctx context.Context, stateDir string, readOnly bool, caller cor
 
 // renderStatusJSON emits the shared availability.Status struct
 // verbatim. The tags on the core struct are the single serialization
-// source (SR-5.5); nothing in this file spells a field name.
+// source; nothing in this file spells a field name.
 func renderStatusJSON(w io.Writer, s availability.Status) error {
 	enc := json.NewEncoder(w)
 	enc.SetIndent("", "  ")
@@ -186,7 +186,7 @@ func renderStatusTable(w io.Writer, s availability.Status) error {
 	if err := tw.Flush(); err != nil {
 		return err
 	}
-	// SR-14.4 served-modes element: present only while a connector
+	// served-modes element: present only while a connector
 	// deployment is degraded, so open mode's table is unchanged.
 	if len(s.QueryModesServed) > 0 {
 		if _, err := fmt.Fprintln(w, "query modes served: "+strings.Join(s.QueryModesServed, ", ")); err != nil {
@@ -222,7 +222,7 @@ func renderStatusTable(w io.Writer, s availability.Status) error {
 	return renderSupervisorTable(w, s.Supervisor)
 }
 
-// renderTopicsLine appends the Topic block (SR-12) after the conversation
+// renderTopicsLine appends the Topic block after the conversation
 // rows: one line, owner "topics: <n> Topics, <n> values, <n> bytes; not yet
 // searchable <n>; awaiting re-embedding <n>" or admin "topics: pending <n>,
 // failed <n>, awaiting re-embedding <n>", in plain decimals. A nil
@@ -255,7 +255,7 @@ func renderTopicsLine(w io.Writer, t *availability.TopicsStatus) error {
 	return nil
 }
 
-// renderCallerLines appends the caller block (SR-14.2) after the
+// renderCallerLines appends the caller block after the
 // connector table: "caller: <state>", and for an accepted caller its
 // poster ID, current name ("-" when it has none) and visible-conversation
 // count, then "caller warning: <warning>" when the block carries the
@@ -279,7 +279,7 @@ func renderCallerLines(w io.Writer, c *availability.CallerStatus) error {
 	return nil
 }
 
-// renderConversationTable appends the conversation rows (SR-14.2) after
+// renderConversationTable appends the conversation rows after
 // the caller lines: a tab-aligned table with one row per conversation in
 // the block's (reference) order. The LAG column is present only when the
 // rows carry lag (admin). Absent values render as "-", times as RFC 3339
@@ -352,7 +352,7 @@ func secondsOrDash(n *int64) string {
 	return fmt.Sprintf("%ds", *n)
 }
 
-// renderConnectorTable appends the connector health block (SR-14.3)
+// renderConnectorTable appends the connector health block
 // after the deployment lines and before the supervisor block: a
 // tab-aligned table with one row per enabled instance, in the block's
 // (name) order. Absent values (no recorded state, no line, no
@@ -439,7 +439,7 @@ func renderConnectorTable(w io.Writer, conns []availability.ConnectorStatus) err
 }
 
 // renderConnectorDMListTable appends the poster IDs behind each DM-list
-// warning (SR-5.3), which only admin's status carries, after the request
+// warning, which only admin's status carries, after the request
 // table: a tab-aligned table with one row per instance and excluded bot,
 // in the block's (instance name, then poster ID) order. No poster IDs
 // write nothing, so every other audience's table carries the warning's
@@ -472,8 +472,8 @@ func renderConnectorDMListTable(w io.Writer, conns []availability.ConnectorStatu
 	return tw.Flush()
 }
 
-// renderConnectorRequestTable appends the per-method request counts
-// (SR-5.2), which only admin's status carries, after the connector
+// renderConnectorRequestTable appends the per-method request counts,
+// which only admin's status carries, after the connector
 // table: a tab-aligned table with one row per instance and method, in
 // the block's (instance name, then method) order, giving the requests in
 // the last 60 minutes and the busiest single minute among them. No
@@ -503,14 +503,14 @@ func renderConnectorRequestTable(w io.Writer, conns []availability.ConnectorStat
 	return tw.Flush()
 }
 
-// renderDeploymentTable appends the deployment lines (SR-14.2) after
+// renderDeploymentTable appends the deployment lines after
 // the path table and any upgrade line: "mode: <mode>" in a connector
 // deployment or under a config problem, then one "mode warning:
 // <warning>" line per mode warning (disabled mode), then, under a config
 // problem or with visibility.yaml missing, "config problem: <message>",
 // the same one-line text the read refusals show, then, in a connector
-// deployment or under a config problem, "admin secret: <state>"
-// (SR-15.1). Open mode writes nothing, so its table is unchanged.
+// deployment or under a config problem, "admin secret: <state>". Open
+// mode writes nothing, so its table is unchanged.
 func renderDeploymentTable(w io.Writer, s availability.Status) error {
 	if s.Mode != "" {
 		if _, err := fmt.Fprintln(w, "mode: "+s.Mode.String()); err != nil {
@@ -535,7 +535,7 @@ func renderDeploymentTable(w io.Writer, s availability.Status) error {
 	return nil
 }
 
-// renderSupervisorTable appends the supervisor block (SR-16.4) after the
+// renderSupervisorTable appends the supervisor block after the
 // path table: one verdict line, then, when children are recorded, a
 // tab-aligned table with one row per child in the block's (name) order.
 // A nil block writes nothing, so a state directory with no supervisor

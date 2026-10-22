@@ -1,6 +1,6 @@
 package core_test
 
-// Scope: SR-4.5 at the connector core, through the real store:
+// Scope: thread handling at the connector core, through the real store:
 //
 //   - the source-neutral metadata keys a new connector item records
 //     (coretype.Meta*): each present, or absent rather than empty;
@@ -22,7 +22,7 @@ package core_test
 //     text, chunk and embed rows unchanged, no edit work);
 //   - an invalid thread root refused as malformed before any write;
 //   - the --filter rule for the mentions key (any element matches)
-//     through core.Query, with the SR-17 guard that every other key,
+//     through core.Query, with the guard that every other key,
 //     including a list under another key, matches as before.
 //
 // Not here: the store side of the re-key and of the regroup (full

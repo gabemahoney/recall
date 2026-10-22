@@ -1,8 +1,7 @@
 package acceptance
 
-// Topic aliases over the real binaries (Topics PRD AM-1, AM-2, AM-6, AM-15,
-// KV-10, RS-4, AM-17, AM-18, II-6 and the Epic's demo items 1 and 2; Epic 10,
-// Tasks t2.f43.fz.mb): `recall topic alias-add` and `alias-remove` as one-shot
+// Topic aliases over the real binaries (alias creation and removal demos):
+// `recall topic alias-add` and `alias-remove` as one-shot
 // CLI children and recall_topic_alias_add and recall_topic_alias_remove over
 // a real `recall serve`, every read compared across the surfaces with
 // testkit.CheckTopicEquivalence.
@@ -12,22 +11,22 @@ package acceptance
 //
 // Groups, by top-level test:
 //
-//   - TestTopicAliases_AnyKeyAddressesTheTopic (AM-1, AM-2, KV-10): after an
+//   - TestTopicAliases_AnyKeyAddressesTheTopic: after an
 //     alias add, the alias (as written, in upper case and padded, on each surface)
 //     addresses the same Topic in add, remove, get, search within, alias add,
 //     alias remove and delete; delete removes the whole Topic and frees its
 //     usage at once.
-//   - TestTopicAliases_DisplayKeyAndListShapes (AM-6, AM-15): list shows each
+//   - TestTopicAliases_DisplayKeyAndListShapes: list shows each
 //     Topic once with its aliases in key order and its value count, get shows
 //     the display key and every alias on every page, and removing the display
 //     key promotes the oldest remaining key.
-//   - TestTopicAliases_DemoItemOne: the Epic's demo, end to end on the CLI
+//   - TestTopicAliases_DemoItemOne: the demo, end to end on the CLI
 //     with the tables a person reads.
-//   - TestTopicAliases_LexicalMatchingAtOnce (AM-17, RS-4): a lexical query
+//   - TestTopicAliases_LexicalMatchingAtOnce: a lexical query
 //     naming only an alias finds the Topic's values the moment alias add
 //     returns and stops the moment alias remove returns.
-//   - TestTopicAliases_SameAliasForTwoOwners (II-6).
-//   - TestTopicAliasesConcurrent_* (AM-18, the add racing an alias add).
+//   - TestTopicAliases_SameAliasForTwoOwners.
+//   - TestTopicAliasesConcurrent_* (the add racing an alias add).
 //
 // Every test starts its own deployment and calls t.Parallel(); each call has
 // its own deadline (topicStepCtx), never a shared parent's.
@@ -144,11 +143,11 @@ func amWantList(t *testing.T, ctx context.Context, d *testkit.MatrixDeployment, 
 }
 
 // amCasings are the spellings an alias is addressed by: as written, and in
-// upper case (AM-2).
+// upper case.
 func amCasings(s string) []string { return []string{s, strings.ToUpper(s)} }
 
 // amWalk runs every key-taking operation through alias on surface, with the
-// alias spelled as spell(alias) in each call (AM-1, AM-2, KV-10): the Topic's
+// alias spelled as spell(alias) in each call: the Topic's
 // own keys are untouched in the result.
 func amWalk(t *testing.T, ctx context.Context, d *testkit.MatrixDeployment, surface string, spell func(string) string) {
 	t.Helper()
@@ -179,7 +178,7 @@ func amWalk(t *testing.T, ctx context.Context, d *testkit.MatrixDeployment, surf
 	amWantGet(t, ctx, d, "after the alias remove", addr, key, []string{alias}, []string{first})
 
 	// delete through the alias removes the Topic with every key and value and
-	// frees its usage at once (KV-10).
+	// frees its usage at once.
 	del := kvDeleteOn(t, ctx, d, surface, testkit.TopicRequest{Op: testkit.TopicOpDelete, Key: testkit.TopicKeyArg(addr)})
 	if del.State != core.TopicStateAbsent {
 		t.Errorf("delete through the alias = %+v; want state absent", del)
@@ -230,7 +229,7 @@ func TestTopicAliases_DisplayKeyAndListShapes(t *testing.T) {
 	kvWantAdd(t, "create the other", kvAddOn(t, ctx, d, testkit.StatusSurfaceMCP, topicAddReq(other, otherValue)), testkit.TopicOutcomes(core.TopicOutcomeStored, 1))
 
 	// The aliases follow the display key in the order the calls added them,
-	// each in the written form of its call (AM-15).
+	// each in the written form of its call.
 	amWant(t, "alias add a, b", amAliasOn(t, ctx, d, testkit.StatusSurfaceMCP, testkit.TopicOpAliasAdd, key, strings.ToUpper(a), b), core.TopicOutcomeSet, core.TopicOutcomeSet)
 	amWantList(t, ctx, d, "two Topics, each once",
 		testkit.TopicListItem(key, []string{strings.ToUpper(a), b}, 3), testkit.TopicListItem(other, []string{}, 1))
@@ -248,7 +247,7 @@ func TestTopicAliases_DisplayKeyAndListShapes(t *testing.T) {
 	}
 	kvRequireItems(t, "the chain", pages, values)
 
-	// Removing the display key promotes the oldest remaining key (AM-6); the
+	// Removing the display key promotes the oldest remaining key; the
 	// values are unchanged, and a cross-Topic lexical search shows the new
 	// display key.
 	amWant(t, "remove the display key", amAliasOn(t, ctx, d, testkit.StatusSurfaceCLI, testkit.TopicOpAliasRemove, strings.ToUpper(key), key), core.TopicOutcomeNotSet)
@@ -302,8 +301,8 @@ func amWantTableRefused(t *testing.T, ctx context.Context, d *testkit.MatrixDepl
 	}
 }
 
-// TestTopicAliases_DemoItemOne is the Epic's demo item 1 as written, on the
-// CLI tables a person reads (AM-1, AM-2, AM-6, KV-10): an alias is added, the
+// TestTopicAliases_DemoItemOne is the demo item 1 as written, on the
+// CLI tables a person reads: an alias is added, the
 // alias addresses the Topic in get, add and a lexical search, an alias that is
 // another Topic's key is refused, the last key cannot be removed and removing
 // the display key promotes the alias.
@@ -385,7 +384,7 @@ func amWantHits(t *testing.T, ctx context.Context, d *testkit.MatrixDeployment, 
 	}
 }
 
-// TestTopicAliases_LexicalMatchingAtOnce (AM-17, RS-4): a lexical query
+// TestTopicAliases_LexicalMatchingAtOnce: a lexical query
 // naming only an alias finds the Topic's values the moment alias add returns,
 // in either casing and from either surface that wrote it, and finds nothing
 // the moment alias remove returns. Another Topic is never matched.
@@ -418,7 +417,7 @@ func TestTopicAliases_LexicalMatchingAtOnce(t *testing.T) {
 	kvWantUsage(t, ctx, d, 2, 3, kvValueBytes(append(values, otherValue)...)+int64(len(key)+len(other)))
 }
 
-// TestTopicAliases_SameAliasForTwoOwners (II-6, alias part): two bots each
+// TestTopicAliases_SameAliasForTwoOwners (alias part): two bots each
 // hold a Topic of the same key with different values and an unrelated Topic;
 // each gives its unrelated Topic the same alias with no conflict, and each
 // sees only its own through it, by get and by lexical search.
@@ -495,7 +494,7 @@ func amConcurrent(t *testing.T, ctx context.Context, d *testkit.MatrixDeployment
 	return out
 }
 
-// TestTopicAliasesConcurrent_SameAliasOnThreeTopics (AM-18): several alias
+// TestTopicAliasesConcurrent_SameAliasOnThreeTopics: several alias
 // adds of one alias to different Topics of one owner, at once over both
 // surfaces, give exactly one success; every other call is refused with the
 // conflict at position 0. The alias then addresses the winner alone, and the

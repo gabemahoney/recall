@@ -1,16 +1,16 @@
 package store
 
-// Chunk write and read primitives (SR-1.3, SR-1.5, SR-1.4). This file
-// owns the transactional entry point the E7 tier-1 heuristic chunker
+// Chunk write and read primitives. This file
+// owns the transactional entry point the tier-1 heuristic chunker
 // uses to commit a confident chunk span. Three writes happen inside ONE
 // transaction:
 //
-//   1. The chunks row (canonical derived record — SR-1.3).
+//   1. The chunks row (canonical derived record).
 //   2. A search_fts row keyed at `rowid = -chunks.id`, `kind='chunk'`,
 //      `ref_id=chunks.id`, so the chunk text is FTS-searchable in the
-//      same index items live in (SR-1.5 same-transaction propagation).
+//      same index items live in (same-transaction propagation).
 //   3. An embeddings vec0 row under EmbeddingKindChunk, stamped with
-//      the DB's active model ID (SR-1.4 model-ID discipline; a
+//      the DB's active model ID (model-ID discipline; a
 //      concurrent operator clearing the active ID out from under this
 //      writer surfaces ErrActiveModelUnset / ErrModelInactive and
 //      rolls the whole write back). While a model upgrade is in
@@ -23,9 +23,9 @@ package store
 // without its chunk row.
 //
 // A chunk is written only while every constituent item still exists
-// and holds the text the chunk was built from (b.ug1) and the metadata
+// and holds the text the chunk was built from and the metadata
 // its grouping was decided on, and no thread of its (source, scope) has
-// been regrouped since its items were read (b.4xb); otherwise the whole
+// been regrouped since its items were read; otherwise the whole
 // write is skipped, with no error. See WriteChunk.
 //
 // One-source / one-scope enforcement lives HERE, not in callers:
@@ -87,7 +87,7 @@ var ErrChunkScopeMismatch = errors.New("store: chunk constituents span multiple 
 
 // ErrChunkTooFewItems is returned by WriteChunk when the caller
 // supplied fewer than two constituent items. A one-item span is a
-// passthrough per SR-3.1 / SR-1.3 and must never become a chunk row —
+// passthrough and must never become a chunk row —
 // the 003_chunks migration also enforces this via a BEFORE INSERT
 // trigger; this Go-side check makes the refusal grep-visible and
 // avoids ever reaching the failing INSERT.
@@ -121,7 +121,7 @@ type ChunkWrite struct {
 	// each constituent's metadata_json as read before the chunk was
 	// built: what its thread grouping was decided on. It is required,
 	// one per ID: WriteChunk writes the chunk only while every
-	// constituent still holds exactly its metadata (b.4xb), and skips the
+	// constituent still holds exactly its metadata, and skips the
 	// write otherwise. "" stands for "{}", as an insert stores it.
 	ConstituentMetadata []string
 
@@ -129,7 +129,7 @@ type ChunkWrite struct {
 	// generation (Store.ThreadGroupingGeneration) read before the
 	// constituents were read; 0 for a (source, scope) whose threads were
 	// never regrouped. WriteChunk writes the chunk only while it is still
-	// the stored generation (b.4xb), and skips the write otherwise.
+	// the stored generation, and skips the write otherwise.
 	ThreadGroupingGeneration int64
 
 	// ChunkText is the derived aggregate — the tier-1 chunker joins
@@ -146,7 +146,7 @@ type ChunkWrite struct {
 	TSEnd   time.Time
 
 	// ModelID is the embedding model that produced Vector. Must equal
-	// the DB's active embedding model ID (SR-1.4); a mismatch is
+	// the DB's active embedding model ID; a mismatch is
 	// converted into ErrModelInactive by the underlying embedding
 	// write path and the whole chunk write rolls back.
 	ModelID string
@@ -169,9 +169,9 @@ type ChunkWrite struct {
 //
 // See the file header for the invariants this function upholds
 // (one-source/one-scope, min-two-items, model-ID gate, upgrade gate,
-// negative-rowid FTS encoding, SR-9 isolation).
+// negative-rowid FTS encoding, query isolation).
 //
-// # Only current constituents are chunked (b.ug1)
+// # Only current constituents are chunked
 //
 // The chunk worker reads a conversation's items, builds a span's chunk
 // text from their texts, embeds it, and only then calls this, so an
@@ -193,7 +193,7 @@ type ChunkWrite struct {
 // edit or delete left it. The caller decides what to do about the span's
 // other items, which stay uncovered.
 //
-// # Only current thread groupings are chunked (b.4xb)
+// # Only current thread groupings are chunked
 //
 // The two thread regroupings of an item insert (thread_keys.go) can also
 // land between the worker's read and this write, and they dissolve only
@@ -283,7 +283,7 @@ func (s *Store) WriteChunk(ctx context.Context, w ChunkWrite) (ch coretype.Chunk
 	if !activeNS.Valid || activeNS.String == "" {
 		return coretype.Chunk{}, false, ErrActiveModelUnset
 	}
-	// Upgrade gate (b.i64), in the same transaction: no chunk is created
+	// Upgrade gate, in the same transaction: no chunk is created
 	// while an upgrade is in progress, since it would lie past the
 	// re-embed's snapshot and its old-model vector would be deleted
 	// after the flip (see ErrUpgradeInProgress).
@@ -295,7 +295,7 @@ func (s *Store) WriteChunk(ctx context.Context, w ChunkWrite) (ch coretype.Chunk
 	}
 
 	// One-source / one-scope enforcement (see file header), and the
-	// text and metadata checks (b.ug1, b.4xb, see above). Pull every
+	// text and metadata checks (see above). Pull every
 	// referenced item's (source, scope, text, metadata): refuse if any
 	// source or scope disagrees with the caller-supplied values, and skip
 	// the write if any constituent is gone or holds another text or
@@ -308,7 +308,7 @@ func (s *Store) WriteChunk(ctx context.Context, w ChunkWrite) (ch coretype.Chunk
 	if !current {
 		return coretype.Chunk{}, true, nil // a constituent was deleted, edited or re-keyed since it was read
 	}
-	// The regroup check (b.4xb, see above).
+	// The regroup check (see above).
 	gen, err := threadGroupingGenerationOn(ctx, tx, w.Source, w.Scope)
 	if err != nil {
 		return coretype.Chunk{}, false, fmt.Errorf("store.WriteChunk: %w", err)
@@ -348,7 +348,7 @@ func (s *Store) WriteChunk(ctx context.Context, w ChunkWrite) (ch coretype.Chunk
 	// handle a same-key rewrite). A fresh chunk never has a prior row,
 	// but honouring the contract keeps the chunk write behave-identically
 	// to the item write on repeat.
-	// row_key now includes model_id (E15 upgrade coexistence). The
+	// row_key now includes model_id (upgrade coexistence). The
 	// DELETE + INSERT below therefore only touches THIS chunk's row
 	// under THIS model — an older-model chunk row (if one existed
 	// mid-upgrade) lives at a different row_key.
@@ -367,7 +367,7 @@ func (s *Store) WriteChunk(ctx context.Context, w ChunkWrite) (ch coretype.Chunk
 	}
 
 	// 4) Summary enqueue — inside the SAME transaction so a chunk row
-	// and its follow-up work item share one atomic step (E8; see
+	// and its follow-up work item share one atomic step (see
 	// coretype.PendingSummary). Covers both initial creation and the
 	// WriteChunk replace/rebuild path because every successful commit
 	// of this function reaches here. Payload carries the assigned
@@ -513,19 +513,19 @@ func (s *Store) ChunkCoveredItemIDs(ctx context.Context, source, scope string) (
 //
 // # Why this shape
 //
-// The E7 envelope-construction stage (internal/core/chunkify.go) needs
+// The envelope-construction stage (internal/core/chunkify.go) needs
 // exactly one thing at query time: "for each ranked hit, does it belong
 // to a chunk, and if so which one?" — a per-item pointer, called ONCE
 // per query, over the K ranked hits. Batching keeps the SQL round-trips
 // at one and folds the constituent-membership decode into the same read.
-// Point-lookups only, no new FTS5 or vec0 scans, matching the SR-9-
-// compatible retrieval discipline (chunks are consulted only after
+// Point-lookups only, no new FTS5 or vec0 scans, preserving query
+// isolation in the retrieval discipline (chunks are consulted only after
 // ranking; they never widen the candidate set).
 //
 // # constituent_item_ids is a JSON array
 //
 // The 001 schema stores constituent_item_ids as an opaque JSON array of
-// integer item IDs (SR-1.3). SQLite json1 exposes json_each so a chunk
+// integer item IDs. SQLite json1 exposes json_each so a chunk
 // whose array contains any of the target IDs can be matched with a
 // correlated subquery. The query builds one placeholder per target ID
 // and pushes the entire IN-list to SQLite; the deduping-by-chunk-id
@@ -548,8 +548,8 @@ func (s *Store) ChunksForItems(ctx context.Context, ids []int64) (map[int64]*cor
 // the direct *sql.DB caller (ChunksForItems) preserves the original
 // per-call behaviour.
 //
-// r is the conversation restriction on the chunk's own (source, scope)
-// (SR-12.4 item 6): a chunk outside a restricted set is never returned,
+// r is the conversation restriction on the chunk's own (source, scope):
+// a chunk outside a restricted set is never returned,
 // so none of its text, topic summary or constituent IDs leave the store.
 // Unrestricted issues the same SQL as before.
 func chunksForItemsOn(ctx context.Context, q queryer, ids []int64, r ConversationRestriction) (map[int64]*coretype.Chunk, error) {
@@ -601,7 +601,7 @@ func chunksForItemsOn(ctx context.Context, q queryer, ids []int64, r Conversatio
 		if scopeNS.Valid {
 			ch.Scope = scopeNS.String
 		}
-		// topic_summary is populated by the E8 SummaryWorker via
+		// topic_summary is populated by the SummaryWorker via
 		// UpdateChunkTopicSummary. Absent (NULL) or empty string flows
 		// through as coretype.Chunk.TopicSummary = "", which the
 		// envelope layer serialises as `omitempty` — the wire-visible
@@ -621,7 +621,7 @@ func chunksForItemsOn(ctx context.Context, q queryer, ids []int64, r Conversatio
 		for _, id := range cids {
 			// Map EVERY constituent id (not just the caller-supplied ones)
 			// to this chunk — the caller may not have known which items
-			// live in the chunk, and dedup (t3.o7w.23.87.98) will need to
+			// live in the chunk, and dedup will need to
 			// resolve a singleton against any constituent, not just the
 			// ones that were originally hits.
 			out[id] = &chCopy
@@ -645,8 +645,8 @@ func (s *Store) ChunksByIDs(ctx context.Context, ids []int64) (map[int64]*corety
 	return chunksByIDsOn(ctx, s.db, ids, Unrestricted())
 }
 
-// ChunksByIDsWithin is ChunksByIDs under a conversation restriction
-// (SR-12.4 item 7). A chunk is visible if and only if its conversation
+// ChunksByIDsWithin is ChunksByIDs under a conversation restriction.
+// A chunk is visible if and only if its conversation
 // (the chunk's own source and scope) is, so the restriction is applied to
 // the chunk row in the same statement: an ID naming a chunk outside a
 // restricted set is absent from the map exactly as a nonexistent ID is,
@@ -727,7 +727,7 @@ func chunksByIDsOn(ctx context.Context, q queryer, ids []int64, r ConversationRe
 // ConstituentFilter restricts the direct chunk retrieval primitives
 // (LexicalSearchChunks, ListChunkIDs) to chunks with at least one
 // constituent item that passes every predicate below on its own: the
-// SR-5.2 chunk admission rule pushed down as a pre-filter, so a caller's
+// chunk admission rule pushed down as a pre-filter, so a caller's
 // k applies to the admissible chunk population rather than being spent
 // on chunks the caller will reject. A nil *ConstituentFilter means no
 // restriction, and the primitives issue exactly the SQL they issue
@@ -737,7 +737,7 @@ func chunksByIDsOn(ctx context.Context, q queryer, ids []int64, r ConversationRe
 // (first-class predicates and the conversation restriction) AND, when an
 // ID set is present, is in ItemIDs.
 //
-// # Empty ID set (SR-12.4)
+// # Empty ID set
 //
 // An ID set that is present but empty is never "no filter". It admits no
 // chunk on every primitive that takes a ConstituentFilter (ListChunkIDs,
@@ -761,7 +761,7 @@ type ConstituentFilter struct {
 
 	// ItemIDs, when non-nil, additionally requires the constituent to be
 	// one of these item IDs. Callers use it for predicates the store
-	// cannot evaluate (pair predicates, evaluated in Go per SR-1.6): the
+	// cannot evaluate (pair predicates, evaluated in Go): the
 	// set is the items that passed them. A non-nil empty set admits no
 	// chunk (see "Empty ID set" above).
 	ItemIDs []int64
@@ -782,7 +782,7 @@ func (cf *ConstituentFilter) admitsNone() bool {
 // constituentExists returns an EXISTS predicate over the chunk whose
 // constituent_item_ids column is chunkCol, true iff >= 1 constituent
 // passes cf, plus its positional args. The constituent IDs are unnested
-// with json_each (the column is a JSON array, SR-1.3) and joined to
+// with json_each (the column is a JSON array) and joined to
 // items by primary key, so the cost is a few rowid lookups per candidate
 // chunk. ItemIDs binds as ONE JSON-array parameter, not one placeholder
 // per ID, so an arbitrarily large pair-filtered population stays within
@@ -846,8 +846,8 @@ func jsonIntArray(ids []int64) string {
 // admissible chunks. A cf with a present but empty ItemIDs set returns
 // no IDs without querying.
 //
-// f.Conversations restricts the chunks on their own (source, scope)
-// (SR-12.4 item 8): a chunk is visible if and only if its conversation
+// f.Conversations restricts the chunks on their own (source, scope):
+// a chunk is visible if and only if its conversation
 // is, so the KNN candidate population, and therefore its top-k, holds
 // visible chunks only. Restricted-empty returns no IDs. f.Author and
 // f.Authors are ignored (a chunk has no single author; use cf, whose Items
@@ -921,7 +921,7 @@ type ChunkSummaryRead struct {
 	ChunkText string
 	// ConstituentCount is the number of items in the chunk's
 	// constituent_item_ids JSON array. The generator refuses to
-	// summarise anything with < 2 (SR-3.3 singleton refusal).
+	// summarise anything with < 2 (singleton refusal).
 	ConstituentCount int
 }
 
@@ -983,8 +983,8 @@ func (s *Store) UpdateChunkTopicSummary(ctx context.Context, chunkID int64, summ
 // verifyChunkConstituents runs the one-source / one-scope check for a
 // chunk's constituent item set inside the caller's transaction, and
 // reports whether every constituent still exists and holds exactly the
-// text the chunk was built from (w.ConstituentTexts, b.ug1) and the
-// metadata its grouping was decided on (w.ConstituentMetadata, b.4xb).
+// text the chunk was built from (w.ConstituentTexts) and the
+// metadata its grouping was decided on (w.ConstituentMetadata).
 // Returns typed errors (ErrChunkSourceMismatch, ErrChunkScopeMismatch)
 // so the write path can surface the specific violation. A constituent
 // that is gone or holds another text or metadata is no error: current

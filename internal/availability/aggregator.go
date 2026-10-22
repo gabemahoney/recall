@@ -6,10 +6,10 @@ import (
 	"time"
 )
 
-// Aggregate turns the five probe outcomes into a Status per the SR-8
-// matrix, honouring D5 precedence when multiple signals are down.
+// Aggregate turns the five probe outcomes into a Status per the
+// matrix, honouring signal precedence when multiple signals are down.
 //
-// # SR-8 matrix (source of truth)
+// # Availability matrix (source of truth)
 //
 //	                          query state    ingest state    reason                                      embedder-only
 //	upgrade in progress    →  not_op         not_op          "upgrade in progress: re-embedded X of Y"   false
@@ -24,10 +24,10 @@ import (
 // (the plain ReasonEmbedderDown or its probe-timeout form), so neither
 // the core gate nor status ever tells the outages apart by string. It
 // is what lets a connector deployment keep serving browse and lexical
-// (SR-14.4, core.ServedQueryModes); open mode refuses every mode on
+// (core.ServedQueryModes); open mode refuses every mode on
 // every not_op query row alike.
 //
-// # D5 precedence
+// # Signal precedence
 //
 // When more than one signal is down, precedence is:
 //
@@ -42,9 +42,9 @@ import (
 //
 // Aggregate is pure: no I/O, no goroutines, no reads outside its
 // arguments. That property is the whole point of separating aggregation
-// from probing — the SR-8 matrix stays reviewable as a table.
+// from probing — the matrix stays reviewable as a table.
 func Aggregate(db, embedder, chunker, ingestSource ProbeResult, upgrade UpgradeProbeResult) Status {
-	// D5 precedence — upgrade > DB > embedder — is expressed as a
+	// Signal precedence — upgrade > DB > embedder — is expressed as a
 	// straight-line fall-through: the first winning condition returns.
 	//
 	// Upgrade is a POSITIVE-signal test: an in-progress flag means the
@@ -90,7 +90,7 @@ func Aggregate(db, embedder, chunker, ingestSource ProbeResult, upgrade UpgradeP
 	return status
 }
 
-// AggregateConnectors applies SR-14.3's connector rules to a Status
+// AggregateConnectors applies connector rules to a Status
 // that Aggregate produced, and attaches the connector health block. It
 // is pure, like Aggregate.
 //
@@ -202,7 +202,7 @@ func connectorIngestReason(rec ConnectorHealthRecord, now time.Time) string {
 // QueryRefusalReason inspects a Status and reports whether the query
 // path is down, along with the identical reason string every refusing
 // mode must return. Kept as a helper so bindings and the core gate
-// agree on the wording (byte-identical refusals are the SR-8 property
+// agree on the wording (byte-identical refusals are the property
 // this file exists to preserve). Which modes refuse is core's
 // served-modes rule (core.ServedQueryModes), fed by QueryVerdictOf.
 //
@@ -241,14 +241,14 @@ func QueryVerdictOf(s Status) QueryVerdict {
 	return QueryVerdict{Reason: s.Query.Reason, Refuse: true, EmbedderOnlyOutage: s.EmbedderOnlyOutage}
 }
 
-// IngestRefusalReason is the ingest-side sibling of QueryRefusalReason
-// (E15 D4). Runs on the SAME shared Status the query gate reads and
+// IngestRefusalReason is the ingest-side sibling of QueryRefusalReason.
+// Runs on the SAME shared Status the query gate reads and
 // returns the SAME reason string every other surface renders when the
 // window is open.
 //
 // # Scope of the ingest refusal
 //
-// The SR-8 aggregator marks the ingest path not-operational whenever
+// The aggregator marks the ingest path not-operational whenever
 // ANY of {upgrade, DB, embedder, chunker, ingest source} signals down
 // (embedder and DB gate the query path too; the chunker and the ingest
 // source are ingest-only), and in a connector deployment when a
@@ -256,13 +256,13 @@ func QueryVerdictOf(s Status) QueryVerdict {
 // when a write against the store would be unsafe or semantically wrong,
 // not merely when downstream ingest workers can't drain. Concretely:
 //
-//   - Upgrade in progress → refuse. This is the E15 D4 target: an
+//   - Upgrade in progress → refuse. An
 //     annotate or a connector write during the window could race
 //     the atomic model flip and land on stale rows. The reason string
 //     is the byte-identical FormatUpgradeReason output the query gate
 //     surfaces.
 //   - Otherwise → allow. A chunker-down state is a drain-side
-//     degradation (SR-8 still reports it via Status), but annotate
+//     degradation (reported via Status), but annotate
 //     does not touch the chunker and Emit can safely enqueue items
 //     whose downstream chunking / embedding will happen once the
 //     dependency recovers. Refusing here would break the
@@ -296,7 +296,7 @@ type QueryGate interface {
 	QueryRefusalReason(ctx context.Context) (reason string, refuse bool)
 }
 
-// IngestGate is the ingest-side sibling of QueryGate (E15 D4). Ingest
+// IngestGate is the ingest-side sibling of QueryGate. Ingest
 // entry points depend on this narrow shape rather than the full Status
 // so core stays free of the availability struct while inheriting the
 // SAME shared aggregation the query gate reads. Probes satisfies it
@@ -311,7 +311,7 @@ type IngestGate interface {
 // supervisor block is read alongside them and attached to the result;
 // it plays no part in aggregation. When the Connectors seam is
 // wired (a connector deployment), the connector health is read alongside
-// them too and AggregateConnectors applies SR-14.3's connector rules.
+// them too and AggregateConnectors applies connector rules.
 //
 // # Concurrency
 //
@@ -385,7 +385,7 @@ func (p Probes) QueryVerdict(ctx context.Context) QueryVerdict {
 
 // IngestRefusalReason is Probes' IngestGate implementation. Runs the
 // same fan-out as QueryRefusalReason and projects to the ingest path
-// (E15 D4 — SAME shared aggregation, different projection). Bindings
+// (SAME shared aggregation, different projection). Bindings
 // pass Probes to BOTH the query and ingest gates so the two decisions
 // come from a single Status snapshot per call.
 func (p Probes) IngestRefusalReason(ctx context.Context) (string, bool) {

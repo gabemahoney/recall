@@ -1,7 +1,7 @@
 package main
 
 // Scope: the `recall poster list|get|lookup|conversations` and `recall
-// conversation members` CLI bindings (SR-8.1, SR-8.3–SR-8.7), driven
+// conversation members` CLI bindings, driven
 // in-process through Execute against state
 // directories loaded with the testkit poster-paging fixture (in-process
 // JSONL cycles of the `work` and `home` instances) or, for lookup, the
@@ -24,7 +24,7 @@ package main
 //   - open records: list and get are served from a state directory whose
 //     connectors.yaml is missing over instance data or invalid, states
 //     in which `recall query` refuses;
-//   - `recall poster lookup <name>` (SR-8.6), over the testkit
+//   - `recall poster lookup <name>`, over the testkit
 //     name-lookup fixture's main set: the positional and each flag map
 //     to the core request (--exact defaults false; --k, --max-total and
 //     --cursor) and --json is the core's page verbatim; a second
@@ -37,7 +37,7 @@ package main
 //     marker, current name, two-decimal score and kind, then the shared
 //     pagination trailer.
 //   - `recall poster conversations <poster-id>` and `recall conversation
-//     members <conversation-ref>` (SR-8.7), over the JSONL main fixture
+//     members <conversation-ref>`, over the JSONL main fixture
 //     in a disabled-mode connector deployment (every caller sees
 //     everything, so no declaration is needed, and every read writes the
 //     disabled-mode warning on stderr): each table shows the same entries
@@ -79,7 +79,7 @@ import (
 	"github.com/gabemahoney/recall/testkit"
 )
 
-// The pagination trailer lines every paged table prints (SR-5.4), as
+// The pagination trailer lines every paged table prints, as
 // `recall query` printed them before the trailer was shared with
 // `recall poster list`.
 const (
@@ -657,7 +657,7 @@ func TestPosterCLI_GetRejectsUnknownAndMalformedIDs(t *testing.T) {
 }
 
 // TestPosterCLI_ServedWithoutValidConnectorsConfig pins that poster
-// records are served whenever the database is readable (SR-8.3): with
+// records are served whenever the database is readable: with
 // connectors.yaml missing over instance data, invalid, or omitting an
 // instance that holds data, `recall query` refuses (proving the state)
 // while `recall poster list` and `recall poster get` return the core's
@@ -1359,7 +1359,7 @@ func TestMembershipCLI_CursorRejectsFreshInputs(t *testing.T) {
 }
 
 // membershipCallerHelpPS is the caller paragraph both membership
-// commands' --help carry: the SR-11.3 caller gate's refusals.
+// commands' --help carry: the caller gate's refusals.
 const membershipCallerHelpPS = "Declare the caller with --principal or --principal-env. In a connector deployment " +
 	"with enforcement on, an undeclared or unrecognized caller is refused, and without visibility.yaml every " +
 	"caller but admin is refused with \"visibility config missing\". While a recall config file is invalid, " +
@@ -1384,7 +1384,7 @@ func TestMembershipCLI_HelpStatesCallerGate(t *testing.T) {
 }
 
 // posterPrivacyClausePS is the privacy clause every poster help copy
-// carries (SR-8.3, SR-15.2), pinned here as the one wording.
+// carries, pinned here as the one wording.
 const posterPrivacyClausePS = "visibility protects only message content and conversation membership, " +
 	"and Topics are private to their owner"
 

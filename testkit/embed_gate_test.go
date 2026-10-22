@@ -1,6 +1,6 @@
 package testkit
 
-// Self-tests for the embedder gate helper (embed_gate.go, SR-17.4).
+// Self-tests for the embedder gate helper (embed_gate.go).
 // Its checks decide pass or fail for every later gate test, so each one
 // is pinned here on hand-built records: a conforming record yields no
 // violation, and a violating one yields exactly its violations, each

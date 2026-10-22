@@ -1,6 +1,6 @@
 package config
 
-// supervisor.yaml: the recall supervisor's config file (SR-3.5).
+// supervisor.yaml: the recall supervisor's config file.
 //
 // # Location
 //
@@ -112,7 +112,7 @@ const SupervisorConfigFileName = "supervisor.yaml"
 // collision-free.
 const DefaultMCPPort = 7318
 
-// Supervisor config defaults (SR-3.5).
+// Supervisor config defaults.
 const (
 	// DefaultReadinessBound bounds how long the supervisor holds serve's
 	// launch waiting for both sidecars to answer their health endpoints;
@@ -131,7 +131,7 @@ const (
 	// effective state directory.
 	DefaultSupervisorLogDirName = "logs"
 
-	// DefaultEmbedderPort is the default embedder.port, as SR-3.5 sets it.
+	// DefaultEmbedderPort is the default embedder.port.
 	// It is not TEI's own default (3000), so the supervisor must pass the
 	// port to the embedder explicitly.
 	DefaultEmbedderPort = 8080

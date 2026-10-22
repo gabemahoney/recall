@@ -1,13 +1,13 @@
 package upgrade
 
-// Resumable corpus enumerator (E15 t3.o7w.zn.r4.3b).
+// Resumable corpus enumerator.
 //
 // # Traversal contract
 //
 // Emit every item within the entry snapshot (id ASC, id <= MaxItemID)
 // followed by every chunk within the entry snapshot (id ASC,
 // id <= MaxChunkID). The two ranges together are the "corpus at
-// entry" — D8's total is exactly the size of this concatenated
+// entry" — the total is exactly the size of this concatenated
 // sequence.
 //
 // # Keyset paging
@@ -22,7 +22,7 @@ package upgrade
 // # Resume
 //
 // ResumeAfter(key) is called once after construction, before any
-// Next() call, with the resume key saved in upgrade_state (b.7qq). It
+// Next() call, with the resume key saved in upgrade_state. It
 // sets the item and chunk cursors to the key's IDs, so the stream
 // continues with the items above key.ItemID, then the chunks above
 // key.ChunkID. A keyset seek: entries deleted below the key, or created
@@ -53,7 +53,7 @@ import (
 // internal/upgrade does not need internal/store just to name a
 // discriminator — the string values ARE identical to the two
 // EmbeddingKind constants ("item", "chunk") so the re-embed loop
-// (Task 2) can hand the same value to the store's embedding writer
+// can hand the same value to the store's embedding writer
 // without a translation table.
 type EntryKind string
 
@@ -63,14 +63,14 @@ const (
 )
 
 // DefaultPageSize is the keyset page size for both items and chunks.
-// Tuned to be significantly larger than the D1 embed batch cap (≤32)
+// Tuned to be significantly larger than the embed batch cap (≤32)
 // so a single page feeds several embed batches — one round-trip per
 // page keeps the enumerator off the hot path. Overridable via
 // NewEnumerator's pageSize argument.
 const DefaultPageSize = 256
 
 // CorpusEntry is one enumerated item or chunk. Text is the value to
-// re-embed under the new model (D3: for chunks, that's the stored
+// re-embed under the new model (for chunks, that's the stored
 // chunk_text — the chunker is never invoked). Source and Scope
 // mirror the vec0 partition columns; the re-embed loop propagates
 // them verbatim to the new vector row.
@@ -84,7 +84,7 @@ type CorpusEntry struct {
 
 // Enumerator drives the two-phase (items → chunks) keyset scan.
 // Not safe for concurrent use — the re-embed loop is single-writer by
-// D1 batching discipline, so a mutex here would only mask a caller
+// batching discipline, so a mutex here would only mask a caller
 // bug.
 type Enumerator struct {
 	db         *sql.DB
@@ -123,7 +123,7 @@ type Enumerator struct {
 // phase is skipped without a query.
 //
 // pageSize <= 0 falls back to DefaultPageSize; a caller-supplied
-// value smaller than the D1 embed batch cap (32) is honoured (useful
+// value smaller than the embed batch cap (32) is honoured (useful
 // in tests to hit the multi-page boundary with a small corpus) but
 // production callers pass DefaultPageSize implicitly.
 func NewEnumerator(db *sql.DB, maxItemID, maxChunkID int64, pageSize int) *Enumerator {
@@ -138,7 +138,7 @@ func NewEnumerator(db *sql.DB, maxItemID, maxChunkID int64, pageSize int) *Enume
 	}
 }
 
-// ResumeAfter positions the enumerator at a saved resume key (b.7qq):
+// ResumeAfter positions the enumerator at a saved resume key:
 // the next Next() call emits the first item with ID > key.ItemID
 // (within the cap) or, past the items, the first chunk with
 // ID > key.ChunkID. Called once, before any Next() call, in place of
@@ -345,7 +345,7 @@ func (e *Enumerator) emitNext() CorpusEntry {
 // need a follow-up Next() to confirm EOF, but a subsequent call
 // returns the empty slice explicitly.
 //
-// Provided as a convenience for the D1 embed-batch loop (Task 2):
+// Provided as a convenience for the embed-batch loop:
 // batchSize is bounded to ≤32 for the TEI call; NextBatch fills that
 // bound in one call without the caller repeatedly checking Next's
 // ok bool.
@@ -398,7 +398,7 @@ func (e *Enumerator) loadChunksPage(ctx context.Context) ([]CorpusEntry, error) 
 // expected row count. The enumerator's page loads and the coverage
 // check's loads of the entries it found missing (coverage.go) share it,
 // so both hand the re-embed the same text: an item's text, a chunk's
-// stored chunk_text (D3).
+// stored chunk_text.
 func scanCorpusEntries(rows *sql.Rows, kind EntryKind, sizeHint int) ([]CorpusEntry, error) {
 	out := make([]CorpusEntry, 0, sizeHint)
 	for rows.Next() {

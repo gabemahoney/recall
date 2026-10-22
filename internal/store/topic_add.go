@@ -1,7 +1,6 @@
 package store
 
-// The single-transaction Topic add (SR-2.1, SR-2.2, SR-2.3, SR-2.5, SR-3.3,
-// SR-3.5, SR-5.3, SR-8.1, SR-8.2, SR-8.5, SR-10.6). Design: this comment;
+// The single-transaction Topic add. Design: this comment;
 // docs/architecture/topics.md.
 //
 // # What the visible commit writes
@@ -43,7 +42,7 @@ package store
 //     the value number holding the bytes. The Topic's position counter,
 //     live count and live bytes advance, and so do the owner's usage
 //     counters: the Topic count only when a Topic was created, the storage
-//     bytes by the new values plus a created key (SR-3.5).
+//     bytes by the new values plus a created key.
 //
 // A value that is already live in the Topic is not written. An add made only
 // of such values writes nothing and commits an empty transaction. The call
@@ -56,7 +55,7 @@ package store
 // values: a value costs two budgeted rows (its row and its index row), and
 // TopicRowBudget is 1,000. A larger call is a programmer error here
 // (ErrTopicAddTooManyValues, before any transaction begins), because the
-// staged path (SR-8.3) takes it: no path can exceed the row budget. The
+// staged path takes it: no path can exceed the row budget. The
 // caller passes distinct values, by exact bytes, in the order they first
 // appear in the call.
 //
@@ -84,9 +83,9 @@ package store
 // Design: docs/architecture/topics.md, "Staged writes and the owner lease". An
 // add of more than
 // TopicInlineAddValues distinct values, or one whose visible commit reports
-// ErrTopicMustStage, runs as a StagedTopicAdd on the owner's lease (SR-8.3),
-// in four steps, none of which refuses a call (SR-7.5) and none of which
-// changes a read, count or check before publish (SR-2.5):
+// ErrTopicMustStage, runs as a StagedTopicAdd on the owner's lease,
+// in four steps, none of which refuses a call and none of which
+// changes a read, count or check before publish:
 //
 //  1. BeginStagedTopicAdd takes the lease (TakeTopicLease, a spaced lease
 //     batch), waiting through RetryTopicWrite while it is held, and records
@@ -107,7 +106,7 @@ package store
 //     renews the lease first. The first also takes all the positions from the
 //     Topic's position counter, advancing it (an abandoned stage's positions
 //     are never reused), writes a created Topic in state staged with its
-//     owner-local number and its first key version (SR-10.6) and its key
+//     owner-local number and its first key version and its key
 //     row, and records on the stage the Topic and the deltas publish
 //     applies (a Topic created, the value count and bytes, the key bytes).
 //     Every value row carries the stage (staged_by), so liveness
@@ -141,14 +140,14 @@ import (
 )
 
 // TopicInlineAddValues is the most distinct values a single-transaction
-// add carries (SR-8.2): two budgeted rows each, within TopicRowBudget.
+// add carries: two budgeted rows each, within TopicRowBudget.
 const TopicInlineAddValues = TopicRowBudget / 2
 
 // Errors AddTopicValues returns besides database failures.
 var (
 	// ErrTopicMustStage: the visible commit's reads would pass the read
 	// bound. The transaction rolled back and changed nothing; the call
-	// runs staged instead (SR-8.1).
+	// runs staged instead.
 	ErrTopicMustStage = errors.New("topic add passes a read bound: it must stage")
 	// ErrTopicAddRefused: the check function refused the call. The
 	// transaction rolled back and changed nothing.
@@ -228,7 +227,7 @@ type TopicAddFacts struct {
 	// Created reports that no live Topic of the owner has the key, so the
 	// add would create one.
 	Created bool
-	// TopicKeySize is the key size (SR-3.5) the Topic has: its keys' bytes
+	// TopicKeySize is the key size the Topic has: its keys' bytes
 	// plus one per key after the first; for a Topic the add creates, the new
 	// key's bytes.
 	TopicKeySize int64
@@ -254,7 +253,7 @@ type TopicAddResult struct {
 	// Present[i] reports that Values[i] was already live in the Topic and
 	// so was not written.
 	Present []bool
-	// Tx is the transaction's record (SR-8.5).
+	// Tx is the transaction's record.
 	Tx TopicTxStats
 }
 
@@ -314,7 +313,7 @@ func (s *Store) addTopicValuesTx(ctx context.Context, t *topicTx, req TopicAddRe
 	if err != nil {
 		return TopicAddResult{}, err
 	}
-	// The owner's lease first (SR-8.3): held by another write, this commit
+	// The owner's lease first: held by another write, this commit
 	// rolls back and its caller waits; expired, it is abandoned here and the
 	// commit proceeds.
 	state, err := s.checkTopicLeaseRec(ctx, t, owner)
@@ -477,7 +476,7 @@ func (t *topicTx) insertTopicValueRows(ctx context.Context, names topicIndexName
 	return nil
 }
 
-// The staged add's statements (SR-8.3), named so plan tests run the
+// The staged add's statements, named so plan tests run the
 // production text. Every one applies the owner and, where it acts on a
 // stage, the stage.
 const (
@@ -530,7 +529,7 @@ const (
 // budgeted rows each, within TopicRowBudget.
 const topicStageBatchValues = TopicInlineAddValues
 
-// StagedTopicAdd is one staged add (SR-8.3) on the owner's lease: Begin takes
+// StagedTopicAdd is one staged add on the owner's lease: Begin takes
 // the lease, Check makes every check in read snapshots, Stage writes the new
 // values in batches, Publish makes the whole effect visible in one small
 // transaction. Release abandons it. The steps are called in that order by one

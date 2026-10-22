@@ -1,13 +1,12 @@
 package main
 
-// The disabled-mode warning on the CLI and at serve start (SR-13.1, PRD
-// Q8).
+// The disabled-mode warning on the CLI and at serve start.
 //
 // In disabled mode (a connector deployment whose valid visibility.yaml
 // says enforce: false) every caller sees everything, so the operator is
 // warned: one fixed line, core.DisabledModeWarning, on stderr at every
 // serve start and on every CLI read (query in every mode and the poster
-// reads; Epic 14's membership reads use the same helper). Status carries
+// reads; membership reads use the same helper). Status carries
 // the same condition in-band (mode "disabled" and mode_warnings), so
 // stdout, --json output and MCP tool results are unchanged and surface
 // parity holds. In open and enforced mode, and under a config error,

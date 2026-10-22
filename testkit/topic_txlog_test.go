@@ -3,7 +3,7 @@ package testkit
 // Self-test of topic_txlog.go: the readers, every check and the per-test
 // hook, over fabricated records and file lines. The test-review guide allows
 // this meta-test because the checks are harness code complex enough to have
-// bugs of their own (SR-17.4). Every limit is the store's exported constant;
+// bugs of their own. Every limit is the store's exported constant;
 // an over-limit count is the constant plus one.
 
 import (

@@ -1,7 +1,7 @@
 package testkit
 
 // Populations and seeding for the Topic read acceptance tests (get, list and
-// owners; SR-9, SR-14.2). Sizes derive from core's DefaultK and MaxK, so a
+// owners). Sizes derive from core's DefaultK and MaxK, so a
 // test never holds a count of its own; a population is written through core
 // add as admin, over one open store of the deployment's database, so every
 // owner record, index and row is the one a real add writes.

@@ -1,6 +1,6 @@
 package worker
 
-// The Topic clean-up worker (SR-8.3, SR-8.4). Design: this comment and
+// The Topic clean-up worker. Design: this comment and
 // docs/architecture/topics.md, section 20 "Clean-up and the expired-lease
 // sweep". It runs in every recall serve, with or without an embedder (never
 // in a one-shot command), is started by serve.Runtime.StartTopicBackground
@@ -16,7 +16,7 @@ package worker
 //     row kinds, the row budget, the vector cap and the 150 ms spacing). Moves
 //     precede purge, so a move normally deletes its own collapsed rows. Vector
 //     space uses store.DiscoverTopicVectorSpace, RunTopicChunkDeletion and
-//     RunTopicCompactionBatch, under that same spacing (SR-8.1, SR-8.4).
+//     RunTopicCompactionBatch, under that same spacing.
 //
 // # The loop
 //
@@ -33,7 +33,8 @@ package worker
 // TopicCleanupOptions.PollInterval (2 s by default; a held pass on the pause
 // seam waits 50 ms; less when the sweep is due sooner) and tries again. Idle
 // waits are capped by TopicCleanupVectorPollInterval (10 s), including when a
-// longer PollInterval was supplied, so idle vector discovery meets SR-8.4.
+// longer PollInterval was supplied, so idle vector discovery stays
+// within that bound.
 // Only the next class to try is remembered: work is rediscovered from what is
 // committed, so a stop, a crash or a restart at any point
 // leaves a state the next run finishes. Moves write the placement reads already
@@ -102,7 +103,7 @@ const TopicCleanupPauseEnvVar = "RECALL_TOPIC_CLEANUP_PAUSE"
 const DefaultTopicCleanupPollInterval = 2 * time.Second
 
 // TopicCleanupVectorPollInterval caps idle waits so vector partitions are
-// rediscovered at least every 10 seconds on the worker's clock (SR-8.4).
+// rediscovered at least every 10 seconds on the worker's clock.
 const TopicCleanupVectorPollInterval = 10 * time.Second
 
 // TopicCleanupPausePollInterval is how often a paused loop re-checks the

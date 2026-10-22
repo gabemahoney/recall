@@ -1,6 +1,6 @@
 package testkit
 
-// Hermetic git runner (SR-18.2).
+// Hermetic git runner.
 //
 // Every git call a test makes, against the real repository or a throwaway
 // one, must behave the same on every machine. Developer machines carry

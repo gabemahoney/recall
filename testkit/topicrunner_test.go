@@ -582,7 +582,7 @@ func TestTopicRawSearchCases_HaveACLIEquivalent(t *testing.T) {
 // TestTopicCLIArgs_Alias: an alias operation's aliases follow the key as
 // positionals, its file mode names --aliases-file and its standard-input mode
 // "-"; the MCP arguments carry the combined `aliases` array and no `values`;
-// the unknown-subcommand text lists both operations in SR-7.4's place.
+// the unknown-subcommand text lists both operations in their specified place.
 func TestTopicCLIArgs_Alias(t *testing.T) {
 	for _, op := range []TopicOp{TopicOpAliasAdd, TopicOpAliasRemove} {
 		base := append([]string{"--state-dir", "d"}, TopicCommand(op)...)

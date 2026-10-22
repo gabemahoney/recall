@@ -1,8 +1,7 @@
 package acceptance
 
 // Topic usage parity, the shared help, the advertised schema, raw argument
-// decoding and availability over the real binaries (Topics SRD SR-5.1,
-// SR-5.9, SR-14.4, SR-14.6, SR-17.4, SR-8; PRD SD-2, SD-4, KV-5; Epic 5b):
+// decoding and availability over the real binaries:
 // `recall topic usage` as a one-shot CLI child, recall_topic_usage over a
 // real `recall serve`'s Streamable HTTP and through the `recall mcp-stdio`
 // bridge. The caller's identity reaches serve only through the principal
@@ -28,49 +27,48 @@ package acceptance
 //     error, and a well-typed but malformed `owner` reaches core's
 //     tier-5 text. The add operation's own behaviour over the real
 //     binaries is the add acceptance tests'.
-//   - TestTopicParity_RawOwnerDecoding (KV-5): every raw owner builder of
+//   - TestTopicParity_RawOwnerDecoding: every raw owner builder of
 //     testkit.TopicRawOwnerCases, invalid UTF-8 and lone surrogate
 //     escapes included, sent over Streamable HTTP and through the bridge
 //     as admin, gives the CLI's outcome for the same bytes; a malformed
 //     one gets the well-formedness text.
-//   - TestTopicParity_ServedWhileQueriesAreNot (SR-8: served whenever the
+//   - TestTopicParity_ServedWhileQueriesAreNot (served whenever the
 //     database is readable): with the chunker down, and then with an
 //     upgrade seeded after serve started, usage and add answer on both
-//     surfaces (SR-7.5: serve's add closure carries neither the message
+//     surfaces (serve's add closure carries neither the message
 //     availability gate nor the ingest gate); while the upgrade runs,
 //     queries on both surfaces report it.
-//   - TestTopicParity_AddOutcomesAndRefusals (SD-1, KV-7, CE-5, CE-7, CE-8,
-//     CE-23, CE-24, RS-9): a creating add, an appending add with every
+//   - TestTopicParity_AddOutcomesAndRefusals: a creating add, an appending add with every
 //     outcome word, and refusals at tiers 3, 4, 5 and 7 (an oversized key
 //     and an oversized value, the per-call limit before an oversized key, an
 //     oversized key before an oversized value) with identical text on both
 //     surfaces and the usage unchanged; a flag before the positionals gives
 //     MCP's error; an `intent` changes no result.
-//   - TestTopicParity_AddCapRefusals (CE-1, CE-7, CE-23, CE-24): each tier-9
+//   - TestTopicParity_AddCapRefusals: each tier-9
 //     cap, and the Topic cap winning over the value and storage caps, the
 //     value cap over the storage cap, tier 7 over the Topic cap.
-//   - TestTopicParity_AddDatabaseUnavailable (EA-15): the CLI's add with an
+//   - TestTopicParity_AddDatabaseUnavailable: the CLI's add with an
 //     unreadable database.
 //
-//   - TestTopicParity_ReadRows (SD-1, RS-9; SR-14.1, SR-17.6): over a seeded
+//   - TestTopicParity_ReadRows: over a seeded
 //     deployment, get found, get not found and a middle page, list a middle
 //     and the final page, and owners as admin give the same result on both
 //     surfaces; each first-page row also with an `intent`, which changes
 //     nothing, and each continuation with one, which is refused alike on
 //     both (a cursor is exclusive with fresh-query parameters).
-//   - TestTopicParity_ReadDatabaseUnavailable (EA-15): the CLI's get, list
+//   - TestTopicParity_ReadDatabaseUnavailable: the CLI's get, list
 //     and owners with an unreadable database, whoever calls and however the
 //     call is malformed.
-//   - TestTopicParity_SearchRows (SD-1, RS-9, II-1, AD-4; Epic 9): search
+//   - TestTopicParity_SearchRows: search
 //     within one Topic and across Topics, found false, a middle page and the
 //     final page of a chain give the same result on both surfaces, each
 //     first-page row also with an `intent` (which changes nothing) and each
 //     continuation with one (refused alike); the caller-identity and admin
 //     refusals of tiers 3 and 4, which come before the text's.
-//   - TestTopicParity_SearchDatabaseUnavailable (EA-15, CE-23): the CLI's
+//   - TestTopicParity_SearchDatabaseUnavailable: the CLI's
 //     search with an unreadable database, whoever calls, however the call is
 //     malformed and whatever its mode, `browse` included.
-//   - TestTopicParity_SearchEmbedderDown (CE-23, SR-7.5): with the embedder
+//   - TestTopicParity_SearchEmbedderDown: with the embedder
 //     down, a supplied empty key in a semantic search gets the key's text, a
 //     well-formed one the embedding backend's, and lexical search answers.
 //
@@ -353,7 +351,7 @@ func TestTopicParity_HelpAndSchema(t *testing.T) {
 		for name, args := range testkit.TopicRawNonObjectArgs {
 			raw["non-object "+name] = args
 		}
-		// The alias operations' schemas refuse the same shapes (SD-2).
+		// The alias operations' schemas refuse the same shapes.
 		for _, op := range []testkit.TopicOp{testkit.TopicOpUsage, testkit.TopicOpAliasAdd, testkit.TopicOpAliasRemove, testkit.TopicOpMerge} {
 			for name, args := range raw {
 				t.Run(string(op)+" "+name, func(t *testing.T) {
@@ -368,7 +366,7 @@ func TestTopicParity_HelpAndSchema(t *testing.T) {
 				})
 			}
 		}
-		// Nothing else about the aliases is checked by the schema (SD-2): an
+		// Nothing else about the aliases is checked by the schema: an
 		// absent or an empty list and a malformed text reach core's tier 5.
 		t.Run("the aliases are checked by core, not the schema", func(t *testing.T) {
 			bot := d.Caller(testkit.RosterBotFresh)
@@ -475,7 +473,7 @@ func TestTopicParity_ServedWhileQueriesAreNot(t *testing.T) {
 		tg.usage(t, ctx, topicUsageReq(), bot, topicUsageOf(testkit.TopicUsageBotOne.Owner, tg.caps))
 		tg.usage(t, ctx, topicOwnerReq(testkit.TopicUsageBotTwo.Owner), admin, topicUsageOf(testkit.TopicUsageBotTwo.Owner, tg.caps))
 		// Add is served the same way: serve's add closure carries neither
-		// the message availability gate nor the ingest gate (SR-7.5). The
+		// the message availability gate nor the ingest gate. The
 		// adds go to an owner of their own, so the seeded figures above
 		// stay what they were.
 		owner := topicFreshOwner(t)
@@ -484,7 +482,7 @@ func TestTopicParity_ServedWhileQueriesAreNot(t *testing.T) {
 		// Remove and delete are served the same way, writing to an owner of
 		// their own.
 		tg.topicWriteCycle(t, ctx, admin, testkit.TopicOwnerArg(topicFreshOwner(t)), topicAddValues())
-		// Alias add and alias remove are served the same way (SR-7.5): a
+		// Alias add and alias remove are served the same way: a
 		// recorded model upgrade and a down chunker refuse neither.
 		tg.topicAliasCycle(t, ctx, admin, testkit.TopicOwnerArg(topicFreshOwner(t)), topicAddValues())
 		// The reads are served the same way, and read what the add wrote.
@@ -567,8 +565,7 @@ func topicCLIFromArgs(t *testing.T, ctx context.Context, d *testkit.MatrixDeploy
 	return testkit.TopicResult{Surface: testkit.StatusSurfaceCLI, Op: op, Output: []byte(out.Stdout), ErrorText: strings.TrimSuffix(out.Stderr, "\n"), ExitCode: out.ExitCode}
 }
 
-// TestTopicParity_AddOutcomesAndRefusals (SD-1, KV-7, CE-5, CE-7, CE-8,
-// CE-23, CE-24, RS-9): over the real CLI and serve, an add creates, appends
+// TestTopicParity_AddOutcomesAndRefusals: over the real CLI and serve, an add creates, appends
 // with every outcome word, and refuses at tiers 3, 4, 5 and 7 with the same
 // text on both surfaces and no change to the usage; the tier-7 pairs name
 // the first fault, a flag before the positionals changes nothing and an
@@ -719,7 +716,7 @@ func TestTopicParity_AddOutcomesAndRefusals(t *testing.T) {
 	})
 }
 
-// TestTopicParity_AddCapRefusals (CE-1, CE-7, CE-23, CE-24): each tier-9 cap
+// TestTopicParity_AddCapRefusals: each tier-9 cap
 // refuses an add on both surfaces naming the cap, the usage and the limit
 // and leaves the usage as it was; the Topic, value and storage caps broken
 // together report the Topic cap, the value and storage caps the value cap,
@@ -755,7 +752,7 @@ func TestTopicParity_AddCapRefusals(t *testing.T) {
 	}
 }
 
-// TestTopicParity_AddDatabaseUnavailable (EA-15, the CLI side): with the
+// TestTopicParity_AddDatabaseUnavailable (the CLI side): with the
 // database unreadable the CLI's add, remove and delete report `database unavailable` for a
 // bot, for admin and for a caller that would otherwise be refused at a later
 // tier. Serve's probe going down is covered in process by
@@ -801,7 +798,7 @@ func TestTopicParity_AddDatabaseUnavailable(t *testing.T) {
 		})
 	}
 	// Alias add and alias remove answer the same, before any other check
-	// (EA-15): whoever calls and however the call is malformed.
+	// whoever calls and however the call is malformed.
 	for _, op := range topicAliasOps {
 		aliasReq := func(items ...string) testkit.TopicRequest { return testkit.TopicAliasReq(op, key, items...) }
 		for name, row := range map[string]struct {
@@ -887,7 +884,7 @@ func TestTopicParity_ReadRows(t *testing.T) {
 	}
 }
 
-// TestTopicParity_SearchRows (SD-1, RS-9, II-1, AD-4): over a deployment
+// TestTopicParity_SearchRows: over a deployment
 // whose bot holds the search world, lexical search within one Topic and across
 // Topics, a Topic that is not there, and a middle page and the final page of a
 // chain, answer the same on both surfaces; each first-page row also with an
@@ -990,7 +987,7 @@ func TestTopicParity_SearchRows(t *testing.T) {
 	}
 }
 
-// TestTopicParity_SearchDatabaseUnavailable (EA-15, CE-23, the CLI side): with
+// TestTopicParity_SearchDatabaseUnavailable (the CLI side): with
 // the database unreadable the CLI's search reports `database unavailable` for a
 // bot, for admin and for a caller that would otherwise be refused at a later
 // tier, however the call is malformed, and in every mode, `browse` (which is
@@ -1040,7 +1037,7 @@ func TestTopicParity_SearchDatabaseUnavailable(t *testing.T) {
 	}
 }
 
-// TestTopicParity_SearchEmbedderDown (CE-23, SR-7.5): with the embedder down,
+// TestTopicParity_SearchEmbedderDown: with the embedder down,
 // a semantic search with a supplied empty key gets the key's text (tier 5
 // before tier 6), one with a well-formed key gets `embedding backend
 // unavailable`, and lexical search answers all the while.
@@ -1090,7 +1087,7 @@ func plainLabelled(results map[string]testkit.TopicResult) map[string]testkit.To
 	return out
 }
 
-// TestTopicParity_ReadDatabaseUnavailable (EA-15, the CLI side): with the
+// TestTopicParity_ReadDatabaseUnavailable (the CLI side): with the
 // database unreadable the CLI's get, list and owners report `database
 // unavailable` for a bot, for admin and for a caller that would otherwise be
 // refused at a later tier. Serve's probe going down is covered in process by
@@ -1139,8 +1136,8 @@ func topicCanonText(t *testing.T, r testkit.TopicResult) string {
 	return text
 }
 
-// TestTopicParity_RemoveDeleteRefusals (SD-1, II-1, II-2, AD-4, CE-23, CE-24,
-// RS-9): over the real CLI and serve, remove and delete refuse at tiers 3, 4
+// TestTopicParity_RemoveDeleteRefusals: over the real CLI and serve, remove
+// and delete refuse at tiers 3, 4
 // and 5 with the same text on both surfaces and change nothing, tier 5 in the
 // documented order (key, values, owner); a flag before the positionals changes
 // nothing and an `intent` changes nothing, on a refusal and on a write.
@@ -1242,7 +1239,7 @@ func TestTopicParity_RemoveDeleteRefusals(t *testing.T) {
 	})
 }
 
-// TestTopicParity_RemoveDeleteRawText (KV-5, KV-8, KV-10): the raw
+// TestTopicParity_RemoveDeleteRawText: the raw
 // arguments of testkit.TopicRawRemoveCases and TopicRawDeleteCases, over
 // Streamable HTTP and through the bridge, give the CLI's outcome for the same
 // bytes: invalid UTF-8 and unpaired surrogates in the key or a value refused
@@ -1320,8 +1317,7 @@ func TestTopicParity_RemoveDeleteRawText(t *testing.T) {
 	})
 }
 
-// Alias add and alias remove rows (SD-1, SD-2, SD-4, KV-7, CE-23 to CE-25,
-// RS-9, EA-15, II-1; Epic 10, Task t2.f43.fz.mb): the same tables as the add's,
+// Alias add and alias remove rows: the same tables as the add's,
 // run for both alias operations through testkit.RunTopic and
 // testkit.CheckTopicEquivalence. The cap rows are topics_caps_test.go's; the
 // tiers' order is core's (topics_alias_errors_test.go), run here over the real
@@ -1331,19 +1327,19 @@ func TestTopicParity_RemoveDeleteRawText(t *testing.T) {
 //     operations, missing-target not_set, and refusals at tiers 3, 4, 5, 7
 //     and 8 (the last-key refusal included), with identical text on both surfaces, the
 //     usage unchanged, no submitted text (key, alias or owner) in any error
-//     (CE-25), the lowest failing position reported (CE-24), and an `intent`
-//     changing nothing (RS-9).
-//   - TestTopicParity_AliasTierPairs (CE-23): the alias-bound scenario's
+// the lowest failing position reported, and an `intent`
+//     changing nothing.
+//   - TestTopicParity_AliasTierPairs: the alias-bound scenario's
 //     refused alias, then each testkit.TopicAliasPairs row, a call that two
 //     refusals could report, gets the one error the tiers' order says.
-//   - TestTopicParity_AliasRefusalsOnTheStagedRoute (CE-23): the same refusals
+//   - TestTopicParity_AliasRefusalsOnTheStagedRoute: the same refusals
 //     of testkit.TopicAliasRefusals on either side of the staging threshold.
 //   - The database-unavailable rows are in TestTopicParity_AddDatabaseUnavailable,
 //     the availability rows in TestTopicParity_ServedWhileQueriesAreNot, the
 //     help, description and schema rows in TestTopicParity_HelpAndSchema.
 
 // topicSubmittedTexts are the texts req submits that an error must not echo
-// (CE-25): its key, aliases and owner, those that are more than white space.
+// its key, aliases and owner, those that are more than white space.
 func topicSubmittedTexts(req testkit.TopicRequest) []string {
 	var out []string
 	for _, s := range slices.Concat(req.Aliases, req.AliasInput.Items, []string{derefString(req.Key), derefString(req.Owner)}) {

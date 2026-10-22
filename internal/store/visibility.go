@@ -1,6 +1,6 @@
 package store
 
-// Store-level conversation restriction (SR-12.1, SR-12.4).
+// Store-level conversation restriction.
 //
 // Visibility is decided in core (core.Visibility) and enforced here, in
 // store query construction, so a restricted caller's invisible rows never

@@ -1,6 +1,6 @@
 package testkit
 
-// Install fixture (SR-18.4): a throwaway git checkout in a chosen state and
+// Install fixture: a throwaway git checkout in a chosen state and
 // a hermetic way to run the repo's real `make install` against it.
 //
 // Scope. This file owns the shared helpers the install acceptance tests
@@ -33,13 +33,13 @@ package testkit
 //     stricter variant for refused runs (.git/index and the install-owned
 //     paths included).
 //   - PlaceOldBinary: a known prior executable at the install path.
-//   - Release tags (Bug b.f5v): InstallFixture.Tag creates InstallTag
+//   - Release tags: InstallFixture.Tag creates InstallTag
 //     values, annotated or lightweight, at HEAD or another revision, and
 //     an annotated one optionally stored under a ref name other than the
 //     name its tag object records, or tagging another tag object as is (a
 //     tag of a tag). InstallReleaseTag is a name the gate accepts;
 //     TagCommit resolves a tag to its commit.
-//   - The visibility step (SR-16.1): InstallStateDirSeed values put a
+//   - The visibility step: InstallStateDirSeed values put a
 //     state directory into one state each (SeedInstallStateDir, or
 //     InstallFixture.SeedStateDir for the fixture's StateDir): absent,
 //     empty, connectors.yaml with no instance, with an instance (enabled
@@ -517,7 +517,7 @@ func (f *InstallFixture) MainCommit(t testing.TB) string {
 
 // InstallReleaseTag is a release tag name `make install` accepts when an
 // annotated tag of that name points at HEAD's commit: strictly
-// vMAJOR.MINOR.PATCH (Bug b.f5v).
+// vMAJOR.MINOR.PATCH.
 const InstallReleaseTag = "v0.1.1"
 
 // InstallTag is one tag InstallFixture.Tag creates.
@@ -785,7 +785,7 @@ func (f *InstallFixture) PlaceOldBinary(t testing.TB, dir string) []byte {
 }
 
 // ---------------------------------------------------------------------
-// State-directory states for the visibility step (SR-16.1)
+// State-directory states for the visibility step
 // ---------------------------------------------------------------------
 
 // InstallStateDirSeed is one state of a state directory as `make

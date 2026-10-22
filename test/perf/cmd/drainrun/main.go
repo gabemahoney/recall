@@ -1,4 +1,4 @@
-// drainrun measures the SR-20 embed and chunk drains: it generates the
+// drainrun measures the embed and chunk drains: it generates the
 // seeded backlog (50,000 messages over 50 conversations by default)
 // into a test-owned state directory, runs a test `recall serve` on a
 // non-production MCP port against the given sidecars, times both

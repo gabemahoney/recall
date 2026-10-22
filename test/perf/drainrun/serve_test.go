@@ -4,7 +4,7 @@ package drainrun
 // serve.go): it probes the MCP port only while the test serve held it at
 // the last read, counts an answer only if the test serve still holds the
 // port after it, and fails closed, sending nothing, where the socket
-// tables cannot be read (b.wi1). The test serve here is a stand-in
+// tables cannot be read. The test serve here is a stand-in
 // process (sleep, or this test process), never recall; the end-to-end
 // drain is test/acceptance's drain-tooling smoke test.
 

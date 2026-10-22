@@ -1,6 +1,6 @@
 package testkit
 
-// The Slack-kind connectors.yaml fixtures (SR-3.2 slack keys, SR-18.2):
+// The Slack-kind connectors.yaml fixtures (slack keys):
 // a valid slack instance built from options, and one invalid variant
 // per slack-key rule. Rendering, ConnectorsFixture and the generic
 // variants are in connectors_fixture.go; constants are in
@@ -10,7 +10,7 @@ package testkit
 // the fake Slack Web API's public and private channels
 // (fakeslack.ChannelPublic, fakeslack.ChannelPrivate) and reading its
 // token from SecretsTokenKey, with every other key at its default.
-// SlackInstanceOption values change it additively: a later Epic adds an
+// SlackInstanceOption values change it additively: an extension adds an
 // option (its DM keys, its rescan keys: SlackRescanWindow,
 // SlackRescanPeriod and SlackRescan) rather than a new builder, and
 // SlackExtra renders any further raw key.
@@ -19,7 +19,7 @@ package testkit
 // and schema key config reports:
 //
 //   - ConnectorsInvalidSlackTokenKeyMissing: no token_key
-//     (config.ConnectorsConfigRequiredKeyMissing). It replaces Epic 10's
+//     (config.ConnectorsConfigRequiredKeyMissing). It replaces the
 //     slack-kind variant, whose entry also had no token_key but pinned
 //     `kind: slack` as an unknown kind;
 //   - ConnectorsInvalidSlackChannelID: a channels entry with a ':'
@@ -130,7 +130,7 @@ type SlackInstanceSpec struct {
 	DMBotsAdd  []string
 	DMBotsOnly []string
 	// Extra are further raw lines of the entry, after the others: the
-	// seam for keys a later Epic adds and for unknown-key and
+	// seam for keys an extension adds and for unknown-key and
 	// malformed-value cases.
 	Extra []ConnectorsField
 }
@@ -268,7 +268,7 @@ func SlackCycleInterval(d time.Duration) SlackInstanceOption {
 }
 
 // SlackExtra appends raw `key: value` lines to the entry, after the
-// slack keys: the additive seam for keys a later Epic adds before it
+// slack keys: the additive seam for keys an extension adds before it
 // has its own option, and for unknown-key cases.
 func SlackExtra(fields ...ConnectorsField) SlackInstanceOption {
 	return func(b *connectorsSlackBuild) { b.spec.Extra = append(b.spec.Extra, fields...) }

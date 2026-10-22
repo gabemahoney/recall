@@ -1,7 +1,7 @@
 package store
 
-// Background Topic embedding selection and outcomes (SR-10.2, SR-10.3,
-// SR-10.6, SR-10.7). Pending values precede key-change re-embedding, then
+// Background Topic embedding selection and outcomes. Pending values precede
+// key-change re-embedding, then
 // due failed retries. Key-change work waits during the message upgrade;
 // otherwise it includes current-model backlog members awaiting newer keys.
 // Selection snapshots their effective Topic's latest key version and keys;

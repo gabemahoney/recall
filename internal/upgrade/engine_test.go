@@ -1,7 +1,7 @@
 package upgrade
 
 // Unit tests for Run (engine.go) on the paths a changed
-// model_config.yaml takes into the engine (b.8cm):
+// model_config.yaml takes into the engine:
 //
 //   - The target is already the active model (old == new): nothing to
 //     re-embed and nothing to flip. Run succeeds without an Embed call
@@ -9,7 +9,7 @@ package upgrade
 //     with no vector), clears the durable row, keeps the active model
 //     and its vectors, and deletes vectors under any other model.
 //   - A resumed upgrade covers every surviving entry at the flip
-//     (b.7qq), whatever changed below the saved progress between the
+//     whatever changed below the saved progress between the
 //     halted run and the resume: items deleted below it (in the item
 //     and in the chunk part of the pass), an item edited below it, and
 //     items deleted below the position a row saved without a resume
@@ -18,12 +18,12 @@ package upgrade
 //     target vector an edit deleted, or that the positional seek of an
 //     unkeyed row skipped, and logs how many.
 //   - An item edited and an item deleted while the re-embed loop embeds
-//     them (b.kvg): after the flip every surviving entry's only vector
+//     them: after the flip every surviving entry's only vector
 //     is of its current text, and neither the deleted item nor a chunk
 //     the edit dissolved keeps one. The loop logs its skips; the
 //     coverage check re-embeds the edited item and logs it.
 //   - Stage 0, whether the durable progress is this run's own. A row
-//     that recorded its target at entry (b.uei) decides it, whatever
+//     that recorded its target at entry decides it, whatever
 //     vectors exist: a recorded target equal to the configured model
 //     resumes from Done (another model's leftover vectors are deleted
 //     but cost no progress); a recorded third model is cancelled with a
@@ -40,11 +40,11 @@ package upgrade
 //     bug) or that finds no active model recorded: a fatal error, no
 //     Embed call, and every vector (the active model's included), the
 //     durable row and the active model unchanged.
-//   - Stage 5 (b.qob): a superseded-model deletion that fails after the
+//   - Stage 5: a superseded-model deletion that fails after the
 //     flip committed is logged, not returned. The upgrade is complete,
 //     the leftover vectors are never queried, and the next start on
 //     the new model deletes them (OrphanCleanup).
-//   - The embedder gate (SR-10.5): engineDeps gives every Run a real
+//   - The embedder gate: engineDeps gives every Run a real
 //     gate, as serve does. Run hands it to the re-embed loop and the
 //     pre-flip coverage check, so a full Run records each Embed call of
 //     either stage as one message batch in its own re-embed stretch,
@@ -215,7 +215,7 @@ func TestRun_TargetAlreadyActive_FinishesWithoutReembed(t *testing.T) {
 // entries without a vector under the configured model (Beta) after the
 // flip.
 //
-// A row that recorded its target at entry (b.uei) is compared with Beta
+// A row that recorded its target at entry is compared with Beta
 // directly, not judged by vectors. Progress recorded toward Beta resumes,
 // even beside a third model's leftover vector, which is still deleted.
 // Progress recorded toward a third model is cancelled with a log line
@@ -225,8 +225,7 @@ func TestRun_TargetAlreadyActive_FinishesWithoutReembed(t *testing.T) {
 //
 // A legacy row that records no target (written by SetInProgress, or in
 // a table created before the target was recorded: an upgrade in flight
-// across the version bump) is judged by its vectors, as before b.uei:
-// beside a third model's partial vectors (the config was changed to
+// across the version bump) is judged by its vectors beside a third model's partial vectors (the config was changed to
 // that model mid-upgrade) it is cancelled the same way, naming that
 // model; beside Beta's own it resumes. With no upgrade row, a third
 // model's vectors are orphans of an earlier crash: deleted, with no
@@ -436,7 +435,7 @@ func (c *engineCorpus) texts(items, chunks []int) []string {
 }
 
 // TestRun_ResumeAfterChangesBelowSavedProgress_CoversEverySurvivor pins
-// b.7qq: a resumed upgrade leaves every entry of the pass that still
+// A resumed upgrade leaves every entry of the pass that still
 // exists with a vector under the target when the flip deletes the old
 // model's, whatever changed below the saved progress between the runs.
 //
@@ -581,7 +580,7 @@ func TestRun_ResumeAfterChangesBelowSavedProgress_CoversEverySurvivor(t *testing
 }
 
 // TestRun_EntryEditedOrDeletedDuringReembed_OnlyCurrentVectorsSurviveFlip
-// pins b.kvg through the whole upgrade: after the flip every surviving
+// pins write-time text checks through the whole upgrade: after the flip every surviving
 // entry's only vector is of its current text, and no vector survives
 // for a deleted entry. The race embedder's first call, the re-embed
 // loop's one batch (the default batch size holds the pass), edits the
@@ -797,7 +796,7 @@ func TestRun_RefusesUnlessOldModelIsActive(t *testing.T) {
 }
 
 // TestRun_SupersededDeletionFails_UpgradeStillCompletes pins stage 5
-// (b.qob). Once Flip has committed, the upgrade is complete, so a
+// Once Flip has committed, the upgrade is complete, so a
 // failure to delete the superseded model's vectors is logged, not
 // returned: Run returns nil, so serve reports the upgrade complete
 // rather than failed and does not exit non-zero. The active model is the

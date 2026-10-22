@@ -1,7 +1,6 @@
 package core
 
-// The staged Topic add (SR-7.1, SR-7.2, SR-7.5, SR-8.2, SR-8.3, SR-17.3;
-// Resolutions 19 and 53). Design: docs/architecture/topics.md, "Staged writes
+// The staged Topic add. Design: docs/architecture/topics.md, "Staged writes
 // and the owner lease"; this comment holds the code-level facts. The store's steps are in
 // internal/store/topic_add.go and the lease in topic_lease.go.
 //
@@ -26,14 +25,14 @@ package core
 // visible commit uses (checkTopicAdd), on the facts the store reads in read
 // snapshots under the lease (store.TopicAddFacts), and builds the result
 // from the same outcomes, so results, outcomes, positions, errors and their
-// order are identical (SR-8.2). No cap usage is reserved: the lease makes the
+// order are identical. No cap usage is reserved: the lease makes the
 // owner's writes serial, so the facts the checks read still hold at publish.
 //
 // # The flow
 //
 //  1. Take the lease, waiting while another write of the owner holds it
 //     (store.RetryTopicWrite: polled every 100 ms, no time limit).
-//  2. Make the checks (tiers 7 and 9, in SR-7 order). A refusal releases the
+//  2. Make the checks (tiers 7 and 9, in order). A refusal releases the
 //     lease, leaves the stage abandoned and returns its error; the owner
 //     record the take created, and the stage and lease, are all it writes.
 //  3. Stage the new values in batches.
@@ -140,8 +139,7 @@ func startTopicLeaseRenewal(callCtx context.Context, failCall context.CancelFunc
 	go func() {
 		defer close(r.done)
 		defer func() {
-			// A panic fails the call; its value is dropped, never printed
-			// (SR-13.2).
+			// A panic fails the call; its value is dropped, never printed.
 			if recover() != nil {
 				failCall()
 			}

@@ -1,20 +1,18 @@
 package core
 
-// Browse-mode query entry point (SR-5.1 + SR-7.1). This function is
-// THE query call every later mode extends — E2/E3/E4 (text), E6
-// (recency), and beyond receive the same (Filter, k) shape and return
+// Query entry point. Every mode, including text retrieval and
+// recency-biased retrieval, receives the same (Filter, k) shape and returns
 // the same []coretype.Envelope. Reshaping happens by adding fields to
 // Envelope, not by adding a parallel entry point.
 //
 // # Discipline
 //
-//   - Browse touches ONLY the store (SR-9). No pending-work queue
+//   - Browse touches ONLY the store. No pending-work queue
 //     read, no backend call, no FTS query. If the underlying store's
 //     ListItems method is what materializes items, that is the only
 //     persistence layer this function touches.
 //   - Ordering: newest-first by document timestamp with a stable
-//     item-ID tiebreak (SR-5.4 — deterministic even before E5's
-//     pagination exists so that Epic never has to re-sort the world).
+//     item-ID tiebreak, so pagination receives an already ordered list.
 //     Documented direction: `ORDER BY timestamp DESC, id DESC`. For
 //     two items with equal timestamps, the higher (later-inserted) ID
 //     sorts first. Tests pin this direction.
@@ -37,22 +35,21 @@ import (
 const (
 	// DefaultK is the browse cap when the caller does not specify k.
 	DefaultK = 25
-	// MaxK is the hard upper bound (SR-5.1: k > MaxK is rejected; the
-	// bound was raised 50 -> 1000 under b.h7s as a sanity ceiling, since
-	// max_total governs the real cost budget).
+	// MaxK is the hard upper bound (k > MaxK is rejected). It is a
+	// sanity ceiling; max_total governs the real cost budget.
 	MaxK = 1000
 )
 
 // QueryRequest is the (Filter, k) shape every later mode extends. K==0
 // means "use DefaultK"; explicit K must be in (0, MaxK].
 //
-// Text and Mode are the E2 additions. Text is the optional query payload
+// Text is the optional query payload
 // — empty or whitespace-only text is normalized to "no text payload" and
-// the request takes the browse path regardless of Mode (SR-5.1 degenerate
+// the request takes the browse path regardless of Mode (degenerate
 // framing). Mode is the retrieval-mode discriminator; the zero value
 // (RetrievalModeUnspecified) resolves to browse when Text is empty and to
-// RetrievalModeSemantic when Text is present (SR-5.1's default). Unknown
-// mode strings are a validation error. E4 lands hybrid: text + hybrid
+// RetrievalModeSemantic when Text is present (the default). Unknown
+// mode strings are a validation error. Text + hybrid
 // runs both retrieval legs against the shared filtered population and
 // fuses via reciprocal-rank fusion in the core (fuseRRF).
 //
@@ -84,20 +81,16 @@ func (e *UnknownModeError) Error() string {
 func (e *UnknownModeError) Unwrap() error { return ErrUnknownMode }
 
 // hasText reports whether req.Text carries a non-whitespace payload.
-// Empty or whitespace-only text normalizes to "no text" (browse), per
-// the PRD's degenerate-use framing pinned by test.
+// Empty or whitespace-only text normalizes to "no text" (browse),
+// as pinned by the mode tests.
 func (req QueryRequest) hasText() bool {
 	return strings.TrimSpace(req.Text) != ""
 }
 
 // resolveMode validates Mode and picks the effective dispatch mode.
 //   - Unknown mode string → UnknownModeError.
-//   - No text → browse (any user-supplied mode is ignored; the browse
-//     path is byte-identical to E1).
-//   - Text + Unspecified → semantic (SR-5.1's default). E3 landed the
-//     semantic execution path (semanticLeg), so this dispatches to
-//     the real semantic mode. E4 lands hybrid (fuseRRF blend of
-//     semantic + lexical).
+//   - No text → browse (any user-supplied mode is ignored).
+//   - Text + Unspecified → semantic (the default, via semanticLeg).
 //   - Text + explicit mode → that mode.
 func (req QueryRequest) resolveMode() (coretype.RetrievalMode, error) {
 	switch req.Mode {
@@ -119,8 +112,8 @@ func (req QueryRequest) resolveMode() (coretype.RetrievalMode, error) {
 }
 
 // QueryOption tunes one Query invocation. Variadic-option shape so
-// non-semantic callers (browse, lexical, existing E1/E2 tests) can keep
-// the two-argument call site while E3 semantic wires an embedder through
+// non-semantic callers (browse, lexical, and their tests) can omit
+// embedding options while semantic callers wire an embedder through
 // WithEmbedder without a signature churn.
 type QueryOption func(*queryConfig)
 
@@ -131,25 +124,24 @@ type queryConfig struct {
 	// hybrid legs). Set by the pagination orchestrator (QueryPage) so
 	// the underlying pipeline can fetch a widened candidate slice
 	// without being bounded by page k or MaxK; unset for single-shot
-	// callers so E1-E4 behavior is byte-identical. When set, K
+	// callers so their behavior is byte-identical. When set, K
 	// validation is bypassed on the retrieval-limit side; the caller
 	// (QueryPage) has already validated its own PageRequest.
 	retrievalLimit int
-	// halfLifeDays > 0 arms the recency-bias decay stage (SR-5.3, E6);
+	// halfLifeDays > 0 arms the recency-bias decay stage;
 	// <= 0 is the disabled sentinel and the stage is skipped entirely.
 	// Set by the pagination orchestrator (QueryPage) from the normalized
 	// query's frozen HalfLifeDays field; single-shot callers omit this
-	// option and their scores flow through untouched (E4 byte-identical
-	// behavior preserved).
+	// option and their scores flow through untouched.
 	halfLifeDays float64
 	// referenceTime is the frozen instant the decay stage measures age
 	// against. Populated alongside halfLifeDays by the pagination
 	// orchestrator (page 1 captures time.Now once, cursor round-trips it
 	// verbatim, resumed pages read it from the cursor); the decay stage
-	// NEVER reads the wall clock itself (SR-5.3 pure function contract).
+	// NEVER reads the wall clock itself (pure function contract).
 	referenceTime time.Time
 	// availability, when non-nil, is the query-refusal gate consulted
-	// BEFORE mode dispatch in Query (SR-8 + SR-4.2). See
+	// BEFORE mode dispatch in Query. See
 	// core/status.go for the wiring rationale and the QueryRefusalError
 	// shape every refused mode returns identically when the gate trips.
 	availability AvailabilityChecker
@@ -159,9 +151,9 @@ type queryConfig struct {
 	// open (every mode refuses together while the query path is down).
 	// withoutAccessGate leaves it in place.
 	deploymentKind DeploymentKind
-	// surface names the logical binding this query entered through
-	// (SR-3.1). Its sole consumer is the query-log capture stage (SR-3,
-	// Task 2), which records it alongside the request id; no dispatch,
+	// surface names the logical binding this query entered through. Its sole consumer
+	// is the query-log capture stage, which records it alongside the request id; no
+	// dispatch,
 	// validation, or response behavior reads it. The zero value is the
 	// empty string; QueryPage resolves it to SurfaceDirect when the caller
 	// omitted WithSurface (see resolveSurface). Set via WithSurface by each
@@ -169,7 +161,7 @@ type queryConfig struct {
 	// and test entry points, which inherit SurfaceDirect.
 	surface Surface
 	// browseTotalSink, when non-nil, requests the browse dispatch to
-	// compute the b.b81 total_matching count from the SAME fetch that
+	// compute the total_matching count from the SAME fetch that
 	// builds the page and write it here (pairs path only — see
 	// browseQueryWithTotal). The pagination orchestrator (QueryPage) sets
 	// this so a pairs-bearing browse page fetches at most ONCE. On the
@@ -178,7 +170,7 @@ type queryConfig struct {
 	// to the indexed COUNT(*) (browseNoPairsTotal). Single-shot callers
 	// never set it, so their browse behavior is byte-identical.
 	browseTotalSink *(*int64)
-	// queryLogDiag is the SR-3.4 diagnostics sink: the query-log capture
+	// queryLogDiag is the diagnostics sink: the query-log capture
 	// stage writes AT MOST one line here when a log write fails (never on
 	// success, never on the store.ErrNotFound append case). The zero value
 	// is nil = silent — the capture stage must NEVER write to stdout, so a
@@ -187,10 +179,10 @@ type queryConfig struct {
 	// WithQueryLogDiagnostics; in-process and test callers omit it and get
 	// silence.
 	queryLogDiag io.Writer
-	// queryLogEnabled gates the SR-3 capture stage inside QueryPage. It
+	// queryLogEnabled gates the capture stage inside QueryPage. It
 	// DEFAULTS ENABLED — the zero value of queryConfig must have logging
 	// ON, so the field is inverted internally (loggingDisabled) and the
-	// exported option flips it. Epic 4 wires RECALL_QUERY_LOG through
+	// exported option flips it. Surface bindings wire RECALL_QUERY_LOG through
 	// WithQueryLogging so only config + surfaces change there; the core
 	// capture wiring reads the resolved flag via queryLoggingEnabled().
 	loggingDisabled bool
@@ -200,12 +192,12 @@ type queryConfig struct {
 	deployment *Deployment
 	// withholdUpgradeCounts records that an access gate already taken
 	// classified a caller whose availability refusal may not carry the
-	// upgrade done and total counts (SR-14.2). Set only by
+	// upgrade done and total counts. Set only by
 	// withoutAccessGate.
 	withholdUpgradeCounts bool
 }
 
-// queryLoggingEnabled reports whether the SR-3 capture stage should run
+// queryLoggingEnabled reports whether the capture stage should run
 // for this invocation. Logging is enabled by default (the zero value of
 // queryConfig); WithQueryLogging(false) is the only way to disable it.
 func (c queryConfig) queryLoggingEnabled() bool { return !c.loggingDisabled }
@@ -215,7 +207,7 @@ func (c queryConfig) queryLoggingEnabled() bool { return !c.loggingDisabled }
 // omit this option. Semantic dispatch without an embedder returns a
 // typed error rather than dialing a default (see newSemanticLeg).
 //
-// This is the "constructor option" seam the E3 unit tier uses to
+// This is the "constructor option" seam the unit tier uses to
 // inject the deterministic fake embedder; the CLI wires the TEI client
 // through the same option in QueryPageStateDir.
 func WithEmbedder(e Embedder) QueryOption {
@@ -223,10 +215,10 @@ func WithEmbedder(e Embedder) QueryOption {
 }
 
 // WithSurface labels a query with the logical binding it entered through
-// (SR-3.1) — SurfaceCLI or SurfaceMCP for the live surfaces (the
+// — SurfaceCLI or SurfaceMCP for the live surfaces (the
 // retained SurfaceREST value is historical, stamped by no binding). The
 // consumer is the
-// query-log capture stage (SR-3, Task 2); the label never affects dispatch,
+// query-log capture stage; the label never affects dispatch,
 // validation, or the response. Omitting this option leaves the config's
 // zero value, which QueryPage resolves to the reserved SurfaceDirect
 // default (see resolveSurface) — the posture for in-process and test entry
@@ -236,22 +228,22 @@ func WithSurface(s Surface) QueryOption {
 	return func(c *queryConfig) { c.surface = s }
 }
 
-// WithQueryLogDiagnostics sets the SR-3.4 diagnostics sink for the
+// WithQueryLogDiagnostics sets the diagnostics sink for the
 // query-log capture stage: the writer that receives AT MOST one line when
 // a log write fails (never on success, never on the store.ErrNotFound
 // append case). Callers pass a stderr / serve-log writer; NEVER CLI
 // stdout. Omitting this option leaves the config's nil default = silent,
 // so an in-process or test caller emits no diagnostics. The label never
 // affects dispatch, validation, the served Page, or the propagated error
-// (SR-3.4 write isolation).
+// (write isolation).
 func WithQueryLogDiagnostics(w io.Writer) QueryOption {
 	return func(c *queryConfig) { c.queryLogDiag = w }
 }
 
-// WithQueryLogging toggles the SR-3 query-log capture stage. Logging is
+// WithQueryLogging toggles the query-log capture stage. Logging is
 // ENABLED BY DEFAULT (the zero value of queryConfig captures); passing
-// false disables all capture writes on every path. This is the seam Epic
-// 4 wires from RECALL_QUERY_LOG so only config + surfaces change there.
+// false disables all capture writes on every path. Surface bindings
+// resolve RECALL_QUERY_LOG and pass its value through this seam.
 // Enabling/disabling never affects dispatch, validation, the served Page,
 // or the propagated error.
 func WithQueryLogging(enabled bool) QueryOption {
@@ -267,12 +259,12 @@ func withRetrievalLimit(n int) QueryOption {
 	return func(c *queryConfig) { c.retrievalLimit = n }
 }
 
-// withRecencyDecay arms the SR-5.3 decay stage. halfLifeDays > 0 enables
+// withRecencyDecay arms the decay stage. halfLifeDays > 0 enables
 // the stage; halfLifeDays <= 0 is the disabled sentinel and the stage is
 // skipped. referenceTime is the frozen instant age is measured against
 // (page 1 captures it, resumed pages read it from the cursor). Only the
 // pagination orchestrator sets this option — single-shot callers omit it
-// so E4 behavior is byte-identical.
+// so their behavior is byte-identical.
 func withRecencyDecay(halfLifeDays float64, referenceTime time.Time) QueryOption {
 	return func(c *queryConfig) {
 		c.halfLifeDays = halfLifeDays
@@ -281,7 +273,7 @@ func withRecencyDecay(halfLifeDays float64, referenceTime time.Time) QueryOption
 }
 
 // withBrowseTotalSink is the package-internal seam QueryPage uses to
-// collect the browse total_matching (b.b81) from the same fetch that
+// collect the browse total_matching from the same fetch that
 // builds the page (pairs path). sink receives a non-nil *int64 when the
 // browse dispatch counted the total inline; it is left untouched on the
 // no-pairs path (where QueryPage uses the indexed COUNT(*) instead) and
@@ -294,12 +286,12 @@ func withBrowseTotalSink(sink *(*int64)) QueryOption {
 // to K envelopes. It never returns nil — an empty result is a
 // zero-length slice so JSON serializes as `[]`, not `null`.
 //
-// Dispatch (SR-5.1): resolveMode picks the effective mode from
+// Dispatch: resolveMode picks the effective mode from
 // (req.Text, req.Mode). Browse is newest-first with a stable item-ID
 // tiebreak. Lexical ranks through lexicalLeg, semantic through
 // semanticLeg, and hybrid through hybridLegs, which runs BOTH legs
 // against the shared filtered population and RRF-fuses their ranked
-// outputs (SR-5.1 hybrid; fusion is core-internal per SR-7.1).
+// outputs (hybrid; fusion is core-internal).
 //
 // vis is the required visibility decision (visibility.go). The zero
 // Visibility fails closed with *MissingVisibilityError after the access
@@ -308,7 +300,7 @@ func withBrowseTotalSink(sink *(*int64)) QueryOption {
 // chunkify fold and both direct chunk legs) in store query construction,
 // before ranking and k.
 //
-// Every returned envelope carries its SR-9.2 posters (hit_posters.go),
+// Every returned envelope carries its posters (hit_posters.go),
 // attached once over the final list, under the same decision.
 func Query(ctx context.Context, s *store.Store, req QueryRequest, vis Visibility, opts ...QueryOption) ([]coretype.Envelope, error) {
 	envs, restr, err := queryEnvelopes(ctx, s, req, vis, opts...)
@@ -321,7 +313,7 @@ func Query(ctx context.Context, s *store.Store, req QueryRequest, vis Visibility
 	return envs, nil
 }
 
-// queryEnvelopes is Query without the SR-9.2 posters attachment: the
+// queryEnvelopes is Query without the posters attachment: the
 // access gate, the missing-decision check and the pipeline. It also
 // returns the store restriction the pipeline ran under, so the caller
 // attaches posters under the same decision. QueryPage calls it directly
@@ -331,7 +323,7 @@ func queryEnvelopes(ctx context.Context, s *store.Store, req QueryRequest, vis V
 	for _, o := range opts {
 		o(&cfg)
 	}
-	// SR-11.3 caller gate (access.go): before the availability gate,
+	// caller gate (access.go): before the availability gate,
 	// any embedder access, mode resolution and any other store read. A
 	// gated decision becomes the gate's outcome; a deployment option
 	// narrows the decision. No-op in open mode.
@@ -339,7 +331,7 @@ func queryEnvelopes(ctx context.Context, s *store.Store, req QueryRequest, vis V
 	if err != nil {
 		return nil, store.ConversationRestriction{}, err
 	}
-	// SR-12.1 missing-decision check: right after the access gate, before
+	// missing-decision check: right after the access gate, before
 	// the availability gate and any read. restr is the one conversion of
 	// the decision every store call below receives.
 	restr, err := vis.StoreRestriction()
@@ -357,22 +349,22 @@ func queryEnvelopes(ctx context.Context, s *store.Store, req QueryRequest, vis V
 // missing-decision check: the availability gate, poster-filter
 // resolution, mode dispatch, chunk folding, both direct chunk legs,
 // decay and dedup, all under restr. aud is the caller audience the access
-// gate classified, for the availability refusal's wording (SR-14.2).
+// gate classified, for the availability refusal's wording.
 func runQueryPipeline(ctx context.Context, s *store.Store, req QueryRequest, restr store.ConversationRestriction, aud CallerAudience, cfg queryConfig) ([]coretype.Envelope, error) {
-	// SR-8 query-refusal gate. Runs BEFORE mode dispatch so every mode
+	// query-refusal gate. Runs BEFORE mode dispatch so every mode
 	// the served-modes rule does not serve refuses with byte-identical
 	// text when the query path is down (see core/status.go and
 	// served_modes.go): all four modes in open mode (and with no
 	// deployment kind supplied); semantic and hybrid only in a connector
 	// deployment whose embedder alone is down, where browse and lexical
 	// go on to their normal pipelines, chunk legs included, and never
-	// call the embedder (SR-14.4). No-op when WithAvailability is not set
+	// call the embedder. No-op when WithAvailability is not set
 	// (test entry points). An audience that may not see the upgrade
-	// counts gets the bare upgrade reason (SR-14.2).
+	// counts gets the bare upgrade reason.
 	if err := checkAvailabilityGate(ctx, cfg, req, cfg.withholdUpgradeCounts || aud.withholdsUpgradeCounts()); err != nil {
 		return nil, err
 	}
-	// SR-9.1 poster filter: a single-shot caller hands in the filter as
+	// poster filter: a single-shot caller hands in the filter as
 	// NewFilter built it, unresolved, so it is resolved here, once, from
 	// poster records only (poster_filter.go; no visibility input). QueryPage
 	// attaches the set itself (resolved on the fresh query, frozen in the
@@ -393,14 +385,14 @@ func runQueryPipeline(ctx context.Context, s *store.Store, req QueryRequest, res
 	if mode == coretype.RetrievalModeBrowse {
 		// Two ways to land here: (a) no-text request (text absent or
 		// whitespace-only) with any Mode value — mode is intentionally
-		// ignored so browse's E1 presentation stays byte-identical; or
+		// ignored so browse's presentation stays byte-identical; or
 		// (b) explicit Mode=browse with text present — accepted as a
 		// valid enum value; the text payload is ignored rather than
 		// treated as an error, matching the no-text-with-mode symmetry.
-		// Browse never runs through the decay stage (SR-5.3 "no text"
+		// Browse never runs through the decay stage ("no text"
 		// guard falls out of the dispatch shape — no score to re-weight).
 		// When the pagination orchestrator armed browseTotalSink, compute
-		// the b.b81 total_matching from the SAME fetch (pairs path) so a
+		// the total_matching from the SAME fetch (pairs path) so a
 		// pairs-bearing browse page fetches at most once.
 		wantTotal := cfg.browseTotalSink != nil
 		envs, total, berr := browseQueryWithTotal(ctx, s, req, restr, cfg.retrievalLimit, wantTotal)
@@ -416,7 +408,7 @@ func runQueryPipeline(ctx context.Context, s *store.Store, req QueryRequest, res
 	// The ranked modes' item legs (item_legs.go): lexicalLeg, semanticLeg,
 	// or hybridLegs over both. queryVec is the query embedding the semantic
 	// leg produced, so the chunk semantic leg below reuses it without a
-	// second EmbedOne call (SR-9 single-embed invariant); nil when no embed
+	// second EmbedOne call (single-embed invariant); nil when no embed
 	// occurred (lexical mode, trivial-empty filter, empty candidate set).
 	// passingIDs is the item semantic leg's filtered candidate population
 	// (every item passing all active filters), so the direct chunk legs'
@@ -426,14 +418,14 @@ func runQueryPipeline(ctx context.Context, s *store.Store, req QueryRequest, res
 	if derr != nil {
 		return nil, derr
 	}
-	// SR-5.5 envelope-construction stage (E7 t3.o7w.23.87.21): fold
+	// envelope-construction stage: fold
 	// item-hits whose items belong to a chunk into ONE chunk envelope
 	// per touched chunk. Runs BEFORE the decay stage so decay sees the
 	// final chunk-shaped envelope list and can compute
 	// newest-constituent age from the chunk's TimestampRange.End (===
 	// Envelope.Timestamp for chunks). Runs for every ranked mode; the
 	// browse branch returned above so it never lands here — browse
-	// always synthesizes singletons (SR-5.5).
+	// always synthesizes singletons.
 	//
 	// foldItemHits counts the retrieval depth in envelopes, not items:
 	// it deepens until the fold holds depth envelopes or the legs run
@@ -444,20 +436,20 @@ func runQueryPipeline(ctx context.Context, s *store.Store, req QueryRequest, res
 	// first hit was mid-list; resortRankedEnvelopes re-establishes the
 	// per-mode total order (score DESC + mode-specific ID tiebreak).
 	// Doing this re-sort HERE — inside Query, upstream of decay — keeps
-	// the decay stage's SR-5.4 mirror-the-pipeline-order property intact
+	// the decay stage's mirror-the-pipeline-order property intact
 	// for cursor keyset compares.
 	//
 	// restr reaches the chunkify fold (foldItemHits, next) and every
 	// chunk-leg call site after it (chunkConstituentFilter,
 	// appendChunkLexicalHits, appendChunkSemanticHits), each of which
-	// applies it in store query construction (SR-12.4 items 6-8), as the
+	// applies it in store query construction, as the
 	// item legs above do.
 	envs, cerr := foldItemHits(ctx, s, legs, mode, restr, depth, depth)
 	if cerr != nil {
 		return nil, cerr
 	}
 
-	// Chunk-direct retrieval legs (b.dog). Run AFTER the chunkify fold
+	// Chunk-direct retrieval legs. Run AFTER the chunkify fold
 	// (foldItemHits) so direct scores can merge into chunks already folded
 	// from item hits, without emitting duplicate envelopes.
 	//
@@ -471,7 +463,7 @@ func runQueryPipeline(ctx context.Context, s *store.Store, req QueryRequest, res
 	// caveat in the query_chunk.go file header).
 	chunkK := depth
 
-	// SR-5.2 filter-first restriction shared by both chunk legs: nil
+	// filter-first restriction shared by both chunk legs: nil
 	// unless --author, --poster or a --filter pair is active or the
 	// decision is restricted (see chunkConstituentFilter and the
 	// query_chunk.go file header).
@@ -484,7 +476,7 @@ func runQueryPipeline(ctx context.Context, s *store.Store, req QueryRequest, res
 	case coretype.RetrievalModeLexical:
 		// FTS chunk leg with OR-token semantics for recall. The chunk leg is
 		// recall-oriented: a chunk containing ANY query token is a candidate,
-		// matching the spike's proven b.56k vocabulary-mismatch win (a chunk
+		// recovering vocabulary-mismatch hits (a chunk
 		// containing "ECONNREFUSED" surfaces for "deploy failure" via the
 		// token "deploy" alone). Per-constituent precision is protected by
 		// lexicalMatchedConstituents, not by AND-ing the chunk FTS match.
@@ -494,7 +486,7 @@ func runQueryPipeline(ctx context.Context, s *store.Store, req QueryRequest, res
 		}
 	case coretype.RetrievalModeSemantic:
 		// KNN chunk leg using the vector already produced above (zero
-		// additional EmbedOne calls — SR-9 single-embed invariant).
+		// additional EmbedOne calls — single-embed invariant).
 		if queryVec != nil {
 			envs, cerr = appendChunkSemanticHits(ctx, s, req, mode, queryVec, envs, chunkK, cf, restr)
 			if cerr != nil {
@@ -511,7 +503,7 @@ func runQueryPipeline(ctx context.Context, s *store.Store, req QueryRequest, res
 			return nil, cerr
 		}
 		// Chunk KNN leg using the vector from hybridLegs' semantic leg (zero
-		// additional EmbedOne calls — SR-9 single-embed invariant).
+		// additional EmbedOne calls — single-embed invariant).
 		if queryVec != nil {
 			chunkSem, cerr = appendChunkSemanticHits(ctx, s, req, mode, queryVec, nil, chunkK, cf, restr)
 			if cerr != nil {
@@ -524,9 +516,9 @@ func runQueryPipeline(ctx context.Context, s *store.Store, req QueryRequest, res
 	}
 
 	resortRankedEnvelopes(envs, mode)
-	// SR-5.3 decay stage: post-fusion for hybrid, post raw scoring for
+	// decay stage: post-fusion for hybrid, post raw scoring for
 	// semantic/lexical, strictly BEFORE the pagination engine slices.
-	// Guards (SR-5.3 no-op cases):
+	// Guards (no-op cases):
 	//
 	//   - halfLifeDays <= 0: disabled sentinel — the caller did not pass
 	//     --half-life-days. applyRecencyDecay itself no-ops on this
@@ -534,8 +526,8 @@ func runQueryPipeline(ctx context.Context, s *store.Store, req QueryRequest, res
 	//     avoids the filter-hasTimeRange check when the sentinel already
 	//     disabled the stage.
 	//   - filter carries an after or before bound: an explicit time
-	//     range already constrains the time dimension; SR-5.3 mandates
-	//     the decay stage be skipped SILENTLY. The guard lives here (in
+	//     range already constrains the time dimension, so the decay
+	//     stage must be skipped SILENTLY. The guard lives here (in
 	//     the core), not on any surface, so every future binding
 	//     inherits it.
 	//
@@ -544,13 +536,13 @@ func runQueryPipeline(ctx context.Context, s *store.Store, req QueryRequest, res
 	if cfg.halfLifeDays > 0 && !req.Filter.hasTimeRange() {
 		envs = applyRecencyDecay(envs, cfg.halfLifeDays, cfg.referenceTime, mode)
 	}
-	// SR-5.4 chunk-vs-constituent dedup (E7 t3.o7w.23.87.98): pure
+	// chunk-vs-constituent dedup: pure
 	// function over the final-scored envelope list; runs immediately
 	// after decay (so the "higher score wins" rule respects bias) and
 	// strictly before the pagination engine slices (QueryPage in
 	// pagination_engine.go slices whatever queryEnvelopes returns).
 	// Order-preserving; the paginator just sees a shorter list. See dedup.go
-	// for the tie policy (chunk on tie) and the SR-5.4 rationale.
+	// for the tie policy (chunk on tie) and the rationale.
 	envs = dedupChunkVsConstituent(envs)
 	// Single-shot k counts final envelopes, after chunk-direct additions,
 	// decay and dedup. Paginated callers slice their full pool themselves.
@@ -560,15 +552,14 @@ func runQueryPipeline(ctx context.Context, s *store.Store, req QueryRequest, res
 	return envs, nil
 }
 
-// browseQuery is the E1 browse path — newest-first, filter-only, no
-// text payload. It is byte-identical to the pre-E2 Query behavior and
-// pinned by the E1 tests.
+// browseQuery is the browse path — newest-first, filter-only, no
+// text payload. The browse tests pin this behavior.
 //
 // retrievalLimit, when > 0, overrides req.K for BOTH the store LIMIT
 // and the in-Go cap loop below. The pagination orchestrator sets it so
 // the underlying fetch is wide enough to serve the current page + a
 // "has-more" probe; single-shot callers pass 0 so behavior is
-// byte-identical to E1.
+// byte-identical to the original browse path.
 func browseQuery(ctx context.Context, s *store.Store, req QueryRequest, restr store.ConversationRestriction, retrievalLimit int) ([]coretype.Envelope, error) {
 	envelopes, _, err := browseQueryWithTotal(ctx, s, req, restr, retrievalLimit, false)
 	return envelopes, err
@@ -577,10 +568,10 @@ func browseQuery(ctx context.Context, s *store.Store, req QueryRequest, restr st
 // browseQueryWithTotal is the shared browse fetch, serving both the
 // single-shot page (browseQuery) and the paginated page-plus-total
 // (QueryPage). It returns the capped envelope page and, when withTotal is
-// set, the browse total_matching count (b.b81) — the number of items the
+// set, the browse total_matching count — the number of items the
 // filter matches, independent of k.
 //
-// The pairs path fetches AT MOST ONCE per browse page (b.b81 review):
+// The pairs path fetches AT MOST ONCE per browse page (including total counting):
 // when pair predicates are present, browse already reads ALL first-class
 // matches (no SQL LIMIT) and evaluates matchesItem in Go. That single
 // in-memory row set yields BOTH the capped page (first k matches) AND the
@@ -591,7 +582,7 @@ func browseQuery(ctx context.Context, s *store.Store, req QueryRequest, restr st
 // the no-pairs path returns a nil total pointer so the caller falls back
 // to CountItems.
 //
-// SR-1.6: matchesItem remains the ONLY pair evaluator on both the page
+// matchesItem remains the ONLY pair evaluator on both the page
 // and the total — no SQL translation of pair predicates is introduced.
 //
 // restr (the converted visibility decision) is applied in the ListItems
@@ -651,7 +642,7 @@ func browseQueryWithTotal(ctx context.Context, s *store.Store, req QueryRequest,
 			envelopes = append(envelopes, browseEnvelope(it))
 		} else if !countTotal {
 			// Page full and no total to accumulate — stop early
-			// (byte-identical to the pre-b.b81 cap-at-k behavior).
+			// (byte-identical to the cap-at-k behavior without total counting).
 			break
 		}
 		total++
@@ -686,7 +677,7 @@ func browseListFilter(f Filter, restr store.ConversationRestriction) store.ListF
 	}
 }
 
-// browseNoPairsTotal computes the browse total_matching magnitude (b.b81)
+// browseNoPairsTotal computes the browse total_matching magnitude
 // for a filter WITHOUT pair predicates: an indexed SELECT COUNT(*)
 // (CountItems) served straight from the items indexes, or under a
 // restriction from the per-conversation counts (migration 010) — no rows
@@ -724,11 +715,11 @@ func validateK(k int) (int, error) {
 	return k, nil
 }
 
-// browseEnvelope maps one Item to the SR-5.5 envelope in its browse
+// browseEnvelope maps one Item to the envelope in its browse
 // degenerate form: exactly one constituent (the item itself), score 0,
 // mode "browse", matched_constituents == constituents. Browse never
 // folds items into chunk envelopes — even items that belong to a
-// multi-item chunk surface here as their own singleton, per SR-5.5's
+// multi-item chunk surface here as their own singleton, per the
 // browse contract.
 func browseEnvelope(it coretype.Item) coretype.Envelope {
 	return singleton(it, 0, coretype.RetrievalModeBrowse)

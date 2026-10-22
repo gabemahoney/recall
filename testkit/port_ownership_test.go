@@ -1,7 +1,7 @@
 package testkit
 
 // Tests: port ownership for subprocess readiness (port_ownership.go) and
-// StartServe's use of it on a port another process took (b.wi1).
+// StartServe's use of it on a port another process took.
 //
 // A picked port can be taken before serve binds it. These
 // tests take the port on purpose, either with a request-counting HTTP
@@ -582,7 +582,7 @@ func TestServePortLost(t *testing.T) {
 		{"exited without a bind error while another process held the port", exitedOtherHolds, otherRefusal, held, false},
 		{"exited without a bind error, error wrapping ErrPortLost too", exitedAndLost, otherRefusal, held, false},
 		// Serve still tearing down after its refused bind at the deadline,
-		// against a socket bound without listening (b.w1m).
+		// against a socket bound without listening.
 		{"timed out with a refused bind in its output", timedOut, "starting\n" + inUse + "\n", held, true},
 		{"timed out after a refused bind of a longer port with its digits as prefix", timedOut, inUse, held / 10, false},
 		{"timed out after its bind failed otherwise", timedOut, bindLine(held, syscall.EACCES), held, false},

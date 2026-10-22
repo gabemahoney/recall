@@ -1,14 +1,14 @@
 package core_test
 
-// Tests: SR-8 query-refusal gate consistency across the four modes
-// (t3.o7w.kh.r3.xb), and the gate's per-mode decision in connector
-// deployments (SR-14.4, SR-18.5; Epic 15, t3.4oh.n8.zh.o2).
+// Tests: query-refusal gate consistency across the four modes
+// and the gate's per-mode decision in connector
+// deployments.
 //
 // Open-mode rule: with the availability provider seeded down
 // (fixed reason) and no connector deployment kind, every mode —
 // semantic, lexical, hybrid, browse — refuses with the SAME reason via
 // *core.QueryRefusalError. Byte-identity of the operator-facing string
-// is the SR-8 no-partial-degradation invariant. The first tests of the
+// is the no-partial-degradation invariant. The first tests of the
 // file pin it with a stub that supplies no embedder-only fact and no
 // deployment kind.
 //
@@ -18,11 +18,11 @@ package core_test
 // return the same non-nil envelope slice they would return without the
 // gate wired at all).
 //
-// Connector-deployment rule (the e15gate tests): the deployment kind
+// Connector-deployment rule (the queryGate tests): the deployment kind
 // reaches the gate through core.WithDeploymentKind, and each state's
 // verdict is the real projection (availability.QueryVerdictOf) of the
 // Status the real aggregator (availability.Aggregate) builds, so the
-// embedder-only fact comes from the SR-8 matrix.
+// embedder-only fact comes from the matrix.
 //
 //   - TestQueryRefusal_DeploymentStateRequestTable: deployment kind
 //     (open, connector enforced, connector disabled, none supplied) x
@@ -58,7 +58,7 @@ package core_test
 // status's served-modes element (status_scoping_test.go and the
 // surfaces' status tests), and the end-to-end chains (test/acceptance).
 //
-// SR-10: reason strings and query text come through testkit-exported
+// Fixture rule: reason strings and query text come through testkit-exported
 // constants; no bare literals outside testkit.
 
 import (
@@ -100,7 +100,7 @@ func (s *stubAvailability) QueryVerdict(ctx context.Context) availability.QueryV
 	return availability.QueryVerdict{Reason: reason, Refuse: refuse}
 }
 
-// allFourModes enumerates every retrieval mode the SR-8 gate must
+// allFourModes enumerates every retrieval mode the gate must
 // handle identically. Order fixed so a failure log names the offending
 // mode in a stable position.
 var allFourModes = []coretype.RetrievalMode{
@@ -234,7 +234,7 @@ func TestQueryRefusal_OperationalReachesStore(t *testing.T) {
 }
 
 // TestQueryRefusal_NoProviderSkipsGate: an unset WithAvailability
-// option preserves the pre-gate behaviour so existing E1–E7 tests
+// option preserves the pre-gate behaviour so existing tests
 // stay green. Browse over the fixture corpus succeeds without any
 // availability wiring at all.
 func TestQueryRefusal_NoProviderSkipsGate(t *testing.T) {
@@ -270,7 +270,7 @@ func TestQueryRefusalError_ErrorStringIncludesReason(t *testing.T) {
 	}
 }
 
-// --- SR-2.3 request-id on refusals (t3.vfd.1g.27.54) --------------------
+// --- request-id on refusals --------------------
 //
 // QueryPage stamps QueryRefusalError.RequestID after its Query call
 // returns a refusal: the freshly minted id on a fresh query, the decoded
@@ -448,71 +448,71 @@ func containsQR(hay, needle string) bool {
 	return false
 }
 
-// --- SR-14.4 connector deployments (Epic 15, t3.4oh.n8.zh.o2) -----------
+// --- connector deployments -----------
 //
-// Helpers carry the e15gate prefix (lane-local to this file).
+// Helpers carry the queryGate prefix (lane-local to this file).
 
-// e15gateK is every query's k (and page size): large enough that one
+// queryGateK is every query's k (and page size): large enough that one
 // result or page holds the whole loaded population.
-const e15gateK = 50
+const queryGateK = 50
 
-// e15gateCallTimeout bounds every call that wires an embedder which never
+// queryGateCallTimeout bounds every call that wires an embedder which never
 // answers (testkit.BlockingEmbedder, never released): an embedder call the
 // gate should have prevented fails at this deadline instead of hanging.
-const e15gateCallTimeout = 30 * time.Second
+const queryGateCallTimeout = 30 * time.Second
 
-// e15gateUnknownMode is a mode value outside the RetrievalMode enum.
-const e15gateUnknownMode = coretype.RetrievalMode("no-such-mode")
+// queryGateUnknownMode is a mode value outside the RetrievalMode enum.
+const queryGateUnknownMode = coretype.RetrievalMode("no-such-mode")
 
-// e15gateChecker is a core.AvailabilityChecker answering the real
+// queryGateChecker is a core.AvailabilityChecker answering the real
 // projection (availability.QueryVerdictOf) of st, counting its calls.
-type e15gateChecker struct {
+type queryGateChecker struct {
 	st    availability.Status
 	calls int
 }
 
-func (c *e15gateChecker) QueryVerdict(context.Context) availability.QueryVerdict {
+func (c *queryGateChecker) QueryVerdict(context.Context) availability.QueryVerdict {
 	c.calls++
 	return availability.QueryVerdictOf(c.st)
 }
 
-// e15gateState is one availability state: the Status the aggregator
+// queryGateState is one availability state: the Status the aggregator
 // builds for it, the refusal reason (empty while the query path is
 // operational) and whether a connector deployment still serves browse
 // and lexical in it.
-type e15gateState struct {
+type queryGateState struct {
 	name            string
 	st              availability.Status
 	reason          string
 	connectorServes bool
 }
 
-// e15gateUpgrade is the upgrade-in-progress state's progress row.
-var e15gateUpgrade = availability.UpgradeStateRow{InProgress: true, Done: 4, Total: 10}
+// queryGateUpgrade is the upgrade-in-progress state's progress row.
+var queryGateUpgrade = availability.UpgradeStateRow{InProgress: true, Done: 4, Total: 10}
 
-// e15gateStatus aggregates one state: up probes except those overridden.
-func e15gateStatus(db, embedder, chunker availability.ProbeResult, upgrade availability.UpgradeProbeResult) availability.Status {
+// queryGateStatus aggregates one state: up probes except those overridden.
+func queryGateStatus(db, embedder, chunker availability.ProbeResult, upgrade availability.UpgradeProbeResult) availability.Status {
 	return availability.Aggregate(db, embedder, chunker, availability.ProbeResult{Up: true}, upgrade)
 }
 
 var (
-	e15gateUp           = availability.ProbeResult{Up: true}
-	e15gateNoUpgrade    = availability.UpgradeProbeResult{}
-	e15gateOperationalS = e15gateStatus(e15gateUp, e15gateUp, e15gateUp, e15gateNoUpgrade)
-	e15gateEmbedderDown = e15gateStatus(e15gateUp, availability.ProbeResult{Reason: availability.ReasonEmbedderDown}, e15gateUp, e15gateNoUpgrade)
+	queryGateUp           = availability.ProbeResult{Up: true}
+	queryGateNoUpgrade    = availability.UpgradeProbeResult{}
+	queryGateOperationalS = queryGateStatus(queryGateUp, queryGateUp, queryGateUp, queryGateNoUpgrade)
+	queryGateEmbedderDown = queryGateStatus(queryGateUp, availability.ProbeResult{Reason: availability.ReasonEmbedderDown}, queryGateUp, queryGateNoUpgrade)
 )
 
-// e15gateStates are the table's states, each checked against its premise.
-func e15gateStates(t *testing.T) []e15gateState {
+// queryGateStates are the table's states, each checked against its premise.
+func queryGateStates(t *testing.T) []queryGateState {
 	t.Helper()
-	states := []e15gateState{
-		{name: "embedder down", st: e15gateEmbedderDown, reason: availability.ReasonEmbedderDown, connectorServes: true},
+	states := []queryGateState{
+		{name: "embedder down", st: queryGateEmbedderDown, reason: availability.ReasonEmbedderDown, connectorServes: true},
 		{name: "database down", reason: availability.ReasonDatabaseUnavailable,
-			st: e15gateStatus(availability.ProbeResult{Reason: availability.ReasonDatabaseUnavailable}, e15gateUp, e15gateUp, e15gateNoUpgrade)},
-		{name: "upgrade in progress", reason: availability.FormatUpgradeReason(e15gateUpgrade.AsProgress()),
-			st: e15gateStatus(e15gateUp, e15gateUp, e15gateUp, availability.UpgradeProbeResult{Row: e15gateUpgrade})},
+			st: queryGateStatus(availability.ProbeResult{Reason: availability.ReasonDatabaseUnavailable}, queryGateUp, queryGateUp, queryGateNoUpgrade)},
+		{name: "upgrade in progress", reason: availability.FormatUpgradeReason(queryGateUpgrade.AsProgress()),
+			st: queryGateStatus(queryGateUp, queryGateUp, queryGateUp, availability.UpgradeProbeResult{Row: queryGateUpgrade})},
 		{name: "chunker down",
-			st: e15gateStatus(e15gateUp, e15gateUp, availability.ProbeResult{Reason: availability.ReasonChunkerDown}, e15gateNoUpgrade)},
+			st: queryGateStatus(queryGateUp, queryGateUp, availability.ProbeResult{Reason: availability.ReasonChunkerDown}, queryGateNoUpgrade)},
 	}
 	for _, s := range states {
 		v := availability.QueryVerdictOf(s.st)
@@ -524,36 +524,36 @@ func e15gateStates(t *testing.T) []e15gateState {
 	return states
 }
 
-// e15gateKind is one deployment kind of the table: the decision the call
+// queryGateKind is one deployment kind of the table: the decision the call
 // passes and the deployment-kind option (none for "no kind supplied").
-type e15gateKind struct {
+type queryGateKind struct {
 	name      string
 	vis       core.Visibility
 	opts      []core.QueryOption
 	connector bool
 }
 
-// e15gateStandup is the decision an enforced connector deployment's
+// queryGateStandup is the decision an enforced connector deployment's
 // accepted caller reads under in the table: the loaded conversation only.
-var e15gateStandup = core.RestrictedVisibility([]core.ConversationKey{{Source: testkit.SourceSlackfake, Scope: testkit.ChannelRecallStandup}})
+var queryGateStandup = core.RestrictedVisibility([]core.ConversationKey{{Source: testkit.SourceSlackfake, Scope: testkit.ChannelRecallStandup}})
 
-var e15gateKinds = []e15gateKind{
+var queryGateKinds = []queryGateKind{
 	{name: "open", vis: testkit.OpenVisibility, opts: []core.QueryOption{core.WithDeploymentKind(core.DeploymentOpen)}},
-	{name: "connector enforced", vis: e15gateStandup, opts: []core.QueryOption{core.WithDeploymentKind(core.DeploymentConnector)}, connector: true},
+	{name: "connector enforced", vis: queryGateStandup, opts: []core.QueryOption{core.WithDeploymentKind(core.DeploymentConnector)}, connector: true},
 	// Disabled mode carries the unrestricted decision but is a connector
 	// deployment.
 	{name: "connector disabled", vis: testkit.OpenVisibility, opts: []core.QueryOption{core.WithDeploymentKind(core.DeploymentConnector)}, connector: true},
 	// No kind supplied, under the restricted decision an enforced caller
 	// would carry: the kind is never inferred from the decision.
-	{name: "no kind supplied", vis: e15gateStandup},
+	{name: "no kind supplied", vis: queryGateStandup},
 }
 
-// e15gateRequest is one request of the table. connectorServes: a
+// queryGateRequest is one request of the table. connectorServes: a
 // connector deployment serves it while the embedder alone is down (its
 // effective mode is browse or lexical). chunkLeg: a served result
 // carries the standup chunk envelope. caller is the declaration (none in
 // the table).
-type e15gateRequest struct {
+type queryGateRequest struct {
 	name            string
 	text            string
 	mode            coretype.RetrievalMode
@@ -563,31 +563,31 @@ type e15gateRequest struct {
 	caller          core.CallerDeclaration
 }
 
-var e15gateRequests = []e15gateRequest{
+var queryGateRequests = []queryGateRequest{
 	{name: "browse (no text)", mode: coretype.RetrievalModeBrowse, connectorServes: true},
 	{name: "lexical", text: testkit.TokenChunkable, mode: coretype.RetrievalModeLexical, connectorServes: true, chunkLeg: true},
 	{name: "semantic", text: testkit.TokenChunkable, mode: coretype.RetrievalModeSemantic},
 	{name: "hybrid", text: testkit.TokenChunkable, mode: coretype.RetrievalModeHybrid},
 	{name: "text with unspecified mode", text: testkit.TokenChunkable, mode: coretype.RetrievalModeUnspecified},
 	{name: "semantic mode with empty text", mode: coretype.RetrievalModeSemantic, connectorServes: true},
-	{name: "unknown mode", text: testkit.TokenChunkable, mode: e15gateUnknownMode, unknown: true},
+	{name: "unknown mode", text: testkit.TokenChunkable, mode: queryGateUnknownMode, unknown: true},
 }
 
-// e15gateEntry is one query entry point: it runs req and reports the
+// queryGateEntry is one query entry point: it runs req and reports the
 // delivered envelopes, whether anything (envelopes or a page) was
 // delivered, and the error.
-type e15gateEntry struct {
+type queryGateEntry struct {
 	name string
-	run  func(ctx context.Context, h *testkit.Handle, req e15gateRequest, vis core.Visibility, opts ...core.QueryOption) ([]coretype.Envelope, bool, error)
+	run  func(ctx context.Context, h *testkit.Handle, req queryGateRequest, vis core.Visibility, opts ...core.QueryOption) ([]coretype.Envelope, bool, error)
 }
 
-var e15gateEntries = []e15gateEntry{
-	{"Query", func(ctx context.Context, h *testkit.Handle, req e15gateRequest, vis core.Visibility, opts ...core.QueryOption) ([]coretype.Envelope, bool, error) {
-		envs, err := core.Query(ctx, h.Store, core.QueryRequest{K: e15gateK, Text: req.text, Mode: req.mode, Caller: req.caller}, vis, opts...)
+var queryGateEntries = []queryGateEntry{
+	{"Query", func(ctx context.Context, h *testkit.Handle, req queryGateRequest, vis core.Visibility, opts ...core.QueryOption) ([]coretype.Envelope, bool, error) {
+		envs, err := core.Query(ctx, h.Store, core.QueryRequest{K: queryGateK, Text: req.text, Mode: req.mode, Caller: req.caller}, vis, opts...)
 		return envs, envs != nil, err
 	}},
-	{"QueryPage", func(ctx context.Context, h *testkit.Handle, req e15gateRequest, vis core.Visibility, opts ...core.QueryOption) ([]coretype.Envelope, bool, error) {
-		p, err := core.QueryPage(ctx, h.Store, core.PageRequest{K: e15gateK, KHasValue: true, Text: req.text, Mode: req.mode, Caller: req.caller}, vis, opts...)
+	{"QueryPage", func(ctx context.Context, h *testkit.Handle, req queryGateRequest, vis core.Visibility, opts ...core.QueryOption) ([]coretype.Envelope, bool, error) {
+		p, err := core.QueryPage(ctx, h.Store, core.PageRequest{K: queryGateK, KHasValue: true, Text: req.text, Mode: req.mode, Caller: req.caller}, vis, opts...)
 		if p == nil {
 			return nil, false, err
 		}
@@ -595,10 +595,10 @@ var e15gateEntries = []e15gateEntry{
 	}},
 }
 
-// e15gateLoad loads the testkit.ChannelRecallStandup corpus with the fake embedder,
+// queryGateLoad loads the testkit.ChannelRecallStandup corpus with the fake embedder,
 // embeds it and drains the chunk queue, so a lexical query for
 // testkit.TokenChunkable reaches the standup chunk.
-func e15gateLoad(t *testing.T) *testkit.Handle {
+func queryGateLoad(t *testing.T) *testkit.Handle {
 	t.Helper()
 	ct, err := testkit.NewFakeConceptTable()
 	if err != nil {
@@ -613,29 +613,29 @@ func e15gateLoad(t *testing.T) *testkit.Handle {
 	return h
 }
 
-// e15gateEmbedCalls is every embed call b recorded.
-func e15gateEmbedCalls(b *testkit.BlockingEmbedder) int64 {
+// queryGateEmbedCalls is every embed call b recorded.
+func queryGateEmbedCalls(b *testkit.BlockingEmbedder) int64 {
 	return b.EmbedCalls() + b.EmbedOneCalls()
 }
 
 // TestQueryRefusal_DeploymentStateRequestTable is the connector-deployment
-// gate table (SR-14.4, SR-17): deployment kind x state x request x entry
+// gate table: deployment kind x state x request x entry
 // point, one named case each (see the file comment). Served cells equal
 // the same query with the gate operational; while the query path is down
 // the wired embedder never answers and must record zero calls.
 func TestQueryRefusal_DeploymentStateRequestTable(t *testing.T) {
 	t.Parallel()
-	h := e15gateLoad(t)
-	states := e15gateStates(t)
+	h := queryGateLoad(t)
+	states := queryGateStates(t)
 
-	for _, kind := range e15gateKinds {
-		for _, entry := range e15gateEntries {
-			for _, req := range e15gateRequests {
+	for _, kind := range queryGateKinds {
+		for _, entry := range queryGateEntries {
+			for _, req := range queryGateRequests {
 				// The same query with the gate operational: the result a
 				// served degraded cell must equal.
 				var baseline []coretype.Envelope
 				if !req.unknown {
-					op := &e15gateChecker{st: e15gateOperationalS}
+					op := &queryGateChecker{st: queryGateOperationalS}
 					opts := append([]core.QueryOption{core.WithEmbedder(h.Embedder), core.WithAvailability(op)}, kind.opts...)
 					envs, _, err := entry.run(context.Background(), h, req, kind.vis, opts...)
 					if err != nil || len(envs) == 0 {
@@ -650,7 +650,7 @@ func TestQueryRefusal_DeploymentStateRequestTable(t *testing.T) {
 				for _, st := range states {
 					t.Run(kind.name+"/"+st.name+"/"+req.name+"/"+entry.name, func(t *testing.T) {
 						down := st.reason != ""
-						checker := &e15gateChecker{st: st.st}
+						checker := &queryGateChecker{st: st.st}
 						opts := []core.QueryOption{core.WithAvailability(checker)}
 						var blocked *testkit.BlockingEmbedder
 						if down {
@@ -660,12 +660,12 @@ func TestQueryRefusal_DeploymentStateRequestTable(t *testing.T) {
 							opts = append(opts, core.WithEmbedder(h.Embedder))
 						}
 						opts = append(opts, kind.opts...)
-						ctx, cancel := context.WithTimeout(context.Background(), e15gateCallTimeout)
+						ctx, cancel := context.WithTimeout(context.Background(), queryGateCallTimeout)
 						defer cancel()
 						envs, delivered, err := entry.run(ctx, h, req, kind.vis, opts...)
 
 						if blocked != nil {
-							if n := e15gateEmbedCalls(blocked); n != 0 {
+							if n := queryGateEmbedCalls(blocked); n != 0 {
 								t.Errorf("the embedder was called %d time(s) while the query path is down", n)
 							}
 						}
@@ -679,8 +679,8 @@ func TestQueryRefusal_DeploymentStateRequestTable(t *testing.T) {
 								t.Fatalf("err = %v (%T), want *core.UnknownModeError", err, err)
 							}
 							var unknown *core.UnknownModeError
-							if !errors.As(err, &unknown) || unknown.Mode != e15gateUnknownMode {
-								t.Fatalf("err = %v, want *core.UnknownModeError naming %q", err, e15gateUnknownMode)
+							if !errors.As(err, &unknown) || unknown.Mode != queryGateUnknownMode {
+								t.Fatalf("err = %v, want *core.UnknownModeError naming %q", err, queryGateUnknownMode)
 							}
 							if errors.Is(err, core.ErrQueryRefused) {
 								t.Fatal("an unknown mode must not be an availability refusal")
@@ -739,7 +739,7 @@ func TestQueryRefusal_DeploymentStateRequestTable(t *testing.T) {
 // never called while the query path is down.
 func TestQueryRefusal_ConnectorEmbedderDownContinuations(t *testing.T) {
 	t.Parallel()
-	h := e15gateLoad(t)
+	h := queryGateLoad(t)
 	kindOpt := core.WithDeploymentKind(core.DeploymentConnector)
 
 	cases := []struct {
@@ -754,7 +754,7 @@ func TestQueryRefusal_ConnectorEmbedderDownContinuations(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(string(c.mode), func(t *testing.T) {
-			gate := &e15gateChecker{st: e15gateOperationalS}
+			gate := &queryGateChecker{st: queryGateOperationalS}
 			page1, err := core.QueryPage(context.Background(), h.Store, core.PageRequest{
 				K: 1, KHasValue: true, Text: c.text, Mode: c.mode, MaxTotal: 3,
 			}, testkit.OpenVisibility, core.WithEmbedder(h.Embedder), core.WithAvailability(gate), kindOpt)
@@ -767,13 +767,13 @@ func TestQueryRefusal_ConnectorEmbedderDownContinuations(t *testing.T) {
 			}
 			wantID := *page1.RequestID
 
-			gate.st = e15gateEmbedderDown
+			gate.st = queryGateEmbedderDown
 			blocked := testkit.NewBlockingEmbedder(h.Embedder)
-			ctx, cancel := context.WithTimeout(context.Background(), e15gateCallTimeout)
+			ctx, cancel := context.WithTimeout(context.Background(), queryGateCallTimeout)
 			defer cancel()
 			page2, err := core.QueryPage(ctx, h.Store, core.PageRequest{Cursor: *page1.NextCursor},
 				testkit.OpenVisibility, core.WithEmbedder(blocked), core.WithAvailability(gate), kindOpt)
-			if n := e15gateEmbedCalls(blocked); n != 0 {
+			if n := queryGateEmbedCalls(blocked); n != 0 {
 				t.Errorf("the embedder was called %d time(s) while it is down", n)
 			}
 			if c.served {
@@ -801,7 +801,7 @@ func TestQueryRefusal_ConnectorEmbedderDownContinuations(t *testing.T) {
 
 			// The embedder back: the refused cursor, replayed unchanged,
 			// is served and continues the chain's request_id.
-			gate.st = e15gateOperationalS
+			gate.st = queryGateOperationalS
 			resumed, err := core.QueryPage(context.Background(), h.Store, core.PageRequest{Cursor: *page1.NextCursor},
 				testkit.OpenVisibility, core.WithEmbedder(h.Embedder), core.WithAvailability(gate), kindOpt)
 			if err != nil {
@@ -824,14 +824,14 @@ func TestQueryRefusal_ConnectorEmbedderDownContinuations(t *testing.T) {
 // writes exactly one refused query_log row carrying that id and reason.
 func TestQueryRefusal_ConnectorEmbedderDownFreshRefusalLogged(t *testing.T) {
 	t.Parallel()
-	h := e15gateLoad(t)
+	h := queryGateLoad(t)
 	before := len(readQueryLog(t, h.Store))
 
-	gate := &e15gateChecker{st: e15gateEmbedderDown}
+	gate := &queryGateChecker{st: queryGateEmbedderDown}
 	blocked := testkit.NewBlockingEmbedder(h.Embedder)
-	ctx, cancel := context.WithTimeout(context.Background(), e15gateCallTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), queryGateCallTimeout)
 	defer cancel()
-	p, err := core.QueryPage(ctx, h.Store, core.PageRequest{K: e15gateK, KHasValue: true, Text: testkit.TokenChunkable, Mode: coretype.RetrievalModeSemantic},
+	p, err := core.QueryPage(ctx, h.Store, core.PageRequest{K: queryGateK, KHasValue: true, Text: testkit.TokenChunkable, Mode: coretype.RetrievalModeSemantic},
 		testkit.OpenVisibility, core.WithEmbedder(blocked), core.WithAvailability(gate),
 		core.WithDeploymentKind(core.DeploymentConnector), core.WithQueryLogging(true))
 	if p != nil {
@@ -847,7 +847,7 @@ func TestQueryRefusal_ConnectorEmbedderDownFreshRefusalLogged(t *testing.T) {
 	if containsQR(refusal.Error(), refusal.RequestID) {
 		t.Fatalf("Error()=%q must NOT contain the request id", refusal.Error())
 	}
-	if n := e15gateEmbedCalls(blocked); n != 0 {
+	if n := queryGateEmbedCalls(blocked); n != 0 {
 		t.Errorf("the embedder was called %d time(s) while it is down", n)
 	}
 
@@ -864,7 +864,7 @@ func TestQueryRefusal_ConnectorEmbedderDownFreshRefusalLogged(t *testing.T) {
 
 // TestQueryRefusal_ConnectorEmbedderDownCallerChecksFirst: on deployments
 // resolved from a real state directory over the JSONL fixture, with the
-// embedder down, the caller checks (SR-11.3) decide before the
+// embedder down, the caller checks decide before the
 // availability gate, through the gated decision every surface passes and
 // the resolved deployment's kind. In the enforced deployment an
 // undeclared caller and an unrecognized one get exactly their caller
@@ -919,19 +919,19 @@ func TestQueryRefusal_ConnectorEmbedderDownCallerChecksFirst(t *testing.T) {
 	}
 
 	for _, r := range rows {
-		for _, entry := range e15gateEntries {
-			for _, req := range []e15gateRequest{
+		for _, entry := range queryGateEntries {
+			for _, req := range []queryGateRequest{
 				{name: "lexical", text: lexicalText, mode: coretype.RetrievalModeLexical, connectorServes: true, caller: declare(r.entry)},
 				{name: "semantic", text: lexicalText, mode: coretype.RetrievalModeSemantic, caller: declare(r.entry)},
 			} {
 				t.Run(r.name+"/"+req.name+"/"+entry.name, func(t *testing.T) {
-					gate := &e15gateChecker{st: e15gateEmbedderDown}
+					gate := &queryGateChecker{st: queryGateEmbedderDown}
 					blocked := testkit.NewBlockingEmbedder(h.Embedder)
-					ctx, cancel := context.WithTimeout(context.Background(), e15gateCallTimeout)
+					ctx, cancel := context.WithTimeout(context.Background(), queryGateCallTimeout)
 					defer cancel()
 					envs, delivered, err := entry.run(ctx, h, req, core.GatedVisibility(r.d),
 						core.WithEmbedder(blocked), core.WithAvailability(gate), core.WithDeploymentKind(r.d.Kind))
-					if n := e15gateEmbedCalls(blocked); n != 0 {
+					if n := queryGateEmbedCalls(blocked); n != 0 {
 						t.Errorf("the embedder was called %d time(s) while it is down", n)
 					}
 					switch {

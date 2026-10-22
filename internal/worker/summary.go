@@ -1,7 +1,7 @@
 package worker
 
-// SummaryWorker + one-shot topic-summary generator (E8 Task 3, SR-3.3,
-// SR-9). Drains coretype.PendingSummary rows enqueued by WriteChunk,
+// SummaryWorker + one-shot topic-summary generator. Drains
+// coretype.PendingSummary rows enqueued by WriteChunk,
 // generates a one-line topic summary via the schema-constrained
 // llm.Client, and persists it onto the chunk row via
 // store.UpdateChunkTopicSummary.
@@ -13,14 +13,14 @@ package worker
 // ProcessOne, in-memory exponential backoff, RequeueInProgress on
 // Start-side and Stop-side unwind, malformed payload → FailPending,
 // deleted/missing chunk → complete-no-op. Repo invariant: keeping the
-// three drainers structurally identical means SR-9 crash-safety
+// three drainers structurally identical means crash-safety
 // arguments written against the embed worker transfer verbatim.
 //
 // # Retry policy
 //
 // Queue-level retry is the ONLY retry surface: the generator performs
 // exactly one llm.Complete call per drain attempt and never retries
-// in-line (SR-3.2 / llm-package contract); the health breaker's probe
+// in-line (llm-package contract); the health breaker's probe
 // (below) is the worker's, not the generator's. The worker follows the
 // failure policy in retry.go, shared with ChunkWorker. A rejection
 // (BackendRejectedRequest with status 400, 413 or 422,
@@ -45,10 +45,10 @@ package worker
 // up front) — if we ever see one it is either a manual test poke or
 // a corrupted queue entry, and completing the row is the right
 // terminal outcome either way. Enforcement lives in the GENERATOR
-// (per the ticket) so any future direct caller (a repair tool, a CLI
+// so any future direct caller (a repair tool, a CLI
 // regenerate) inherits the same refusal.
 //
-// # SR-9 isolation
+// # Query-path isolation
 //
 // Nothing in this file is imported by internal/core (the imports_test
 // pins internal/llm off the query path — this file imports it, which
@@ -75,7 +75,7 @@ import (
 // summaryMaxTokens caps the model's response for one-line summaries.
 // A one-line topic summary comfortably fits in ~64 tokens; 256 leaves
 // slack for GBNF structural overhead without inviting the model into
-// paragraph-length territory. PM-locked internal constant — no
+// paragraph-length territory. Fixed internal constant — no
 // operator knob (mirrors ChunkTimeGapThreshold etc.).
 const summaryMaxTokens = 256
 
@@ -97,9 +97,7 @@ const summaryChunkTextMax = 4096
 // chunk row's constituent count is < 2. Exposed as a typed sentinel so
 // callers (SummaryWorker, and any future CLI regenerate path) can
 // errors.Is on it without string matching. Enforced by the generator,
-// not just the SummaryWorker — the ticket's stale-check amendments
-// require the refusal to live in the generator so any direct caller
-// inherits it.
+// not just the SummaryWorker, so any direct caller inherits the refusal.
 var ErrSingletonSummary = errors.New("worker.SummaryGenerator: refusing to summarise singleton chunk (constituent count < 2)")
 
 // errSummaryMalformedPayload is the SummaryWorker's terminal-failure
@@ -244,9 +242,7 @@ func summaryResponseSchema() map[string]any {
 
 // normalizeSummaryLine enforces the one-line invariant. Any newline
 // (LF, CR, CRLF) collapses to a space; runs of whitespace collapse to
-// one space; leading/trailing whitespace trimmed. Documented behaviour
-// per the ticket: "enforce/normalize one-line on receipt — reject or
-// collapse newlines, your judgment, but document". We collapse rather
+// one space; leading/trailing whitespace trimmed. We collapse rather
 // than reject because a rejection would push a well-shaped-but-multi-
 // line canned response into the retry loop, and the schema already
 // says "string" without a newline restriction the GBNF grammar could

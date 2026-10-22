@@ -1,6 +1,6 @@
 package testkit
 
-// The Slack connector harness (SR-18.3, SR-18.4): one setup for every
+// The Slack connector harness: one setup for every
 // Slack connector test, in-process and served, against the fake Slack
 // Web API (testkit/fakeslack).
 //
@@ -56,7 +56,7 @@ package testkit
 // URL). Nothing else ever sets that variable for a test-spawned serve:
 // sanitisedServeEnv strips it from the inherited environment.
 //
-// # DMs (Epic 20)
+// # DMs
 //
 // A DM test runs the fake's DM family (SlackDMListFake as Fake) with the
 // DM keys as SlackInstanceOption values (SlackDMInclude, SlackDMBotsAdd,
@@ -75,7 +75,7 @@ package testkit
 // every snapshot on the wall clock, so each keeps the age it reached on
 // the harness clock.
 //
-// # Trailing rescan (Epic 21)
+// # Trailing rescan
 //
 // The instance's rescan_window and rescan_period (defaults 7 days and
 // 15 minutes) reach the connector in-process and served alike; set them
@@ -84,14 +84,14 @@ package testkit
 // Load or Restart; later ones are due once per rescan_period on the
 // harness Clock, so a test advances Clock between cycles to make one
 // due. With thread_reread_window (D) shorter than the horizon
-// (SlackThreadRereadWindow), the Q32 band re-read runs on the same
+// (SlackThreadRereadWindow), the older band re-read runs on the same
 // schedule, before each rescan. SlackOptions.NoRescan builds the
 // in-process connector without either, for tests of the per-cycle path
 // alone.
 //
 // # Extending
 //
-// Options are additive. A later Epic adds a field to SlackOptions or
+// Options are additive. New scenarios add a field to SlackOptions or
 // SlackServeOptions, or a SlackInstanceOption (its connectors.yaml keys:
 // DM lists, rescan settings), or a variant scenario passed through
 // Fake.Scenario, never a second harness. Clock-driven work (a rescan)
@@ -181,10 +181,10 @@ type SlackOptions struct {
 	RequestClockStep time.Duration
 
 	// NoRescan builds the connector with no trailing rescan (its
-	// slackconn.Config rescan settings zero), and so with no Q32 band
+	// slackconn.Config rescan settings zero), and so with no older band
 	// re-read either (it rides the rescan's schedule), at Load and at
-	// every Restart, for a test that pins the per-cycle path alone (Epic
-	// 19's "an already-fetched message is never re-delivered"). The
+	// every Restart, for a test that pins the per-cycle path alone (an
+	// already-fetched message is never re-delivered). The
 	// instance's rescan_window and rescan_period are still parsed and
 	// shown in status. False, the default, runs the rescan (and, with D
 	// shorter than the horizon, the band) as serve does.
@@ -600,7 +600,7 @@ func (s *SlackHarness) IngestState(tb testing.TB, conversationID string) (st cor
 
 // StoredCount returns the number of items stored for a conversation of
 // the instance: its items' source is the instance and their scope the
-// conversation's native ID (SR-1.1).
+// conversation's native ID.
 func (s *SlackHarness) StoredCount(tb testing.TB, conversationID string) int64 {
 	tb.Helper()
 	if _, err := s.Instance().ConversationRef(conversationID); err != nil {
@@ -613,7 +613,7 @@ func (s *SlackHarness) StoredCount(tb testing.TB, conversationID string) int64 {
 	return n
 }
 
-// AdminStatus returns status as the admin sees it (SR-14.2): Status for
+// AdminStatus returns status as the admin sees it: Status for
 // the caller declaring the run-time admin secret of the harness's
 // secrets file.
 func (s *SlackHarness) AdminStatus(tb testing.TB) availability.Status {
@@ -621,7 +621,7 @@ func (s *SlackHarness) AdminStatus(tb testing.TB) availability.Status {
 	return s.Status(tb, core.DeclareCaller(s.Secrets.AdminSecret.Reveal()))
 }
 
-// Status returns status as caller sees it (SR-14.2, SR-14.3): core's
+// Status returns status as caller sees it: core's
 // status scoping (core.Status, which both status surfaces call) over
 // serve's own availability probes (serve.Runtime.BuildAvailabilityProbes
 // on the harness's store and the instance's deployment), so the
@@ -655,7 +655,7 @@ func (s *SlackHarness) Status(tb testing.TB, caller core.CallerDeclaration) avai
 // product behaviour for a live process; on a test host under full-suite
 // load an in-process store read can miss it, and a missed
 // connector-health read drops the connector block, so a test would fail
-// on host speed rather than on what status says (b.r4f). No test of this
+// on host speed rather than on what status says. No test of this
 // harness exercises a probe timeout; internal/availability's tests pin
 // that behaviour.
 func (s *SlackHarness) statusProbes(d core.Deployment) *availability.Probes {
@@ -832,7 +832,7 @@ func StartSlackServe(tb testing.TB, o SlackServeOptions) (*SlackServe, error) {
 	return &SlackServe{ServeHarness: srv, Fake: fake, FakeToken: fakeToken, Connectors: connectors, tokenKey: o.TokenKey}, nil
 }
 
-// Restart models a serve restart (SR-4.3: a fresh serve authenticates
+// Restart models a serve restart (a fresh serve authenticates
 // at its first cycle): it stops serve and starts a new one over the same
 // state directory, environment and fake, reading the same secrets file as
 // it is now (a rotated token, a changed admin secret kept). The

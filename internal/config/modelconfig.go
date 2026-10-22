@@ -1,6 +1,6 @@
 package config
 
-// model_config.yaml loader (SR-4.2, E15 t3.o7w.zn.3b.fy).
+// model_config.yaml loader.
 //
 // # Role
 //
@@ -29,9 +29,8 @@ package config
 //
 // # Why in internal/config
 //
-// The subtask spec ("internal/config/modelconfig.go — schema, loader, TEI
-// model probe") pins the location. To keep config's clean import posture
-// (config imports only stdlib today), the loader accepts a Prober
+// This package owns the schema, loader and model probe. To keep config
+// independent of backend implementations, the loader accepts a Prober
 // abstraction rather than reaching into internal/embed/tei directly. The
 // caller (cmd/recall/serve.go) wires a TEI client as the Prober.
 
@@ -66,8 +65,8 @@ func ModelConfigPath(stateDir string) string {
 type ModelConfig struct {
 	// EmbeddingModel is the canonical model ID the operator asks TEI to
 	// serve. Compared byte-for-byte against the backend's probed model
-	// ID (fault iii) and against the DB's active model ID (Task 2's
-	// startup routing).
+	// ID (fault iii) and against the DB's active model ID during
+	// startup routing.
 	EmbeddingModel string `yaml:"embedding_model"`
 }
 
@@ -83,7 +82,7 @@ type ModelConfig struct {
 // identity that does not match the request, or a rejected request that
 // names the backend's message). A pure transport failure — DNS refused,
 // connection refused, 5xx, timeout — or no resolved client is
-// INDETERMINATE and must not refuse startup: E14's availability
+// INDETERMINATE and must not refuse startup: the availability
 // aggregator will report the embedder down at runtime. The adapter
 // that wraps a real backend
 // signals that case by returning a Prober error that wraps
@@ -103,7 +102,7 @@ type Prober interface {
 // distinguish "indeterminate" from "reachable but wrong model".
 // Adapters over core.Embedder translate core.BackendUnreachableError
 // into this sentinel; the loader checks errors.Is and defers the
-// model/dim validation to E14's runtime availability surface.
+// model/dim validation to the runtime availability surface.
 var ErrProbeUnreachable = errors.New("modelconfig: probe backend unreachable")
 
 // LoadModelConfigFault classifies each of the four refusal cases. The
@@ -169,7 +168,7 @@ func IsLoadModelConfigFault(err error, kind LoadModelConfigFault) bool {
 }
 
 // LoadModelConfigResult carries the accepted config plus the probed
-// backend identity. Task 2's startup routing consumes ProbedModelID
+// backend identity. Startup routing consumes ProbedModelID
 // against the DB's active model ID, and ProbedDim is retained purely for
 // diagnostics — fault iv has already run by the time this returns.
 //
@@ -179,7 +178,7 @@ func IsLoadModelConfigFault(err error, kind LoadModelConfigFault) bool {
 // accepts the config without running faults iii/iv (backend cannot be
 // interrogated so the identity/dim comparison is indeterminate) and
 // sets ProbeUnreachable=true. Startup wiring surfaces the condition
-// through E14's availability aggregator; callers should NOT treat this
+// through the availability aggregator; callers should NOT treat this
 // as an error.
 type LoadModelConfigResult struct {
 	Config           ModelConfig
@@ -201,7 +200,7 @@ type LoadModelConfigResult struct {
 //
 // The loader NEVER writes upgrade state and NEVER opens the DB. That
 // discipline is the acceptance criterion "no fault case touches the DB
-// or writes upgrade state" (subtask t3.o7w.zn.3b.fy).
+// or writes upgrade state".
 func LoadModelConfig(ctx context.Context, stateDir string, requiredDim int, prober Prober) (*LoadModelConfigResult, error) {
 	if stateDir == "" {
 		return nil, errors.New("modelconfig: state directory is required")
@@ -257,7 +256,7 @@ func LoadModelConfig(ctx context.Context, stateDir string, requiredDim int, prob
 	// Fault iii — backend RESPONDS and cannot serve the configured
 	// model. A pure transport failure (adapter wrapped
 	// ErrProbeUnreachable) is INDETERMINATE, not a fault: accept the
-	// config, mark ProbeUnreachable=true, and let E14's runtime
+	// config, mark ProbeUnreachable=true, and let the runtime
 	// availability aggregator report the embedder-down state at
 	// runtime. A probe error that does not wrap ErrProbeUnreachable
 	// (protocol error, malformed response, backend-rejected input) IS
@@ -292,7 +291,7 @@ func LoadModelConfig(ctx context.Context, stateDir string, requiredDim int, prob
 
 	// Fault iv — dimension mismatch. A dimension-changing model
 	// requires a vec0 table rebuild, currently unsupported (documented as
-	// an operator limitation in the E16 upgrade runbook). This fires
+	// an operator limitation in the upgrade runbook). This fires
 	// BEFORE any upgrade state is written.
 	if probedDim != requiredDim {
 		return nil, &LoadModelConfigError{

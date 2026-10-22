@@ -1,6 +1,6 @@
 package acceptance
 
-// Scope of this file: the E3 twin of queries_lexical_test.go. It
+// Scope of this file: the twin of queries_lexical_test.go. It
 // dynamically enumerates every shipped semantic entry under
 // testkit/testdata/queries/semantic/, runs each through the shared
 // testkit runner against a corpus loaded with the fake embedder and
@@ -10,7 +10,7 @@ package acceptance
 // filter entry, ≥1 expected-empty entry, and ≥1 default-mode (mode
 // omitted, text present) entry so a fixture drop that regressed any
 // of the three flavors would trip here rather than silently deflate
-// the E3 gate.
+// the gate.
 //
 // The suite deliberately uses testkit.EmbedderFake + DrainFull only —
 // the unit tier runs with no TEI process and no GPU. The env-gated
@@ -46,7 +46,7 @@ func loadSemanticHandle(t *testing.T) *testkit.Handle {
 	})
 }
 
-// TestAcceptance_AllSemanticQueriesPass is the E3 release-gate form of
+// TestAcceptance_AllSemanticQueriesPass is the release-gate form of
 // the "semantic entries pass" criterion. It runs every shipped entry
 // under testkit/testdata/queries/semantic/ as a t.Run subtest so a
 // single failure names the exact entry and its file:line origin
@@ -71,7 +71,7 @@ func TestAcceptance_AllSemanticQueriesPass(t *testing.T) {
 	}
 }
 
-// TestAcceptance_SemanticCoverage_PositiveFilter enforces the E3
+// TestAcceptance_SemanticCoverage_PositiveFilter enforces the
 // criterion that at least one shipped semantic entry drives its query
 // with a non-empty filter (proving the pre-filter composes with
 // semantic ranking). Enumerating shipped entries dynamically means a
@@ -86,10 +86,10 @@ func TestAcceptance_SemanticCoverage_PositiveFilter(t *testing.T) {
 			return
 		}
 	}
-	t.Fatalf("no shipped semantic entry carries a positive filter — E3 acceptance requires ≥1")
+	t.Fatalf("no shipped semantic entry carries a positive filter — acceptance requires ≥1")
 }
 
-// TestAcceptance_SemanticCoverage_ExpectedEmpty enforces the E3
+// TestAcceptance_SemanticCoverage_ExpectedEmpty enforces the
 // criterion that at least one shipped semantic entry expects an empty
 // result. The runner treats ordering=empty as a real pass (empty in →
 // empty out), not a vacuous skip; this guard makes the invariant
@@ -103,7 +103,7 @@ func TestAcceptance_SemanticCoverage_ExpectedEmpty(t *testing.T) {
 			return
 		}
 	}
-	t.Fatalf("no shipped semantic entry uses ordering=empty — E3 acceptance requires ≥1")
+	t.Fatalf("no shipped semantic entry uses ordering=empty — acceptance requires ≥1")
 }
 
 // TestAcceptance_SemanticCoverage_DefaultMode enforces the sentinel-
@@ -122,7 +122,7 @@ func TestAcceptance_SemanticCoverage_DefaultMode(t *testing.T) {
 			return
 		}
 	}
-	t.Fatalf("no shipped semantic entry omits mode (Unspecified) — E3 acceptance requires ≥1 to lock the default-mode sentinel-removal")
+	t.Fatalf("no shipped semantic entry omits mode (Unspecified) — acceptance requires ≥1 to lock the default-mode sentinel-removal")
 }
 
 // TestAcceptance_SemanticExpectedEmptyIsRealPass complements the

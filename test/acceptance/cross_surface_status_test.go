@@ -1,7 +1,6 @@
 package acceptance
 
-// Cross-surface status equivalence acceptance (E14 Task 2 subtask
-// t3.o7w.kh.33.dw). Drives one resident `recall serve` subprocess
+// Cross-surface status equivalence acceptance. Drives one resident `recall serve` subprocess
 // per scenario and calls testkit.Status to fan out `recall status
 // --json` and MCP recall_status. Each response is decoded into the
 // shared availability.Status struct and the two must be
@@ -11,8 +10,7 @@ package acceptance
 //
 //   (a) "healthy" — TEI + llama-server (chunker) health seams both
 //       resolve to loopback httptest servers that answer the probes
-//       the availability package hits (/info + /embed for TEI,
-//       /health for llama-server). The query path must report
+//       the availability package hits (info + /embed for TEI, /health for llama-server). The query path must report
 //       operational on every surface.
 //
 //   (b) "embedder down" — the TEI tier is selected with its endpoint
@@ -22,7 +20,7 @@ package acceptance
 //       not_operational with reason ReasonEmbedderDown on every surface,
 //       and the reason string must be BYTE-IDENTICAL across CLI / MCP.
 //
-// Byte identity (SR-14.1, SR-17): with no supervisor state, each
+// Byte identity: with no supervisor state, each
 // scenario's CLI --json, CLI table and MCP text output are byte-identical
 // to commit 237ea59's (testkit.StatusGolden). A third scenario writes a
 // fresh supervisor heartbeat into the healthy setup's state directory:
@@ -32,14 +30,14 @@ package acceptance
 // (selected device, device not_started reasons) cases live in
 // status_supervisor_test.go.
 //
-// Open mode ignores every declaration (SR-14.1): undeclared, a literal
+// Open mode ignores every declaration: undeclared, a literal
 // poster ID and the admin secret (through its named variable, with the
 // secrets file holding it) each give the healthy goldens byte for byte on
 // every surface, so none of the caller-scoped elements appears; so does a
 // store that holds Topic rows (open mode refuses Topics, and its status
 // carries no Topic block or line).
 //
-// Caller-scoped status (SR-14.2, Epic 14), over the testkit status
+// Caller-scoped status, over the testkit status
 // fixture (testkit.StartStatusDeployment: fresh, stale, never
 // successfully snapshotted and empty conversations, its instance
 // disabled so the state is static), one deployment per state: enforced,
@@ -61,7 +59,7 @@ package acceptance
 // conversations each caller state sees across every read path is the
 // visibility matrix's job; the audience rules case by case are core's.
 //
-// Topic block (SR-12, SR-17.3): bot one's one Topic of two values, added
+// Topic block: bot one's one Topic of two values, added
 // through core before each state's files change, shows as the owner block
 // (1 Topic, 2 values, the values' and the key's bytes, both not yet
 // searchable, none awaiting re-embedding) to each accepted bot, bot two's
@@ -72,12 +70,12 @@ package acceptance
 // tier key sets with the Topic block's own key set, equal on both surfaces
 // and as a topics line in the CLI table; no other caller gets either.
 //
-// Durability (SR-14.3): with the fixture's instance enabled, serve's
+// Durability: with the fixture's instance enabled, serve's
 // first cycle writes the conversation state; admin's rows and Topic block
 // are equal on both surfaces while serve runs, and after serve stops the
 // one-shot CLI reports the same.
 //
-// Slack health (SR-14.2, SR-14.3, SR-5.2; Epic 19): a served Slack
+// Slack health: a served Slack
 // instance pointed at the fake (testkit.StartSlackServe), held still in
 // two states while it is read, rate limited (a cycle waiting out a long
 // Retry-After, enforced mode) and auth (a revoked token found by a
@@ -91,7 +89,7 @@ package acceptance
 // the instance. The JSONL-only and open-mode outputs above are unchanged
 // (their goldens and key sets carry none of these fields).
 //
-// Rescan settings (SR-14.3, SR-5.4; Epic 21): in the same two states every
+// Rescan settings: in the same two states every
 // caller above, declared non-admin (the bot member, an unknown ID) and
 // undeclared alike, also sees the instance's trailing-rescan window and
 // period, on CLI --json and MCP (equal through CheckStatusEquivalence)
@@ -103,7 +101,7 @@ package acceptance
 // and no request figure. What the rescan does is the connector's tests'
 // concern.
 //
-// D below the horizon (SR-14.3, SR-5.2's Q32 rule, SR-5.4; Epic 21 AC 2,
+// D below the horizon (the capped-read fallback rule,
 // status half): an instance whose thread_reread_window
 // (testkit.ConnectorsSlackRereadWindow) is below its thread_horizon
 // (fakeslack.Horizon), prepared in process until one rescan period has
@@ -115,7 +113,7 @@ package acceptance
 // --json and MCP: the fallback never blocks anything and relaxes nothing
 // silently. What the re-read finds is the connector's tests' concern.
 //
-// DM-list warning (SR-5.3, SR-14.2, SR-14.3; Epic 20 AC 3): one served
+// DM-list warning: one served
 // deployment of the Slack DM caller roster, whose dm_bots_only leaves
 // out one otherwise-qualifying bot, prepared in process and read after
 // serve's own cycle in three phases: enforced (undeclared, an unknown
@@ -131,15 +129,15 @@ package acceptance
 // connector's and runner's tests' concern.
 //
 // Exhaustive fault coverage (chunker down, DB down, upgrade in
-// progress, etc.) is Task 3's cross-surface runner responsibility —
-// this file only proves the epic's parity criterion with two
+// progress, etc.) is the cross-surface runner responsibility —
+// this file only proves the surface parity criterion with two
 // representative cases. Upgrade-count redaction per caller is in
 // status_upgrade_redaction_test.go.
 //
-// Discipline (per ticket): uses only testkit helpers and constants
+// Discipline (test coverage): uses only testkit helpers and constants
 // plus availability's exported reason surface. The equivalence
 // checker (testkit.CheckStatusEquivalence) lives in the same
-// testkit/statusrunner.go the Task 3 harness ships, so the acceptance
+// testkit/statusrunner.go the harness ships, so the acceptance
 // assertion goes through the same first-diverging-field diagnostic an
 // exhaustive fault sweep would use.
 
@@ -236,13 +234,13 @@ func startStatusHarnessSeeded(t *testing.T, extraEnv []string, seed func(s *stor
 	return harness
 }
 
-// TestStatus_CrossSurfaceEquivalence_Healthy pins the epic parity
+// TestStatus_CrossSurfaceEquivalence_Healthy pins surface parity
 // criterion in the "everything reachable" case: both surfaces
 // return field-identical availability.Status structs, and the query
 // path is operational on every surface. The serve runs in open mode,
 // with no connector instance, so nothing ingests: every surface reports
-// the ingest path not_operational with ReasonNoIngestSource (b.u26,
-// which took the removed legacy tail's slot).
+// the ingest path not_operational with ReasonNoIngestSource (which took the
+// removed legacy tail's slot).
 func TestStatus_CrossSurfaceEquivalence_Healthy(t *testing.T) {
 	t.Parallel()
 	llmSrv := startFakeLlamaServer(t)
@@ -294,10 +292,10 @@ func TestStatus_CrossSurfaceEquivalence_Healthy(t *testing.T) {
 	assertStatusGoldens(t, testkit.StatusScenarioHealthy, captureStatusOutputsUntilProbesAnswer(ctx, t, h, testkit.SurfaceCaller{}), false)
 }
 
-// TestStatus_CrossSurfaceEquivalence_EmbedderDown pins the epic
+// TestStatus_CrossSurfaceEquivalence_EmbedderDown pins surface
 // parity criterion under an injected fault: TEI is unreachable, so
 // the query path is down with ReasonEmbedderDown, and every surface
-// reports the SAME reason string (the SR-8 identity property applied
+// reports the SAME reason string (the identity property applied
 // to cross-surface status rendering).
 func TestStatus_CrossSurfaceEquivalence_EmbedderDown(t *testing.T) {
 	// Force the default TEI tier by explicitly clearing
@@ -498,7 +496,7 @@ func fmtStatusForLog(s availability.Status) string {
 var _ = fmtStatusForLog // suppress unused warning until a debug log needs it
 
 // TestStatus_CrossSurfaceOpenModeIgnoresDeclaration: in open mode the
-// status is not caller-scoped (SR-14.1). Undeclared, a literal poster ID
+// status is not caller-scoped. Undeclared, a literal poster ID
 // and the admin secret (through its named variable, the secrets file
 // holding it) each give the healthy 237ea59 goldens byte for byte on the
 // CLI (--json and table) and over MCP, so the outputs are identical to
@@ -600,7 +598,7 @@ type scopedView struct {
 	lag   bool
 	top   []string
 	// topics is the Topic block the caller must see, nil for none
-	// (SR-12, SR-17.3).
+	//
 	topics *availability.TopicsStatus
 }
 
@@ -617,7 +615,7 @@ func scopedSeedValues() [][]byte {
 // accepted bot's own figures (bot one's Topic, bot two's none). Nil for
 // every other caller.
 func scopedTopics(c scopedCaller, owners bool) *availability.TopicsStatus {
-	// bytes_used is the values' bytes plus the Topic's key (SR-3.5).
+	// bytes_used is the values' bytes plus the Topic's key.
 	total := int64(len(testkit.TopicKeyPlaceholder))
 	for _, v := range scopedSeedValues() {
 		total += int64(len(v))
@@ -1010,7 +1008,7 @@ func assertTopicsTableLine(t *testing.T, ctx context.Context, d *testkit.MatrixD
 	}
 }
 
-// TestStatus_CrossSurfaceConversationRowsDurable pins SR-14.3: the
+// TestStatus_CrossSurfaceConversationRowsDurable pins the
 // conversation rows come from the durable state serve writes. With the
 // status fixture's instance enabled, serve's first cycle re-snapshots the
 // conversations its source declares and excludes the two it does not;
@@ -1339,7 +1337,7 @@ func slackTSTime(ts string) (at time.Time, ok bool) {
 }
 
 // bandHistoryRequests counts the conversations.history requests of reqs
-// that read the part of the horizon older than D (the Q32 band): oldest
+// that read the part of the horizon older than D (the older fallback band): oldest
 // is the start of the horizon and latest at or before the start of D, on
 // the request's clock reading. The per-cycle pass's requests read up to
 // the present, so none of them is counted.
@@ -1404,8 +1402,8 @@ func prepareSlackBandServe(t *testing.T, env []string) (*testkit.SlackServe, tim
 }
 
 // TestStatus_CrossSurfaceSlackHealth reads a served Slack instance's
-// health as every caller (SR-14.2, SR-14.3; Epic 19 AC 4 and 5 at the
-// status surfaces), in three states that hold still while status is read:
+// health as every caller (and 5 at the status surfaces), in three states that
+// hold still while status is read:
 //
 //   - rate limited (enforced mode): a 429 with a long Retry-After holds a
 //     cycle in its wait; every caller sees state rate_limited with the
@@ -1424,8 +1422,8 @@ func prepareSlackBandServe(t *testing.T, env []string) (*testkit.SlackServe, tim
 //     that re-reads the horizon older than D (a premise read from the
 //     fake's request log), then served; after serve's own cycle every
 //     caller sees state ok, the ingest path operational and the configured
-//     D and horizon, distinct, unchanged by the fallback (SR-5.2's Q32
-//     rule; Epic 21 AC 2, status half).
+//     D and horizon, distinct, unchanged by the fallback (the contract’s capped-read fallback
+//     rule).
 //
 // The rate-limited instance leaves rescan_window and rescan_period out
 // of connectors.yaml, so every caller sees the defaults (7 days, 15
@@ -1440,7 +1438,7 @@ func prepareSlackBandServe(t *testing.T, env []string) (*testkit.SlackServe, tim
 //
 // Each case sets its own deadline once it runs: the cases are parallel
 // subtests that wait for a free slot after this function returns, so a
-// deadline set here would run down while they wait (b.w1m).
+// deadline set here would run down while they wait.
 func TestStatus_CrossSurfaceSlackHealth(t *testing.T) {
 	t.Parallel()
 	env := connectorServeEnv(t)
@@ -1763,8 +1761,8 @@ func assertDMListTable(t *testing.T, table []byte, c dmListCaller, warned bool, 
 	}
 }
 
-// TestStatus_CrossSurfaceDMListWarning reads the DM-list warning (SR-5.3,
-// SR-14.2, SR-14.3; Epic 20 AC 3) on one served deployment, the DM caller
+// TestStatus_CrossSurfaceDMListWarning reads the DM-list warning on one
+// served deployment, the DM caller
 // roster's: dm_bots_only names the two partner bots, so the
 // otherwise-qualifying bot fakeslack.UserDMBotOnlyExcluded is left out.
 // The state is prepared in process and served; each phase reads after

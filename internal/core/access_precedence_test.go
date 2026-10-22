@@ -1,7 +1,6 @@
 package core_test
 
-// Scope: the caller gate's precedence (access.go; SR-11.3 steps 1 to 6,
-// SR-11.2, SR-13.1) at the unit level, on deployments resolved from
+// Scope: the caller gate's precedence (access.go; steps 1 to 6) at the unit level, on deployments resolved from
 // real state directories with their admin secret loaded from a
 // test-owned secrets file (Deployment.LoadAdminSecret), run through
 // Deployment.CallerVisibilityStateDir against the directory's database.
@@ -23,7 +22,7 @@ package core_test
 //     core.AccessRefusalCaller). A refusal is exactly its text and kind,
 //     so a wrong secret and an unknown ID give the same value. Step 3
 //     comes after admin and before steps 4 and 5; in disabled mode only
-//     step 1 applies. Then every SR-11.2 resolution sub-cause, one named
+//     step 1 applies. Then every resolution sub-cause, one named
 //     row each, over the JSONL fixture's posters: accepted (proceeds
 //     under a restricted decision) or the one "caller not recognized"
 //     value.
@@ -34,14 +33,14 @@ package core_test
 //     the request's declaration and deployment to the gate: admin
 //     proceeds, a wrong secret is not recognized, and without
 //     visibility.yaml a wrong secret is refused at step 3. Annotate is
-//     admin only (b.hat), so there a wrong secret gets the admin-only
+//     admin only, so there a wrong secret gets the admin-only
 //     refusal in both deployments.
 //   - TestCallerGate_NotRecognizedBeforeAvailability: with the embedder
 //     down and the ingest gate closed, a declaration resolution does not
 //     accept still gets "caller not recognized" from every read entry
 //     point under the gated decision, before the availability gate is
 //     consulted; an accepted bot gets the availability refusal. Annotate
-//     is admin only (b.hat), so no other declaration reaches its caller
+//     is admin only, so no other declaration reaches its caller
 //     gate: its one row is the control, admin passing the admin-only
 //     check and the caller gate to the closed ingest gate's refusal.
 //
@@ -268,8 +267,8 @@ func precedenceStatesP(t *testing.T) map[string]precedenceStateP {
 	return states
 }
 
-// TestCallerGate_PrecedenceTable: SR-11.3 steps 1 to 6 and open and
-// disabled modes, then SR-11.2's resolution, row by row. Rows run in
+// TestCallerGate_PrecedenceTable: steps 1 to 6 and open and
+// disabled modes, then resolution, row by row. Rows run in
 // sequence: each points the process at its own secrets file.
 func TestCallerGate_PrecedenceTable(t *testing.T) {
 	ctx := context.Background()
@@ -403,7 +402,7 @@ func TestCallerGate_PrecedenceTable(t *testing.T) {
 		rows = append(rows, rowP{"open/" + decl.name, stOpenP, present, config.AdminSecretAbsent, decl.declare, proceedsP})
 	}
 
-	// SR-11.2: every resolution sub-cause, over the JSONL fixture's
+	// every resolution sub-cause, over the JSONL fixture's
 	// posters (whose flags the premise below pins from the fixture's
 	// constants), with admin enabled. Grants never accept; disabled
 	// instances still count as configured.
@@ -542,7 +541,7 @@ func TestCallerGate_EveryEntryPointPassesTheDeclaration(t *testing.T) {
 	}
 	entries := []struct {
 		name string
-		// annotate: admin only (b.hat), so any other declaration gets the
+		// annotate: admin only, so any other declaration gets the
 		// admin-only refusal ahead of the gate.
 		annotate bool
 		run      func(d core.Deployment, caller core.CallerDeclaration, tag string) error
@@ -617,14 +616,14 @@ func TestCallerGate_EveryEntryPointPassesTheDeclaration(t *testing.T) {
 }
 
 // TestCallerGate_NotRecognizedBeforeAvailability: the caller gate,
-// resolution included, decides before the availability gates (SR-11.3).
+// resolution included, decides before the availability gates.
 // With the embedder down (the query availability gate refusing) and the
 // ingest gate closed, a declaration resolution does not accept still gets
 // exactly "caller not recognized" from every read entry point, through
 // the gated decision every surface passes, and the availability gate is
 // never consulted; nothing is delivered. An accepted bot, the control,
 // passes the gate and gets the availability refusal, so the gate is
-// really down. Annotate is admin only (b.hat): every other declaration
+// really down. Annotate is admin only: every other declaration
 // gets the admin-only refusal ahead of its caller gate, so none reaches
 // "caller not recognized" there (that refusal ahead of a closed ingest
 // gate is access_test.go's TestAccessGate_RefusalTable). Its one row is
@@ -716,7 +715,7 @@ func TestCallerGate_NotRecognizedBeforeAvailability(t *testing.T) {
 		{"malformed poster ID", testkit.CallerMalformedPosterID},
 	}
 	for _, e := range entries {
-		// Annotate is admin only (b.hat): no other declaration reaches its
+		// Annotate is admin only: no other declaration reaches its
 		// caller gate, so it runs the admin control alone.
 		rows := notRecognized
 		if e.annotate {

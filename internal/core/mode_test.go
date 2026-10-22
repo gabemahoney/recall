@@ -1,30 +1,28 @@
 package core_test
 
-// Tests: E3 revision of the E2 mode pins (t3.o7w.cc.6t.gw). E2
-// deliberately pinned an interim semantic sentinel with a comment
-// flagging E3 revision — this file IS that revision. The four
-// contracts locked here now read:
+// Tests: query-mode resolution, execution and isolation.
+// Contracts pinned here:
 //
 //   1. Browse degeneracy: no-text queries (Text=="" or whitespace-only)
-//      still return byte-identical envelopes to the E1 browse path
+//      still return byte-identical envelopes to the browse path
 //      REGARDLESS of Mode. Any mode value (including semantic/hybrid)
-//      is ignored when there is no payload, per SR-5.1's degenerate
-//      framing.
+//      is ignored when there is no payload, under the degenerate
+//      browse rule.
 //   2. Default-mode resolution: text with Mode=Unspecified now resolves
 //      to semantic AND executes — full result equality with an explicit
-//      Mode=Semantic call (the E2 sentinel branch is deleted).
+//      Mode=Semantic call.
 //   3. Hybrid execution: text + explicit HYBRID executes both retrieval
 //      legs against the shared filtered population and returns fused
-//      envelopes with Mode=hybrid. (E4 revised the E3 sentinel pin.)
+//      envelopes with Mode=hybrid.
 //   4. Whitespace + semantic default → browse semantics with ZERO
 //      fake-embedder invocations (a regression here silently burns an
 //      embed call).
 //   5. Unknown-mode rejection and case-handling pins are unchanged.
-//   6. SR-9 lexical isolation: the lexical query path touches only
-//      SQLite (extends the E1 browse pending_work snapshot approach).
+//   6. Lexical isolation: the lexical query path touches only
+//      SQLite (extends the browse pending_work snapshot approach).
 //
 // Corpus knowledge stays behind testkit constants and Handle lookups —
-// SR-10.1 meta-lint (testkit/lint_test.go) fails the build if a raw
+// meta-lint (testkit/lint_test.go) fails the build if a raw
 // corpus literal creeps in. Helpers use the M suffix to avoid clashing
 // with the Ka (browse) and B (filters) helpers in the same package_test.
 
@@ -51,7 +49,7 @@ func runQueryM(t *testing.T, h *testkit.Handle, req core.QueryRequest, opts ...c
 }
 
 // pendingRowM mirrors one pending_work row for before/after diffing.
-// Fields match browse_test.go's pendingRowKa exactly so an SR-9
+// Fields match browse_test.go's pendingRowKa exactly so a queue-isolation
 // regression reads identically across the two files.
 type pendingRowM struct {
 	ID         int64
@@ -108,7 +106,7 @@ func loadFakeM(t *testing.T) *testkit.Handle {
 // on whitespace text" contract without depending on private state.
 //
 // Wiring seam: the counter is written onto the Handle via
-// Handle.Embedder (see loadFakeM). Post-Task-2, the query path picks
+// Handle.Embedder (see loadFakeM). The query path picks
 // up the Handle's embedder via the same store-level attachment the
 // production CLI uses; a regression that dispatches to the embedder
 // on whitespace text increments the counter and fails the test.
@@ -135,12 +133,10 @@ func (c *countingEmbedderM) Probe(ctx context.Context) (core.ProbeResult, error)
 	return c.inner.Probe(ctx)
 }
 
-// TestMode_NoTextAllModesEquivBrowse pins SR-5.1: a request with no text
-// payload (empty OR whitespace-only) takes the E1 browse path regardless
-// of Mode. Re-verified under the E3 default: mode=semantic and
-// mode=unspecified with no text are now first-class cases in the table
-// (E2 covered them via the sentinel, E3 covers them via real execution
-// short-circuited by the empty-text check).
+// TestMode_NoTextAllModesEquivBrowse pins that a request with no text
+// payload (empty OR whitespace-only) takes the browse path regardless
+// of Mode. The table includes mode=semantic and mode=unspecified
+// with no text, exercising the empty-text check before dispatch.
 func TestMode_NoTextAllModesEquivBrowse(t *testing.T) {
 	h := loadFakeM(t)
 	f, err := core.NewFilter(core.FilterSpec{})
@@ -178,12 +174,12 @@ func TestMode_NoTextAllModesEquivBrowse(t *testing.T) {
 		{"browse/whitespace only", " ", coretype.RetrievalModeBrowse},
 		{"lexical/empty text", "", coretype.RetrievalModeLexical},
 		{"lexical/whitespace only", "\t\n", coretype.RetrievalModeLexical},
-		// E3: semantic + no text still degenerates to browse (byte-
-		// identical to E1) — proves the no-text check fires BEFORE
+		// semantic + no text still degenerates to browse (byte-
+		// identical to browse) — proves the no-text check fires BEFORE
 		// the semantic dispatch.
 		{"semantic/empty text degenerates to browse", "", coretype.RetrievalModeSemantic},
 		{"semantic/whitespace only degenerates to browse", "  \n ", coretype.RetrievalModeSemantic},
-		// Hybrid degenerates too — pinning prevents an E4 refactor from
+		// Hybrid degenerates too — pinning prevents a refactor from
 		// short-circuiting to its sentinel BEFORE the no-text check.
 		{"hybrid/empty text degenerates to browse", "", coretype.RetrievalModeHybrid},
 		{"hybrid/whitespace degenerates to browse", "  ", coretype.RetrievalModeHybrid},
@@ -207,15 +203,15 @@ func TestMode_NoTextAllModesEquivBrowse(t *testing.T) {
 	}
 }
 
-// TestMode_WhitespaceTextZeroEmbedCalls pins the SR-5.1 hot-path
-// invariant that the E3 default flip introduces: whitespace-only text
+// TestMode_WhitespaceTextZeroEmbedCalls pins the hot-path
+// invariant that the default flip introduces: whitespace-only text
 // under the new default (unspecified → semantic) MUST take the browse
 // short-circuit and never invoke the embedder. A regression here
 // silently burns an embed call per whitespace query — expensive at
 // scale, and observably different only via the invocation count.
 //
 // The countingEmbedderM wraps testkit's fake and is attached to the
-// Handle via the Task-2 embedder seam. Whitespace queries in every
+// Handle via the query-time embedder seam. Whitespace queries in every
 // mode must leave Calls == 0.
 func TestMode_WhitespaceTextZeroEmbedCalls(t *testing.T) {
 	h := loadFakeM(t)
@@ -256,11 +252,10 @@ func TestMode_WhitespaceTextZeroEmbedCalls(t *testing.T) {
 	}
 }
 
-// TestMode_TextUnspecifiedEqualsExplicitSemantic pins the SR-5.1 E3
+// TestMode_TextUnspecifiedEqualsExplicitSemantic pins the
 // default: a text query with no --mode resolves to semantic AND
 // executes to a full result envelope equal to what an explicit
-// --mode=semantic returns for the same text. This REPLACES the E2
-// interim sentinel assertion (semantic is now shipped).
+// --mode=semantic returns for the same text.
 //
 // Full result equality (reflect.DeepEqual on the envelope slice)
 // catches any drift on ordering, discriminator, scores, or the
@@ -303,25 +298,23 @@ func TestMode_TextUnspecifiedEqualsExplicitSemantic(t *testing.T) {
 		Filter: f,
 		Text:   text,
 		// Mode intentionally unset (Unspecified) — must resolve to
-		// semantic per SR-5.1 and return a byte-identical result.
+		// semantic and return a byte-identical result.
 	}, embOpt)
 	if err != nil {
 		t.Fatalf("defaulted (unspecified): %v", err)
 	}
 	if !reflect.DeepEqual(explicit, defaulted) {
-		t.Fatalf("SR-5.1 default flip: unspecified+text must equal explicit semantic\n  explicit=%+v\n  defaulted=%+v",
+		t.Fatalf("default flip: unspecified+text must equal explicit semantic\n  explicit=%+v\n  defaulted=%+v",
 			explicit, defaulted)
 	}
 }
 
-// TestMode_HybridExecutes is the E4 retargeting of the E3 sentinel pin
-// (was TestMode_HybridSentinelStillPinnedForE4). Hybrid now ships:
+// TestMode_HybridExecutes checks hybrid execution:
 // text + Mode=hybrid runs both retrieval legs against the shared
 // filtered population, RRF-fuses, and returns envelopes with
 // Mode=hybrid. The full result contract (RRF math, tiebreak, one-leg-
-// empty degeneracy) is pinned by dedicated hybrid tests owned by the
-// test writers — this file only asserts the "sentinel is gone; a real
-// envelope comes back" flip.
+// empty degeneracy) is pinned by dedicated hybrid tests; this file
+// asserts that dispatch returns a real envelope.
 func TestMode_HybridExecutes(t *testing.T) {
 	h := loadFakeM(t)
 	f, err := core.NewFilter(core.FilterSpec{})
@@ -352,7 +345,7 @@ func TestMode_HybridExecutes(t *testing.T) {
 // Case handling is explicit: RetrievalMode string comparison is
 // case-sensitive, so "LEXICAL" / "Lexical" / "BROWSE" are unknown —
 // bindings that accept user input are on the hook for canonicalizing
-// case before handing the value to core. Unchanged from E2.
+// case before handing the value to core.
 func TestMode_UnknownModeRejected(t *testing.T) {
 	h := loadFakeM(t)
 	f, err := core.NewFilter(core.FilterSpec{})
@@ -397,10 +390,10 @@ func TestMode_UnknownModeRejected(t *testing.T) {
 	}
 }
 
-// TestMode_LexicalNeverTouchesPendingWork extends the E1 SR-9 isolation
-// contract to the E2 lexical path. A text+lexical query must leave the
+// TestMode_LexicalNeverTouchesPendingWork extends the isolation
+// contract to the lexical path. A text+lexical query must leave the
 // pending_work queue byte-for-byte identical — no embedding backend
-// call, no queue read (those are semantic's job in E3, and even
+// call, no queue read (those are semantic's job, and even
 // semantic reads embeddings, not pending_work). The snapshot approach
 // mirrors browse_test.go's TestBrowse_QueryNeverTouchesPendingWork so
 // a regression across either mode reads the same way.

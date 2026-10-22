@@ -1,10 +1,10 @@
 package upgrade
 
-// Atomic flip, deferred deletion, startup orphan cleanup
-// (E15 t3.o7w.zn.r4.3p), and cancellation of an upgrade whose config
-// was reverted mid-flight (b.8cm).
+// Atomic flip, deferred deletion, startup orphan cleanup,
+// and cancellation of an upgrade whose config
+// was reverted mid-flight.
 //
-// # D2: one real-table transaction
+// # One real-table transaction
 //
 // The flip updates the singleton active-model row in service_metadata,
 // clears the singleton upgrade_state row and conditionally starts the Topic
@@ -13,14 +13,13 @@ package upgrade
 // exactly when the incoming message model becomes active, without waiting on
 // Topic work, a lease or batch spacing. The nothing-to-flip branch applies
 // the same conditional phase start when clearing upgrade_state. The vec0
-// embeddings table is a virtual table whose write atomicity we do NOT rely on
-// — D2 rules that out. Deletion of the old-model vectors is a SEPARATE step run
-// after the flip commits.
+// embeddings table is a virtual table whose write atomicity we do NOT rely on.
+// Deletion of the old-model vectors is a SEPARATE step run after the flip commits.
 // Design: docs/architecture/model-upgrade.md and docs/architecture/topics.md.
 //
 // A crash between the flip commit and the deletion pass leaves the
 // DB in a safe state: old-model rows sit in vec0 tagged with the
-// superseded model_id; SR-1.4's KNN filter refuses to score them
+// superseded model_id; the KNN filter refuses to score them
 // against the new active model; startup orphan cleanup (on the next
 // process boot) deletes them idempotently.
 //
@@ -99,7 +98,7 @@ func WaitForFlipPauseGate(ctx context.Context) error {
 // afterwards — the "old" model it would delete may be the active one.
 var ErrNothingToFlip = errors.New("upgrade.Flip: recorded active model already equals the upgrade target (nothing to flip)")
 
-// Flip performs the atomic D2 handoff: set active_embedding_model_id
+// Flip performs the atomic handoff: set active_embedding_model_id
 // to newModelID AND clear the upgrade_state singleton, in ONE
 // real-table transaction. In that transaction it also starts the Topic
 // re-embed phase if the Topic state records a message upgrade for newModelID.
@@ -227,9 +226,9 @@ func clearUpgradeStateTx(ctx context.Context, tx *sql.Tx) error {
 // activeModelKey mirrors the private constant in internal/store —
 // duplicated here because the flip transaction writes the row
 // directly (bundled with the upgrade_state clear) rather than through
-// Store.SetActiveModelID, so D2's single-tx atomicity is preserved.
-// The two constants stay lockstep via the E15 acceptance suite
-// (t3.o7w.zn.r4.je pins the flipped row's value) — a rename in the
+// Store.SetActiveModelID, so single-tx atomicity is preserved.
+// The two constants stay lockstep via the acceptance suite
+// (which pins the flipped row's value) — a rename in the
 // store would surface as a scan miss on that test.
 const activeModelKey = "active_embedding_model_id"
 
@@ -245,7 +244,7 @@ type VectorDeleter interface {
 // Compile-time assertion.
 var _ VectorDeleter = (*store.Store)(nil)
 
-// DeleteSupersededVectors is the deferred deletion pass D2 pins as a
+// DeleteSupersededVectors is the deferred deletion pass, run as a
 // separate step from the Flip transaction. It removes every vec0 row
 // tagged with supersededModelID. Idempotent — a repeat call after all
 // rows are gone is a no-op.
@@ -273,7 +272,7 @@ func DeleteSupersededVectors(ctx context.Context, del VectorDeleter, supersededM
 // discipline.
 //
 // The routine is idempotent and safe under concurrent read fanout:
-// SR-1.4's KNN filter already refuses the rows we are about to
+// The KNN filter already refuses the rows we are about to
 // delete, so a status probe running in parallel cannot observe a
 // visible transition.
 //
@@ -339,14 +338,14 @@ var _ UpgradeStateClearer = (*availability.UpgradeStateSQLWriter)(nil)
 // error raised AFTER the upgrade_state clear committed: the
 // cancellation took effect (the upgrade gate is lifted, the active
 // model serves) and only deleting the abandoned target's partial
-// vectors failed. Those rows are unreachable (the SR-1.4 KNN filter
+// vectors failed. Those rows are unreachable (the KNN filter
 // refuses non-active models) and the next normal boot's OrphanCleanup
 // deletes them, so the caller logs such an error and carries on. A
 // CancelPendingUpgrade error that does not wrap it means the
 // cancellation did not take effect.
 var ErrAbandonedVectorsNotDeleted = errors.New("upgrade cancelled, but its partial vectors were not deleted")
 
-// CancelPendingUpgrade abandons an in-flight upgrade (b.8cm). Startup
+// CancelPendingUpgrade abandons an in-flight upgrade. Startup
 // routing calls it when the durable upgrade_state row is set but
 // model_config.yaml names the recorded active model again — the
 // operator reverted the config mid-upgrade. The active model never
@@ -360,7 +359,7 @@ var ErrAbandonedVectorsNotDeleted = errors.New("upgrade cancelled, but its parti
 // It returns the model IDs whose vectors step 2 deleted, so the caller
 // can say in its log line whether the abandoned target's partial
 // vectors were deleted. The caller names the target from the one the
-// upgrade_state row recorded at entry (b.uei); for a legacy row that
+// upgrade_state row recorded at entry; for a legacy row that
 // records none, it falls back to naming it from this list, which is
 // empty when the upgrade had committed no re-embed batch yet.
 //

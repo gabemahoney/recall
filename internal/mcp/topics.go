@@ -1,7 +1,6 @@
 package mcp
 
-// The MCP binding of the Topic operations (SR-14.3, SR-14.4, SR-14.6,
-// SR-7.2 to SR-7.4, SR-13.2, SR-13.3; Resolutions 8, 29, 32, 35 and 38).
+// The MCP binding of the Topic operations.
 // Design: docs/architecture/topics.md.
 //
 // # Raw, unrepaired argument decoding
@@ -24,7 +23,7 @@ package mcp
 // scanner below reads the object's members itself and reports, for each,
 // its decoded name, its JSON kind and, for a string, its exact decoded
 // bytes. A property is supplied whenever it is present, the empty string
-// included (SR-5.1).
+// included.
 //
 // The decoder runs after the Topic schema check has accepted the payload
 // (schemaValidator in Topic mode, below), so a failure here is a
@@ -92,7 +91,7 @@ type TopicUsageFunc func(ctx context.Context, req core.TopicRequest) (core.Topic
 const topicUsageToolName = "recall_topic_usage"
 
 // topicUsageInputSchema is recall_topic_usage's hand-written schema:
-// types only, no required, enum, length or format (SR-14.3). The
+// types only, no required, enum, length or format. The
 // properties are in documented order.
 const topicUsageInputSchema = `{
   "type": "object",
@@ -115,7 +114,7 @@ type TopicAddFunc func(ctx context.Context, req core.TopicAddRequest) (core.Topi
 const topicAddToolName = "recall_topic_add"
 
 // topicAddInputSchema is recall_topic_add's hand-written schema: types
-// only, no required, enum, length or format (SR-14.3). The properties are
+// only, no required, enum, length or format. The properties are
 // in documented order.
 const topicAddInputSchema = `{
   "type": "object",
@@ -235,7 +234,7 @@ const (
 )
 
 // topicGetInputSchema is recall_topic_get's hand-written schema: types
-// only, no required, enum, length or format (SR-14.3). The properties are
+// only, no required, enum, length or format. The properties are
 // in documented order.
 const topicGetInputSchema = `{
   "type": "object",
@@ -274,7 +273,7 @@ type TopicSearchFunc func(ctx context.Context, req core.TopicSearchRequest) (cor
 const topicSearchToolName = "recall_topic_search"
 
 // topicSearchInputSchema is recall_topic_search's hand-written schema:
-// types only, no required, enum, length or format (SR-14.3). The properties
+// types only, no required, enum, length or format. The properties
 // are in documented order.
 const topicSearchInputSchema = `{
   "type": "object",
@@ -334,14 +333,14 @@ func (p topicProperty) accepts(got topicKind) bool {
 }
 
 // topicUsageProperties are recall_topic_usage's properties in documented
-// order (SR-5.1). mustResolveTopicSchema checks them against the schema.
+// order. mustResolveTopicSchema checks them against the schema.
 var topicUsageProperties = []topicProperty{
 	{name: "owner", kind: topicKindString},
 	{name: "intent", kind: topicKindString},
 }
 
 // topicAddProperties are recall_topic_add's properties in documented
-// order (SR-5.1).
+// order.
 var topicAddProperties = []topicProperty{
 	{name: "key", kind: topicKindString},
 	{name: "values", kind: topicKindArray, elem: topicKindString},
@@ -349,8 +348,7 @@ var topicAddProperties = []topicProperty{
 	{name: "intent", kind: topicKindString},
 }
 
-// topicAliasProperties are the alias tools' properties in documented order
-// (SR-5.1).
+// topicAliasProperties are the alias tools' properties in documented order.
 var topicAliasProperties = []topicProperty{
 	{name: "key", kind: topicKindString},
 	{name: "aliases", kind: topicKindArray, elem: topicKindString},
@@ -367,7 +365,7 @@ var topicMergeProperties = []topicProperty{
 }
 
 // topicDeleteProperties are recall_topic_delete's properties in documented
-// order (SR-5.1).
+// order.
 var topicDeleteProperties = []topicProperty{
 	{name: "key", kind: topicKindString},
 	{name: "owner", kind: topicKindString},

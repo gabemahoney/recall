@@ -16,7 +16,7 @@ func clearQueryLogEnv(t *testing.T) {
 }
 
 // TestResolveQueryLogging table-drives the QueryLogEnvVar resolution
-// contract (SR-4): default-enabled when unset/empty, explicit on/off,
+// contract: default-enabled when unset/empty, explicit on/off,
 // case-folding, whitespace-trimming, and the hard-fail on a bogus value.
 // The seven near-identical per-case funcs this replaced each set the env
 // and asserted one bool/err — exactly the shape the test-writing guide's

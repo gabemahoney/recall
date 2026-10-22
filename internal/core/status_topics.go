@@ -1,6 +1,6 @@
 package core
 
-// The Topic block of status (SR-12; availability.Status.Topics). Design:
+// The Topic block of status (availability.Status.Topics). Design:
 // docs/architecture/topics.md.
 //
 // # Scope
@@ -19,14 +19,14 @@ package core
 //     that progress or any cross-owner figure;
 //   - open mode, a refused or undeclared caller, and a classification that
 //     cannot complete: no block, so open-mode status stays byte-identical
-//     (SR-14.1) and a refused caller learns nothing it was not told.
+//     and a refused caller learns nothing it was not told.
 //
 // Status never reads topics.yaml: the block holds counts from the store
 // alone, no key, alias, value or limit.
 //
 // # The bounded read
 //
-// Status always answers (SR-14.1), so the classification and the read run
+// Status always answers, so the classification and the read run
 // together as one probe under the per-probe deadline
 // (availability.DefaultProbeTimeout), in a goroutine that recovers a panic.
 // A read that fails, outlives the deadline (the caller's cancellation

@@ -1,8 +1,7 @@
 package acceptance
 
 // Behavior tests for the recall_query MCP tool exposed by
-// `recall serve` (SR-7.1, E10 Task 2 subtask an —
-// t3.o7w.w7.kw.an.md). Drives the real subprocess over the MCP
+// `recall serve`. Drives the real subprocess over the MCP
 // Streamable HTTP transport via the modelcontextprotocol/go-sdk
 // client, exercising the same code path an on-box agent would.
 //
@@ -19,21 +18,21 @@ package acceptance
 //      message. The subprocess must remain live across all three
 //      calls, proving the handlers do not panic:
 //        * unknown --mode value (enum enforced at the MCP boundary,
-//          b.sa4, then reshaped to the shared CLI wording "not a
+//          then reshaped to the shared CLI wording "not a
 //          valid retrieval mode" — no longer a deep core reshape)
 //        * k > core.MaxK
-//        * cursor + text conflict (SR-5.4 exclusivity)
+//        * cursor + text conflict (exclusivity)
 //
 //   3. Cursor round-trip — the target scope has more than k=4
 //      corpus items; a browse at k=4 emits a page-1 envelope with
 //      has_more=true + cursor set, and a page-2 envelope keyed on
 //      that cursor with has_more=false and cursor ABSENT (pointer
 //      omitempty). The two pages carry disjoint item-ID sets whose
-//      union covers every item in the scope — the SR-5.4 no-
+//      union covers every item in the scope — the no-
 //      double-delivery / no-omission invariant.
 //
 // The Streamable HTTP client dial + initialize handshake lives in
-// mcp_helpers_test.go so the annotate suite (t3.o7w.w7.kw.y1) can
+// mcp_helpers_test.go so the annotate suite can
 // reuse it.
 
 import (
@@ -104,12 +103,12 @@ func TestMCPQuery_InvalidArgumentsReturnIsError(t *testing.T) {
 	}{
 		{
 			// Mode enum violations are now enforced at the MCP schema
-			// boundary (additionalProperties/enum enforcement, b.sa4), before
+			// boundary (additionalProperties/enum enforcement), before
 			// QueryFunc — not deep in the core. At the boundary the violation
 			// is reshaped to the shared CLI-parity wording, so the tool error
 			// reads "not a valid retrieval mode" (identical to the CLI's
 			// message for the same mistake). That wording round-tripped: it
-			// was the ORIGINAL pre-b.sa4 expectation here, restored now that
+			// was the ORIGINAL pre-expectation here, restored now that
 			// the reshape hook restates the boundary rejection in CLI terms.
 			name:    "unknown-mode",
 			args:    map[string]any{"mode": "not-a-mode", "text": "x"},
@@ -244,7 +243,7 @@ func TestMCPQuery_CursorRoundTrip(t *testing.T) {
 	if len(page2.Results) == 0 {
 		t.Fatalf("page 2: empty Results; expected the remaining scope items")
 	}
-	// SR-5.4 pin: the final-page JSON must omit the cursor key
+	// the contract pin: the final-page JSON must omit the cursor key
 	// entirely (omitempty on the NextCursor *string). A codec
 	// regression that emits "cursor":null would silently break
 	// downstream agents that gate on key presence.
@@ -268,7 +267,7 @@ func TestMCPQuery_CursorRoundTrip(t *testing.T) {
 		}
 		id := env.Constituents[0].ItemID
 		if _, dup := seen[id]; dup {
-			t.Errorf("page 2 results[%d]: item_id %d also appeared on page 1 (SR-5.4 no double delivery)",
+			t.Errorf("page 2 results[%d]: item_id %d also appeared on page 1 (no double delivery)",
 				i, id)
 		}
 		seen[id] = 2
@@ -297,7 +296,7 @@ func TestMCPQuery_CursorRoundTrip(t *testing.T) {
 	// exactly what this test does.
 }
 
-// intentRequiredSubstr is the SR-5.2 fresh-query intent-required refusal
+// intentRequiredSubstr is the fresh-query intent-required refusal
 // substring the handler emits BEFORE QueryFunc when a cursorless
 // recall_query arrives with an absent, empty, or whitespace-only intent.
 // Pinned as a substring (not full-string equality) so a future suffix
@@ -306,7 +305,7 @@ func TestMCPQuery_CursorRoundTrip(t *testing.T) {
 // stays asserted.
 const intentRequiredSubstr = "intent is required on fresh queries"
 
-// cursorExclusiveSubstr is the SR-5.4 cursor-exclusivity refusal prefix;
+// cursorExclusiveSubstr is the cursor-exclusivity refusal prefix;
 // the offender list follows. intentOffenderToken is the token intent
 // contributes to that list when supplied alongside a cursor.
 const (
@@ -315,7 +314,7 @@ const (
 )
 
 // TestMCPQuery_FreshIntentRequired_RejectsWithoutInvokingQuery pins the
-// SR-5.2 breaking change on the MCP surface: a FRESH (cursorless)
+// The intent-required contract on the MCP surface: a FRESH (cursorless)
 // recall_query whose intent is absent, empty, or whitespace-only is
 // refused with IsError=true and a message naming intent — and the refusal
 // happens BEFORE QueryFunc, so no query runs and no query_log row is
@@ -372,7 +371,7 @@ func TestMCPQuery_FreshIntentRequired_RejectsWithoutInvokingQuery(t *testing.T) 
 	// carries no row. Reading the whole table (this is a fresh state dir
 	// dedicated to this test) and finding it empty proves the refusals
 	// fired ahead of the query closure — the closure is the sole writer of
-	// a fresh row (SR-3.1).
+	// a fresh row.
 	rows, err := testkit.ReadQueryLogStateDir(ctx, mt.StateDir)
 	if err != nil {
 		t.Fatalf("ReadQueryLogStateDir: %v", err)
@@ -395,7 +394,7 @@ func TestMCPQuery_FreshIntentRequired_RejectsWithoutInvokingQuery(t *testing.T) 
 }
 
 // TestMCPQuery_IntentAlongsideCursor_RejectedAsExclusivityOffender pins
-// that supplying intent alongside a cursor joins the SR-5.4
+// that supplying intent alongside a cursor joins the
 // cursor-exclusivity offender list (intent is a fresh-query parameter,
 // forbidden on a continuation). The refusal is the exclusivity shape and
 // the offender list names intent. Uses callRecallQueryRaw so the harness
@@ -421,17 +420,17 @@ func TestMCPQuery_IntentAlongsideCursor_RejectedAsExclusivityOffender(t *testing
 	}
 }
 
-// TestMCPQuery_FreshIntent_RoundTripsToQueryLogTrimmed pins the SR-5.2
+// TestMCPQuery_FreshIntent_RoundTripsToQueryLogTrimmed pins the
 // happy path on the MCP surface: a fresh recall_query carrying an
 // explicit, whitespace-PADDED intent succeeds, and the EXACT trimmed
 // intent lands in query_log.intent — located by the request_id the page
 // echoed and read back through the typed testkit reader against the
 // harness state dir. Whitespace padding proves the core trims before
-// persisting (SR-5.1).
+// persisting.
 //
 // The intent string is authored inline (not a corpus/testkit literal) —
 // it is a fresh diagnostic question, disjoint from the corpus, so it is
-// not subject to the SR-10.1 corpus-literal deny-set and (unlike
+// not subject to the corpus-literal deny-set and (unlike
 // testkit.DefaultMCPIntent) is not a testkit-authored constant. Choosing
 // a value distinct from DefaultMCPIntent also proves the caller's
 // explicit intent wins over the harness default.
@@ -453,7 +452,7 @@ func TestMCPQuery_FreshIntent_RoundTripsToQueryLogTrimmed(t *testing.T) {
 	})
 	page := decodePage(t, res)
 	if page.RequestID == nil {
-		t.Fatalf("fresh query response carries no request_id; a fresh query mints one (SR-2.1)")
+		t.Fatalf("fresh query response carries no request_id; a fresh query mints one")
 	}
 	requestID := *page.RequestID
 
@@ -465,7 +464,7 @@ func TestMCPQuery_FreshIntent_RoundTripsToQueryLogTrimmed(t *testing.T) {
 		t.Fatalf("no query_log row carries the echoed request_id %q", requestID)
 	}
 	if !row.Intent.Valid {
-		t.Fatalf("row intent = NULL; want the trimmed intent %q persisted (SR-5.1)", intentTrimmed)
+		t.Fatalf("row intent = NULL; want the trimmed intent %q persisted", intentTrimmed)
 	}
 	if row.Intent.String != intentTrimmed {
 		t.Errorf("row intent = %q; want padded intent stored TRIMMED as %q", row.Intent.String, intentTrimmed)
