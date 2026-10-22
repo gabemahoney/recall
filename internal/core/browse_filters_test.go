@@ -2,13 +2,13 @@ package core_test
 
 // Tests: browse per-dimension filter narrowing, AND composition,
 // metadata∪annotation union, boundary semantics, and the two
-// empty-result contracts (t3.o7w.ad.pz.ka, half 2).
+// empty-result contracts.
 //
-// SR-1.6: metadata-attached and annotation-attached pairs match
+// Metadata-attached and annotation-attached pairs match
 // through ONE evaluation path (core.matchesPair). Annotation values
 // are seeded via raw SQL through h.Store.DB() because the annotate
-// write API lands in E9 — the ticket sanctions this read-adjacent use
-// of the store layer.
+// write path is exercised separately; this read-adjacent check uses
+// the store layer.
 //
 // Boundary semantics pinned here (verified from internal/store/items.go):
 //   - After  → SQL `timestamp >= after`  (INCLUSIVE lower bound)
@@ -86,8 +86,8 @@ func containsIDKa(ids []int64, want int64) bool {
 }
 
 // insertAnnotationKa attaches an annotation to itemID via raw SQL.
-// The annotate write path is E9 — sanctioned direct-store use per the
-// ticket for cross-dimension union proof.
+// The annotate write path is tested separately; direct-store seeding
+// here proves the cross-dimension union.
 func insertAnnotationKa(t *testing.T, h *testkit.Handle, itemID int64, key, value string) {
 	t.Helper()
 	_, err := h.Store.DB().ExecContext(context.Background(),
@@ -284,7 +284,7 @@ func TestBrowseFilters_MetadataPairNarrows(t *testing.T) {
 }
 
 // TestBrowseFilters_MetadataAnnotationUnionSharesEvaluationPath is the
-// SR-1.6 proof: seed an annotation carrying (K,V) on an item that has
+// proof: seed an annotation carrying (K,V) on an item that has
 // NO metadata (so its match must come through the annotation branch),
 // and confirm one filter finds BOTH the metadata-bearing item and the
 // annotation-bearing item in a single query.
@@ -357,7 +357,7 @@ func TestBrowseFilters_ANDCompositionAcrossDimensions(t *testing.T) {
 	}
 }
 
-// TestBrowseFilters_NoMatchReturnsEmptyNilError pins the Epic-verbatim
+// TestBrowseFilters_NoMatchReturnsEmptyNilError pins the specified
 // "empty match → empty list, not error" contract for a first-class
 // dimension.
 func TestBrowseFilters_NoMatchReturnsEmptyNilError(t *testing.T) {
@@ -380,7 +380,7 @@ func TestBrowseFilters_NoMatchReturnsEmptyNilError(t *testing.T) {
 
 // TestBrowseFilters_UnknownPairKeyReturnsEmptyNilError pins the same
 // contract for the pair-predicate side: "filter on a property no item
-// carries → empty list, not error" (SR-5.1 acceptance).
+// carries → empty list, not error" (acceptance).
 func TestBrowseFilters_UnknownPairKeyReturnsEmptyNilError(t *testing.T) {
 	h := testkit.Load(t)
 	f, err := core.NewFilter(core.FilterSpec{

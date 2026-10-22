@@ -1,6 +1,6 @@
 package store
 
-// Store bootstrap tests (ticket t3.o7w.ad.14.a6).
+// Store bootstrap tests.
 //
 // Scope: the ~guarantees~ of store.Open — WAL journal mode, sqlite-vec
 // loaded, FTS5 loaded, busy_timeout applied, WAL readers not blocked by
@@ -9,10 +9,6 @@ package store
 //
 // Not here: Open contending with other connections and processes
 // opening the same database (contention_test.go).
-//
-// All helpers here are file-local and suffixed with `A6` to avoid
-// colliding with the parallel test-writer-b's fixtures in the same
-// package.
 
 import (
 	"context"
@@ -25,11 +21,8 @@ import (
 	"time"
 )
 
-// openBootstrapStoreA6 opens a fresh store rooted at t.TempDir(). Named
-// with an `A6` suffix so it can coexist with helpers in schema_test.go
-// / annotations_test.go / queue_test.go / fts_test.go authored in
-// parallel.
-func openBootstrapStoreA6(t *testing.T) *Store {
+// openBootstrapStore opens a fresh store rooted at t.TempDir().
+func openBootstrapStore(t *testing.T) *Store {
 	t.Helper()
 	dir := t.TempDir()
 	s, err := Open(dir)
@@ -44,10 +37,10 @@ func openBootstrapStoreA6(t *testing.T) *Store {
 	return s
 }
 
-// pinnedConnA6 acquires a single database connection so PRAGMA reads
+// pinnedBootstrapConn acquires a single database connection so PRAGMA reads
 // return that connection's per-connection state rather than some random
 // pooled one.
-func pinnedConnA6(t *testing.T, db *sql.DB) *sql.Conn {
+func pinnedBootstrapConn(t *testing.T, db *sql.DB) *sql.Conn {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -63,13 +56,13 @@ func pinnedConnA6(t *testing.T, db *sql.DB) *sql.Conn {
 // PRAGMA / extension assertions
 // -----------------------------------------------------------------------------
 
-// TestOpen_JournalModeIsWAL locks down SR-1.1's WAL requirement. A build
+// TestOpen_JournalModeIsWAL locks down the WAL requirement. A build
 // that silently falls back to `delete` (e.g. because the file lives on
 // a filesystem that rejects mmap) must fail this assertion loudly rather
 // than only when concurrency bites in production.
 func TestOpen_JournalModeIsWAL(t *testing.T) {
-	s := openBootstrapStoreA6(t)
-	c := pinnedConnA6(t, s.DB())
+	s := openBootstrapStore(t)
+	c := pinnedBootstrapConn(t, s.DB())
 
 	var mode string
 	if err := c.QueryRowContext(context.Background(), "PRAGMA journal_mode").Scan(&mode); err != nil {
@@ -85,10 +78,10 @@ func TestOpen_JournalModeIsWAL(t *testing.T) {
 // (actually create + drop a vec0 vtab); a build without sqlite-vec
 // would fail with "no such module: vec0".
 func TestOpen_VecExtensionLoaded(t *testing.T) {
-	s := openBootstrapStoreA6(t)
+	s := openBootstrapStore(t)
 	ctx := context.Background()
 
-	const table = "_a6_vec_probe"
+	const table = "_bootstrap_vec_probe"
 	if _, err := s.DB().ExecContext(ctx,
 		"CREATE VIRTUAL TABLE "+table+" USING vec0(embedding float[4])"); err != nil {
 		if strings.Contains(err.Error(), "no such module") {
@@ -104,10 +97,10 @@ func TestOpen_VecExtensionLoaded(t *testing.T) {
 // TestOpen_FTS5Loaded proves FTS5 is compiled into the SQLite build.
 // Same shape as the vec0 probe: create + drop, no residue.
 func TestOpen_FTS5Loaded(t *testing.T) {
-	s := openBootstrapStoreA6(t)
+	s := openBootstrapStore(t)
 	ctx := context.Background()
 
-	const table = "_a6_fts_probe"
+	const table = "_bootstrap_fts_probe"
 	if _, err := s.DB().ExecContext(ctx,
 		"CREATE VIRTUAL TABLE "+table+" USING fts5(body)"); err != nil {
 		if strings.Contains(err.Error(), "no such module") {
@@ -123,8 +116,8 @@ func TestOpen_FTS5Loaded(t *testing.T) {
 // TestOpen_BusyTimeoutApplied confirms every pooled connection reports
 // the configured busy_timeout. PRAGMA busy_timeout returns milliseconds.
 func TestOpen_BusyTimeoutApplied(t *testing.T) {
-	s := openBootstrapStoreA6(t)
-	c := pinnedConnA6(t, s.DB())
+	s := openBootstrapStore(t)
+	c := pinnedBootstrapConn(t, s.DB())
 
 	var ms int64
 	if err := c.QueryRowContext(context.Background(), "PRAGMA busy_timeout").Scan(&ms); err != nil {
@@ -147,7 +140,7 @@ func TestOpen_BusyTimeoutApplied(t *testing.T) {
 // SELECT from a separate goroutine and assert it returns quickly with
 // the pre-write snapshot value.
 func TestOpen_ReaderNotBlockedByConcurrentWriter(t *testing.T) {
-	s := openBootstrapStoreA6(t)
+	s := openBootstrapStore(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
@@ -156,7 +149,7 @@ func TestOpen_ReaderNotBlockedByConcurrentWriter(t *testing.T) {
 	// this test only exercises Open/bootstrap concerns.
 	if _, err := s.DB().ExecContext(ctx, `
 		INSERT INTO items (source, external_id, timestamp, text)
-		VALUES ('a6-reader', 'seed', 1, 'seed')`); err != nil {
+		VALUES ('bootstrap-reader', 'seed', 1, 'seed')`); err != nil {
 		t.Fatalf("seed insert: %v", err)
 	}
 
@@ -173,7 +166,7 @@ func TestOpen_ReaderNotBlockedByConcurrentWriter(t *testing.T) {
 		}
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO items (source, external_id, timestamp, text)
-			VALUES ('a6-reader', 'held', 2, 'held')`); err != nil {
+			VALUES ('bootstrap-reader', 'held', 2, 'held')`); err != nil {
 			_ = tx.Rollback()
 			writerDone <- err
 			return
@@ -200,7 +193,7 @@ func TestOpen_ReaderNotBlockedByConcurrentWriter(t *testing.T) {
 	go func() {
 		var n int
 		err := s.DB().QueryRowContext(readCtx,
-			"SELECT COUNT(*) FROM items WHERE source = 'a6-reader'").Scan(&n)
+			"SELECT COUNT(*) FROM items WHERE source = 'bootstrap-reader'").Scan(&n)
 		readerDone <- struct {
 			count int
 			err   error
@@ -239,7 +232,7 @@ func TestOpen_ReaderNotBlockedByConcurrentWriter(t *testing.T) {
 // busy_timeout is doing its job. Without busy_timeout, writerB would
 // fail immediately with SQLITE_BUSY the moment writerA held the lock.
 func TestOpen_ConcurrentWritersSerialize(t *testing.T) {
-	s := openBootstrapStoreA6(t)
+	s := openBootstrapStore(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
@@ -254,7 +247,7 @@ func TestOpen_ConcurrentWritersSerialize(t *testing.T) {
 		}
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO items (source, external_id, timestamp, text)
-			VALUES ('a6-writer', 'A', 1, 'writerA')`); err != nil {
+			VALUES ('bootstrap-writer', 'A', 1, 'writerA')`); err != nil {
 			_ = tx.Rollback()
 			doneA <- err
 			return
@@ -279,7 +272,7 @@ func TestOpen_ConcurrentWritersSerialize(t *testing.T) {
 		}
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO items (source, external_id, timestamp, text)
-			VALUES ('a6-writer', 'B', 2, 'writerB')`); err != nil {
+			VALUES ('bootstrap-writer', 'B', 2, 'writerB')`); err != nil {
 			_ = tx.Rollback()
 			doneB <- err
 			return
@@ -329,7 +322,7 @@ func TestOpen_ConcurrentWritersSerialize(t *testing.T) {
 	// Both rows must have landed.
 	var n int
 	if err := s.DB().QueryRowContext(ctx,
-		"SELECT COUNT(*) FROM items WHERE source = 'a6-writer'").Scan(&n); err != nil {
+		"SELECT COUNT(*) FROM items WHERE source = 'bootstrap-writer'").Scan(&n); err != nil {
 		t.Fatalf("count writers: %v", err)
 	}
 	if n != 2 {
@@ -357,7 +350,7 @@ func TestOpen_ReopenPreservesDataAndPragmas(t *testing.T) {
 	ctx := context.Background()
 	if _, err := s1.DB().ExecContext(ctx, `
 		INSERT INTO items (source, external_id, timestamp, text)
-		VALUES ('a6-reopen', 'row1', 42, 'hello reopen')`); err != nil {
+		VALUES ('bootstrap-reopen', 'row1', 42, 'hello reopen')`); err != nil {
 		_ = s1.Close()
 		t.Fatalf("insert before close: %v", err)
 	}
@@ -378,7 +371,7 @@ func TestOpen_ReopenPreservesDataAndPragmas(t *testing.T) {
 	// Data survived.
 	var text string
 	if err := s2.DB().QueryRowContext(ctx,
-		"SELECT text FROM items WHERE source = 'a6-reopen' AND external_id = 'row1'").
+		"SELECT text FROM items WHERE source = 'bootstrap-reopen' AND external_id = 'row1'").
 		Scan(&text); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			t.Fatal("row inserted before Close disappeared after reopen")
@@ -390,7 +383,7 @@ func TestOpen_ReopenPreservesDataAndPragmas(t *testing.T) {
 	}
 
 	// Pragmas re-applied on the reopened pool.
-	c := pinnedConnA6(t, s2.DB())
+	c := pinnedBootstrapConn(t, s2.DB())
 
 	var mode string
 	if err := c.QueryRowContext(ctx, "PRAGMA journal_mode").Scan(&mode); err != nil {

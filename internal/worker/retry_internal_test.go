@@ -1,4 +1,4 @@
-// Internal tests of the bounds the ChunkWorker keeps (b.pg9), which no
+// Internal tests of the bounds the ChunkWorker keeps, which no
 // test through the worker reaches in reasonable time or at all:
 //
 //   - boundaryBatchLen, how many of a job's unresolved boundaries one

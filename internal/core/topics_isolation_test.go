@@ -1,7 +1,6 @@
 package core_test
 
-// Scope: the in-process isolation script (SR-17.6's isolation rule, II-7,
-// SR-2.3; the script starts with add and usage). Bot A runs the shared core
+// Scope: the in-process isolation script (starting with add and usage). Bot A runs the shared core
 // script (testkit.TopicIsolationBotACoreScript: bot A's script, then remove and
 // delete steps over keys and values bot B holds too) in two fresh deployments, as itself: one
 // where bot B's data (testkit.TopicIsolationBotBScript) was written first,
@@ -20,7 +19,7 @@ package core_test
 // every page, cursor bytes included, is in the transcript, so a cursor that
 // differs once bot B's data is there fails the comparison.
 //
-// Bot A's status owner block (SR-12) is in the transcript after every add step,
+// Bot A's status owner block is in the transcript after every add step,
 // so the runs compare it at each write; the last step reads it again and it
 // must be the script's.
 //
@@ -664,7 +663,7 @@ func TestTopicsIsolation_EmbeddingResponsesIgnoreOtherOwners(t *testing.T) {
 	}
 }
 
-// II-7: actual alias and merge commits leave an awaiting owner block that
+// actual alias and merge commits leave an awaiting owner block that
 // stays byte-identical with an identically keyed second owner's data.
 func TestTopicsIsolation_AwaitingKeyChangesIgnoreOtherOwners(t *testing.T) {
 	run := func(withOther bool) string {

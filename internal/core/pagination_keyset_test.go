@@ -1,6 +1,6 @@
 package core
 
-// Keyset-resume determinism tests (ticket t3.o7w.4z.p1.k5).
+// Keyset-resume determinism tests.
 //
 // The stateless no-overlap / no-omission guarantee rests on three
 // invariants that live purely inside the ordering + resume math:
@@ -17,7 +17,7 @@ package core
 //
 // This file drives those invariants over SYNTHETIC envelope lists built
 // inline; every ItemID is an arbitrary int64 unrelated to any corpus row
-// (SR-10.1: pure-math tables are outside the ban — see fusion_test.go
+// (pure-math tables are outside the ban — see fusion_test.go
 // header for the precedent). In-package so the tests reference the
 // unexported dropAtOrBefore / positionFrom / atOrBefore directly.
 //
@@ -89,7 +89,7 @@ func buildBrowse(items []browseItem) []coretype.Envelope {
 //   - Lexical / Semantic: ID DESC on ties (matches
 //     internal/store/lexical.go's `ORDER BY score DESC, items.id DESC`
 //     and internal/store/semantic.go's KNN post-sort).
-//   - Hybrid: ID ASC on ties (E4 pin, internal/core/fusion.go).
+//   - Hybrid: ID ASC on ties (pin, internal/core/fusion.go).
 //
 // The keyset compare (atOrBefore) is documented to match these exact
 // directions, so tests validating dropAtOrBefore MUST feed it a slice
@@ -275,7 +275,7 @@ func TestKeyset_BrowseFullWalk(t *testing.T) {
 // yield byte-identical sorted lists AND byte-identical page walks.
 //
 // This is the "insertion-order independence under equal scores"
-// invariant from the ticket: an equal-score tie is broken by the ID
+// ordering invariant: an equal-score tie is broken by the ID
 // direction ALONE — never by which envelope entered the input slice
 // first.
 func TestKeyset_InsertionOrderIndependence_Ranked(t *testing.T) {

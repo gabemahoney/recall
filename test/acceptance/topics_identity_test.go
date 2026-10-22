@@ -1,7 +1,6 @@
 package acceptance
 
-// The Topic caller-identity matrix over the real binaries (Topics SRD
-// SR-1.1, SR-17.3, SR-5.9; Epic 5b): `recall topic usage` as a one-shot
+// The Topic caller-identity matrix over the real binaries: `recall topic usage` as a one-shot
 // CLI child and recall_topic_usage over a real `recall serve`, one
 // deployment state at a time, every row compared with
 // testkit.CheckTopicEquivalence and then with the roster's expectation
@@ -29,7 +28,7 @@ package acceptance
 //     declared, an unknown poster, a wrong secret, open mode and a config
 //     error leave byte-identical outcomes on each surface, echoing no
 //     declaration and no owner.
-//   - TestTopicIdentity_OutcomeIgnoresVisibilityConfig (SR-1.2, II-3):
+//   - TestTopicIdentity_OutcomeIgnoresVisibilityConfig:
 //     with human_callers fixed, grants, denies, membership_max_age and
 //     enforce change no caller's outcome, for usage and for search.
 //   - TestTopicIdentity_AdminSecretAsOwnerAndRotation: the admin secret
@@ -41,13 +40,13 @@ package acceptance
 // The reads join each entry's row: a refused entry gets the same refusal
 // from get, list, owners and search as from usage, an accepted bot gets
 // "admin caller required" from owners and from `owner` on any of the four,
-// and admin gets the missing-owner refusal from search (II-1, II-2).
+// and admin gets the missing-owner refusal from search.
 // TestTopicIdentity_SearchBotsDoNotShareTopics is II-5.
 // The admin-side reads are topics_admin_test.go's.
 //
 // The alias add and alias remove join the add roster's rows the way remove and
-// delete do (checkTopicAliasRosterEntry, II-1, II-2; both operations in
-// TestTopicIdentity_AddIgnoresVisibilityConfig, II-3), and
+// delete do (checkTopicAliasRosterEntry, both operations in
+// TestTopicIdentity_AddIgnoresVisibilityConfig), and
 // TestTopicIdentity_AliasOfAnotherBotsKeyFindsNothing is II-5 for them.
 //
 // Seeded figures are written into the served state directory through
@@ -284,8 +283,7 @@ func checkTopicRosterEntry(t *testing.T, tg topicTarget, e testkit.CallerRosterE
 		}
 		// Search is the same: the owner is wanted before the text is looked
 		// at, a malformed one is refused, and a well-formed one is searched
-		// (II-2, AD-4; the seeded owners hold no index here, so a search that
-		// finds Topics is TestTopicIdentity_SearchRoster's).
+		// (the seeded owners hold no index here, so a search that finds Topics is TestTopicIdentity_SearchRoster's).
 		for _, req := range topicIdentityFirsts(testkit.TopicOpSearch) {
 			tg.refusal(t, ctx, req, c, core.TopicTextOwnerRequired)
 		}
@@ -747,7 +745,7 @@ func TestTopicIdentity_AdminSecretAsOwnerAndRotation(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------
-// Add rows (Topics SRD SR-1.1, II-1 to II-7, AD-4; Epic 6b)
+// Add rows
 // ---------------------------------------------------------------------
 //
 // An add changes state, so the second surface of one request would find the
@@ -761,18 +759,17 @@ func TestTopicIdentity_AdminSecretAsOwnerAndRotation(t *testing.T) {
 //
 //   - TestTopicIdentity_AddRoster and TestTopicIdentity_AddRosterOtherStates:
 //     the full enforced roster and representative caller classes in the other
-//     served SR-1.1 states, on both surfaces (see topicStateRoster).
+//     served states, on both surfaces (see topicStateRoster).
 //     A refused entry gets exactly the one caller-identity refusal whatever
 //     it names, and nothing is written for any owner it could have named; an
 //     accepted bot adds to its own Topics and to nobody else's, and is
-//     refused "admin caller required" when it supplies `owner` (II-5, bot
-//     B's figures unchanged, its own too); admin without `owner` gets
-//     "owner required" (AD-4), and with a well-formed owner adds under it.
+//     refused "admin caller required" when it supplies `owner` (bot B's figures unchanged, its own too); admin without `owner` gets
+//     "owner required", and with a well-formed owner adds under it.
 //     The same entries also run the remove and delete rows below
 //     (checkTopicRemoveDeleteRosterEntry, called last by
 //     checkTopicAddRosterEntry), so these tests cover all three writes.
-//   - TestTopicIdentity_AddIgnoresVisibilityConfig (II-3).
-//   - TestTopicIdentity_AddSharedAndSeparateSets (II-4, II-6).
+//   - TestTopicIdentity_AddIgnoresVisibilityConfig.
+//   - TestTopicIdentity_AddSharedAndSeparateSets.
 
 // topicAddKey is a fresh valid key for one add.
 func topicAddKey(t testing.TB) string {
@@ -1023,12 +1020,11 @@ func TestTopicIdentity_AddRosterOtherStates(t *testing.T) {
 	})
 }
 
-// TestTopicIdentity_AddIgnoresVisibilityConfig (II-3) runs one deployment
+// TestTopicIdentity_AddIgnoresVisibilityConfig runs one deployment
 // through every visibility variant (a restart each) and requires every
 // caller's add, alias add and alias remove (of one alias), remove (of one
 // value) and delete, without `owner` and naming bot B, to give on both
-// surfaces the result or refusal it gave under the baseline (II-3 for every
-// write).
+// surfaces the result or refusal it gave under the baseline (for every write).
 func TestTopicIdentity_AddIgnoresVisibilityConfig(t *testing.T) {
 	t.Parallel()
 	variants := topicVisibilityVariants()
@@ -1167,7 +1163,7 @@ func requireAddOutcome(t *testing.T, ctx context.Context, tg topicTarget, surfac
 	}
 }
 
-// TestTopicIdentity_AddOneIdentityOneSet (II-4, first half): a CLI process and
+// TestTopicIdentity_AddOneIdentityOneSet (first half): a CLI process and
 // an MCP session declaring one bot share its Topics and its usage; the second
 // call finds the first's Topic, and another bot has none.
 func TestTopicIdentity_AddOneIdentityOneSet(t *testing.T) {
@@ -1186,7 +1182,7 @@ func TestTopicIdentity_AddOneIdentityOneSet(t *testing.T) {
 	tg.usage(t, ctx, topicUsageReq(), botB, topicUsageAfter(tg.caps))
 }
 
-// TestTopicIdentity_AddOneBotTwoInstances (II-4, second half): one bot's
+// TestTopicIdentity_AddOneBotTwoInstances (second half): one bot's
 // native ID under two instances is two identities with two separate sets.
 // Only the JSONL instance is configured, so admin names both.
 func TestTopicIdentity_AddOneBotTwoInstances(t *testing.T) {
@@ -1213,7 +1209,7 @@ func TestTopicIdentity_AddOneBotTwoInstances(t *testing.T) {
 	tg.usage(t, ctx, topicUsageReq(), botA, topicUsageAfter(tg.caps, []string{key, first}))
 }
 
-// TestTopicIdentity_AddSameKeyTwoBots (II-6, part): two bots each create a
+// TestTopicIdentity_AddSameKeyTwoBots: two bots each create a
 // Topic of the same key with different values; each gets stored at every position and
 // each usage shows only its own.
 func TestTopicIdentity_AddSameKeyTwoBots(t *testing.T) {
@@ -1270,7 +1266,7 @@ func startTopicSearchRoster(t *testing.T, start func(testing.TB, testkit.MatrixO
 }
 
 // checkTopicSearchRosterEntry runs the search rows of an accepted entry e
-// against tg in state (II-1, II-2): an accepted bot finds its own Topics'
+// against tg in state: an accepted bot finds its own Topics'
 // values, an `intent` changing nothing, and admin, wanting an owner, finds
 // the one it names and an owner with no Topics reads as empty.
 func checkTopicSearchRosterEntry(t *testing.T, tg topicTarget, e testkit.CallerRosterEntry, state testkit.TopicDeploymentState) {
@@ -1342,7 +1338,7 @@ func runTopicSearchRoster(t *testing.T, tg topicTarget, entries []testkit.Caller
 	}
 }
 
-// TestTopicIdentity_SearchRoster (II-1, II-2): every roster entry a state
+// TestTopicIdentity_SearchRoster: every roster entry a state
 // lets past the identity tier searches on both surfaces, in the enforced,
 // disabled and visibility-missing states and in the one-shot-CLI-only config
 // error state, over a world seeded through core. Refusals of search are the
@@ -1388,7 +1384,7 @@ func TestTopicIdentity_SearchRoster(t *testing.T) {
 	})
 }
 
-// TestTopicIdentity_SearchBotsDoNotShareTopics (II-5): bot A holds the search
+// TestTopicIdentity_SearchBotsDoNotShareTopics: bot A holds the search
 // world; bot B, searching with the key of one of A's Topics, gets
 // `found: false` within it and no hit across Topics, and once B holds a Topic
 // of that key it finds only its own value. Bot A's results do not change.
@@ -1429,8 +1425,7 @@ func TestTopicIdentity_SearchBotsDoNotShareTopics(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------
-// Remove and delete rows (SR-1.1, II-1, II-2, II-5, AD-4, CE-23 to CE-25;
-// Epic 8)
+// Remove and delete rows
 // ---------------------------------------------------------------------
 //
 // Remove and delete run inside the add roster's rows (checkTopicAddRosterEntry
@@ -1600,8 +1595,7 @@ func checkTopicRemoveDeleteRosterEntry(t *testing.T, tg topicTarget, e testkit.C
 	}
 }
 
-// Alias add and alias remove rows (II-1, II-2, II-5; Epic 10, Task
-// t2.f43.fz.mb), in the add roster's shape: a refused entry gets the one
+// Alias add and alias remove rows, in the add roster's shape: a refused entry gets the one
 // refusal whatever the call holds and changes nothing; an accepted bot changes
 // its own Topics, is refused `owner` and changes nothing by it; admin needs a
 // well-formed `owner` and then changes that owner's Topics.
@@ -1728,7 +1722,7 @@ func checkTopicAliasRosterEntry(t *testing.T, tg topicTarget, e testkit.CallerRo
 // topicAliasOps are the two alias operations.
 var topicAliasOps = []testkit.TopicOp{testkit.TopicOpAliasAdd, testkit.TopicOpAliasRemove}
 
-// TestTopicIdentity_AliasOfAnotherBotsKeyFindsNothing (II-5): bot A naming a
+// TestTopicIdentity_AliasOfAnotherBotsKeyFindsNothing: bot A naming a
 // key only bot B holds, with an alias add and an alias remove of an alias bot
 // B holds, gets not_set on both surfaces and changes nothing; bot B's
 // Topic keeps its key set and its usage, and bot A's usage is unchanged.

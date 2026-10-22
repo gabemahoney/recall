@@ -1,4 +1,4 @@
-// Package jsonl is the JSONL connector (SR-6): a real connector that
+// Package jsonl is the JSONL connector: a real connector that
 // implements the full ingest.Connector contract over one file in
 // format v1 (format.go). It is distinct from the testingester corpus
 // format, which it refuses as an unknown format.
@@ -640,7 +640,7 @@ func (c *Connector) EndCycle(context.Context) error {
 	return nil
 }
 
-// ExternalID composes `<conversation-id>:<message-id>` (SR-1.3).
+// ExternalID composes `<conversation-id>:<message-id>`.
 func (c *Connector) ExternalID(conversationID, messageID string) (string, error) {
 	ext, err := ident.ExternalID(conversationID, messageID)
 	if err != nil {

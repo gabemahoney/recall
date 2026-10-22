@@ -1,4 +1,4 @@
-// Package embedgate coordinates recall serve background embedding (SR-10.5).
+// Package embedgate coordinates recall serve background embedding.
 // Message producers and the Topic embed worker share one optional gate; query
 // embeds and availability probes remain ungated. The design, stretches, turns
 // and admission rules are in docs/architecture/topics.md, "The embedder gate".

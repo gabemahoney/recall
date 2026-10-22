@@ -1,6 +1,6 @@
 package store
 
-// Topic vector-space primitives (SR-8.4, SR-8.1, SR-8.5). Design and pinned
+// Topic vector-space primitives. Design and pinned
 // sqlite-vec v0.1.6 layout: docs/architecture/topics.md, "Vector space".
 //
 // Discovery uses a read-only snapshot; each spaced batch rechecks its own
@@ -28,7 +28,7 @@ import (
 	"strconv"
 )
 
-// TopicCompactionBatchLimit is SR-8.4's independent compaction ceiling. The
+// TopicCompactionBatchLimit is the independent compaction ceiling. The
 // measured hold at 64 moves leaves margin under TopicHoldLimit; 128 took
 // 235 ms at p95. It is independent of the visible-commit inline vector limit.
 const TopicCompactionBatchLimit = 64
@@ -46,7 +46,7 @@ type topicVectorSpaceSQL struct {
 	sourceMapping, deleteChunk, deleteBlob          string
 }
 
-// topicVectorSpaceStatements shares SR-8.4's production statements with the
+// topicVectorSpaceStatements shares production statements with the
 // package's plan assertions, including the batch-only guard and shadow deletes.
 // Blob points deliberately use _rowid_ for the pinned layout's real row id.
 func topicVectorSpaceStatements() topicVectorSpaceSQL {
@@ -67,7 +67,7 @@ func topicVectorSpaceStatements() topicVectorSpaceSQL {
 	}
 }
 
-// TopicPartitionOverCompactionThreshold is SR-8.4's strict slots > factor *
+// TopicPartitionOverCompactionThreshold is the strict slots > factor *
 // valid + allowance test. Products are compared exactly, including at int64's
 // limits, rather than rounding valid counts through floating point.
 func TopicPartitionOverCompactionThreshold(slots, valid int64) bool {
@@ -78,7 +78,7 @@ func TopicPartitionOverCompactionThreshold(slots, valid int64) bool {
 		uint64(valid), uint64(2*TopicCompactionFactor))
 }
 
-// TopicPartitionWithinChunkBound is SR-8.4's chunks <= factor * valid /
+// TopicPartitionWithinChunkBound is the chunks <= factor * valid /
 // slots-per-chunk + 1 post-clean-up bound, with exact integer arithmetic.
 func TopicPartitionWithinChunkBound(chunks, valid int64) bool {
 	if chunks < 0 || valid < 0 {
@@ -160,7 +160,7 @@ type topicVectorPartitionFacts struct {
 	overThreshold        bool
 }
 
-// classifyTopicVectorPartition implements SR-8.4 once: newest is the highest
+// classifyTopicVectorPartition defines partition eligibility once: newest is the highest
 // id; empty older chunks qualify for deletion; compaction selects the nonempty
 // older chunk with fewest valid slots, then lowest id on a tie.
 func classifyTopicVectorPartition(chunks []topicVectorChunk) topicVectorPartitionFacts {
@@ -188,7 +188,7 @@ func classifyTopicVectorPartition(chunks []topicVectorChunk) topicVectorPartitio
 
 // readTopicVectorChunks reads chunk records only. A nil partition means all
 // partitions; otherwise its anchor is resolved by indexed chunk id, followed
-// by SR-8.1's approved per-partition chunks scan. IS plus typeof preserves SQL
+// by the permitted per-partition chunks scan. IS plus typeof preserves SQL
 // type identity, including NULL; re-inserts bind the original scanned values.
 func readTopicVectorChunks(ctx context.Context, q rowQueryer, partition *TopicVectorPartition, ownerFilter string) ([]topicVectorChunk, error) {
 	statements := topicVectorSpaceStatements()
@@ -231,7 +231,7 @@ func readTopicVectorChunks(ctx context.Context, q rowQueryer, partition *TopicVe
 	return chunks, rows.Err()
 }
 
-// RunTopicChunkDeletion implements SR-8.4's one empty older chunk per spaced
+// RunTopicChunkDeletion deletes one empty older chunk per spaced
 // batch. A stale, absent, valid or newest chunk is a typed no-op, rolled back
 // before spacing bookkeeping. Exactly two budgeted shadow rows are deleted.
 func (s *Store) RunTopicChunkDeletion(ctx context.Context, candidate TopicVectorSpaceCandidate) (TopicVectorSpaceResult, error) {
@@ -276,7 +276,7 @@ func (s *Store) RunTopicChunkDeletion(ctx context.Context, candidate TopicVector
 	return finishTopicVectorSpaceBatch("RunTopicChunkDeletion", result, stats, err)
 }
 
-// RunTopicCompactionBatch implements SR-8.4's bounded exact-byte rewrites. Its
+// RunTopicCompactionBatch implements bounded exact-byte rewrites. Its
 // own transaction rechecks the threshold and chooses the actual sparsest older
 // chunk, so discovery never supplies stale keys or vectors. It deletes no chunk
 // and changes no value record or index. SourceEmptied requests a later deletion.
@@ -469,7 +469,7 @@ type TopicVectorPartitionState struct {
 }
 
 // TopicVectorSpaceState is a test-support partition read and its shared
-// SR-8.4 outstanding verdict: any empty older chunk or over-threshold partition.
+// outstanding verdict: any empty older chunk or over-threshold partition.
 type TopicVectorSpaceState struct {
 	Partitions  []TopicVectorPartitionState
 	Outstanding bool

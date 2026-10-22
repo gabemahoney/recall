@@ -1,33 +1,29 @@
 package core_test
 
-// Scope: the shared Topic tier table (Topics SRD SR-7.1 to SR-7.4,
-// SR-17.5): the catalogue texts, each tier an operation can reach, and
-// every pair of co-occurring tiers reporting the earlier one. This Epic
-// starts it with usage's tiers 2 to 5; each later operation Epic appends
-// its own rows (its texts to the catalogue table, its tiers and pairs,
-// in-tier and per-item ordering), so this file stays the one tier table.
+// Scope: the shared Topic tier table: the catalogue texts, each tier an
+// operation can reach, and every pair of co-occurring tiers reporting the
+// earlier one. Usage has tiers 2 to 5; each operation adds its own rows
+// (its catalogue texts, tiers and pairs, in-tier and per-item ordering),
+// so this file stays the one tier table.
 //
-// Covers SR-1.2 (the text), SR-1.4 (texts and tiers), SR-5.1 (the
-// supplied-parameter rule: an empty `owner` is supplied), SR-7.1,
-// SR-7.2 (tiers 2 to 5), SR-7.3, SR-7.4 (core texts) and Resolutions 4,
-// 5, 6, 8 and 48; PRD CE-23, CE-25, AD-4, AD-5, II-8 and EA-15 (the
-// state-directory form) at unit level.
+// Covers core error texts and tiers, the supplied-parameter rule (an
+// empty `owner` is supplied), and the state-directory form at unit level.
 //
 //   - TestTopicsErrors_Catalogue: each text equals its exported
 //     constant, at its tier, and the tiers run 1 to 9 in report order.
 //   - TestTopicsErrors_TierRows: each tier usage reaches, on both forms.
 //   - TestTopicsErrors_PairsReportTheEarlierTier: every co-occurring
 //     pair among tiers 2 to 5 that usage can produce.
-//   - TestTopicsErrors_NoSubmittedTextInErrors: CE-25, with run-time
+//   - TestTopicsErrors_NoSubmittedTextInErrors: with run-time
 //     distinctive values.
 //
 // Tier 2 is the state-directory form over a database that exists but
 // cannot be read, as a one-shot CLI call meets it (resolution first,
 // cliUsageTE), and serve's open-store form with an injected probe
 // reporting down (or no store); serve's real probe wiring is the
-// serve tests'. Epic 6b (add) joins: its tier-5 texts compose from
+// serve tests'. Add joins: its tier-5 texts compose from
 // internal/topickey's label and rule texts, and every text is compared
-// through its exported constant or the constructor's frame (the SRD's own
+// through its exported constant or the constructor's frame (the contract's own
 // wording and figures are the testkit pin test's).
 //
 //   - TestTopicsErrors_TopicKeyErrorMapsEveryRule, TestTopicsErrors_ParameterizedTexts:
@@ -38,12 +34,12 @@ package core_test
 //   - TestTopicsErrors_AddBoundUsesTheTopicsStoredKeys, _AddTier2MidCall,
 //     _AddPairsReportTheEarlierTier, _AddNoSubmittedTextInErrors.
 //
-// Epic 7 (get, list, owners) joins with the "Read rows" section at the end:
+// Get, list and owners join with the "Read rows" section at the end:
 // TestTopicsErrors_ReadTexts, _ReadCursorExclusivity, _ReadInvalidCursor,
 // _ReadCursorBinding and _ReadTierRows, and the catalogue gains the
 // invalid-cursor and owner-not-accepted texts.
 //
-// Epic 3 (search) joins with the "Search rows" section at the end:
+// Search joins with the "Search rows" section at the end:
 // TestTopicsErrors_SearchRows (text, key, mode, k, max_total, owner, the
 // effective-mode rule, tier 6 and the pairs of tiers), _SearchTexts,
 // _SearchLexicalPassesTheBound, _SearchCursorExclusivity, _SearchInvalidCursor
@@ -280,7 +276,7 @@ func cliUsageTE(ctx context.Context, dir string, req core.TopicRequest, opts ...
 // ---------------------------------------------------------------------------
 
 // catalogueTE is the catalogue table: each error with its tier and the
-// exported constant its text must equal. Later Epics append their texts.
+// exported constant its text must equal. New operations append their texts.
 func catalogueTE() []struct {
 	name string
 	err  *core.TopicError
@@ -298,21 +294,21 @@ func catalogueTE() []struct {
 		{"admin caller required", core.ErrTopicAdminCallerRequired, core.TopicTierAdmin, core.RefusalAdminCallerRequired},
 		{"owner required", core.ErrTopicOwnerRequired, core.TopicTierAdmin, core.TopicTextOwnerRequired},
 		{"owner malformed", core.ErrTopicOwnerMalformed, core.TopicTierValidation, core.TopicTextOwnerMalformed},
-		// Add (Epic 6b): the fixed tier-5 texts, composed from internal/topickey's
+		// Add: the fixed tier-5 texts, composed from internal/topickey's
 		// label and rule texts, never copied.
 		{"key required", core.ErrTopicKeyRequired, core.TopicTierValidation, core.TopicTextKeyRequired},
 		{"key empty", core.ErrTopicKeyEmpty, core.TopicTierValidation, topickey.ParamKey + ": " + topickey.RuleTextEmpty},
 		{"key invalid UTF-8", core.ErrTopicKeyInvalidUTF8, core.TopicTierValidation, topickey.ParamKey + ": " + topickey.RuleTextInvalidUTF8},
 		{"key control or format", core.ErrTopicKeyControlOrFormat, core.TopicTierValidation, topickey.ParamKey + ": " + topickey.RuleTextControlOrFormat},
 		{"values none given", core.ErrTopicValuesNoneGiven, core.TopicTierValidation, core.TopicTextValuesNoneGiven},
-		// Get, list and owners (Epic 7): the fixed tier-5 texts.
+		// Get, list and owners: the fixed tier-5 texts.
 		{"cursor invalid", core.ErrTopicCursorInvalid, core.TopicTierValidation, core.TopicTextCursorInvalid},
 		{"owner not accepted", core.ErrTopicOwnerNotAccepted, core.TopicTierValidation, core.TopicTextOwnerNotAccepted},
-		// Search (Epic 3): the fixed tier-5 texts and the tier-6 text.
+		// Search: the fixed tier-5 texts and the tier-6 text.
 		{"text required", core.ErrTopicTextRequired, core.TopicTierValidation, core.TopicTextTextRequired},
 		{"text invalid UTF-8", core.ErrTopicTextInvalidUTF8, core.TopicTierValidation, core.TopicTextTextInvalidUTF8},
 		{"embedder unavailable", core.ErrTopicEmbedderUnavailable, core.TopicTierEmbedder, core.TopicTextEmbedderUnavailable},
-		// Alias add and alias remove (Epic 10): the fixed texts; the rest are
+		// Alias add and alias remove: the fixed texts; the rest are
 		// topics_alias_errors_test.go's.
 		{"aliases none given", core.ErrTopicAliasesNoneGiven, core.TopicTierValidation, core.TopicTextAliasesNoneGiven},
 		{"aliases last key", core.ErrTopicAliasesLastKey, core.TopicTierConflict, core.TopicTextAliasesLastKey},
@@ -417,7 +413,7 @@ func TestTopicsErrors_ParameterizedTexts(t *testing.T) {
 	}
 }
 
-// TestTopicsErrors_Catalogue: every text this Epic adds equals its
+// TestTopicsErrors_Catalogue: every catalogue text equals its
 // exported constant (tier 2 is the availability reason with no suffix;
 // the tier-4 non-admin text is core.RefusalAdminCallerRequired), at its
 // tier; Error and Text agree; errors.Is matches an entry through
@@ -493,7 +489,7 @@ func TestTopicsErrors_Catalogue(t *testing.T) {
 //     own identity, whether that owner has Topics or not;
 //   - tier 4: admin with no `owner`;
 //   - tier 5: admin with a malformed `owner`, the empty string, exactly
-//     the admin secret's value (Resolution 5) and another strong
+//     the admin secret's value and another strong
 //     secret;
 //   - admin with a well-formed unknown `owner` is no error;
 //   - tier 2 after tiers 3 to 5 pass: a usage read that fails.
@@ -657,7 +653,7 @@ func TestTopicsErrors_PairsReportTheEarlierTier(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// CE-25: no submitted text
+// no submitted text
 // ---------------------------------------------------------------------------
 
 // TestTopicsErrors_NoSubmittedTextInErrors: with run-time distinctive
@@ -703,7 +699,7 @@ func TestTopicsErrors_NoSubmittedTextInErrors(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// Add (Epic 6b)
+// Add
 // ---------------------------------------------------------------------------
 
 // addRowTE is one refused add, as a change to a valid base add (the
@@ -1130,7 +1126,7 @@ func TestTopicsErrors_AddNoSubmittedTextInErrors(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// Read rows (Epic 7: get, list and owners)
+// Read rows (get, list and owners)
 //
 //   - TestTopicsErrors_ReadCursorExclusivity: a cursor with fresh-query
 //     parameters beside it names them, in documented order, whatever the
@@ -1727,7 +1723,7 @@ func TestTopicsErrors_ReadTexts(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// Remove and delete (Epic 8)
+// Remove and delete
 //
 // The two operations share one request shape here (rmReqTE) so a row states
 // its change once and runs against remove, delete or both. Tier 5 is key,
@@ -2133,7 +2129,7 @@ func TestTopicsErrors_RemoveAndDeleteCheckNoCap(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// Search rows (Epic 3)
+// Search rows
 //
 // Search's tier 5 runs, for a fresh call, in documented order: text (required,
 // then UTF-8, then, only when the effective mode is semantic or hybrid, the

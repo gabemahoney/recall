@@ -14,7 +14,7 @@ import (
 // RunCLIQueryOutcome pass for req against stateDir, each argument
 // shell-quoted where needed. A caller declared through a variable shows
 // only `--principal-env <NAME>`, never its value; a CallerLiteral value
-// is shown, as it is on argv (it is never a secret, SR-15.2).
+// is shown, as it is on argv (it is never a secret).
 func CLIQueryCommandLine(stateDir string, req SurfaceRequest) string {
 	args := buildCLIArgs(stateDir, req)
 	parts := make([]string, 0, len(args)+1)

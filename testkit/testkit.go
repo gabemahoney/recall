@@ -27,7 +27,7 @@ import (
 )
 
 // DrainMode selects how much of the embed queue Load should drain
-// before returning the Handle. The SR-9 race-tier tests need the
+// before returning the Handle. The race-tier tests need the
 // partially-drained state on purpose, hence the explicit enumeration
 // rather than a bool.
 type DrainMode int
@@ -66,7 +66,7 @@ type DrainOptions struct {
 
 // EmbedderKind selects which Embedder implementation the harness
 // wires up. The unit-tier default is the deterministic fake; the
-// release tier flips to a real TEI endpoint (SR-10.2).
+// release tier flips to a real TEI endpoint.
 type EmbedderKind int
 
 const (
@@ -90,7 +90,7 @@ type EmbedderOptions struct {
 	// ConceptTable is required for EmbedderFake. testkit does NOT
 	// hardcode a concept table — the caller (or a downstream
 	// testkit helper such as testkit's paraphrase-corpus fixture)
-	// supplies it, matching t3.o7w.cc.v8.n9's "the concept table is
+	// supplies it, matching "the concept table is
 	// supplied by testkit, not hardcoded" contract at the API
 	// boundary between fake and its consumers.
 	ConceptTable *fake.ConceptTable
@@ -119,7 +119,7 @@ const corpusDir = "testdata/corpus"
 // corpusOptionalFS embeds the opt-in bulk fixture files. Kept in a
 // dedicated FS (not just a subdirectory of corpusFS) so the default
 // Load path never touches them — a caller who does not opt in via
-// Options.IncludeOptionalChannels sees the pre-E16 corpus population
+// Options.IncludeOptionalChannels sees the pre-corpus population
 // byte-identically. See COVERAGE.md's "Deferred corpus fill" section
 // and the ChannelBulkNoiseFanout doc-comment in constants.go for the
 // rationale.
@@ -139,7 +139,7 @@ const loadIngestTimeout = 60 * time.Second
 // corpus into a fresh testing.TB.TempDir().
 //
 // Fields are additive: expanding the shape here is safe; renaming or
-// removing is not, because later Epics (SR-10.2 harness factory) will
+// removing is not, because the harness factory will
 // grow around this struct.
 type Options struct {
 	// StateDir, when non-empty, overrides the auto-generated temp dir.
@@ -169,9 +169,9 @@ type Options struct {
 	// Chunker, when non-nil, tells Load to prepare a tier-2 seam for
 	// the chunker path — currently a worker.Resolver backed by the
 	// deterministic fake llm.Client. The Resolver is exposed on the
-	// Handle for DrainChunkQueue (and Task 3's future
-	// DrainSummaryQueue) to pick up. Leaving this nil preserves the
-	// pre-E8 behaviour: the chunker runs with no Resolver (tier-1
+	// Handle for DrainChunkQueue and DrainSummaryQueue to pick up.
+	// Leaving this nil preserves the
+	// pre-behaviour: the chunker runs with no Resolver (tier-1
 	// heuristics only, unresolved boundaries drop split).
 	//
 	// The type mirrors EmbedderOptions in spirit: one struct with
@@ -182,9 +182,9 @@ type Options struct {
 	// or more channels stored under testkit/testdata/corpus_optional/.
 	// Each entry must be a member of AllOptionalChannels — an unknown
 	// name Fatalf's at load time. The default (nil) leaves the
-	// pre-E16 corpus untouched.
+	// pre-corpus untouched.
 	//
-	// Callers who want to exercise SR-5.4's default-max-total-cap
+	// Callers who want to exercise the default-max-total-cap
 	// contract opt into ChannelBulkNoiseFanout. The bulk items land
 	// alongside the default corpus in the same store; drift enforcement
 	// extends AllChannels/AllItemExternalIDs with the opt-in set so a
@@ -243,7 +243,7 @@ type Options struct {
 // LLMKind selects which llm.Client implementation the harness wires
 // up for the chunker's tier-2 seam. The unit-tier default is the
 // deterministic fake; the release tier flips to a real llama-server
-// HTTP client (SR-10.2).
+// HTTP client.
 type LLMKind int
 
 const (
@@ -285,7 +285,7 @@ type ChunkerOptions struct {
 type Handle struct {
 	// Store is the opened *store.Store. Test code queries it directly
 	// via ListItems / LookupItemByExternalID; browse-level helpers
-	// land in a later Epic.
+	// are handled separately.
 	Store *store.Store
 
 	// Sink is the core-side dispatch used to ingest the corpus. Exposed
@@ -471,7 +471,7 @@ func Load(tb testing.TB, opts ...Options) *Handle {
 		stateDir = tb.TempDir()
 	}
 	writeLoadVisibility(tb, stateDir, opt.Visibility)
-	// E15 t3.o7w.zn.3b.fy: `recall serve` refuses on a missing
+	// : `recall serve` refuses on a missing
 	// model_config.yaml. Every test that later runs the resident
 	// process against Load's state dir would need to spell the file
 	// itself — cross-cutting cost that testkit.Load absorbs. A
@@ -589,7 +589,7 @@ func buildLoadBackends(tb testing.TB, ctx context.Context, s *store.Store, opt O
 		if err != nil {
 			tb.Fatalf("testkit.Load: build embedder: %v", err)
 		}
-		// E15 t3.o7w.zn.3b.9m removed the embed worker's auto-
+		// removed the embed worker's auto-
 		// bootstrap of the DB's active model ID — the config-driven
 		// startup routing owns that lifecycle in production. In the
 		// unit-tier harness the config-loader path does not run, so
@@ -597,7 +597,7 @@ func buildLoadBackends(tb testing.TB, ctx context.Context, s *store.Store, opt O
 		// the constructed embedder for its identity and, when the
 		// caller has not already pinned an active model (via
 		// WithActiveModelInDB before Load), record it. This preserves
-		// the pre-E15 harness contract "Load + EmbedderOptions =
+		// the pre-harness contract "Load + EmbedderOptions =
 		// ready-to-drain".
 		if existing, ok, gerr := s.GetActiveModelID(ctx); gerr != nil {
 			tb.Fatalf("testkit.Load: read active model ID: %v", gerr)

@@ -1,4 +1,4 @@
-// Package namematch is the SR-8.6 name matcher: it scores a name query
+// Package namematch is the name matcher: it scores a name query
 // against the accrued names of posters and ranks the posters. It is a
 // pure, deterministic leaf that works on in-memory data only. Core's
 // poster lookup, exact-mode poster resolution and the offline name eval
@@ -7,7 +7,7 @@
 // # The shared lookup form
 //
 // Queries are normalized with namenorm.Lookup, the one implementation of
-// the SR-8.6 lookup form. Names are matched by the lookup form stored on
+// the lookup form. Names are matched by the lookup form stored on
 // their accrued-name row, which the caller supplies alongside the display
 // name (Name.LookupForm). This package never normalizes a name itself:
 // NFKC, case folding, accent removal, trimming, whitespace collapse and
@@ -95,6 +95,6 @@
 //
 // The scoring table and the threshold (the constants in score.go) change
 // only together with a recorded before-and-after name-eval run (the
-// Epic 18 name eval), and the table-driven matrix next to this package
+// name-matching eval), and the table-driven matrix next to this package
 // changes in the same change.
 package namematch

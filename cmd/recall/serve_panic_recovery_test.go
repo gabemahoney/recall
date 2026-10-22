@@ -1,7 +1,7 @@
 package main
 
 // Per-request panic containment on the resident `recall serve` MCP surface
-// (b.f74). Scope: a panic raised while serving one tools/call, in a
+// Scope: a panic raised while serving one tools/call, in a
 // registered tool handler or in the rejection recorder the dispatch
 // middleware calls for an unknown tool name, must be contained to THAT
 // request. The caller gets a response that carries neither the panic value
@@ -12,7 +12,7 @@ package main
 // # What is exercised
 //
 // The server is assembled the way serve.go's RunE assembles it: a real
-// serve.Runtime opened on a temp state dir, the SR-8 availability provider
+// serve.Runtime opened on a temp state dir, the availability provider
 // bound onto rt.Availability AND threaded into buildMCPDeps (the two sites
 // RunE binds availProbes to), mcp.New over those Deps, and serve.NewHost
 // driving the Streamable HTTP listener on an ephemeral loopback port. The
@@ -26,7 +26,7 @@ package main
 //     core.QueryPage's pre-dispatch gate, recall_annotate via
 //     core.Annotate's ingest gate, recall_status via core.Status), so the
 //     injected panic unwinds through the real handler, SDK dispatch, and
-//     transport stack. It stands in for any core-path panic; b.e4t's
+//     transport stack. It stands in for any core-path panic; the
 //     makeslice at a huge max_total was one.
 //   - The rejection recorder RunE builds when the query log is on. An
 //     unknown tool name makes the dispatch middleware record outside any
@@ -96,7 +96,7 @@ const (
 	// injectedRequestPanic is the value an armed switch panics with. The
 	// parent keys crash detection on it so an unrelated child failure is
 	// never misreported as this bug.
-	injectedRequestPanic = "b.f74: injected per-request panic"
+	injectedRequestPanic = "injected per-request panic"
 
 	// panicSiteFrame is how raiseInjectedPanic appears in a goroutine stack.
 	// The logged entry must contain it: it shows the stack was taken while
@@ -153,9 +153,9 @@ func toolPanicCases() []toolPanicCase {
 	}
 }
 
-// TestServeMCPToolPanicIsContainedToRequest pins b.f74. For each case, the
+// TestServeMCPToolPanicIsContainedToRequest pins request isolation. For each case, the
 // panicking request must (b) be answered, not dropped. A tool-handler panic
-// gets the generic internal-error IsError result (SR-4.3 invariant (1): no
+// gets the generic internal-error IsError result (invariant (1): no
 // Go error). A recorder panic leaves the SDK's unknown-tool error
 // unchanged. Neither response may carry the panic value or stack. Those go
 // to the diagnostics writer as exactly one entry. The request must also (a)
@@ -312,7 +312,7 @@ func runToolPanicScenario(t *testing.T, tc toolPanicCase) {
 func assertInternalToolError(t *testing.T, tool string, res *sdk.CallToolResult, err error) {
 	t.Helper()
 	if err != nil {
-		t.Fatalf("%s: panicking request got a Go error %v; want an IsError tool result (SR-4.3 invariant (1))", tool, err)
+		t.Fatalf("%s: panicking request got a Go error %v; want an IsError tool result (invariant (1))", tool, err)
 	}
 	if !res.IsError {
 		t.Fatalf("%s: panicking request reported success; want an IsError tool result", tool)

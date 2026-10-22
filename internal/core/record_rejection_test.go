@@ -1,24 +1,24 @@
 package core_test
 
-// Record-rejection wrapper non-fatality tests (t3.d9w.ta.jb.ds, SR-1.3).
+// Record-rejection wrapper non-fatality tests.
 // This file is the core-tier witness for the in-process
 // core.RecordRejection wrapper: the swallow seam every surface uses to
 // record a rejected CLI/MCP invocation without letting the write fail the
-// surrounding invocation. It pins the SR-1.3 contract pinned in
+// surrounding invocation. It pins the contract pinned in
 // invocationlog.go's header — nil store no-op, exactly-one-row healthy
 // write carrying the supplied surface/class constants, the five-value
 // rejection-class round-trip, the wrapper's tool_name NULL/verbatim
 // builder mapping, and the swallowed forced-failure with one-line-vs-zero-
 // bytes diagnostics.
 //
-// # Conventions (deliberate, per the subtask)
+// # Conventions (deliberate, for these tests)
 //
 //   - package core_test, not in-package: testkit imports core, so an
 //     in-package test would cycle through the testkit invocation-log
 //     reader. Matches query_log_capture_test.go.
 //   - ALL invocation_log reads and the forced-failure fixture go through
 //     the testkit helpers (ReadInvocationLog / BreakInvocationLog /
-//     RestoreInvocationLog). No test here hand-writes SQL (SR-9.3).
+//     RestoreInvocationLog). No test here hand-writes SQL.
 //   - Surface labels and rejection classes come through the exported
 //     core constants (core.SurfaceCLI / core.RejectionCLIParse / etc.),
 //     never spelled as bare string literals.
@@ -31,7 +31,7 @@ package core_test
 //     inputs directly.
 //   - Cap eviction: the retention cap is threaded straight to the store;
 //     this file exercises the wrapper's swallow/builder behavior, not the
-//     store's SR-6.2 eviction, which store-tier tests own.
+//     store's eviction, which store-tier tests own.
 //   - RecordRejectionStateDir (the CLI open-and-close variant) is covered
 //     by a sibling test file.
 
@@ -50,7 +50,7 @@ import (
 // RejectionClass, ToolName) and rely on the builder's own normalization
 // for the rest. The strings here are diagnostic error/input text, not
 // corpus data — they name no channel/author/external-id and share no
-// corpus fragment, so they sit inline outside the SR-10.1 deny-set.
+// corpus fragment, so they sit inline outside the deny-set.
 func sampleRejectionInputs() core.InvocationLogInputs {
 	return core.InvocationLogInputs{
 		Surface:        core.SurfaceCLI,
@@ -73,7 +73,7 @@ func readInvocationLog(t *testing.T, s *store.Store) []testkit.InvocationLogEntr
 	return rows
 }
 
-// TestInvocationRecordRejection_NilStore_NoOp pins the SR-1.3 nil-store
+// TestInvocationRecordRejection_NilStore_NoOp pins the nil-store
 // rule: a nil store is a silent no-op — no panic, and ZERO diagnostics
 // bytes whether or not a writer is supplied (there is no store-write to
 // fail, so the diagnostics side channel is never touched).
@@ -134,7 +134,7 @@ func TestInvocationRecordRejection_HealthyStore_WritesOneRow(t *testing.T) {
 }
 
 // TestInvocationRecordRejection_AllClassesRoundTrip pins the closed
-// five-value RejectionClass set (SR-2.1): each constant driven through the
+// five-value RejectionClass set: each constant driven through the
 // wrapper's write path round-trips unchanged in the invocation_log row.
 // Table-driven over the exported constants; a sixth class (or a drifted
 // value) would fail here.
@@ -222,7 +222,7 @@ func TestInvocationRecordRejection_ToolNameMapping(t *testing.T) {
 	}
 }
 
-// TestInvocationRecordRejection_FailingStore_Swallowed is the SR-1.3
+// TestInvocationRecordRejection_FailingStore_Swallowed is the
 // failure-isolation witness (shaped after TestQueryLogCapture_FailureIsolation_
 // BrokenTable): with invocation_log renamed out from under the live handle
 // (BreakInvocationLog), the wrapper SWALLOWS the write failure — it returns
@@ -246,7 +246,7 @@ func TestInvocationRecordRejection_FailingStore_Swallowed(t *testing.T) {
 		core.RecordRejection(ctx, h.Store, &diag, in)
 
 		if diag.Len() == 0 {
-			t.Fatalf("broken store: diagnostics writer got no line; SR-1.3 requires one on a write failure")
+			t.Fatalf("broken store: diagnostics writer got no line; a diagnostic is required on a write failure")
 		}
 		if got := bytes.Count(diag.Bytes(), []byte{'\n'}); got != 1 {
 			t.Errorf("broken store: diagnostics has %d lines, want exactly 1:\n%s", got, diag.String())

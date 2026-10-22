@@ -1,12 +1,12 @@
 package worker
 
-// The chunker worker (SR-3.1 tier-1, SR-3.2 background drain, SR-9
+// The chunker worker (tier-1, background drain,
 // query-path isolation). Lifecycle discipline mirrors embed.go
 // verbatim — Start / Stop / Drain / DrainN / ProcessOne, in-memory
 // exponential backoff, RequeueInProgress on Start-side backstop and
 // on Stop unwind, replace-not-duplicate write via the transactional
 // store.WriteChunk. Keeping the two workers structurally isomorphic
-// means SR-9 crash-safety proofs written against embed transfer to
+// means crash-safety proofs written against embed transfer to
 // chunker without re-derivation.
 //
 // # What the chunker does per pending_chunk row
@@ -20,7 +20,7 @@ package worker
 // Boundary heuristics partition the uncovered suffix of that batch
 // into confident spans + unresolved boundaries; confident spans of
 // two or more items become chunks, unresolved boundaries are resolved
-// by the tier-2 Resolver when one is wired (nil Resolver: E7
+// by the tier-2 Resolver when one is wired (nil Resolver: tier-1
 // behaviour, each unresolved boundary stands as a split).
 //
 // # Why re-derive the batch each drain
@@ -37,7 +37,7 @@ package worker
 // one at a time: ChunkWorker.deriveMu serializes them across the
 // pool and any concurrent Drain caller.
 //
-// # Tier-2 seam (E8)
+// # Tier-2 seam
 //
 // The Resolver receives the unresolved boundaries of one chunker job
 // in order, in batched calls of at most boundaryBatchMax boundaries and
@@ -48,10 +48,10 @@ package worker
 // partitionSpans left on either side of the boundary; a split keeps
 // them apart.
 // The Resolver interface lives in boundary.go; a nil Resolver on
-// ChunkOptions preserves the exact E7 behaviour (unresolved
+// ChunkOptions preserves the exact tier-1 behaviour (unresolved
 // boundaries are not escalated and stand as splits; each side still
 // becomes a chunk when its span holds two or more items, and only a
-// one-item side stays a singleton per SR-1.3) so the pure-tier-1
+// one-item side stays a singleton) so the pure-tier-1
 // wiring is untouched.
 //
 // A rejected Resolver call (isRejection: the prompt overflows the
@@ -59,7 +59,7 @@ package worker
 // rejected again on every retry, because the row re-derives the same
 // batch. resolveBoundaries therefore halves the call's batch and
 // resolves each half in its own call, recursively; a single boundary
-// that is still rejected falls back to the E7 outcome and stands as a
+// that is still rejected falls back to the tier-1 outcome and stands as a
 // split. Search stays correct either way: the spans on its two sides
 // stay apart, as they would with no Resolver. All of that only while
 // the chunker is known to answer other requests (the health breaker in
@@ -92,9 +92,8 @@ package worker
 // first row that finds one of its items edited or deleted
 // (runSet.forgetChanged), so its items are tried again.
 //
-// The old fire-and-forget UnresolvedHandler seam (E7) has been
-// superseded — a decision-returning Resolver replaces it. See the
-// t3.o7w.fq.kn ticket's stale-check amendments.
+// The decision-returning Resolver replaces the old fire-and-forget
+// UnresolvedHandler seam; the worker rechecks items before writing.
 //
 // # Failures
 //
@@ -118,12 +117,12 @@ package worker
 //
 // An item edited or deleted during an attempt is not a failure either.
 // The store writes a chunk only while every item of its span still
-// holds the text the chunk was built from (store.WriteChunk, b.ug1), and
+// holds the text the chunk was built from (store.WriteChunk), and
 // otherwise skips it; the attempt then stops (errSpanChanged) and the
 // row goes back in place, unlogged, with the verdicts carried over, like
 // a held write, so the next attempt derives the conversation again from
 // its stored items. An edit's own re-chunk row then finds them covered.
-// A thread regrouped during an attempt is handled the same way (b.4xb):
+// A thread regrouped during an attempt is handled the same way:
 // the store also skips a chunk when an item of its span no longer holds
 // the metadata it was read with (a late root re-keyed by its first
 // reply), or when the conversation's thread grouping generation, which
@@ -136,7 +135,7 @@ package worker
 // # The embedder gate
 //
 // In recall serve the worker's chunk-text embeds are message batches of
-// the embedder gate (ChunkOptions.Gate, internal/embedgate, SR-10.5).
+// the embedder gate (ChunkOptions.Gate, internal/embedgate).
 // writeChunkSpan opens one stretch (embedgate.ProducerChunk) per chunk
 // span, each halved piece of a rejected span included, once the span's
 // chunk text is built, and closes it, deferred, when it returns: after
@@ -160,12 +159,12 @@ package worker
 //
 // # Threshold constants
 //
-// Threshold values are PM-locked (t3.o7w.23.ca.93): no operator-
+// Threshold values are fixed by design: no operator-
 // config knobs, no environment variables. Values chosen to satisfy
 // the tier-1 acceptance criteria against the test corpus without
 // over-fragmenting a mixed-participant chat.
 //
-// # SR-9 isolation
+// # Query-path isolation
 //
 // Nothing in this file reads pending_work outside the ClaimPending /
 // CompletePending / RetryPendingLast / FailPending / RequeueInProgress
@@ -197,12 +196,11 @@ import (
 
 // ChunkTimeGapThreshold is the minimum inter-message interval that
 // fires the "conversation cooled off, this is a new topic" signal
-// (SR-3.1 tier-1 boundary signal 1). 30 minutes is long enough that a
+// (tier-1 boundary signal 1). 30 minutes is long enough that a
 // live chat exchange (typically seconds to a few minutes between
 // replies) stays inside one chunk, but short enough that a resumed
 // conversation the next work-day surfaces as a distinct chunk. The
-// value is PM-locked; there is deliberately no config knob (t3.o7w.
-// 23.ca.93 — "THRESHOLDS ARE INTERNAL CONSTANTS").
+// value is an internal constant; there is deliberately no config knob.
 const ChunkTimeGapThreshold = 30 * time.Minute
 
 // ChunkBorderlineGapThreshold is the sub-confident time-gap band. A
@@ -218,17 +216,17 @@ const ChunkTimeGapThreshold = 30 * time.Minute
 // conversation paused, someone new chimed in" pattern surfaces
 // (typical chat cadence is seconds to a couple of minutes), short
 // enough that ordinary reply latency in a live thread never trips
-// it. PM-locked; no operator knob.
+// it. Fixed by design; no operator knob.
 const ChunkBorderlineGapThreshold = 10 * time.Minute
 
 // ChunkAuthorMonologueRunLen is the length at which an unbroken
 // same-author run counts as a "monologue" — an author-run break at
-// its end fires the boundary signal (SR-3.1 tier-1 boundary signal 2).
+// its end fires the boundary signal (tier-1 boundary signal 2).
 // Set to 4 so a two-participant back-and-forth (author change every
 // message) never fires, and a two-turn statement by one participant
 // followed by a reply also never fires; only a genuine long
 // same-author stretch ending (4+ messages before someone else
-// finally posts) counts as a topic shift. PM-locked.
+// finally posts) counts as a topic shift. Fixed by design.
 const ChunkAuthorMonologueRunLen = 4
 
 // UnresolvedBoundary is the input to a tier-2 Resolver call. It
@@ -238,12 +236,12 @@ const ChunkAuthorMonologueRunLen = 4
 // sides belong to the same span (no-split, merge) or different spans
 // (split, keep apart).
 //
-// The pair items are supplied by value (not by ID) so an E8 Resolver
+// The pair items are supplied by value (not by ID) so a tier-2 Resolver
 // implementation can render prompt context without a second DB
 // round-trip; the chunker already had them loaded.
 //
 // The Resolver interface itself lives in boundary.go so the tier-1
-// walk in this file need not import the llm package (SR-9 keeps
+// walk in this file need not import the llm package (this keeps
 // internal/core off llm; the chunker's boundary walk stays free of
 // LLM-shaped types too — Resolver is defined in worker/ but its
 // LLM-backed implementation is the sole llm importer).
@@ -275,7 +273,7 @@ const (
 	// pair is escalated to the tier-2 Resolver when one is wired.
 	// The borderline rule in decideBoundary (sub-confident gap +
 	// author change + short preceding run) is the only path that
-	// returns this today; E8's tier-2 LLM decides whether the pair
+	// returns this today; the tier-2 LLM decides whether the pair
 	// is actually a boundary, and a no-split verdict merges the two
 	// spans so the resulting chunk row does cross the pair.
 	Unresolved
@@ -326,7 +324,7 @@ const (
 // its own chunk when its span holds two or more items (only a
 // one-item side stays a singleton). The pair is then escalated to a
 // tier-2 Resolver if one is wired; a no-split verdict merges the two
-// spans. When no Resolver is wired (nil Resolver, exact E7
+// spans. When no Resolver is wired (nil Resolver, exact tier-1
 // semantics) the split stands silently.
 //
 // runLen is the length of the same-author run ENDING at left
@@ -364,7 +362,7 @@ func decideBoundary(left, right coretype.Item, runLen int) BoundaryDecision {
 }
 
 // legacyThreadKey is the Slack thread marker legacy items carry in
-// their metadata (SR-4.5, SR-17: legacy items keep it unchanged).
+// their metadata (legacy items keep it unchanged).
 const legacyThreadKey = "thread_ts"
 
 // threadSignal is one item's thread grouping for signal 3. Two items
@@ -434,7 +432,7 @@ type span struct {
 // (confident spans, unresolved boundaries, boundaryAfterSpanIdx).
 // A span still holding fewer than two items after any tier-2 merge
 // is dropped by the caller — the chunker never writes a chunk row
-// for a singleton (SR-3.1 acceptance criterion).
+// for a singleton (acceptance criterion).
 //
 // boundaryAfterSpanIdx parallels the unresolved slice: entry k is
 // the index i such that unresolved[k] sits between spans[i] and
@@ -494,8 +492,8 @@ type ChunkOptions struct {
 	Store    *store.Store
 	Embedder core.Embedder
 
-	// Resolver is the tier-2 escalation seam (E8). Nil preserves the
-	// exact E7 behaviour: unresolved boundaries are not escalated and
+	// Resolver is the tier-2 escalation seam. Nil preserves the
+	// exact tier-1 behaviour: unresolved boundaries are not escalated and
 	// stand as splits — the spans on either side stay apart, and each
 	// still becomes a chunk when it holds two or more items. Non-nil:
 	// after tier-1 partitions the batch, Resolver calls of at most
@@ -593,7 +591,7 @@ type ChunkWorker struct {
 	// set (ChunkCoveredItemIDs) and commits chunks (WriteChunk) in
 	// separate transactions, so two claimers whose rows share a
 	// source+scope would otherwise both see the same items as
-	// uncovered and each write the same chunk (b.5vp). Holding the
+	// uncovered and each write the same chunk. Holding the
 	// lock across the read-derive-write sequence makes concurrent rows
 	// behave as if drained one after another. It is held across the
 	// Resolver and embed calls, and across an embed call's wait at the
@@ -613,7 +611,7 @@ type ChunkWorker struct {
 }
 
 // NewChunkWorker constructs a chunker Worker. Store and Embedder are
-// required; Resolver is optional — a nil Resolver keeps the exact E7
+// required; Resolver is optional — a nil Resolver keeps the exact tier-1
 // semantics (unresolved boundaries are not escalated and stand as
 // splits) so operators can run the chunker against a stack without
 // an LLM sidecar in front of it.
@@ -847,7 +845,7 @@ func (w *ChunkWorker) processOne(ctx context.Context) (Stats, bool, error) {
 		// names it. And it remembers no split and no given-up
 		// piece: only a completed row does. An attempt is sent back only
 		// when an edit or delete lands inside it, or a thread regroup
-		// (a late-root re-key, a root stored after its replies, b.4xb),
+		// (a late-root re-key, a root stored after its replies),
 		// each a one-time event (a regroup runs once per thread), so the
 		// row does not spin; a new reply regroups nothing.
 		if err := w.store.RetryPending(ctx, row.ID); err != nil {
@@ -897,7 +895,7 @@ var errChunkMalformedPayload = errors.New("worker: malformed chunk payload")
 // errSpanChanged is writeChunkSpan's report that the store skipped its
 // chunk because an item of the span was edited, deleted or re-keyed, or
 // a thread of the conversation regrouped, after processRow read the
-// conversation (store.WriteChunk, b.ug1, b.4xb). The attempt stops
+// conversation (store.WriteChunk). The attempt stops
 // there, and processOne sends the row back in place so the next attempt
 // derives the conversation again from what is stored then. It is not a
 // rejection, so writeSpan does not halve the span.
@@ -1233,7 +1231,7 @@ func (w *ChunkWorker) processRow(ctx context.Context, row store.PendingRow, mode
 	// The conversation's thread grouping generation, read BEFORE its
 	// items: a root stored after its replies once the items are read
 	// advances it, so the store skips every chunk this attempt writes
-	// after that (store.WriteChunk, b.4xb). Read after the items, such a
+	// after that (store.WriteChunk). Read after the items, such a
 	// regroup could fall between the two reads and go unseen.
 	gen, err := w.store.ThreadGroupingGeneration(ctx, trigger.Source, trigger.Scope)
 	if err != nil {
@@ -1264,8 +1262,8 @@ func (w *ChunkWorker) processRow(ctx context.Context, row store.PendingRow, mode
 	w.givenUp.forgetChanged(batch)
 
 	// Filter the batch to items not already grouped by a prior
-	// chunker run. Skipping covered items keeps re-drains idempotent
-	// (SR-1.7): the same pending row processed twice produces the
+	// chunker run. Skipping covered items keeps re-drains idempotent: the
+	// same pending row processed twice produces the
 	// same result the second time — the covered set has grown to
 	// include whatever spans the first pass wrote.
 	//
@@ -1291,12 +1289,12 @@ func (w *ChunkWorker) processRow(ctx context.Context, row store.PendingRow, mode
 
 	spans, unresolved, boundaryAfterSpanIdx := partitionSpans(uncovered)
 
-	// Tier-2 escalation (E8). With a Resolver wired, send the
+	// Tier-2 escalation. With a Resolver wired, send the
 	// unresolved boundaries of this job to it in order, at most
 	// boundaryBatchMax and boundaryBatchBytes of rendered items per call
 	// (resolveUnresolved), and fold
 	// "no-split" verdicts by merging the adjacent spans. With no
-	// Resolver (E7 semantics), unresolved boundaries stand as splits
+	// Resolver (tier-1 semantics), unresolved boundaries stand as splits
 	// silently: the spans on either side stay apart, and each still
 	// becomes a chunk below when it holds two or more items.
 	//
@@ -1305,8 +1303,8 @@ func (w *ChunkWorker) processRow(ctx context.Context, row store.PendingRow, mode
 	// the chunker appears to refuse every request (retry.go). Any other
 	// Resolver error propagates untouched so processOne routes the row
 	// to retry — queue-level retry stays the only retry surface for an
-	// outage (tier-2 must not spin against a wedged LLM sidecar; SR-9
-	// keeps the drain honest) — and the verdicts already given are
+	// outage (tier-2 must not spin against a wedged LLM sidecar) — and the
+	// verdicts already given are
 	// carried over to the next attempt.
 	info.tier2.h = w.resolverHealth
 	var verdicts []BoundaryVerdict
@@ -1454,7 +1452,7 @@ func (w *ChunkWorker) carryVerdicts(verdicts map[runKey]bool) {
 // resolves each half in its own call, recursively: a prompt over the
 // chunker's context fits once the batch is small enough. A single
 // boundary that is still rejected stands as a split, the nil-Resolver
-// (E7) outcome, so the row can complete.
+// (tier-1) outcome, so the row can complete.
 //
 // All of that only while the rejections are the row's own, which the
 // chunker's health breaker decides (retry.go). At the first rejection
@@ -1621,7 +1619,7 @@ func applyBoundaryVerdicts(spans []span, verdicts []BoundaryVerdict, boundaryAft
 // writeSpan writes items, a span of two or more of a conversation's
 // uncovered items in chronological order, as one chunk under model. gen
 // is the conversation's thread grouping generation processRow read
-// before its items (b.4xb). It never holds an item of a piece an earlier
+// before its items. It never holds an item of a piece an earlier
 // row gave up on: processRow leaves those out of every span.
 //
 // When the embedder rejects the span's chunk text (isRejection: over
@@ -1696,8 +1694,8 @@ func (w *ChunkWorker) writeChunkSpan(ctx context.Context, items []coretype.Item,
 		metadata[i] = it.MetadataJSON
 	}
 	// Derived chunk text: constituent bodies joined with newlines.
-	// This is the tier-1 default; later tiers may reshape (SR-3.1
-	// summarised chunk text is E8's).
+	// This is the tier-1 default; later tiers may reshape it
+	// (the summary worker supplies summarised chunk text).
 	chunkText := strings.Join(texts, "\n")
 
 	stretch := w.gate.StartStretch(embedgate.ProducerChunk)
@@ -1714,12 +1712,11 @@ func (w *ChunkWorker) writeChunkSpan(ctx context.Context, items []coretype.Item,
 	// batch was chronologically ordered, the first and last items
 	// are the extremes. ConstituentTexts are the texts the chunk text
 	// was built from, so the store skips the write if an item has been
-	// edited or deleted since processRow read the batch (b.ug1).
+	// edited or deleted since processRow read the batch.
 	// ConstituentMetadata and ThreadGroupingGeneration are what the
 	// span's thread walls were decided on, so it also skips the write if
 	// a late root of the span has been re-keyed, or a root stored after
-	// its replies has regrouped a thread of the conversation, since then
-	// (b.4xb).
+	// its replies has regrouped a thread of the conversation, since then.
 	_, skipped, err := w.store.WriteChunk(ctx, store.ChunkWrite{
 		Source:                   items[0].Source,
 		Scope:                    items[0].Scope,

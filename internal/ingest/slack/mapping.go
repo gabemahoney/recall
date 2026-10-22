@@ -17,7 +17,7 @@ package slack
 // plus a Channel context; output is an ingest.Event (or a "skip"
 // signal).
 //
-// # Canonical shape (PM decision, ticket t3.o7w.ve.78.gs)
+// # Canonical shape
 //
 //   - Source        : "slack" (the constant Source below).
 //   - Scope         : the channel ID; channel-id is the stable key.
@@ -39,7 +39,7 @@ package slack
 //                     is omitted, never emitted as "" or null — that
 //                     is a hard requirement of the acceptance criteria.
 //
-// # Skip list (PM decision, enumerated verbatim)
+// # Skip list
 //
 // The skip list is CLOSED. Only these subtypes are skipped as
 // non-content system events:
@@ -153,9 +153,9 @@ func (m Message) hasContent() bool {
 	return strings.TrimSpace(m.Text) != "" || len(m.Blocks) > 0
 }
 
-// skippedSubtypes is the closed enumeration from the PM decision.
+// skippedSubtypes is the closed enumeration of intentionally skipped subtypes.
 // Membership is the ONLY skip criterion for subtyped messages; adding
-// entries is a PM-level change, not an implementation detail.
+// entries is a product behavior change, not an implementation detail.
 var skippedSubtypes = map[string]struct{}{
 	"channel_join":      {},
 	"channel_leave":     {},
@@ -182,8 +182,8 @@ func isSkippedSubtype(subtype string) bool {
 // or it has no content (neither text nor blocks, as in a file-only
 // post). It is the one definition of a skipped message, shared by
 // MapNewMessage and the Slack connector (internal/ingest/slack/
-// slackconn), whose fetched count leaves out exactly these messages
-// (SR-5.4, SR-2.2). The DM guard is not part of it: that is a property
+// slackconn), whose fetched count leaves out exactly these messages.
+// The DM guard is not part of it: that is a property
 // of the channel, not of the message.
 func IsSkippedMessage(m Message) bool {
 	return isSkippedSubtype(m.Subtype) || !m.hasContent()

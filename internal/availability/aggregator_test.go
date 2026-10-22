@@ -1,15 +1,15 @@
 package availability_test
 
-// Tests: SR-8 aggregator matrix (t3.o7w.kh.r3.jo).
+// Tests: aggregator matrix.
 //
-// The aggregator is the safety-critical junction of E14 — every
+// The aggregator is the safety-critical junction of availability — every
 // surface (CLI /status, MCP recall_status, and the
 // query-refusal gate) serializes what this pure function computes. The
-// tests here pin the complete SR-8 matrix table-driven, plus the D5
+// tests here pin the complete matrix table-driven, plus the
 // precedence rules for multi-fault combinations, plus the
 // QueryRefusalReason helper's projection.
 //
-// It also pins the embedder-only fact (SR-14.4, Status.EmbedderOnlyOutage):
+// It also pins the embedder-only fact (Status.EmbedderOnlyOutage):
 // true exactly when the embedder row decides, for the plain and the
 // probe-timeout reason alike, false whenever the database or an upgrade
 // decides, kept through AggregateConnectors, and never altering the
@@ -17,7 +17,7 @@ package availability_test
 // core gate reads, which QueryRefusalReason agrees with. Which modes a
 // verdict serves is core's rule (internal/core/served_modes_test.go).
 //
-// It also pins AggregateConnectors, SR-14.3's connector rules applied
+// It also pins AggregateConnectors, connector rules applied
 // on top of Aggregate's result, on a fixed clock: the 5-minute rule on
 // both sides of its boundary, the never-succeeded case (no startup
 // grace), auth, the error classes and backfilling that leave the ingest
@@ -31,11 +31,11 @@ package availability_test
 // internal/serve (connector_health_test.go); the block's wire shape is
 // pinned in status_serialization_test.go.
 //
-// The ingest source (b.u26) holds the last precedence slot, the one the
+// The ingest source holds the last precedence slot, the one the
 // removed legacy tail held: upgrade, DB, embedder and chunker each name
 // the ingest path before it.
 //
-// SR-10: reasons compare to the exported availability.* constants.
+// Reasons compare to the exported availability.* constants.
 
 import (
 	"reflect"
@@ -70,11 +70,11 @@ func upgradeInProgress(done, total int) availability.UpgradeProbeResult {
 	}
 }
 
-// TestAggregate_SR8Matrix walks every row of the SR-8 matrix plus the
-// D5 precedence combinations. Every case names the exact expected
+// TestAggregate_AvailabilityMatrix walks every row of the matrix plus the
+// precedence combinations. Every case names the exact expected
 // wire-facing PathStatus for both paths and, when relevant, the
 // UpgradeProgress presence.
-func TestAggregate_SR8Matrix(t *testing.T) {
+func TestAggregate_AvailabilityMatrix(t *testing.T) {
 	t.Parallel()
 
 	upgradeReason5of10 := availability.FormatUpgradeReason(
@@ -93,7 +93,7 @@ func TestAggregate_SR8Matrix(t *testing.T) {
 		wantIngestReason string
 		wantUpgrade      *availability.UpgradeProgress
 	}{
-		// -------- SR-8 baseline rows --------
+		// -------- baseline rows --------
 		{
 			name:            "all_healthy_both_operational",
 			db:              upResult(),
@@ -164,7 +164,7 @@ func TestAggregate_SR8Matrix(t *testing.T) {
 			wantUpgrade:      &availability.UpgradeProgress{InProgress: true, Done: 5, Total: 10},
 		},
 
-		// -------- D5 precedence combinations --------
+		// -------- precedence combinations --------
 		{
 			name:             "precedence_embedder_and_chunker_down_embedder_wins_both",
 			db:               upResult(),
@@ -313,7 +313,7 @@ func TestAggregate_UpgradeProgressOnlyWhenUpgrading(t *testing.T) {
 }
 
 // TestAggregate_UpgradeErrorTreatedAsAbsent proves the conservative
-// D5 fallback: an upgrade probe error must NOT force the upgrade
+// Fallback: an upgrade probe error must NOT force the upgrade
 // refusal branch. The aggregator falls through to the other signals.
 func TestAggregate_UpgradeErrorTreatedAsAbsent(t *testing.T) {
 	t.Parallel()
@@ -541,7 +541,7 @@ type errSentinel string
 func (e errSentinel) Error() string { return string(e) }
 
 // -----------------------------------------------------------------------
-// AggregateConnectors (SR-14.3)
+// AggregateConnectors
 // -----------------------------------------------------------------------
 
 // connNow is the fixed probe-clock time every connector row is judged
@@ -599,10 +599,10 @@ func notOperational(reason string) availability.PathStatus {
 	return availability.PathStatus{State: availability.StateNotOperational, Reason: reason}
 }
 
-// TestAggregateConnectors_SR14_3Matrix walks the connector rules with
+// TestAggregateConnectors_HealthMatrix walks the connector rules with
 // every existing condition clear: only the connector records decide
 // the ingest path, and the query path stays operational throughout.
-func TestAggregateConnectors_SR14_3Matrix(t *testing.T) {
+func TestAggregateConnectors_HealthMatrix(t *testing.T) {
 	t.Parallel()
 	stale := availability.ConnectorStaleAfter
 	cases := []struct {
@@ -827,7 +827,7 @@ func TestAggregateConnectors_BlockEntries(t *testing.T) {
 }
 
 // TestAggregateConnectors_RateLimitThreadWindowsAndRequestCounts pins
-// the request-accounting fields of the block (SR-4.3, SR-5.2): the
+// the request-accounting fields of the block: the
 // rate-limited flag as recorded; the thread windows as Go durations, and
 // none for a kind without them; the request counts copied (a later
 // change to the record's slice does not reach the block), and none when
@@ -874,7 +874,7 @@ func TestAggregateConnectors_RateLimitThreadWindowsAndRequestCounts(t *testing.T
 }
 
 // TestAggregateConnectors_RescanWindowAndPeriod pins the rescan fields
-// of the block (SR-5.4, SR-14.3): the configured rescan window and
+// of the block: the configured rescan window and
 // period as Go durations, recorded health or not, each mapped on its
 // own, and neither for a record whose kind runs no rescan (zero).
 func TestAggregateConnectors_RescanWindowAndPeriod(t *testing.T) {
@@ -917,8 +917,7 @@ func TestAggregateConnectors_RescanWindowAndPeriod(t *testing.T) {
 	}
 }
 
-// TestAggregateConnectors_ReasonNamesInstanceAndClass pins SR-14.3's
-// reason text: fixed text naming the instance and, when one is
+// TestAggregateConnectors_ReasonNamesInstanceAndClass pins reason text: fixed text naming the instance and, when one is
 // recorded, its state, and never a conversation, even when the
 // instance's recorded class is conversation_unavailable.
 func TestAggregateConnectors_ReasonNamesInstanceAndClass(t *testing.T) {

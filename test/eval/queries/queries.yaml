@@ -288,7 +288,7 @@
 
 # ---- current-decision ------------------------------------------------------
 #
-# kind: current_decision (b.55k) grades whether the answer reflects a
+# kind: current_decision grades whether the answer reflects a
 # decision as it stands now rather than a superseded version of it.
 #   - item_ids / item_refs hold the CURRENT set: every message stating
 #     the decision now in force (the final statement plus any later

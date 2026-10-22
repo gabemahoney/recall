@@ -1,7 +1,6 @@
 package testkit
 
-// Tests: the run-time test-secret plumbing in secrets.go (SR-18.2,
-// SR-18.3): a TestSecret never renders its value; each generator yields
+// Tests: the run-time test-secret plumbing in secrets.go: a TestSecret never renders its value; each generator yields
 // the shape it names; WriteSecretsFile writes each variant at the
 // default or override location with the matching pins, inside test-owned
 // directories its owner removes; token entries (SecretsFixture.Tokens)

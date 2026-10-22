@@ -1,8 +1,7 @@
-// Real-TEI smoke test (t3.o7w.cc.v8.5m). This is the PRE-E16
-// real-backend contact point: the unit tier normally runs with no TEI
-// and no GPU, so without this file the first real-backend contact
-// would be E16 — risking a late discovery of wire / model-name /
-// dimension mismatches. When RECALL_TEI_SMOKE_URL is unset the test
+// Real-TEI smoke test. This is an early real-backend contact point:
+// the unit tier normally runs with no TEI and no GPU, so without this
+// file wire / model-name / dimension mismatches could remain undiscovered
+// until release. When RECALL_TEI_SMOKE_URL is unset the test
 // skips cleanly and the no-network guarantee still holds. When set to
 // a loopback TEI endpoint serving Qwen3-Embedding-0.6B, the test
 // probes identity + dimension and embeds a single text plus a small
@@ -32,7 +31,7 @@ const smokeEnvVar = "RECALL_TEI_SMOKE_URL"
 
 // expectedSmokeModelSubstring is the substring the smoke test asserts
 // against Probe().ModelID when the endpoint is up. TEI's /info reports
-// the served model identifier verbatim, and E3's contract names
+// the served model identifier verbatim, and the contract names
 // Qwen3-Embedding-0.6B. A substring match tolerates HF path prefixes
 // ("Qwen/Qwen3-Embedding-0.6B") without hard-coding the exact form.
 const expectedSmokeModelSubstring = "Qwen3-Embedding-0.6B"

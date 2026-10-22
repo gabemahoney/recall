@@ -1,8 +1,8 @@
 package main
 
-// The `recall topic` group and its `usage` binding (SR-14.1, SR-14.2,
-// SR-7.3 CLI rendering, SR-7.4 fixed parse texts, SR-5.1 supplied owner,
-// SR-1.1 no disabled-mode warning), driven in-process through Execute
+// The `recall topic` group and its `usage` binding (CLI rendering, fixed
+// parse texts, supplied owner,
+// no disabled-mode warning), driven in-process through Execute
 // under isolate(). One case per tier of core's error catalogue is checked
 // as CLI rendering, not the tier table (internal/core's Topic tests own
 // that).
@@ -35,7 +35,7 @@ package main
 //   - no disabled-mode warning on any Topic command in a disabled-mode
 //     deployment, where `poster list` does write it.
 //
-// The add binding (SR-5.1, SR-4.5, SR-7.1) is tested below the usage tests:
+// The add binding is tested below the usage tests:
 // the input forms and their positions, the splitting of a file or standard
 // input, the per-call limit past 1 MiB and the streaming of a large input,
 // the unreadable-file text, the tier-1 and tier-5 texts and the add table
@@ -129,7 +129,7 @@ func topicSecretsTT(t *testing.T) *testkit.WrittenSecrets {
 	isolate(t)
 	w := writeSecretsSR(t, testkit.SecretsFixture{})
 	t.Setenv(adminVarTT, w.AdminSecret.Reveal())
-	// Every transaction an in-process add makes is checked against SR-17.6.
+	// Every transaction an in-process add makes is checked against the write-lock limits.
 	testkit.LogTopicTxToFile(t)
 	return w
 }
@@ -568,7 +568,7 @@ func TestTopicAdd_InputForms(t *testing.T) {
 	}
 }
 
-// TestTopicAdd_InputFileContents: the splitting rule (SR-5.1): U+0000
+// TestTopicAdd_InputFileContents: the splitting rule: U+0000
 // separates items, one trailing U+0000 is dropped, a lone U+0000 is one
 // empty item, and bytes are kept exactly: a second add of the same items as
 // positionals finds every one already present.
@@ -683,7 +683,7 @@ func (r *patternReaderTT) Read(p []byte) (int, error) {
 
 // TestTopicAdd_StreamsLargeInput: an input many times the limit is counted
 // to its true total while the binding's allocations stay a small multiple of
-// the limit, not of the input (SR-4.5): the reader is a generator, so no
+// the limit, not of the input: the reader is a generator, so no
 // test buffer holds the input either.
 func TestTopicAdd_StreamsLargeInput(t *testing.T) {
 	stream := testkit.TopicAddLargeStream()

@@ -1,13 +1,13 @@
 package acceptance
 
-// SR-2.3 acceptance: refusal request-id PLACEMENT across both
-// surfaces (Task t2.vfd.1g.fw, subtask t3.vfd.1g.fw.eo).
+// acceptance: refusal request-id PLACEMENT across both
+// surfaces.
 //
 // # Contract under test
 //
 // When a query is refused, every surface echoes the refusal request-id
 // ADJACENT to — never inside — the byte-identical reason string, and
-// omits the id entirely when it is empty (SR-2.3):
+// omits the id entirely when it is empty:
 //
 //   - CLI: the exact reason constant reaches stderr byte-identical
 //     (cobra renders "Error: <reason>"), PLUS a SEPARATE stderr line
@@ -23,13 +23,13 @@ package acceptance
 // This file reuses the established refusal harness: a real `recall
 // serve` subprocess (startStatusHarness) wired to a FakeTEIServer.
 // SetHealthy(false) makes the embedder tier probe genuinely fail, so
-// the SR-8 pre-dispatch gate refuses every query with
+// the pre-dispatch gate refuses every query with
 // availability.ReasonEmbedderDown across both surfaces. Reason
 // bytes are pinned exactly against the availability constant; the id is
 // asserted for placement (adjacency) and shape (testkit UUID helper),
 // never for a specific value.
 //
-// # The empty-id omission case (PM-required)
+// # The empty-id omission case (Required)
 //
 // A pre-feature cursor carries no request-id: CursorPayload.RequestID is
 // an additive, omitempty v1 field, so a token built by the internal/core
@@ -37,16 +37,16 @@ package acceptance
 // before the feature and decodes to the empty id on continuation. We
 // build such a browse-mode cursor directly via core.EncodeCursor (the
 // "pre-feature cursor built via internal/core codec" seam), then continue
-// it against the down embedder. The SR-8 gate refuses the continuation
+// it against the down embedder. The gate refuses the continuation
 // BEFORE any retrieval runs, and the refusal echoes the cursor's id —
 // empty — so every surface must OMIT the id: CLI emits no request_id
 // stderr line, MCP's payload is byte-identical to the bare reason.
 // Absence is asserted explicitly.
 //
-// # Caller refusals in a connector deployment (SR-11.3, SR-18.5)
+// # Caller refusals in a connector deployment
 //
 // The second half of this file runs `recall serve` on a connector
-// deployment (Epic 10's connector fixture, fake sidecars only) with a
+// deployment (the connector fixture, fake sidecars only) with a
 // secrets file holding a run-time admin secret (ServeOptions.Secrets).
 // The admin secret, and the wrong secret, are declared only through the
 // named-variable form (testkit.CallerEnv), never on argv. Pinned:
@@ -91,7 +91,7 @@ import (
 
 const (
 	// refusalIDPlacementQueryText is the ranked-mode text payload. Its
-	// content is irrelevant — the SR-8 gate refuses BEFORE mode
+	// content is irrelevant — the gate refuses BEFORE mode
 	// dispatch — but a non-empty value keeps the semantic request valid
 	// up to the gate.
 	refusalIDPlacementQueryText = "hello"
@@ -114,14 +114,14 @@ const (
 )
 
 // TestRefusalRequestID_Placement_AllSurfaces drives a genuine
-// embedder-down refusal on both surfaces and pins the SR-2.3 id
+// embedder-down refusal on both surfaces and pins the id
 // placement contract, then the empty-id omission case.
 func TestRefusalRequestID_Placement_AllSurfaces(t *testing.T) {
 	t.Parallel()
 	tei := testkit.StartFakeTEIServer(t)
 	// Down from the start: startup routes to embedder-down (the model
 	// check never runs against a 503 /info), and every query — fresh or
-	// a pre-feature-cursor continuation — trips the SR-8 gate.
+	// a pre-feature-cursor continuation — trips the gate.
 	tei.SetHealthy(false)
 	llama := testkit.StartFakeLlamaServer(t)
 
@@ -165,7 +165,7 @@ func TestRefusalRequestID_Placement_AllSurfaces(t *testing.T) {
 	// -----------------------------------------------------------------
 	t.Run("empty_id_omitted_on_prefeature_cursor", func(t *testing.T) {
 		// A browse-mode pre-feature cursor built directly via the codec.
-		// Continuing it trips the SR-8 gate (embedder down); the refusal
+		// Continuing it trips the gate (embedder down); the refusal
 		// echoes the cursor's id — empty — so every surface must omit it.
 		preFeatureCursor := mintPreFeatureCursor(t)
 
@@ -191,13 +191,13 @@ func TestRefusalRequestID_Placement_AllSurfaces(t *testing.T) {
 // -----------------------------------------------------------------------
 
 // mintPreFeatureCursor builds a browse-mode continuation cursor with NO
-// request-id, exactly as a token minted before the SR-2.3 feature would
+// request-id, exactly as a token minted before the feature would
 // decode. CursorPayload.RequestID is an additive, omitempty v1 field, so
 // encoding a payload whose RequestID is "" produces the pre-feature wire
 // shape — and DecodeCursor yields the empty id. The payload carries a
 // browse NormalizedQuery with MaxTotal well above Delivered so the
 // continuation is NOT a quota-exhausted early return (which would emit an
-// empty page WITHOUT reaching the SR-8 gate); the gate refuses the
+// empty page WITHOUT reaching the gate); the gate refuses the
 // continuation before any retrieval touches the (empty) keyset position.
 func mintPreFeatureCursor(t *testing.T) string {
 	t.Helper()
@@ -218,7 +218,7 @@ func mintBrowseCursor(t *testing.T, requestID string) string {
 		ReferenceTime: time.Now().UTC(),
 		Delivered:     0, // quota = MaxTotal - 0 > 0 → reaches the gate
 		// Position zero value: the keyset anchor is never consulted
-		// because the SR-8 gate refuses before retrieval runs.
+		// because the gate refuses before retrieval runs.
 		// An empty RequestID is the pre-feature shape.
 		RequestID: requestID,
 	}
@@ -292,14 +292,14 @@ func assertCLIRefusalReasonBytes(t *testing.T, stderr []byte, wantReason string)
 	}
 }
 
-// assertCLIRequestIDLinePresent pins the SR-2.3 CLI placement: a
+// assertCLIRequestIDLinePresent pins the CLI placement: a
 // dedicated `request_id: <uuid>` stderr line whose id is well-formed and
 // is NOT embedded inside the reason line.
 func assertCLIRequestIDLinePresent(t *testing.T, stderr []byte, wantReason string) {
 	t.Helper()
 	id, ok := cliRequestIDLineValue(stderr)
 	if !ok {
-		t.Fatalf("CLI stderr missing a %q line (SR-2.3 adjacent id)\n--- stderr ---\n%s", cliRequestIDLinePrefix, stderr)
+		t.Fatalf("CLI stderr missing a %q line (adjacent id)\n--- stderr ---\n%s", cliRequestIDLinePrefix, stderr)
 	}
 	if !testkit.WellFormedRequestID(id) {
 		t.Errorf("CLI request_id %q is not a well-formed v4 UUID", id)
@@ -309,7 +309,7 @@ func assertCLIRequestIDLinePresent(t *testing.T, stderr []byte, wantReason strin
 	// also carry the id.
 	for _, line := range strings.Split(string(stderr), "\n") {
 		if strings.Contains(line, wantReason) && strings.Contains(line, id) {
-			t.Errorf("CLI id %q is embedded in the reason line %q; SR-2.3 requires adjacency", id, line)
+			t.Errorf("CLI id %q is embedded in the reason line %q; the contract requires adjacency", id, line)
 		}
 	}
 }
@@ -319,7 +319,7 @@ func assertCLIRequestIDLinePresent(t *testing.T, stderr []byte, wantReason strin
 func assertCLINoRequestIDLine(t *testing.T, stderr []byte) {
 	t.Helper()
 	if _, ok := cliRequestIDLineValue(stderr); ok {
-		t.Errorf("CLI emitted a request_id line for an empty-id refusal; SR-2.3 requires omission\n--- stderr ---\n%s", stderr)
+		t.Errorf("CLI emitted a request_id line for an empty-id refusal; the contract requires omission\n--- stderr ---\n%s", stderr)
 	}
 }
 
@@ -373,7 +373,7 @@ func callRefusalMCP(t *testing.T, ctx context.Context, h *testkit.ServeHarness, 
 	return res
 }
 
-// assertMCPRefusalReasonAndAdjacentID pins the SR-2.3 MCP placement: a
+// assertMCPRefusalReasonAndAdjacentID pins the MCP placement: a
 // single IsError=true TextContent whose text is exactly
 // `<reason>\nrequest_id: <uuid>` — the reason bytes verbatim, then a
 // newline-separated request_id line in the SAME block, with a well-formed
@@ -389,7 +389,7 @@ func assertMCPRefusalReasonAndAdjacentID(t *testing.T, res *sdk.CallToolResult, 
 	}
 	rest := strings.TrimPrefix(got, wantReason)
 	if !strings.HasPrefix(rest, mcpRequestIDLineSep) {
-		t.Fatalf("MCP refusal text %q: reason is not followed by %q (SR-2.3 adjacency)", got, mcpRequestIDLineSep)
+		t.Fatalf("MCP refusal text %q: reason is not followed by %q (adjacency)", got, mcpRequestIDLineSep)
 	}
 	id := strings.TrimPrefix(rest, mcpRequestIDLineSep)
 	if !testkit.WellFormedRequestID(id) {
@@ -397,7 +397,7 @@ func assertMCPRefusalReasonAndAdjacentID(t *testing.T, res *sdk.CallToolResult, 
 	}
 	// The id must live AFTER the reason bytes, never inside them.
 	if strings.Contains(wantReason, id) {
-		t.Errorf("MCP id %q appears inside the reason %q; SR-2.3 requires adjacency", id, wantReason)
+		t.Errorf("MCP id %q appears inside the reason %q; the contract requires adjacency", id, wantReason)
 	}
 }
 

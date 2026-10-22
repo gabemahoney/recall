@@ -37,8 +37,8 @@ package store
 //
 // In the single commit, source rows and collapse by-bytes probes share
 // t.reads: together they examine at most TopicValueReadBound entries. Each
-// Topic's largest-value index walk has its own separate bound, as SR-8.1
-// specifies. Staged checks close each bounded source snapshot before the
+// Topic's largest-value index walk has its own separate bound. Staged checks
+// close each bounded source snapshot before the
 // duplicate-probe snapshots, continuing even one collision bucket across
 // snapshots; the largest-value walks continue through the shared alias helper.
 // The owner lease protects the checks, stage-aware collapse marks and publish.
@@ -452,7 +452,7 @@ func (s *Store) mergeTopicsCommit(ctx context.Context, t *topicTx, req TopicMerg
 	}
 	facts := TopicMergeFacts{KeySize: topicKeyRowsSize(intoKeys) + topicKeyRowsSize(fromKeys) + 1}
 	for _, id := range []int64{r.intoID, r.fromID} {
-		// The largest-value index bound is separate for each Topic (SR-8.1).
+		// The largest-value index bound is separate for each Topic.
 		var rc topicReadCounter
 		n, err := largestLiveTopicValue(ctx, t, &rc, r.owner.OwnerID, id)
 		if err != nil {

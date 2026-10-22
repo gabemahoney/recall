@@ -1,15 +1,15 @@
 package main
 
-// `recall mcp-stdio` binding (SR-2, E1 Task gy subtask o7). This file
+// `recall mcp-stdio` binding. This file
 // is the stdio side of the MCP surface: a bridge subcommand that
 // re-serves a running `recall serve` process's loopback HTTP MCP
 // endpoint over its own stdin/stdout, so a standard stdio MCP client
 // (e.g. a `claude -p --mcp-config` command entry) drives the recall
-// tools against live resident state (SR-9.1).
+// tools against live resident state.
 //
 // # No tool logic here
 //
-// This bridge carries no recall tool logic (SR-2.2). It advertises the
+// This bridge carries no recall tool logic. It advertises the
 // tool set internal/mcp's Tools returns — the very descriptors serve
 // registers, compiled into this same binary — so its tools/list is
 // byte-identical to serve's and is answered even while serve is down.
@@ -26,7 +26,7 @@ package main
 // upstream result unchanged (but for the resultType a 2026-07-28 caller
 // needs, see "Protocol revisions"). Consequently a hallucinated tool name is
 // forwarded to the resident process (which owns the authoritative
-// unknown-tool error, SR-4.4) rather than being rejected bridge-local,
+// unknown-tool error) rather than being rejected bridge-local,
 // and no local schema validation runs for tools/call. Apart from an
 // oversized call, which the middleware refuses itself (see "Sizes"), the
 // shapes the bridge rejects locally without forwarding are exactly the
@@ -40,10 +40,10 @@ package main
 // hardcoded tool-name list and no raw JSON-RPC frame pumping — the SDK
 // client/server pair owns the wire on both sides.
 //
-// # Accepted deviations (SR-5)
+// # Accepted deviations
 //
 //   - tools/list is this binary's own list (mcp.Tools), never asked of
-//     the resident process, and is static (SR-5.2). A resident process
+//     the resident process, and is static. A resident process
 //     running a different build may accept a different set. The bridge
 //     never rejects a tool by name, so the resident process stays the
 //     authority on tool names and arguments; the bridge answers a call
@@ -51,7 +51,7 @@ package main
 //     unreachable, or the request over serve's size limit).
 //   - the stdio client's initialize handshake is answered by the
 //     local server, so serverInfo/capabilities are the bridge's, not
-//     upstream's (SR-5.1). Parity binds tool results only.
+//     upstream's. Parity binds tool results only.
 //   - the forwarding middleware drops req.Params.Meta (the inbound
 //     stdio _meta) when relaying tools/call upstream; only Name and
 //     Arguments cross. The go-sdk v1.8.0 stateful HTTP server rejects
@@ -75,7 +75,7 @@ package main
 //     result it serves under that revision, unless that key is already
 //     there.
 //
-// # Protocol revisions (b.tzh)
+// # Protocol revisions
 //
 // The local server is the go-sdk's, so the bridge is dual-era: it answers
 // a legacy client's initialize (negotiating 2025-11-25 or older, whatever
@@ -190,7 +190,7 @@ package main
 //     rather than left to the SDK default, so the largest Topic page is
 //     delivered intact.
 //
-// # Caller declaration (SR-11.1, SR-11.5)
+// # Caller declaration
 //
 // The global --principal / --principal-env declaration is resolved once,
 // before the bridge starts, and sent as the mcp.PrincipalHeader on every
@@ -214,7 +214,7 @@ package main
 // written to stdout, with the fixed mcp.UnrepresentablePrincipalText.
 // The value never appears in stderr, error texts or forwarded results.
 //
-// # Dependency charter (SR-2.5)
+// # Dependency charter
 //
 // Bridge code lives under cmd/recall only. Imports are limited to the
 // go-sdk client/stdio transport API, internal/mcp (loopback, header and
@@ -259,8 +259,8 @@ import (
 // The global --state-dir flag (env: RECALL_STATE_DIR) is inherited
 // from the root command; this bridge does not open the state
 // directory itself (the resident process owns it), but the flag stays
-// available so a shared invocation contract holds across surfaces
-// (SR-2.1); given empty or whitespace-only it is refused before the
+// available so a shared invocation contract holds across surfaces;
+// given empty or whitespace-only it is refused before the
 // bridge starts, as on every command (statedirflag.go). The global
 // --principal / --principal-env declaration is forwarded upstream as a
 // header (see the file comment).
@@ -268,7 +268,7 @@ import (
 // The stdout writer in the constructor's uniform (flags, stdout,
 // stderr) signature is intentionally unused here: the stdio MCP
 // transport binds os.Stdin/os.Stdout directly (see runMCPStdio), and
-// stdout belongs exclusively to that transport (SR-2.5). Only stderr —
+// stdout belongs exclusively to that transport. Only stderr —
 // the diagnostics sink — is threaded through.
 func newMCPStdioCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 	_ = stdout // owned by the stdio MCP transport, not this subcommand
@@ -319,7 +319,7 @@ func loopbackMCPEndpoint(port int) string {
 //
 // No stdout writer is threaded in: serving happens over
 // sdk.StdioTransport, which binds os.Stdin/os.Stdout directly, and
-// stdout belongs exclusively to that transport (SR-2.5). Diagnostics
+// stdout belongs exclusively to that transport. Diagnostics
 // go to the injected stderr.
 //
 // principal is the resolved caller declaration ("" = none), sent as the
@@ -1016,7 +1016,7 @@ func newBridgeServer(up *upstream) *sdk.Server {
 	// in handleReceive — before per-method dispatch and before the local
 	// Server.callTool "unknown tool" rejection. This is what lets a
 	// hallucinated tool name reach the resident process instead of being
-	// rejected bridge-local (SR-4.4).
+	// rejected bridge-local.
 	local.AddReceivingMiddleware(forwardCallToolMiddleware(up))
 	return local
 }
@@ -1034,7 +1034,7 @@ func newBridgeServer(up *upstream) *sdk.Server {
 // absent from the advertised set with a bridge-local "unknown tool"
 // error. Relaying here means the resident process is the sole authority
 // on what it accepts: hallucinated names, argument schemas, and result
-// content all round-trip through upstream unchanged (SR-2.2, SR-4.4). No
+// content all round-trip through upstream unchanged. No
 // local schema validation runs for tools/call.
 //
 // The receiving-side params arrive as *sdk.CallToolParamsRaw; only Name
@@ -1177,7 +1177,7 @@ func refuseRedirect(*http.Request, []*http.Request) error { return http.ErrUseLa
 // without it. It clones the request first, as http.RoundTripper
 // requires, so the caller's request is never modified.
 //
-// value is never printed (SR-11.4, SR-15.2): every fmt rendering of the
+// value is never printed: every fmt rendering of the
 // round tripper is core.CallerPlaceholder, and the value sits behind a
 // pointer, so a reflective print of an enclosing value (an http.Client,
 // the SDK transport) that reaches the struct without calling its

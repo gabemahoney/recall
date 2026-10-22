@@ -8,7 +8,7 @@ package testkit
 // delivered envelope). The production WRITE path is the sole property of
 // internal/store (querylog.go); this file is the sole TESTKIT READ path
 // for all three tables, so no test outside package testkit hand-writes SQL
-// against them (SR-7.3). Task 2's core tests and Task 3's acceptance
+// against them. Core tests and acceptance
 // tests both reach the tables through the helpers here.
 //
 // # Two readers, one shape
@@ -48,7 +48,7 @@ import (
 	"github.com/gabemahoney/recall/internal/store"
 )
 
-// QueryLogEntry is one query_log row (SR-1.1) as read back for
+// QueryLogEntry is one query_log row as read back for
 // assertions. Columns the schema leaves nullable are modeled explicitly
 // with sql.Null* wrappers so a refusal row (which carries no result
 // counts) or a partially-populated row round-trips its NULLs faithfully
@@ -59,12 +59,12 @@ import (
 // Surface carries the core.Surface constant type (not a bare string) so
 // assertions compare against core.SurfaceCLI / core.SurfaceMCP / etc.
 // rather than surface-label literals — the same no-literals discipline
-// SR-10.1 enforces for corpus text.
+// enforces for corpus text.
 type QueryLogEntry struct {
 	Operation       sql.NullString  // NULL for message rows; set exactly for Topic rows
 	TopicParamsJSON sql.NullString  // allowlisted submitted Topic parameters, or NULL
 	ID              int64           // query_log.id (AUTOINCREMENT PK)
-	RequestID       string          // canonical UUIDv4 (SR-2.1); UNIQUE NOT NULL
+	RequestID       string          // canonical UUIDv4; UNIQUE NOT NULL
 	Timestamp       int64           // unix seconds; NOT NULL
 	Surface         core.Surface    // cli | rest | mcp | direct; NOT NULL
 	Text            sql.NullString  // raw query text (nullable)
@@ -80,7 +80,7 @@ type QueryLogEntry struct {
 	HasMore         sql.NullBool    // more pages available (nullable)
 }
 
-// QueryResultEntry is one query_results row (SR-1.1) as read back for
+// QueryResultEntry is one query_results row as read back for
 // assertions: a delivered envelope attributed to its query_log row. All
 // four columns are NOT NULL in the schema, so no wrappers are needed.
 type QueryResultEntry struct {
@@ -282,12 +282,12 @@ func SmallestConstituentID(env coretype.Envelope) int64 {
 	return min
 }
 
-// BreakQueryLog is the SR-7.3 forced-write-failure fixture: it renames
+// BreakQueryLog is the forced-write-failure fixture: it renames
 // the query_log table out from under a LIVE store handle so the next
 // InsertQueryLog / AppendQueryResults on that handle fails at the SQL
 // layer ("no such table: query_log"). This is how a test drives the
 // query-log capture write into a genuine write failure to exercise
-// SR-3.4 failure-isolation — the caller decides whether a logging failure
+// failure-isolation — the caller decides whether a logging failure
 // aborts the surrounding query — WITHOUT stubbing the store or mocking
 // the driver.
 //

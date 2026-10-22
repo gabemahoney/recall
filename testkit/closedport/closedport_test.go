@@ -1,18 +1,16 @@
 package closedport_test
 
-// Tests: Reserve (closedport.go, b.zjo).
+// Tests: Reserve (closedport.go).
 //
 // While the test that reserved the port runs, a dial to 127.0.0.1 on it
 // is refused, and nothing can take the port where such a dial would reach
 // it: a listen by number on 127.0.0.1, the IPv4 wildcard or the
-// dual-stack wildcard fails, and the kernel hands the port neither to a
-// :0 listener on 127.0.0.1 nor to an outgoing connection as its local
+// dual-stack wildcard fails, and the kernel hands the port neither to a :0 listener on 127.0.0.1 nor to an outgoing connection as its local
 // end. Those two are made deterministic by narrowing the socket's own
 // ephemeral range to the port alone (IP_LOCAL_PORT_RANGE, Linux 6.3 and
 // later), so the kernel can hand that socket the port or nothing. Once
 // the test that reserved the port has ended, every one of those takes
-// the port, so no refusal above is vacuous. A port picked by listening on
-// :0 and closing the listener (testkit.PickFreePort, or any other
+// the port, so no refusal above is vacuous. A port picked by listening on :0 and closing the listener (testkit.PickFreePort, or any other
 // bind-:0-then-close helper) is taken by every one of them while the test
 // runs.
 
@@ -28,7 +26,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/gabemahoney/recall/testkit/closedport"
-	_ "github.com/gabemahoney/recall/testkit/proctmp" // a private, reaped TMPDIR for this test binary (b.hwb)
+	_ "github.com/gabemahoney/recall/testkit/proctmp" // a private, reaped TMPDIR for this test binary
 )
 
 const (

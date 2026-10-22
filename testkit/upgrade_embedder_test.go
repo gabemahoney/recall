@@ -1,6 +1,6 @@
 package testkit
 
-// Self-tests for the E15 upgrade-test fake embedder (t3.o7w.zn.3b.f1).
+// Self-tests for the upgrade-test fake embedder.
 //
 // Coverage:
 //
@@ -157,7 +157,7 @@ func TestUpgradeFakeEmbedder_RejectsUnknownModelID(t *testing.T) {
 	}
 }
 
-// TestUpgradeFakeEmbedder_RefuseProbeForModel drives the SR-4.2
+// TestUpgradeFakeEmbedder_RefuseProbeForModel drives the
 // "unservable" fault: when the configured (target) model ID matches
 // the refuse list, Probe returns a BackendUnreachableError.
 func TestUpgradeFakeEmbedder_RefuseProbeForModel(t *testing.T) {
@@ -209,7 +209,7 @@ func TestUpgradeFakeEmbedder_RefuseProbeAlways(t *testing.T) {
 	}
 }
 
-// TestUpgradeFakeEmbedder_ProbeDimension drives the SR-4.2 dimension-
+// TestUpgradeFakeEmbedder_ProbeDimension drives the dimension-
 // mismatch fault: Probe reports whatever dim the option requested,
 // letting the loader's fault-iv branch fire.
 func TestUpgradeFakeEmbedder_ProbeDimension(t *testing.T) {

@@ -1,10 +1,10 @@
 package store
 
-// Annotation write API (SR-1.6). E1 laid down the annotations table and
-// the read-side attach (see items.go: attachAnnotations); this file is
+// Annotation write API. The annotations table and the read-side
+// attachment (see items.go: attachAnnotations) support reads; this file is
 // the sole production write path. The API surface is deliberately
 // insert-flavored only — there is no delete/update/mutate method by
-// design. SR-1.6's "annotations accumulate; no runtime operation
+// design. "Annotations accumulate; no runtime operation
 // removes them except the item-delete cascade" is enforced structurally
 // (no symbol to call) rather than by a runtime check.
 //
@@ -16,7 +16,7 @@ package store
 // disguised as an insert). Attaching the same key with a DIFFERENT value
 // accumulates an additional row (multi-valued keys) — that is not a
 // duplicate: overwriting the older value would be deletion-in-disguise
-// and violate SR-1.6.
+// and violate the accumulation rule.
 //
 // # Atomicity
 //
@@ -42,7 +42,7 @@ import (
 
 // AnnotationEntry is one (key, value) pair to attach to an item as a
 // kv-kind annotation. Value may be the empty string — a legitimate
-// "key-exists marker" per SR-1.6 (the CLI --set K= form and E10's
+// "key-exists marker" (the CLI --set K= form and
 // structured surfaces both rely on this).
 type AnnotationEntry struct {
 	Key   string
@@ -60,7 +60,7 @@ type AttachOutcome struct {
 
 // AttachAnnotationsResult carries the outcome slices in the same order
 // as the AttachAnnotations input slices. Callers that surface a
-// summary to users (the core Annotate result type, E10 bindings)
+// summary to users (the core Annotate result type and bindings)
 // aggregate over these.
 type AttachAnnotationsResult struct {
 	TagOutcomes   []AttachOutcome
@@ -90,7 +90,7 @@ func (s *Store) AttachAnnotations(ctx context.Context, itemID int64, tags []stri
 }
 
 // AttachAnnotationsWithin is AttachAnnotations under a conversation
-// restriction (SR-12.4 item 9, the caller annotate). The restriction is
+// restriction (used by annotate). The restriction is
 // applied by the existence probe, inside the write transaction and ahead
 // of every write, so an item outside a restricted set returns ErrNotFound
 // exactly as a nonexistent item does and no row is written. Because the

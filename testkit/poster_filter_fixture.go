@@ -1,10 +1,10 @@
 package testkit
 
-// The poster-filter fixture (SR-9.1, SR-9.2, SR-18.2): the posters,
+// The poster-filter fixture: the posters,
 // rename histories, conversations and messages that the query poster
 // filter (--poster / poster, matched_posters) and the posters on hits
 // share, in process (core) and through a real serve (CLI, MCP, parity,
-// visibility, the Epic 17 demo). Read-only for every consumer: a test
+// visibility, the filter demo). Read-only for every consumer: a test
 // needing another case adds it here, with its hand-derived outcome.
 //
 // # Identity
@@ -12,9 +12,9 @@ package testkit
 // One connector instance, PosterFilterInstance (`work`). Every native
 // poster ID is "U0EXAMPLEP" and two digits, every conversation
 // "C0EXAMPLEP" and one digit, every message "M0PFILTER" and two digits
-// (REQ-0 placeholders). Every poster and conversation name shares the
+// (placeholders). Every poster and conversation name shares the
 // stem "Ostrevane"; the stem (in three cases), the ID prefixes and the
-// conversation tokens are registered in the SR-10.1 deny-set
+// conversation tokens are registered in the deny-set
 // (AllPosterFilterIDLiterals, AllPosterFilterTextLiterals). Identifiers
 // name roles, never a person.
 //
@@ -760,7 +760,7 @@ func (s PosterFilterState) ItemIDs(tb testing.TB, msgs []PosterFilterMessage) []
 // ---------------------------------------------------------------------
 
 // AllPosterFilterIDLiterals enumerates the fixture's distinctive IDs for
-// the SR-10.1 deny-set: the poster, conversation and message ID
+// the deny-set: the poster, conversation and message ID
 // prefixes, which cover every ID by substring. The instance is generic
 // and not listed.
 var AllPosterFilterIDLiterals = []string{

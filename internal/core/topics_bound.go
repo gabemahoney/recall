@@ -1,6 +1,6 @@
 package core
 
-// The Topic embedding bound and its fixed overhead (SR-4.4, SR-3.4).
+// The Topic embedding bound and its fixed overhead.
 //
 // These two constants are the single source of truth for the bound. They
 // are the same for every model and deployment: neither is configured, and
@@ -24,7 +24,7 @@ const TopicEmbeddingBound = 8000
 const TopicEmbeddingOverhead = 64
 
 // TopicPerCallLimit is the most bytes of value text (or alias text) one
-// add, remove, alias add or alias remove carries in total (SR-4.5): the
+// add, remove, alias add or alias remove carries in total: the
 // sum of every item's bytes as received, duplicates included. It is the
 // single source for the bindings, the value-input accumulator
 // (TopicValueInput) and testkit's size builders.

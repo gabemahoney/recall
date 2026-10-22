@@ -1,7 +1,6 @@
 package testkit
 
-// Stable, reused scratch locations for the test suites' build helpers
-// (b.r1z). Replaces the per-`go test`-invocation os.MkdirTemp trees that
+// Stable, reused scratch locations for the test suites' build helpers. Replaces the per-`go test`-invocation os.MkdirTemp trees that
 // leaked 8+ GB into the home filesystem.
 //
 // # Why this exists
@@ -12,7 +11,7 @@ package testkit
 // lives under $TMPDIR and is reaped by the OS" — that premise is FALSE on
 // a host whose os.TempDir()/$TMPDIR resolves onto a filesystem with no
 // reaper. On such a host nothing deleted the trees; 621 of them (~21 MB each, each holding a compiled
-// recall binary) accumulated over three days. See b.r1z.
+// recall binary) accumulated over three days.
 //
 // # The fix: one reused, self-limiting location
 //
@@ -22,7 +21,7 @@ package testkit
 // nothing random left under $TMPDIR, and a subsequent run reuses the same
 // path.
 //
-// # One instance per process, never one shared copy (b.514)
+// # One instance per process, never one shared copy
 //
 // os.UserCacheDir() is per-USER, not per-worktree or per-process: every
 // worktree and every parallel `go test` process resolves the SAME stable
@@ -31,7 +30,7 @@ package testkit
 // still read or exec'd), which makes a process's first use of the artifact
 // wait out the WHOLE LIFETIME of every other process holding it: testkit's
 // few seconds of real work would end only when the ~8-minute acceptance
-// binary exits, and under load both hit go test's 10m timeout (b.514). One
+// binary exits, and under load both hit go test's 10m timeout. One
 // shared path also cannot hold two worktrees' differing recall binaries at
 // the same moment, and two processes taking two artifacts in opposite
 // orders could deadlock.
@@ -45,7 +44,7 @@ package testkit
 // the dir holds one instance per live process plus whatever processes that
 // exited since the last call left behind: still self-limiting. The
 // instance mechanism lives in package proctmp, which uses it to give each
-// test process a private, reaped temp dir as well (b.hwb).
+// test process a private, reaped temp dir as well.
 
 import (
 	"fmt"
@@ -69,9 +68,9 @@ const stableRootName = "recall-testkit"
 // isolate() helper, which does t.Setenv("HOME", t.TempDir())) cannot bake a
 // per-test, soon-to-be-deleted directory into the shared stable path.
 //
-// # Why eager, not lazy (b.r1z reopened)
+// # Why eager, not lazy
 //
-// The original b.r1z fix resolved os.UserCacheDir() lazily, the first time
+// The original fix resolved os.UserCacheDir() lazily, the first time
 // StableBuildDir ran, behind the caller's process-wide sync.Once. On this
 // repo that first call happens from inside cmd/recall's isolate(), AFTER it
 // has already done t.Setenv("HOME", t.TempDir()). os.UserCacheDir() reads
@@ -117,7 +116,7 @@ func resolveCacheBase() string {
 // The base directory is resolved EAGERLY at package init (stableCacheBase),
 // not on this call, so a test that has swapped $HOME / $XDG_CACHE_HOME before
 // the first StableBuildDir cannot poison the shared path — see the
-// stableCacheBase doc comment for the b.r1z-reopened failure this prevents.
+// stableCacheBase doc comment for the lazy-resolution failure this prevents.
 //
 // The directory is intentionally NOT registered for cleanup and that is
 // correct here (unlike the old leaking helpers): it is a single fixed,

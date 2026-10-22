@@ -1,7 +1,7 @@
 package store
 
-// Per-root thread state of connector conversations on the 012 table
-// (SR-2.2): for each thread root inside a connector's thread-reply
+// Per-root thread state of connector conversations on the 012 table:
+// for each thread root inside a connector's thread-reply
 // horizon, the latest reply recall has fetched (the root's mark).
 //
 // A mark only moves forward: every write upserts a root's row only

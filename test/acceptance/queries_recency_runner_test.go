@@ -1,6 +1,6 @@
 package acceptance
 
-// SR-10.4 recency-entry runner gate (E16 t3.o7w.yr.sc.g1). Runs every
+// recency-entry runner gate. Runs every
 // shipped entry under testkit/testdata/queries/recency/ through the
 // shared testkit runner and asserts all pass. Companion to
 // queries_recency_test.go (which owns the reflect.DeepEqual no-op
@@ -11,7 +11,7 @@ package acceptance
 //
 // The runner internally dispatches recency_delta / recency_noop
 // entries through the biased-vs-unbiased paired walk (see
-// testkit.runRecencyEntry) with the SR-5.3 decay stage armed via
+// testkit.runRecencyEntry) with the decay stage armed via
 // core.QueryPage's HalfLifeDays plumbing — so a schema regression
 // that let the decay stage fire when it shouldn't (or fail to fire
 // when it should) surfaces here as a per-entry failure.

@@ -1,7 +1,7 @@
 package store
 
 // The Topic figures of status: one owner's, and admin's totals across every
-// owner (SR-12, SR-10.2, SR-2.3; migration 015's status-count indexes).
+// owner (migration 015's status-count indexes).
 // Design: docs/architecture/topics.md.
 //
 // # Concern
@@ -16,7 +16,7 @@ package store
 //     statement as the counts. An identity with no owner record reads as
 //     all zero; nothing is created.
 //   - ReadTopicAdminStatus: admin's pending, failed and awaiting totals
-//     over every owner's live values. It is one of SR-2.3's sanctioned
+//     over every owner's live values. It is one of the sanctioned
 //     cross-owner reads (with the owners listing, the worker's selection and
 //     the sweeps): admin's status is a total, and no owner's figure or
 //     identity can be told apart in it. Only during the Topic re-embed phase
@@ -28,13 +28,13 @@ package store
 //
 // Every figure is counted from value rows, Topic rows, stage rows and the
 // Topic embedding state record. The vector table (vec0) is never read: the
-// searchable fact is a value row's recorded vector model (SR-10.2), and a
+// searchable fact is a value row's recorded vector model, and a
 // reader of this file never joins a vector.
 //
 // # The states, written once
 //
-// A live value is in at most one of pending, failed and awaiting
-// (SR-10.2), over two facts each statement states from the constants below:
+// A live value is in at most one of pending, failed and awaiting,
+// over two facts each statement states from the constants below:
 //
 //   - no current-model vector (topicNoCurrentVectorSQL): the value row
 //     records no vector model, or one other than the current Topic model.
@@ -131,7 +131,7 @@ type TopicOwnerStatus struct {
 }
 
 // TopicAdminStatus is admin's Topic status totals across every owner's live
-// values (SR-2.3's cross-owner read). AwaitingReembed equals the sum of every
+// values (cross-owner read). AwaitingReembed equals the sum of every
 // owner's.
 type TopicAdminStatus struct {
 	// Pending is the live values with no current-model vector, not failed
@@ -247,10 +247,10 @@ const (
 		` UNION ` + topicNonLiveMergedAdminSQL
 )
 
-// The awaiting-re-embedding counts (SR-10.2). The direct part counts values
+// The awaiting-re-embedding counts. The direct part counts values
 // of a live Topic under that Topic's key version; the merged part counts
 // values of a Topic merged into a live Topic, under the into-Topic's key
-// version (the Topic a value belongs to, SR-2.5). The shared liveness rule
+// version (the Topic a value belongs to). The shared liveness rule
 // filters each row; the index range (topic_id, vector_model,
 // vector_key_version below the Topic's) selects only the awaiting rows. The
 // owner form adds an owner term on the Topic (arg ?) and starts at the
@@ -443,7 +443,7 @@ func (s *Store) ReadTopicOwnerStatus(ctx context.Context, owner string) (TopicOw
 }
 
 // ReadTopicAdminStatus returns admin's Topic status totals over every
-// owner's live values (SR-2.3's cross-owner read), read in one snapshot.
+// owner's live values (cross-owner read), read in one snapshot.
 // ReembedPhase is non-nil only during the Topic re-embed phase; its awaiting
 // count uses the phase-end check's shared backlog-state predicate. An error,
 // including context cancellation or expiry, returns no partial figures.

@@ -1,4 +1,4 @@
-// Failure-policy tests for the two LLM-backed drainers (b.pg9, b.aug):
+// Failure-policy tests for the two LLM-backed drainers:
 // the policy and the per-backend health breaker in retry.go that
 // ChunkWorker and SummaryWorker share, and the ChunkWorker's two
 // workarounds, halving a rejected Resolver batch (resolveBoundaries)
@@ -29,7 +29,7 @@
 //     of two or more items, recursively; a piece of two or three items
 //     still rejected is given up, logged by item range and skipped by
 //     later rows; the row completes, also in a conversation a thread
-//     regroup gave a thread grouping generation (b.4xb).
+//     regroup gave a thread grouping generation.
 //   - What the worker remembers holds only while the items are as they
 //     were: after an edit (store.PropagateEdit, the same item ID with a
 //     new text) a remembered split or a carried verdict of the edited
@@ -65,7 +65,7 @@
 // Every test drives the worker synchronously (DrainN) on the fake
 // clock, so the fake backends' answers may read and change plain test
 // variables. The fake backends move that clock past the backoff cap on
-// every call, as the slow CPU chunker did in the b.pg9 drain run, so a
+// every call, as the slow CPU chunker did in the drain run, so a
 // failing row is eligible again by its next claim. Before the fix that
 // timing kept the two oldest failing rows at the head of the queue for
 // good, so these drains are bounded by a claim count, never by Drain
@@ -248,7 +248,7 @@ func noSplit(bs []worker.UnresolvedBoundary) []worker.BoundaryVerdict {
 }
 
 // errOverContext is llama-server's answer to a prompt longer than its
-// context, the rejection of the b.pg9 drain run.
+// context, the rejection of the drain run.
 func errOverContext() error {
 	return &llm.BackendRejectedRequestError{
 		Op:         "complete",
@@ -457,7 +457,7 @@ func assertOnlyLine(t *testing.T, log string, subs ...string) {
 }
 
 // TestChunkWorker_OverContextBatch_BisectsAndLaterScopeProgresses is
-// the b.pg9 / b.aug regression. A fake chunker rejects any request for
+// the slow-chunker and context-limit regressions. A fake chunker rejects any request for
 // more boundaries than fit its context, one fewer than a full Resolver
 // call (three), with llama-server's over-context 400, and each call
 // outlasts the backoff cap. A 12-message conversation has 11 unresolved

@@ -1,7 +1,7 @@
 package core
 
-// Reciprocal-rank fusion (RRF) for the hybrid retrieval mode
-// (SR-5.1 hybrid). This file is the PURE algorithmic piece the hybrid
+// Reciprocal-rank fusion (RRF) for the hybrid retrieval mode. This file is the PURE
+// algorithmic piece the hybrid
 // dispatch branch calls between the two existing retrieval legs
 // (semanticLeg + lexicalLeg). By construction it performs no I/O:
 // no store touch, no embedder call, no filter evaluation. Its whole
@@ -11,7 +11,7 @@ package core
 //
 // where a and b are already-ranked lists produced by the legs.
 //
-// # Formula (SR-5.1)
+// # Formula
 //
 // For an item at 1-based rank r in a leg, that leg contributes
 //
@@ -21,14 +21,13 @@ package core
 // contributions across BOTH legs. Items appearing in only one leg
 // participate with their single-leg score — the one-leg-empty case
 // degrades to "the other leg's items, RRF-reweighted", covering the
-// SR-5.1 corner where a leg returns zero hits under the shared filter.
+// corner where a leg returns zero hits under the shared filter.
 //
 // # Fixed k
 //
 // rrfK is deliberately an UNEXPORTED package-level constant, NOT a
-// caller-settable parameter. Per PM decision on t3.o7w.id.ot.nq, a
-// parameterized k invites drift from the SRD's fixed-constant contract
-// (SR-5.1 pins k=60); tests reference this constant directly so any
+// caller-settable parameter. A parameterized k would let callers drift
+// from the fixed value of 60; tests reference this constant directly so any
 // future change is a single-line edit here that ripples through the
 // pin sites. Do not add an exported Fuse(k int, ...) — that seam does
 // not exist by design.
@@ -38,12 +37,12 @@ package core
 // Output order is:
 //
 //  1. fused score, descending
-//  2. ItemID, ascending  (tiebreak — chosen ascending per this ticket)
+//  2. ItemID, ascending (tiebreak)
 //
 // The ItemID tiebreak means two items with byte-identical fused scores
 // always emerge in the same order across runs, across leg orderings,
-// and across process instances. That determinism is what makes the E10
-// cross-surface equivalence check trivially satisfiable later: the
+// and across process instances. That determinism supports
+// cross-surface equivalence: the
 // hybrid mode has no hidden ordering state, only its inputs.
 
 import (
@@ -52,7 +51,7 @@ import (
 	"github.com/gabemahoney/recall/internal/coretype"
 )
 
-// rrfK is the SR-5.1 reciprocal-rank fusion constant. Package-private
+// rrfK is the reciprocal-rank fusion constant. Package-private
 // by design — see file header. Value pinned at 60, the standard RRF
 // constant from Cormack, Clarke & Buettcher (2009).
 const rrfK = 60
@@ -75,7 +74,7 @@ const rrfK = 60
 //
 // The output length equals |set(a.ItemID) ∪ set(b.ItemID)|. Capping to
 // the caller's requested k is the caller's job (Query does it after
-// fusion, matching the "k applies AFTER fusion" contract in SR-5.1).
+// fusion, matching the "k applies AFTER fusion" contract).
 //
 // No I/O. No side effects on the input slices.
 func fuseRRF(a, b []coretype.Envelope) []coretype.Envelope {
@@ -91,7 +90,7 @@ func fuseRRF(a, b []coretype.Envelope) []coretype.Envelope {
 
 	add := func(list []coretype.Envelope) {
 		for i, e := range list {
-			// 1-based rank per SR-5.1's RRF formulation.
+			// 1-based rank per the RRF formulation.
 			rank := i + 1
 			contrib := 1.0 / float64(rrfK+rank)
 			if len(e.Constituents) == 0 {
@@ -127,7 +126,7 @@ func fuseRRF(a, b []coretype.Envelope) []coretype.Envelope {
 	// Deterministic order: fused score desc, then smallest-constituent-ID
 	// asc as the exact-tie breaker. Using smallestConstituentID keeps the
 	// tiebreak stable for chunk envelopes (multi-constituent) and matches
-	// the resortRankedEnvelopes hybrid tiebreak (ascending per E4 pin).
+	// the resortRankedEnvelopes hybrid tiebreak (ascending).
 	sort.SliceStable(out, func(i, j int) bool {
 		if out[i].Score != out[j].Score {
 			return out[i].Score > out[j].Score

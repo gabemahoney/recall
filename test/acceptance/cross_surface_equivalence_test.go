@@ -1,14 +1,13 @@
 package acceptance
 
-// Cross-surface equivalence acceptance (E10 Task 4 subtask mw —
-// t3.o7w.w7.5k.mw). Drives one resident `recall serve` subprocess and,
+// Cross-surface equivalence acceptance. Drives one resident `recall serve` subprocess and,
 // for a representative query set covering every retrieval mode, dispatches
 // the SAME SurfaceRequest through CLI (subprocess) and MCP (SDK client
 // over Streamable HTTP) via testkit.RunCLI / RunMCP.
 // testkit.CheckEquivalence asserts the two *core.Page results agree on
 // IDs / order / scores (within epsilon) and cursor-presence.
 //
-// Coverage pins to the ticket's mode categories:
+// Coverage pins to the mode categories:
 //
 //   - browse   (no text, source+scope filter)
 //   - lexical  (distinctive token)
@@ -25,22 +24,22 @@ package acceptance
 // that same slice onto the sanitised child env — so passing the
 // fake-tier knobs to StartServe transparently reaches the CLI too.
 //
-// Additional pins per the ticket:
+// Additional pins by design:
 //
 //   * request_id echo/distinctness — every surface's fresh-query page
 //     carries a present, well-formed canonical lowercase v4 UUID
-//     request_id (SR-2.1), asserted per surface via
+//     request_id, asserted per surface via
 //     testkit.WellFormedRequestID, and the ids are PAIRWISE
 //     DISTINCT (per-fresh-query minting). Distinctness is asserted HERE,
 //     never inside CheckEquivalence, which by design never value-compares
-//     ids (PM ruling).
+//     ids (request-id independence).
 //
 //   * InjectedDivergence — perturb a copy of one surface's page (swap two
 //     results; nudge a score beyond epsilon; and, on copies carrying the
-//     poster-filter fixture's matched_posters (SR-9.1), drop an entry,
+//     poster-filter fixture's matched_posters, drop an entry,
 //     reorder entries, change a current_name, null a current_name, and
 //     absent vs an empty list; and, on copies carrying envelope posters
-//     (SR-9.2) built from the poster-filter fixture's constants, drop or
+//      built from the poster-filter fixture's constants, drop or
 //     reorder an entry, change a poster_id, change, drop or reorder a
 //     names_at_ingest name, null names_at_ingest, change or null a
 //     current_name and absent vs present lists) and assert
@@ -48,7 +47,7 @@ package acceptance
 //     Proves the checker's sensitivity without touching real fixtures on
 //     disk.
 //
-//   * ConnectorPosters — a connector deployment (Epic 10's connector
+//   * ConnectorPosters — a connector deployment (the connector
 //     serve env) loaded with the testkit poster-filter fixture
 //     (testkit.PreparePosterFilterState), enforced visibility: admin and
 //     both declared bot callers run every mode WITHOUT the poster filter
@@ -66,7 +65,7 @@ package acceptance
 //
 //   * NoCredentials — no Authorization header on the MCP Streamable HTTP
 //     request; no auth env vars appended to the serve subprocess. The MCP
-//     HTTP surface is credentials-free by design (SR-7.1).
+//     HTTP surface is credentials-free by design.
 //
 // No corpus literals appear here; every item / channel / token / concept
 // query flows through the testkit constant surface.
@@ -104,7 +103,7 @@ const equivFilterTag = "e10-equiv-filter-tag"
 // startEquivalenceHarness prepares a settled state dir
 // (prepareSettledStateDir: every queue drained, so semantic KNN has
 // vectors on disk and serve writes no chunk row into search_fts while the
-// two surfaces read, b.8f6) and starts one `recall serve` subprocess
+// two surfaces read) and starts one `recall serve` subprocess
 // wired to the same fake tier via env pass-through. Callers reuse ONE
 // harness across every equivalence subtest — build cost is real (a full
 // `go build` on the first call).
@@ -205,7 +204,7 @@ func runSurface(ctx context.Context, t *testing.T, name string, h *testkit.Serve
 	return page
 }
 
-// assertPerSurfaceRequestIDs asserts the SR-2.1 request-id contract on a
+// assertPerSurfaceRequestIDs asserts the request-id contract on a
 // map of fresh-query pages: each surface's page carries a present,
 // well-formed canonical lowercase v4 UUID request_id (via the shared
 // testkit.WellFormedRequestID predicate), and the ids are PAIRWISE
@@ -223,7 +222,7 @@ func assertPerSurfaceRequestIDs(t *testing.T, pages map[string]*core.Page) {
 			continue
 		}
 		if p.RequestID == nil {
-			t.Errorf("surface %q: request_id absent; SR-2.1 mints one on every fresh query", name)
+			t.Errorf("surface %q: request_id absent; the contract mints one on every fresh query", name)
 			continue
 		}
 		id := *p.RequestID
@@ -232,7 +231,7 @@ func assertPerSurfaceRequestIDs(t *testing.T, pages map[string]*core.Page) {
 			continue
 		}
 		if prev, dup := seen[id]; dup {
-			t.Errorf("request_id collision: surfaces %q and %q both minted %q; each fresh query must mint a distinct id (SR-2.1/SR-7.2)",
+			t.Errorf("request_id collision: surfaces %q and %q both minted %q; each fresh query must mint a distinct id",
 				prev, name, id)
 			continue
 		}
@@ -321,10 +320,10 @@ func TestCrossSurfaceEquivalence_AllModes(t *testing.T) {
 			if err := testkit.CheckEquivalence(pages, equivEpsilon); err != nil {
 				t.Errorf("cross-surface divergence:\n%v", err)
 			}
-			// SR-2.1 / SR-7.2: every surface mints its own request_id on a
+			// Every surface mints its own request_id on a
 			// fresh query. CheckEquivalence already shape-checks presence
 			// and well-formedness per page (and deliberately never
-			// value-compares ids), but per the PM ruling cross-surface
+			// value-compares ids), but per the contract cross-surface
 			// DISTINCTNESS is asserted HERE, never inside the checker.
 			// Assert (a) each surface's id is present + a canonical
 			// lowercase v4 UUID via the shared testkit helper, and (b) the
@@ -475,7 +474,7 @@ func TestCrossSurfaceEquivalence_InjectedDivergenceDetected(t *testing.T) {
 }
 
 // assertMatchedPostersDivergenceDetected perturbs the matched_posters
-// (SR-9.1) of copies of base and requires CheckEquivalence to report
+// of copies of base and requires CheckEquivalence to report
 // each perturbation as a matched_posters mismatch naming both surfaces.
 // The baseline copy carries the poster-filter fixture's shared-name
 // resolution (two entries, both names present on each); a pair of
@@ -563,7 +562,7 @@ func cloneHitPosters(ps []coretype.HitPoster) []coretype.HitPoster {
 	return out
 }
 
-// assertHitPostersDivergenceDetected perturbs the posters (SR-9.2) of
+// assertHitPostersDivergenceDetected perturbs the posters of
 // rank 1 of copies of base and requires CheckEquivalence to report each
 // perturbation as a rank 1 posters mismatch naming both surfaces. The
 // baseline list is built from the poster-filter fixture's constants and
@@ -858,7 +857,7 @@ func TestCrossSurfaceEquivalence_RequestIDSensitivity(t *testing.T) {
 // TestCrossSurfaceEquivalence_NoCredentialsSurface pins the "no auth"
 // contract against the MCP Streamable HTTP surface — the only surviving
 // HTTP surface. It asserts ONLY the absence-of-credentials invariant plus
-// success (SR-9.1): a recall_query tool call dialed over MCP HTTP with no
+// success: a recall_query tool call dialed over MCP HTTP with no
 // Authorization credentials must succeed. No new MCP behavior is asserted
 // here beyond that invariant.
 //
@@ -866,7 +865,7 @@ func TestCrossSurfaceEquivalence_RequestIDSensitivity(t *testing.T) {
 // we never appended one in startEquivalenceHarness, and
 // testkit.sanitisedServeEnv passes the parent env through minus the
 // fake-tier keys — recall interprets no auth vars regardless. The MCP HTTP
-// transport dial is credentials-free by construction (SR-7.1); a
+// transport dial is credentials-free by construction; a
 // successful call over it proves no auth policy gates the surface.
 func TestCrossSurfaceEquivalence_NoCredentialsSurface(t *testing.T) {
 	t.Parallel()
@@ -882,12 +881,12 @@ func TestCrossSurfaceEquivalence_NoCredentialsSurface(t *testing.T) {
 	}
 
 	// The MCP HTTP transport dial carries no Authorization credentials
-	// (SR-7.1: the surface is credentials-free by construction). A
+	// (the surface is credentials-free by construction). A
 	// successful query over it is the whole assertion — absence of
 	// credentials plus success — with no further MCP behavior probed.
 	page, err := testkit.RunMCP(ctx, h, req)
 	if err != nil {
-		t.Fatalf("no-credentials MCP recall_query returned an error; the MCP HTTP surface must be credentials-free (SR-7.1/SR-9.1): %v", err)
+		t.Fatalf("no-credentials MCP recall_query returned an error; the MCP HTTP surface must be credentials-free: %v", err)
 	}
 	if page == nil {
 		t.Fatalf("no-credentials MCP recall_query returned a nil page; want a successful response")

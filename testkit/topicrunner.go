@@ -1,10 +1,9 @@
 package testkit
 
-// Cross-surface Topic runners (SR-17.4, SR-14.1; Epic 5b): sibling of
+// Cross-surface Topic runners: sibling of
 // posterrunner.go, for the Topic operations `recall topic <op>` and
 // recall_topic_<op>. The tables hold every Topic operation so far; each later
-// operation Epic appends its rows (search, Epic 9, and alias add and alias
-// remove, Epic 10, among them). An add or remove request carries the key,
+// operation adds its rows (search, alias add and alias remove among them). An add or remove request carries the key,
 // the values passed as arguments and the items a file or standard input
 // supplies on the CLI (TopicInput), which MCP receives as array elements; an
 // alias add or alias remove carries its key, then its aliases the same way
@@ -165,7 +164,7 @@ type TopicInput struct {
 	// U+0000 into the file or standard input.
 	Items []string
 	// Raw, when not nil, is the exact content written in place of Items
-	// (CLI only: the input-file contents of SR-5.1's splitting rule).
+	// (CLI only: the input-file contents under the splitting rule).
 	Raw []byte
 }
 
@@ -437,7 +436,7 @@ func TopicCommand(op TopicOp) []string {
 // `recall`.
 func TopicGroupCommand() []string { return []string{topicGroupName} }
 
-// topicSubcommandOrder is SR-7.4's order of the Topic subcommands, the order
+// topicSubcommandOrder is the order of the Topic subcommands, the order
 // the unknown-subcommand text names them in.
 var topicSubcommandOrder = []string{
 	"add", "remove", "delete", "get", "search", "list", "usage",
@@ -445,7 +444,7 @@ var topicSubcommandOrder = []string{
 }
 
 // TopicUnknownSubcommandText is the text `recall topic <name>` prints for a
-// stray name: the group, then the registered subcommands in SR-7.4's order.
+// stray name: the group, then the registered subcommands in their specified order.
 func TopicUnknownSubcommandText() string {
 	var names []string
 	for _, n := range topicSubcommandOrder {

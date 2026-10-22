@@ -337,7 +337,7 @@ func TestServeStartup_ScalesWithOwnerSchemaAndTopicCount(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		// E6 may commit embedding outcomes asynchronously before readiness;
+		// Workers may commit embedding outcomes asynchronously before readiness;
 		// every business field and per-owner FTS row must remain exact.
 		if after := testkit.ReadTopicStartupDataSnapshot(t, s); !reflect.DeepEqual(after, dataBefore) {
 			t.Errorf("%s startup changed logical Topic data or per-owner indexes", kind)

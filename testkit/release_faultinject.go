@@ -2,7 +2,7 @@
 
 package testkit
 
-// Release-tier fault-injection wiring (Epic E16 / t3.o7w.yr.qt.3y).
+// Release-tier fault-injection wiring.
 //
 // # Design decision — how to inject faults against a REAL backend
 //

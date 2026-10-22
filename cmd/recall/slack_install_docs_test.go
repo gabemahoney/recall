@@ -1,14 +1,14 @@
 package main
 
 // Slack install docs pin: the docs ask for the xoxp- user token only
-// (b.d7b), and the legacy Socket Mode tail is gone from them (b.u26).
+// and the legacy Socket Mode tail is gone from them.
 //
 // Scope: README.md and docs/operator/setup.md, the path a new installer
 // reads end to end. The Slack connector needs one credential, its app's
-// user token (xoxp-). b.d7b moved the legacy Socket Mode tail's bot
+// user token (xoxp-). The earlier docs moved the legacy Socket Mode tail's bot
 // (xoxb-) and app-level (xapp-) tokens and its variables into a setup.md
 // appendix, after setup.md had given them as numbered install sections
-// and installers concluded xoxb- and xapp- were required. b.u26 removed
+// and installers concluded xoxb- and xapp- were required. Removing the tail removed
 // the tail, its slackdump backfill and their variables
 // (testkit.LegacySlackEnvVars) from the code, and the appendix with them,
 // so no doc may tell an installer to set any of them.
@@ -44,7 +44,7 @@ import (
 const readmeDocPath = "../../README.md"
 
 // legacyAppendixHeading is the setup.md heading the legacy Socket Mode
-// tail lived under until b.u26 removed the tail.
+// tail lived under until the tail was removed.
 const legacyAppendixHeading = "## Appendix: Legacy Socket Mode tail"
 
 // legacySlackTokenPrefixes are the token kinds the connector never uses.
@@ -141,7 +141,7 @@ func slackInstallDocViolations(readme, setup string) []string {
 	var out []string
 	for i, line := range proseLines(setup) {
 		if strings.HasPrefix(line, legacyAppendixHeading) {
-			out = append(out, fmt.Sprintf("%s: has a %q heading at line %d; the legacy Socket Mode tail was removed (b.u26)", setupDocPath, legacyAppendixHeading, i+1))
+			out = append(out, fmt.Sprintf("%s: has a %q heading at line %d; the legacy Socket Mode tail was removed", setupDocPath, legacyAppendixHeading, i+1))
 		}
 	}
 	out = append(out, legacyCredentialViolations(readmeDocPath, 1, readme)...)

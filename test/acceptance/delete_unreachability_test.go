@@ -1,18 +1,17 @@
 package acceptance
 
-// E11 Task 2 acceptance: post-delete unreachability across every query
-// mode and filter combination (ticket t3.o7w.4m.38.bb, parent
-// t2.o7w.4m.38). Ingests TWO fresh annotated items into the same scope
+//   acceptance: post-delete unreachability across every query
+// mode and filter combination. Ingests TWO fresh annotated items into the same scope
 // through the fake ingester, fires ingest.KindDelete for one of them
 // through the same Sink, drains every queue in dependency order
 // (delete-propagate → embed → chunk → summary), and then runs a matrix
-// of core.Query calls to prove the Epic's DONE criteria on the shipped
+// of core.Query calls to prove the post-delete criteria on the shipped
 // query pipeline.
 //
 // # Fixture strategy — how "deleted content" is proved unreachable in
 // # semantic / hybrid modes without begging the question
 //
-// The Epic's DONE clause reads "post-propagation: item unreachable
+// The post-delete requirement reads "post-propagation: item unreachable
 // across every surface, mode, and filter; its annotations unreachable
 // via any filter." Semantic mode is not a lexical index — a deleted
 // item's raw LEXICAL sentinel embedded as a semantic query lands at
@@ -28,7 +27,7 @@ package acceptance
 // removed transactionally by the DeleteWorker. The sibling still
 // ranks; that's the survivor-reachability half of the invariant.
 //
-// SR-10.1: the fresh items' identifiers + lexical sentinels are NOT
+// the fresh items' identifiers + lexical sentinels are NOT
 // corpus literals; they are test-owned strings. The concept-activation
 // KEYWORDS are the same tokens the fake concept table exposes as
 // activation triggers — testkit lists them in concepts.go — and are
@@ -56,7 +55,7 @@ const (
 	deleteReachSiblingSourceRef  = "https://example.test/e11-delete-sibling"
 
 	// Unique lexical sentinels — one per item. Neither is a testkit
-	// corpus literal (SR-10.1 clean).
+	// corpus literal (clean).
 	deleteReachDeletedToken = "DeletedUnreachabilityTokenGamma99"
 	deleteReachSiblingToken = "SiblingUnreachabilityTokenDelta11"
 
@@ -98,7 +97,7 @@ const (
 	deleteReachSiblingKVV = "e11-sibling-acceptance-annvalue"
 )
 
-// TestAcceptance_DeleteUnreachabilityMatrix — SR-2.3 gate.
+// TestAcceptance_DeleteUnreachabilityMatrix — gate.
 func TestAcceptance_DeleteUnreachabilityMatrix(t *testing.T) {
 	t.Parallel()
 	// Full corpus so the cost_surprise cluster exists alongside our

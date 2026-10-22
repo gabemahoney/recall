@@ -160,7 +160,7 @@ empty or none of it was delivered).
   whole chunk, but `matched_constituents` lists only the messages that
   matched every query term, so a message the reader sees can go
   ungraded — a reversal shown in the chunk can count as absent. The
-  `cd-notes-fact/b3pi-run18-F-matched-only` pin in
+  `cd-notes-fact/matched-only-chunk-omits-current-reversal` pin in
   `current_decision_e2e_test.go` documents this. Filters narrow the list
   the same way: under `--author`, `--filter`, `--after` or `--before`,
   `matched_constituents` holds only the messages that pass every filter
@@ -180,18 +180,15 @@ empty or none of it was delivered).
 
 `-force-max-total N` (0 = off, the default) pins the recall `--max-total`
 **delivery budget** onto every invocation in the run, overriding the
-planner's per-query choice. It exists so an operator can run the graded
-depth sweep the b.wxp evidence gate requires (PRD t1.wxp.7o); without it
-the planner, not the operator, picks `--max-total`, so no sweep is
-possible. `N` must be `>= 1` when provided; a negative value is rejected.
+planner's per-query choice so the operator controls a graded depth sweep.
+`N` must be `>= 1` when provided; a negative value is rejected.
 
 The override is deliberately a **budget** force, not a "depth" knob.
 Today retrieval depth is derived from the budget (`maxTotal + 1` envelopes;
 the ranked item legs go deeper on a chunked store until their hits fold into
 that many), so forcing the budget is the only way to reach a given depth;
-once depth and budget are separable (post-b.wxp) a depth override gets its
-own flag, and this one keeps meaning exactly "every invocation runs with
-this `--max-total`".
+any future independent depth control must use a separate flag. This flag
+keeps meaning exactly "every invocation runs with this `--max-total`".
 
 **Planner conflict aborts the whole run.** Two kinds of plan conflict with an
 active force, and either one stops the run with an error naming every
@@ -579,7 +576,7 @@ example.
   `must_contain` / `should_contain` term, or a token of a recorded
   legacy plan's query text. "Recorded legacy plans" are the
   `raw_invocation` strings in the tracked
-  `results/b.h7s-groom-run{1,2,3}.json` reports.
+  `results/groom-run{1,2,3}.json` reports.
 - **Chunk isolation.** Chunks are built per (source, scope), so a new
   channel cannot change legacy chunks. Within the new channel, co-delivery
   is controlled by the chunker's rules: a gap over 30 minutes splits; a
@@ -668,9 +665,9 @@ Every query is in one of four categories, in this fixed order:
 - **partial-name** — a listed nickname that is a leading part (proper
   prefix) of the given name.
 
-The PRD examples ("mycc" for "Mike" as a sound-alike, "Bob" for
+The project examples ("mycc" for "Mike" as a sound-alike, "Bob" for
 "Robert" and "Liz" for "Elizabeth" as nicknames) are in their
-categories because the PRD places them there, not by these rules. The
+categories by explicit designation, independent of these selection rules. The
 record holds the exact definitions and the overlap rule that places a
 query fitting two categories. The targets are at least 100
 queries overall and at least 15 per category. The actual counts and any
@@ -697,14 +694,14 @@ entry the recorded selection rules yield is kept. The last rule is a
 deterministic cap: per category, targets are visited in common-name
 rank order, each target with an eligible candidate contributes one
 query (the candidate with the most SSA births), and a category stops
-after 30 targets. The PRD examples sit outside the cap. The `cap` rule
+after 30 targets. The project examples sit outside the cap. The `cap` rule
 in [`names/provenance.yaml`](names/provenance.yaml) records, per
 category, the uncapped eligible entries and the targets that have one.
 
-The only entries not taken from a public source are the three PRD
+The only entries not taken from a public source are the three project
 examples and the given names of the "Mike" and "Mick" posters, which
-carry the `prd-examples` source; a query with that source is marked as
-a PRD example.
+carry the `project-examples` source with kind `project-example` and license
+`project-internal`. A query with that source is marked as a project example.
 
 ### Labeling rules
 
@@ -845,7 +842,7 @@ arm, the same vectors) give identical results everywhere except the
 `run` object. To compare two runs, drop `run`, for example with
 `jq 'del(.run)'`.
 
-**Adoption bar** (SR-10.4). When both arms run, the verdict applies the
+**Adoption bar.** When both arms run, the verdict applies the
 bar to the overall rows. The bar is met only if the embedding arm
 raises the overall top-5 hit rate by at least 5 percentage points over
 phonetic+fuzzy and does not raise the overall wrong-person rate. The
@@ -872,16 +869,12 @@ Each candidate is `poster_id`, `name` (the name it was found by), `score`
 and `kind` (the matcher's match kind, or `embedding` for an appended
 neighbour).
 
-**Retention.** Only evidence runs, the adoption-deciding runs cited in
-a ticket, are committed, written with `-out` under `test/eval/results/`.
-JSON in that directory is git-ignored by default (`results/.gitignore`),
-so other runs written there stay local. What is kept and what is
-deleted follows the
+**Retention.** Commit only reports read by tests as fixtures. Other runs,
+including adoption comparisons, stay outside version control; output in
+`results/` is ignored by default. Follow the
 [Eval-output retention rule](../../docs/architecture/engineering-best-practices.md#eval-output-retention-rule).
 
-**Evidence.** The single embedding-arm run is committed as
-[`results/b.4oh-name-eval.json`](results/b.4oh-name-eval.json). Its
-numbers and the adoption decision are recorded in
+The recorded embedding comparison and the adoption decision are summarized in
 [name-matching.md §10](../../docs/architecture/name-matching.md#10-embedding-arm-decision).
 
 ## Tests
@@ -960,8 +953,8 @@ state-dir and environment isolation, not storylines):
 - `current_decision_e2e_test.go` — `TestEndToEndCurrentDecisionPins`:
   fixed invocations on the real corpus produce A, B (including the
   same-chunk tie), C and F for `current-decision` queries. The
-  `cd-notes-fact/b3pi-run18-F-matched-only` pin replays the recorded
-  live T18 invocation and pins its F grade (the matched-constituents
+  `cd-notes-fact/matched-only-chunk-omits-current-reversal` pin replays a
+  recorded invocation and pins its F grade (the matched-constituents
   limitation described under "The `current_decision` kind"). Skipped
   under `-short`.
 
@@ -973,12 +966,12 @@ Name-matching eval set coverage (package `test/eval/names`):
   misses that must load, and the per-category counts and shortfall, all
   on synthetic sets built by `synthset_test.go`.
 - `integrity_test.go` — `TestIntegrity*`: the committed set loads with
-  all four categories in order; exactly the three PRD examples are
+  all four categories in order; exactly the three project examples are
   marked, in their categories; the "Mick" distractor exists and no query
   labels it; no label is ambiguous; poster names hold nothing ID-shaped
   and poster IDs are placeholders. `TestIntegrityCapRule` requires the
   record's `cap` rule to carry its `uncapped` rows and checks each
-  category's count of corpus-sourced (non-PRD) queries equals its
+  category's count of corpus-sourced queries equals its
   targets with an entry, capped at 30. `go test -v -run TestIntegrity
   ./test/eval/names/` logs the counts and shortfall; it never asserts a
   target is met.

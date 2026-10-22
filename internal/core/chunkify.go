@@ -1,6 +1,6 @@
 package core
 
-// Envelope construction stage (SR-1.3, SR-5.2, SR-5.5, E7 Task 2). This
+// Envelope construction stage. This
 // file grafts chunk-shaped envelopes onto the ranked/scored hit stream
 // produced by the retrieval legs. Query runs it through the chunkify fold
 // (foldItemHits, item_legs.go) for every ranked mode (lexical, semantic,
@@ -8,11 +8,11 @@ package core
 // the browse contract is "always synthesize singletons, never chunks"
 // (see query.go's browse branch and browseEnvelope's doc).
 //
-// # Contract (PM-locked)
+// # Contract
 //
 // This stage brings chunks into the candidate set ONLY via item-hit →
 // containing-chunk mapping; it runs no chunk-KNN or chunk-FTS of its
-// own. Direct chunk candidacy is a separate step (query_chunk.go, b.dog)
+// own. Direct chunk candidacy is a separate step (query_chunk.go)
 // that Query runs after this stage, deduplicating against the chunk
 // envelopes folded here. What arrives here is a list of scored singleton
 // envelopes. What leaves is a list of envelopes where every item that
@@ -36,7 +36,7 @@ package core
 //     yields the same chunk score; there is no float ordering artifact
 //     inside the aggregation.
 //
-// # Admission (SR-5.2)
+// # Admission
 //
 // A chunk envelope is emitted iff >= 1 constituent passed all active
 // filters. "Passed all filters" means "was in the input ranked list",
@@ -52,12 +52,12 @@ package core
 // fold path that case cannot arise (a chunk is only reachable via a hit,
 // and a hit is by construction passing), but the invariant is stated
 // so a future refactor that reintroduces chunk-side candidacy inherits
-// SR-5.2 by contract rather than by accident. The direct chunk legs in
-// query_chunk.go (b.dog) are such candidacy: their hits are chunks, not
+// the invariant by contract rather than by accident. The direct chunk legs in
+// query_chunk.go are such candidacy: their hits are chunks, not
 // pre-filtered items, so they evaluate "passed all active filters" per
 // constituent (passingConstituents / Filter.admitsItem) under this rule.
 //
-// # Time-range behaviour (deliberate per PRD)
+// # Time-range behaviour
 //
 // A chunk is admitted when ANY constituent falls inside an --after /
 // --before window. The envelope may therefore contain constituent text
@@ -102,7 +102,7 @@ type chunkifySnapshot struct {
 // readChunkifySnapshot reads the chunkify snapshot for the hits in envs,
 // under restr.
 //
-// restr is the converted visibility decision (SR-12.4 item 6). It is
+// restr is the converted visibility decision. It is
 // applied inside the snapshot read, so no chunk row (text, topic summary,
 // constituent list) and no hydrated constituent from an invisible
 // conversation reaches the fold. The hits arriving here already come from
@@ -143,7 +143,7 @@ func readChunkifySnapshot(ctx context.Context, s *store.Store, envs []coretype.E
 		hitIDs = append(hitIDs, e.Constituents[0].ItemID)
 	}
 
-	// SR-2.3 / E11 Task 3: the chunk-for-item lookup and the constituent
+	// The chunk-for-item lookup and the constituent
 	// hydration MUST share ONE WAL read snapshot. A sequential
 	// ChunksForItems + ItemsByIDs pair opens its own snapshot per call,
 	// so a PropagateEdit / PropagateDelete tx committing between them
@@ -154,7 +154,7 @@ func readChunkifySnapshot(ctx context.Context, s *store.Store, envs []coretype.E
 	// in one BEGIN DEFERRED read-only tx; under WAL that snapshot is
 	// stable across both reads and does not block concurrent writers
 	// (query and propagation goroutines run in parallel without lock
-	// contention). This is where the SR-2.3 "internally consistent
+	// contention). This is where the "internally consistent
 	// pre- or post-change state, never a mix" guarantee is enforced on
 	// the query path.
 	chunkForItem, items, err := s.ReadChunkifySnapshot(ctx, hitIDs, restr)
@@ -267,7 +267,7 @@ func (snap chunkifySnapshot) fold(envs []coretype.Envelope, mode coretype.Retrie
 		ch, ok := chunkForItem[itemID]
 		if !ok {
 			// Non-chunked item: pass the singleton through unchanged so
-			// its wire shape stays byte-identical to E6.
+			// its wire shape stays byte-identical to an unfolded singleton.
 			out = append(out, e)
 			continue
 		}
@@ -304,7 +304,7 @@ func (snap chunkifySnapshot) fold(envs []coretype.Envelope, mode coretype.Retrie
 
 	// Fill in MatchedConstituents from the accumulated hit IDs per
 	// chunk. The list is in CONSTITUENT ORDER (not hit-arrival order),
-	// per SR-5.2: an operator reading the wire should see the passing
+	// so an operator reading the wire should see the passing
 	// items in the same order they appear in the chunk itself.
 	for chunkID, acc := range byChunk {
 		ch := touchedChunks[chunkID]
@@ -331,12 +331,12 @@ func (snap chunkifySnapshot) fold(envs []coretype.Envelope, mode coretype.Retrie
 // caller (score is folded across contributing hits, matched list is
 // finalised after all hits are seen).
 //
-// SR-5.5 field values:
-//   - Text: the chunk's derived aggregate (chunks.chunk_text). E7's
-//     tier-1 chunker writes joined constituent bodies here; E8 will
-//     also populate TopicSummary.
+// Field values:
+//   - Text: the chunk's derived aggregate (chunks.chunk_text). The
+//     tier-1 chunker writes joined constituent bodies here; the summary
+//     worker separately populates TopicSummary.
 //   - Constituents: every item in ch.ConstituentItemIDs in the stored
-//     order (SR-1.3). A constituent whose item row is unexpectedly
+//     order. A constituent whose item row is unexpectedly
 //     missing from the hydration map yields an error rather than a
 //     silent hole — the chunk write path forbids dangling constituents,
 //     so this is an invariant violation worth surfacing.
@@ -345,11 +345,10 @@ func (snap chunkifySnapshot) fold(envs []coretype.Envelope, mode coretype.Retrie
 //     keyset ordering (see coretype.Envelope doc).
 //   - TimestampRange: {TSStart, TSEnd}. Populated as a pointer so its
 //     presence is the wire signal for "this is a chunk envelope".
-//   - TopicSummary: reserved for E8 — defined but empty in E7.
-//   - Author: dropped (empty). Authors of chunk envelopes only make
-//     sense once E8 lands topic summaries with a canonical author
-//     policy; leaving it empty in E7 avoids picking an ordering and
-//     serializes as absent under `omitempty`.
+//   - TopicSummary: the stored summary, empty until the summary worker runs.
+//   - Author: dropped (empty). A chunk has no canonical single author;
+//     leaving it empty avoids picking an ordering and serializes as absent
+//     under `omitempty`.
 func buildChunkEnvelope(ch *coretype.Chunk, items map[int64]coretype.Item, mode coretype.RetrievalMode) (coretype.Envelope, error) {
 	constituents := make([]coretype.Constituent, 0, len(ch.ConstituentItemIDs))
 	for _, cid := range ch.ConstituentItemIDs {
@@ -376,8 +375,8 @@ func buildChunkEnvelope(ch *coretype.Chunk, items map[int64]coretype.Item, mode 
 		Constituents:   constituents,
 		Timestamp:      ch.TSEnd,
 		TimestampRange: tsRange,
-		// TopicSummary is the SR-3.3 one-line summary. Empty until the
-		// E8 SummaryWorker has drained the chunk's pending_summary
+		// TopicSummary is the one-line summary. Empty until the
+		// SummaryWorker has drained the chunk's pending_summary
 		// row; `omitempty` on Envelope keeps it off the wire in that
 		// interim state. Singletons never reach this constructor.
 		// ZERO LLM involvement here — this is a pure pass-through of
@@ -410,7 +409,7 @@ func containsInt64(xs []int64, x int64) bool {
 //   - Score DESC.
 //   - Mode-specific tiebreak: lexical/semantic use item-ID DESC (matches
 //     internal/store/lexical.go's BM25 tiebreak and semantic.go's KNN
-//     tiebreak); hybrid uses item-ID ASC (matches fusion.go's E4 pin).
+//     tiebreak); hybrid uses item-ID ASC (matches fusion.go's tiebreak).
 //     The tiebreak reads off smallestConstituentID so chunk envelopes
 //     (multi-constituent) participate under a single, stable key.
 //

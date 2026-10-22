@@ -1,8 +1,7 @@
 package acceptance
 
 // CLI invocation-log OBSERVABLE-INVISIBILITY acceptance over the real recall
-// binary (SRD t1.pss.22 SR-3.4 third bullet + SR-8.4 CLI side; Bee b.d9w Epic
-// t1.d9w.i8, Task t2.d9w.i8.jx, subtask t3.d9w.i8.jx.hm). The CLI gateway that
+// binary. The CLI gateway that
 // records a rejection (cmd/recall/main.go Execute → recordCLIRejection) must be
 // OBSERVABLY INVISIBLE: for every rejection shape, the operator-visible outcome
 // — exit code and the FULL stdout/stderr BYTES — is byte-identical whether the
@@ -22,14 +21,14 @@ package acceptance
 //
 // It is DISTINCT from two siblings and duplicates neither:
 //
-//   - invocation_log_cli_rows_test.go (t3.d9w.i8.jx.12) asserts ROW CONTENT for
+//   - invocation_log_cli_rows_test.go asserts ROW CONTENT for
 //     the logging-ON posture (surface/class/raw_input/error_text/NULL
 //     tool_name). This file never re-reads row content; it reads only ROW
 //     COUNT on the off/broken postures and compares OBSERVABLE bytes across
 //     postures. It REUSES that file's package-level raw-exec scaffolding
 //     (runRecallCLI, recallCLIResult) rather than re-rolling an exec.Command.
 //
-//   - cmd/recall/rejection_byte_identity_test.go (t3.d9w.4i.1q.qv) pins the
+//   - cmd/recall/rejection_byte_identity_test.go pins the
 //     PRE-CHANGE stderr/stdout/exit mechanism in-process (it drives Execute
 //     directly and predates the gateway). This file pins the SAME observable
 //     bytes but ACROSS the gateway's three runtime postures through the real
@@ -44,7 +43,7 @@ package acceptance
 // changes; they exercise the SAME five cli_parse shapes, a Topic parse shape and the one
 // cli_validation conflict. The unknown_command shape carries the
 // unknown-name fixture's argument texts after the name (testkit constants,
-// never typed here), which its row does not record (SR-13.3); no other
+// never typed here), which its row does not record; no other
 // token names anything in the corpus fixture.
 
 import (
@@ -82,7 +81,7 @@ func cliRejectionCases() []cliRejectionCase {
 		{name: "positional_arg_rejection", argv: []string{"query", "extra1", "extra2"}},
 		{name: "topic_missing_flag_value", argv: append(testkit.TopicCommand(testkit.TopicOpUsage), testkit.TopicFlag(testkit.TopicParamOwner))},
 		// --- The one cli_validation conflict: --cursor alongside a fresh-query
-		// flag trips the SR-5.4 cursor-exclusivity check in the run phase. ---
+		// flag trips the cursor-exclusivity check in the run phase. ---
 		{name: "cursor_conflict", argv: []string{"query", "--cursor", "not-a-real-cursor", "--source", "somewhere"}},
 	}
 }
@@ -131,7 +130,7 @@ func assertZeroInvocationRows(t *testing.T, label, stateDir string) {
 	}
 }
 
-// TestInvocationLogCLI_ObservablyIdenticalOnVsOff is the SR-3.4/SR-8.4 CLI
+// TestInvocationLogCLI_ObservablyIdenticalOnVsOff is the CLI
 // on-vs-off witness. For every rejection shape, the same argv run against a
 // logging-ON state dir (which writes exactly one row) and a SEPARATE logging-OFF
 // state dir (which writes none) is byte-identical to the operator: equal exit
@@ -165,10 +164,10 @@ func TestInvocationLogCLI_ObservablyIdenticalOnVsOff(t *testing.T) {
 	}
 }
 
-// TestInvocationLogCLI_ObservablyIdenticalBrokenWrite is the SR-8.4
+// TestInvocationLogCLI_ObservablyIdenticalBrokenWrite is the
 // forced-write-failure witness. On a logging-ON state dir whose invocation_log
 // table is renamed away (so the gateway's recorder write fails at the SQL layer
-// and is swallowed per SR-1.3), one rejection case is byte-identical to the
+// and is swallowed), one rejection case is byte-identical to the
 // HEALTHY logging-on run of the same argv: equal exit code and byte-equal
 // stdout/stderr, with no extra stderr bytes leaking from the write failure. The
 // broken window persists zero rows (BreakInvocationLog RENAMES, not drops, so

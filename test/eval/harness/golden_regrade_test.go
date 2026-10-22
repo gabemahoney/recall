@@ -31,22 +31,21 @@ const (
 	goldenRowsPerFile = 8
 )
 
-// legacyPlanReports are the three tracked b.h7s-groom reports, in a fixed
+// legacyPlanReports are the three tracked groom reports, in a fixed
 // order. Besides being golden reports here, their recorded plans are the
-// "legacy plan text" of the storyline isolation checks (Epic t1.55k.ck,
-// hatching correction 4) and the plans replayed by the legacy
+// "legacy plan text" of the storyline isolation checks and the plans replayed by the legacy
 // non-perturbation test.
 var legacyPlanReports = []string{
-	"b.h7s-groom-run1.json",
-	"b.h7s-groom-run2.json",
-	"b.h7s-groom-run3.json",
+	"groom-run1.json",
+	"groom-run2.json",
+	"groom-run3.json",
 }
 
 // goldenReports are the six tracked reports, in a fixed order.
 var goldenReports = append(slices.Clone(legacyPlanReports),
-	"b.dog-7b-chunks-run1.json",
-	"b.dog-7b-chunks-run2.json",
-	"b.dog-7b-chunks-run3.json",
+	"7b-chunks-run1.json",
+	"7b-chunks-run2.json",
+	"7b-chunks-run3.json",
 )
 
 // decodeGoldenReport reads path and decodes it strictly into Report.

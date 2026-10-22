@@ -1,16 +1,16 @@
 package store
 
-// Edit / delete propagation write primitives (SR-2.3, SR-1.5). This
+// Edit / delete propagation write primitives. This
 // file is consumed exclusively by internal/propagate — the queue-driven
 // edit/delete handler package. Nothing in the query path (internal/core
-// query files, internal/mcp, cmd/recall) reaches these methods; SR-9
+// query files, internal/mcp, cmd/recall) reaches these methods; query isolation
 // keeps the propagation seam isolated to background work.
 //
 // The whole edit propagation is ONE write transaction:
 //
 //   1. UPDATE items SET text[, metadata_json] WHERE id=?
 //   2. DELETE + INSERT the item's search_fts row (rowid=item.id,
-//      kind='item', ref_id=item.id). SR-1.5 same-transaction FTS
+//      kind='item', ref_id=item.id). Same-transaction FTS
 //      propagation — a rolled-back edit leaves NO FTS residue because
 //      there was never a separate commit for it. search_fts is a
 //      regular FTS5 table (not contentless despite a stale comment in
@@ -20,7 +20,7 @@ package store
 //      the edited item ID:
 //        - DELETE the chunk's search_fts row at rowid = -chunk.id
 //        - DELETE EVERY chunk-kind embedding row for this chunk id
-//          (row_key='chunk:<id>:<model_id>' — the E15 encoding threads
+//          (row_key='chunk:<id>:<model_id>' — the encoding threads
 //          model_id through the primary key, so a chunk may hold
 //          coexisting rows under multiple model_ids during an upgrade
 //          window; the dissolve must remove all of them via
@@ -33,7 +33,7 @@ package store
 //      (row_key='item:<id>:<model_id>' — see step 3 for the multi-
 //      model rationale). Between commit and re-embed the item scores
 //      in no semantic query because absent embedding rows do not
-//      score by construction (SR-1.4 KNN filters row_key + kind +
+//      score by construction (KNN filters row_key + kind +
 //      model_id).
 //   5. Enqueue pending_work rows so the item is re-chunked and
 //      re-embedded:
@@ -42,11 +42,11 @@ package store
 //          neighborhood re-chunk (the chunker re-derives the batch
 //          and covers whatever items survived + the edited item)
 //      Enqueue rides the same tx as the delete/update — the durability
-//      requirement in jz (enqueue BEFORE ack) is upheld structurally:
+//      requirement (enqueue BEFORE ack) is upheld structurally:
 //      commit succeeds only when the pending rows are on disk.
 //
 // Annotations are NOT touched — the annotations table is orthogonal
-// to text/embedding/chunk state and E11's contract preserves them
+// to text/embedding/chunk state and the propagation contract preserves them
 // byte-identical across an edit.
 //
 // A partial failure (any error above) rolls the transaction back and
@@ -138,7 +138,7 @@ func (s *Store) PropagateEdit(ctx context.Context, e EditPropagation) error {
 	}
 
 	// 2) Replace the item's FTS row. DELETE+INSERT (rather than UPDATE)
-	// so shadow tables drop the prior tokenised text — the PRD forbids
+	// so shadow tables drop the prior tokenised text — the storage contract forbids
 	// any prior version surviving anywhere queryable, including FTS
 	// auxiliary storage.
 	if _, err := tx.ExecContext(ctx,
@@ -218,10 +218,10 @@ type DeletePropagation struct {
 //     dissolved by this delete).
 //  2. Delete the item's FTS row (rowid = item.id). search_fts is a
 //     regular FTS5 table — a plain DELETE drops the item's tokenised
-//     text from the shadow tables (SR-1.5, no prior version surviving).
+//     text from the shadow tables (no prior version surviving).
 //  3. For every containing chunk: delete its FTS row (rowid = -cid),
 //     EVERY chunk-kind embedding row for the chunk id (row_key
-//     encoding is 'chunk:<id>:<model_id>' post-E15 so a chunk may
+//     encoding is 'chunk:<id>:<model_id>', so a chunk may
 //     hold rows under multiple model_ids during an upgrade window),
 //     and the chunk row itself.
 //  4. Delete EVERY item-kind embedding row for this item id
@@ -234,7 +234,7 @@ type DeletePropagation struct {
 //     way.
 //  6. Delete the item row itself. items.id is AUTOINCREMENT so
 //     sqlite_sequence guarantees the id is never reused — no
-//     application-level retirement table is needed (PM decision:
+//     application-level retirement table is needed (retirement is
 //     allocator-internal only, not queryable).
 //  7. If any surviving constituent exists, enqueue ONE PendingChunk
 //     keyed by a survivor's (source, external_id). The chunker
@@ -302,7 +302,7 @@ func (s *Store) PropagateDelete(ctx context.Context, d DeletePropagation) error 
 		); err != nil {
 			return fmt.Errorf("store.PropagateDelete: delete chunk FTS %d: %w", cid, err)
 		}
-		// Delete every model's row for this chunk (E15 coexistence).
+		// Delete every model's row for this chunk (coexistence).
 		if err := deleteAllEmbeddingRowsForEntry(ctx, tx, EmbeddingKindChunk, cid); err != nil {
 			return fmt.Errorf("store.PropagateDelete: delete chunk embedding %d: %w", cid, err)
 		}
@@ -314,7 +314,7 @@ func (s *Store) PropagateDelete(ctx context.Context, d DeletePropagation) error 
 	}
 
 	// 4) Delete the item-kind embedding rows across every model
-	//    (E15 upgrade coexistence). Idempotent — a missing row is
+	//    (upgrade coexistence). Idempotent — a missing row is
 	//    not an error.
 	if err := deleteAllEmbeddingRowsForEntry(ctx, tx, EmbeddingKindItem, d.ItemID); err != nil {
 		return fmt.Errorf("store.PropagateDelete: delete item embedding: %w", err)
@@ -333,7 +333,7 @@ func (s *Store) PropagateDelete(ctx context.Context, d DeletePropagation) error 
 	//     at ingest). Same reasoning as step 5: the FK cascades, but the
 	//     explicit DELETE keeps the order deterministic and independent
 	//     of PRAGMA foreign_keys. No tombstone is kept, so a later
-	//     re-delivery of the message is new (SR-4.2). Legacy items have
+	//     re-delivery of the message is new. Legacy items have
 	//     no row; the DELETE is then a no-op.
 	if _, err := tx.ExecContext(ctx,
 		`DELETE FROM connector_items WHERE item_id = ?`, d.ItemID,
@@ -478,7 +478,7 @@ func dissolveChunksContainingItemTx(ctx context.Context, tx *sql.Tx, itemID int6
 		); err != nil {
 			return nil, fmt.Errorf("%s: delete chunk FTS %d: %w", op, cid, err)
 		}
-		// row_key now embeds model_id (E15 upgrade coexistence); a
+		// row_key now embeds model_id (upgrade coexistence); a
 		// chunk may have rows under multiple models during an upgrade
 		// window, and dissolving the chunk must remove all of them so
 		// no orphan vector survives the canonical row's disappearance.

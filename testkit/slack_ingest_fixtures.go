@@ -1,7 +1,7 @@
 package testkit
 
 // Named fixtures for an item of source "slack" (ident.ReservedInstanceName)
-// that a test inserts directly into the store. SR-10.1 forbids test files
+// that a test inserts directly into the store. The fixture rule forbids test files
 // outside package testkit from typing channel names, user IDs or message
 // text verbatim; such a test references every distinctive string from
 // this file.
@@ -30,7 +30,7 @@ const SlackIngestAuthorUserID = "U0ACCEPT001"
 const SlackIngestNewTs = "1900000000.000100"
 
 // SlackIngestPreEditToken is a unique lexical token in SlackIngestNewText,
-// unlikely to collide with any natural corpus prose fragment; the SR-10.1
+// unlikely to collide with any natural corpus prose fragment; the
 // lint's deny-set (built from the corpus prose + AllChannels/Authors/Item
 // IDs) does not include it.
 const SlackIngestPreEditToken = "AcceptSlackPreTokenIota44"

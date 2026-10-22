@@ -1,15 +1,15 @@
 package core_test
 
-// Scope: the read path x decision table (SR-12.4, SR-18.5). This is the
+// Scope: the read path x decision table. This is the
 // one table in internal/core that crosses every core read path with the
-// visibility decision (visibility.go). Each Task of Epic 8 adds its rows
+// visibility decision (visibility.go). Each read path adds its rows
 // here and runs them through runVisRowsV:
 //
-//   - t2.4oh.9c.en, the item legs (this file as created): Query,
+//   - The item legs: Query,
 //     QueryPage and QueryPageStateDir across browse, lexical, semantic
 //     and hybrid, each under {open, restricted to one channel, restricted
 //     to the nonexistent conversation, empty, absent}, with and without a
-//     refusing deployment (the SR-11.3 access gate runs first, then the
+//     refusing deployment (the access gate runs first, then the
 //     missing-decision check). Then: visible-only counts (k, max_total,
 //     has_more, more_beyond_budget, total_matching); a filter naming an
 //     invisible conversation answering byte-identically to one naming a
@@ -22,7 +22,7 @@ package core_test
 //     Real KNN paging across vec0 statements needs a visible population
 //     past 4096, so it has its own fixture and test
 //     (TestVisibility_RestrictedSemanticPagesPastVec0MaxK).
-//   - t2.4oh.9c.ye, the chunk legs (TestVisibility_ChunkLegTable): the
+//   - The chunk legs (TestVisibility_ChunkLegTable): the
 //     item-leg fixture holds no chunks (loadVisFixtureV asserts it), so
 //     the chunk rows have their own chunk- and summary-drained fixture
 //     (loadVisChunkFixtureV), with chunks in three conversations: the
@@ -44,7 +44,7 @@ package core_test
 //     has its own fixture (TestVisibility_RestrictedChunkKNNPagesPastVec0MaxK),
 //     and a store whose visible chunk has an invisible constituent its own
 //     test (TestVisibility_ChunkifyNeverHydratesAnInvisibleConstituent).
-//   - t2.4oh.9c.cx, annotate and status. TestVisibility_AnnotateTable:
+//   - Annotate and status. TestVisibility_AnnotateTable:
 //     Annotate and AnnotateStateDir, by internal and by external ID, on a
 //     visible item, an item invisible by scope, one invisible by source
 //     and a nonexistent item, under every decision, with and without a
@@ -54,8 +54,8 @@ package core_test
 //     is annotated exactly as under open; absent fails closed; a refusing
 //     deployment refuses every decision; and the check order (access
 //     gate, missing decision, then the ingest gate, validation and the
-//     store). TestVisibility_StatusTable (reworked by Epic 14, whose
-//     audiences replaced the decision Status took): status under every
+//     store). TestVisibility_StatusTable uses audiences in place of
+//     read decisions: status under every
 //     audience built with no store (the zero audience; open mode; enforced,
 //     disabled, visibility config missing and config error, each with
 //     nothing declared and with the admin secret), with an upgrade in
@@ -64,15 +64,15 @@ package core_test
 //     admin and open mode keep the done and total counts, in the upgrade
 //     block and the path reasons; nothing else changes but the
 //     deployment's elements and the caller block; the provider's status
-//     is never mutated. Under an embedder-only outage (Epic 15, SR-14.4)
+//     is never mutated. Under an embedder-only outage
 //     the zero audience gets no served-modes element and the
 //     embedder-only fact cleared. Which conversation rows each caller state sees is
 //     internal/core/status_scoping_test.go's, over the JSONL fixture, and
 //     the row read's restriction is internal/store's
 //     (conversation_status_test.go).
 //
-// Coverage of SR-12.4 (visCoverageV, checked by
-// TestVisibility_CoversEverySR124Path), path by path:
+// Coverage (visCoverageV, checked by
+// TestVisibility_CoversEveryReadPath), path by path:
 //
 //  1. QueryPage, QueryPageStateDir and browse total_matching: the
 //     read-path table's item legs, counts, cursors and check order.
@@ -99,7 +99,7 @@ package core_test
 //     (test/acceptance/cross_surface_*, mcp_annotate_test.go and the
 //     status_* acceptance tests).
 //  12. The operator forget path (recall ingest slack forget): removed
-//     with the legacy Slack tail (b.u26), so it has no rows.
+//     with the legacy Slack tail, so it has no rows.
 //  13. New paths. The membership reads are not rows here: their
 //     restriction, empty pages and pagination are
 //     internal/core/membership_test.go's, each caller state's view the
@@ -115,7 +115,7 @@ package core_test
 //
 // Not here: store-level restriction semantics
 // (internal/store/visibility_items_test.go), and end-to-end restricted
-// behaviour through the real surfaces, which belongs to Epic 13's matrix.
+// behaviour through the real surfaces, which belongs to the acceptance visibility matrix.
 //
 // Helpers use the V suffix to keep clear of the other helpers in package
 // core_test. allFourModes, readQueryLog, stubAvailability, dbExistsD,
@@ -492,7 +492,7 @@ func runVisRowsV(t *testing.T, fx *visFixtureV, rows []visRowV) {
 
 // visGroupV is a named row group of a table test over fixture type F. Each
 // table's groups are a package-level list, so the coverage check
-// (TestVisibility_CoversEverySR124Path) can see every group by name.
+// (TestVisibility_CoversEveryReadPath) can see every group by name.
 type visGroupV[F any] struct {
 	name string
 	rows func(F) []visRowV
@@ -877,7 +877,7 @@ func invisibleFilterRowsV(fx *visFixtureV) []visRowV {
 	return rows
 }
 
-// knnPastLimitRowsV is b.e4t under restriction: a max_total that pushes
+// knnPastLimitRowsV checks paging under restriction: a max_total that pushes
 // the requested KNN k past vec0's limit of 4096 still returns exactly the
 // visible semantic or hybrid set, unembedded visible candidates included
 // in the candidate list without blanking it. The visible set here is
@@ -915,7 +915,7 @@ func knnPastLimitRowsV(fx *visFixtureV) []visRowV {
 	return rows
 }
 
-// maxIntRowsV is b.im2 under restriction: max_total at the max int
+// maxIntRowsV checks the integer limit under restriction: max_total at the max int
 // delivers the whole visible population (the 110-item bulk channel, more
 // than DefaultK), each item once, ending with more_beyond_budget false.
 func maxIntRowsV(fx *visFixtureV) []visRowV {
@@ -946,7 +946,7 @@ func maxIntRowsV(fx *visFixtureV) []visRowV {
 	return rows
 }
 
-// cursorRowsV is SR-12.5: a cursor carries no decision, so a resumed page
+// cursorRowsV proves a cursor carries no decision, so a resumed page
 // is evaluated under the decision passed with it, and its payload is the
 // same whichever decision issued it. Browse, lexical and semantic scores
 // do not depend on the population, so the resumed chain is exactly the
@@ -1210,7 +1210,7 @@ func loadVisBulkFixtureV(t *testing.T) *visFixtureV {
 	return &visFixtureV{h: h, items: items, embedded: embedded}
 }
 
-// TestVisibility_RestrictedSemanticPagesPastVec0MaxK is b.e4t and b.im2
+// TestVisibility_RestrictedSemanticPagesPastVec0MaxK checks paging
 // under restriction with a visible population past vec0's limit, so the
 // restricted KNN really pages across statements (knnPastLimitRowsV's
 // visible set is smaller than the limit, so its k is cut to the set
@@ -1252,7 +1252,7 @@ func TestVisibility_RestrictedSemanticPagesPastVec0MaxK(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// Chunk legs (t2.4oh.9c.ye): fixture
+// Chunk legs: fixture
 // ---------------------------------------------------------------------------
 
 const (
@@ -1974,7 +1974,7 @@ func chunkCountRowsV(fx *visChunkFixtureV) []visRowV {
 			countRow(leg, "k equals the visible count", func(n int) (int, int, int, bool) { return n, visMaxTotalV, n, false }),
 			// The ranked legs fold item hits into chunk envelopes, and
 			// the budget rows hold where the fold makes fewer envelopes
-			// than items ranked (b.vwm).
+			// than items ranked.
 			countRow(leg, "max_total equals the visible count", func(n int) (int, int, int, bool) { return core.MaxK, n, n, false }),
 			countRow(leg, "max_total one short of the visible count", func(n int) (int, int, int, bool) { return core.MaxK, n - 1, n - 1, true }),
 			visRowV{name: prefix + "k one short of the visible count", decision: d, run: func(t *testing.T) error {
@@ -2046,7 +2046,7 @@ func chunkInvisibleFilterRowsV(fx *visChunkFixtureV) []visRowV {
 	return rows
 }
 
-// chunkMaxIntRowsV is b.im2 under restriction with chunk envelopes:
+// chunkMaxIntRowsV checks the integer limit under restriction with chunk envelopes:
 // max_total at the max int delivers every visible envelope once and ends
 // with more_beyond_budget false. The chunk paging test below does the
 // same over a visible population past vec0's limit.
@@ -2075,7 +2075,7 @@ func chunkMaxIntRowsV(fx *visChunkFixtureV) []visRowV {
 	return rows
 }
 
-// chunkCursorRowsV is SR-12.5 with chunk envelopes: a resumed page is
+// chunkCursorRowsV checks replay with chunk envelopes: a resumed page is
 // evaluated under the decision passed with it, whichever decision issued
 // the cursor. Lexical and semantic scores do not depend on the
 // population, so those chains are exactly the rest of that decision's
@@ -2267,7 +2267,7 @@ func loadVisBulkChunkFixtureV(t *testing.T) *visFixtureV {
 	return &visFixtureV{h: h, items: items, embedded: map[int64]bool{}, chunks: chunks}
 }
 
-// TestVisibility_RestrictedChunkKNNPagesPastVec0MaxK is b.e4t and b.im2
+// TestVisibility_RestrictedChunkKNNPagesPastVec0MaxK checks paging
 // for the chunk semantic leg under restriction: with more than 4096
 // visible embedded chunks, max_total at the max int pages the restricted
 // chunk KNN across vec0 statements and delivers every visible embedded
@@ -2381,7 +2381,7 @@ func TestVisibility_ChunkifyNeverHydratesAnInvisibleConstituent(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// Annotate (t2.4oh.9c.cx): fixture
+// Annotate: fixture
 // ---------------------------------------------------------------------------
 
 const (
@@ -2602,7 +2602,7 @@ func TestVisibility_AnnotateTable(t *testing.T) {
 // annotateRowsV: entry point x reference form x target x decision, with
 // no deployment and with a refusing one. A refusing deployment (a
 // connector deployment, nothing declared) refuses every decision, absent
-// included, with annotate's admin-only refusal (b.hat), which comes
+// included, with annotate's admin-only refusal, which comes
 // first; otherwise absent fails closed. A
 // target the decision does not admit (and a nonexistent one under every
 // decision) gives the error the same request gives against the empty
@@ -2792,7 +2792,7 @@ func annotateCheckOrderRowsV(fx *visAnnotFixtureV) []visRowV {
 }
 
 // ---------------------------------------------------------------------------
-// Status (t2.4oh.9c.cx, reworked for Epic 14's audiences)
+// Status audiences
 // ---------------------------------------------------------------------------
 
 const (
@@ -2857,7 +2857,7 @@ type visStatusAudienceV struct {
 	dep *core.Deployment
 	aud core.StatusAudience
 	// counts: the audience may see the upgrade done and total counts
-	// (SR-14.2: admin and open mode only).
+	// (admin and open mode only).
 	counts bool
 	// caller is the caller block it gets outside open mode.
 	caller *availability.CallerStatus
@@ -2868,7 +2868,7 @@ type visStatusAudienceV struct {
 // with the deployment's mode, warnings, config problem and admin-secret
 // state, and a's caller block. No audience here has a store, so none
 // gets a conversation row, and an admin audience gets the zero admin
-// Topic block (SR-12: a nil store reads as zeroes).
+// Topic block (a nil store reads as zeroes).
 func (a visStatusAudienceV) base(st availability.Status) availability.Status {
 	if a.dep == nil || a.dep.Kind == core.DeploymentOpen {
 		return st
@@ -3011,11 +3011,11 @@ var statusGroupsV = []visGroupV[*visStatusFixtureV]{
 	{"upgrade reason without an upgrade block", statusReasonOnlyRowsV},
 	{"non-upgrade reasons", statusOtherReasonRowsV},
 	{"nil provider", statusNilProviderRowsV},
-	{"embedder-only outage, no deployment", e15finalStatusZeroAudienceRowsV},
+	{"embedder-only outage, no deployment", finalStatusZeroAudienceRowsV},
 }
 
 // TestVisibility_StatusTable: status always answers, and only admin and
-// open mode see an upgrade count (SR-14.2). Its rows never error; the
+// open mode see an upgrade count. Its rows never error; the
 // runner's fixture is empty. Rows run in sequence: the fixture points
 // the process at its own secrets file.
 func TestVisibility_StatusTable(t *testing.T) {
@@ -3119,7 +3119,7 @@ func statusNilProviderRowsV(fx *visStatusFixtureV) []visRowV {
 	return rows
 }
 
-// e15finalStatusZeroAudienceRowsV (Epic 15, SR-14.4): the zero audience,
+// finalStatusZeroAudienceRowsV: the zero audience,
 // which has no deployment and so no deployment kind, under a provider
 // reporting the embedder alone down (as availability.Aggregate builds
 // it). The served-modes rule never infers a connector deployment from a
@@ -3128,7 +3128,7 @@ func statusNilProviderRowsV(fx *visStatusFixtureV) []visRowV {
 // provider's own status keeps it. Every deployment audience under the
 // same outage is internal/core/status_scoping_test.go's
 // (TestStatusScoping_CallerByStateTable).
-func e15finalStatusZeroAudienceRowsV(fx *visStatusFixtureV) []visRowV {
+func finalStatusZeroAudienceRowsV(fx *visStatusFixtureV) []visRowV {
 	var rows []visRowV
 	for _, a := range fx.audiences {
 		if a.dep != nil {
@@ -3162,10 +3162,10 @@ func e15finalStatusZeroAudienceRowsV(fx *visStatusFixtureV) []visRowV {
 }
 
 // ---------------------------------------------------------------------------
-// Coverage of SR-12.4
+// Coverage
 // ---------------------------------------------------------------------------
 
-// visCoverageV is SR-12.4's path inventory, items 1 to 13, each with
+// visCoverageV is the read-path inventory, items 1 to 13, each with
 // where its rows live: in this file as "Test" or "Test/group" (a group of
 // that test's package-level list), and elsewhere as repo-relative path
 // globs. Items 1 to 10 are core paths and each has at least one named
@@ -3197,7 +3197,7 @@ var visCoverageV = []struct {
 		"TestVisibility_ReadPathTable/invisible filter matches nonexistent",
 		"TestVisibility_ReadPathTable/cursors",
 	}, nil},
-	{4, "newSemanticLeg -> filteredItems -> ListItems, then semanticLeg.rank -> SemanticSearch -> KNNSearch, with b.e4t paging past vec0MaxK and b.xtx unembedded candidates", []string{
+	{4, "newSemanticLeg -> filteredItems -> ListItems, then semanticLeg.rank -> SemanticSearch -> KNNSearch, with paging past vec0MaxK and unembedded candidates", []string{
 		"TestVisibility_ReadPathTable/item legs",
 		"TestVisibility_ReadPathTable/KNN past 4096 under restriction",
 		"TestVisibility_ReadPathTable/max_total at max int under restriction",
@@ -3255,10 +3255,10 @@ var visCoverageV = []struct {
 	}},
 }
 
-// visRemovedV is the SR-12.4 items the code no longer has, each with the
-// bee that removed it. The operator forget command went with the legacy
-// Slack tail, whose items it pruned.
-var visRemovedV = map[int]string{12: "b.u26"}
+// visRemovedV lists paths the code no longer has, with a reason. The
+// operator forget command went with the legacy Slack tail, whose items
+// it pruned.
+var visRemovedV = map[int]string{12: "legacy Slack tail and its operator forget command removed"}
 
 // groupNamesV is the name of every group in gs.
 func groupNamesV[F any](gs []visGroupV[F]) []string {
@@ -3269,12 +3269,12 @@ func groupNamesV[F any](gs []visGroupV[F]) []string {
 	return out
 }
 
-// TestVisibility_CoversEverySR124Path: visCoverageV lists SR-12.4 items 1
+// TestVisibility_CoversEveryReadPath: visCoverageV lists items 1
 // to 13 in order; every core path (1 to 10) names at least one row group
 // here; every name it gives resolves to a test in this file and, for a
 // group, to a group of that test; every row group serves some path; and
 // every path elsewhere names files that exist.
-func TestVisibility_CoversEverySR124Path(t *testing.T) {
+func TestVisibility_CoversEveryReadPath(t *testing.T) {
 	file, err := parser.ParseFile(token.NewFileSet(), "visibility_test.go", nil, parser.SkipObjectResolution)
 	if err != nil {
 		t.Fatalf("parse visibility_test.go: %v", err)
@@ -3298,7 +3298,7 @@ func TestVisibility_CoversEverySR124Path(t *testing.T) {
 	}
 
 	if len(visCoverageV) != 13 {
-		t.Errorf("visCoverageV lists %d path(s), want SR-12.4's 13", len(visCoverageV))
+		t.Errorf("visCoverageV lists %d path(s), want 13", len(visCoverageV))
 	}
 	used := map[string]bool{}
 	for i, c := range visCoverageV {
@@ -3322,9 +3322,9 @@ func TestVisibility_CoversEverySR124Path(t *testing.T) {
 			grouped = true
 			used[r] = true
 		}
-		if bee, removed := visRemovedV[c.item]; removed {
+		if reason, removed := visRemovedV[c.item]; removed {
 			if len(c.rows) > 0 || len(c.elsewhere) > 0 {
-				t.Errorf("path %d (%s) was removed by %s but still names rows", c.item, c.path, bee)
+				t.Errorf("path %d (%s) was removed (%s) but still names rows", c.item, c.path, reason)
 			}
 			continue
 		}
@@ -3344,7 +3344,7 @@ func TestVisibility_CoversEverySR124Path(t *testing.T) {
 	for test, gs := range groups {
 		for _, g := range gs {
 			if !used[test+"/"+g] {
-				t.Errorf("group %s/%s serves no SR-12.4 path in visCoverageV", test, g)
+				t.Errorf("group %s/%s serves no path in visCoverageV", test, g)
 			}
 		}
 	}

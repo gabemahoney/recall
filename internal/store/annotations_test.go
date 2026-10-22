@@ -2,8 +2,8 @@ package store
 
 // These tests seed the annotations table with raw INSERTs to exercise
 // the FK linkage, the CHECK on kind, and the ON DELETE CASCADE from the
-// items table — the schema-level guarantees E1 landed. The production
-// write path (SR-1.6 accumulation + idempotency semantics) lives on
+// items table — the schema-level guarantees landed. The production
+// write path (accumulation + idempotency semantics) lives on
 // Store.AttachAnnotations in annotations.go; behavioural tests for that
 // API belong with the core Annotate operation. Keep these as-is so a
 // regression in the raw-schema plumbing surfaces without depending on
@@ -19,16 +19,16 @@ import (
 // specific item id and confirms they come back through the ListItems
 // WithAnnotations path — proving the FK linkage plus the CHECK on kind.
 func TestAnnotations_AttachByItemID(t *testing.T) {
-	s := openStoreB(t)
+	s := openSchemaStore(t)
 	ctx := context.Background()
 
-	it, err := s.InsertItem(ctx, makeItemB("ext-ann-1", "annotated"))
+	it, err := s.InsertItem(ctx, makeSchemaItem("ext-ann-1", "annotated"))
 	if err != nil {
 		t.Fatalf("InsertItem: %v", err)
 	}
 
 	now := time.Now().UTC().Unix()
-	// Raw insert: SR-1.6 write path lands in a later Epic; this proves
+	// Raw insert: the write path is tested separately; this proves
 	// the schema accepts both annotation kinds tied to the item's ID.
 	if _, err := s.DB().ExecContext(ctx,
 		`INSERT INTO annotations (item_id, kind, key, value, attached_at)
@@ -79,14 +79,14 @@ func TestAnnotations_AttachByItemID(t *testing.T) {
 // TestAnnotations_CascadeOnItemDelete verifies ON DELETE CASCADE: after
 // the item row is deleted, its annotation rows are gone too.
 func TestAnnotations_CascadeOnItemDelete(t *testing.T) {
-	s := openStoreB(t)
+	s := openSchemaStore(t)
 	ctx := context.Background()
 
-	keep, err := s.InsertItem(ctx, makeItemB("ext-ann-keep", "keep"))
+	keep, err := s.InsertItem(ctx, makeSchemaItem("ext-ann-keep", "keep"))
 	if err != nil {
 		t.Fatalf("insert keep: %v", err)
 	}
-	drop, err := s.InsertItem(ctx, makeItemB("ext-ann-drop", "drop"))
+	drop, err := s.InsertItem(ctx, makeSchemaItem("ext-ann-drop", "drop"))
 	if err != nil {
 		t.Fatalf("insert drop: %v", err)
 	}
@@ -142,10 +142,10 @@ func TestAnnotations_CascadeOnItemDelete(t *testing.T) {
 
 // TestAnnotations_KindCHECK guards the CHECK(kind IN ('tag','kv')).
 func TestAnnotations_KindCHECK(t *testing.T) {
-	s := openStoreB(t)
+	s := openSchemaStore(t)
 	ctx := context.Background()
 
-	it, err := s.InsertItem(ctx, makeItemB("ext-ann-check", "check"))
+	it, err := s.InsertItem(ctx, makeSchemaItem("ext-ann-check", "check"))
 	if err != nil {
 		t.Fatalf("InsertItem: %v", err)
 	}

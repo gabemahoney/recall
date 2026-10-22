@@ -1,6 +1,6 @@
 package availability
 
-// Supervisor block reader (SR-16.4). The supervisor (internal/supervise)
+// Supervisor block reader. The supervisor (internal/supervise)
 // writes its heartbeat and per-child state to
 // <state dir>/supervisor/state.json; this file reads that state through
 // supervise.ReadState — the one reader of the one schema — and maps it
@@ -10,7 +10,7 @@ package availability
 //
 // A state directory no supervisor has written to (supervise.ErrStateMissing)
 // yields a nil block, so open-mode status stays byte-identical to its
-// pre-supervisor shape (SR-14.1). Any other read failure yields the
+// pre-supervisor shape. Any other read failure yields the
 // SupervisorUnreadable verdict; status itself never fails on it.
 //
 // # Pure mapping

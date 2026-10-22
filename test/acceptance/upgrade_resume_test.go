@@ -1,7 +1,7 @@
 package acceptance
 
-// E15 SR-4.2 resume-after-interrupt acceptance (t3.o7w.zn.r4.3w), and
-// serve's wait for the engine when a SIGTERM interrupts it (b.6d6).
+//   resume-after-interrupt acceptance, and
+// serve's wait for the engine when a SIGTERM interrupts it.
 //
 // # Contract under test
 //
@@ -126,7 +126,7 @@ const (
 	engineLeftBehindLine = "recall serve: upgrade engine still running at shutdown grace; closing store anyway"
 )
 
-// TestUpgrade_Resume_AfterMidUpgradeInterrupt drives the SR-4.2
+// TestUpgrade_Resume_AfterMidUpgradeInterrupt drives the
 // resume contract via a PauseAfter(1) interrupt at the batch
 // boundary.
 func TestUpgrade_Resume_AfterMidUpgradeInterrupt(t *testing.T) {
@@ -171,11 +171,11 @@ func TestUpgrade_Resume_AfterMidUpgradeInterrupt(t *testing.T) {
 	// -----------------------------------------------------------------
 	// Phase 2: restart → resume → complete. No pause, no slow.
 	//
-	// E15 Task 3 concurrent-host restructure: StartServe now returns
+	//   concurrent-host restructure: StartServe now returns
 	// as soon as the MCP surface is ready, which may be BEFORE the
 	// upgrade goroutine finishes the flip + deletion pass. The old
 	// "StartServe return = engine done" invariant is gone by design
-	// (SR-4.2 requires host up DURING the window). A waitForUpgradeAbsent
+	// (the contract requires host up DURING the window). A waitForUpgradeAbsent
 	// call below the StartServe barrier keeps the final-state
 	// assertions deterministic.
 	// -----------------------------------------------------------------
@@ -290,7 +290,7 @@ func TestUpgrade_Resume_AfterMidUpgradeInterrupt(t *testing.T) {
 }
 
 // TestUpgrade_SIGTERMMidBatch_ServeWaitsForEngineWithinGrace pins serve's
-// upgrade wiring (b.6d6): on a SIGTERM exit serve waits for the upgrade
+// upgrade wiring: on a SIGTERM exit serve waits for the upgrade
 // engine before it closes the store, until the shutdown grace runs out,
 // then names the engine, closes the store anyway and exits non-zero. See
 // the file comment, "SIGTERM mid-batch".

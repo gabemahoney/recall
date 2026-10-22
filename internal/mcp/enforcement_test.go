@@ -1,8 +1,8 @@
 package mcp
 
-// Schema-enforcement tests for the MCP tool boundary (b.sa4), plus the
+// Schema-enforcement tests for the MCP tool boundary, plus the
 // shared rejection-recorder capture fixture consumed across internal/mcp
-// test files (b.d9w, SR-9.4).
+// test files.
 //
 // Scope: proves that the hand-written input schemas' "additionalProperties":
 // false declaration is now ENFORCED at the tool-call boundary, not merely
@@ -29,7 +29,7 @@ package mcp
 // the accept/reject decision at the schema boundary and that valid calls are
 // untouched.
 //
-// # Shared rejection-recorder fixture (SR-9.4)
+// # Shared rejection-recorder fixture
 //
 // enforcementDeps counts every core-closure invocation (query, annotate,
 // status, poster list, poster get, poster lookup, poster conversations,
@@ -41,7 +41,7 @@ package mcp
 // Deps.RecordRejection signature). Two session-construction shapes are
 // exported to sibling test files (middleware, toolset, invariant):
 //
-//   - newEnforcementSession — the nil-recorder control shape (SR-5.1): the
+//   - newEnforcementSession — the nil-recorder control shape: the
 //     server is bit-for-bit the pre-feature server, RecordRejection off.
 //   - newEnforcementSessionRecording — the capturing shape: Deps carries a
 //     recorder closure that appends to the recorder's captured rows.
@@ -93,10 +93,10 @@ type rejectionRecord struct {
 // / a bare record carrying the requested ID / an empty lookup page / an
 // empty membership page.
 //
-// It also captures every Deps.RecordRejection call (SR-9.4): rejectionCalls
+// It also captures every Deps.RecordRejection call: rejectionCalls
 // counts them and rejections holds the full row. These fields are populated
 // only through depsRecording()/newEnforcementSessionRecording — the plain
-// deps()/newEnforcementSession path leaves RecordRejection nil (the SR-5.1
+// deps()/newEnforcementSession path leaves RecordRejection nil (the
 // control shape), so rejectionCalls stays 0 there.
 type enforcementDeps struct {
 	queryCalls        int
@@ -328,7 +328,7 @@ func (d *enforcementDeps) baseDeps() Deps {
 	}
 }
 
-// deps is the SR-5.1 control shape: RecordRejection is nil, so newSDKServer
+// deps is the control shape: RecordRejection is nil, so newSDKServer
 // leaves the dispatch middleware unregistered and the server is bit-for-bit
 // the pre-feature server. The schema-enforcement tests below use this shape.
 func (d *enforcementDeps) deps() Deps {
@@ -371,7 +371,7 @@ func callTool(t *testing.T, session *InProcessSession, name string, args map[str
 }
 
 // newEnforcementSession wires NewInProcess with a fresh recorder in the
-// nil-recorder control shape (SR-5.1): RecordRejection is off, so no
+// nil-recorder control shape: RecordRejection is off, so no
 // rejection rows are captured. Returns the live session and the recorder;
 // registers cleanup.
 func newEnforcementSession(t *testing.T) (*InProcessSession, *enforcementDeps) {
@@ -386,7 +386,7 @@ func newEnforcementSession(t *testing.T) (*InProcessSession, *enforcementDeps) {
 }
 
 // newEnforcementSessionRecording wires NewInProcess with a fresh recorder in
-// the capturing shape (SR-9.4): Deps carries the rejection-recorder closure,
+// the capturing shape: Deps carries the rejection-recorder closure,
 // arming the dispatch middleware and hook sites. After a call that rejects
 // pre-core, rec.rejectionCalls and rec.rejections hold the captured rows.
 // Returns the live session and the recorder; registers cleanup.
@@ -401,7 +401,7 @@ func newEnforcementSessionRecording(t *testing.T) (*InProcessSession, *enforceme
 	return session, rec
 }
 
-// TestMCPEnforcement_SchemaViolationRejected is the b.sa4 regression pin
+// TestMCPEnforcement_SchemaViolationRejected is the regression pin
 // for every registered tool. Each case sends an argument body that violates
 // the tool's schema in exactly one property — an unknown property alongside
 // otherwise-valid fields, a value of the wrong JSON type, or a missing
@@ -412,8 +412,7 @@ func newEnforcementSessionRecording(t *testing.T) (*InProcessSession, *enforceme
 // the other tools would proceed to their handlers).
 //
 // The recall_query txet case IS the canonical bug repro: {"txet": "..."}
-// must NOT degrade to a browse success. The poster cases pin SR-8.1's
-// boundary for recall_poster_list, recall_poster_get,
+// must NOT degrade to a browse success. The poster cases pin the boundary for recall_poster_list, recall_poster_get,
 // recall_poster_lookup and the membership reads
 // recall_poster_conversations and recall_conversation_members: an
 // identity-shaped argument (`caller`, `principal`) is an unknown property
@@ -427,7 +426,7 @@ func TestMCPEnforcement_SchemaViolationRejected(t *testing.T) {
 		property string // the offending property that must be named
 	}{
 		{
-			// Canonical repro from the ticket: a misspelled `text`.
+			// Canonical reproduction: a misspelled `text`.
 			name:     "recall_query/txet-typo",
 			tool:     queryToolName,
 			args:     map[string]any{"txet": "deploy rollback", "intent": "find deploy rollback discussion"},
@@ -513,7 +512,7 @@ func TestMCPEnforcement_SchemaViolationRejected(t *testing.T) {
 		},
 		{
 			// An identity-shaped argument is an unknown property: the
-			// lookup takes no caller (SR-8.3).
+			// lookup takes no caller.
 			name:     "recall_poster_lookup/unknown-property",
 			tool:     posterLookupToolName,
 			args:     map[string]any{"name": mcpTestLookupName, "caller": mcpTestPosterID},
@@ -794,7 +793,7 @@ func TestMCPEnforcement_ValidCallsUntouched(t *testing.T) {
 
 	t.Run("recall_query/no-text-browse", func(t *testing.T) {
 		session, rec := newEnforcementSession(t)
-		// A fresh browse needs intent (SR-5.2), but NO text — the browse
+		// A fresh browse needs intent, but NO text — the browse
 		// path the bug's degraded success masqueraded as. This must remain a
 		// legitimate success under the fix.
 		res := callTool(t, session, queryToolName, map[string]any{

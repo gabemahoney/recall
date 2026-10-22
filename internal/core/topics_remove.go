@@ -1,7 +1,6 @@
 package core
 
-// The Topic remove and delete operations (SR-1.3, SR-1.4, SR-4.5, SR-5.1,
-// SR-5.2, SR-5.4, SR-5.5, SR-7.1, SR-7.2, SR-7.4, SR-8.2, SR-13.2, SR-14.1).
+// The Topic remove and delete operations.
 // Design: docs/architecture/topics.md, section "Remove, delete and deferred
 // physical work".
 //
@@ -49,14 +48,14 @@ package core
 // supplied-item limit prevents public calls from passing the store's count
 // threshold, but read-bound fallback remains possible. The staged
 // flow matches by the same by-bytes lookups and builds the result from the same
-// outcomes, so results, outcomes and errors are identical (SR-8.2). Tier 5 and
+// outcomes, so results, outcomes and errors are identical. Tier 5 and
 // both per-call limits have passed before the choice, so no lease is taken for a
 // call they refuse. Delete is always one transaction.
 //
 // A database failure at any point, a constraint failure, a lock wait past
 // store.BusyTimeout and a cancelled context are the tier-2 error and leave
 // nothing visible. No error, diagnostic or panic text holds a key, value or
-// owner byte (SR-13.2): a store error is dropped, never wrapped.
+// owner byte: a store error is dropped, never wrapped.
 //
 // While another write of the owner holds its write lease, both forms wait for
 // it (store.RetryTopicWrite, inside the store calls).
@@ -75,7 +74,7 @@ const (
 	TopicStateAbsent      = "absent"
 )
 
-// TopicRemoveRequest is the remove operation's request (SR-5.1). A parameter
+// TopicRemoveRequest is the remove operation's request. A parameter
 // is supplied whenever it is present, the empty string included. Its common
 // parameters are the embedded TopicRequest.
 type TopicRemoveRequest struct {
@@ -99,7 +98,7 @@ type TopicRemoveResult struct {
 
 func (TopicRemoveResult) isTopicResult() {}
 
-// TopicDeleteRequest is the delete operation's request (SR-5.1).
+// TopicDeleteRequest is the delete operation's request.
 type TopicDeleteRequest struct {
 	TopicRequest
 
@@ -242,7 +241,7 @@ func topicRemove(ctx context.Context, s *store.Store, pending PendingTopicTarget
 	default:
 		// A database failure, a constraint failure, a lock wait past the
 		// busy timeout, a cancelled context: nothing is visible, and the
-		// store's error is dropped (SR-13.2).
+		// store's error is dropped.
 		return TopicRemoveResult{}, ErrTopicDatabaseUnavailable
 	}
 	return TopicRemoveResult{Outcomes: topicStateOutcomes(rem.count, TopicOutcomeNotStored)}, nil
@@ -264,7 +263,7 @@ func topicDelete(ctx context.Context, s *store.Store, pending PendingTopicTarget
 
 	_, err = s.DeleteTopic(ctx, store.TopicDeleteRequest{Owner: target.Owner(), FoldedKey: key.Folded})
 	if err != nil {
-		// Nothing is visible; the store's error is dropped (SR-13.2).
+		// Nothing is visible; the store's error is dropped.
 		return TopicDeleteResult{}, ErrTopicDatabaseUnavailable
 	}
 	return TopicDeleteResult{State: TopicStateAbsent}, nil

@@ -1,9 +1,8 @@
 package acceptance
 
-// Unknown-tool DISPATCH row acceptance over Streamable HTTP (SR-8.3 core
-// criterion; Epic t1.d9w.72 Task t2.d9w.72.ys subtask t3.d9w.72.ys.zq; the
-// SR-13.3 unknown-name rule, Task t2.f43.k2.rk). This file proves the
-// row-producing half of the SR-8.3 transparency claim on the resident MCP
+// Unknown-tool DISPATCH row acceptance over Streamable HTTP (unknown-name
+// rule). This file proves the
+// row-producing half of the transparency claim on the resident MCP
 // surface: a hallucinated (unregistered) tool name driven through the REAL
 // `recall serve` dispatch chain writes EXACTLY ONE mcp_dispatch invocation_log
 // row, holding the name as given and {} in place of the arguments, while
@@ -12,7 +11,7 @@ package acceptance
 // # Why two live production servers, and what each proves
 //
 // The recorder-bearing dispatch middleware is installed ONLY when logging is on
-// (it rides the SR-7 RECALL_QUERY_LOG gate — see cmd/recall/serve.go and
+// (it rides the RECALL_QUERY_LOG gate — see cmd/recall/serve.go and
 // internal/mcp/server.go), so the row assertion has teeth only against a
 // LOGGING-ON subprocess. The control is the SAME production `recall serve`
 // binary with logging OFF (config.QueryLogOff): with a nil recorder the
@@ -25,20 +24,20 @@ package acceptance
 //     an unknown tool with DISTINCTIVE raw arguments through callToolRaw yields
 //     exactly one invocation_log row whose class is mcp_dispatch, surface is
 //     mcp, tool name is the attempted name as given, raw_input is exactly {}
-//     whatever arguments were sent (SR-13.3 unknown-name rule: the row keeps
+//     whatever arguments were sent (unknown-name rule: the row keeps
 //     the name and no argument text), none of the sent argument text appears
 //     in raw_input or error_text, and error_text equals the exact wire error
 //     message the client saw (the jsonrpc.Error.Message — the resident stamps
 //     err.Error() of the SDK's *jsonrpc.Error, whose Error() is its bare
 //     Message with no wrapper prose). It runs twice: for unknownToolName and,
-//     as the Epic's demo witness, for mistypedTopicToolName (a mistyped Topic
+//     as the unknown-tool demo witness, for mistypedTopicToolName (a mistyped Topic
 //     tool name called with arguments).
 //
 //   - Wire control comparison
 //     (TestInvocationLogDispatch_ErrorObjectUnchangedWithLoggingOff): the
 //     identical unknown-tool call at the logging-ON and a separate logging-OFF
 //     server yields the SAME JSON-RPC error OBJECT — identical Code, Message,
-//     and Data (exactly those three members, SR-8.3), each side unwrapped to
+//     and Data (exactly those three members), each side unwrapped to
 //     the bare *jsonrpc.Error via errors.As. The comparison is scoped to the
 //     error object; HTTP status and SSE/JSON framing are excluded by
 //     construction (we never compare them). Recording is a pure side effect:
@@ -70,7 +69,7 @@ import (
 	"github.com/gabemahoney/recall/testkit"
 )
 
-// mistypedTopicToolName is the Epic's demo name: a one-letter typo of a Topic
+// mistypedTopicToolName is the demo name: a one-letter typo of a Topic
 // tool name. No registered recall tool carries it, so a call lands as an
 // mcp_dispatch rejection, and the row must keep this name exactly as given
 // with {} for its arguments. It names nothing in the corpus fixture.
@@ -81,7 +80,7 @@ const mistypedTopicToolName = "recall_topic_ad"
 // a nested value) so any trace of THIS call's arguments in the row is
 // unmistakable — the "no sent text" assertion has teeth only if the text is
 // distinctive. The keys are not corpus literals; they name nothing in the
-// fixture, so the SR-10.1 no-literals lint does not apply.
+// fixture, so the no-literals lint does not apply.
 var dispatchDistinctiveArgs = map[string]any{
 	"halllucinated_key": "d9w-72-ys-zq",
 	"nested":            map[string]any{"n": float64(7)},
@@ -89,7 +88,7 @@ var dispatchDistinctiveArgs = map[string]any{
 
 // dispatchEmptyRawInput is the raw_input every unknown-tool row stores: the
 // middleware passes no argument bytes and core's invocation-log builder stores
-// the empty input as {} (SR-13.3).
+// the empty input as {}.
 const dispatchEmptyRawInput = "{}"
 
 // assertDispatchRowHoldsNoSentText fails if any text of the sent arguments
@@ -152,8 +151,8 @@ func unknownToolWire(t *testing.T, label string, mt *mcpTest, name string) *json
 	return wire
 }
 
-// TestInvocationLogDispatch_UnknownToolRecordsOneRow is the SR-8.3 core witness
-// over Streamable HTTP, with the SR-13.3 unknown-name rule: an unregistered
+// TestInvocationLogDispatch_UnknownToolRecordsOneRow is the core witness
+// over Streamable HTTP, with the unknown-name rule: an unregistered
 // tool name called with distinctive arguments through the real serve dispatch
 // chain writes exactly ONE mcp_dispatch row that keeps the name and none of
 // the arguments.
@@ -164,7 +163,7 @@ func unknownToolWire(t *testing.T, label string, mt *mcpTest, name string) *json
 // class mcp_dispatch, surface mcp, the attempted tool name as given, raw_input
 // exactly {}, no sent argument text in raw_input or error_text, and error_text
 // equal to the exact wire error message the client received (the unwrapped
-// jsonrpc.Error.Message). The mistyped_topic_tool case is the Epic's demo.
+// jsonrpc.Error.Message). The mistyped_topic_tool case is the unknown-tool demo.
 func TestInvocationLogDispatch_UnknownToolRecordsOneRow(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
@@ -219,7 +218,7 @@ func TestInvocationLogDispatch_UnknownToolRecordsOneRow(t *testing.T) {
 // control: the SAME unknown-tool call at a logging-ON and a logging-OFF
 // production serve process (distinct state dirs) presents the SAME JSON-RPC
 // error OBJECT — identical Code, Message, and Data (exactly those three
-// members, SR-8.3) — and the logging-OFF process records ZERO rows.
+// members) — and the logging-OFF process records ZERO rows.
 //
 // The two error objects are each unwrapped to the bare *jsonrpc.Error via
 // errors.As, so the comparison is over the wire error object and never over Go

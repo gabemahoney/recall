@@ -1,10 +1,8 @@
 package testkit
 
-// Fixtures of the alias operations' cap, size and bound scenarios (PRD CE-1 to
-// CE-3, CE-5 to CE-7, CE-9, CE-10, CE-12, CE-13, CE-16 and AM-16; Epic 10, Task
-// t2.f43.fz.mb): the figures every acceptance test of topics_caps_test.go uses
+// Fixtures of the alias operations' cap, size and bound scenarios: the figures every acceptance test of topics_caps_test.go uses
 // for alias add and alias remove. Test files hold no key, alias, value, size
-// or limit literal (SR-17.6), so each size and refusal comes from here or from
+// or limit literal, so each size and refusal comes from here or from
 // core's constructors and constants.
 
 import (
@@ -34,7 +32,7 @@ type TopicAliasBadText struct {
 }
 
 // TopicAliasBadTexts returns the invalid alias texts every CLI argument can
-// carry (the raw-byte and U+0000 cases are KV-4's and KV-5's): one holding a
+// carry (raw-byte and U+0000 inputs are covered by separate cases): one holding a
 // Cf character, and one empty after trimming.
 func TopicAliasBadTexts() []TopicAliasBadText {
 	return []TopicAliasBadText{
@@ -47,7 +45,7 @@ func TopicAliasBadTexts() []TopicAliasBadText {
 	}
 }
 
-// TopicAliasStorage is the storage-cap scenario (CE-1, CE-9, CE-10): a Topic of
+// TopicAliasStorage is the storage-cap scenario: a Topic of
 // Key and Value, an alias Held that is added first, an alias Refused of the
 // same size (so it passes exactly when Held's bytes are free), and an alias
 // Smaller of one byte less (which passes one byte sooner).
@@ -68,7 +66,7 @@ func TopicAliasStorageScenario() TopicAliasStorage {
 	}
 }
 
-// TopicAliasKeyCap is the key-size cap scenario (CE-5, CE-7, AM-16): Caps lower
+// TopicAliasKeyCap is the key-size cap scenario: Caps lower
 // the key cap to Cap; Fit is an alias of exactly Cap bytes, Over one of one byte
 // more (OverSize), and Other a short fresh alias, all distinct by folded form.
 type TopicAliasKeyCap struct {
@@ -91,7 +89,7 @@ func TopicAliasKeyCapScenario() TopicAliasKeyCap {
 	}
 }
 
-// TopicAliasStorageRace is the concurrent storage-cap scenario (CE-12): one
+// TopicAliasStorageRace is the concurrent storage-cap scenario: one
 // Topic of Key and Value exists, then Requests (alias adds and value adds, each
 // of one distinct item of CallBytes bytes, interleaved) all run at once under
 // Caps, whose storage cap holds the Topic and exactly Fit of the calls. Every
@@ -126,7 +124,7 @@ func TopicAliasStorageRaceScenario() TopicAliasStorageRace {
 	}
 }
 
-// TopicAliasBoundRace is the concurrent bound scenario (CE-13): the Topic of
+// TopicAliasBoundRace is the concurrent bound scenario: the Topic of
 // Bound.Keys holding Small, a large value Large that fits the bound alone, and
 // the alias Bound.OverAlias that fits alone; together they pass it by one
 // byte, reporting Bound.OverSize either way.
@@ -151,7 +149,7 @@ func TopicAliasBoundRaceScenario() TopicAliasBoundRace {
 }
 
 // TopicAliasKeysSize is the size of a Topic's key set as the embedding bound
-// counts it (SR-4.4): the bytes of the display key and every alias, plus one
+// counts it: the bytes of the display key and every alias, plus one
 // separator per alias.
 func TopicAliasKeysSize(displayKey string, aliases []string) int64 {
 	n := int64(len(displayKey))
@@ -178,7 +176,7 @@ func TopicAliasListWithout(aliases []string, drop ...string) []string {
 	return out
 }
 
-// The alias operations' CLI table lines and `--json` keys (SD-3): the first
+// The alias operations' CLI table lines and `--json` keys: the first
 // line says whether the key named one of the owner's Topics, then the header
 // and one row per position, which are the add's (TopicAddTableHeader).
 const (

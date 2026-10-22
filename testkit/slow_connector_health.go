@@ -4,7 +4,7 @@ package testkit
 // tests that pin a read slower than serve's per-probe deadline
 // (availability.DefaultProbeTimeout): a real store read cannot be made
 // slow at will, so the test wraps the real source in this one and hands
-// it to the probes in its place (b.r4f, b.eft).
+// it to the probes in its place.
 
 import (
 	"context"

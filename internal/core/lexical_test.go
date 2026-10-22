@@ -1,14 +1,14 @@
 package core_test
 
-// Tests: lexical ranking semantics at the core query layer
-// (t3.o7w.co.d4.xs). Text goes in, envelopes come out — no CLI, no
+// Tests: lexical ranking semantics at the core query layer.
+// Text goes in, envelopes come out — no CLI, no
 // runner, no store internals inspected.
 //
 // Fixtures are the engineered token-bearing items in testkit's
 // engineered channels. Only testkit constants are used for corpus
-// identity — SR-10.1 meta-lint enforces.
+// identity — meta-lint enforces.
 //
-// Ranking contracts pinned here (SR-5.1 lexical):
+// Ranking contracts pinned here (lexical):
 //   - exact-token retrieval returns exactly the token-bearing set and
 //     excludes near-miss paraphrases;
 //   - a multi-word error string with FTS5 metacharacters
@@ -213,7 +213,7 @@ func TestLexical_FTS5MetacharactersNeverInterpretedAsSyntax(t *testing.T) {
 	// no whitespace-split literal token that exists in the corpus, so a
 	// correctly-sanitized run returns zero hits and any beacon hit is
 	// a sanitizer bug. Non-token strings are synthetic — they never
-	// appear in the corpus so SR-10.1 is unaffected.
+	// appear in the corpus so the fixture-literal rule is unaffected.
 	cases := []struct {
 		name string
 		text string
@@ -292,7 +292,7 @@ func TestLexical_EqualScoreTiebreakItemIDDesc(t *testing.T) {
 	h := testkit.Load(t)
 	ctx := context.Background()
 
-	// Synthetic identifiers — not corpus values, so SR-10.1 doesn't apply.
+	// Synthetic identifiers — not corpus values, so the fixture-literal rule doesn't apply.
 	const (
 		synthToken = "syntheticzzzuniquetokenL"
 		synthScope = "synthetic-tie-scope-L"
@@ -411,7 +411,7 @@ func TestLexical_AbsentTokenReturnsEmptyNilError(t *testing.T) {
 	}
 }
 
-// TestLexical_EnvelopeShape pins the SR-5.5 lexical envelope: exactly
+// TestLexical_EnvelopeShape pins the lexical envelope: exactly
 // one Constituent per envelope (item-shaped like browse), Mode=lexical,
 // MatchedConstituents == Constituents. Copied item fields
 // (Source/Scope/Author/Text/Timestamp/SourceRef) match the underlying

@@ -1,10 +1,9 @@
-// SummaryGenerator + SummaryWorker unit tests (E8 Task 3,
-// t3.o7w.fq.t8.6u). Every test drives the worker synchronously via
+// SummaryGenerator + SummaryWorker unit tests. Every test drives the worker synchronously via
 // Drain / DrainN / ProcessOne (zero time.Sleep, matching the chunker /
 // embed workers' discipline). The llm fake in internal/llm/fake stands
 // in for the production llama-server so no HTTP or GPU is required.
 //
-// Coverage matrix (per ticket):
+// Coverage matrix (test coverage):
 //
 //   - Happy path: a 2-item chunk's Generate produces a one-line summary
 //     that lands on the chunk row through the SummaryWorker's Drain and
@@ -109,7 +108,7 @@ func newSummaryHarness(tb testing.TB, llmOpts ...llmfake.Option) *summaryTestHar
 
 // seedAndChunk seeds `specs` through the chunk-worker pipeline and
 // returns the resulting chunk rows plus their constituent item IDs.
-// Every returned chunk carries a pending_summary row (SR-3.2 same-tx
+// Every returned chunk carries a pending_summary row (same-tx
 // enqueue); callers Drain the summary worker separately.
 func (h *summaryTestHarness) seedAndChunk(specs []testkit.ChunkMsgSpec) []int64 {
 	h.tb.Helper()

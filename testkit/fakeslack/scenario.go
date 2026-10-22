@@ -20,7 +20,7 @@ func text(convToken string, key MessageKey, extra ...string) string {
 	return s
 }
 
-// DefaultScenario returns a fresh copy of the Epic 19 workspace:
+// DefaultScenario returns a fresh copy of the default workspace:
 //
 //   - users: the token owner; one user per name-precedence step
 //     (display name, real name only, username only, none); a deleted
@@ -174,8 +174,7 @@ func DefaultScenario() Scenario {
 	}
 }
 
-// DMListScenario returns DefaultScenario extended with the DM family
-// (Epic 20, SR-18.4), for tests of which of the token owner's 1:1 DMs a
+// DMListScenario returns DefaultScenario extended with the DM family, for tests of which of the token owner's 1:1 DMs a
 // connector includes. Allowlisted channels are ChannelPublic and
 // ChannelPrivate; ChannelOffAllowlist is left off.
 //
@@ -269,8 +268,7 @@ func DMListScenario() Scenario {
 	return sc
 }
 
-// RescanScenario returns DefaultScenario extended with the rescan family
-// (Epic 21, SR-18.4), for tests of the trailing rescan's edits and
+// RescanScenario returns DefaultScenario extended with the rescan family, for tests of the trailing rescan's edits and
 // deletes. Every message is in ChannelPublic, revealed at phase 0, and
 // placed against RescanWindow (the default rescan_window) days clear of
 // its start and of the newest minutes:
@@ -296,7 +294,7 @@ func DMListScenario() Scenario {
 // text), DeleteMessage (a message, a reply, or a parent that becomes a
 // tombstone) and DeleteThread.
 //
-// The Q32 band (a D shorter than the horizon) needs no addition:
+// The older band (a D shorter than the horizon) needs no addition:
 // ShortRereadWindow is the test D, between RescanWindow and Horizon;
 // MsgThreadBetween and MsgThreadBetweenReply are already-fetched
 // messages between it and the horizon, and a late reply to
@@ -330,7 +328,7 @@ func RescanScenario() Scenario {
 }
 
 // AttributionScenario returns DefaultScenario extended with the
-// attribution family (Epic 19, SR-5.5), for tests of how a message's
+// attribution family, for tests of how a message's
 // author is resolved when it is not a plain user post:
 //
 //   - bots: BotDeleted (deleted, no user) and BotLookupFailing, whose

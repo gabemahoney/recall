@@ -1,7 +1,7 @@
 package acceptance
 
 // Client-experience lifecycle coverage for the MCP Streamable HTTP
-// surface (SR-1.4 / SR-8.3). An HTTP MCP client that dials the
+// surface. An HTTP MCP client that dials the
 // loopback base URL BEFORE the listener has bound, or AFTER the
 // process has shut down, must observe a clean failure — a
 // connection-refused transport error, or (if something were bound but
@@ -27,7 +27,7 @@ package acceptance
 //      SIGTERM and wait for exit, then prove a fresh SDK Connect and a
 //      raw dial both fail cleanly within the deadline.
 //
-// The SRD's allowed outcomes are refused OR clean 5xx; forbidden
+// The specification's allowed outcomes are refused OR clean 5xx; forbidden
 // outcomes are success, hang, or a malformed/partial session. The 5xx
 // branch is accepted but expected to be unreachable in practice for a
 // port that is simply unbound — the load-bearing assertions are
@@ -74,7 +74,7 @@ const (
 	// allowed, expected result at an unbound/dead edge.
 	outcomeRefused dialOutcome = iota
 	// outcomeClean5xx: the endpoint answered with a clean HTTP 5xx —
-	// also allowed by the SRD (bound-but-not-serving). Not expected
+	// also allowed by the specification (bound-but-not-serving). Not expected
 	// for a simply-unbound port but accepted if observed.
 	outcomeClean5xx
 	// outcomeSuccess: a session/connection was established — FORBIDDEN
@@ -155,7 +155,7 @@ func sdkConnectRefused(t *testing.T, baseURL string, deadline time.Duration) dia
 	}
 }
 
-// assertCleanEdge fails the test unless outcome is one of the SRD's
+// assertCleanEdge fails the test unless outcome is one of the specification's
 // allowed results (refused or clean 5xx). label names the edge/level
 // for a legible failure message.
 func assertCleanEdge(t *testing.T, label string, outcome dialOutcome) {
@@ -179,7 +179,7 @@ func assertCleanEdge(t *testing.T, label string, outcome dialOutcome) {
 // the raw-TCP level and the full SDK-Connect level — fails cleanly
 // within the hard deadline. Never a hang, never a partial session,
 // never a spurious success against an unbound port. The port is held
-// closed for the whole test (testkit.ReserveClosedPort, b.zjo), so no
+// closed for the whole test (testkit.ReserveClosedPort), so no
 // parallel test or other process can listen on it before the dials.
 func TestMCPHTTPLifecycle_BeforeReady(t *testing.T) {
 	t.Parallel()
@@ -202,7 +202,7 @@ func TestMCPHTTPLifecycle_BeforeReady(t *testing.T) {
 //
 // Serial: the freed port must stay unbound for the not-accepting check,
 // and in the band fallback the testkit/port_bands.go header describes the
-// kernel can hand it to a parallel test's :0 listener or outgoing
+// kernel can hand it to a parallel test's:0 listener or outgoing
 // connection.
 func TestMCPHTTPLifecycle_AfterShutdown(t *testing.T) {
 	mt := startMCPServe(t)

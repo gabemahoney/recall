@@ -79,8 +79,8 @@ func portRequireListening(t *testing.T, port int, want bool) {
 
 func TestPortOwnership_InProcessListenerThenClosed(t *testing.T) {
 	t.Parallel()
-	// A banded port, not a :0 one: once the listener closes, the kernel
-	// never hands it to another process's :0 listener or outgoing
+	// A banded port, not a:0 one: once the listener closes, the kernel
+	// never hands it to another process's:0 listener or outgoing
 	// connection while the test checks that nothing listens there.
 	port, err := testkit.PickSupervisorPort()
 	if err != nil {
@@ -157,7 +157,7 @@ func TestPortOwnership_IPv6Listener(t *testing.T) {
 	}
 	portRequireOwned(t, port, os.Getpid(), true, "this process")
 	if want == netip.IPv6Loopback() {
-		// A connection to 127.0.0.1 never reaches ::1, so readiness does
+		// A connection to 127.0.0.1 never reaches::1, so readiness does
 		// not count this process's own listener there.
 		portRequireLoopbackOwned(t, port, false)
 	}
@@ -165,7 +165,7 @@ func TestPortOwnership_IPv6Listener(t *testing.T) {
 
 // TestPortOwnership_LoopbackListeners pins which of a port's listeners a
 // connection to 127.0.0.1:port reaches (LoopbackListeners): one on
-// 127.0.0.1 or a wildcard, never one on 127.0.0.2 or ::1. Every listener
+// 127.0.0.1 or a wildcard, never one on 127.0.0.2 or::1. Every listener
 // is this process's, so LoopbackListenerOwnedBy follows the same rule
 // while PortOwnedBy counts them all. A port no case listens on at
 // 127.0.0.1 or a wildcard is reserved at 127.0.0.1 by a bound socket

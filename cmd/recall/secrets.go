@@ -1,8 +1,7 @@
 package main
 
-// `recall secrets check-exposure` (Plan open question B; SR-15.2,
-// SR-16.7): the operator's count-only search for the secrets file's
-// values.
+// `recall secrets check-exposure`: the operator's count-only search
+// for the secrets file's values.
 //
 // # Scope of this file
 //
@@ -17,7 +16,7 @@ package main
 // The command is CLI-only, a documented parity exception like `recall
 // supervise`: it is an operator command, not an agent capability, and no
 // MCP tool reaches it. It is also the one documented reader of the
-// secrets file outside SR-15.1's list.
+// secrets file outside the normal serve and CLI readers.
 //
 // # Directories
 //
@@ -277,7 +276,7 @@ func loadExposureSecrets(stateDir string) (*config.SecretsFile, *config.SecretMa
 //
 // caller is the run's declaration (the zero value when undeclared, the
 // admin secret for the "as admin" run), and the status is scoped to it
-// exactly as `recall status` scopes it (SR-14.2): the "as admin" run
+// exactly as `recall status` scopes it: the "as admin" run
 // produces admin's status, every conversation row and its lag included.
 // It is never printed (core.CallerDeclaration renders only the
 // placeholder).

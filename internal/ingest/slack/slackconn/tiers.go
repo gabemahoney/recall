@@ -32,13 +32,13 @@ type Tier struct {
 	Floor int
 }
 
-// SteadyTarget is the steady-state budget target, half the floor
-// (SR-5.2). It is a measured budget (the operator's budget measurement
+// SteadyTarget is the steady-state budget target, half the floor. It is
+// a measured budget (the operator's budget measurement
 // compares the recorded counts with it); the pacer does not enforce it.
 func (t Tier) SteadyTarget() int { return t.Floor / 2 }
 
 // TiersVerified is the date Slack's rate-limit documentation was last
-// re-checked for the tier table (SR-5.2): the rate-limits page, the
+// re-checked for the tier table: the rate-limits page, the
 // May-2025 change notice for non-Marketplace apps and its internal-app
 // exemption, and the reference page of every method in the table. The
 // operator docs record this date.

@@ -14,12 +14,12 @@ import (
 
 // TestQueue_EnqueueDurableAcrossReopen writes pending work, closes the
 // store, reopens the same state dir, and asserts the row is still there
-// with its fields intact (SR-1.7).
+// with its fields intact.
 func TestQueue_EnqueueDurableAcrossReopen(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
 
-	s1 := openStoreBAt(t, dir)
+	s1 := openSchemaStoreAt(t, dir)
 
 	// One standalone enqueue.
 	standaloneEnq := time.Unix(1_700_000_001, 0).UTC()
@@ -31,10 +31,10 @@ func TestQueue_EnqueueDurableAcrossReopen(t *testing.T) {
 		t.Fatalf("EnqueuePending: %v", err)
 	}
 
-	// One "insert item + enqueue in same tx" — the SR-1.7 atomic path.
+	// One "insert item + enqueue in same tx" — the atomic path.
 	inlineEnq := time.Unix(1_700_000_002, 0).UTC()
 	if _, err := s1.InsertItem(ctx,
-		makeItemB("ext-q-1", "with-pending"),
+		makeSchemaItem("ext-q-1", "with-pending"),
 		PendingWork{
 			Kind:        coretype.PendingEmbed,
 			PayloadJSON: `{"model":"x"}`,
@@ -48,7 +48,7 @@ func TestQueue_EnqueueDurableAcrossReopen(t *testing.T) {
 		t.Fatalf("Close: %v", err)
 	}
 
-	s2 := openStoreBAt(t, dir)
+	s2 := openSchemaStoreAt(t, dir)
 	defer s2.Close()
 
 	rows, err := s2.DB().QueryContext(ctx,
@@ -101,7 +101,7 @@ func TestQueue_EnqueueDurableAcrossReopen(t *testing.T) {
 // so reverting the fix to a direct time.Now() call makes this equality
 // un-passable — a durable deterministic guard against regression.
 func TestQueue_ZeroEnqueuedAtUsesInstalledClock(t *testing.T) {
-	s := openStoreB(t)
+	s := openSchemaStore(t)
 	ctx := context.Background()
 
 	// Sentinel: 2001-09-09 01:46:40 UTC — decades from now(), so no
@@ -135,7 +135,7 @@ func TestQueue_ZeroEnqueuedAtUsesInstalledClock(t *testing.T) {
 // when a (different) clock is installed. The clock is only the zero-value
 // fallback, never an override.
 func TestQueue_ExplicitEnqueuedAtWinsOverClock(t *testing.T) {
-	s := openStoreB(t)
+	s := openSchemaStore(t)
 	ctx := context.Background()
 
 	clockInstant := time.Unix(1_000_000_000, 0).UTC()
@@ -165,7 +165,7 @@ func TestQueue_ExplicitEnqueuedAtWinsOverClock(t *testing.T) {
 
 // TestQueue_KindCHECK guards CHECK(kind IN (…)) at the schema level.
 func TestQueue_KindCHECK(t *testing.T) {
-	s := openStoreB(t)
+	s := openSchemaStore(t)
 	ctx := context.Background()
 
 	_, err := s.DB().ExecContext(ctx,
@@ -180,7 +180,7 @@ func TestQueue_KindCHECK(t *testing.T) {
 
 // TestQueue_StatusCHECK guards CHECK(status IN (…)).
 func TestQueue_StatusCHECK(t *testing.T) {
-	s := openStoreB(t)
+	s := openSchemaStore(t)
 	ctx := context.Background()
 
 	_, err := s.DB().ExecContext(ctx,
@@ -196,7 +196,7 @@ func TestQueue_StatusCHECK(t *testing.T) {
 // TestQueue_AllKindsAccepted asserts every coretype.PendingKind constant is
 // accepted by the CHECK constraint — pins the enumeration end to end.
 func TestQueue_AllKindsAccepted(t *testing.T) {
-	s := openStoreB(t)
+	s := openSchemaStore(t)
 	ctx := context.Background()
 
 	for _, k := range []coretype.PendingKind{
@@ -212,7 +212,7 @@ func TestQueue_AllKindsAccepted(t *testing.T) {
 }
 
 // TestQueue_RetryPendingLast pins the claim order after a retry
-// (b.pg9): RetryPendingLast puts a claimed row back behind every other
+// RetryPendingLast puts a claimed row back behind every other
 // pending row of its kind, so ClaimPending takes each of those first,
 // and never moves a row earlier than it was. Each case seeds rows by
 // kind, enqueued_at and status, retries one, and checks that row's
@@ -282,7 +282,7 @@ func TestQueue_RetryPendingLast(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			s := openStoreB(t)
+			s := openSchemaStore(t)
 			ctx := context.Background()
 			ids := make([]int64, len(c.rows))
 			index := map[int64]int{}

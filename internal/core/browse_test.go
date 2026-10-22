@@ -1,12 +1,12 @@
 package core_test
 
 // Tests: core browse query semantics — ordering, k-cap, no-padding,
-// envelope shape, SR-9 pending-work isolation (t3.o7w.ad.pz.ka, half 1).
+// envelope shape, pending-work isolation.
 //
 // The unfiltered / cap / shape / isolation assertions live here; the
 // per-dimension filter narrowing + boundary-semantics assertions live
 // in browse_filters_test.go. Corpus knowledge stays behind testkit
-// constants and Handle lookups — the SR-10.1 meta-lint fails the build
+// constants and Handle lookups — the meta-lint fails the build
 // if a raw corpus literal creeps into either file.
 
 import (
@@ -50,7 +50,7 @@ type pendingRowKa struct {
 }
 
 // snapshotPendingKa reads every pending_work row so callers can prove
-// a subsequent operation left the queue untouched (SR-9).
+// a subsequent operation left the queue untouched.
 func snapshotPendingKa(t *testing.T, db *sql.DB) []pendingRowKa {
 	t.Helper()
 	rows, err := db.QueryContext(context.Background(),
@@ -89,7 +89,7 @@ func expectedNewestFirstKa(h *testkit.Handle) []coretype.Item {
 	return items
 }
 
-// TestBrowse_UnfilteredNewestFirstDefaultK pins the SR-5.1 baseline:
+// TestBrowse_UnfilteredNewestFirstDefaultK pins the baseline:
 // empty filter + default K yields DefaultK (25) envelopes, strictly
 // newest-first with ID-DESC tiebreak, and never nil.
 func TestBrowse_UnfilteredNewestFirstDefaultK(t *testing.T) {
@@ -151,7 +151,7 @@ func TestBrowse_KAboveCandidatesReturnsAllNoPadding(t *testing.T) {
 
 // TestBrowse_SameTimestampTiebreakIsIDDesc inserts two synthetic items
 // carrying identical timestamps directly through the store (bypassing
-// ingest, so no pending_work churn confuses SR-9 checks), then pins
+// ingest, so no pending_work churn confuses queue-isolation checks), then pins
 // that the higher-ID row sorts first — the "ORDER BY timestamp DESC,
 // id DESC" contract from query.go.
 func TestBrowse_SameTimestampTiebreakIsIDDesc(t *testing.T) {
@@ -160,7 +160,7 @@ func TestBrowse_SameTimestampTiebreakIsIDDesc(t *testing.T) {
 
 	// Timestamp deliberately outside the corpus range so the two synthetic
 	// rows sort into the top of the result deterministically. Synthetic
-	// literals for a synthetic item are fine — the SR-10.1 rule only
+	// literals for a synthetic item are fine — the rule only
 	// covers corpus values, and "synthetic-tie-a" is not a corpus ID.
 	ts := time.Date(2099, 12, 31, 23, 59, 59, 0, time.UTC)
 
@@ -204,11 +204,11 @@ func TestBrowse_SameTimestampTiebreakIsIDDesc(t *testing.T) {
 	}
 }
 
-// TestBrowse_EnvelopeShapeMatchesSR55 pins the degenerate browse
+// TestBrowse_EnvelopeShape pins the degenerate browse
 // envelope: score 0, mode "browse", exactly one Constituent (item
 // itself), MatchedConstituents == Constituents, and the item-copied
 // fields (Source, Scope, Author, Text, Timestamp, SourceRef).
-func TestBrowse_EnvelopeShapeMatchesSR55(t *testing.T) {
+func TestBrowse_EnvelopeShape(t *testing.T) {
 	h := testkit.Load(t)
 	envs := runBrowseKa(t, h, core.FilterSpec{}, 1)
 	if len(envs) != 1 {
@@ -265,7 +265,7 @@ func TestBrowse_EnvelopeShapeMatchesSR55(t *testing.T) {
 	}
 }
 
-// TestBrowse_QueryNeverTouchesPendingWork asserts the SR-9 isolation
+// TestBrowse_QueryNeverTouchesPendingWork asserts the isolation
 // contract behaviorally: every browse invocation leaves the
 // pending_work queue byte-for-byte identical. Snapshotting rows before
 // AND after a set of representative queries proves the code path is

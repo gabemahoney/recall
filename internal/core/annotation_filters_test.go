@@ -1,9 +1,9 @@
 package core_test
 
 // Tests: real-write-path synchronous filterability of annotations
-// across every query mode (t3.o7w.hu.sg.ei — Task A / SR-6).
+// across every query mode.
 //
-// The E1/E2 filter suites (browse_filters_test.go, lexical_filters_test.go,
+// The filter suites (browse_filters_test.go, lexical_filters_test.go,
 // semantic_filters_test.go) proved the metadata∪annotations filter path
 // by SEEDING annotations directly via raw SQL through h.Store.DB().
 // This file exercises the REAL write path end-to-end — every annotation
@@ -19,15 +19,14 @@ package core_test
 //     item makes filter key=v1 AND filter key=v2 each match;
 //   - key-exists marker: an entry with an empty value is reachable
 //     through BOTH the bare key-exists expression core.KV{Key:k}
-//     (ValueSet=false — the recommended form under C1) and the strict
+//     (ValueSet=false — the recommended form) and the strict
 //     empty-equality expression core.KV{Key:k, Value:"", ValueSet:true};
-//   - SR-9 interplay: annotating an ingested-but-unembedded item
+//   - Query isolation: annotating an ingested-but-unembedded item
 //     (worker paused) makes browse/lexical see it immediately; semantic
 //     still excludes it until drain; after drain, the pre-embedding
 //     annotation filter finds it in semantic mode too.
 //
-// Grammar note (C1, /tmp/tag-filter-consult.md — SUPERSEDES the
-// /tmp/dobee-e9-question-1.md option-A pin): a bare tag T is not a
+// Grammar note: a bare tag T is not a
 // distinct filter dimension — it is expressed as the bare key-exists
 // predicate core.KV{Key:T} (ValueSet=false; CLI `--filter T`), which
 // matchesPair evaluates against metadata∪annotations by key presence
@@ -57,7 +56,7 @@ import (
 
 // loadPreDrainEI opens a testkit handle with the fake embedder wired up
 // but the embed queue NOT drained: every corpus item has a pending
-// embed row and no vector yet. This is the pre-condition SR-9 interplay
+// embed row and no vector yet. This is the pre-condition the query-isolation
 // tests below assume; used only where "worker paused" is part of the
 // contract being pinned.
 func loadPreDrainEI(t *testing.T) *testkit.Handle {
@@ -226,9 +225,9 @@ func firstMetadataPairEI(t *testing.T, it coretype.Item) (string, string) {
 // semantic pre-filters candidates to items carrying the tag — a
 // single-item candidate pool KNN over any query text returns exactly
 // that item. The paraphrase query is used verbatim to satisfy the
-// ticket's "paraphrase query + tag filter" phrasing.
+// "paraphrase query + tag filter" contract.
 //
-// Grammar pin (C1): filter expression for a bare tag T is the bare
+// Grammar pin: filter expression for a bare tag T is the bare
 // key-exists predicate core.KV{Key:T} — see file header note.
 func TestAnnotationFilters_SynchronousTagAcrossModes(t *testing.T) {
 	h := loadSemanticSM(t)
@@ -248,7 +247,7 @@ func TestAnnotationFilters_SynchronousTagAcrossModes(t *testing.T) {
 		t.Fatalf("Annotate.NewTags = %v, want [%q]", res.NewTags, tag)
 	}
 
-	// Grammar pin (C1): bare-tag filter is the bare key-exists predicate.
+	// Grammar pin: bare-tag filter is the bare key-exists predicate.
 	tagFilter := core.FilterSpec{Pairs: []core.KV{{Key: tag}}}
 
 	// Browse: annotation-side match through the shared matchesPair path.
@@ -265,8 +264,8 @@ func TestAnnotationFilters_SynchronousTagAcrossModes(t *testing.T) {
 	// Semantic: paraphrase query + tag filter → target present (the
 	// tag narrows the candidate pool to exactly this item, so KNN
 	// returns it regardless of the query text's cluster affinity —
-	// but the query is a real paraphrase query per the ticket's
-	// phrasing).
+	// the query still exercises the real paraphrase-query
+	// contract).
 	if got := envIDsEI(runSemanticEI(t, h, tagFilter, testkit.ConceptQueryCostSurprise)); !containsEI(got, target.ID) {
 		t.Errorf("semantic: (%q + tag %q) missed target %d; got %v",
 			testkit.ConceptQueryCostSurprise, tag, target.ID, got)
@@ -316,7 +315,7 @@ func TestAnnotationFilters_SynchronousKVAcrossModes(t *testing.T) {
 // property. Item A carries it from ingest via metadata_json; item B
 // (a distinct corpus item with no matching metadata key) gets the
 // SAME pair attached post-hoc via core.Annotate. ONE filter query
-// with that pair returns BOTH items — SR-1.6's "one evaluation path
+// with that pair returns BOTH items — "one evaluation path
 // over metadata∪annotations" holds under the real write path.
 func TestAnnotationFilters_IngestVsPostHocParity(t *testing.T) {
 	h := loadSemanticSM(t)
@@ -359,10 +358,9 @@ func TestAnnotationFilters_IngestVsPostHocParity(t *testing.T) {
 // TestAnnotationFilters_MultiValuedKeyBothValuesMatch: attach key=v1
 // AND key=v2 to one item via the real write path. Filter key=v1
 // matches the item AND filter key=v2 matches the item — the
-// multi-valued-key contract (SR-1.6: "same key with a different value
+// multi-valued-key contract ("same key with a different value
 // accumulates"; overwriting would be covert deletion). Uses the pinned
-// pair-grammar expression only (no filter grammar extension) — see
-// /tmp/dobee-e9-question-1.md.
+// pair-grammar expression only (no filter grammar extension).
 func TestAnnotationFilters_MultiValuedKeyBothValuesMatch(t *testing.T) {
 	h := loadSemanticSM(t)
 
@@ -401,7 +399,7 @@ func TestAnnotationFilters_MultiValuedKeyBothValuesMatch(t *testing.T) {
 
 // TestAnnotationFilters_EmptyValueKeyExistsMarkerReachable: attach a
 // kv entry whose Value is the empty string (a legitimate "key-exists"
-// marker under SR-1.6 and the CLI --set K= form). Under C1 the marker
+// marker and the CLI --set K= form). The marker
 // must be reachable through BOTH grammar shapes: the recommended bare
 // key-exists predicate core.KV{Key:k} (CLI `--filter k`) and the
 // distinct, narrower strict-empty-equality predicate core.KV{Key:k,
@@ -423,7 +421,7 @@ func TestAnnotationFilters_EmptyValueKeyExistsMarkerReachable(t *testing.T) {
 		t.Fatalf("empty-value: NewEntries = %+v, want one entry with empty value", res.NewEntries)
 	}
 
-	// Bare key-exists (`--filter k`) — the C1-recommended expression.
+	// Bare key-exists (`--filter k`) — the recommended expression.
 	bare := core.FilterSpec{Pairs: []core.KV{{Key: key}}}
 	if got := envIDsEI(runBrowseEI(t, h, bare)); !containsEI(got, target.ID) {
 		t.Errorf("marker: target %d not reachable via bare KV{Key:%q}; got %v",
@@ -440,12 +438,11 @@ func TestAnnotationFilters_EmptyValueKeyExistsMarkerReachable(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------
-// C1 predicate-shape disambiguation — bare k vs k= vs k=v
+// Predicate-shape disambiguation — bare k vs k= vs k=v
 // ---------------------------------------------------------------------
 
-// TestAnnotationFilters_C1PredicateShapesDisambiguated pins that the
-// three grammar shapes are THREE DISTINCT predicates (C1 /
-// t3.o7w.ad.pz.9r as amended):
+// TestAnnotationFilters_PredicateShapesDisambiguated pins that the
+// three grammar shapes are THREE DISTINCT predicates:
 //
 //   - bare `k` (KV{Key:k})                      → any-value key-exists
 //   - `k=`     (KV{Key:k, Value:"", ValueSet})  → strict empty equality
@@ -453,13 +450,13 @@ func TestAnnotationFilters_EmptyValueKeyExistsMarkerReachable(t *testing.T) {
 //
 // Item A carries k=<value>; item B carries k=<empty>. Bare matches
 // both; `k=` matches only B; `k=<value>` matches only A.
-func TestAnnotationFilters_C1PredicateShapesDisambiguated(t *testing.T) {
+func TestAnnotationFilters_PredicateShapesDisambiguated(t *testing.T) {
 	h := loadSemanticSM(t)
 
 	itemA := h.Item(testkit.ItemAlphaBeaconOne)
 	itemB := h.Item(testkit.ItemInfraOncallBoot)
-	const key = "c1-shapes-ei-key"
-	const val = "c1-shapes-ei-value"
+	const key = "predicate-shapes-ei-key"
+	const val = "predicate-shapes-ei-value"
 
 	annotateEI(t, h, core.AnnotateRequest{
 		Ref:     core.ItemRefByID(itemA.ID),
@@ -500,7 +497,7 @@ func TestAnnotationFilters_C1PredicateShapesDisambiguated(t *testing.T) {
 }
 
 // TestAnnotationFilters_BareKeySupersetAcrossProvenance pins the
-// accepted C1 consequence: a bare-key filter matches on EITHER
+// grammar consequence: a bare-key filter matches on EITHER
 // provenance — an item TAGGED with name K (annotation row, empty
 // value) AND a separate item whose ingest-time METADATA carries key K
 // with some arbitrary value. One bare filter, one query, both items.
@@ -544,8 +541,8 @@ func TestAnnotationFilters_BareKeySupersetAcrossProvenance(t *testing.T) {
 // TestAnnotationFilters_NegativeTagAcrossModes: filter on a tag NO
 // item carries → empty list, nil error, across every mode. The filter
 // grammar treats an unknown pair as "no match", never an error — this
-// is the Epic-verbatim "filter on a property no item carries → empty
-// list, not error" contract, exercised through the C1 bare key-exists
+// is the specified "filter on a property no item carries → empty
+// list, not error" contract, exercised through the bare key-exists
 // pair grammar.
 func TestAnnotationFilters_NegativeTagAcrossModes(t *testing.T) {
 	h := loadSemanticSM(t)
@@ -614,10 +611,10 @@ func TestAnnotationFilters_TagAndScopeANDComposition(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------
-// SR-9 interplay — worker paused, pre-embedding annotation
+// Query isolation — worker paused, pre-embedding annotation
 // ---------------------------------------------------------------------
 
-// TestAnnotationFilters_SR9PausedWorkerInterplay pins the full SR-9
+// TestAnnotationFilters_PausedWorkerInterplay pins the full query-isolation
 // interplay for annotations attached BEFORE the item is embedded:
 //
 //  1. Load with DrainNone (worker paused → nothing embedded).
@@ -634,16 +631,16 @@ func TestAnnotationFilters_TagAndScopeANDComposition(t *testing.T) {
 //
 // Zero errors anywhere. Zero drain between (3) and (4)/(5) — the write
 // path is synchronous.
-func TestAnnotationFilters_SR9PausedWorkerInterplay(t *testing.T) {
+func TestAnnotationFilters_PausedWorkerInterplay(t *testing.T) {
 	ctx := context.Background()
 	h := loadPreDrainEI(t)
 
 	// (2) Ingest a fresh item via the real corpus write path. Its text
 	// contains TokenBeacon so lexical retrieves it, and it carries the
 	// cost-surprise concept keywords so semantic ranks it once
-	// embedded. freshItemRC is defined in sr9_race_test.go.
+	// embedded. freshItemRC is defined in query_race_test.go.
 	fresh := freshItemRC()
-	fresh.ExternalID = "synthetic-sr9-annotate-ei-fresh"
+	fresh.ExternalID = "synthetic-query-annotate-ei-fresh"
 	if err := testingester.New([]ingest.Event{{Kind: ingest.KindNewItem, NewItem: fresh}}).
 		Run(ctx, h.Sink); err != nil {
 		t.Fatalf("ingest fresh: %v", err)
@@ -654,7 +651,7 @@ func TestAnnotationFilters_SR9PausedWorkerInterplay(t *testing.T) {
 	}
 
 	// (3) Attach a tag via the real annotate write path. NO drain step.
-	const tag = "sr9-annotate-ei-tag"
+	const tag = "query-annotate-ei-tag"
 	annotateEI(t, h, core.AnnotateRequest{
 		Ref:  core.ItemRefByID(freshItem.ID),
 		Tags: []string{tag},

@@ -1,6 +1,6 @@
 package core
 
-// Per-root thread state (SR-2.2) for connectors that track threads
+// Per-root thread state for connectors that track threads
 // (ingest.ThreadTracker). Core implements the source-neutral read side,
 // ingest.ThreadState, over the store's 012 table, and the cycle runner
 // hands it to the connector. Marks are written only with a stored page

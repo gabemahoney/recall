@@ -1,6 +1,6 @@
 package jsonl
 
-// Format v1 parsing (SR-6.2). The parser is strict: every rule below
+// Format v1 parsing. The parser is strict: every rule below
 // that a line breaks is a ClassMalformedSource *ingest.Error carrying
 // the line's 1-based physical line number and one of the fixed Reason
 // texts. Error details never echo a value from the file: the wrapped
@@ -548,7 +548,7 @@ func (f fields) optBool(key string) (*bool, error) {
 	return &b, nil
 }
 
-// posterID returns a required poster native ID (SR-1.2: it may contain
+// posterID returns a required poster native ID (it may contain
 // ':').
 func (f fields) posterID(key string) (string, error) {
 	id, err := f.str(key, true)
@@ -587,7 +587,7 @@ func (f fields) posterIDs(key string) (ids []string, present bool, err error) {
 }
 
 // composableID returns a conversation or message ID, which must not
-// contain ':' (SR-6.2, ident.ValidateComposableNative). An optional
+// contain ':' (ident.ValidateComposableNative). An optional
 // field that is not present returns "".
 func (f fields) composableID(key string, required bool) (string, error) {
 	id, err := f.str(key, required)

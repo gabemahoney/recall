@@ -241,7 +241,7 @@ func TestTopicQueryLog_CLIReadsAndConfigError(t *testing.T) {
 
 func TestTopicQueryLog_CLISwallowsWritableOpenFailure(t *testing.T) {
 	if os.Geteuid() == 0 {
-		t.Skip("t3.f43.fz.8s.yk: permission fixture requires a non-root process")
+		t.Skip("permission fixture requires a non-root process")
 	}
 	topicSecretsTT(t)
 	dir := prepareTopicStateSeedTT(t, deployEnforcedTT, false)

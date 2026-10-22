@@ -416,7 +416,7 @@ binds or dials port 8080 or 8081.
 
 ## Repo-specific contracts
 
-- **No fixture literals outside testkit (SR-10.1).** Scope: the testkit
+- **No fixture literals outside testkit.** Scope: the testkit
   acceptance corpus (`testkit/testdata/corpus/`) and the JSONL connector
   fixtures (`testkit/testdata/jsonl/`), enforced by `testkit/lint_test.go`.
   Never embed a corpus channel name, author, external ID, timestamp, or
@@ -427,7 +427,7 @@ binds or dials port 8080 or 8081.
   fixture family registers its distinctive literals in the meta-test's
   deny-set (`buildDenySet`), as the JSONL family does with
   `AllJSONLIDLiterals` and `AllJSONLTextLiterals`.
-- **Name lookup uses the name-lookup fixture (SR-18.4).** Every test of
+- **Name lookup uses the name-lookup fixture.** Every test of
   name matching or name lookup takes its posters, names, IDs and
   queries from `testkit/name_lookup_fixture.go`: the sets
   `NameLookupMainSet`, `NameLookupMyccSet`, `NameLookupTwinSet` and
@@ -445,7 +445,7 @@ binds or dials port 8080 or 8081.
   identifiers name a role, never a person's name, because the lint
   matches identifiers too. The matcher's rules are in
   [name-matching.md](../architecture/name-matching.md).
-- **The query poster filter uses the poster-filter fixture (SR-9.1).**
+- **The query poster filter uses the poster-filter fixture.**
   Every test of `--poster` / `poster` and `matched_posters` takes its
   posters, names, conversations, messages and filter values from
   `testkit/poster_filter_fixture.go`: the `PosterFilter*` poster and
@@ -511,7 +511,7 @@ binds or dials port 8080 or 8081.
   adds or matches a case in `TestTopicPlan_AccessPaths`, whose case
   table is the access-path table. Never edit migrations 015 or 016
   (their digests are pinned); a missing index takes a new forward
-  migration with the next free number, recorded as an SRD deviation.
+  migration with the next free number, documented as a schema exception.
 - **Connector logic is tested in-process on the test clock.** A test
   of connector behaviour loads its state with `testkit.Load` and
   `Options.JSONL`, then drives `Handle.JSONL` (cycles, appends,
@@ -536,16 +536,16 @@ binds or dials port 8080 or 8081.
   status): it runs real serve through `testkit.StartServe` with a short
   `cycle_interval`, and waits by bounded polling on observable state
   only, never by sleeping a fixed time.
-- **Slack connector tests use the fake Slack Web API (SR-18.4).**
+- **Slack connector tests use the fake Slack Web API.**
   Every test of the Slack connector, in process or through serve,
-  talks to `testkit/fakeslack`, never to real Slack or the network
-  (SR-18.1). Start it with `fakeslack.Start(t, fakeslack.Options{...})`,
+  talks to `testkit/fakeslack`, never to real Slack or the network.
+  Start it with `fakeslack.Start(t, fakeslack.Options{...})`,
   passing a run-time token (`Token`) and the test clock's `Now`;
   `PageSize` and `Scenario` are optional. The fake's package comment
   (`testkit/fakeslack/doc.go`) is the reference for its methods,
   scenario, controls, fault injection, observation and how to extend
   it; extend it there rather than writing a second fake. Its IDs,
-  names and texts are in the SR-10.1 deny-set
+  names and texts are in the corpus-literal deny-set
   (`fakeslack.AllIDLiterals`, `fakeslack.AllTextLiterals`), so a test
   outside `testkit/` names them only through the fake's constants
   (`MessageKey` values with `TS`/`MustTS` for a message's ts). Token
@@ -602,7 +602,7 @@ binds or dials port 8080 or 8081.
     fake's package comment name them. A "never looked up" assertion
     reads the fake's `users.info` record (`UsersInfoIDs`,
     `UsersInfoAsked`) next to a premise that some lookup did happen.
-    DM visibility is asserted through Epic 13's per-path runners, with
+    DM visibility is asserted through the per-path visibility runners, with
     stale membership prepared on the injected clock
     (`testkit.SlackPrepareClock`, then `SlackHarness.ServeState`),
     never by waiting. A test that then waits for a served cycle
@@ -647,7 +647,7 @@ binds or dials port 8080 or 8081.
   - `users.conversations` for a user other than the token owner lists
     a non-public conversation only when the token owner is a member
     too.
-  - New data for a later Epic goes in a variant scenario built from
+  - New data for another feature goes in a variant scenario built from
     `fakeslack.DefaultScenario()` and passed as `Options.Scenario`;
     the default scenario gains only what no existing assertion
     enumerates (see "Extending" in the package comment).
@@ -671,9 +671,9 @@ binds or dials port 8080 or 8081.
   - The per-method counters and the request log count every request,
     including injected 429, 5xx and error answers, so an accounting
     test compares the connector's recorded counts with them directly.
-- **Derive expected corpus IDs from the loaded fixture, never pin them
-  (SR-13).** Scope: eval-corpus fixtures under `test/eval/` resolved from a
-  loaded manifest — the named-constant rule of SR-10.1 does not apply here,
+- **Derive expected corpus IDs from the loaded fixture, never pin them.**
+  Scope: eval-corpus fixtures under `test/eval/` resolved from a
+  loaded manifest — the corpus named-constant rule does not apply here,
   because the expected ID must come from the fixture at runtime rather than
   any literal. When a test asserts on which corpus item(s) the code under
   test returns, resolve each expected ID from the same loaded manifest +
@@ -687,7 +687,7 @@ binds or dials port 8080 or 8081.
   deliberately does not. Read the target file's docstring before adding a
   test to it; add to an existing file whose scope matches before creating
   a new one.
-- **Core reads pass `testkit.OpenVisibility` (SR-18.2).** An in-process
+- **Core reads pass `testkit.OpenVisibility`.** An in-process
   test that calls `core.Query`, `core.QueryPage`,
   `core.QueryPageStateDir`, `core.Annotate` or `core.AnnotateStateDir`
   with the open decision passes `testkit.OpenVisibility`, never its own
@@ -723,7 +723,7 @@ binds or dials port 8080 or 8081.
   whose stored items are in `Handle.AdminOnly` and whose tokens are
   `testkit.AdminOnlyTokens`.
 - **A new message read path or annotate form joins the visibility
-  matrix (SR-18.6).** The hermetic end-to-end matrix is
+  matrix.** The hermetic end-to-end matrix is
   `test/acceptance/visibility_matrix_test.go`. A change that adds a
   message read path (a mode, a leg, a count, a cursor form) or an
   annotate reference form adds its rows there, on both surfaces, for
@@ -751,8 +751,8 @@ binds or dials port 8080 or 8081.
   caller's output for an invisible target with its output for a
   nonexistent one, byte for byte (apart from a `request_id`) on both
   surfaces.
-- **Secrets are generated at run time and never shown (SR-15.1,
-  SR-15.2).** Every admin secret a test uses comes from the testkit
+- **Secrets are generated at run time and never shown.** Every admin secret
+  a test uses comes from the testkit
   generators in `testkit/secrets.go`: `testkit.NewAdminSecret` (a strong
   value), `testkit.NewWrongSecret`, `testkit.NewWeakSecret` with a
   `WeakSecretKind` (table tests range over `testkit.WeakSecretKinds`),
@@ -1248,7 +1248,7 @@ repeat them.
   `test/acceptance/topics_passes_test.go` owns the served upgrade and
   confirmed mid-pass kill/restart. The dedicated worker home instead of
   `topic_embed_test.go` and the served home instead of `topics_upgrade_test.go`
-  are approved SR-17.5 placement deviations. For the served case,
+  keep the tests beside the behavior they exercise. For the served case,
   `SeedTopicPassUpgrade` in `testkit/topic_pass_fixture.go` seeds two owners'
   recorded model-A vectors before the first serve using production embedding
   text. `TopicPassServedValuesPerOwner` derives the multibatch population
@@ -1421,7 +1421,7 @@ repeat them.
   binary has no seam for it; a test that reads the invocation log starts
   its deployment with `MatrixOptions.QueryLog`; every call and wait runs
   under a bounded context.
-- **No literals outside `testkit/` (SR-17.6).** No Topic key, alias,
+- **No literals outside `testkit/`.** No Topic key, alias,
   value, owner, size or limit literal in a test file: take them from the
   testkit constants and generators, and use `testkit.TopicsConfig*` for
   `topics.yaml`. Run-time values (an owner or flag name to prove an
@@ -1661,7 +1661,7 @@ repeat them.
   batches are logged only on completion. Record overlap-evidence failures
   without skipping the phase-drain check. Its final EA-13 phase-completion
   wait uses the test-owned 105-minute `TopicReleasePhaseDrainWait`.
-  SR-11.4/11.5 define backlog priority, completion predicates and the
+  The phase rules define backlog priority, completion predicates and the
   10-second condition check, with no phase-drain deadline. Other startup and
   progress waits retain the 30-minute `TopicReleaseUpgradeWait`; the 60/120-second
   foreground freshness targets remain independent. Size the whole release
@@ -1729,8 +1729,8 @@ repeat them.
   then follow the [release validation procedure](../release.md#2-validate-that-exact-commit)
   within that authorization.
   Compilation and vetting do not establish real-backend freshness or ranking.
-  Put measured results and release wall time in the ticket only, never in
-  tracked files; an unperformed measurement stays explicitly unperformed.
+  Put measurements and release wall time only in external run records;
+  an unperformed measurement stays explicitly unperformed.
 - **Lexical plans, score equivalence and concurrent timings have focused checks.**
   `TestTopicPlan_LexicalScopedRead` captures the statement dispatched by the
   production read for both all-word and any-word matching. It pins bounded
@@ -1805,11 +1805,11 @@ repeat them.
   Topic to expose broad-scope cost; its 100-sample timings are diagnostic,
   without latency assertions. Neither shape includes real inference, RPC or
   hybrid fusion, so neither establishes end-to-end hybrid performance or
-  SR-16.1 compliance. Keep measurements in the ticket; the real-model release
-  gate remains required.
+  compliance with the operation timing targets. Keep measurements in the
+  external run record; the real-model release gate remains required.
 - **Topic timing and write-lock tests use the shared performance dataset.**
   The release-only
-  `testkit/topic_perf_dataset.go` supplies SR-16.1's seven-owner workload at
+  `testkit/topic_perf_dataset.go` supplies the seven-owner timing workload at
   default caps: each owner has 100 Topics of 250 English values, at most 1 KiB
   each, with two aliases per Topic. `NewTopicPerfDataset` checks endpoints and
   projected disk headroom before creating its one test-owned temporary
@@ -1825,7 +1825,7 @@ repeat them.
   minima, queries and targets from testkit constants. The
   [testkit package comment](../../testkit/doc.go) describes its API.
 
-  `TestTopicsPerf_SR161` completes search timings before write timings, with
+  `TestTopicsPerf_FullWorkload` completes search timings before write timings, with
   the full live workload and current vectors in all three conditions.
   `CheckReadResult` requires scoped search hits to omit the display key and
   validates their values against the requested Topic and owner; all-Topics
@@ -1849,7 +1849,7 @@ repeat them.
   in this test. See [performance targets](../architecture/topics.md#26-performance-targets)
   for operation classes and the status probe contract.
 
-  SR-16.2's `NewTopicLockDataset` extends that same base plan with independent
+  `NewTopicLockDataset` extends that same base plan with independent
   worst-case fixtures. Its context uses the workload-derived
   `TopicLockFixtureTimeout` from fixture creation, independent of earlier suite
   time. The release-only `testkit/topic_fixture_budget.go` derives this safety
@@ -1864,7 +1864,8 @@ repeat them.
   complete runtime. Budget regressions independently check the arithmetic and
   the outer release timeout's coverage of the fixture plus 1.5 times the
   observed remaining gate work.
-  SR-16.1 retains the suite deadline minus its two-minute cleanup margin.
+  The operation timing test retains the suite deadline minus its two-minute
+  cleanup margin.
   The outer Go test timeout still bounds the entire process; size it according
   to the [release procedure](../release.md#2-validate-that-exact-commit).
   `CheckTopicLockDisk` checks the disk floor plus
@@ -1880,9 +1881,9 @@ repeat them.
   current-model vector with no pending, failed or re-embedding backlog.
   Restorations and pass seeds are stopped setup; restart the same state with
   its recorded real model, configuration and secrets. Raised fixture caps
-  leave room for the extra scenarios without changing SR-16.1's workload.
+  leave room for the extra scenarios without changing the timing workload.
 
-  `TestTopicsWriteLock_SR162` retains every full SR-16.2 workload:
+  `TestTopicsWriteLock_HoldSpacingAndAvailability` retains every full workload:
 
   - A 25,000-value delete and disjoint 24,999-plus-1 merges in both directions,
     with physical purge/moves; one alias add/remove on a 25,000-value Topic.
@@ -1997,7 +1998,7 @@ repeat them.
 
   Topic release-tier timing tests run only through the `Makefile`'s release
   gate after its pre-flight, never overlap any other release timing work on
-  the shared embedder, and record measured results only in the ticket.
+  the shared embedder, and record measured results only in the external run record.
 - **The full-scale seeded write-lock regression runs without sidecars.**
   `testkit/topic_lock_seeded_test.go` keeps seven owners and 175,000 live
   values with seeded 1,024-dimensional vectors. It physically purges another
@@ -2028,7 +2029,7 @@ repeat them.
   alert. This opt-in applies only to this seeded regression. Both policies
   sample after production batches, enforce an owned-allocation ceiling equal
   to the projection, and retain free space for the floor plus the unspent
-  reservation. The existing real SR-16.2 disk watchdog remains strict.
+  reservation. The real-model write-lock disk watchdog remains strict.
 - **Prove the background read-only checks exception from raw work and read-only facts.**
   Follow [topics.md §14](../architecture/topics.md#owner-scoped-background-read-only-checks):
   assert exact per-owner `ValueRowsRead`, including exclusions, and retain
@@ -2107,7 +2108,7 @@ repeat them.
   `topics_test.go` setup helper does). It records the store's Topic
   transaction records (`store.TopicTxStats`) in process and, at cleanup,
   fails the test on any violation of the limit checks (`CheckTopicTxLimits`,
-  the set `topicTxLimitChecks` in `testkit/topic_txlog.go` lists; SR-17.6);
+  the set `topicTxLimitChecks` in `testkit/topic_txlog.go` lists);
   assert nothing of the kind by hand. `testkit/topic_txlog.go` holds the checks
   (`CheckTopicTx*`, `CheckTopicTxAll`), the readers for a
   `RECALL_TOPIC_TX_LOG` file (`ReadTopicTxLog`, `ReadTopicTxLogs`) and a
@@ -2679,30 +2680,21 @@ dead ones are reaped automatically) or stop and escalate rather than
 running; see
 [engineering-best-practices.md — Test artifact & disk hygiene](../architecture/engineering-best-practices.md).
 
-### On the job scheduler
+### Container runner
 
-The untagged suite also runs as a remote Docker job, off the development
-host:
+`deploy/jobsched/untagged/Dockerfile` and `run-suite.sh` provide a generic
+runner for the untagged suite. Build from a self-contained clone with its
+own `.git` directory and full history, because host-neutrality checks scan
+tracked files and commit messages:
 
+```sh
+docker build -t recall-untagged -f deploy/jobsched/untagged/Dockerfile .
+docker run --rm --network none recall-untagged
 ```
-deploy/jobsched/untagged/submit.sh --channel C0EXAMPLE01 [--context-dir DIR] [--jobsched PATH] [--dry-run]
-```
 
-- **What it submits.** `submit.sh` clones the committed `HEAD` into a fresh
-  context directory (default `../recall-jobctx-untagged-<sha>` next to the
-  checkout): full history, because the host-neutrality test scans every
-  commit message, and no remote. Uncommitted changes are not included. It
-  then submits `deploy/jobsched/untagged/Dockerfile` with `--network off`,
-  16 GiB, 8 CPUs and a 2 h timeout, under the name `recall-untagged-<sha>`.
-  The scheduler CLI is `--jobsched`, else `$JOBSCHED`, else `jobsched` on
-  `PATH`.
-- **What the job runs.** The image is a Go 1.26 base with the module cache
-  downloaded at build time, running as a non-root user. The run, with no
-  network, executes `run-suite.sh`: `go test -count=1 -timeout 45m ./...`,
-  then `make fmt-check`.
-- **The verdict is the last line of the output:** `RECALL-SUITE: PASS
-  <ok>/<packages>`, or `RECALL-SUITE: FAIL <ok>/<packages>; go test exit
-  <n>; fmt-check exit <n>; failed: <packages>`. The job exits 0 on PASS and
-  1 on FAIL.
-- **The context directory.** The scheduler reads it again when the job leaves
-  its queue, so keep it until the job has started, then remove it.
+The image uses Go 1.26 and a non-root user. Building downloads dependencies;
+running needs no network. It executes `go test -count=1 -timeout 45m ./...`
+and `make fmt-check`. The last line reports `RECALL-SUITE: PASS` or
+`RECALL-SUITE: FAIL` with package counts and failure details; exit status is
+0 for a pass and 1 for a failure. Live integration and release validation
+remain separate required checks in their applicable gates.

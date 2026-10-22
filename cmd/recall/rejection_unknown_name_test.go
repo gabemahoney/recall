@@ -1,7 +1,7 @@
 package main
 
 // What a CLI rejection row records when the invocation names an unknown
-// command (SR-13.3; SR-15.2 part). An unknown name at the root, or an
+// command. An unknown name at the root, or an
 // unknown subcommand under a recognized group, records argv only up to and
 // including that name, with --principal values redacted as everywhere
 // (redactPrincipalArgs). Its error_text is the printed message when cobra
@@ -126,7 +126,7 @@ func TestRejectionRowInput(t *testing.T) {
 		{"empty_token_skipped", []string{"", n, "x"}, false, []string{"", n}, printedText},
 		{"double_dash_before_name", []string{"--", n, "x"}, false, []string{"--", n, "x"}, printedText},
 		// Unknown subcommand of a group. recall has no group under a group
-		// since `ingest slack` was removed (b.u26), so a group that does not
+		// since `ingest slack` was removed, so a group that does not
 		// run (conversation) stands in for it.
 		{"secrets_unknown_sub", []string{"secrets", s, "x"}, false, []string{"secrets", s}, printedText},
 		{"supervise_unknown_sub", []string{"supervise", s, "x"}, false, []string{"supervise", s}, printedText},
@@ -580,7 +580,7 @@ func TestRejectionRow_UnknownName(t *testing.T) {
 			wantText: "unknown flag: --no-such-flag",
 		},
 		{
-			// Edge cases 4 and 5, superseded by the PM finding: under a
+			// Edge cases 4 and 5, superseded by the unknown-name rule: under a
 			// runnable group the name is pflag's first positional, the token
 			// after `--`, so the `--` is kept and the cut is after markA.
 			name:     "edge/supervise_double_dash_cut_after_name",

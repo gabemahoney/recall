@@ -1,6 +1,6 @@
 package names
 
-// The SR-10.2 metrics and the SR-10.4 adoption bar.
+// The metrics and the adoption bar.
 //
 // An arm's output is a ranked candidate list per query (CandidateLists).
 // Evaluate turns the lists into per-category and overall metrics; every
@@ -162,16 +162,16 @@ func ratio(a, b float64) *float64 {
 	return &r
 }
 
-// BarRule is the SR-10.4 adoption bar, as recorded in every verdict.
+// BarRule is the adoption bar, as recorded in every verdict.
 const BarRule = "met only if the embedding arm raises the overall top-5 hit rate by at least 5 percentage points " +
-	"over phonetic+fuzzy and does not raise the overall wrong-person rate (SR-10.4); " +
+	"over phonetic+fuzzy and does not raise the overall wrong-person rate; " +
 	"decided on integer totals over the same queries"
 
 // BarMinDeltaPoints is the bar's minimum top-5 gain, in percentage
 // points.
 const BarMinDeltaPoints = 5
 
-// Verdict is the SR-10.4 adoption-bar verdict.
+// Verdict is the adoption-bar verdict.
 type Verdict struct {
 	Rule string `json:"rule"`
 	// Top5DeltaPoints is the embedding arm's overall top-5 hit rate

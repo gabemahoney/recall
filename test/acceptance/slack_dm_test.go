@@ -1,12 +1,11 @@
 package acceptance
 
-// Slack DMs end to end (Epic 20; SR-5.3 DMs and never-included DMs,
-// SR-5.5, SR-7.1, SR-12.2, SR-14.2), over the fake Slack Web API's DM
+// Slack DMs end to end (included and excluded DMs), over the fake Slack Web API's DM
 // family (testkit.SlackDMListFake) and the Slack DM caller roster
-// (testkit/slack_dm_roster.go). The Epic 20 Tests bullets covered:
+// (testkit/slack_dm_roster.go). The Tests bullets covered:
 //
 //   - "the human partner never looked up and absent from `recall poster
-//     list`" (Epic 20 AC 2), TestSlackDM_ServedRoster's
+//     list`", TestSlackDM_ServedRoster's
 //     AC2_human_partner_never_looked_up group: after backfill, a full
 //     poster-refresh period on the injected clock and mention
 //     resolution, the fake's users.info record never holds the human DM
@@ -19,12 +18,12 @@ package acceptance
 //     surfaces, has no row for any never-included DM (the human DM, both
 //     group DMs, the bot-to-bot DM, the self-DM and the DMs of every
 //     excluded bot).
-//   - "a DM is visible to its two members only, through the Epic 13
+//   - "a DM is visible to its two members only, through the
 //     matrix machinery", TestSlackDM_ServedRoster's
 //     DM_visible_to_its_two_members_only group: on the roster
 //     deployment (two qualifying DM bots and a third in-channel bot with
 //     no DM) served by a real serve, per roster caller, read leg and
-//     surface, through the Epic 13 per-path runners: browse, lexical,
+//     surface, through the per-path runners: browse, lexical,
 //     semantic and hybrid scoped to each DM and unscoped, the chunk legs
 //     of lexical, semantic and hybrid, annotate by internal and by
 //     external ID, the status rows and both membership reads. Each DM's
@@ -33,7 +32,7 @@ package acceptance
 //     page byte-identical to a nonexistent conversation's); no read
 //     reaches a conversation outside the caller's roster set; a DM's
 //     members are exactly its two parties. Annotate is admin only
-//     (b.hat): admin annotates every DM item, and every other caller,
+//     Admin annotates every DM item, and every other caller,
 //     the DM's own parties included, gets exactly "admin caller
 //     required", the same text as for a nonexistent item, with nothing
 //     written. Expectations come from the roster, never from recall
@@ -232,7 +231,7 @@ func prepareSlackDMDeployment(t *testing.T) *slackDMDeployment {
 // Each subtest takes its own deadline once it runs (matrixContext): the
 // groups are parallel subtests that wait for a free slot after this
 // function returns, so a deadline set here would run down while they
-// wait (b.h7h).
+// wait.
 func TestSlackDM_ServedRoster(t *testing.T) {
 	t.Parallel()
 	d := prepareSlackDMDeployment(t)
@@ -279,7 +278,7 @@ func waitSlackDMServedCycle(t *testing.T, d *slackDMDeployment) {
 
 // runSlackDMVisibility is the two-member visibility group. Phase 1 runs
 // every read leg and the annotates by every caller but admin (admin
-// only, b.hat); phase 2, once phase 1 found nothing written, admin's
+// only); phase 2, once phase 1 found nothing written, admin's
 // annotates. Each subtest takes its own context once it runs
 // (matrixContext), after any wait for a parallel slot.
 func runSlackDMVisibility(t *testing.T, d *slackDMDeployment) {
@@ -774,7 +773,7 @@ func slackDMAnnotate(t *testing.T, ctx context.Context, d *slackDMDeployment, su
 }
 
 // runSlackDMAnnotate annotates each roster DM's first item by both forms
-// as e on both surfaces. Annotate is admin only (b.hat): admin's annotate
+// as e on both surfaces. Annotate is admin only: admin's annotate
 // is accepted and writes the tag; every other caller, whether it sees
 // the DM or not, gets exactly "admin caller required", the same text as
 // for the nonexistent reference of the same form. Each DM and surface is

@@ -1,10 +1,10 @@
 package names_test
 
 // The untagged offline run of the phonetic+fuzzy arm on the committed
-// name-eval set (SR-10.2, SR-10.3, placed per SR-18.5).
+// name-eval set.
 //
 // Scope:
-//   - the arm (RunPhoneticFuzzy, i.e. Epic 16's namematch.Rank) runs on
+//   - the arm (RunPhoneticFuzzy, i.e. namematch.Rank) runs on
 //     LoadCommitted with no sidecar: the embedder endpoint variable points
 //     at an address nothing can listen on, so a hidden dial would fail;
 //   - its results document (BuildResults, Marshal) is written and read

@@ -1,4 +1,4 @@
-// Package audit is exported test infrastructure for SR-7.1 binding-
+// Package audit is exported test infrastructure for binding-
 // purity checks: given a Go package's import path (or on-disk
 // directory), it loads the PRODUCTION (non-test) import list via
 // go/build and reports every import that falls into the caller-supplied
@@ -7,7 +7,7 @@
 // # Precedent
 //
 // internal/core/imports_test.go already uses go/build.Default.Import to
-// enforce a per-package forbidden set (SR-9 core-purity). This package
+// enforce a per-package forbidden set (core-purity). This package
 // generalizes that pattern:
 //
 //   - Analyze accepts either a Go import path OR a filesystem directory
@@ -21,10 +21,10 @@
 //
 // # Allowed vs Forbidden
 //
-// The Default* helpers below encode the SR-7.1 binding rule:
+// The Default* helpers below encode the binding rule:
 // binding packages may import internal/core, internal/coretype,
 // internal/config, internal/serve, internal/ident (the stdlib-only
-// SR-1 identifier rules), stdlib, and the MCP SDK — nothing else in
+// identifier rules), stdlib, and the MCP SDK — nothing else in
 // the internal/ tree. Callers who want a stricter allow-list
 // pass their own Config.Forbidden set (the analyzer treats a match on
 // Forbidden as the failure signal; there is no "allowed" list check
@@ -45,9 +45,9 @@ import (
 	"sort"
 )
 
-// DefaultBindingForbidden is the SR-7.1 forbidden-set applicable to
+// DefaultBindingForbidden is the forbidden-set applicable to
 // every thin binding package (internal/mcp, cmd/recall and any
-// future binding). Each entry documents which SR-7.1 promise
+// future binding). Each entry documents which promise
 // it protects. Callers can extend or replace this list via Config.
 //
 // The list is exhaustive with respect to the CURRENT below-core tree:
@@ -57,57 +57,57 @@ import (
 // internal/ingest/slack/slackconn, internal/embed and its backends
 // (vector generation), internal/llm (LLM sidecar),
 // internal/connector (the connector cycle runner) and
-// internal/namematch (the SR-8.6 name matcher). A future new
+// internal/namematch (the name matcher). A future new
 // below-core package must be added here explicitly — an omission is
 // caught during code review, not silently by the analyzer.
 var DefaultBindingForbidden = []Rule{
 	{
 		Path:   "github.com/gabemahoney/recall/internal/store",
-		Reason: "SR-7.1: bindings are thin translators; store access lives inside core, not the binding.",
+		Reason: "bindings are thin translators; store access lives inside core, not the binding.",
 	},
 	{
 		Path:   "github.com/gabemahoney/recall/internal/worker",
-		Reason: "SR-7.1: bindings must not depend on the async drain worker; queries are independent of worker health.",
+		Reason: "bindings must not depend on the async drain worker; queries are independent of worker health.",
 	},
 	{
 		Path:   "github.com/gabemahoney/recall/internal/ingest",
-		Reason: "SR-7.1: ingest is the write-path; a binding that touched it would bypass the core.IngestSink contract.",
+		Reason: "ingest is the write-path; a binding that touched it would bypass the core.IngestSink contract.",
 	},
 	{
 		Path:   "github.com/gabemahoney/recall/internal/ingest/testingester",
-		Reason: "SR-7.1: testingester is a test-only ingester and must not appear in production sources.",
+		Reason: "testingester is a test-only ingester and must not appear in production sources.",
 	},
 	{
 		Path:   "github.com/gabemahoney/recall/internal/ingest/jsonl",
-		Reason: "SR-7.1 / SR-6: the JSONL connector is a write-path source driven by the connector cycle runner at the composition root, not by a binding.",
+		Reason: "the JSONL connector is a write-path source driven by the connector cycle runner at the composition root, not by a binding.",
 	},
 	{
 		Path:   "github.com/gabemahoney/recall/internal/ingest/slack/slackconn",
-		Reason: "SR-7.1 / SR-5: the Slack connector is a write-path source (and holds the instance's Slack token) driven by the connector cycle runner at the composition root, not by a binding.",
+		Reason: "the Slack connector is a write-path source (and holds the instance's Slack token) driven by the connector cycle runner at the composition root, not by a binding.",
 	},
 	{
 		Path:   "github.com/gabemahoney/recall/internal/embed",
-		Reason: "SR-7.1: embedder selection lives at the composition root; a binding importing embed pulls backend selection into the wrong layer.",
+		Reason: "embedder selection lives at the composition root; a binding importing embed pulls backend selection into the wrong layer.",
 	},
 	{
 		Path:   "github.com/gabemahoney/recall/internal/embed/tei",
-		Reason: "SR-7.1: TEI embedder backend belongs behind the composition root, not in a binding.",
+		Reason: "TEI embedder backend belongs behind the composition root, not in a binding.",
 	},
 	{
 		Path:   "github.com/gabemahoney/recall/internal/embed/fake",
-		Reason: "SR-7.1: the deterministic fake embedder is test-only and must not appear in a binding's production sources.",
+		Reason: "the deterministic fake embedder is test-only and must not appear in a binding's production sources.",
 	},
 	{
 		Path:   "github.com/gabemahoney/recall/internal/llm",
-		Reason: "SR-7.1: LLM sidecar access belongs behind the async chunker/summariser, not in the query/annotate binding.",
+		Reason: "LLM sidecar access belongs behind the async chunker/summariser, not in the query/annotate binding.",
 	},
 	{
 		Path:   "github.com/gabemahoney/recall/internal/connector",
-		Reason: "SR-7.1 / SR-4.2: the connector cycle runner is background ingest wired at the composition root; a binding that imported it would drive connector cycles from a request path.",
+		Reason: "the connector cycle runner is background ingest wired at the composition root; a binding that imported it would drive connector cycles from a request path.",
 	},
 	{
 		Path:   "github.com/gabemahoney/recall/internal/namematch",
-		Reason: "SR-17 / SR-8.6: the name matcher is a below-core package; bindings reach name lookup only through core, so CLI and MCP rank names through one path.",
+		Reason: "the name matcher is a below-core package; bindings reach name lookup only through core, so CLI and MCP rank names through one path.",
 	},
 }
 
@@ -170,7 +170,7 @@ type Violation struct {
 // Production sources are pkg.GoFiles PLUS pkg.CgoFiles (matching
 // build.Package.Imports semantics). Test files (pkg.TestGoFiles and
 // pkg.XTestGoFiles) are excluded because tests legitimately import
-// packages they exercise; that surface is not the SR-7.1 binding
+// packages they exercise; that surface is not the binding
 // contract.
 func Analyze(cfg Config) ([]Violation, error) {
 	if len(cfg.Forbidden) == 0 {

@@ -1,19 +1,19 @@
 package core
 
-// Record-rejection assembly + failure-swallowing write seam (SR-1.3).
+// Record-rejection assembly + failure-swallowing write seam.
 //
 // This file is the core-side machinery every surface uses to record a
 // rejected invocation: it turns the typed values a hook site stamps
 // (Surface, RejectionClass, tool name, raw input, error text, timestamp,
 // retention cap) into the store's plain-string InvocationLogRecord
-// (SR-1.1/SR-2.2 stringification happens ONLY here) and wraps the Epic-1
+// (stringification happens ONLY here) and wraps the store
 // InsertInvocationLog write in a swallowing helper that CANNOT return an
 // error. It is the SOLE way cmd/recall and internal/mcp reach the
-// invocation-log write path: cmd/recall never imports internal/store
-// (SR-1.4/SR-7.1), and internal/mcp reaches it through an injected
+// invocation-log write path: cmd/recall never imports internal/store, and
+// internal/mcp reaches it through an injected
 // closure built over this seam.
 //
-// # SR-1.3 swallow contract (pinned by the wrappers below)
+// # swallow contract (pinned by the wrappers below)
 //
 //   - No error return: recording a rejection CANNOT fail the surrounding
 //     invocation. The wrapper returns nothing; the caller's in-flight
@@ -50,18 +50,18 @@ import (
 // cmd/recall/serve.go's MCP rejection-recorder closure) live outside
 // internal/core and pass this bundle to RecordRejection / RecordRejectionStateDir.
 type InvocationLogInputs struct {
-	Surface        Surface        // resolved SR-3.1 label (cli | mcp)
-	RejectionClass RejectionClass // stamped SR-2.1 constant
+	Surface        Surface        // resolved label (cli | mcp)
+	RejectionClass RejectionClass // stamped constant
 	ToolName       string         // MCP tool name; empty ⇒ SQL NULL (CLI rows)
 	RawInput       string         // hook's raw input (none for mcp_dispatch); empty ⇒ {} here
 	ErrorText      string         // rejection error text
 	Timestamp      int64          // caller-supplied unix seconds (items convention)
-	Cap            int            // caller-supplied retention cap (SR-6.2)
+	Cap            int            // caller-supplied retention cap
 }
 
-// buildInvocationLogRecord assembles the SR-1.1 invocation_log record from
+// buildInvocationLogRecord assembles the invocation_log record from
 // the typed inputs, mirroring buildQueryLogRecord. This is the ONE place
-// the typed core constants are stringified for the store (SR-2.2) and the
+// the typed core constants are stringified for the store and the
 // SINGLE normalization point for empty/nil raw input → the literal {}
 // (pinned for the whole plan; hook sites rely on this builder and never
 // normalize themselves). The MCP schema and handler hooks pass the
@@ -88,9 +88,9 @@ func buildInvocationLogRecord(in InvocationLogInputs) store.InvocationLogRecord 
 }
 
 // RecordRejection is the in-process, failure-swallowing wrapper around the
-// Epic-1 InsertInvocationLog, mirroring swallowInsertQueryLog. It is the
+// store.InsertInvocationLog, mirroring swallowInsertQueryLog. It is the
 // in-process seam the MCP rejection-recorder closure (cmd/recall/serve.go)
-// binds over the Runtime's store handle (SR-5.1). Per the SR-1.3 contract
+// binds over the Runtime's store handle. Per the contract
 // pinned in this file's header it CANNOT return an error: on a store-write
 // failure it writes at most one line to diag (when non-nil) and returns. A
 // nil store is a silent no-op. The caller's in-flight result and error are
@@ -126,7 +126,7 @@ func RecordRejectionStateDir(ctx context.Context, stateDir string, diag io.Write
 }
 
 // noteRejectionFailure writes the single best-effort diagnostics line the
-// SR-1.3 contract permits for a failed rejection record, the sibling of
+// contract permits for a failed rejection record, the sibling of
 // noteLogFailure. Its fields are rejection-appropriate — surface and
 // class, no request_id (a rejected invocation never mints a chain id). A
 // nil writer (the silent default) drops it; a failing write is itself

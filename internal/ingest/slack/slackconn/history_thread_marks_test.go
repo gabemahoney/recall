@@ -1,7 +1,7 @@
 package slackconn_test
 
 // Scope: the latest-reply mark when a thread's fetch finds no reply as
-// new as the parent's latest_reply (SR-5.4 thread tracking, SR-2.2
+// new as the parent's latest_reply (thread tracking,
 // per-root thread state), in-process through the testkit Slack harness
 // against the fake's default scenario, on the private channel's one
 // thread (its parent is inside D and the horizon), so every

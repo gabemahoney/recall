@@ -1,7 +1,6 @@
 // Package supervise is recall's supervisor: `recall supervise run | stop |
 // restart <child>` keeps `recall serve` and its two sidecars (the embedder
-// and the chunker) running (SR-16.2, SR-16.3, SR-16.4, SR-15.3, SR-16.5,
-// SR-18.4). cmd/recall binds the CLI; everything else lives here.
+// and the chunker) running. cmd/recall binds the CLI; everything else lives here.
 //
 // Files:
 //

@@ -1,6 +1,6 @@
 // Package exposure is the operator's secrets-exposure check behind
-// `recall secrets check-exposure` (Plan open question B; SR-15.2,
-// SR-16.7). cmd/recall binds the command, loads the secrets file and
+// `recall secrets check-exposure`. cmd/recall binds the command, loads the secrets
+// file and
 // produces the two status surfaces' output; everything else lives here.
 //
 // # What it does

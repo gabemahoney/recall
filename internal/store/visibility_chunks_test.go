@@ -1,7 +1,6 @@
 package store
 
-// Store-level visibility contract on the chunk primitives (SR-12.4 items
-// 6-8; Epic 8 t1.4oh.9c).
+// Store-level visibility contract on the chunk primitives.
 //
 // Scope: ConversationRestriction as applied by the store reads of the
 // chunk legs: ListChunkIDs (the chunk semantic leg's candidate set, ranked

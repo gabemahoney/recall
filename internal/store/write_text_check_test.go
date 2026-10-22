@@ -1,7 +1,7 @@
 package store
 
 // The write-time text check of the store's ordinary vector writes
-// (b.ug1). The embed worker reads an item's text, and the chunk worker
+// The embed worker reads an item's text, and the chunk worker
 // the texts of a span's items, embeds it, and only then calls
 // WriteEmbedding or WriteChunk, so an edit (PropagateEdit) or a delete
 // (PropagateDelete) can land in between. Inside the write's
@@ -20,7 +20,7 @@ package store
 // skip, and WriteChunk's argument and one-source / one-scope errors stay
 // errors.
 //
-// The same transaction holds WriteChunk's thread grouping check (b.4xb):
+// The same transaction holds WriteChunk's thread grouping check:
 // a chunk is written only while every constituent holds exactly its
 // ConstituentMetadata entry ("" standing for "{}", read or stored), so a
 // late root re-keyed by its first reply since the read is skipped, and

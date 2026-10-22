@@ -1,40 +1,39 @@
 package testkit
 
-// SR-8 failure-matrix query-entry extensions (t3.o7w.yr.sc.wu).
+// failure-matrix query-entry extensions.
 //
 // This file adds the schema, constants, and loader-side validators the
 // failure-matrix category needs. Each failure-matrix entry names:
 //
 //   - A fault mode via a FaultMode constant (never a raw string).
-//   - The expected SR-8 status triple across both surfaces (CLI,
+//   - The expected status triple across both surfaces (CLI,
 //     MCP): query state + reason, ingest state + reason, and
 //     whether the upgrade sub-object is present.
 //   - The expected query behavior during the fault: either a refusal
 //     with a reason substring (embedder down, upgrade in progress) OR
 //     a normal successful query (chunker down — the query path stays
-//     operational per SR-8's D5 aggregator).
+//     operational per the availability aggregator).
 //
 // The extension is deliberately additive: the four new fields on
 // rawEntry / QueryEntry are all optional. Every pre-existing entry
 // file loads unchanged, and the loader only invokes the failure-matrix
-// validators when Fault is non-empty. This keeps the extension merge-
-// friendly with concurrent schema work (e.g. tw-contract's cursor-
-// rejection entry type).
+// validators when Fault is non-empty. This keeps the extension compatible with other schema additions,
+// such as the cursor-rejection entry type.
 //
-// # Wrapping convention (design decision D4)
+// # Wrapping convention
 //
-// Task-2 owns the runner that wires execution: inject fault → assert
-// the SR-8 status triple across surfaces → run the query (asserting
+// The runner wires execution: inject fault → assert
+// the status triple across surfaces → run the query (asserting
 // refusal-with-reason or success) → remove fault. Entries authored
 // here describe the pinned expectations; the runner interprets them.
-// This file adds NO runner behavior — the runner extension is Task-2's
+// This file adds no runner behavior; the runner implements
 // scope per the epic's task split.
 //
 // # Fault-mode constants
 //
 // The three fault modes match the three non-SQLite fault rows of
-// SR-8's failure matrix. The fourth (SQLite unavailable) is
-// deliberately unit-tier-only per the E14 amendment and lives outside
+// the failure matrix. The fourth (SQLite unavailable) is
+// deliberately unit-tier-only per the amendment and lives outside
 // this schema — see COVERAGE.md's documented exception.
 
 import (
@@ -44,7 +43,7 @@ import (
 	"github.com/gabemahoney/recall/internal/availability"
 )
 
-// FaultMode names one row of SR-8's failure matrix. Entry files
+// FaultMode names one row of the failure matrix. Entry files
 // reference these constants (via their string values) so a wording
 // drift between the entry and the runner surfaces as a load-time
 // validation failure, not a mystery runtime skip.
@@ -52,24 +51,23 @@ type FaultMode string
 
 const (
 	// FaultModeEmbedderDown — the TEI embedding backend is unavailable.
-	// SR-8: both query AND ingest paths report not_operational with
+	// both query AND ingest paths report not_operational with
 	// availability.ReasonEmbedderDown. In open mode, which includes every
 	// entry this matrix runs, every query mode refuses with that reason
-	// (SR-8 no-partial-degradation rule).
+	// (no-partial-degradation rule).
 	// In a connector deployment browse and lexical are still served and
-	// only semantic and hybrid refuse with it (SR-14.4,
-	// core.ServedQueryModes).
+	// only semantic and hybrid refuse with it (see core.ServedQueryModes).
 	FaultModeEmbedderDown FaultMode = "embedder_down"
 
 	// FaultModeChunkerDown — the llama-server chunker is unavailable.
-	// SR-8: query path stays operational (D5: chunker gates ingest
+	// query path stays operational (chunker gates ingest
 	// only); ingest path reports not_operational with
 	// availability.ReasonChunkerDown. A query issued during the
 	// outage must SUCCEED.
 	FaultModeChunkerDown FaultMode = "chunker_down"
 
 	// FaultModeUpgradeInProgress — a durable upgrade_state row is
-	// present. SR-8 D5 gives this precedence over every other signal:
+	// present. The aggregator gives this precedence over every other signal:
 	// both paths report not_operational with the FormatUpgradeReason
 	// output, and the Status.Upgrade sub-object is present. Every
 	// query mode refuses with the upgrade reason.
@@ -87,7 +85,7 @@ var AllFaultModes = []FaultMode{
 
 // faultModeReason maps each fault mode to the availability reason
 // constant the runner asserts on the not_operational path(s) of the
-// SR-8 status triple. For FaultModeUpgradeInProgress the constant is
+// status triple. For FaultModeUpgradeInProgress the constant is
 // the reason PREFIX (availability.ReasonUpgradeInProgress) since
 // FormatUpgradeReason may append an "X of Y" progress fragment; the
 // runner substring-matches the reason so the prefix suffices.
@@ -106,7 +104,7 @@ func FaultModeReason(mode FaultMode) (string, bool) {
 	return r, ok
 }
 
-// QueryPathStaysUp reports whether the SR-8 aggregator leaves the
+// QueryPathStaysUp reports whether the aggregator leaves the
 // query path operational under this fault mode. Chunker-down is an
 // ingest-only signal (D5); embedder-down and upgrade-in-progress take
 // the query path down as well.
@@ -158,7 +156,7 @@ type rawPathStatus struct {
 //
 //   - Fault must be one of AllFaultModes.
 //   - ExpectedStatus is REQUIRED when Fault is set (a fault-matrix
-//     entry that does not pin the SR-8 triple would prove nothing).
+//     entry that does not pin the triple would prove nothing).
 //   - Query.State and Ingest.State must each be one of "operational"
 //     or "not_operational" (StatusStateOperational / …NotOperational
 //     in status_shapes.go).
@@ -170,7 +168,7 @@ type rawPathStatus struct {
 //     upgrade prefix), so a wording drift between the entry and the
 //     production reason surface fails at load.
 //   - UpgradePresent must be TRUE when Fault == FaultModeUpgradeInProgress
-//     and FALSE otherwise (SR-8 D5: upgrade sub-object only appears
+//     and FALSE otherwise (upgrade sub-object only appears
 //     while an upgrade is running).
 //   - Query path DOWN modes (embedder_down, upgrade_in_progress)
 //     REQUIRE ExpectedQueryError non-empty AND the entry's
@@ -189,7 +187,7 @@ func validateFailureMatrixFields(name string, raw rawEntry, expected ExpectedRes
 	if raw.ExpectedStatus == nil {
 		return "", nil, "", fmt.Errorf(
 			"entry %q: expected_status: required when fault is set "+
-				"(SR-8 failure-matrix entries must pin the query/ingest triple)",
+				"(failure-matrix entries must pin the query/ingest triple)",
 			name)
 	}
 	q, err := validateExpectedPath(name, "expected_status.query", raw.ExpectedStatus.Query)
@@ -218,7 +216,7 @@ func validateFailureMatrixFields(name string, raw rawEntry, expected ExpectedRes
 				"availability reason for fault=%s (%q)",
 			name, i.Reason, mode, pinnedReason)
 	}
-	// Aggregator-shape rules (SR-8 D5) — the runner-side assertions are
+	// Aggregator-shape rules — the runner-side assertions are
 	// only meaningful if the entry's expected triple matches the row's
 	// documented shape.
 	switch mode {
@@ -226,7 +224,7 @@ func validateFailureMatrixFields(name string, raw rawEntry, expected ExpectedRes
 		if q.State != StatusStateNotOperational {
 			return "", nil, "", fmt.Errorf(
 				"entry %q: expected_status.query.state: fault=%s takes the query path down "+
-					"(SR-8 no-partial-degradation); got %q, want %q",
+					"(no-partial-degradation); got %q, want %q",
 				name, mode, q.State, StatusStateNotOperational)
 		}
 		if i.State != StatusStateNotOperational {
@@ -239,7 +237,7 @@ func validateFailureMatrixFields(name string, raw rawEntry, expected ExpectedRes
 		if q.State != StatusStateOperational {
 			return "", nil, "", fmt.Errorf(
 				"entry %q: expected_status.query.state: fault=%s is an ingest-only signal "+
-					"(SR-8 D5); got %q, want %q",
+					"; got %q, want %q",
 				name, mode, q.State, StatusStateOperational)
 		}
 		if i.State != StatusStateNotOperational {
@@ -253,7 +251,7 @@ func validateFailureMatrixFields(name string, raw rawEntry, expected ExpectedRes
 	if raw.ExpectedStatus.UpgradePresent != wantUpgrade {
 		return "", nil, "", fmt.Errorf(
 			"entry %q: expected_status.upgrade_present: got %v, want %v "+
-				"(SR-8 D5: upgrade sub-object present iff fault=%s)",
+				"(upgrade sub-object present iff fault=%s)",
 			name, raw.ExpectedStatus.UpgradePresent, wantUpgrade,
 			FaultModeUpgradeInProgress)
 	}
@@ -317,7 +315,7 @@ func validateExpectedPath(entryName, fieldPath string, raw rawPathStatus) (Expec
 	}
 	if raw.State == StatusStateNotOperational && strings.TrimSpace(raw.Reason) == "" {
 		return ExpectedPathStatus{}, fmt.Errorf(
-			"entry %q: %s.reason: required when state=%q (SR-8 pins a "+
+			"entry %q: %s.reason: required when state=%q (the contract requires a "+
 				"non-empty operator-facing reason on every down path)",
 			entryName, fieldPath, StatusStateNotOperational)
 	}

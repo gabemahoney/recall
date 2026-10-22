@@ -1,7 +1,6 @@
 package supervise_test
 
-// Scope: every supervised child's environment (SR-15.3, SR-15.1, SR-15.2,
-// SR-16.5). A real supervisor (the testkit hook binary) launches the fake
+// Scope: every supervised child's environment. A real supervisor (the testkit hook binary) launches the fake
 // as serve, embedder and chunker with a deliberately polluted environment
 // of its own: secret-shaped sentinels, a library search path holding a
 // CUDA compat directory, model-hub variables, a device restriction and an
@@ -362,7 +361,7 @@ func envRequireExactAllowlists(t *testing.T, tc envCase) {
 	variant, libDir, secretsFile, pinnedNames := tc.variant, tc.libDir, tc.secretsFile, tc.received
 	// Sentinels in the supervisor's environment that no child may get: an
 	// arbitrary variable, each variable of the removed legacy Slack tail
-	// and backfill (b.u26, testkit.LegacySlackEnvVars), which an upgraded
+	// and backfill (testkit.LegacySlackEnvVars), which an upgraded
 	// host's environment may still hold (token-shaped, generated now), the
 	// model-hub variables and a device restriction.
 	type sentinel struct{ name, value string }

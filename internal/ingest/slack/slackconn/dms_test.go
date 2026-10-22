@@ -1,7 +1,6 @@
 package slackconn_test
 
-// Scope: which of the token owner's DMs the connector includes (SR-5.3
-// DMs, SR-5.5, SR-7.1; Epic 20 AC 1), in-process through the testkit
+// Scope: which of the token owner's DMs the connector includes, in-process through the testkit
 // Slack harness against the fake's DM family (testkit.SlackDMListFake),
 // on the test clock:
 //

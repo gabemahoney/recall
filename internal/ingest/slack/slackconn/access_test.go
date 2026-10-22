@@ -1,6 +1,6 @@
 package slackconn_test
 
-// Scope: access (SR-5.1) and polling only (SR-5.2), through the testkit
+// Scope: access and polling only, through the testkit
 // Slack harness (Options.Slack): the connector runs in-process cycles
 // against the fake Slack Web API, reading its token from a test-owned
 // secrets file under the instance's token_key.
@@ -12,8 +12,7 @@ package slackconn_test
 //     the fake, naming the token key and never the value;
 //   - switching the fake's token owner and restarting changes the
 //     recorded owner with no configuration change;
-//   - the removed legacy Slack path's variables (b.u26,
-//     testkit.LegacySlackEnvVars, its RECALL_SLACK_* tokens among them),
+//   - the removed legacy Slack path's variables (testkit.LegacySlackEnvVars, its RECALL_SLACK_* tokens among them),
 //     which an upgraded host's environment may still hold, play no part:
 //     alone they do not stand in for the secrets-file key, and beside it
 //     only the secrets-file token reaches the fake;
@@ -24,7 +23,7 @@ package slackconn_test
 // Not here: the client's pacing, Retry-After, error classes and counts
 // (client_test.go); conversation listing (conversations_test.go); auth
 // failure and recovery mid-run and the absence of token values across
-// every output (later Tasks).
+// every output (later).
 
 import (
 	"errors"

@@ -2,7 +2,7 @@
 
 package testkit
 
-// Scope: b.9hn/b.a5m's full 7-owner, 175,000-value write-lock fixture with
+// Scope: the full 7-owner, 175,000-value write-lock fixture with
 // seeded vectors only. No serve, sidecar or embedder is started. Exercise the
 // actual release SeedPass preparation and production purge, deletion, stale,
 // phase-end and vector-space transactions through final quiescence. The real

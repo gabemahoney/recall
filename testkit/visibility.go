@@ -3,8 +3,7 @@ package testkit
 import "github.com/gabemahoney/recall/internal/core"
 
 // OpenVisibility is the one explicit open visibility decision in-process
-// suites pass to core.Query, core.QueryPage and core.QueryPageStateDir
-// (SR-18.2). It wraps core.OpenVisibility; no test constructs an open
+// suites pass to core.Query, core.QueryPage and core.QueryPageStateDir. It wraps core.OpenVisibility; no test constructs an open
 // decision itself.
 //
 // The testkit query runners pass it internally, so their signatures are

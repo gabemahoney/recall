@@ -2,7 +2,7 @@
 
 package acceptance
 
-// Release-tier harness smoke test (Epic E16 / t3.o7w.yr.qt.5m).
+// Release-tier harness smoke test.
 //
 // Starts the release harness against the real TEI + llama-server sidecars
 // declared by `make release-validate`, fans out `recall status` across
@@ -19,7 +19,7 @@ package acceptance
 //   - subprocess cleanup wired
 //
 // Deeper release-tier coverage lands in the corpus-drain smoke and the
-// per-category acceptance sweep (t3.o7w.yr.qt.kf + downstream fill tasks).
+// per-category acceptance sweep.
 
 import (
 	"context"
@@ -60,7 +60,7 @@ func TestReleaseHarness_Smoke_TwoSurfaceStatus(t *testing.T) {
 	// The query path SHOULD be operational — TEI and llama-server are
 	// reachable per the `make release-validate` probe that gated our
 	// start. If a surface reports non-operational the smoke still fails
-	// (the epic's release-validate contract needs a working query path).
+	// (the release-validate contract needs a working query path).
 	for surface, s := range statuses {
 		if s.Query.State != availability.StateOperational {
 			t.Fatalf("surface %q: query state=%q reason=%q (want operational)\n--- serve output ---\n%s",

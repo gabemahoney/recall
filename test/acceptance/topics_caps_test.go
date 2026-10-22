@@ -1,65 +1,60 @@
 package acceptance
 
-// The Topic caps and size limits over the real binaries (Topics PRD CE-2,
-// CE-3, CE-10, CE-11, CE-22 and, below them, CE-4, CE-6, CE-12 and CE-16;
-// Epic 6b): `recall topic add` as a one-shot CLI child and recall_topic_add
+// The Topic caps and size limits over the real binaries: `recall topic add`
+// as a one-shot CLI child and recall_topic_add
 // over a real `recall serve`, every refusal compared across the surfaces with
 // testkit.CheckTopicEquivalence and then with the catalogue text built from
 // core's constructors.
 //
 // Groups, by top-level test:
 //
-//   - TestTopicCaps_DefaultTopicCapRefusesTheNextTopic (CE-2).
-//   - TestTopicCaps_LoweredTopicCapDeletesNothing (CE-3, including the
-//     lowered `max_topics` below the Topics already stored).
+//   - TestTopicCaps_DefaultTopicCapRefusesTheNextTopic.
+//   - TestTopicCaps_LoweredTopicCapDeletesNothing (including the lowered `max_topics` below the Topics already stored).
 //   - TestTopicCaps_ValueCapAtTheCap and TestTopicCaps_StorageCapAtTheCap
-//     (CE-10): an add of only present values checks no cap, a new value at
+// an add of only present values checks no cap, a new value at
 //     the cap is refused, and it works once the cap is raised.
-//   - TestTopicCaps_LoweredSizeCaps (CE-11).
-//   - TestTopicCaps_ConfigIsReadFromTheFileOnly (CE-22).
+//   - TestTopicCaps_LoweredSizeCaps.
+//   - TestTopicCaps_ConfigIsReadFromTheFileOnly.
 //   - TestTopicCaps_PerCallLimitRefusesWithTheTrueTotal and
-//     TestTopicCaps_JustUnderThePerCallLimitOnEveryTransport (CE-6).
-//   - TestTopicCaps_EmbeddingBoundAfterTheCapsChange (CE-16, value parts).
-//   - TestTopicCapsConcurrent_* (CE-4, CE-12): concurrent adds from MCP
+//     TestTopicCaps_JustUnderThePerCallLimitOnEveryTransport.
+//   - TestTopicCaps_EmbeddingBoundAfterTheCapsChange (value parts).
+//   - TestTopicCapsConcurrent_*: concurrent adds from MCP
 //     sessions and CLI processes against a cap, repeated on fresh
 //     deployments, asserted per outcome (no timing).
 //
-// The reads over lowered caps (SR-4.3, SR-9.1, KV-6, CE-26; Epic 7): a read
+// The reads over lowered caps: a read
 // never checks a cap, so with every cap lowered below what is stored get and
 // list still deliver everything, byte for byte, to the bot and to admin
 // naming it, and the list's usage is the usage read's own answer:
 // TestTopicCaps_ReadsDeliverEverythingOverLoweredCaps (count and storage caps)
 // and TestTopicCaps_ReadsDeliverOverSizeKeysAndValues (the size caps); both
 // also run lexical search over the lowered caps, which finds every value
-// (CE-3, CE-11; Task t2.f43.6i.uz).
 //
-// Remove and delete over the caps (Epic 8, Task t2.f43.6i.3j; PRD CE-2, CE-3,
-// CE-6, CE-10, CE-11, CE-14): neither operation checks a count, storage or
+//
+// Remove and delete over the caps: neither operation checks a count, storage or
 // size cap, so they work over every lowered cap and free what they remove;
 // only the per-call limit applies to a remove.
 //
 //   - TestTopicCaps_DefaultTopicCapRefusesTheNextTopic also deletes and
-//     removes at the cap and creates a new Topic in each freed slot (CE-2).
-//   - TestTopicCaps_RemoveAndDeleteOverLoweredCaps (CE-3, CE-10) and
-//     TestTopicCaps_RemoveAndDeleteOverSizeCaps (CE-11).
+//     removes at the cap and creates a new Topic in each freed slot.
+//   - TestTopicCaps_RemoveAndDeleteOverLoweredCaps and
+//     TestTopicCaps_RemoveAndDeleteOverSizeCaps.
 //   - TestTopicCaps_RemoveOverThePerCallLimitChangesNothing and
-//     TestTopicCaps_RemoveJustUnderThePerCallLimitOnEveryTransport (CE-6).
-//   - TestTopicCapsConcurrent_AddsAndDeletesKeepUsageExact (CE-14).
+//     TestTopicCaps_RemoveJustUnderThePerCallLimitOnEveryTransport.
+//   - TestTopicCapsConcurrent_AddsAndDeletesKeepUsageExact.
 //
-// Aliases over the caps (Epic 10, Task t2.f43.fz.mb; CE-1, CE-2, CE-3, CE-5,
-// CE-6, CE-7, CE-9, CE-10, CE-12, CE-13, CE-16 and AM-16), at the end of the
+// Aliases over the caps, at the end of the
 // file: alias add and alias remove as CLI children and over MCP.
 //
-//   - TestTopicCaps_AliasBytesAreCountedInUsageExactly (CE-9, AM-16).
-//   - TestTopicCaps_AliasAddAtTheStorageCap (CE-1, CE-10).
-//   - TestTopicCaps_AliasesAtTheTopicCap (CE-2) and
-//     TestTopicCaps_AliasesBelowALoweredTopicCap (CE-3).
-//   - TestTopicCaps_AliasKeyCapAndInvalidAliasesChangeNothing (CE-5, CE-7,
-//     AM-16).
-//   - TestTopicCaps_AliasPerCallLimitRefusesWithTheTrueTotal (CE-6).
-//   - TestTopicCaps_AliasEmbeddingBoundAfterTheCapsChange (CE-16, alias part).
-//   - TestTopicCapsConcurrent_AliasAddsAndAddsNeverPassTheStorageCap (CE-12)
-//     and TestTopicCapsConcurrent_LargeValueAndAliasNeverPassTheBound (CE-13).
+//   - TestTopicCaps_AliasBytesAreCountedInUsageExactly.
+//   - TestTopicCaps_AliasAddAtTheStorageCap.
+//   - TestTopicCaps_AliasesAtTheTopicCap and
+//     TestTopicCaps_AliasesBelowALoweredTopicCap.
+//   - TestTopicCaps_AliasKeyCapAndInvalidAliasesChangeNothing.
+//   - TestTopicCaps_AliasPerCallLimitRefusesWithTheTrueTotal.
+//   - TestTopicCaps_AliasEmbeddingBoundAfterTheCapsChange (alias part).
+//   - TestTopicCapsConcurrent_AliasAddsAndAddsNeverPassTheStorageCap
+//     and TestTopicCapsConcurrent_LargeValueAndAliasNeverPassTheBound.
 //
 // Every test starts its own deployment and calls t.Parallel().
 
@@ -150,7 +145,7 @@ func TestTopicCaps_DefaultTopicCapRefusesTheNextTopic(t *testing.T) {
 	kvWantAdd(t, "new value, folded key", kvAddOn(t, ctx, d, testkit.StatusSurfaceCLI, topicAddReq(strings.ToUpper(keys[3]), testkit.TopicAddValueSecond)), testkit.TopicOutcomes(core.TopicOutcomeStored, 1))
 	capWantUsage(t, ctx, d, caps, caps.MaxTopics, caps.MaxTopics+2, bytes+2*int64(len(testkit.TopicAddValueSecond)))
 
-	// Deleting one Topic at the cap frees its slot (CE-2): the next new Topic
+	// Deleting one Topic at the cap frees its slot: the next new Topic
 	// is created, and the one after is refused again. keys[2] holds two values.
 	second := testkit.TopicAddValueSecond
 	bytes += 2 * int64(len(second))
@@ -624,7 +619,7 @@ func TestTopicCaps_ReadsDeliverEverythingOverLoweredCaps(t *testing.T) {
 			listReq, c := as(testkit.TopicRequest{Op: testkit.TopicOpList})
 			kvRequireItems(t, "list", kvChain(t, ctx, d, listReq, c), wantList)
 			capRequireListUsage(t, ctx, d, "over lowered counts", listReq, c, want)
-			// Search checks no cap either (CE-3): every value is found, by its
+			// Search checks no cap either: every value is found, by its
 			// own words and by its Topic's key.
 			var onKey []testkit.TopicSearchHit
 			for _, v := range first {
@@ -665,7 +660,7 @@ func TestTopicCaps_ReadsDeliverOverSizeKeysAndValues(t *testing.T) {
 			listReq, c := as(testkit.TopicRequest{Op: testkit.TopicOpList})
 			kvRequireItems(t, "list", kvChain(t, ctx, d, listReq, c), []string{testkit.TopicListItem(s.Key, nil, 1)})
 			capRequireListUsage(t, ctx, d, "over lowered sizes", listReq, c, want)
-			// Search checks no size cap either (CE-11): the over-size value is
+			// Search checks no size cap either: the over-size value is
 			// found by its own text and by the over-size key's.
 			hit := []testkit.TopicSearchHit{{DisplayKey: s.Key, Value: s.FirstValue}}
 			capRequireSearch(t, ctx, d, as, "over-size value", s.FirstValue, hit)
@@ -849,7 +844,7 @@ func TestTopicCaps_RemoveJustUnderThePerCallLimitOnEveryTransport(t *testing.T) 
 
 // capMixedRace runs one round of concurrent adds and deletes of one owner's
 // Topics, alternating Streamable HTTP sessions and CLI processes, and then
-// requires the stored data and the usage to agree (CE-14).
+// requires the stored data and the usage to agree.
 func capMixedRace(t *testing.T) {
 	t.Helper()
 	ctx := topicStepCtx(t)
@@ -942,8 +937,7 @@ func TestTopicCapsConcurrent_AddsAndDeletesKeepUsageExact(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------
-// Aliases over the caps (Epic 10, Task t2.f43.fz.mb; PRD CE-1, CE-2, CE-3,
-// CE-5, CE-6, CE-7, CE-9, CE-10, CE-12, CE-13, CE-16 and AM-16)
+// Aliases over the caps
 // ---------------------------------------------------------------------
 
 // capAliasInputReq is an alias add or alias remove (op) of key whose aliases
@@ -962,7 +956,7 @@ func capCreate(t *testing.T, ctx context.Context, d *testkit.MatrixDeployment, s
 	kvWantAdd(t, "create "+key, kvAddOn(t, ctx, d, surface, topicAddReq(key, values...)), testkit.TopicOutcomes(core.TopicOutcomeStored, len(values)))
 }
 
-// TestTopicCaps_AliasBytesAreCountedInUsageExactly (CE-9, AM-16): an alias add
+// TestTopicCaps_AliasBytesAreCountedInUsageExactly: an alias add
 // raises the owner's storage usage by exactly the alias's bytes and an alias
 // remove lowers it by exactly those bytes, at once, on both surfaces; the
 // Topic and value counts never move, and a call that adds or removes nothing
@@ -998,7 +992,7 @@ func TestTopicCaps_AliasBytesAreCountedInUsageExactly(t *testing.T) {
 	testkit.CheckTopicConsistency(t, d.StateDir)
 }
 
-// TestTopicCaps_AliasAddAtTheStorageCap (CE-1, CE-10): at the storage cap an
+// TestTopicCaps_AliasAddAtTheStorageCap: at the storage cap an
 // alias add of a new key is refused naming the usage and the limit, with
 // nothing written, alone or in a call that also names keys the Topic has; a
 // call that adds nothing new checks no cap. After the cap is lowered below the
@@ -1055,7 +1049,7 @@ func capSeededUsage(seeds []testkit.TopicCoreSeed) (bytes, values int64) {
 	return bytes, values
 }
 
-// TestTopicCaps_AliasesAtTheTopicCap (CE-2): with the owner at 100 Topics a
+// TestTopicCaps_AliasesAtTheTopicCap: with the owner at 100 Topics a
 // new Topic is refused, and alias add, add through the alias and alias remove
 // all work, since none creates a Topic.
 func TestTopicCaps_AliasesAtTheTopicCap(t *testing.T) {
@@ -1078,7 +1072,7 @@ func TestTopicCaps_AliasesAtTheTopicCap(t *testing.T) {
 	capRefused(t, ctx, d, "a new Topic, still at the cap", topicAddReq(keys[caps.MaxTopics], testkit.TopicAddValueFirst), core.TopicCapTopicsError(caps.MaxTopics, caps.MaxTopics))
 }
 
-// TestTopicCaps_AliasesBelowALoweredTopicCap (CE-3): with the Topic cap lowered
+// TestTopicCaps_AliasesBelowALoweredTopicCap: with the Topic cap lowered
 // below the Topics already stored nothing is deleted, and alias add and alias
 // remove still work.
 func TestTopicCaps_AliasesBelowALoweredTopicCap(t *testing.T) {
@@ -1104,7 +1098,7 @@ func TestTopicCaps_AliasesBelowALoweredTopicCap(t *testing.T) {
 	capRefused(t, ctx, d, "creating a Topic below the cap", topicAddReq(keys[lowered.Limit], value), core.TopicCapTopicsError(lowered.Limit, below.MaxTopics))
 }
 
-// TestTopicCaps_AliasKeyCapRefusalChangesNothing (CE-5, CE-7, AM-16): an alias
+// TestTopicCaps_AliasKeyCapRefusalChangesNothing: an alias
 // over the per-key cap is refused with its size and the limit, and a call that
 // holds one such alias among valid ones changes nothing; the usage and the
 // Topic are identical before and after. The cap applies to a new alias only, so
@@ -1146,7 +1140,7 @@ func TestTopicCaps_AliasKeyCapRefusalChangesNothing(t *testing.T) {
 	testkit.CheckTopicConsistency(t, d.StateDir)
 }
 
-// TestTopicCaps_AliasPerCallLimitRefusesWithTheTrueTotal (CE-6): an alias add
+// TestTopicCaps_AliasPerCallLimitRefusesWithTheTrueTotal: an alias add
 // or alias remove carrying more than the per-call limit of alias text is
 // refused with the true total, before anything is read, and changes nothing;
 // the CLI reads the aliases from a file and from standard input.
@@ -1168,7 +1162,7 @@ func TestTopicCaps_AliasPerCallLimitRefusesWithTheTrueTotal(t *testing.T) {
 	amWantGet(t, ctx, d, "after the refusals", key, key, []string{alias}, []string{value})
 }
 
-// TestTopicCaps_AliasEmbeddingBoundAfterTheCapsChange (CE-16, alias part): the
+// TestTopicCaps_AliasEmbeddingBoundAfterTheCapsChange (alias part): the
 // Topic with the long key is created under caps that pass the bound, then the
 // caps change; the 10-byte alias is accepted (the cap applies to new keys
 // only), a value added through the alias that would pass the bound with the
@@ -1256,7 +1250,7 @@ func capAliasStorageRace(t *testing.T, round int) {
 	testkit.CheckTopicConsistency(t, d.StateDir)
 }
 
-// TestTopicCapsConcurrent_AliasAddsAndAddsNeverPassTheStorageCap (CE-12).
+// TestTopicCapsConcurrent_AliasAddsAndAddsNeverPassTheStorageCap.
 func TestTopicCapsConcurrent_AliasAddsAndAddsNeverPassTheStorageCap(t *testing.T) {
 	t.Parallel()
 	for round := range capRaceRounds {
@@ -1309,7 +1303,7 @@ func capAliasBoundRace(t *testing.T, round int) {
 	testkit.CheckTopicConsistency(t, d.StateDir)
 }
 
-// TestTopicCapsConcurrent_LargeValueAndAliasNeverPassTheBound (CE-13).
+// TestTopicCapsConcurrent_LargeValueAndAliasNeverPassTheBound.
 func TestTopicCapsConcurrent_LargeValueAndAliasNeverPassTheBound(t *testing.T) {
 	t.Parallel()
 	for round := range capRaceRounds {

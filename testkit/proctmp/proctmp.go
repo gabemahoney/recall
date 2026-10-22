@@ -1,8 +1,7 @@
 // Package proctmp gives every recall test process a private temp dir that
-// is reaped once the process is gone, however it ended (b.hwb). It also
+// is reaped once the process is gone, however it ended. It also
 // holds the per-process instance mechanism that dir is built on, which
-// testkit.EnsureProcessArtifact uses for its build artifacts (b.r1z,
-// b.514).
+// testkit.EnsureProcessArtifact uses for its build artifacts.
 //
 // # Why this exists
 //
@@ -14,7 +13,7 @@
 // development VM it is on the home filesystem and nothing deletes what
 // lands there), so those dirs stayed: one timed-out acceptance run left
 // hundreds of MB, and the leftovers of a few aborted runs pushed the home
-// filesystem past its disk watchdog (b.hwb).
+// filesystem past its disk watchdog.
 //
 // # The mechanism
 //
@@ -142,8 +141,7 @@ func baseOf(tmp string) string {
 // exited processes there and points TMPDIR (and GOTMPDIR, if set) at the
 // instance. Returns the instance.
 //
-// TMPDIR steers os.TempDir, so os.MkdirTemp("", ...), os.CreateTemp("",
-// ...) and the temp files of children that inherit it. GOTMPDIR, when set,
+// TMPDIR steers os.TempDir, so os.MkdirTemp("", ...), os.CreateTemp("",...) and the temp files of children that inherit it. GOTMPDIR, when set,
 // is where t.TempDir and a child go command's work dir go instead of
 // os.TempDir, so it is redirected too; when unset they follow TMPDIR.
 func claimTempDir(tmpBase string) (string, error) {

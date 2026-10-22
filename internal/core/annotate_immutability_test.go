@@ -1,10 +1,9 @@
 package core_test
 
-// Tests: SR-6 / Epic "original item fields verifiably unchanged" —
-// byte-for-byte canonical immutability across the annotate write path
-// (t3.o7w.hu.sg.9n, deliverable 1).
+// Tests: original item fields remain verifiably unchanged —
+// byte-for-byte canonical immutability across the annotate write path.
 //
-// The E1 schema-level cascade test (internal/store/annotations_test.go)
+// The schema-level cascade test (internal/store/annotations_test.go)
 // covers raw-insert plumbing. This file covers the PRODUCTION write
 // path — core.Annotate — and asserts a much stronger contract:
 //
@@ -12,7 +11,7 @@ package core_test
 //     the item's FTS entries, and its vec0 embedding row are
 //     byte-for-byte identical before and after annotation. A failure
 //     names the differing column / row.
-//   - The item's internal ID is unchanged (SR-1.2 stability under
+//   - The item's internal ID is unchanged (stability under
 //     the annotate touch).
 //   - No other item's annotation set is disturbed — the write has no
 //     cross-item bleed.
@@ -143,7 +142,7 @@ func snapshotFTSRowsIM(t *testing.T, db *sql.DB, id int64) []ftsRowIM {
 
 func snapshotEmbeddingRowsIM(t *testing.T, db *sql.DB, rowKeyPrefix string) []embeddingRowIM {
 	t.Helper()
-	// After the E15 row_key refactor the encoding is
+	// The row_key encoding is
 	// "<kind>:<id>:<model_id>" so a snapshot keyed on the (kind, id)
 	// portion needs a prefix scan rather than exact equality — this
 	// test does not know the DB's active model_id ahead of time.
@@ -370,7 +369,7 @@ func TestAnnotate_CanonicalRowFTSVecUnchanged(t *testing.T) {
 
 	// --- No re-embedding triggered: pending_work is byte-identical.
 	if !reflect.DeepEqual(beforePending, afterPending) {
-		t.Errorf("pending_work changed by annotate — annotate must not enqueue any work (SR-6/SR-9).\nbefore=%+v\nafter=%+v",
+		t.Errorf("pending_work changed by annotate — annotate must not enqueue any work.\nbefore=%+v\nafter=%+v",
 			beforePending, afterPending)
 	}
 
@@ -464,7 +463,7 @@ func TestAnnotate_ImmutabilityHoldsAcrossMultipleAttaches(t *testing.T) {
 
 // embeddingItemRowKeyIM composes the (kind, id) prefix of the vec0
 // primary key the store uses for item embeddings ("item:<id>:"). The
-// full row_key includes a model_id tail (E15 upgrade coexistence); the
+// full row_key includes a model_id tail (upgrade coexistence); the
 // snapshot helper matches rows by prefix so this test's assertion
 // stays byte-identical across DBs whose model_id is unknown to the
 // test setup.

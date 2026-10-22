@@ -2,7 +2,7 @@
 
 package acceptance
 
-// Scope: poster-read performance (SR-20), release tier. The poster
+// Scope: poster-read performance, release tier. The poster
 // reads are timed at the core operation over an open store handle, the
 // form `recall serve` uses: no CLI process spawn and no MCP transport
 // inside the timing. The data is the shared seeded poster performance
@@ -43,7 +43,7 @@ import (
 )
 
 const (
-	// posterListP95Budget is SR-20's poster-list page target.
+	// posterListP95Budget is the contract’s poster-list page target.
 	posterListP95Budget = 100 * time.Millisecond
 	// posterListMinSamples is the fewest timed page fetches the p95 is
 	// taken over.
@@ -53,7 +53,7 @@ const (
 	// timed.
 	posterListDefaultChainRounds = 10
 
-	// posterLookupP95Budget is SR-20's name-lookup target.
+	// posterLookupP95Budget is the contract’s name-lookup target.
 	posterLookupP95Budget = 200 * time.Millisecond
 	// posterLookupMinSamples is the fewest timed lookups the p95 is
 	// taken over.
@@ -190,7 +190,7 @@ func posterListPageP95(t *testing.T, d *testkit.PosterPerfDataset, s *store.Stor
 		t.Fatalf("only %d timed page fetches, want at least %d", len(all), posterListMinSamples)
 	}
 	if p95 := percentile(all, 95); p95 > posterListP95Budget {
-		t.Fatalf("poster list page p95 %s exceeds the SR-20 budget %s", p95, posterListP95Budget)
+		t.Fatalf("poster list page p95 %s exceeds the budget %s", p95, posterListP95Budget)
 	}
 }
 
@@ -284,7 +284,7 @@ func posterLookupP95(t *testing.T, s *store.Store) {
 		t.Fatalf("only %d timed lookups, want at least %d", len(all), posterLookupMinSamples)
 	}
 	if p95 := percentile(all, 95); p95 > posterLookupP95Budget {
-		t.Fatalf("poster lookup p95 %s exceeds the SR-20 budget %s", p95, posterLookupP95Budget)
+		t.Fatalf("poster lookup p95 %s exceeds the budget %s", p95, posterLookupP95Budget)
 	}
 }
 

@@ -1,6 +1,6 @@
 package supervise_test
 
-// Scope: the embedder's device rule (SR-16.3, Epic 4 AC 1 device bullet)
+// Scope: the embedder's device rule
 // at the child-state level, never with the real nvidia-smi:
 //
 //   - ParseDeviceListing and SelectDevice as pure tables over the

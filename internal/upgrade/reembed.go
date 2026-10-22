@@ -1,26 +1,26 @@
 package upgrade
 
-// Batched re-embed loop (E15 t3.o7w.zn.r4.my).
+// Batched re-embed loop.
 //
 // # What this file owns
 //
 // Given a corpus enumerator (enumerator.go), a target-model embedder
 // (core.Embedder implementing Probe/Embed under the new model), and
 // the durable upgrade-state writer, ReEmbed drives the corpus through
-// TEI in D1-bounded batches and publishes durable progress after
+// TEI in bounded batches and publishes durable progress after
 // every committed batch.
 //
 // # Design decisions in force
 //
-//   - D1 (batching): each TEI call carries at most MaxBatchSize=32
+//   - Batching: each TEI call carries at most MaxBatchSize=32
 //     texts. The enumerator's NextBatch(n) fills the batch; a short
 //     final batch (< n) is expected at EOF.
-//   - D3 (re-embed existing text): chunk entries embed the STORED
+//   - Re-embed existing text: chunk entries embed the STORED
 //     chunk_text — no chunker involvement, no llama-server. That
 //     invariant is enforced by the enumerator (it hands the caller
 //     chunk_text verbatim) and preserved here (we forward CorpusEntry.Text
 //     as-is to Embedder.Embed).
-//   - Durable progress (done and the resume key, b.7qq) advances ONLY
+//   - Durable progress (done and the resume key) advances ONLY
 //     after a batch's vec0 rows commit via store.WriteUpgradeEmbeddings,
 //     and the key is the enumerator's ResumeKey: it covers exactly the
 //     entries emitted so far, whose vectors have all committed by then
@@ -30,7 +30,7 @@ package upgrade
 //     writes are idempotent per (kind, id, model_id) row_key (see
 //     store/upgrade.go).
 //   - The write skips an entry edited or deleted since the enumerator
-//     read its text (b.kvg), so no vector of an old text, and none of a
+//     read its text, so no vector of an old text, and none of a
 //     deleted entry, is written. A skipped entry counts toward done and
 //     the key like any other: the pass is done with it. The skip leaves
 //     it as the edit or delete would have, had it landed just after the
@@ -42,20 +42,20 @@ package upgrade
 //
 // A TEI failure (typed core.BackendUnreachableError or any other
 // Embed error) surfaces immediately as a *HaltError carrying the
-// durable Done at the moment of failure. The caller (Task 3's serve
+// durable Done at the moment of failure. The caller (the serve
 // wiring) treats a HaltError as "process must exit non-zero rather
-// than idle NotOperational" — that satisfies the SR-4.2 never-wedge
+// than idle NotOperational" — that satisfies the never-wedge
 // contract that TestUpgrade_NeverWedge_FailAfterProbeDuringUpgradeEntry
 // pins.
 //
-// # Embedder gate (SR-10.5, SR-15.1)
+// # Embedder gate
 //
 // With ReEmbedConfig.EmbedGate set, every enumerated batch passes serve's
 // embedder gate (internal/embedgate) as message work: a stretch opens
 // once a non-empty batch is enumerated, the batch's one Embed call is
 // admitted as one message batch of len(batch) inputs and completed when
-// the call returns, before the write re-checks each entry's text
-// (b.kvg), and the stretch closes after the batch's write, that
+// the call returns, before the write re-checks each entry's text,
+// and the stretch closes after the batch's write, that
 // re-check included, and its progress publish, or on halt, error or
 // cancellation. Batches, order, durable progress, the skip rule and the
 // halt rules are unchanged. A gate wait ended
@@ -67,7 +67,7 @@ package upgrade
 //
 // # No goroutines
 //
-// The loop is deliberately sequential: SR-1.4 write-serialisation is
+// The loop is deliberately sequential: write-serialisation is
 // the store's job, and a single embed pipeline keeps the durable
 // counter's monotonicity trivial. A future perf optimisation (parallel
 // TEI calls behind a serialised write drain) could slot in without
@@ -86,7 +86,7 @@ import (
 	"github.com/gabemahoney/recall/internal/store"
 )
 
-// MaxBatchSize is the D1 embed-batch cap. The re-embed loop enforces
+// MaxBatchSize is the embed-batch cap. The re-embed loop enforces
 // this ceiling even if the caller passes a larger BatchSize on
 // ReEmbedConfig — a bug that permitted a fat batch would put back-
 // pressure on TEI's internal queue and slow the whole pass; the
@@ -95,7 +95,7 @@ const MaxBatchSize = 32
 
 // DefaultBatchSize is the batch cap used when ReEmbedConfig.BatchSize
 // is left at its zero value. Set to MaxBatchSize so a production
-// caller gets the D1 ceiling implicitly.
+// caller gets the batch-size ceiling implicitly.
 const DefaultBatchSize = MaxBatchSize
 
 // Embedder is the narrow shape ReEmbed needs from a core.Embedder.
@@ -119,7 +119,7 @@ type UpgradeEmbeddingsWriter interface {
 
 // ProgressWriter is the durable-progress publisher. Satisfied by
 // *availability.UpgradeStateSQLWriter. SetInProgressAt writes the
-// target, the counters and the resume key in one statement (b.7qq), so
+// target, the counters and the resume key in one statement, so
 // the key is never saved apart from the progress it belongs to.
 type ProgressWriter interface {
 	SetInProgressAt(targetModelID string, done, total int, resume availability.UpgradeResumeKey) error
@@ -131,7 +131,7 @@ type ProgressWriter interface {
 type ReEmbedConfig struct {
 	// Enumerator emits the corpus in stable order (items then chunks).
 	// Constructed by the caller from EntryResult.MaxItemID /
-	// MaxChunkID (Task 1) and already positioned — ResumeAfter the
+	// MaxChunkID and already positioned — ResumeAfter the
 	// saved resume key, or SeekTo(InitialDone) for a row without one —
 	// so mid-loop resume math stays out of this file. Its ResumeKey is
 	// saved with each batch's progress.
@@ -168,13 +168,13 @@ type ReEmbedConfig struct {
 	InitialDone int
 
 	// Total is the durable Total that will be re-published as the
-	// denominator on each SetInProgressAt call. Value is D8 (items +
+	// denominator on each SetInProgressAt call. Value is the corpus size (items +
 	// chunks within the entry snapshot) captured by EnterUpgradeMode.
 	Total int
 
 	// BatchSize caps the per-Embed batch. Zero means DefaultBatchSize;
 	// values > MaxBatchSize are silently clamped to MaxBatchSize to
-	// preserve the D1 ceiling.
+	// preserve the batch-size ceiling.
 	BatchSize int
 
 	// Log, when set, receives one operator line at the end of the pass
@@ -182,7 +182,7 @@ type ReEmbedConfig struct {
 	// Optional: nil writes nothing.
 	Log io.Writer
 
-	// EmbedGate is serve's embedder gate (SR-10.5), not the flip pause
+	// EmbedGate is serve's embedder gate, not the flip pause
 	// gate. Optional: nil means ungated, and the loop runs exactly as
 	// without it. With a gate, each enumerated batch is one embedding
 	// stretch (embedgate.ProducerUpgradeReembed) and its Embed call is
@@ -193,7 +193,7 @@ type ReEmbedConfig struct {
 // HaltError signals a TEI (embed backend) failure that halts the
 // re-embed loop with the durable Done preserved. The caller is
 // expected to surface an operator-visible reason (via serve.go
-// stderr) and exit non-zero — SR-4.2's never-wedge posture.
+// stderr) and exit non-zero — the never-wedge posture.
 //
 // The Cause carries the embedder's original error so a downstream
 // errors.Is(err, core.BackendUnreachableError) or similar keeps
@@ -212,7 +212,7 @@ func (e *HaltError) Error() string {
 
 func (e *HaltError) Unwrap() error { return e.Cause }
 
-// ReEmbed drives the enumerator through TEI in D1-bounded batches
+// ReEmbed drives the enumerator through TEI in bounded batches
 // and returns nil at EOF (all entries embedded and progress published).
 // A TEI failure returns *HaltError; any other error (store write,
 // progress publish) surfaces wrapped with context so the operator
@@ -228,7 +228,7 @@ func (e *HaltError) Unwrap() error { return e.Cause }
 //  3. Marshal into []store.UpgradeEmbedding, each with the text it was
 //     embedded from, and call Writer.WriteUpgradeEmbeddings, which
 //     skips the entries edited or deleted since the text was read. On
-//     error the batch has NOT committed (single-tx per D2); Done is
+//     error the batch has NOT committed (single transaction); Done is
 //     unchanged.
 //  4. done += len(batch), skipped entries included; Progress.
 //     SetInProgressAt(NewModelID, done, Total, Enumerator.ResumeKey()).
@@ -299,8 +299,7 @@ func ReEmbed(ctx context.Context, cfg ReEmbedConfig) error {
 
 // reembedBatch runs steps 2 to 4 of ReEmbed's trip for one enumerated,
 // non-empty batch and returns the new durable done and how many entries
-// the write skipped as edited or deleted since their text was read
-// (b.kvg).
+// the write skipped as edited or deleted since their text was read.
 //
 // With cfg.EmbedGate set, the batch is one embedding stretch, opened
 // here and closed on return, whatever the outcome: after the write
@@ -334,8 +333,8 @@ func reembedBatch(ctx context.Context, cfg ReEmbedConfig, batch []CorpusEntry, d
 	done += len(batch)
 	if done > cfg.Total {
 		// Defensive: enumerator emitted more than expected. This
-		// would be a Task-1 bug; surface it clearly rather than
-		// letting the counter overshoot the SR-8 renderer.
+		// would be a corpus-counting bug; surface it clearly rather than
+		// letting the counter overshoot the renderer.
 		done = cfg.Total
 	}
 	if err := cfg.Progress.SetInProgressAt(cfg.NewModelID, done, cfg.Total, cfg.Enumerator.ResumeKey()); err != nil {
@@ -385,7 +384,7 @@ func (e doneOnReturnEmbedder) Embed(ctx context.Context, texts []string) ([][]fl
 	return e.Embedder.Embed(ctx, texts)
 }
 
-// clampBatchSize applies the D1 ceiling to a configured batch size:
+// clampBatchSize applies the batch-size ceiling to a configured batch size:
 // zero or less means DefaultBatchSize, more than MaxBatchSize is
 // clamped to MaxBatchSize.
 func clampBatchSize(n int) int {
@@ -400,7 +399,7 @@ func clampBatchSize(n int) int {
 // batch; the pre-flip coverage check uses the same steps), and returns
 // how many entries the write skipped: those edited or deleted since
 // their text was read, whose vectors would be of an old text or of an
-// entry that no longer exists (b.kvg). done and total are the durable
+// entry that no longer exists. done and total are the durable
 // progress at the call, reported by a HaltError.
 //
 // An Embed failure, or a vector count that does not match, returns a
@@ -414,7 +413,7 @@ func embedAndWrite(ctx context.Context, emb Embedder, w UpgradeEmbeddingsWriter,
 	vectors, err := emb.Embed(ctx, texts)
 	if err != nil {
 		// TEI failure — halt with preserved Done. The caller
-		// (Task 3's serve wiring) inspects HaltError, prints the
+		// (the serve wiring) inspects HaltError, prints the
 		// operator diagnostic, and exits non-zero.
 		return 0, &HaltError{Done: done, Total: total, Cause: err}
 	}

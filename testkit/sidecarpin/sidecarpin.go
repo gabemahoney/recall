@@ -1,5 +1,5 @@
 // Package sidecarpin holds the one closed sidecar endpoint every
-// test-launched recall child is pinned to (b.gbr, b.mzt, b.u7o):
+// test-launched recall child is pinned to:
 // testkit.ClosedSidecarEndpoint is this constant, and its doc says why
 // the value is safe.
 //

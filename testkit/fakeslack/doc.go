@@ -1,7 +1,6 @@
-// Package fakeslack is a fake Slack Web API for hermetic tests
-// (SR-18.4): an httptest server whose data comes only from the
+// Package fakeslack is a fake Slack Web API for hermetic tests: an httptest server whose data comes only from the
 // constants and the scenario in this package. Untagged tests reach
-// Slack only through it, never the network (SR-18.1).
+// Slack only through it, never the network.
 //
 // # Why a leaf package
 //
@@ -109,7 +108,7 @@
 // reading at Post. Each ts is unique within its conversation. Tests name
 // messages by MessageKey constants and read their ts with TS or MustTS.
 //
-// DefaultScenario is the Epic 19 data; its doc lists every family:
+// DefaultScenario is the default scenario data; its doc lists every family:
 // thread timing relative to D and the horizon (Horizon,
 // ShortRereadWindow, RecentWindow), a message that becomes a parent only
 // when its first reply arrives, a broadcast reply, a thread whose
@@ -126,13 +125,13 @@
 // exactly one message. AllIDLiterals and AllTextLiterals feed the
 // no-corpus-literals deny-set.
 //
-// AttributionScenario is the attribution variant (Epic 19): the default
+// AttributionScenario is the attribution variant: the default
 // scenario plus a deleted bot, a bot whose bots.info fails, a
 // bot-ID-only message of each, and a message with neither `user` nor
 // `bot_id`. A scenario message must name a user or a bot unless it sets
 // Message.Unattributed, so no message loses its author by mistake.
 //
-// DMListScenario is the DM variant (Epic 20): the default scenario plus
+// DMListScenario is the DM variant: the default scenario plus
 // the token owner's 1:1 DMs with bots in allowlisted channels, with a
 // bot only in a channel tests leave off the allowlist, with a bot whose
 // bot flag is unknown, with an integration-style bot, with a bot meant
@@ -148,7 +147,7 @@
 // message, and a single item is never chunked, so a test that needs a
 // DM's chunks adds messages with Post.
 //
-// RescanScenario is the rescan variant (Epic 21): the default scenario
+// RescanScenario is the rescan variant: the default scenario
 // plus ChannelPublic messages placed against RescanWindow (the default
 // rescan_window): a top-level message, two threads and a reply under a
 // parent older than the window, all inside it; a message mentioning
@@ -156,7 +155,7 @@
 // between the window and ShortRereadWindow; and two replies inside the
 // window under the parent beyond Horizon. A test edits a message's
 // text to EditedToken, so the old and the new text are each found by
-// their own token. Its doc also names the existing data of the Q32 band
+// their own token. Its doc also names the existing data of the older band
 // (ShortRereadWindow as the test D, MsgThreadBetween and its replies).
 //
 // # Controls
@@ -198,8 +197,7 @@
 //     test generated at run time.
 //   - SetConversationError(method, channel, code),
 //     ClearConversationError: method answers code for that conversation
-//     only. method must take a `channel` (conversations.history,
-//     .replies, .members, .info); naming auth.test, users.info,
+//     only. method must take a `channel` (conversations.history,.replies, .members, .info); naming auth.test, users.info,
 //     bots.info or users.conversations fails the test.
 //
 // A request is answered in this order: an unknown method, an armed 429,
@@ -227,13 +225,13 @@
 // Extension is additive: an existing constant (ID, name, key), an
 // existing scenario entry and each of its attributes (offset, phase,
 // author, subtype, text, files, members), a counter and a control never
-// change value or meaning. Epic 19's self-tests and acceptance tests
+// change value or meaning. self-tests and acceptance tests
 // enumerate the default scenario: ChannelPublic's whole history and
 // its phase-1 set, each thread's replies and `reply_count`, the member
 // sets, and users.conversations for UserOwner and UserDMPartner over
 // every type. So:
 //
-//   - A later Epic (20, 21) puts its data in a variant scenario: an
+//   - A new scenario puts its data in a variant scenario: an
 //     exported function in this package named for its family (for
 //     example DMListScenario) that starts from DefaultScenario(),
 //     appends, and is passed as Options.Scenario. A variant may add

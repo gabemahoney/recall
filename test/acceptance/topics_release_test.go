@@ -2,11 +2,11 @@
 
 package acceptance
 
-// Topics release-tier tests (SR-17.5).
+// Topics release-tier tests.
 //
 // Topic behaviour pinned against the real sidecars `make release-validate`
-// names, never run by the untagged suite. Each test names the SR or the
-// SRD's verified behaviour it pins; sizes, limits and endpoints come from
+// names, never run by the untagged suite. Each test names the
+// verified behaviour it pins; sizes, limits and endpoints come from
 // testkit, never from literals here.
 
 import (
@@ -227,7 +227,7 @@ func TestTopicsRelease_DisplayKeySemanticRanking(t *testing.T) {
 }
 
 // Hold times are recorded as measurements; the release fairness/freshness
-// assertions do not turn SR-8.5's separate p95 gate into a per-TX bound.
+// assertions do not turn the contract’s separate p95 gate into a per-TX bound.
 func trCheckTx(t *testing.T, path string) {
 	t.Helper()
 	recs, err := testkit.ReadTopicTxLog(path)
@@ -244,8 +244,8 @@ func trCheckTx(t *testing.T, path string) {
 	t.Logf("Topic transaction records %d; maximum observed write-lock hold %s", len(recs), longest)
 }
 
-// TestTopicsRelease_TEINoTruncation pins the SRD's verified behaviour
-// "TEI truncation" (SR-10.8, SR-10.7's refused-whole class) against this
+// TestTopicsRelease_TEINoTruncation pins the specification's verified behaviour
+// "TEI truncation" (the contract’s refused-whole class) against this
 // host's TEI, through the TEI client a Topic embed call uses:
 //   - a no-truncation batch holding one over-limit input is refused whole
 //     with 422, a message naming the per-input limit, and no vectors;
@@ -254,8 +254,8 @@ func trCheckTx(t *testing.T, path string) {
 //   - a no-truncation batch of short inputs gets vectors, so the field
 //     alone does not break a normal request.
 //
-// It logs the per-input limit TEI reports so the agent can record it in
-// the ticket. An unset RECALL_TEI_ENDPOINT fails the test.
+// It logs the per-input limit TEI reports for the run record. An unset
+// RECALL_TEI_ENDPOINT fails the test.
 func TestTopicsRelease_TEINoTruncation(t *testing.T) {
 	endpoint, err := testkit.ReleaseTEIEndpoint()
 	if err != nil {

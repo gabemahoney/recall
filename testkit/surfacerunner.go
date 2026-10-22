@@ -1,6 +1,6 @@
 package testkit
 
-// Cross-surface query runner (SR-10.2, E10 Task 4 subtask s5). Exported
+// Cross-surface query runner. Exported
 // infrastructure that lets an acceptance test drive one SurfaceRequest
 // through the CLI (subprocess) and MCP (SDK client over loopback
 // Streamable HTTP) surfaces against the SAME resident `recall serve`
@@ -8,8 +8,8 @@ package testkit
 //
 // # Shape and forward compatibility (see queryrunner.go)
 //
-// The E2 core-executor runner in queryrunner.go pins the extension
-// rule: E10 adds surface executors in a new file, never a rewrite of
+// The core-executor runner in queryrunner.go pins the extension
+// rule: adds surface executors in a new file, never a rewrite of
 // the core file. This file is that new file. The two surface
 // executors here (RunCLI, RunMCP) each accept a SurfaceRequest
 // and return a *core.Page — decoded into the shared envelope shape so a
@@ -131,7 +131,7 @@ type SurfaceRequest struct {
 	After  string
 	Before string
 
-	// Poster is the SR-9.1 poster filter (--poster / poster). Nil means
+	// Poster is the poster filter (--poster / poster). Nil means
 	// "flag omitted"; a non-nil value is sent as given, so a non-nil
 	// empty or whitespace-only string reaches each surface's validation
 	// (present but empty is never "filter unused").
@@ -142,7 +142,7 @@ type SurfaceRequest struct {
 	// strict empty-string equality.
 	Filters []SurfaceFilter
 
-	// HalfLifeDays > 0 arms SR-5.3 recency-bias. Nil means "flag
+	// HalfLifeDays > 0 arms recency-bias. Nil means "flag
 	// omitted"; a non-nil zero/negative/non-finite value is a surface
 	// validation error the executor surfaces verbatim.
 	HalfLifeDays *float64
@@ -151,7 +151,7 @@ type SurfaceRequest struct {
 	// default applies); a non-nil zero is a surface validation error.
 	K *int
 
-	// Intent is the SR-5.2/SR-5.3 fresh-query diagnostic string (the
+	// Intent is the fresh-query diagnostic string (the
 	// underlying natural-language question, recorded only in
 	// query_log.intent). Explicit-absent discipline matches K: an empty
 	// Intent means "caller did not supply one". The CLI passes an empty
@@ -163,7 +163,7 @@ type SurfaceRequest struct {
 	// surface; a continuation request (Cursor set) never carries intent.
 	Intent string
 
-	// MaxTotal is the SR-5.4 cumulative delivery cap. Zero means
+	// MaxTotal is the cumulative delivery cap. Zero means
 	// omit; non-zero flows through to every surface identically.
 	MaxTotal int
 
@@ -361,14 +361,14 @@ var (
 // old code minted a random dir per `go test` invocation and never removed
 // it, on the assumption that "$TMPDIR is reaped by the OS" — false on the
 // shared VM this repo is developed on, where os.TempDir() lands on the
-// home filesystem with no reaper (b.r1z; 394 leaked dirs, 8.19 GB). A
+// home filesystem with no reaper (394 leaked dirs, 8.19 GB). A
 // single reused location is self-limiting at one directory.
 //
 // os.UserCacheDir() is shared across every worktree and parallel `go test`
 // process, and different worktrees need different binaries at the same
 // time. So each process builds its own binary into its own instance of the
 // stable dir (EnsureProcessArtifact): no other process rebuilds a binary
-// this one execs, and building never waits on another process (b.514).
+// this one execs, and building never waits on another process.
 func EnsureRecallBinary() (string, error) {
 	surfaceBinOnce.Do(func() {
 		dir, err := StableBuildDir("surface-bin")
@@ -510,9 +510,9 @@ func startServe(tb testing.TB, opts ServeOptions, pickPort func() (int, error)) 
 		shutdown = DefaultShutdownTimeout
 	}
 
-	// E15 t3.o7w.zn.3b.fy wired the config loader into serve; every
+	// wired the config loader into serve; every
 	// resident process now refuses on a missing model_config.yaml.
-	// Cross-cutting acceptance tests that predate E15 don't know
+	// Cross-cutting acceptance tests that predate don't know
 	// about the file, so testkit auto-writes a valid one naming the
 	// fake tier's model ID BEFORE the subprocess starts. Tests that
 	// intentionally exercise a config fault call WithMissingConfig /
@@ -633,7 +633,7 @@ func launchServe(bin string, opts ServeOptions, env []string, secrets *WrittenSe
 	cmd.Stderr = buf
 	// Die with the test process. A go test timeout panics and exits without
 	// running t.Cleanup, which would otherwise leave this serve running
-	// under init (b.514).
+	// under init.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("start recall serve: %w", err)
@@ -854,7 +854,7 @@ func strconvFloat(f float64) string {
 //
 // Default-intent seam: the MCP recall_query handler REQUIRES a non-empty
 // intent on a fresh (cursorless) call and rejects intent alongside a
-// cursor (SR-5.2 breaking change; see internal/mcp/server.go handleQuery).
+// cursor (breaking change; see internal/mcp/server.go handleQuery).
 // So RunMCP substitutes DefaultMCPIntent on a fresh request (empty Cursor)
 // that carries no explicit Intent, keeping the acceptance suite green
 // across the breaking change WITHOUT any test typing an intent literal.
@@ -1014,7 +1014,7 @@ var requestIDPattern = regexp.MustCompile(
 	`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
 
 // WellFormedRequestID reports whether s is a canonical lowercase v4
-// UUID as minted by core.newRequestID (SR-2.1). It is the single shared
+// UUID as minted by core.newRequestID. It is the single shared
 // well-formedness predicate for the acceptance suite: acceptance files
 // assert request-id shape through this helper rather than hand-rolling
 // the regex per file (mcp_stdio_test.go carried its own copy before this
@@ -1032,13 +1032,13 @@ func WellFormedRequestID(s string) bool {
 //   - NextCursor presence (nil vs non-nil; the token bytes themselves
 //     are NOT compared — surfaces route the same NormalizedQuery through
 //     an opaque codec, but token equality across surfaces is stronger
-//     than the SR-10.2 requirement and would flake on codec micro-
+//     than the requirement and would flake on codec micro-
 //     changes)
-//   - matched_posters (SR-9.1): absent (nil) on one page and present on
+//   - matched_posters: absent (nil) on one page and present on
 //     another is a mismatch, as is an empty list against a non-empty
 //     one; entries are compared in order, field by field, with a null
 //     matched_name or current_name distinct from any value
-//   - per-envelope posters (SR-9.2): absent (nil) on one page and present
+//   - per-envelope posters: absent (nil) on one page and present
 //     on another is a mismatch, as is an empty list against a non-empty
 //     one; entries are compared in order, field by field: poster_id,
 //     names_at_ingest (in order, a null list distinct from an empty one)
@@ -1050,7 +1050,7 @@ func WellFormedRequestID(s string) bool {
 // cross-surface comparison: request_id values are deliberately never
 // compared across surfaces because each surface run in the equivalence
 // suite is a distinct fresh query and so legitimately mints a DISTINCT
-// id (SR-2.1, SR-7.2). Comparing ids would flake on that by-design
+// id. Comparing ids would flake on that by-design
 // distinctness; omitting the shape check would silently pass a surface
 // that dropped the field. Cross-surface DISTINCTNESS is asserted only in
 // the equivalence acceptance test, never here. The assertion is
@@ -1092,7 +1092,7 @@ func CheckEquivalence(pages map[string]*core.Page, epsilon float64) error {
 		}
 		if p.RequestID == nil {
 			lines = append(lines, fmt.Sprintf(
-				"surface %q: request_id absent (SR-2.1 mints one on every fresh query)", name))
+				"surface %q: request_id absent (every fresh query mints one)", name))
 			continue
 		}
 		if !WellFormedRequestID(*p.RequestID) {
@@ -1127,7 +1127,7 @@ func CheckEquivalence(pages map[string]*core.Page, epsilon float64) error {
 				"cursor-presence mismatch: %s=%v %s=%v",
 				baseName, basePresent, name, otherPresent))
 		}
-		// matched_posters (SR-9.1): presence, then entries in order.
+		// matched_posters: presence, then entries in order.
 		if diff := matchedPostersDiff(base.MatchedPosters, other.MatchedPosters); diff != "" {
 			lines = append(lines, fmt.Sprintf(
 				"matched_posters mismatch: %s, %s=%s %s=%s",
@@ -1311,7 +1311,7 @@ func sortStrings(s []string) {
 }
 
 // HermeticRecallEnv is the one builder of a test-launched recall child's
-// environment (b.u7o). It returns base (typically os.Environ()) with the
+// environment. It returns base (typically os.Environ()) with the
 // recall backend selectors stripped, RECALL_TEI_ENDPOINT and
 // RECALL_LLM_ENDPOINT pinned to ClosedSidecarEndpoint, XDG_CONFIG_HOME
 // pinned to HarnessConfigHome(), RECALL_SECRETS_FILE pinned to empty,
@@ -1334,7 +1334,7 @@ func sortStrings(s []string) {
 //   - Strip: a stray RECALL_EMBEDDER / RECALL_TEI_ENDPOINT /
 //     RECALL_LLM_ENDPOINT / RECALL_FAKE_CONCEPT_TABLE on the developer's
 //     shell can't steer the subprocess into an unreachable backend, and a
-//     stray RECALL_QUERY_LOG (config.QueryLogEnvVar) can't flip the SR-3
+//     stray RECALL_QUERY_LOG (config.QueryLogEnvVar) can't flip the
 //     capture posture or hard-fail serve startup on an invalid value.
 //   - Pin: RECALL_TEI_ENDPOINT and RECALL_LLM_ENDPOINT are re-set to
 //     ClosedSidecarEndpoint (ClosedSidecarEnv, sidecar_endpoints.go)
@@ -1345,20 +1345,20 @@ func sortStrings(s []string) {
 //     and its chunk and summary workers. A test that wants a sidecar sets
 //     the variable to a fake's URL (StartFakeTEIServer,
 //     StartFakeLlamaServer) via ServeOptions.Env.
-//   - Prime: E14 t2.o7w.kh.33's SR-8 status wiring introduced a
+//   - Prime: status wiring introduced a
 //     tier-aware embedder health probe. Without RECALL_EMBEDDER=fake +
 //     RECALL_FAKE_CONCEPT_TABLE=<valid path>, the subprocess resolves
 //     the default TEI tier, dials the loopback default, probe reports
 //     down, and the query-refusal gate refuses EVERY query of an open
-//     install — including browse — under SR-8's no-partial-degradation
+//     install — including browse — under the no-partial-degradation
 //     rule (a connector deployment would still serve browse and
-//     lexical, SR-14.4). Priming the
-//     env to the fake tier here matches SR-10.2's "unit-tier CLI seam"
+//     lexical). Priming the
+//     env to the fake tier here matches the "unit-tier CLI seam"
 //     convention so every harness run defaults to a self-contained,
 //     network-free embedder.
 //   - Pin: XDG_CONFIG_HOME (config.ConfigHomeEnvVar) is stripped and
 //     re-set to HarnessConfigHome(), so a harness subprocess never resolves
-//     the developer's real ~/.config/recall/supervisor.yaml (SR-18.3). The
+//     the developer's real ~/.config/recall/supervisor.yaml. The
 //     pin applies even when the developer's shell leaves the variable unset:
 //     the unset branch would fall back to $HOME/.config. A test that wants a
 //     supervisor config appends SupervisorConfigFixture.Env() via
@@ -1404,7 +1404,7 @@ func HermeticRecallEnv(base []string) []string {
 		"RECALL_FAKE_CONCEPT_TABLE": {},
 		// A stray RECALL_QUERY_LOG on the developer's shell would leak into
 		// every harness subprocess (serve + every RunCLI leg), silently
-		// steering the SR-3 capture posture out from under a test — and
+		// steering the capture posture out from under a test — and
 		// hard-failing serve startup entirely on an invalid value. Strip it
 		// here so the child env is neutral; a suite that WANTS a specific
 		// posture passes config.QueryLogEnvVar=... via ServeOptions.Env
@@ -1412,7 +1412,7 @@ func HermeticRecallEnv(base []string) []string {
 		config.QueryLogEnvVar: {},
 		// A stray RECALL_INVOCATION_LOG_CAP (config.InvocationLogCapEnvVar) is
 		// stripped for the same reason: a bogus value on the developer's shell
-		// would hard-fail serve startup (the SR-6.1 resolver rejects any
+		// would hard-fail serve startup (the resolver rejects any
 		// non-positive-integer), and even a valid override would silently
 		// reshape the retention bound out from under a test. A suite that WANTS
 		// a specific cap passes config.InvocationLogCapEnvVar=... via

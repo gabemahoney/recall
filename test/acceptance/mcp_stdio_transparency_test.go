@@ -1,14 +1,13 @@
 package acceptance
 
 // mcp_stdio_transparency_test.go — cross-transport JSON-RPC error-object
-// identity for the `recall mcp-stdio` bridge (Epic t1.d9w.36 Task
-// t2.d9w.36.sq subtask t3.d9w.36.sq.fe; SR-4.4, SR-8.3). Scope: a
+// identity for the `recall mcp-stdio` bridge. Scope: a
 // tools/call forwarded through the stdio bridge must present the SAME
 // JSON-RPC error object to its client as the resident MCP surface
 // presents over its loopback Streamable HTTP transport. Real-wire only
-// (SR-8.3): one healthy `recall serve` resident plus a real `recall
+// One healthy `recall serve` resident plus a real `recall
 // mcp-stdio` subprocess, driven through the shared startParityHarness /
-// spawnBridge seams (mcp_stdio_test.go) and the SR-9.4 callToolRaw
+// spawnBridge seams (mcp_stdio_test.go) and the callToolRaw
 // helper (mcp_helpers_test.go). No mocked middleware chain.
 //
 // Covered here:
@@ -17,12 +16,12 @@ package acceptance
 //     name driven through BOTH transports yields a wire error that
 //     unwraps to *jsonrpc.Error on each side, and Code, Message, and
 //     Data are identical across the two transports — exactly those three
-//     members (SR-8.3), with no framing or session-ID comparison.
+//     members, with no framing or session-ID comparison.
 //   - Registered-tool verbatim round-trip: one argument-free
 //     deterministic registered-tool call (recall_status) returns a
 //     decoded result identical across transports — a single sanity case
-//     documenting the SR-4.4 forwarding AC.
-//   - Poster tools mirrored unchanged (SR-8.1): over a serve holding the
+//     documenting the forwarding AC.
+//   - Poster tools mirrored unchanged: over a serve holding the
 //     testkit poster-paging fixture (two connector instances, fake
 //     sidecars), tools/list through the bridge is byte-identical to the
 //     resident's (names, descriptions, schemas) and holds the three
@@ -30,13 +29,12 @@ package acceptance
 //     a cursor) and one recall_poster_get not-found call return results
 //     byte-identical to the resident's. The bridge carries no per-tool
 //     code, so this pins that new tools need no bridge change.
-//   - recall_poster_lookup mirrored unchanged (SR-8.1, Epic t1.4oh.fh):
+//   - recall_poster_lookup mirrored unchanged:
 //     over a serve holding the testkit name-lookup main set, one
 //     successful lookup (a partial page carrying a cursor) and one
 //     rejected lookup (name missing on a fresh lookup) return results
 //     byte-identical to the resident's.
-//   - The membership tools mirrored unchanged (SR-8.1, SR-8.7, Epic
-//     t1.4oh.wn): tools/list through the bridge holds
+//   - The membership tools mirrored unchanged: tools/list through the bridge holds
 //     recall_poster_conversations and recall_conversation_members (the
 //     poster-tools case above), and over the testkit status fixture a
 //     bridge declaring an accepted bot (the bridge's own declaration
@@ -54,12 +52,11 @@ package acceptance
 // `calling "tools/call": ` prefix would survive in the wire Message and
 // fail the comparison. The Message assertion is that unwrap detector.
 // The forwarding-happened proof (exactly one mcp_dispatch row in the
-// RESIDENT's invocation_log) is owned by Epic t1.d9w.72, which depends
-// on this epic.
+// RESIDENT's invocation_log) lives in mcp_stdio_dispatch_test.go.
 //
 // Deliberately NOT covered here:
 //
-//   - invocation_log rows / mcp_dispatch counts — Epic t1.d9w.72.
+//   - invocation_log rows / mcp_dispatch counts — mcp_stdio_dispatch_test.go.
 //   - decoded result parity for recall_query, recall_status and
 //     recall_annotate, healthy and backend-down — mcp_stdio_test.go
 //     (this file's recall_status case is a single sanity round-trip, not
@@ -94,7 +91,7 @@ import (
 // bridge advertises too: toolQuery/toolStatus/toolAnnotate and the poster
 // tools) and is NOT a corpus literal — it names nothing in the fixture. Driving
 // a tools/call with it exercises the resident's authoritative
-// unknown-tool rejection (SR-4.4), whose wire error the bridge must
+// unknown-tool rejection, whose wire error the bridge must
 // forward byte-identically. Named (not a bare string) per the
 // test-writing-guide surface-literal discipline.
 const unknownToolName = "recall_does_not_exist"
@@ -103,7 +100,7 @@ const unknownToolName = "recall_does_not_exist"
 // for an unregistered tool name through the Streamable HTTP session and
 // the stdio-bridge session against one healthy resident, and asserts the
 // two wire errors are the SAME JSON-RPC error object: identical Code,
-// Message, and Data (SR-8.3 — exactly those three members).
+// Message, and Data (exactly those three members).
 //
 // Each side's transport-level error MUST unwrap to *jsonrpc.Error; a
 // non-matching errors.As is a FATAL failure (not a skip), because a
@@ -135,7 +132,7 @@ func TestMCPStdioTransparency_UnknownToolErrorIdentity(t *testing.T) {
 
 // unknownToolWireError drives one unknown-tool tools/call on the given
 // session via callToolRaw and extracts the wire *jsonrpc.Error. It
-// FATALS (SR-8.3: loudly, not skip) if the call unexpectedly succeeded
+// FATALS (loudly, not skip) if the call unexpectedly succeeded
 // or if the transport error does not unwrap to *jsonrpc.Error — the
 // identity assertion is meaningless without a real wire error on both
 // sides.
@@ -168,7 +165,7 @@ func dataEqual(a, b json.RawMessage) bool {
 // TestMCPStdioTransparency_RegisteredToolRoundTrip pins a single
 // sanity round-trip: recall_status (argument-free, deterministic) called
 // through both transports returns a decoded result identical across
-// them. This documents the SR-4.4 forwarding AC on the success path;
+// them. This documents the forwarding AC on the success path;
 // full query/status/annotate decoded parity remains mcp_stdio_test.go's
 // job.
 func TestMCPStdioTransparency_RegisteredToolRoundTrip(t *testing.T) {
@@ -186,7 +183,7 @@ func TestMCPStdioTransparency_RegisteredToolRoundTrip(t *testing.T) {
 const bridgePosterListK = testkit.PosterPagingMidChainK
 
 // TestMCPStdioTransparency_PosterToolsMirrored proves the bridge mirrors
-// the poster tools with no change to its mirroring logic (SR-8.1): the
+// the poster tools with no change to its mirroring logic: the
 // tool list and two poster calls are byte-identical across the resident's
 // Streamable HTTP transport and the stdio bridge.
 func TestMCPStdioTransparency_PosterToolsMirrored(t *testing.T) {
@@ -261,7 +258,7 @@ const bridgePosterLookupK = 1
 
 // TestMCPStdioTransparency_PosterLookupMirrored proves the bridge
 // mirrors recall_poster_lookup with no change to its mirroring logic
-// (SR-8.1): a successful and a rejected lookup are byte-identical across
+// A successful and a rejected lookup are byte-identical across
 // the resident's Streamable HTTP transport and the stdio bridge. That the
 // bridge's tools/list holds the tool is asserted by
 // TestMCPStdioTransparency_PosterToolsMirrored.
@@ -317,7 +314,7 @@ func TestMCPStdioTransparency_PosterLookupMirrored(t *testing.T) {
 
 // TestMCPStdioTransparency_MembershipToolsMirrored proves the bridge
 // mirrors the membership tools with no change to its mirroring logic
-// (SR-8.1): over the testkit status fixture (a connector deployment
+// Over the testkit status fixture (a connector deployment
 // whose instance never cycles, so both transports read the same state),
 // one call of each, declared as the same accepted bot on both
 // transports, returns byte-identical results. That the bridge's

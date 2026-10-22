@@ -6,10 +6,10 @@ package core_test
 // distinguishable per reference form (and a failed call attaches
 // nothing), and attached_at is stamped from Store's injected clock.
 //
-// Accumulation, idempotency, validation, and the SR-6 zero-queue
+// Accumulation, idempotency, validation, and the zero-queue
 // contract live in annotate_accumulate_test.go.
 //
-// Corpus knowledge stays behind testkit constants (SR-10.1 /
+// Corpus knowledge stays behind testkit constants (enforced by
 // testkit/lint_test.go); the only literals below are synthetic strings
 // deliberately outside the corpus (unknown IDs, wrong-source probes,
 // user-supplied tag/key values).
@@ -136,7 +136,7 @@ func TestAnnotate_ByInternalIDAttachesTagsAndEntries(t *testing.T) {
 	}
 
 	// Round-trip through the read API to prove filterability without
-	// needing a drain (SR-6 synchronous-visibility).
+	// needing a drain (synchronous-visibility).
 	items, err := h.Store.ListItems(ctx, store.ListFilter{
 		Source: target.Source, Scope: target.Scope, WithAnnotations: true,
 	})
@@ -175,14 +175,14 @@ func TestAnnotate_ByInternalIDAttachesTagsAndEntries(t *testing.T) {
 	}
 }
 
-// TestAnnotate_BothReferenceFormsLandOnSameSet proves the SR-6
+// TestAnnotate_BothReferenceFormsLandOnSameSet proves the
 // resolution guarantee: annotate by internal ID with one tag, then
 // annotate by (source, external ID) with a second tag; both rows sit
 // on the SAME item's annotation set.
 func TestAnnotate_BothReferenceFormsLandOnSameSet(t *testing.T) {
 	h := testkit.Load(t)
 	ctx := context.Background()
-	target := h.Item(testkit.ItemLaunchPRDSigned)
+	target := h.Item(testkit.ItemLaunchRequirementsSigned)
 	pinClock2b(h.Store, time.Date(2027, 4, 1, 8, 0, 0, 0, time.UTC))
 
 	// First call: internal-ID form.

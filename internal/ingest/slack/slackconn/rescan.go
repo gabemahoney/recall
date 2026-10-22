@@ -1,6 +1,6 @@
 package slackconn
 
-// The trailing rescan (SR-5.4, PRD Q4): edits and deletes of messages
+// The trailing rescan: edits and deletes of messages
 // and thread replies inside rescan_window. See the package comment's
 // "Trailing rescan" section for the rules; this file holds the schedule,
 // the rescan's part of the cursor and its steps.
@@ -11,7 +11,7 @@ package slackconn
 // is attached to the cursor when a steady-state pass ends and the
 // rescan is due, and every later Fetch of the same cycle is one step of
 // it, until it is done and Fetch reports CaughtUp. With D shorter than
-// the thread horizon, the Q32 band re-read (band.go) is attached with
+// the thread horizon, the band re-read (band.go) is attached with
 // it and its steps run first; the rescan's own steps are unchanged. A
 // step is one rescan history page, or one tracked thread's replies
 // (every conversations.replies page of it). Each step re-delivers every

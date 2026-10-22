@@ -1,7 +1,6 @@
 package core_test
 
-// Scope: the instance-data seam core.InstanceDataStateDir (SR-1.1,
-// SR-3.1), through which the bindings and serve learn which connector
+// Scope: the instance-data seam core.InstanceDataStateDir, through which the bindings and serve learn which connector
 // instances hold data without importing internal/store: it reports the
 // instances of a state directory's database and surfaces the probe's
 // errors.

@@ -1,18 +1,18 @@
 package availability
 
-// Canonical durable upgrade-state schema (D3).
+// Canonical durable upgrade-state schema.
 //
 // # Why this file exists
 //
-// SR-8 needs to know whether an upgrade is running so the aggregator
+// Availability needs to know whether an upgrade is running so the aggregator
 // can flip both paths down with the upgrade reason. The state must be
-// durable — a re-embed pass can outlive any single process. Two epics
-// touch it: E14 (this one) READS it during Status() fan-out; sibling
-// epic E15 WRITES it as the upgrade lifecycle progresses.
+// durable — a re-embed pass can outlive any single process. Availability
+// READS it during Status() fan-out; the upgrade engine WRITES it as the
+// upgrade lifecycle progresses.
 //
-// The design decision D3 pins that the schema lives in ONE file, owned
-// by E14, and E15 imports it. Never duplicate the DDL, column names, or
-// row shape across epics — a rename in one place would silently break
+// The schema lives in ONE file, shared by the reader and writer.
+// Never duplicate the DDL, column names, or
+// row shape across packages — a rename in one place would silently break
 // the read side.
 //
 // # Contract
@@ -26,7 +26,7 @@ package availability
 //                              writer runs to install the schema; writes
 //                              build their parameterized statements from
 //                              the identifiers.
-//   - UpgradeStateReader     — E14's read accessor (upgrade_reader.go).
+//   - UpgradeStateReader     — read accessor (upgrade_reader.go).
 //                              Absent record / missing table reads as
 //                              "no upgrade in progress" with no error.
 //   - UpgradeStateWriter     — the write surface, implemented by
@@ -38,12 +38,12 @@ package availability
 //
 // One row (or zero) at a time — the record is a singleton. Kept as a
 // row-not-a-KV so new fields land as columns without a schema-version
-// dance. target_model (b.uei) is the first: the model the upgrade is
+// dance. target_model is the first: the model the upgrade is
 // heading to, recorded at entry. A table created before it existed is
 // migrated by EnsureUpgradeStateSchema; its row reads with no target
 // until the next entry records one.
 //
-// resume_item_id / resume_chunk_id (b.7qq) are the second: the re-embed
+// resume_item_id / resume_chunk_id are the second: the re-embed
 // pass's resume key, saved with each batch's progress. The pass is done
 // with every item with id <= resume_item_id and every chunk with
 // id <= resume_chunk_id, and a resume continues above both. That does
@@ -72,8 +72,8 @@ import (
 )
 
 // UpgradeStateTableName is the SQL table name the canonical schema
-// installs into. Referenced by BOTH the read accessor and E15's
-// writes so a rename lands in one place.
+// installs into. Referenced by BOTH the read accessor and the upgrade
+// writer so a rename lands in one place.
 const UpgradeStateTableName = "upgrade_state"
 
 // Column identifiers for the canonical schema. Any query — read or
@@ -122,9 +122,7 @@ var upgradeStateAddedColumns = []struct {
 	name  string
 	alter string
 }{
-	// b.uei
 	{UpgradeStateColTargetModel, `ALTER TABLE upgrade_state ADD COLUMN target_model TEXT`},
-	// b.7qq
 	{UpgradeStateColResumeItemID, `ALTER TABLE upgrade_state ADD COLUMN resume_item_id INTEGER CHECK (resume_item_id >= 0)`},
 	{UpgradeStateColResumeChunkID, `ALTER TABLE upgrade_state ADD COLUMN resume_chunk_id INTEGER CHECK (resume_chunk_id >= 0)`},
 }
@@ -164,7 +162,7 @@ func EnsureUpgradeStateSchema(ctx context.Context, tx *sql.Tx) error {
 	return nil
 }
 
-// UpgradeResumeKey is the re-embed pass's resume key (b.7qq): the pass
+// UpgradeResumeKey is the re-embed pass's resume key: the pass
 // is done with every item with ID <= ItemID and every chunk with
 // ID <= ChunkID. A resume continues with the items above ItemID, then
 // the chunks above ChunkID, so entries deleted or created between runs
@@ -184,7 +182,7 @@ type UpgradeStateRow struct {
 	Total      int
 
 	// TargetModelID is the model the upgrade is heading to, recorded
-	// when it entered (b.uei). Empty for a legacy row — one written
+	// when it entered. Empty for a legacy row — one written
 	// before the target was recorded, e.g. an upgrade in flight across
 	// the version that added the column — whose target callers infer
 	// from the partial vectors' model IDs instead. Not part of the
@@ -212,9 +210,9 @@ func (r UpgradeStateRow) AsProgress() UpgradeProgress {
 	}
 }
 
-// UpgradeStateWriter is the write surface E15 implements. Declared
-// here (not in E15) so the two sides can't drift on method signatures.
-// E14 never calls these methods — they are for E15's lifecycle.
+// UpgradeStateWriter is the write surface used by the upgrade engine.
+// It is declared beside the read schema so the two sides can't drift on
+// method signatures. Availability probes never call these lifecycle methods.
 //
 // SetInProgressFor installs (or rewrites) the singleton row with
 // InProgress=true, the upgrade's target model ID and the supplied
@@ -222,15 +220,15 @@ func (r UpgradeStateRow) AsProgress() UpgradeProgress {
 // upgrade's entry calls it, so the target is recorded in the same
 // transaction that sets in_progress.
 //
-// SetInProgressAt does the same and records the resume key with them
-// (b.7qq): the re-embed loop calls it after each batch's vectors
+// SetInProgressAt does the same and records the resume key with them:
+// the re-embed loop calls it after each batch's vectors
 // commit, and the entry calls it on a resume that has a key, so the
 // key is always saved together with the target it was made toward.
 //
 // SetInProgress installs (or refreshes) the singleton row with
 // InProgress=true and the supplied progress counters, keeping the
 // recorded target and dropping any resume key (counters alone do not
-// say which entries they counted). Total is set once E15 knows the
+// say which entries they counted). Total is set once the upgrade engine knows the
 // corpus size (until then, 0 is legal — the reason formatter tolerates
 // it).
 //

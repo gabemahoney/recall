@@ -1,6 +1,6 @@
 package store
 
-// Scope: b.b1p's worker checkpoint boundary, restored connection state on
+// Scope: worker checkpoint boundary, restored connection state on
 // transaction exits, and observer reentry with a one-connection pool. The
 // controlled VFS blocks real checkpoint sync, without a latency assertion or
 // changes to the shipped SQLite runtime. Topic business operations and their
@@ -52,7 +52,7 @@ func TestTopicWorkerCheckpoint_RestoresConnectionOnEveryExit(t *testing.T) {
 		{"foreground", TopicTxSeeding, 37},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			s := openBootstrapStoreA6(t)
+			s := openBootstrapStore(t)
 			s.DB().SetMaxOpenConns(1)
 			ctx := checkpointContext(t)
 			stderr := checkpointStderr(t)

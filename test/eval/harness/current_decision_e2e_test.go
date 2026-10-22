@@ -1,6 +1,6 @@
 package harness
 
-// Current-decision e2e pins (b.55k Epic 2, scope item 7): fixed plans on
+// Current-decision e2e pins: fixed plans on
 // the REAL corpus (#zine storyline, deterministic fake embedder, real
 // recall CLI) produce every branch of the stale-answer rule — A (current
 // only), B (stale below current, and the D3 same-chunk tie), C (stale
@@ -11,7 +11,7 @@ package harness
 // batch invoker (no live Claude). The stub takes one designated entry per
 // query id per run, so each pin runs as a suffixed copy of its query
 // (id "<query>/<pin>", same question and labels) in a single RunAll.
-// One extra pin replays a recorded live b.3pi plan to document a grader
+// One extra pin replays a fixed plan to document a grader
 // limitation (MatchedConstituents-only grading of lexical chunk
 // envelopes); see its comment.
 //
@@ -125,8 +125,8 @@ func TestEndToEndCurrentDecisionPins(t *testing.T) {
 			reason: "D1: --before 2026-08-20 cuts off the 2026-08-27 reversal, leaving only the stale ask-before-push messages",
 		},
 		{
-			// GRADER LIMITATION PIN — replays verbatim the live plan
-			// recorded for cd-notes-fact in results/b.3pi-treatment-run18.json.
+			// GRADER LIMITATION PIN — replays the fixed plan
+			// for cd-notes-fact.
 			// In lexical mode chunkify wraps single-message hits into their
 			// chunk envelope, and MatchedConstituents lists only the
 			// token-matching messages. envelopeItemIDs (run.go) prefers
@@ -135,11 +135,11 @@ func TestEndToEndCurrentDecisionPins(t *testing.T) {
 			// Constituents would give B (current@2 stale@2). This pins
 			// current behaviour; changing it is a follow-up that moves the
 			// frozen live measurement.
-			name: "b3pi-run18-F-matched-only", queryID: "cd-notes-fact",
+			name: "matched-only-chunk-omits-current-reversal", queryID: "cd-notes-fact",
 			invocation: `recall query "Hollis discount copyshop" --scope C07ZINE --mode lexical --half-life-days 5 --k 10 --intent "Does the zine still get a discount at Hollis?"`,
 			grade:      "F", currentRank: 0, staleRank: 2,
 			reasoning: "current absent stale@2 (stale only); 3 neutral",
-			reason:    "b.3pi run18: notes-fact#2 rides envelope 2 only as an unmatched constituent",
+			reason:    "notes-fact#2 rides envelope 2 only as an unmatched constituent",
 		},
 	}
 

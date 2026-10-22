@@ -1,9 +1,9 @@
 package acceptance
 
-// SR-8 failure-matrix row: upgrade in progress reporting
-// (E14 Task 3, t3.o7w.kh.hh.6w).
+// failure-matrix row: upgrade in progress reporting
 //
-// Contract (from the ticket / D3 canonical schema + D5 precedence):
+//
+// Contract (canonical schema and precedence):
 //
 //   - Both paths NOT_OPERATIONAL with the upgrade reason
 //     (availability.FormatUpgradeReason of the seeded row) on every
@@ -14,12 +14,12 @@ package acceptance
 //   - Re-seeding the durable row mid-test with different counters is
 //     reflected on the next Status poll — no stale caching (per-probe
 //     read, no reader-side memoization).
-//   - No E15 upgrade lifecycle runs; the row is seeded directly via
+//   - No upgrade lifecycle runs; the row is seeded directly via
 //     the canonical schema.
 //
 // # Why subprocess mode
 //
-// D5's aggregator gives upgrade precedence over every other signal,
+// The aggregator gives upgrade precedence over every other signal,
 // so this row exercises the aggregator's TOP branch and the
 // UpgradeStateReader's live durable read on every Status fan-out.
 // Subprocess mode lets us prove all binding surfaces read the same
@@ -50,7 +50,7 @@ const (
 	upgradeSeedTotal2 = 10
 )
 
-// TestStatus_UpgradeInProgress_Row exercises the SR-8 upgrade row:
+// TestStatus_UpgradeInProgress_Row exercises the upgrade row:
 // status + progress on all surfaces, per-mode refusal, and the
 // no-stale-caching property after a mid-test re-seed.
 func TestStatus_UpgradeInProgress_Row(t *testing.T) {
@@ -153,14 +153,14 @@ func TestStatus_UpgradeInProgress_Row(t *testing.T) {
 // prepareUpgradeSeededHarness builds the shared testkit state dir,
 // starts the resident subprocess through the normal (match-model)
 // routing so the MCP surface comes up, then seeds the canonical
-// upgrade_state row directly via WAL. This exercises the SR-8
+// upgrade_state row directly via WAL. This exercises the
 // aggregator's upgrade precedence branch against the SAME durable
-// row shape the E15 engine writes at runtime — but without invoking
-// the engine (which, with E15 Epic Task 2 wired, would flip the
+// row shape the engine writes at runtime — but without invoking
+// the engine (which, when run, would flip the
 // active model and delete the seed row as part of its own
 // lifecycle).
 //
-// # Why not "seed BEFORE start" (E15 t3.o7w.zn.r4, b.8cm)
+// # Why not "seed BEFORE start"
 //
 // The pre-engine test seeded the row before StartServe so the very
 // first status poll observed it. With startup routing wired, a row in

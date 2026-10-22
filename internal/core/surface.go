@@ -1,10 +1,10 @@
 package core
 
-// Surface attribution seam (SR-3.1, SR-6).
+// Surface attribution seam.
 //
 // The surface label names WHICH logical binding a query arrived through —
 // cli or mcp (plus the retained historical rest value) — so the
-// query-log capture stage (SR-3, Task 2) can
+// query-log capture stage can
 // record it alongside the request id. It is a core LOGGING concern: it
 // travels INTO core.QueryPage as a QueryOption and is read only by the
 // capture write. It is never serialized on the wire, never part of a
@@ -29,9 +29,9 @@ const (
 	// path (cmd/recall/query.go → QueryPageStateDir).
 	SurfaceCLI Surface = "cli"
 	// SurfaceREST labels queries that entered through the REST surface, which
-	// has since been removed (idea b.256). The constant is retained
+	// has since been removed. The constant is retained
 	// deliberately for compatibility with historical query_log rows recorded
-	// while REST existed (retention decided by epic t1.kjb.96's sweep, SR-8);
+	// while REST existed;
 	// no live binding stamps it.
 	SurfaceREST Surface = "rest"
 	// SurfaceMCP labels queries entering through the MCP surface over
@@ -42,8 +42,8 @@ const (
 
 // resolveSurface folds a QueryPage opts slice down to the effective
 // surface label, applying the SurfaceDirect default when no caller passed
-// WithSurface. This is the SINGLE resolution seam SR-3.1 mandates:
-// QueryPage calls it once per invocation so Task 2's query-log capture
+// WithSurface. This is the SINGLE resolution seam:
+// QueryPage calls it once per invocation so query-log capture
 // write reads exactly one resolved value regardless of how many (or few)
 // options a binding threaded. The last WithSurface wins if a caller passes
 // more than one, matching the standard functional-option override rule.

@@ -1,7 +1,7 @@
 package core
 
-// The Topic caller classification and admin targeting (SR-1.1 to SR-1.4,
-// SR-5.1, SR-7.2). Design: docs/architecture/topics.md §1 and §2.
+// The Topic caller classification and admin targeting. Design:
+// docs/architecture/topics.md §1 and §2.
 //
 // One classification decides every Topic call on both surfaces. It
 // reuses, unchanged, the personas admin compare (Deployment.isAdmin,
@@ -31,7 +31,7 @@ package core
 // admin or owner. Under a config error no record is read: only the admin
 // compare runs.
 //
-// # The departure from personas (Resolution 1)
+// # The departure from personas
 //
 // With visibility.yaml missing, the message gate refuses every non-admin
 // at its step 3 (audience.go) and status reports the caller as
@@ -45,13 +45,13 @@ package core
 // bytewise the declared value. Classification runs on every call against
 // the database as it is then; nothing is cached between calls.
 //
-// # Admin targeting (SR-1.4, SR-5.1)
+// # Admin targeting
 //
 // Admin owns no Topics: every admin call acts on exactly one owner, named
 // by the admin-only `owner` parameter. A parameter is supplied whenever it
 // is present, the empty string included. Targeting is two steps, because
 // its checks fall in two tiers and tier-5 checks run in each operation's
-// documented parameter order (SR-7.2).
+// documented parameter order.
 //
 // The first, TopicCaller.Target, is tiers 3 and 4 only. Each operation
 // runs it right after classification, before any tier-5 check. It
@@ -69,7 +69,7 @@ package core
 // values, owner, intent, so an admin add with an invalid key and a
 // malformed owner gets the key error. When the operation takes a cursor,
 // cursor exclusivity is its first tier-5 check and the owner check comes
-// after it (SR-9.4). CheckOwner returns the TopicTarget:
+// after it. CheckOwner returns the TopicTarget:
 //
 //   - a non-admin's own identity;
 //   - for admin with an `owner` ident.ParsePosterID rejects, the empty
@@ -244,7 +244,7 @@ type TopicTargeting struct {
 
 	// OwnerSupplied reports whether `owner` was supplied: a property
 	// present in the MCP arguments, a --owner flag given on the CLI, the
-	// empty string included (SR-5.1).
+	// empty string included.
 	OwnerSupplied bool
 }
 

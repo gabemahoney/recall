@@ -1,6 +1,6 @@
 package testkit
 
-// The caller roster (SR-11.2, SR-11.3, SR-12.2, SR-12.3): the caller
+// The caller roster: the caller
 // states of the visibility tests over the JSONL main fixture, each with
 // the visibility.yaml it runs under and what it must get in an enforced
 // connector deployment whose visibility.yaml is present: a fixed
@@ -10,7 +10,7 @@ package testkit
 // member sets of JSONLExpectedConversations, the entry's grants and
 // denies, and whether it reads after its snapshots went stale. Nothing
 // is read from recall, so a test that compares recall's answer with an
-// entry compares it with the rule (SR-12.2, SR-12.3), not with itself:
+// entry compares it with the rule, not with itself:
 //
 //	visible = (fresh ? member conversations : none) ∪ grants − denies
 //
@@ -28,7 +28,7 @@ package testkit
 //     table and the end-to-end matrix both cross every read path with
 //     it;
 //   - CallerRosterNotRecognized: every other way a declaration is not
-//     an accepted caller (SR-11.2), each refused with
+//     an accepted caller, each refused with
 //     core.RefusalCallerNotRecognized, for a matrix that pins the fixed
 //     text per cause. The precedence table in internal/core owns the
 //     resolution sub-causes at the unit level.
@@ -38,16 +38,15 @@ package testkit
 // clock (core.Deployment.Clock in process; the matrix harness its own
 // way), never real time.
 //
-// Each entry also carries its Topic expectation (Topics SRD SR-1.1,
-// SR-17.3): TopicExpectation names, for every Topic deployment state
+// Each entry also carries its Topic expectation for Topic calls: TopicExpectation names, for every Topic deployment state
 // (TopicDeploymentStates), whether the entry is admin, the owner it
 // acts as, or the one caller-identity refusal; TopicVisibility is the
 // visibility.yaml it runs under in that state. Refusal above stays the
 // message gate's text and says nothing about Topics.
 //
 // The roster's distinctive literal (the unknown poster's native ID) is
-// registered in the SR-10.1 deny-set (AllCallerRosterLiterals, see
-// lint_test.go). Every ID is a host-neutral placeholder (REQ-0).
+// registered in the deny-set (AllCallerRosterLiterals, see
+// lint_test.go). Every ID is a host-neutral placeholder.
 
 import (
 	"slices"
@@ -88,7 +87,7 @@ const (
 const CallerCorpusSourceChannelOneRef = SourceSlackfake + ident.Separator + JSONLChannelOne
 
 // AllCallerRosterLiterals enumerates the roster's distinctive literals
-// for the SR-10.1 deny-set.
+// for the deny-set.
 var AllCallerRosterLiterals = []string{CallerUnknownPosterNative}
 
 // RosterStaleAfter is how long after the last successful membership
@@ -348,15 +347,15 @@ var CallerRosterNotRecognized = []CallerRosterEntry{
 }
 
 // ---------------------------------------------------------------------
-// The Topic expectation (Topics SRD SR-1.1, SR-1.2, SR-17.3)
+// The Topic expectation
 // ---------------------------------------------------------------------
 
 // TopicDeploymentState is one deployment state of the Topic caller
-// classification's table (Topics SRD SR-1.1). The zero value is no
+// classification's table. The zero value is no
 // state.
 type TopicDeploymentState int
 
-// The Topic deployment states, in the SR-1.1 table's order.
+// The Topic deployment states, in the table's order.
 const (
 	// TopicStateOpen: open mode (no connector instance configured).
 	TopicStateOpen TopicDeploymentState = iota + 1
@@ -377,7 +376,7 @@ const (
 	TopicStateUnresolved
 )
 
-// TopicDeploymentStates lists every TopicDeploymentState, in the SR-1.1
+// TopicDeploymentStates lists every TopicDeploymentState, in the
 // table's order.
 var TopicDeploymentStates = []TopicDeploymentState{
 	TopicStateOpen,

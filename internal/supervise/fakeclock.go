@@ -7,7 +7,7 @@ import (
 	"time"
 )
 
-// FakeClock is a Clock that moves only when a test tells it to (SR-18.4).
+// FakeClock is a Clock that moves only when a test tells it to.
 // It is the one controllable clock for supervisor timing tests: heartbeat
 // cadence, backoff delays and the restarts-in-the-last-hour window are
 // asserted by advancing it, never by real waits. It lives in the package

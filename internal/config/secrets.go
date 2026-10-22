@@ -1,6 +1,6 @@
 package config
 
-// The secrets file and the admin secret (SR-15.1, SR-11.2, SR-15.2).
+// The secrets file and the admin secret.
 //
 // # Location
 //
@@ -76,11 +76,11 @@ package config
 //
 // AdminSecretKey names the admin secret. LoadAdminSecret resolves the
 // path, loads the file and classifies the outcome as exactly one
-// AdminSecretState (SR-15.1):
+// AdminSecretState:
 //
 //   - absent: no file, no admin key in it, or an empty value;
 //   - rejected: the file failed a load check or the parse;
-//   - insecure: the value fails the strength rule (SR-11.2): fewer than
+//   - insecure: the value fails the strength rule: fewer than
 //     AdminSecretMinLength characters, a character outside the URL-safe
 //     base64 alphabet (A-Z, a-z, 0-9, '-', '_'), or a value that parses
 //     as a poster ID (ident.ParsePosterID);
@@ -515,8 +515,8 @@ func validSecretValue(value string) bool {
 	return true
 }
 
-// AdminSecretState is the admin secret's state as status reports it
-// (SR-15.1): exactly one of the four constants below.
+// AdminSecretState is the admin secret's state as status reports it:
+// exactly one of the four constants below.
 type AdminSecretState string
 
 // Admin secret states.
@@ -609,7 +609,7 @@ func (f *SecretsFile) AdminSecret() AdminSecret {
 	return ClassifyAdminSecret(s.value())
 }
 
-// adminSecretStrong is the strength rule (SR-11.2): at least
+// adminSecretStrong is the strength rule: at least
 // AdminSecretMinLength characters, every one from the URL-safe base64
 // alphabet, and not a well-formed poster ID.
 func adminSecretStrong(value string) bool {

@@ -1,10 +1,10 @@
 package testkit
 
-// E15 upgrade-test harness helpers (t3.o7w.zn.3b.f1).
+// upgrade-test harness helpers.
 //
 // # Purpose
 //
-// The E15 acceptance tests (config refusal, never-wedge, startup
+// The acceptance tests (config refusal, never-wedge, startup
 // routing, and — when the upgrade engine lands in a later task —
 // end-to-end upgrade progression) need reproducible ways to shape the
 // state directory BEFORE starting the resident process, and to inspect
@@ -67,7 +67,7 @@ import (
 // naming defaultFakeModelID UNLESS the file already exists. Called
 // from testkit.Load so every test that hands its state dir to a
 // resident-process harness (StartServe / test-local startServe)
-// already satisfies the E15 loader's fault-i gate. Callers that
+// already satisfies the loader's fault-i gate. Callers that
 // intentionally exercise a config fault call WithMissingConfig /
 // WithUnparsableConfig / WithConfigModel AFTER Load — each overwrites
 // (or removes) the default landing here.
@@ -90,7 +90,7 @@ func ensureDefaultFakeModelConfig(tb testing.TB, stateDir string) {
 // model_config.yaml under stateDir naming the fake tier's model ID
 // UNLESS the file already exists. Called from StartServe so
 // pre-existing acceptance tests (which never touched the file) still
-// pass the E15 loader's fault-i / fault-iii gates. Tests that
+// pass the loader's fault-i / fault-iii gates. Tests that
 // intentionally break the config write their fault BEFORE calling
 // StartServe — WithMissingConfig / WithUnparsableConfig /
 // WithConfigModel each land the file in a shape the loader observes
@@ -112,7 +112,7 @@ func ensureFakeModelConfigForStartServe(tb testing.TB, stateDir string, env []st
 	if modelID == "" {
 		// Fall back to the fake's default identity. Import
 		// internal/embed/fake here would cycle; instead we stringify
-		// the constant known to be stable by the SR-1.4 unit-tier
+		// the constant known to be stable by the unit-tier
 		// convention.
 		modelID = defaultFakeModelID
 	}
@@ -192,7 +192,7 @@ func WithUnparsableConfig(tb testing.TB, stateDir string) {
 }
 
 // unparsableConfigBody is the fixed body WithUnparsableConfig writes.
-// Exported constant would leak into the SR-10.1 deny-set semantics
+// Exported constant would leak into the deny-set semantics
 // only if it collided with corpus content; the fragment is
 // deliberately non-narrative so no lint hit is possible.
 const unparsableConfigBody = "::: not yaml :::\n"
@@ -300,7 +300,7 @@ func Kill(tb testing.TB, h *ServeHarness) {
 // "give me the current status, do not care about cross-surface
 // equivalence" without repeating the ctx / harness plumbing — the
 // existing Status() helper both fans out AND asserts equivalence,
-// which is more than the E15 upgrade tests want (mismatch startup
+// which is more than the upgrade tests want (mismatch startup
 // routing wants ONE poll to prove the reason is present; a full
 // cross-surface pass with equivalence would still work but be an
 // unnecessarily broad assertion).
@@ -411,12 +411,12 @@ const embeddingsTableName = "embeddings"
 // tests can assert "no upgrade recorded" without knowing whether the
 // migration has installed the table yet.
 //
-// TargetModelID is the row's recorded target (b.uei); it is empty for
-// a row that records none (target_model NULL) and for a pre-b.uei table
+// TargetModelID is the row's recorded target; it is empty for
+// a row that records none (target_model NULL) and for a legacy table
 // without the column, which is read without migrating it.
 //
 // Uses only the exported UpgradeStateTableName / UpgradeStateCol*
-// constants — the same source of truth E15's writer will use. A
+// constants — the same source of truth writer will use. A
 // rename in availability lands in one commit and this helper follows.
 func ReadUpgradeStateRow(tb testing.TB, db *sql.DB) availability.UpgradeStateRow {
 	tb.Helper()
@@ -502,7 +502,7 @@ func contains(hay, needle string) bool {
 // Standalone CLI helper
 //
 // A test-side helper for the acceptance case "concurrent standalone CLI
-// refuses during the upgrade window" (E15 t1.o7w.zn DONE clause). The
+// refuses during the upgrade window" (DONE clause). The
 // helper builds the recall binary via the same one-shot builder the
 // harness uses, then execs it against the given stateDir with the
 // supplied args. The subprocess opens the SAME SQLite file the resident
@@ -510,7 +510,7 @@ func contains(hay, needle string) bool {
 //
 // Return: exit code, combined stdout+stderr, and any exec error. Kept
 // as (int, []byte, error) rather than a wrapped struct so the caller
-// can assert exactly what E15's SR-4.2 clause requires: non-zero exit,
+// can assert exactly what clause requires: non-zero exit,
 // message contains the upgrade reason.
 // -----------------------------------------------------------------------
 

@@ -1,6 +1,6 @@
 package namematch
 
-// The SR-8.6 scoring table and the per-name scorer.
+// The scoring table and the per-name scorer.
 
 import (
 	"math"
@@ -9,7 +9,7 @@ import (
 	"strings"
 )
 
-// The SR-8.6 default scoring table and threshold. These are the only
+// The default scoring table and threshold. These are the only
 // tunable values; see the tuning rule in the package doc. Every value is
 // in hundredths: scoring uses them as exact integers (PrefixBase*100 ==
 // 90 and so on, checked at compile time below), so scores are exact
@@ -74,7 +74,7 @@ const (
 	KindExact
 )
 
-// String is the SR-8.6 match_kind name ("" for KindNone).
+// String is the match_kind name ("" for KindNone).
 func (k Kind) String() string {
 	switch k {
 	case KindNgram:
@@ -200,7 +200,8 @@ func (a score) div(k int64) score {
 // cmp compares a and b exactly: -1, 0 or +1.
 func (a score) cmp(b score) int {
 	if a.r == nil && b.r == nil {
-		// a.num·b.den against b.num·a.den in 128 bits: never overflows.
+		// Cross-multiply numerators and opposite denominators in 128 bits:
+		// neither product overflows.
 		h1, l1 := bits.Mul64(uint64(a.num), uint64(b.den))
 		h2, l2 := bits.Mul64(uint64(b.num), uint64(a.den))
 		if h1 != h2 {
@@ -357,7 +358,7 @@ func (t *target) trigrams() []trigram {
 	return t.tri
 }
 
-// scoreOne scores one probe against one name by the SR-8.6 table and
+// scoreOne scores one probe against one name by the table and
 // returns the highest-scoring kind, or zero and KindNone. Kinds are tried
 // from highest to lowest and the first that matches decides: the bands
 // do not overlap, so no lower kind could score higher.

@@ -1,7 +1,7 @@
 package core_test
 
 // Scope: upgrade-count redaction in query and annotate refusal texts
-// (SR-14.2; audience.go withholdsUpgradeCounts, access.go
+// (audience.go withholdsUpgradeCounts, access.go
 // withoutAccessGate, withoutWriteGate and combineGates) at the unit level.
 // During an upgrade window the availability and ingest gates refuse with
 // availability.FormatUpgradeReason's counted text; only an admin or
@@ -17,7 +17,7 @@ package core_test
 //     The StateDir entry points hand the audience on through two seams
 //     (QueryPageStateDir to QueryPage to Query), so each seam is pinned.
 //     A non-upgrade reason stays verbatim for a withholding audience.
-//     Annotate is admin only (b.hat): every withholding audience is a
+//     Annotate is admin only: every withholding audience is a
 //     non-admin in a connector deployment, so its annotate gets the
 //     admin-only refusal ahead of the ingest gate and never reaches a
 //     reason at all; admin and open mode get the counted reason.
@@ -221,7 +221,7 @@ func TestUpgradeRefusalRedaction_PerAudience(t *testing.T) {
 	bot := core.DeclareCaller(statusBotSS.Poster)
 
 	// adminOnly: the audience is a non-admin in a connector deployment,
-	// so its annotate gets the admin-only refusal (b.hat).
+	// so its annotate gets the admin-only refusal.
 	audiences := []struct {
 		name      string
 		d         core.Deployment
@@ -291,8 +291,7 @@ func TestUpgradeRefusalRedaction_CombinedGates(t *testing.T) {
 	enforced, disabledWeak, open := st[stEnforcedSS].d, st[stDisabledSS].insecure, st[stOpenSS].d
 
 	// Every withholding case declares a non-admin to one of its two
-	// connector deployments, so its annotate gets the admin-only refusal
-	// (b.hat).
+	// connector deployments, so its annotate gets the admin-only refusal.
 	cases := []struct {
 		name          string
 		gated, option core.Deployment

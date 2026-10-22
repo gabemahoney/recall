@@ -1,12 +1,12 @@
 package core
 
-// Presence-derived deletes (SR-5.4, SR-2.2, SR-4.4). A connector that
+// Presence-derived deletes. A connector that
 // has completely re-read a range of one conversation reports the
 // messages present in it (ingest.PresenceReport); core deletes every
 // stored item of the instance and conversation inside that range that
 // the report does not name. The decision is generic: core knows only
 // the range, the conversation, the thread key each item was stored
-// with (SR-4.5) and the instance's external-ID composition
+// with and the instance's external-ID composition
 // (WithExternalIDs); it has no source-specific code, and the connector
 // never sees the store.
 //
@@ -33,7 +33,7 @@ package core
 //
 // # Gate
 //
-// A presence report is a message emission (SR-4.4): ApplyPresence
+// A presence report is a message emission: ApplyPresence
 // checks the ingest gate before it reads anything, and again before
 // each delete. A refused report deletes nothing (a report refused
 // part-way keeps the deletes already recorded, each complete; the

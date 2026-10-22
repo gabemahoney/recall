@@ -1,6 +1,6 @@
 package supervise
 
-// Size-capped, rotated logs within one total budget (SR-16.2).
+// Size-capped, rotated logs within one total budget.
 //
 // # Budget
 //

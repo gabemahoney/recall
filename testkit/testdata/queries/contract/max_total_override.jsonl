@@ -1,4 +1,4 @@
-# SR-5.4 per-request max_total override contract (t3.o7w.yr.sc.bw).
+# per-request max_total override contract.
 #
 # Sets max_total=37 (MaxTotalOverride) on-disk. The runner threads it
 # through core.PageRequest.MaxTotal on every page in the walk; the

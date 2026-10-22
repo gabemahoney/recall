@@ -1,8 +1,7 @@
 package acceptance
 
-// The Topic read pagination contract over the real binaries (Topics SRD
-// SR-9.1, SR-9.4, SR-9.5, SR-14.2; PC-1, PC-2, PC-3, PC-6, PC-8, PC-9 and
-// AD-4's owners chain): `recall topic get`, `list` and `owners` as one-shot
+// The Topic read pagination contract over the real binaries (including owner
+// chains): `recall topic get`, `list` and `owners` as one-shot
 // CLI children and recall_topic_get, recall_topic_list and recall_topic_owners
 // over a real `recall serve`, every page compared across the surfaces with
 // testkit.CheckTopicEquivalence and then with the items worked out from the
@@ -10,29 +9,28 @@ package acceptance
 // starts (MatrixDeployment.SeedTopics) from testkit's read fixture, whose
 // sizes derive from DefaultK and MaxK.
 //
-//   - TestTopicPagination_DefaultChains (PC-1, PC-2): the default page holds
+//   - TestTopicPagination_DefaultChains: the default page holds
 //     DefaultK items, the whole chain of each read delivers the population
 //     once, in order, with has_more and a cursor on every page but the last,
 //     and a max_total at the largest signed 64-bit value changes nothing.
-//   - TestTopicPagination_LargestPage (PC-1): k at MaxK returns that many
+//   - TestTopicPagination_LargestPage: k at MaxK returns that many
 //     items and a cursor to the rest; one above is refused identically on
 //     both surfaces.
-//   - TestTopicPagination_BudgetEndsTheChain (PC-3): --k, --max-total and
+//   - TestTopicPagination_BudgetEndsTheChain: --k, --max-total and
 //     --cursor give the pages MCP's k, max_total and cursor give, and a
 //     smaller budget ends on more_beyond_budget with no cursor.
-//   - TestTopicPagination_AddedWhileChaining (PC-6): values added to a Topic,
+//   - TestTopicPagination_AddedWhileChaining: values added to a Topic,
 //     and Topics added, between pages of a chain: everything present
 //     throughout is delivered exactly once, in order, and nothing is
 //     delivered twice.
-//   - TestTopicPagination_DeletedAndRemovedWhileChaining (PC-5, PC-6; Epic
-//     6c): the removals of the above, with the cursors crossing surfaces on
+//   - TestTopicPagination_DeletedAndRemovedWhileChaining: the removals of the above, with the cursors crossing surfaces on
 //     every page. A get chain whose Topic is deleted reports not found on its
 //     next page; values removed between pages are not delivered after, while
 //     the values present throughout are delivered once each, in order, and a
 //     value removed and added again may come again; a list chain keeps its
 //     place across a Topic deleted and created again under the same folded
 //     display key and never repeats it.
-//   - TestTopicPagination_CursorBinding (PC-8, PC-9): a cursor serves only
+//   - TestTopicPagination_CursorBinding: a cursor serves only
 //     the caller that got it, and an empty cursor is invalid.
 //
 // Not here: single-page shapes and the budget arithmetic (internal/core),
@@ -643,19 +641,19 @@ func TestTopicPagination_DeletedAndRemovedWhileChaining(t *testing.T) {
 	}
 }
 
-// Search chains (Topics SRD SR-9.1 to SR-9.5; PC-1, PC-2, PC-3 and the
-// exactly-once and follows-its-Topic rules for recall topic search /
-// recall_topic_search), over a population of testkit's over-budget seed: the
+// Search chains (the exactly-once and follows-its-Topic rules for recall
+// topic search / recall_topic_search), over a population of testkit's
+// over-budget seed: the
 // bot's two Topics each hold testkit.TopicSearchOverBudgetCount values that
 // match one word and tie on score, so every chain's order and content is
 // known from one single-page reference read of the whole result.
 //
-//   - TestTopicPagination_SearchPageSizes (PC-1): the first page holds
+//   - TestTopicPagination_SearchPageSizes: the first page holds
 //     DefaultK rows; k at MaxK is accepted and one above is refused.
-//   - TestTopicPagination_SearchDefaultBudget (PC-2): a default chain, across
+//   - TestTopicPagination_SearchDefaultBudget: a default chain, across
 //     Topics and within one, stops at DefaultMaxTotal rows with
 //     more_beyond_budget and no cursor; the CLI table says the budget ended it.
-//   - TestTopicPagination_SearchBudgetEndsTheChain (PC-3): --k and --max-total
+//   - TestTopicPagination_SearchBudgetEndsTheChain: --k and --max-total
 //     give the pages MCP's k and max_total give, no cursor on the final page.
 //   - TestTopicPagination_SearchAlternatingSurfaces: a chain over unchanged
 //     data, one page per surface in turn, delivers each match once in order.
@@ -927,17 +925,17 @@ func TestTopicPagination_SearchCursorExclusivity(t *testing.T) {
 	})
 }
 
-// Alias changes between pages (PC-5, PC-6; Epic 10, Task t2.f43.fz.mb), with
+// Alias changes between pages, with
 // the cursors crossing surfaces on every page and the writes running on the
 // surface the next page is read on:
 //
 //   - TestTopicPagination_AliasChangesWhileChaining: a get chain started
 //     through an alias continues on its Topic after that alias is removed
-//     mid-chain, and after the alias is then added to another Topic (PC-5);
+//     mid-chain, and after the alias is then added to another Topic;
 //     aliases added to and removed from a Topic mid-chain never make a get
 //     chain skip or repeat a value, or a list chain a Topic present for the
-//     whole chain (PC-6).
-//   - TestTopicPagination_ListChainWhoseTopicChangesDisplayKey (PC-6): the
+//     whole chain.
+//   - TestTopicPagination_ListChainWhoseTopicChangesDisplayKey: the
 //     Topics whose display key is stable are each delivered once, in order,
 //     and the one whose display key changes is asserted only as "may be
 //     skipped or repeated".

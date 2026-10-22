@@ -1,6 +1,6 @@
 package testkit
 
-// Run-time Slack token values (SR-18.2, SR-5.1). Every token-shaped
+// Run-time Slack token values. Every token-shaped
 // value a test uses comes from here: generated at run time with
 // crypto/rand, held in a TestSecret (so every rendering is
 // TestSecretMarker), written only through WriteSecretsFile's Tokens or
@@ -39,7 +39,7 @@ const (
 )
 
 // LegacySlackEnvVars are the names of the environment variables the
-// removed legacy Slack path read (b.u26): the Socket Mode tail's
+// removed legacy Slack path read: the Socket Mode tail's
 // app-level and bot tokens, the slackdump backfill's token and binary,
 // and the channel disallow list. Nothing in recall reads them any more;
 // tests set them to prove that nothing does. Callers must not modify the

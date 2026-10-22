@@ -1,6 +1,6 @@
 package testkit
 
-// SR-8 status-serialization shape surface (t2.o7w.kh.33). The binding
+// status-serialization shape surface. The binding
 // surfaces — CLI `recall status` and MCP recall_status — both
 // serialize one shared availability.Status struct; its JSON shape IS
 // the cross-surface contract. Every field name, every enum value, and
@@ -9,7 +9,7 @@ package testkit
 // line of the deny-set rather than silently drifting across surfaces.
 //
 // Nothing outside testkit should type these JSON key strings as
-// literals — SR-10.1's "no literals outside testkit" convention
+// literals — the "no literals outside testkit" convention
 // extends to this cross-surface wire contract by policy.
 
 import (
@@ -43,7 +43,7 @@ const (
 	StatusFieldTotal      = "total"
 )
 
-// PathState wire values. The two literal strings SR-8 emits for the
+// PathState wire values. The two literal strings the aggregator emits for the
 // binary path state — any drift here is a wire-format break.
 const (
 	StatusStateOperational    = "operational"
@@ -91,7 +91,7 @@ var UpgradeProgressKeys = []string{
 	StatusFieldTotal,
 }
 
-// Supervisor block (SR-16.4, SR-18.3). The `supervisor` top-level field
+// Supervisor block. The `supervisor` top-level field
 // is present only when a supervisor has written state to the state
 // directory; its spellings match the json tags on
 // internal/availability.SupervisorStatus, SupervisorChild,
@@ -149,10 +149,9 @@ const (
 	SupervisorBackoffFieldNextAttempt = "next_attempt"
 )
 
-// Deployment fields (SR-14.2, SR-3.4, SR-13.1). The `mode` and
+// Deployment fields. The `mode` and
 // `config_problem` top-level fields are present only in a connector
-// deployment or under a recall config problem, never in open mode
-// (SR-14.1); `mode_warnings` only in disabled mode. Their spellings
+// deployment or under a recall config problem, never in open mode; `mode_warnings` only in disabled mode. Their spellings
 // match the json tags on internal/availability.Status and ConfigProblem.
 // Tests outside testkit name these keys and values only through these
 // constants.
@@ -298,7 +297,7 @@ const (
 	StatusTableConfigProblemPrefix = "config problem: "
 )
 
-// Admin-secret block (SR-15.1, SR-14.2). The `admin_secret` top-level
+// Admin-secret block. The `admin_secret` top-level
 // field is present in every connector deployment and under every config
 // problem (right after config_problem), and never in open mode. It is
 // an object holding the admin secret's state alone (never the value,
@@ -325,7 +324,7 @@ const (
 	StatusAdminSecretRejected = "rejected"
 
 	// StatusAdminSecretInsecure: the admin secret fails the strength
-	// rule (SR-11.2).
+	// rule.
 	StatusAdminSecretInsecure = "insecure"
 
 	// StatusAdminSecretPresent: the admin secret passes the strength
@@ -419,7 +418,7 @@ var StatusTopLevelKeysVisibilityConfigMissingAdminSecret = StatusTopLevelKeysCon
 // prints none.
 const StatusTableAdminSecretPrefix = "admin secret: "
 
-// Connector health block (SR-14.3). The `connectors` top-level field is
+// Connector health block. The `connectors` top-level field is
 // present only in a connector deployment with at least one enabled
 // instance: one entry per enabled instance, sorted by name. It is absent
 // in open mode and under a config problem (the enabled set is unknown).
@@ -434,28 +433,27 @@ const (
 	ConnectorFieldLastSuccessfulCycleAt = "last_successful_cycle_at"
 
 	// ConnectorFieldRateLimited is present (true) only while the
-	// instance is being rate limited, whatever its state (SR-4.3).
+	// instance is being rate limited, whatever its state.
 	ConnectorFieldRateLimited = "rate_limited"
 	// ConnectorFieldThreadHorizon and ConnectorFieldThreadRereadWindow
 	// are the configured thread-reply horizon and re-read window D of
 	// an instance whose kind tracks threads (a Slack instance), shown to
-	// every caller; absent for a JSONL instance (SR-14.3).
+	// every caller; absent for a JSONL instance.
 	ConnectorFieldThreadHorizon      = "thread_horizon"
 	ConnectorFieldThreadRereadWindow = "thread_reread_window"
 	// ConnectorFieldRescanWindow and ConnectorFieldRescanPeriod are the
 	// configured trailing-rescan window and period of an instance whose
 	// kind runs a trailing rescan (a Slack instance), shown to every
 	// caller as Go duration strings (for example "168h0m0s"); absent for
-	// a JSONL instance (SR-14.3, SR-5.4).
+	// a JSONL instance.
 	ConnectorFieldRescanWindow = "rescan_window"
 	ConnectorFieldRescanPeriod = "rescan_period"
 	// ConnectorFieldRequestCounts is the admin-only per-method request
-	// block (SR-5.2, SR-14.2): one entry per method with a request in
+	// block: one entry per method with a request in
 	// the last 60 minutes, keys RequestCountKeys. Absent for every other
 	// audience and when the instance sent nothing in the window.
 	ConnectorFieldRequestCounts = "request_counts"
-	// ConnectorFieldDMListWarning is the DM-list warning (SR-5.3,
-	// SR-14.2): present, for every caller, only when an operator's DM
+	// ConnectorFieldDMListWarning is the DM-list warning: present, for every caller, only when an operator's DM
 	// list leaves out at least one bot whose DM would otherwise be
 	// included; keys DMListWarningKeys, or DMListWarningKeysAdmin for
 	// admin.
@@ -571,7 +569,7 @@ var ConnectorKeysRescan = []string{
 // window and period.
 var ConnectorKeysSlackSettings = StatusKeysWith(ConnectorKeysThreadWindows, ConnectorKeysRescan...)
 
-// Slack instance entry key sets (SR-14.2, SR-14.3), composed from the
+// Slack instance entry key sets, composed from the
 // per-instance sets above. Every caller's set carries the thread
 // windows and the rescan window and period (ConnectorKeysSlackSettings);
 // the Admin variants add the admin-only request block, which every
@@ -593,7 +591,7 @@ var (
 	ConnectorKeysSlackDMListWarningAdmin = StatusKeysWith(ConnectorKeysSlackDMListWarning, ConnectorFieldRequestCounts)
 )
 
-// Connector ingest-path reasons (SR-14.3), matching
+// Connector ingest-path reasons, matching
 // internal/availability's FormatConnectorAuthReason and
 // FormatConnectorStaleReason. Use the functions below to build one.
 const (
@@ -972,11 +970,10 @@ func SupervisorTableDegradedDetail(missing ...string) string {
 // SupervisorTableColumns is the child table header, in column order.
 var SupervisorTableColumns = []string{"CHILD", "STATE", "RESTARTS_LAST_HOUR", "LAST_EXIT", "DETAIL"}
 
-// Caller-scoped blocks (SR-14.2, SR-18.3). In a connector deployment and
+// Caller-scoped blocks. In a connector deployment and
 // under a config problem every status carries the `caller` block, and an
 // accepted caller, admin and every disabled-mode non-admin caller also
-// carry the `conversations` rows they may see; open mode carries neither
-// (SR-14.1). The spellings match the json tags on
+// carry the `conversations` rows they may see; open mode carries neither. The spellings match the json tags on
 // internal/availability.CallerStatus, CallerPoster, ConversationStatus
 // and ConversationSnapshot. Tests outside testkit name these keys, the
 // caller states, the backfill states and the snapshot results only
@@ -1123,10 +1120,10 @@ var UpgradeProgressKeysRedacted = []string{
 	StatusFieldInProgress,
 }
 
-// Per-tier top-level key sets (SR-14.2), each for a deployment with no
+// Per-tier top-level key sets, each for a deployment with no
 // enabled instance, no upgrade and no supervisor state; compose the
 // rest with StatusKeysWith (StatusFieldConnectors, StatusFieldUpgrade,
-// StatusFieldSupervisor). Each is an earlier Epic's set plus the
+// StatusFieldSupervisor). Each extends the previous field set with the
 // caller-scoped blocks.
 var (
 	// StatusTopLevelKeysEveryCaller is what every caller of an enforced
@@ -1183,7 +1180,7 @@ var (
 	StatusTopLevelKeysOpenMode = StatusTopLevelKeysNoUpgrade
 )
 
-// Served-modes element (SR-14.4, SR-14.2). The `query_modes_served`
+// Served-modes element. The `query_modes_served`
 // top-level field lists the retrieval modes a degraded query path still
 // serves, as mode wire strings in the order browse, lexical, semantic,
 // hybrid. It is present, for every caller identically, only in a
@@ -1292,7 +1289,7 @@ var ConversationTableColumns = []string{
 	"LAST_SNAPSHOT", "SNAPSHOT_AGE", "BACKFILL", "LAST_SYNC", "ERROR", "FETCHED", "STORED",
 }
 
-// The Topic block (SR-12, SR-17.3). The `topics` top-level field is set
+// The Topic block. The `topics` top-level field is set
 // by core's status scoping from the Topic caller classification, not from
 // the personas caller block: an accepted Topic owner (a personas-accepted
 // caller in a connector deployment, disabled mode and a missing
@@ -1332,7 +1329,7 @@ const (
 	StatusTableTopicsPrefix = "topics: "
 )
 
-// TopicsStatusKeysOwner is an owner's Topic block, in SR-12's order. The
+// TopicsStatusKeysOwner is an owner's Topic block, in the order. The
 // five figures are always present, zeros included.
 var TopicsStatusKeysOwner = []string{
 	TopicsFieldTopicsUsed,
@@ -1342,8 +1339,8 @@ var TopicsStatusKeysOwner = []string{
 	TopicsFieldAwaitingReembed,
 }
 
-// TopicsStatusKeysAdmin is admin's Topic block, in SR-12's order. It has
-// no `reembed_phase` key (Epic 16 adds it) and never carries an owner key.
+// TopicsStatusKeysAdmin is admin's Topic block, in the order. It has
+// no `reembed_phase` key and never carries an owner key.
 var TopicsStatusKeysAdmin = []string{
 	TopicsFieldPending,
 	TopicsFieldFailed,
@@ -1389,8 +1386,7 @@ var (
 	// StatusTopLevelKeysConfigProblemAdminTopics is admin's set under a
 	// config error with at least one included conversation, and the
 	// NoRows form with none. Admin under a config error carries the block
-	// because SR-1.1's config-error row admits admin, a small extension
-	// of SR-17.3's tier list. No other caller carries it under a config
+	// because the config-error row admits admin, a small extension of the tier list. No other caller carries it under a config
 	// error (StatusTopLevelKeysConfigProblemCaller).
 	StatusTopLevelKeysConfigProblemAdminTopics       = StatusKeysWith(StatusTopLevelKeysConfigProblemCaller, StatusFieldConversations, StatusFieldTopics)
 	StatusTopLevelKeysConfigProblemAdminTopicsNoRows = StatusKeysWith(StatusTopLevelKeysConfigProblemCaller, StatusFieldTopics)

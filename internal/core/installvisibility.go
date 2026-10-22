@@ -1,6 +1,6 @@
 package core
 
-// Install-time connector-deployment classification (SR-16.1).
+// Install-time connector-deployment classification.
 //
 // `make install` writes an empty visibility.yaml only into a state
 // directory that is not a connector deployment: no instance in

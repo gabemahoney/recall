@@ -1,6 +1,6 @@
 package store_test
 
-// Scope: the name-lookup reads of posters_lookup.go (SR-8.6) at the
+// Scope: the name-lookup reads of posters_lookup.go at the
 // store level. LookupNames returns every accrued name of every poster,
 // each with its stored display form, stored lookup form, last-seen
 // observation sequence and current flag: a renamed poster's past names
@@ -34,8 +34,7 @@ package store_test
 // current-variant, author-only and shared-name posters by hand.
 //
 // Not here: name accrual, the stored lookup form and the observation
-// sequence (connector_store_test.go and internal/core poster tests,
-// Epic 9); the poster list read (posters_list_test.go); ranking
+// sequence (connector_store_test.go and internal/core poster tests); the poster list read (posters_list_test.go); ranking
 // (internal/namematch) and the lookup operation (internal/core).
 
 import (

@@ -1,6 +1,6 @@
 package serve_test
 
-// The per-probe deadline of OpenOneshotAvailability's provider (b.aws).
+// The per-probe deadline of OpenOneshotAvailability's provider.
 //
 // Scope: with no WithOneshotProbeTimeout, or with a deadline that is not
 // positive, the one-shot provider's probes run on serve's own deadline

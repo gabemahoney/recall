@@ -1,25 +1,24 @@
 package serve
 
-// One-shot availability wiring for a non-resident CLI process (E14
-// t2.o7w.kh.33 Task 1). Three callers today:
+// One-shot availability wiring for a non-resident CLI process. Three callers today:
 //
-//   - `recall status` (cmd/recall/status.go) — renders the SR-8 status
+//   - `recall status` (cmd/recall/status.go) — renders the status
 //     shared struct on both surfaces; the one-shot CLI variant
 //     builds its provider here, takes its caller-scoped audience from
 //     the same store (OneshotAvailability.StatusAudience), then calls
 //     core.Status through them.
 //   - `recall query`  (cmd/recall/query.go)  — the pre-dispatch
-//     query-refusal gate (SR-4.2) must hold in every process that
+//     query-refusal gate must hold in every process that
 //     runs a query, including a one-shot CLI. The provider built here
 //     is passed to core.QueryPageStateDir via core.WithAvailability.
 //   - `recall annotate` (cmd/recall/annotate.go) — the ingest-refusal
-//     gate (SR-8, E15 D4) refuses the write before it touches the
+//     gate refuses the write before it touches the
 //     store; the provider built here is passed to
 //     core.AnnotateStateDir via core.WithIngestAvailability.
 //
 // # Why here, not cmd/recall
 //
-// Bindings under cmd/ may not import internal/store (SR-7.1 grep
+// Bindings under cmd/ may not import internal/store (grep
 // audit). The availability probes need a *sql.DB for ProbeDB and
 // UpgradeStateReader — that means opening the store. So the store
 // open + probe wiring live inside internal/serve (this file), which
@@ -42,7 +41,7 @@ package serve
 // reports the same ingest path the resident process does. Open mode,
 // a config error and a provider built without a deployment have none,
 // and their ingest path reports ReasonNoIngestSource. It never triggers
-// query refusal (D5 splits query vs ingest; it is an ingest signal).
+// query refusal (it affects only the ingest path).
 
 import (
 	"context"
@@ -67,7 +66,7 @@ import (
 // closes the underlying store handle; the provider must not be used
 // after Close returns.
 type OneshotAvailability struct {
-	// Provider is the SR-8 fan-out provider. Satisfies
+	// Provider is the fan-out provider. Satisfies
 	// core.StatusProvider (Status + QueryVerdict + IngestRefusalReason;
 	// the core query gate reads QueryVerdict) so a caller
 	// can pass it to either core.Status or core.WithAvailability
@@ -85,7 +84,7 @@ type OneshotAvailability struct {
 // rejects the configured endpoint (mis-configured RECALL_TEI_ENDPOINT
 // / RECALL_LLM_ENDPOINT) surfaces as an operator-facing warning on
 // logSink and a nil health seam — the corresponding probe then reports
-// down with ReasonEmbedderDown / ReasonChunkerDown, matching the SR-8
+// down with ReasonEmbedderDown / ReasonChunkerDown, matching the
 // contract for an absent dependency.
 //
 // logSink receives one-line warnings at construction and, at probe time,
@@ -136,13 +135,13 @@ func OpenOneshotAvailability(stateDir string, logSink io.Writer, opts ...Oneshot
 		Chunker:  chunkHealth,
 		Upgrade:  availability.NewUpgradeStateReader(s.DB()),
 		// The supervisor block reads the state directory itself, not
-		// serve, so the CLI shows it while serve is down (SR-16.4).
+		// serve, so the CLI shows it while serve is down.
 		Supervisor: availability.NewSupervisorStateReader(stateDir, nil),
 		Log:        logSink,
 		Timeout:    oc.probeTimeout,
 	}
 	if oc.deployment != nil {
-		// SR-14.3: the connector health of the enabled instances, from
+		// The connector health of the enabled instances, from
 		// the same durable rows serve's status reads, and whether the
 		// deployment has an ingest source at all, the same rule serve
 		// applies.
@@ -173,7 +172,7 @@ func WithOneshotReadOnly() OneshotOption {
 
 // WithOneshotDeployment passes the deployment the one-shot command
 // resolved. In a connector deployment the provider then carries the
-// connector health of its enabled instances (SR-14.3) and, when an
+// connector health of its enabled instances and, when an
 // instance is configured, an ingest source; under a config error (the
 // enabled set is unknown) and in open mode it adds neither, so the
 // ingest path reports ReasonNoIngestSource. Without it the provider
@@ -188,7 +187,7 @@ func WithOneshotDeployment(d core.Deployment) OneshotOption {
 // availability.DefaultProbeTimeout, the deadline serve's probes use. No
 // production caller passes it: it is the seam that lets cmd/recall's
 // in-process tests raise the deadline, so a loaded host cannot time out
-// a healthy probe (b.aws).
+// a healthy probe.
 func WithOneshotProbeTimeout(d time.Duration) OneshotOption {
 	return func(c *oneshotConfig) {
 		if d > 0 {
@@ -201,7 +200,7 @@ func WithOneshotProbeTimeout(d time.Duration) OneshotOption {
 // deployment d (core.Deployment.StatusAudience) over this handle's store:
 // the caller is resolved and the conversation rows it may see are read
 // from the one-shot database, so `recall status` scopes its output from
-// the same durable state serve's recall_status reads (SR-14.3) without
+// the same durable state serve's recall_status reads without
 // cmd/ touching the store. It never fails: status never refuses. Call it
 // before Close.
 func (o *OneshotAvailability) StatusAudience(ctx context.Context, d core.Deployment, caller core.CallerDeclaration) core.StatusAudience {
@@ -224,15 +223,15 @@ func (o *OneshotAvailability) Close() error {
 // ingest workers use (RECALL_EMBEDDER). The tier switch here MUST
 // match cmd/recall/query.go's resolveEmbedder and Runtime's
 // resolveEmbedder, because the probe's decision — "is the embedder
-// usable?" — is the SR-8 answer to the same question those two ask.
+// usable?" — is the answer to the same question those two ask.
 // A drift here re-introduces the pre-fix bug: a fake-tier deployment
 // (unit-tier CLI seam / test harness) whose TEI endpoint is
 // unreachable would see its probe report the embedder down, and in open
 // mode every query — semantic, lexical, hybrid, browse — would refuse
-// under SR-8's no-partial-degradation rule (browse and lexical don't
-// touch the embedder, but in open mode SR-8 collapses embedder-down onto
+// under the no-partial-degradation rule (browse and lexical don't
+// touch the embedder, but in open mode aggregation collapses embedder-down onto
 // the whole query path; a connector deployment would still serve browse
-// and lexical, SR-14.4, core.ServedQueryModes).
+// and lexical, core.ServedQueryModes).
 //
 // Tier semantics:
 //

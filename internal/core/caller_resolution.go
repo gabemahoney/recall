@@ -1,15 +1,15 @@
 package core
 
-// Accepted callers and their visible sets (SR-11.2, SR-12.2, SR-12.3).
+// Accepted callers and their visible sets.
 //
 // Step 5 of the caller gate (access.go) judges a declaration that is not
 // the admin secret: resolveCaller accepts it or not. Step 6 builds an
 // accepted caller's restricted decision: callerVisibleSet. Both read the
 // database through callerRecords, per request: nothing is cached, so a
 // poster report, a join or a leave applied before a request is what that
-// request sees (Q12).
+// request sees.
 //
-// # Resolution (SR-11.2)
+// # Resolution
 //
 // A declaration is accepted only when all of these hold, judged on the
 // declared value bytewise (no normalization, no name lookup):
@@ -27,7 +27,7 @@ package core
 // value tells the causes apart. Grants and denies are never consulted
 // here, so a grant never makes a poster accepted.
 //
-// # The visible set (SR-12.2, SR-12.3)
+// # The visible set
 //
 // An accepted caller sees the conversations of
 //
@@ -48,8 +48,9 @@ package core
 // configured instance are kept, so a grant naming another source can
 // never reach a legacy or corpus item that happens to carry the same
 // (source, scope); the reserved legacy Slack source can never be an
-// instance at all. Items with no scope never match a key (Epic 8's
-// predicate). Names play no part, so a rename never changes the set. An
+// instance at all. Items with no scope never match a key (the visibility
+// restriction's predicate). Names play no part, so a rename never changes the set.
+// An
 // empty set is the restricted-empty decision: the caller sees nothing,
 // never everything.
 
@@ -89,7 +90,7 @@ func storeRecords(s *store.Store) callerRecords {
 // name no bound parameter.
 const errCallerResolution = "core: caller resolution"
 
-// resolveCaller is SR-11.2's resolution of a non-admin declaration
+// resolveCaller is the resolution of a non-admin declaration
 // (declared, the raw value) in configuration cfg: accepted reports
 // whether it is an accepted caller, and poster is then its stored poster
 // record, whose ID is exactly declared. A non-nil error is a failure to

@@ -1,5 +1,5 @@
 // Package llm is the ONLY package in this repo that speaks HTTP for
-// LLM completions (E8; SR-3.2). Grep-audit target: any `net/http`
+// LLM completions. Grep-audit target: any `net/http`
 // import that names completion / chat / generate traffic outside this
 // file is a violation. The client wraps a llama.cpp `llama-server`
 // sidecar running Qwen2.5-7B-Instruct (GGUF, Q5_K_M class) on
@@ -7,10 +7,10 @@
 //
 // # Design posture
 //
-// Every LLM interaction in E8 (tier-2 boundary resolution, topic
+// Every LLM interaction (tier-2 boundary resolution, topic
 // summaries) routes through one narrow interface so real and fake
 // backends are interchangeable — the fake backend in the sibling
-// Task 4 satisfies the same Client interface and callers stay
+// internal/llm/fake satisfies the same Client interface and callers stay
 // unaware of the difference.
 //
 // Output shape is constrained AT THE SERVER using llama-server's
@@ -47,9 +47,9 @@ import (
 )
 
 // Client is the narrow contract every LLM backend implements. Two
-// backends live behind it in E8: the HTTP client in this package
+// backends live behind it: the HTTP client in this package
 // that talks to the localhost llama-server sidecar, and the
-// deterministic fake in internal/llm/fake (Task 4) that powers
+// deterministic fake in internal/llm/fake that powers
 // unit-tier decision tests. The seam is deliberately narrow — probe
 // + one constrained completion call — so downstream tier-2 code and
 // topic summarisation code depend only on this interface, never on
@@ -90,10 +90,10 @@ type Client interface {
 // CompletionRequest describes one constrained completion call. The
 // zero value is not valid; Prompt and Schema are required.
 //
-// The struct is intentionally minimal: E8's decision heuristics
+// The struct is intentionally minimal: decision heuristics
 // (temperature choice, token budget bracketing, boundary-window
-// sizing) live in the CALLERS and stay as internal constants per
-// the PM lock. This package is a transport, not a policy engine.
+// sizing) live in the CALLERS and stay as internal constants.
+// This package is a transport, not a policy engine.
 type CompletionRequest struct {
 	// Prompt is the fully rendered prompt string sent to the model.
 	// Callers assemble their own chat / instruction template — the
@@ -194,7 +194,7 @@ func IsBackendRejectedRequest(err error) bool {
 // the outer envelope did not decode, or the inner `content` string
 // would not unmarshal into the caller's destination type.
 //
-// This is the "schema violation" case named in the ticket. It is
+// This is the schema-violation case. It is
 // deliberately terminal: callers do NOT retry. Recovery means
 // tightening the schema, changing dst, or logging and moving on —
 // never spinning the model until it happens to produce something

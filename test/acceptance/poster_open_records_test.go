@@ -1,6 +1,6 @@
 package acceptance
 
-// Poster records are open (SR-8.1, SR-8.3; Epic 11 AC 1's undeclared
+// Poster records are open (undeclared
 // caller): `recall poster list|get|lookup` and
 // recall_poster_list|get|lookup never refuse on identity or
 // configuration state, are served whenever the database is readable,
@@ -23,7 +23,7 @@ package acceptance
 //     TEI's health switch); over the twin set, which holds no message
 //     and so gives serve nothing to embed, the fake TEI receives no
 //     request during the lookup reads (its request accounting);
-//   - declared callers (Epic 12), each with a valid secrets file and the
+//   - declared callers, each with a valid secrets file and the
 //     declaration on every poster read, every continuation of a list or
 //     lookup chain included: an unknown poster ID and a poster the
 //     fixture holds (for the twin set, the poster its lookups return),
@@ -39,14 +39,14 @@ package acceptance
 // reader), and no output or error text holds request_id.
 //
 // Open mode is a separate test (TestPosterOpenRecords_OpenMode): a
-// directory holding any poster holds instance data (SR-1.1), so it is
+// directory holding any poster holds instance data, so it is
 // never in open mode. That test reads an open directory (list, get,
 // fuzzy and exact lookup, all empty), proves a message query there
 // writes a query_log row while the poster reads write none, then makes
 // the same directory a connector deployment and requires byte-identical
 // poster reads.
 //
-// Extension point: Epic 14 adds its reads to a fixture's read set, or a
+// Extension point: a new operation adds its reads to a fixture's read set, or a
 // fixture to posterOpenRecordsFixtures; every row, the declared callers
 // included, then runs over them.
 //
@@ -395,7 +395,7 @@ func posterOpenRecordsFixtures() []posterOpenRecordsFixture {
 // state directory; a fixture's rows share its directory, so they run in
 // order. Each fixture sets its deadline once it runs: it waits for a free
 // slot after this function returns, so a deadline set here would run down
-// while it waits (b.h7h).
+// while it waits.
 func TestPosterOpenRecords(t *testing.T) {
 	t.Parallel()
 	logOn := append(connectorServeEnv(t), config.QueryLogEnvVar+"="+config.QueryLogOn)

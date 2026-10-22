@@ -1,6 +1,6 @@
 package main
 
-// Temp state dir cleanup (bee b.xnf). Scope: when run() mints its own state
+// Temp state dir cleanup . Scope: when run() mints its own state
 // dir (no -state-dir), that dir must be removed on EVERY return path, not
 // only on success. $TMPDIR is not reaped on this host, so an early error
 // return used to leak one recall-score-probe-* dir per failed invocation.
@@ -20,7 +20,7 @@ import (
 	"testing"
 
 	"github.com/gabemahoney/recall/internal/config"
-	_ "github.com/gabemahoney/recall/testkit/proctmp" // a private, reaped TMPDIR for this test binary (b.hwb)
+	_ "github.com/gabemahoney/recall/testkit/proctmp" // a private, reaped TMPDIR for this test binary
 )
 
 // withArgs installs args as os.Args and a fresh flag.CommandLine for the
@@ -64,7 +64,7 @@ func captureStdout(t *testing.T, fn func()) string {
 	return string(out)
 }
 
-// TestRun_EarlyErrorRemovesTempStateDir is the b.xnf fails-before/
+// TestRun_EarlyErrorRemovesTempStateDir is the fails-before/
 // passes-after guard for score-probe: before the fix, removal ran only at
 // the end of the success path, so the TEI-endpoint error return left
 // scratch/recall-score-probe-<random>/ behind.
@@ -103,6 +103,6 @@ func TestRun_EarlyErrorRemovesTempStateDir(t *testing.T) {
 		for _, e := range entries {
 			names = append(names, e.Name())
 		}
-		t.Fatalf("run() left %v in os.TempDir() %q after an error return (b.xnf leak regression: nothing reaps $TMPDIR on this host)", names, scratch)
+		t.Fatalf("run() left %v in os.TempDir() %q after an error return (leak regression: nothing reaps $TMPDIR on this host)", names, scratch)
 	}
 }

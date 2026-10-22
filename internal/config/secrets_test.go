@@ -1,7 +1,6 @@
 package config_test
 
-// Tests: the secrets file and the admin secret in secrets.go (SR-15.1,
-// SR-11.2) at the unit level, next to the loader.
+// Tests: the secrets file and the admin secret in secrets.go at the unit level, next to the loader.
 //
 // Every secret value here is generated at run time by testkit
 // (NewAdminSecret, NewAdminSecretOfLength, NewWeakSecret) or derived from
@@ -34,7 +33,7 @@ package config_test
 //     line forms (extra well-formed key, comments, CRLF, trimming,
 //     verbatim values, empty values).
 //   - Admin strength: LoadAdminSecret's four states for exactly the
-//     inputs SR-15.1 and SR-11.2 name, both sides of the 43-character
+//     inputs and name, both sides of the 43-character
 //     boundary, AdminSecretInsecureMessage for every weak kind, and no
 //     message echoing a value.
 //   - config.Secret and the types holding it never render the value.

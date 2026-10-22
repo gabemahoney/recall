@@ -1,21 +1,21 @@
 package slack
 
-// Tests: connector app manifest pin (t3.4oh.pw.o7.cq, SR-5.1).
+// Tests: connector app manifest pin.
 //
 // Scope: this file pins slack-connector-app-manifest.yml, the manifest
 // for the recall-owned internal app the Slack connector reads through.
 //
-// What is pinned (SR-5.1):
+// What is pinned:
 //   - oauth_config.scopes.user equals exactly connectorUserScopes
 //     (set equality; duplicates also fail).
 //   - Forbidden: any scope block other than user (a bot scope block
-//     in particular), any mpim scope, any :write scope, any app-level
+//     in particular), any mpim scope, any:write scope, any app-level
 //     token scope, a bot user, event subscriptions, Socket Mode
 //     enabled, an interactivity block, org-wide deployment enabled,
 //     token rotation enabled, a Marketplace listing block, and any
 //     distribution key.
 //   - The removed legacy Socket Mode tail's manifest
-//     (slack-app-manifest.yml) is gone from beside it (b.u26).
+//     (slack-app-manifest.yml) is gone from beside it.
 //
 // Every check is a pure function of the manifest text
 // (connectorManifestViolations), so the negative tests below feed it
@@ -40,7 +40,7 @@ import (
 
 const connectorManifestFileName = "slack-connector-app-manifest.yml"
 
-// connectorUserScopes is the exact user scope set SR-5.1 requires.
+// connectorUserScopes is the exact user scope set the contract requires.
 // Scope names are Slack API identifiers, not fixture IDs, so they live
 // here as a named constant rather than in testkit.
 var connectorUserScopes = []string{
@@ -54,7 +54,7 @@ var connectorUserScopes = []string{
 }
 
 // connectorAppLevelScopes are the scopes Slack grants only to
-// app-level tokens. SR-5.1: the connector uses no app-level token, so
+// app-level tokens. The connector uses no app-level token, so
 // none may appear anywhere in the manifest's values.
 var connectorAppLevelScopes = []string{
 	"connections:write",
@@ -85,7 +85,7 @@ var connectorFalseOrAbsent = []string{
 // Tests
 // -----------------------------------------------------------------------
 
-// TestConnectorManifest_Pinned runs every SR-5.1 check against the
+// TestConnectorManifest_Pinned runs every check against the
 // shipped connector manifest.
 func TestConnectorManifest_Pinned(t *testing.T) {
 	src := readConnectorManifest(t)
@@ -98,14 +98,14 @@ func TestConnectorManifest_Pinned(t *testing.T) {
 // manifest, which sat beside the connector's at the module root.
 const legacyManifestFileName = "slack-app-manifest.yml"
 
-// TestConnectorManifest_LegacyManifestGone pins b.u26: the connector's
+// TestConnectorManifest_LegacyManifestGone pins the connector's
 // manifest is the only Slack app manifest at the module root, so an
 // installer cannot paste the removed legacy tail's (whose header still
 // called it the one app recall uses) in its place.
 func TestConnectorManifest_LegacyManifestGone(t *testing.T) {
 	legacy := filepath.Join(filepath.Dir(manifestPath(t)), legacyManifestFileName)
 	if _, err := os.Lstat(legacy); !errors.Is(err, fs.ErrNotExist) {
-		t.Errorf("%s is present (stat error %v); the legacy Socket Mode tail's manifest was removed with the tail (b.u26), "+
+		t.Errorf("%s is present (stat error %v); the legacy Socket Mode tail's manifest was removed with the tail, "+
 			"and %s is the one Slack app manifest", legacy, err, connectorManifestFileName)
 	}
 }
@@ -194,7 +194,7 @@ func TestConnectorManifest_ViolationsNameOffender(t *testing.T) {
 // Checker
 // -----------------------------------------------------------------------
 
-// connectorManifestViolations returns one message per SR-5.1 breach in
+// connectorManifestViolations returns one message per breach in
 // src, each naming its offender. An empty result means the manifest
 // conforms.
 func connectorManifestViolations(src string) []string {

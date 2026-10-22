@@ -1,6 +1,6 @@
 package supervise
 
-// The embedder's device rule (SR-16.3) and the chunker's.
+// The embedder's device rule and the chunker's.
 //
 // # Rule
 //

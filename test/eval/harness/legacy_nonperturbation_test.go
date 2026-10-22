@@ -1,9 +1,9 @@
 package harness
 
 // Fixed-plan legacy non-perturbation: proof that adding the #zine
-// storyline (b.55k) moves no legacy grade or score.
+// storyline moves no legacy grade or score.
 //
-// Scope: the three tracked b.h7s-groom reports hold 60 recorded legacy
+// Scope: the three tracked groom reports hold 60 recorded legacy
 // plans (20 per run, 49 distinct). Their verbatim raw_invocation strings
 // are read from the report files at runtime, fed through the stub batch
 // invoker (no live Claude) and Runner.RunAll against two states built
@@ -15,7 +15,7 @@ package harness
 //     the manifest's zine channel ID), order preserved, with a temp
 //     concepts.json restricted to the pre-existing concepts
 //     (storylineLegacyConcepts, keywords read from the committed file)
-//     — the pre-b.55k setup
+//     — the original setup
 //
 // Every row is graded with the legacy labels from queries.yaml (all
 // non-current_decision queries). Grade and score must be identical in

@@ -1,10 +1,8 @@
 package store
 
 // The Topic lexical read: words against one owner's value index and key
-// index (SR-2.2, SR-2.3, SR-3.4, SR-6.2, SR-6.5; Resolutions 15, 51, 56, 59
-// and 64; the SRD's "Tokenless FTS5 phrases" and "Lexical search with key
-// documents"). Design: docs/architecture/topics.md, the "Lexical matching
-// and scoring" section.
+// index. Design: docs/architecture/topics.md, the "Lexical matching
+// and scoring" section, including tokenless FTS5 phrases and key documents.
 //
 // # The lexical document
 //
@@ -34,7 +32,7 @@ package store
 //
 // All-words form: a live value in scope matches when every remaining word
 // matches its value-index row or its Topic's key-document row. Any-word form
-// (the OR form Epic 15a's hybrid leg calls): when any remaining word matches
+// (the OR form the hybrid leg calls): when any remaining word matches
 // either row. A word that tokenizes to several tokens is one phrase and
 // matches inside a single row, never across the two. Across Topics, one value
 // MATCH combines every phrase; Topics whose key document matches a word add
@@ -60,7 +58,7 @@ package store
 //
 // Each index's statistics (document count, average length, per-term document
 // counts) cover only the owner's own rows, because the owner's indexes are
-// its own (SR-2.3). The value index also holds the rows of staged values and
+// its own. The value index also holds the rows of staged values and
 // of values awaiting purge until they are published or purged, so those rows
 // count in the statistics but never match: the liveness predicate is
 // topicValueLiveSQL, the one definition (topic_live.go), applied in the
@@ -70,7 +68,7 @@ package store
 //
 // # Order and depth
 //
-// The order is SR-6.5's total order: score descending, then the folded
+// The order is a total order: score descending, then the folded
 // display key ascending (bytewise, which is code-point order), then the
 // caller-visible position ascending. A query ranks its top Depth candidates
 // (core passes max_total + 1, saturating, on every page of a chain, so the
@@ -279,7 +277,7 @@ func topicLexicalValueOnlySQL(names topicIndexNames) string {
 	).Replace("WITH " + topicLexicalRankedSQLTemplate)
 }
 
-// TopicLexicalPosition is a place in SR-6.5's order: a result's score, folded
+// TopicLexicalPosition is a place in the total order: a result's score, folded
 // display key and position.
 type TopicLexicalPosition struct {
 	Score     float64

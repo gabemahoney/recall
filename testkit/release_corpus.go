@@ -2,7 +2,7 @@
 
 package testkit
 
-// Release-tier corpus load-and-drain (Epic E16 / t3.o7w.yr.qt.kf).
+// Release-tier corpus load-and-drain.
 //
 // # Contract
 //
@@ -31,7 +31,7 @@ package testkit
 //
 // The COVERAGE.md hand-off contract requires the release load to pass
 // AllOptionalChannels through Options.IncludeOptionalChannels so the
-// SR-5.4 max-total-cap entries have their 110-item candidate pool.
+// max-total-cap entries have their 110-item candidate pool.
 // LoadAndDrainCorpus enforces this — a caller who wants a narrower load
 // belongs in a per-test helper, not on the release path.
 //

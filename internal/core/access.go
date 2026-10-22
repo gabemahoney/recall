@@ -1,7 +1,6 @@
 package core
 
-// The caller gate for message reads and annotate (SR-11.2, SR-11.3,
-// SR-3.4, SR-13).
+// The caller gate for message reads and annotate.
 //
 // Every message read (query in every mode, fresh and continued) consults
 // this gate first, and every annotate right after its admin-only check
@@ -27,19 +26,19 @@ package core
 //     (Deployment.VisibilityConfigMissing): RefusalVisibilityConfigMissing,
 //     for every declaration that is not the admin secret and for none;
 //  4. nothing is declared: RefusalCallerIdentityMissing;
-//  5. any other declaration is resolved (resolveCaller, SR-11.2): one
+//  5. any other declaration is resolved (resolveCaller): one
 //     that is not an accepted caller gets RefusalCallerNotRecognized,
 //     the same value whatever the cause, and so does a wrong admin
 //     secret;
 //  6. an accepted caller proceeds under its restricted decision: its
 //     visible set, fresh current memberships, plus grants, minus denies
-//     (callerVisibleSet, SR-12.2).
+//     (callerVisibleSet).
 //
 // In open mode the gate is a no-op: the declaration is ignored, and the
 // secrets file is never read (Deployment.LoadAdminSecret leaves an open
 // deployment unchanged). In disabled mode (Deployment.EnforcementDisabled)
 // only step 1 applies, and it cannot hold there: every call proceeds,
-// declared or not, with the explicit open decision (SR-13.1, SR-11.3);
+// declared or not, with the explicit open decision;
 // step 2's compare there only decides whether the call's refusal texts
 // may carry upgrade counts. A deployment that was never resolved (the
 // zero Kind) or of an unknown kind fails closed: step 4's refusal for no
@@ -49,7 +48,7 @@ package core
 // (audience.go: classifySteps, resolveAudience), which caller-scoped
 // status shares. Besides the decision, the gate yields the caller's
 // audience, which says whether the call's availability and ingest
-// refusals may carry the upgrade counts (SR-14.2: admin and open mode
+// refusals may carry the upgrade counts (admin and open mode
 // only).
 //
 // # Who proceeds, and what they see
@@ -72,7 +71,7 @@ package core
 //
 // Steps 1 to 4 read nothing. Steps 5 and 6 read the poster record and
 // the poster's fresh current memberships, per request and never cached,
-// so a join or leave shows on the next query (Q12). They read the open
+// so a join or leave shows on the next query. They read the open
 // store an entry point was given, or, for the state-directory entry
 // points that must refuse before opening the store, the database opened
 // read-only (CallerVisibilityStateDir): a refusal never creates,
@@ -83,8 +82,8 @@ package core
 //
 // Callers are trusted to declare their own identity; nothing is
 // authenticated yet. The gate is the one reader of a declaration's value
-// (CallerDeclaration.value) and of the admin secret's (config.Secret
-// .Reveal). Step 5 is resolveAudience, the one place a non-admin
+// (CallerDeclaration.value) and of the admin secret's (config.Secret.Reveal). Step 5
+// is resolveAudience, the one place a non-admin
 // declaration is judged: a future authentication step verifies the
 // claim there, before it is resolved to a caller, without any surface
 // changing.
@@ -130,7 +129,7 @@ import (
 	"github.com/gabemahoney/recall/internal/store"
 )
 
-// Fixed caller-refusal texts (SR-11.3). They never echo a declared value
+// Fixed caller-refusal texts. They never echo a declared value
 // and never mention admin.
 const (
 	// RefusalCallerIdentityMissing: nothing is declared in a connector
@@ -142,11 +141,11 @@ const (
 	RefusalCallerNotRecognized = "caller not recognized"
 
 	// RefusalVisibilityConfigMissing: a connector deployment without
-	// visibility.yaml, for every caller but admin (step 3, SR-3.4).
+	// visibility.yaml, for every caller but admin (step 3).
 	RefusalVisibilityConfigMissing = "visibility config missing"
 
 	// RefusalAcceptedCallerIdentityRequired: the one caller-identity
-	// refusal of every Topic call (SR-1.2), the tier-3 Topic error
+	// refusal of every Topic call, the tier-3 Topic error
 	// (topics_errors.go). It is byte-identical whatever was declared and
 	// whatever the deployment's state: nothing declared, an unrecognized
 	// declaration, a wrong admin secret, open mode, a config error and an
@@ -233,7 +232,7 @@ func (d Deployment) callerAudienceStateDir(ctx context.Context, stateDir string,
 }
 
 // adminSecretMatches compares the declaration with the admin secret in
-// constant time (SR-11.2). Both values are hashed to fixed-size SHA-256
+// constant time. Both values are hashed to fixed-size SHA-256
 // digests first and the digests compared with
 // subtle.ConstantTimeCompare, so the comparison's time depends on
 // neither the secret's content nor on how long a common prefix the
@@ -274,7 +273,7 @@ func WithWriteDeployment(d Deployment) AnnotateOption {
 // outcome as the decision, to the entry point it calls next, so the
 // gate runs once per call. aud is the audience the gate classified: when
 // it withholds the upgrade counts, the query's availability refusal does
-// too (SR-14.2). A later option never undoes that.
+// too. A later option never undoes that.
 func withoutAccessGate(aud CallerAudience) QueryOption {
 	return func(c *queryConfig) {
 		c.deployment = nil
@@ -416,16 +415,15 @@ func databaseExists(stateDir string) bool {
 // while the query log is on. A refused continuation writes nothing, as
 // an availability refusal of one does. Step 3 happens in a known, valid
 // configuration (the deployment is resolved), so it logs as the caller
-// refusals do (SRD Decision 17).
+// refusals do.
 //
 // A config-error refusal (step 1) writes nothing, and the database is
 // not opened, created or migrated. Step 1 occurs only on the one-shot
-// CLI (serve refuses to start under a config error), where Epic 10's
-// rule keeps the database bytes unchanged under an invalid config;
+// CLI (serve refuses to start under a config error), which keeps
+// the database bytes unchanged under an invalid config;
 // store.Open always migrates, so logging would migrate the database
-// under an undetermined config. The PRD's logging sentence sits in its
-// caller-refusal bullet. This narrows SRD Decision 17, pending the
-// operator's acknowledgement.
+// under an undetermined config. Only caller and missing-visibility
+// refusals are logged; config-error refusals are excluded.
 func accessRefusalLogged(req PageRequest, refusal *AccessRefusalError, opts []QueryOption) bool {
 	if refusal == nil || req.Cursor != "" {
 		return false
@@ -442,7 +440,7 @@ func accessRefusalLogged(req PageRequest, refusal *AccessRefusalError, opts []Qu
 
 // logAccessRefusal writes the one refused query_log row for a fresh
 // query the caller gate refused (steps 3, 4 and 5), when the query log
-// is on (SR-11.3):
+// is on:
 // requestID (freshly minted by the caller), the refusal text as the
 // reason, refused set, no query_results rows, result_count 0, has_more
 // false and the entry-to-refusal latency. The request id is never returned or

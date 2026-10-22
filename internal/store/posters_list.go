@@ -1,6 +1,6 @@
 package store
 
-// Keyset-paged poster list read (SR-8.4) on the 007 tables.
+// Keyset-paged poster list read on the 007 tables.
 //
 // # Order and resume
 //
@@ -44,7 +44,7 @@ import (
 // well under SQLite's host-parameter limit.
 const posterNamesBatch = 500
 
-// PosterListFilter is the SR-8.4 filter set, combined with AND. The
+// PosterListFilter is the filter set, combined with AND. The
 // zero value filters nothing: every poster matches.
 type PosterListFilter struct {
 	// IsBot, when non-nil, keeps only posters whose bot flag equals it.
@@ -54,7 +54,7 @@ type PosterListFilter struct {
 	// instance (exact match). A name matching no instance gives an
 	// empty result, not an error.
 	Instance string
-	// ExcludeGone drops posters with gone = true (SR-8.4 include_gone
+	// ExcludeGone drops posters with gone = true (include_gone
 	// false). A poster whose gone flag is unknown is kept.
 	ExcludeGone bool
 }
@@ -86,7 +86,7 @@ func (s *Store) ListPosters(ctx context.Context, f PosterListFilter, afterID str
 	}
 	if f.IsBot != nil {
 		// is_bot = 0/1 is false for NULL: an unknown flag matches
-		// neither value (SR-8.4).
+		// neither value.
 		where = append(where, "is_bot = ?")
 		args = append(args, boolInt(*f.IsBot))
 	}

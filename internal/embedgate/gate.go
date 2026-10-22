@@ -84,7 +84,7 @@ type Options struct {
 // returns at once with a nil *Batch, stretches are nil, and nothing is
 // recorded or logged.
 //
-// Definitions (SR-10.5), all evaluated under the gate's own mutex:
+// Definitions, all evaluated under the gate's own mutex:
 //   - message work is waiting while any stretch is open or a message
 //     batch waits at the gate;
 //   - Topic work is waiting while a Topic work batch waits at the gate;

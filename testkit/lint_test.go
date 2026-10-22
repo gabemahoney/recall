@@ -1,8 +1,8 @@
 package testkit
 
-// Tests: SR-10.1 no-literals-outside-testkit meta-lint (t3.o7w.ad.xg.v3).
+// Tests: no-literals-outside-testkit meta-lint.
 //
-// SR-10.1 says no test file outside `package testkit` may embed a
+// No test file outside `package testkit` may embed a
 // corpus channel name, author, external ID, or distinctive text
 // fragment as a literal. Written as prose, that rule silently rots
 // the moment someone types "corp-..." to save a keystroke. This test
@@ -43,11 +43,11 @@ import (
 // still trips the check.
 const textFragmentPrefixLen = 40
 
-// TestSR10_1_NoCorpusLiteralsOutsideTestkit is the enforcement point.
+// TestNoCorpusLiteralsOutsideTestkit is the enforcement point.
 // If it fails: replace the offending literal in the named test file
 // with the corresponding testkit constant (or route through
 // Handle.Item / Handle.Items).
-func TestSR10_1_NoCorpusLiteralsOutsideTestkit(t *testing.T) {
+func TestNoCorpusLiteralsOutsideTestkit(t *testing.T) {
 	root := moduleRoot(t)
 	testkitDir := filepath.Join(root, "testkit")
 
@@ -97,7 +97,7 @@ func TestSR10_1_NoCorpusLiteralsOutsideTestkit(t *testing.T) {
 	}
 	if len(offenses) > 0 {
 		sort.Strings(offenses)
-		t.Fatalf("SR-10.1 violation: %d corpus literal(s) found outside package testkit\n  %s\n"+
+		t.Fatalf("violation: %d corpus literal(s) found outside package testkit\n  %s\n"+
 			"Fix: replace each literal with a testkit constant (see testkit/constants.go).",
 			len(offenses), strings.Join(offenses, "\n  "))
 	}
@@ -143,7 +143,7 @@ func buildDenySet(t *testing.T) []string {
 	for _, a := range AllAuthors {
 		set[a] = struct{}{}
 	}
-	// E9: annotation-fixture literals used by setup_annotations entries.
+	// : annotation-fixture literals used by setup_annotations entries.
 	// The AllAnnotationTagLiterals surface is testkit-authored (no
 	// counterpart in the corpus) so the "derive from corpus" path can't
 	// reach these strings; extend the deny-set explicitly so a test file
@@ -151,7 +151,7 @@ func buildDenySet(t *testing.T) []string {
 	for _, s := range AllAnnotationTagLiterals {
 		set[s] = struct{}{}
 	}
-	// SR-5.2: the testkit-authored default MCP intent (RunMCP substitutes
+	// the testkit-authored default MCP intent (RunMCP substitutes
 	// it on a fresh MCP request lacking an explicit one). Testkit-authored,
 	// so the "derive from corpus" path can't reach it; extend the deny-set
 	// explicitly so a test file hand-typing the default intent fails the
@@ -159,20 +159,20 @@ func buildDenySet(t *testing.T) []string {
 	for _, s := range AllSurfaceIntentLiterals {
 		set[s] = struct{}{}
 	}
-	// SR-18.2: connector-contract fixture IDs (connector_contract.go).
+	// connector-contract fixture IDs (connector_contract.go).
 	// Testkit-authored placeholders with no corpus counterpart; only the
 	// distinctive native IDs are listed, and they cover the composed
 	// poster IDs and conversation references by substring.
 	for _, s := range AllContractIDLiterals {
 		set[s] = struct{}{}
 	}
-	// Connector-contract message texts, poster names and SR-8.6
+	// Connector-contract message texts, poster names and
 	// lookup inputs (connector_contract.go), by their distinctive stem
 	// and non-ASCII forms.
 	for _, s := range AllContractTextLiterals {
 		set[s] = struct{}{}
 	}
-	// SR-18.2: JSONL connector fixture IDs, names and conversation
+	// JSONL connector fixture IDs, names and conversation
 	// tokens (jsonl_fixtures.go). The distinctive IDs and the
 	// message-ID prefix, the shared name stem and the tokens every
 	// message text carries; never a generic value such as the instance.
@@ -182,53 +182,53 @@ func buildDenySet(t *testing.T) []string {
 	for _, s := range AllJSONLTextLiterals {
 		set[s] = struct{}{}
 	}
-	// SR-18.2: connectors.yaml fixture planted values
+	// connectors.yaml fixture planted values
 	// (connectors_constants.go): the stem every planted string carries
 	// and the planted durations; never a generic instance name.
 	for _, s := range AllConnectorsFixtureLiterals {
 		set[s] = struct{}{}
 	}
-	// SR-18.2: visibility.yaml and cross-file pair fixture planted
+	// visibility.yaml and cross-file pair fixture planted
 	// values (visibility_config_fixture.go): the stem every planted
 	// string carries and the planted durations; never a JSONL ID or a
 	// default duration.
 	for _, s := range AllVisibilityFixtureLiterals {
 		set[s] = struct{}{}
 	}
-	// SR-17.6: topics.yaml fixture planted values
+	// topics.yaml fixture planted values
 	// (topics_config_fixture.go): the stem every planted name carries and
 	// the distinctive planted numbers; never a key name, a default or a
 	// 4-digit byte cap.
 	for _, s := range AllTopicsConfigFixtureLiterals {
 		set[s] = struct{}{}
 	}
-	// SR-17.3: the Topic key fixture (topics_fixture.go): the
+	// the Topic key fixture (topics_fixture.go): the
 	// placeholder key, accented and sharp-s spellings; never a lone or
 	// invisible character, a rule text or a parameter label.
 	for _, s := range AllTopicFixtureLiterals {
 		set[s] = struct{}{}
 	}
-	// SR-12.3: the admin-only populations (jsonl_admin_only.go): the
+	// the admin-only populations (jsonl_admin_only.go): the
 	// never-snapshotted conversation's ID and each population's token.
 	for _, s := range AllAdminOnlyLiterals {
 		set[s] = struct{}{}
 	}
-	// SR-11.2: the caller roster's unknown poster (caller_roster.go).
+	// the caller roster's unknown poster (caller_roster.go).
 	for _, s := range AllCallerRosterLiterals {
 		set[s] = struct{}{}
 	}
-	// SR-18.6: the visibility matrix harness (visibility_matrix_harness.go):
+	// the visibility matrix harness (visibility_matrix_harness.go):
 	// the prefix of the admin declaration's run-time-named variable.
 	for _, s := range AllVisibilityMatrixLiterals {
 		set[s] = struct{}{}
 	}
-	// SR-18.3: the connector-deployment status fixture
+	// the connector-deployment status fixture
 	// (status_fixture.go): its empty conversation's ID. Its name carries
 	// the JSONL name stem, already listed.
 	for _, s := range AllStatusFixtureLiterals {
 		set[s] = struct{}{}
 	}
-	// SR-18.2: poster-paging fixture IDs, names and conversation tokens
+	// poster-paging fixture IDs, names and conversation tokens
 	// (poster_paging_fixture.go). The distinctive native IDs, the
 	// message-ID and bulk-ID prefixes, the shared name stem and the
 	// tokens; never a generic value such as an instance name.
@@ -238,13 +238,13 @@ func buildDenySet(t *testing.T) []string {
 	for _, s := range AllPosterPagingTextLiterals {
 		set[s] = struct{}{}
 	}
-	// SR-18.4: the seeded poster performance dataset
+	// the seeded poster performance dataset
 	// (poster_perf_dataset.go). Its native-ID prefix covers every
 	// generated poster ID by substring; its names are generic words.
 	for _, s := range AllPosterPerfIDLiterals {
 		set[s] = struct{}{}
 	}
-	// SR-18.4: the name-lookup fixture (name_lookup_fixture.go). Every
+	// the name-lookup fixture (name_lookup_fixture.go). Every
 	// poster name, variants included, and the distinctive IDs: the
 	// native-ID prefix in both cases, the conversation and the
 	// message-ID prefix. Query fragments are constants but not listed.
@@ -254,8 +254,8 @@ func buildDenySet(t *testing.T) []string {
 	for _, s := range AllNameLookupIDLiterals {
 		set[s] = struct{}{}
 	}
-	// SR-18.2: the name-eval family (name_eval_constants.go). The PRD
-	// example target names Epic 16's list lacks, and the committed
+	// the name-eval family (name_eval_constants.go). The project
+	// example target names the name-lookup list lacks, and the committed
 	// set's native-ID prefix in both cases, which covers every poster
 	// ID by substring. Query fragments are constants but not listed.
 	for _, s := range AllNameEvalNameLiterals {
@@ -264,7 +264,7 @@ func buildDenySet(t *testing.T) []string {
 	for _, s := range AllNameEvalIDLiterals {
 		set[s] = struct{}{}
 	}
-	// SR-18.2: the poster-filter fixture (poster_filter_fixture.go). The
+	// the poster-filter fixture (poster_filter_fixture.go). The
 	// poster, conversation and message ID prefixes, which cover every ID
 	// by substring, the name stem in each case the fixture uses, and the
 	// conversation and shared tokens every message text carries.
@@ -274,12 +274,12 @@ func buildDenySet(t *testing.T) []string {
 	for _, s := range AllPosterFilterTextLiterals {
 		set[s] = struct{}{}
 	}
-	// SR-18.2: the membership seed (membership_seed.go). Its native IDs,
+	// the membership seed (membership_seed.go). Its native IDs,
 	// bulk prefixes and name stem; never a generic instance name.
 	for _, s := range AllMembershipSeedLiterals {
 		set[s] = struct{}{}
 	}
-	// SR-18.4: the fake Slack Web API's fixture (testkit/fakeslack
+	// the fake Slack Web API's fixture (testkit/fakeslack
 	// constants.go). Its placeholder IDs, and the stem every user, bot,
 	// conversation and team name and every message text carries, in
 	// both cases; never the instance or a protocol constant.
@@ -289,7 +289,7 @@ func buildDenySet(t *testing.T) []string {
 	for _, s := range fakeslack.AllTextLiterals {
 		set[s] = struct{}{}
 	}
-	// SR-13.3: the argument texts typed after an unknown name
+	// the argument texts typed after an unknown name
 	// (unknown_name_fixture.go); never the short mistyped group name.
 	for _, s := range AllUnknownNameArgLiterals {
 		set[s] = struct{}{}
@@ -348,7 +348,7 @@ type offense struct {
 // scanFile reads path and returns every line where any deny-set
 // substring appears. Line-based (not go/parser AST) because the rule
 // is "no corpus text anywhere in the source" — a corpus ID sitting in
-// a comment is still SR-10.1 rot and should trip. The substring
+// a comment is still rot and should trip. The substring
 // check is case-sensitive because all deny-set entries are lowercase
 // slack-style handles and IDs.
 func scanFile(path string, deny []string) ([]offense, error) {

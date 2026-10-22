@@ -1,7 +1,6 @@
 package store
 
-// Behavioural tests for the typed invocation-log write API (SR-1.1,
-// SR-6.2) in invocationlog.go: InsertInvocationLog. This file asserts the
+// Behavioural tests for the typed invocation-log write API in invocationlog.go: InsertInvocationLog. This file asserts the
 // OBSERVABLE behaviour of that method — insert happy path, round-trip
 // column fidelity across both surfaces (including tool_name preserved as
 // SQL NULL for CLI rows and non-NULL for MCP rows), the DECIDED empty-
@@ -13,7 +12,7 @@ package store
 // It deliberately does NOT re-assert schema/migration shape (table
 // presence, column set, constraints) — that is schema_test.go's scope
 // (migration 006). Verification reads use raw SQL through s.DB()
-// (querylog_test.go precedent); shared helpers (openStoreB) come from
+// (querylog_test.go precedent); shared helpers (openSchemaStore) come from
 // schema_test.go in this same package.
 
 import (
@@ -75,7 +74,7 @@ func invocationLogIDs(t *testing.T, s *Store) []int64 {
 // TestInsertInvocationLog_HappyPath covers the happy path: a record
 // inserted through the typed API lands exactly one row.
 func TestInsertInvocationLog_HappyPath(t *testing.T) {
-	s := openStoreB(t)
+	s := openSchemaStore(t)
 	ctx := context.Background()
 
 	if err := s.InsertInvocationLog(ctx, baseInvocationLogRecord(), 100); err != nil {
@@ -86,7 +85,7 @@ func TestInsertInvocationLog_HappyPath(t *testing.T) {
 	}
 }
 
-// TestInsertInvocationLog_RoundTripFidelity covers SR-1.1 column
+// TestInsertInvocationLog_RoundTripFidelity covers column
 // fidelity across both surfaces: every column written through the typed
 // API reads back identically. The CLI row's tool_name must be preserved
 // as SQL NULL (not coerced to empty string); the MCP row carries a
@@ -113,7 +112,7 @@ func TestInsertInvocationLog_RoundTripFidelity(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			s := openStoreB(t)
+			s := openSchemaStore(t)
 			ctx := context.Background()
 
 			if err := s.InsertInvocationLog(ctx, tc.rec, 100); err != nil {
@@ -157,12 +156,12 @@ func TestInsertInvocationLog_RoundTripFidelity(t *testing.T) {
 }
 
 // TestInsertInvocationLog_EmptyArgumentsRawInput pins the DECIDED
-// empty-arguments representation for the whole plan: an MCP tool call
+// empty-arguments representation for every caller: an MCP tool call
 // with no arguments is stored with raw_input as the literal {}. The
 // store writes what it is given verbatim; this pins that the two-byte
 // literal round-trips exactly (no coercion to "" or "null").
 func TestInsertInvocationLog_EmptyArgumentsRawInput(t *testing.T) {
-	s := openStoreB(t)
+	s := openSchemaStore(t)
 	ctx := context.Background()
 
 	rec := InvocationLogRecord{
@@ -189,11 +188,11 @@ func TestInsertInvocationLog_EmptyArgumentsRawInput(t *testing.T) {
 }
 
 // TestInsertInvocationLog_CapEviction covers transactional cap eviction
-// (SR-6.2): with a small cap, exceeding it leaves exactly cap rows and
+// With a small cap, exceeding it leaves exactly cap rows and
 // the survivors are exactly the newest rows by ascending id — the oldest
 // ids are evicted, not the newest.
 func TestInsertInvocationLog_CapEviction(t *testing.T) {
-	s := openStoreB(t)
+	s := openSchemaStore(t)
 	ctx := context.Background()
 
 	const cap = 3
@@ -237,7 +236,7 @@ func TestInsertInvocationLog_CapEviction(t *testing.T) {
 // row is evicted while the table holds at most cap rows. After inserting
 // exactly cap rows the count equals cap and every insert survives.
 func TestInsertInvocationLog_NoEvictionAtOrBelowCap(t *testing.T) {
-	s := openStoreB(t)
+	s := openSchemaStore(t)
 	ctx := context.Background()
 
 	const cap = 3
@@ -261,7 +260,7 @@ func TestInsertInvocationLog_NoEvictionAtOrBelowCap(t *testing.T) {
 // non-positive cap returns a wrapped error and writes nothing. The API
 // is never silently undefined.
 func TestInsertInvocationLog_NonPositiveCap(t *testing.T) {
-	s := openStoreB(t)
+	s := openSchemaStore(t)
 	ctx := context.Background()
 
 	for _, cap := range []int{0, -1} {
@@ -274,7 +273,7 @@ func TestInsertInvocationLog_NonPositiveCap(t *testing.T) {
 	}
 }
 
-// TestInsertInvocationLog_MidTxFailureLeavesNothing covers SR-6.2
+// TestInsertInvocationLog_MidTxFailureLeavesNothing covers
 // atomicity: a failure inside the write transaction rolls the whole
 // transaction back — no new row and no partial eviction survive — and
 // the error propagates out of the store layer.
@@ -286,7 +285,7 @@ func TestInsertInvocationLog_NonPositiveCap(t *testing.T) {
 // the table stays intact, and the seeded rows are still readable to
 // prove nothing was added and no eviction ran.
 func TestInsertInvocationLog_MidTxFailureLeavesNothing(t *testing.T) {
-	s := openStoreB(t)
+	s := openSchemaStore(t)
 	ctx := context.Background()
 
 	// Seed rows that a successful over-cap insert WOULD evict, so a leaked

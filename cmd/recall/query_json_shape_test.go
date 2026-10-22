@@ -1,6 +1,6 @@
 package main
 
-// JSON envelope key/shape pinning (t3.o7w.ad.pz.up). Locks the SR-5.5
+// JSON envelope key/shape pinning. Locks the
 // envelope contract so a future refactor that renames / drops / adds a
 // field breaks a test rather than silently drifts.
 //
@@ -110,7 +110,7 @@ func TestJSONShape_ConstituentKeys_B(t *testing.T) {
 	assertKeySetB(t, "constituent[0]", c0, []string{"item_id", "source_ref"})
 }
 
-// TestJSONShape_BrowseDegenerateValues_B pins the SR-5.5 degeneracies:
+// TestJSONShape_BrowseDegenerateValues_B pins the degeneracies:
 // score is 0, mode is "browse", matched_constituents == constituents.
 func TestJSONShape_BrowseDegenerateValues_B(t *testing.T) {
 	isolate(t)
@@ -162,7 +162,7 @@ func TestJSONShape_EmptyListNeverNull_B(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("shape empty query exit=%d", code)
 	}
-	// E5 page shape: the results ARRAY (not the whole document) must
+	// page shape: the results ARRAY (not the whole document) must
 	// still serialize as `[]` on empty — the non-nil slice invariant
 	// carries through. The final page also omits the cursor field
 	// entirely (design pin).
@@ -178,10 +178,10 @@ func TestJSONShape_EmptyListNeverNull_B(t *testing.T) {
 	}
 }
 
-// TestJSONShape_LexicalTextQueryKeysAndValues_B extends the E1 envelope
-// shape pinning for the text-query case (t3.o7w.co.d4.kq). Runs an
+// TestJSONShape_LexicalTextQueryKeysAndValues_B extends the envelope
+// shape pinning for the text-query case. Runs an
 // exact-token lexical query and asserts the same top-level key set as
-// the browse envelope (SR-5.5: one serialization source), with the
+// the browse envelope (one serialization source), with the
 // text-query values populated: mode=="lexical" (as a JSON string) and
 // score is a finite JSON number > 0. matched_constituents remains a
 // JSON array of the same shape as browse. Constituent key set is
@@ -234,8 +234,8 @@ func TestJSONShape_LexicalTextQueryKeysAndValues_B(t *testing.T) {
 	}
 	assertKeySetB(t, "lexical constituent[0]", c0, []string{"item_id", "source_ref"})
 
-	// matched_constituents remains a JSON array (SR-5.5; browse and
-	// lexical both carry a single-element list at E2).
+	// matched_constituents remains a JSON array (browse and
+	// lexical both carry a single-element list here).
 	mcs, ok := env["matched_constituents"].([]any)
 	if !ok {
 		t.Fatalf("matched_constituents must be a JSON array")
@@ -245,16 +245,16 @@ func TestJSONShape_LexicalTextQueryKeysAndValues_B(t *testing.T) {
 	}
 }
 
-// TestJSONShape_SemanticTextQueryKeysAndValues_M extends the E1/E2
-// envelope shape pinning with the E3 semantic mode value
-// (t3.o7w.cc.6t.k5). Runs a conceptual paraphrase query through the
+// TestJSONShape_SemanticTextQueryKeysAndValues_M extends the browse and lexical
+// envelope shape pinning with the semantic mode value. Runs a conceptual
+// paraphrase query through the
 // CLI in semantic mode and asserts the same top-level key set as the
-// browse / lexical envelope (SR-5.5: one serialization source), with
+// browse / lexical envelope (one serialization source), with
 // mode=="semantic" (JSON string) and a finite JSON-number score.
 // Constituent key set is re-checked so a future split of the semantic
 // envelope into a distinct shape trips this test rather than silently
 // drifts. matched_constituents remains a JSON array (singleton until
-// E7 introduces multi-constituent envelopes).
+// chunking introduces multi-constituent envelopes).
 func TestJSONShape_SemanticTextQueryKeysAndValues_M(t *testing.T) {
 	isolate(t)
 	primeFakeEmbedderEnvM(t)
@@ -301,7 +301,7 @@ func TestJSONShape_SemanticTextQueryKeysAndValues_M(t *testing.T) {
 		t.Fatalf("constituents must be a JSON array")
 	}
 	if len(cs) != 1 {
-		t.Fatalf("semantic envelope: constituents len = %d, want 1 (item-shaped until E7)", len(cs))
+		t.Fatalf("semantic envelope: constituents len = %d, want 1 (this fixture has no multi-item chunks)", len(cs))
 	}
 	c0, ok := cs[0].(map[string]any)
 	if !ok {
@@ -318,7 +318,7 @@ func TestJSONShape_SemanticTextQueryKeysAndValues_M(t *testing.T) {
 	}
 }
 
-// TestJSONShape_BrowseCarriesTotalMatching_B pins the b.b81 envelope
+// TestJSONShape_BrowseCarriesTotalMatching_B pins the envelope
 // addition: a browse `--json` response carries a top-level total_matching
 // key whose value is a JSON number equal to the full matching population
 // (here: the count of in-scope corpus items), independent of the page's
@@ -444,14 +444,14 @@ func assertKeySetB(t *testing.T, label string, obj map[string]any, want []string
 	}
 }
 
-// # matched_posters shape (t3.4oh.j7.2d.14, SR-9.1 / SR-17)
+// # matched_posters shape
 //
 // `recall query --poster <value> --json` carries a top-level
 // matched_posters list: each entry has exactly poster_id, matched_name and
 // current_name, with the nullable two serialized as JSON null (present,
 // never omitted); a value that matches nobody serializes the list as `[]`,
 // never null; without --poster the key is absent from the raw bytes. The
-// state directory is a connector deployment over Epic 9's JSONL main
+// state directory is a connector deployment over the JSONL main
 // fixture (testkit constants name its posters), with visibility disabled
 // so the query is served without a caller declaration.
 
@@ -582,7 +582,7 @@ func TestJSONShape_MatchedPostersEmptyOnNoMatch_B(t *testing.T) {
 	}
 }
 
-// TestJSONShape_MatchedPostersAbsentWhenUnused_B pins SR-17: without
+// TestJSONShape_MatchedPostersAbsentWhenUnused_B pins without
 // --poster the raw JSON bytes carry no matched_posters key, in a legacy
 // deployment and in a connector deployment whose store holds posters.
 func TestJSONShape_MatchedPostersAbsentWhenUnused_B(t *testing.T) {
@@ -609,7 +609,7 @@ func TestJSONShape_MatchedPostersAbsentWhenUnused_B(t *testing.T) {
 	}
 }
 
-// # posters on hits shape (t3.4oh.j7.31.pe, SR-9.2 / SR-17)
+// # posters on hits shape
 //
 // Every result envelope whose constituents were posted by a known poster
 // carries a `posters` list: each entry has exactly poster_id,
@@ -618,7 +618,7 @@ func TestJSONShape_MatchedPostersAbsentWhenUnused_B(t *testing.T) {
 // omitted) when the poster has no current name. The field is additive:
 // a legacy-corpus envelope (free-form authors, no poster records) keeps
 // exactly fullEnvelopeKeysB and its raw bytes carry no `posters` key.
-// The connector state is loadPosterStateB's (Epic 9's JSONL main
+// The connector state is loadPosterStateB's (the JSONL main
 // fixture); every channel-one message is a singleton envelope in lexical
 // mode, one per poster.
 
@@ -776,7 +776,7 @@ func TestJSONShape_HitPostersAuthorFilterUnchanged_B(t *testing.T) {
 	}
 }
 
-// TestJSONShape_HitPostersAbsentOnLegacy_B pins SR-17 additivity on the
+// TestJSONShape_HitPostersAbsentOnLegacy_B pins additivity on the
 // legacy corpus: in browse and lexical mode every envelope keeps exactly
 // fullEnvelopeKeysB, and the raw JSON bytes carry no posters key.
 func TestJSONShape_HitPostersAbsentOnLegacy_B(t *testing.T) {

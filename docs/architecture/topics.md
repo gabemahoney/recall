@@ -160,7 +160,7 @@ each operation's documented parameter order:
    key, values, owner, intent, so an admin add with an invalid key and
    a malformed owner gets the key error. When the operation takes a
    cursor, cursor exclusivity is its first tier-5 check and the owner
-   check follows it (SR-9.4). An admin-issued cursor carries its
+   check follows it. An admin-issued cursor carries its
    target, so an admin call with a cursor never gets the owner-required
    refusal.
 
@@ -216,7 +216,7 @@ order:
    comes first among the `owner` checks. It is
    `PendingTopicTarget.CheckOwner`, run at `owner`'s documented
    parameter position (add: key, values, owner, intent) and after
-   cursor exclusivity when the operation takes a cursor (SR-9.4).
+   cursor exclusivity when the operation takes a cursor.
 6. **Embedder.** Embedding backend unavailable (semantic and hybrid
    search only).
 7. **Limits.** Total raw text bytes, then supplied-item count, then the
@@ -1184,9 +1184,9 @@ Migration 020 adds the owner/model/outcome index for upgrade priority checks
 and ordered backlog prefixes (§14). Its owner guard likewise keeps unqualified
 model reads on their model-prefixed indexes.
 
-**Recorded SRD deviation.** The authorized index repair permits 019 to rebuild
-these two existing E7 indexes despite the SRD's no-existing-object-change
-restriction. A forward migration must repair databases that already applied
+**Forward index repair.** Migration 019 is the narrow exception to the
+rule against changing existing schema objects: it rebuilds these two indexes.
+A forward migration must repair databases that already applied
 018, and the guards prevent full partial-index scans on global paths.
 Migrations 015–018 remain immutable. This changes no logical rows, table
 constraints, read bounds or write/vector/spacing limits.
@@ -1443,8 +1443,8 @@ records and durable retries).
 - Every failed value's latest attempt is in the current phase number,
   including failed nonmembers and retries that are not yet due.
 
-SR-11.4/11.5 specify phase behavior and completion conditions without a
-phase-drain deadline. The release test's
+The phase behavior and completion conditions impose no phase-drain deadline.
+The release test's
 [phase-drain budget](../guides/test-writing-guide.md#topics) is independent of
 the foreground freshness targets.
 
@@ -1538,7 +1538,7 @@ One value-table set UPDATE, with one JSON array of value numbers, clears the
 model and key version together. It also clears a nonfailed value's
 first-outcome phase number; a failed value retains its first outcome.
 
-**Approved SRD deviation: partial-row obsolete-vector deletion.** The model
+**Partial-row obsolete-vector deletion.** The model
 list has no size bound. Across 252 models, one value can retain 251 obsolete
 vectors alongside its current vector. Whole-row admission cannot
 make progress on that value within the unchanged 250-vector cap. The deletion
@@ -1883,7 +1883,7 @@ that scan. [Vector-space clean-up](#vector-space) bounds the retained chunks;
 its outstanding-work verdict is separate from the awaiting-purge count and
 never selects the KNN form. The 1 s search target (§26) does not guarantee
 latency for an arbitrary number of deep-read statements. Measured results
-belong only in the ticket.
+belong only in the external run record.
 
 ## 11. Liveness
 
@@ -2174,7 +2174,7 @@ would find.
 
 ### Owner-scoped background read-only checks
 
-**Background read-only checks** are one approved SR-8.1 exception covering
+**Background read-only checks** are one approved exception covering
 only indexed ordinary-work selection, backlog selection and the phase-end
 check. Each traversal is scoped to **one owner**, outside any write
 transaction, with no write lock or owner lease. Each owner-qualified traversal
@@ -2405,7 +2405,7 @@ selection/outcome, phase-check and phase-end SQL, migration 017's index and
 migrations 018–020's guarded disjoint ranges without temporary sorts or
 materialization. The plan helper rejects every real value-table `SCAN`, even
 through a partial or covering index. Regression checks preserve the canonical
-pre-E7 `ORDER BY` sort profiles, exercise sparse state/model paths with VM
+earlier `ORDER BY` sort profiles, exercise sparse state/model paths with VM
 full-scan and sort counters, and cover the 018-to-019 upgrade's row preservation
 and idempotence, plus migration 020's additive index and idempotence. Upgrade
 selection regressions assert exact raw counts at early, middle and late
@@ -2545,7 +2545,8 @@ with explicitly supplied embedding inputs. Surface coverage includes:
   compilation and vetting provide no real-backend measurement. Successful
   validation of the current implementation's freshness, ranking, write-lock
   holds and release wall time under the complete real-model release workload
-  remains pending. Measurements and run history belong only in the tickets.
+  remains pending. Measurements and run history belong only in external run
+  records.
 - The shared identity, admin, parity, liveness, isolation, query-log and
   never-exposed tables cover semantic and hybrid, counts and scores included.
   Query text remains allowed only in the query log's designated field;
@@ -2610,7 +2611,7 @@ Its surface-specific coverage is:
   `AliasRemove` results. Fixtures, raw-input builders and held-call collection
   are documented in the [test writing guide](../guides/test-writing-guide.md#topics).
 
-- **`internal/core/topics_identity_test.go`**: every SR-1.1 deployment
+- **`internal/core/topics_identity_test.go`**: every deployment
   state against the whole caller roster (`testkit.CallerRosterEntry`'s
   Topic expectation), on both core forms; that message-visibility
   settings change no outcome; that admin needs a present secret; no
@@ -3342,7 +3343,7 @@ under the owner, and the keys are derived from them. Every statement is in the
 transaction record (§13) with its table class, kind and rows, so the tests prove
 the limits from the record.
 
-**Recorded SRD deviation: merge-batch set statements (SR-8.1).** A batch
+**Merge-batch set-statement exception.** A batch
 performing physical merge work may use one set UPDATE plus one set DELETE per
 value or value-index table. The original rule's purpose is to prevent per-row
 statements; the set pair preserves that purpose while allowing live rows to
@@ -3357,7 +3358,7 @@ records have no merge-work marker. Two UPDATEs, two DELETEs, larger combinations
 and an UPDATE/DELETE pair in any unrelated batch remain invalid. The 1,000-row
 budget, 250-vector cap, 64-vector inline limit, read bounds and 150 ms batch
 spacing are unchanged. The shared source-and-probe read bound (§23) enforces
-SR-8.1; it is not a further deviation.
+the ordinary batch rules; it is not a further exception.
 
 ### Who deletes a Topic
 
@@ -3582,7 +3583,7 @@ the failure caused by deleting the highest chunk. The copy pin leaves chunk
 id gaps and checks real-row-id pairing, KNN results and allocation of a new
 chunk after `VACUUM INTO`, the driver's backup API and in-place VACUUM.
 An SQL dump and restore can renumber real blob row ids after those gaps;
-the [operator backup rule](../operator/setup.md#backup-rule-sr-11) preserves
+the [operator backup rule](../operator/setup.md#backup-rule) preserves
 the pairing. The pins run through `store.Open` on the shipped SQLite 3.47.0
 WASM bundle (`internal/sqlitewasm`, including its schema-hash allocation
 patch), ncruces/go-sqlite3 v0.20.0 and sqlite-vec v0.1.6. A native substitute
@@ -4283,7 +4284,7 @@ disappears returns the not-found page with count 0.
 
 ## 26. Performance targets
 
-SR-16.1 defines these design targets at seven distinct owner callers, each
+These design targets apply at seven distinct owner callers, each
 holding 25,000 English values of at most 1 KiB across 100 Topics of 250 values
 with two aliases per Topic, under default caps:
 
@@ -4317,16 +4318,16 @@ govern physical work rather than a blanket assumption about non-delete writes.
 
 `testkit/topic_perf_dataset.go` owns the workload, sample minima and
 `TopicPerfOperationP95`, `TopicPerfMergeP95`, `TopicPerfSearchP95` and
-`TopicPerfHoldP95` constants. The release-tagged `TestTopicsPerf_SR161` in
+`TopicPerfHoldP95` constants. The release-tagged `TestTopicsPerf_FullWorkload` in
 `test/acceptance/topics_perf_test.go` asserts these targets through reused MCP
 owner sessions. It runs only through the `Makefile` release gate after
 pre-flight, serially with all other timing work on the shared embedder.
 The [test conventions](../guides/test-writing-guide.md#topics) and testkit
 package comment describe setup and ownership. Measured results belong only
-in the ticket; these design targets remain unproven until an authorized real
-release run records them.
+in the external run record; these design targets remain unproven until an
+authorized real release run records them.
 
-SR-16.2's release-tagged `TestTopicsWriteLock_SR162` in
+The release-tagged `TestTopicsWriteLock_HoldSpacingAndAvailability` in
 `test/acceptance/topics_writelock_test.go` checks the absolute 250 ms
 `TopicHoldLimit` and minimum 150 ms `TopicBatchSpacing` under the full
 25,000-value worst cases against running serve with the real backend.
@@ -4338,7 +4339,7 @@ the measured non-seed windows. Untagged tests record holds, with the narrow
 fake-model assertion does not establish compliance under the full real-model
 release workload. Successful validation of the current implementation
 under the complete real-model release workload remains pending; measurements
-and run history belong only in the tickets.
+and run history belong only in the external run records.
 
 The foreground classes cover full-Topic delete and asymmetric merges in both
 directions, small alias writes on a full Topic, the maximum-key Topic, bulk
@@ -4399,7 +4400,7 @@ workload premises and exact directory cleanup ownership are described once in th
 [test conventions](../guides/test-writing-guide.md#topics) and testkit package
 comment. This timing test runs serially through the same authorized release
 gate and pre-flight; measured waits, holds, gaps and verdicts belong only in
-test logs and the ticket.
+test logs and the external run record.
 
 ## The embedder gate
 

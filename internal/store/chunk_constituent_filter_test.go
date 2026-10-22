@@ -1,8 +1,8 @@
 package store
 
-// Store-level coverage for ConstituentFilter (chunks.go): the SR-5.2
+// Store-level coverage for ConstituentFilter (chunks.go): the
 // chunk admission pre-filter that ListChunkIDs and LexicalSearchChunks
-// evaluate in SQL through constituentExists (b.x4h). Which chunks and
+// evaluate in SQL through constituentExists. Which chunks and
 // constituents a query admits is pinned end to end through core.Query in
 // internal/core/chunk_filter_admission_test.go. This file covers what
 // those tests cannot see:
@@ -18,7 +18,7 @@ package store
 //     must still return the right chunks (it binds as one JSON array).
 //     Correctness only; no timing.
 //
-// Helpers come from schema_test.go (openStoreB, makeItemB), which
+// Helpers come from schema_test.go (openSchemaStore, makeSchemaItem), which
 // fabricate synthetic items outside the testkit corpus.
 
 import (
@@ -46,7 +46,7 @@ func planTouches(line, verb, alias string) bool {
 // primary-key lookup (alias i). No items index range or ItemIDs list may
 // drive the join, and items is never scanned.
 func TestConstituentExists_PlanDrivesJoinFromConstituents(t *testing.T) {
-	s := openStoreB(t)
+	s := openSchemaStore(t)
 	ctx := context.Background()
 
 	window := ListFilter{
@@ -120,7 +120,7 @@ func writeChunkCF(t *testing.T, s *Store, prefix string) (int64, []int64) {
 	)
 	for _, suffix := range []string{"-1", "-2"} {
 		text := "constituent " + prefix + suffix
-		it, err := s.InsertItem(ctx, makeItemB(prefix+suffix, text))
+		it, err := s.InsertItem(ctx, makeSchemaItem(prefix+suffix, text))
 		if err != nil {
 			t.Fatalf("InsertItem %s%s: %v", prefix, suffix, err)
 		}
@@ -154,7 +154,7 @@ func writeChunkCF(t *testing.T, s *Store, prefix string) (int64, []int64) {
 // variables) holding one constituent of the kept chunk and no constituent
 // of the dropped one. Both primitives must return exactly the kept chunk.
 func TestConstituentFilter_ItemIDsBeyondBindVariableLimit(t *testing.T) {
-	s := openStoreB(t)
+	s := openSchemaStore(t)
 	ctx := context.Background()
 	if err := s.SetActiveModelID(ctx, modelIDCF); err != nil {
 		t.Fatalf("SetActiveModelID: %v", err)

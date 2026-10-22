@@ -1,6 +1,6 @@
 package worker
 
-// The Topic vector-pass worker (SR-11.2, SR-11.5, SR-11.6) runs deletion
+// The Topic vector-pass worker runs deletion
 // and stale-vector batches, one transaction at a time. Design:
 // docs/architecture/topics.md, "Vector-pass store APIs". Every serve starts
 // it through Runtime.StartTopicBackground after model reconciliation (when

@@ -1,6 +1,6 @@
 package harness
 
-// PATH-shadowing `recall` wrapper for the eval agent (SR-8.1/8.2).
+// PATH-shadowing `recall` wrapper for the eval agent.
 //
 // The eval agent runs a Bash tool that may invoke `recall ...`. To
 // guarantee the agent's calls can never touch the user's real recall
@@ -11,7 +11,7 @@ package harness
 //   - Strips every agent-supplied `--state-dir <val>` (two-token) and
 //     `--state-dir=<val>` (one-token) occurrence from argv, uniformly
 //     (even past a `--` positional terminator — fail-closed isolation
-//     beats plan fidelity, per SR-8.2 scope note). A trailing bare
+//     beats plan fidelity, scope note). A trailing bare
 //     `--state-dir` with no value is dropped without consuming past
 //     end of argv.
 //   - Appends the eval's `--state-dir <eval-state-dir>` AFTER all
@@ -63,7 +63,7 @@ package harness
 //     argument values.
 //
 // The Go Executor.Run path calls the real binary directly by BinPath
-// and does NOT go through this wrapper (SR-8.2 scope note).
+// and does NOT go through this wrapper (scope note).
 
 import (
 	"fmt"
@@ -116,7 +116,7 @@ type WrapperSpec struct {
 // subdirectory) contains whitespace or shell metacharacters. All four
 // are harness-controlled, so failing loud is
 // preferable to producing a script whose behavior depends on how the
-// shell tokenizes an embedded path (mirrors SR-2.2's whitespace-free
+// shell tokenizes an embedded path (mirrors the whitespace-free
 // path rule).
 func MaterializeWrapper(spec WrapperSpec) (wrapperPath, pathEnv string, err error) {
 	if spec.BinPath == "" {
@@ -186,7 +186,7 @@ func MaterializeWrapper(spec WrapperSpec) (wrapperPath, pathEnv string, err erro
 // holds a copy of it until it execs, and exec of the file fails with
 // ETXTBSY ("text file busy", golang/go#22315) until then. It mirrors
 // testkit.WriteExecutable, which this package cannot import: the eval
-// programs (test/eval/cmd/eval, test/eval/cmd/loadstate) link it, and no
+// programs (including test/eval/cmd/eval) link it, and no
 // program may link testkit (TestProctmp_LinkedOnlyIntoTests).
 func writeExecutable(path string, content []byte, perm os.FileMode) error {
 	syscall.ForkLock.RLock()
@@ -272,7 +272,7 @@ func generateWrapperScript(spec WrapperSpec) string {
 	// POSIX has no clean "empty" set -- (set -- with no args resets
 	// to the script's original argv on some old shells; the sentinel
 	// trick is portable). We also apply stripping uniformly — no
-	// `--` special-case — because SR-8.2 explicitly chooses
+	// `--` special-case — because the wrapper explicitly chooses
 	// fail-closed isolation over `--`-terminator plan fidelity.
 	// Detect help-intent invocations: any `--help`/`-h` present, or first
 	// token is `help` (cobra's built-in help subcommand). For help-intent
@@ -287,7 +287,7 @@ func generateWrapperScript(spec WrapperSpec) string {
 	// if the agent smuggles other flags alongside --help, cobra still
 	// renders help and performs no action. Agent-supplied `--state-dir`
 	// values are stripped BEFORE this detection, unconditionally, per
-	// SR-8.2 (fail-closed isolation).
+	// (fail-closed isolation).
 	b.WriteString("# Rebuild argv without any --state-dir / --state-dir=... occurrences,\n")
 	b.WriteString("# and note whether the invocation is help-intent (see comment in wrapper.go).\n")
 	b.WriteString("__recall_help=0\n")

@@ -1,9 +1,9 @@
 package slackconn
 
-// The Q32 fallback (SR-5.4, SR-5.2): when thread_reread_window (D) is
+// The older band fallback: when thread_reread_window (D) is
 // shorter than thread_horizon, the part of the horizon older than D,
 // the band, is re-read the same way as the per-cycle pass re-reads the
-// newest D, once per rescan_period. See the package comment's "Q32
+// newest D, once per rescan_period. See the package comment's "Older band
 // fallback" section for the rules; this file holds the band's steps.
 //
 // # Schedule

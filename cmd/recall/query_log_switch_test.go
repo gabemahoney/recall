@@ -1,6 +1,6 @@
 package main
 
-// CLI-tier tests for the SR-3/SR-4/SR-7.3 query-log switch
+// CLI-tier tests for the query-log switch
 // (RECALL_QUERY_LOG). These drive Execute in-process (run() + isolate()
 // with t.Setenv) — the subprocess CLI path is acceptance-tier RunCLI,
 // covered separately. The switch is resolved per invocation because the
@@ -11,7 +11,7 @@ package main
 // literals. --json page assertions route through the centralized
 // unmarshalQueryPage / queryPageRequestID helpers, and the state-dir
 // query_log store is read through the sole testkit reader
-// (testkit.ReadQueryLogStateDir); no test here hand-writes SQL (SR-7.3).
+// (testkit.ReadQueryLogStateDir); no test here hand-writes SQL.
 // No corpus text literals — scope/source/order come from testkit data.
 
 import (
@@ -28,7 +28,7 @@ import (
 // queryLogRowCount reads every query_log row for the given state dir via
 // the sole testkit reader and returns the count. A fresh query normally
 // writes exactly one row and a continuation appends to that SAME row
-// (never inserts a second), so under the SR-3 off switch the invariant is
+// (never inserts a second), so with capture off the invariant is
 // zero rows across the whole chain.
 func queryLogRowCount(t *testing.T, stateDir string) int {
 	t.Helper()
@@ -59,7 +59,7 @@ func decodePageSwitch(t *testing.T, stdout string) pageChainCursorSwitch {
 	return page
 }
 
-// TestQueryLogSwitch_OffWritesZeroRowsAcrossChain_B pins SR-3: with
+// TestQueryLogSwitch_OffWritesZeroRowsAcrossChain_B pins with
 // RECALL_QUERY_LOG=off, a fresh query AND its continuation both suppress
 // every query_log write, while the --json wire shape stays schema-
 // identical (still a page with results + a well-formed request_id echoed
@@ -147,7 +147,7 @@ func TestQueryLogSwitch_OffWritesZeroRowsAcrossChain_B(t *testing.T) {
 	}
 }
 
-// TestQueryLogSwitch_InvalidValueNonZeroExit_B pins SR-3/SR-7.3: an
+// TestQueryLogSwitch_InvalidValueNonZeroExit_B pins an
 // unrecognized RECALL_QUERY_LOG value errors the command with a non-zero
 // exit, an error naming the variable and BOTH accepted values, and a
 // clean stdout (no partial page leaks when the invocation is rejected
@@ -207,8 +207,8 @@ func TestQueryLogSwitch_UnsetWritesRows_B(t *testing.T) {
 	}
 }
 
-// TestQueryLogSwitch_OffRefusedConnectorQueryWritesZeroRows_B pins SR-3
-// for caller refusals (SR-11.3): in a connector deployment over an
+// TestQueryLogSwitch_OffRefusedConnectorQueryWritesZeroRows_B pins
+// for caller refusals: in a connector deployment over an
 // existing database, a CLI query refused "caller identity missing" or
 // "caller not recognized" with RECALL_QUERY_LOG=off exits non-zero and
 // writes zero query_log rows. The same undeclared query with the switch

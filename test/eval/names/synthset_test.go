@@ -12,13 +12,13 @@ package names
 // Every poster ID, name token and query text is a placeholder generated
 // from an index at run time (synthPosterID, synthGiven, synthFamily,
 // synthQueryText), never a typed person's name or a committed-set ID;
-// any real name a test needs comes from testkit constants (SR-18.2).
+// any real name a test needs comes from testkit constants.
 //
 // Layout: query i labels poster i, so a set with n queries has posters
 // 0..n-1 plus one distractor poster n that no query labels. Queries are
 // numbered across categories in the fixed category order. Two sources:
 // synthCorpusSource (kind corpus, CC0) feeds poster names and every
-// category and is the source of every entry; synthPRDSource (kind prd)
+// category and is the source of every entry; synthProjectSource (kind project-example)
 // feeds only nicknames and no entry uses it, so a test can break it
 // without touching any entry.
 //
@@ -45,9 +45,9 @@ import (
 
 // Placeholder IDs of the synthetic set.
 const (
-	synthNativePrefix = "U0SYNTH"
-	synthCorpusSource = "synth-corpus"
-	synthPRDSource    = "synth-prd"
+	synthNativePrefix  = "U0SYNTH"
+	synthCorpusSource  = "synth-corpus"
+	synthProjectSource = "synth-project"
 )
 
 // synthCounts is the number of queries per category; a category absent
@@ -137,10 +137,10 @@ func synthProvenance() Provenance {
 				Retrieved: "2026-01-02", Feeds: feedsAll, SelectionMethod: "generated from an index",
 			},
 			{
-				ID: synthPRDSource, Kind: KindPRD,
-				Title: "synthetic prd", URL: "https://example.org/synth-prd",
-				License: LicensePRD, LicenseURL: "https://example.org/synth-prd/license",
-				Retrieved: "2026-01-02", Feeds: []string{string(Nickname)}, SelectionMethod: "named by the PRD",
+				ID: synthProjectSource, Kind: KindProjectExample,
+				Title: "synthetic project example", URL: "https://example.org/synth-project",
+				License: LicenseProjectExample, LicenseURL: "https://example.org/synth-project/license",
+				Retrieved: "2026-01-02", Feeds: []string{string(Nickname)}, SelectionMethod: "named by the project",
 			},
 		},
 	}
@@ -170,8 +170,8 @@ const synthCapRule = "synth-cap"
 
 // addUncapped adds a cap selection rule whose uncapped rows, one per
 // category in the fixed order, match the current queries: targets with
-// an entry equal the category's queries not from synthPRDSource (each
-// such target yields one query; PRD examples are not counted), and
+// an entry equal the category's queries not from synthProjectSource (each
+// such target yields one query; project examples are not counted), and
 // eligible entries are one more than that. It returns the rule for
 // mutation.
 func (s *synthSet) addUncapped() *SelectionRule {
@@ -179,7 +179,7 @@ func (s *synthSet) addUncapped() *SelectionRule {
 	for _, c := range Categories() {
 		n := 0
 		for _, q := range s.Queries {
-			if q.Category == c && q.Source != synthPRDSource {
+			if q.Category == c && q.Source != synthProjectSource {
 				n++
 			}
 		}

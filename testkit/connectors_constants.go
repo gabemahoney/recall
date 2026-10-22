@@ -1,12 +1,12 @@
 package testkit
 
-// Constants of the connectors.yaml fixture family (SR-18.2): instance
+// Constants of the connectors.yaml fixture family: instance
 // names, cycle settings and the distinctive values the invalid
 // variants plant, so a "never echoed" check can search an error or a
 // status text for them. Builders are in connectors_fixture.go. Every
-// name is a host-neutral placeholder (REQ-0).
+// name is a host-neutral placeholder.
 //
-// The distinctive planted values are registered in the SR-10.1
+// The distinctive planted values are registered in the
 // deny-set (AllConnectorsFixtureLiterals, see lint_test.go); the
 // instance names are generic and are not.
 
@@ -164,7 +164,7 @@ const (
 )
 
 // AllConnectorsFixtureLiterals enumerates the distinctive planted
-// literals for the SR-10.1 deny-set: the stem every planted string
+// literals for the deny-set: the stem every planted string
 // carries, the mixed-case malformed-name prefix, and the planted
 // durations. The instance names are generic and not listed.
 var AllConnectorsFixtureLiterals = []string{

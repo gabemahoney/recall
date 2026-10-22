@@ -1,13 +1,13 @@
 package ident_test
 
-// Tests: the SR-1 identifier rules in internal/ident — instance names
-// (SR-1.1), poster IDs (SR-1.2), conversation references and JSONL
-// external IDs (SR-1.3), the connector item mapping onto source, scope
-// and author (SR-1.1, SR-1.4), and the package's stdlib-only leaf
+// Tests: the identifier rules in internal/ident — instance names,
+// poster IDs, conversation references and JSONL
+// external IDs, the connector item mapping onto source, scope
+// and author, and the package's stdlib-only leaf
 // property. Every placeholder ID comes from testkit's connector-contract
-// constants (SR-18.2).
+// constants.
 //
-// Not covered here: config-level instance errors (Epic 10) and the
+// Not covered here: config-level instance errors and the
 // persisted tables keyed by these identifiers (internal/store
 // schema_test.go).
 
@@ -72,7 +72,7 @@ func TestValidateInstanceName(t *testing.T) {
 	}
 }
 
-// TestParseRef covers SR-1.2 and SR-1.3 well-formedness. Poster IDs
+// TestParseRef covers well-formedness. Poster IDs
 // and conversation references share one form, so every case runs
 // through both parsers.
 func TestParseRef(t *testing.T) {
@@ -223,7 +223,7 @@ func TestComposeRef(t *testing.T) {
 	}
 }
 
-// TestCompare covers SR-1.2's bytewise comparison: no case folding, no
+// TestCompare covers bytewise comparison: no case folding, no
 // Unicode normalization, no numeric ordering.
 func TestCompare(t *testing.T) {
 	precomposed := testkit.ContractInstance + sep + "\u00e9"
@@ -252,8 +252,8 @@ func TestCompare(t *testing.T) {
 	}
 }
 
-// TestNativePredicates covers the native-part rule (SR-1.2: colon
-// allowed) against the composable rule (SR-1.3: no colon).
+// TestNativePredicates covers the native-part rule (colon
+// allowed) against the composable rule (no colon).
 func TestNativePredicates(t *testing.T) {
 	cases := []struct {
 		name           string
@@ -288,7 +288,7 @@ func TestNativePredicates(t *testing.T) {
 	}
 }
 
-// TestExternalID covers JSONL external ID composition (SR-1.3).
+// TestExternalID covers JSONL external ID composition.
 func TestExternalID(t *testing.T) {
 	conv, msg := testkit.ContractConversationNative, testkit.ContractMessageNative
 	cases := []struct {
@@ -374,8 +374,7 @@ func TestMapItem(t *testing.T) {
 }
 
 // TestErrorsDoNotEchoInput pins the package contract that a validation
-// error never contains the rejected value (config loading relies on it,
-// SR-3.4).
+// error never contains the rejected value (config loading relies on it).
 func TestErrorsDoNotEchoInput(t *testing.T) {
 	bad := "Bad" + testkit.ContractPosterNative
 	reserved := ident.ReservedInstanceName

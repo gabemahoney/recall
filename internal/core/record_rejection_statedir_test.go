@@ -1,7 +1,7 @@
 package core_test
 
-// State-dir variant tests for the record-rejection seam
-// (t3.d9w.ta.jb.ma, SR-1.3). This file is the core-tier witness for
+// State-dir variant tests for the record-rejection seam.
+// This file is the core-tier witness for
 // core.RecordRejectionStateDir — the CLI one-shot analogue of
 // QueryPageStateDir that opens the store, records the rejection through
 // the swallow wrapper, and closes, but DIVERGES by swallowing EVERY
@@ -22,8 +22,7 @@ package core_test
 //
 // # Non-scope
 //
-// CLI wiring of this variant (how cmd/recall reaches it) is a LATER epic
-// and is not exercised here. The binding purity of the CLI package (that
+// CLI wiring of this variant (how cmd/recall reaches it) is exercised separately. The binding purity of the CLI package (that
 // cmd/recall never imports internal/store) is covered by
 // test/acceptance/binding_purity_test.go, not this file. The in-process
 // wrapper RecordRejection (nil-store no-op, live-handle write, broken-table
@@ -70,7 +69,7 @@ func unresolvableStateDir(t *testing.T) (stateDir, blockingFile string) {
 }
 
 // TestRecordRejectionStateDir_UnresolvableDir_SilentlyUnrecorded pins the
-// SR-1.3 divergence from QueryPageStateDir: when the store cannot even be
+// Difference from QueryPageStateDir: when the store cannot even be
 // opened (state dir under a regular file), RecordRejectionStateDir
 // propagates NO error (it returns nothing at all), does not panic, emits
 // ZERO bytes when no diagnostics writer is supplied, and leaves no store
@@ -109,7 +108,7 @@ func TestRecordRejectionStateDir_UnresolvableDir_SilentlyUnrecorded(t *testing.T
 
 // TestRecordRejectionStateDir_OpenFailure_AtMostOneDiagLine pins the
 // diagnostics side-channel bound on the open-failure path: with a writer
-// supplied, the swallowed open failure writes AT MOST one line (SR-1.3).
+// supplied, the swallowed open failure writes AT MOST one line.
 // RecordRejectionStateDir swallows the open error before RecordRejection
 // runs, so — unlike a store-WRITE failure — the current contract emits
 // nothing here; the assertion pins the upper bound (no multi-line spew,
@@ -122,7 +121,7 @@ func TestRecordRejectionStateDir_OpenFailure_AtMostOneDiagLine(t *testing.T) {
 	core.RecordRejectionStateDir(ctx, stateDir, &diag, sampleRejectionInputs())
 
 	if got := strings.Count(strings.TrimRight(diag.String(), "\n"), "\n"); diag.Len() > 0 && got > 0 {
-		t.Errorf("diagnostics writer got %d newlines (%d+ lines); SR-1.3 permits at most one line on failure:\n%s",
+		t.Errorf("diagnostics writer got %d newlines (%d+ lines); the contract permits at most one line on failure:\n%s",
 			got, got+1, diag.String())
 	}
 }

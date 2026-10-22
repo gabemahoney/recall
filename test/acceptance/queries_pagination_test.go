@@ -1,6 +1,6 @@
 package acceptance
 
-// SR-10.4 pagination coverage. Runs every shipped pagination entry
+// pagination coverage. Runs every shipped pagination entry
 // through the shared testkit runner against a freshly-loaded corpus
 // and asserts all pass. Per-entry t.Run gives a failure the exact
 // entry name and its file:line origin. Also asserts (defensively)

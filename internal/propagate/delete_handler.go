@@ -1,6 +1,6 @@
 package propagate
 
-// Delete propagation handler (E11 Task 2, SR-2.3).
+// Delete propagation handler.
 //
 // # Delete handler in one sentence
 //
@@ -16,14 +16,14 @@ package propagate
 // NewDeleteWorker, Start / Stop / Drain / DrainN / ProcessOne,
 // in-memory exponential backoff, RequeueInProgress on Start-side and
 // Stop-side unwind, malformed payload → FailPending, deleted / missing
-// item → complete-no-op. Copying that shape means the SR-9 crash-safety
+// item → complete-no-op. Copying that shape means the crash-safety
 // arguments written against EditWorker transfer verbatim.
 //
 // # ID retirement
 //
 // Deleting an item removes the row. items.id is AUTOINCREMENT so
-// sqlite_sequence guarantees the internal ID is never reused (PM
-// decision: allocator-internal state only — NOT queryable, NOT
+// sqlite_sequence guarantees the internal ID is never reused
+// (allocator-internal state only — NOT queryable, NOT
 // surfaced on any API). No retirement table exists; a subsequent
 // ingest of the same (source, external_id) receives a fresh internal
 // ID via ordinary AUTOINCREMENT allocation.
@@ -226,7 +226,7 @@ func (w *DeleteWorker) ProcessOne(ctx context.Context) (bool, error) {
 
 // deletePayload mirrors the shape core.IngestSink writes into the
 // PendingDeletePropagate payload (see internal/core/ingest.go). Adding
-// fields is safe; removing them is not — this is the E1/E11 contract.
+// fields is safe; removing them is not — this is the ingest-to-propagation contract.
 type deletePayload struct {
 	Source     string `json:"source"`
 	ExternalID string `json:"external_id"`

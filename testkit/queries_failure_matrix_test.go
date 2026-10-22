@@ -1,13 +1,13 @@
 package testkit
 
-// SR-8 failure-matrix entry-schema tests (t3.o7w.yr.sc.wu).
+// failure-matrix entry-schema tests.
 //
 // Coverage:
 //   - Shipped fixtures under testdata/queries/failure_matrix/ all parse,
 //     each carries a valid FaultMode + ExpectedStatusTriple, and the
 //     expected reasons match the availability package's exported reason
 //     constants exactly (via FaultModeReason). This is the mechanical
-//     check the task-2 runner will lean on: if the ticked-off expected
+//     check the runner will lean on: if the ticked-off expected
 //     status shape drifts from availability's canon, the entries fail
 //     here before the runner ever runs.
 //   - Every FaultMode in AllFaultModes has at least one shipped entry
@@ -46,7 +46,7 @@ func TestFailureMatrix_ShippedEntriesPinExpectedShapes(t *testing.T) {
 	h := Load(t)
 	entries := LoadQueriesInCategory(t, h, "failure_matrix")
 	if len(entries) == 0 {
-		t.Fatalf("no shipped failure_matrix entries — SR-8 row coverage requires %d", len(AllFaultModes))
+		t.Fatalf("no shipped failure_matrix entries — row coverage requires %d", len(AllFaultModes))
 	}
 
 	seenFaults := map[FaultMode]int{}
@@ -76,10 +76,10 @@ func TestFailureMatrix_ShippedEntriesPinExpectedShapes(t *testing.T) {
 				t.Errorf("ingest.reason %q does not contain pinned availability reason %q",
 					e.ExpectedStatus.Ingest.Reason, pinnedReason)
 			}
-			// Aggregator shape rules (SR-8 D5).
+			// Aggregator shape rules.
 			if e.Fault.QueryPathStaysUp() {
 				if e.ExpectedStatus.Query.State != StatusStateOperational {
-					t.Errorf("query.state = %q; fault=%s is ingest-only (SR-8 D5), want %q",
+					t.Errorf("query.state = %q; fault=%s is ingest-only, want %q",
 						e.ExpectedStatus.Query.State, e.Fault, StatusStateOperational)
 				}
 				if e.ExpectedQueryError != "" {
@@ -113,9 +113,9 @@ func TestFailureMatrix_ShippedEntriesPinExpectedShapes(t *testing.T) {
 		})
 	}
 
-	// SR-8 three-row coverage: every non-SQLite FaultMode has at least
+	// three-row coverage: every non-SQLite FaultMode has at least
 	// one shipped entry. SQLite-down stays unit-tier-only per the
-	// COVERAGE.md documented exception (E14 amendment).
+	// COVERAGE.md documented exception (amendment).
 	for _, fm := range AllFaultModes {
 		if seenFaults[fm] == 0 {
 			t.Errorf("no shipped failure_matrix entry for fault=%s", fm)
@@ -128,7 +128,7 @@ func TestFailureMatrix_ShippedEntriesPinExpectedShapes(t *testing.T) {
 // exported reason constants. A reason-string rename in
 // internal/availability/types.go must break here so the failure-matrix
 // entries and the runner never silently drift out of sync with the
-// SR-8 contract.
+// contract.
 func TestFaultModeReason_MatchesAvailabilityConstants(t *testing.T) {
 	cases := []struct {
 		mode FaultMode

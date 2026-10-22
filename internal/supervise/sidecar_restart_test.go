@@ -1,6 +1,6 @@
 package supervise_test
 
-// Scope: each sidecar's own supervision (SR-16.2, SR-16.4, Epic 4 AC 1),
+// Scope: each sidecar's own supervision,
 // table-driven over the embedder and the chunker. A real supervisor (the
 // testkit hook binary) runs the fake as serve and as both sidecars;
 // asserted from the fakes' records, the durable child state and the

@@ -2,8 +2,8 @@
 
 package acceptance
 
-// Scope: the visibility-overhead target, SR-20 as amended (Epic 13),
-// Epic 13 AC 6, release tier. In each query mode (browse, lexical, semantic,
+// Scope: the visibility-overhead target, release tier. In each query mode
+// (browse, lexical, semantic,
 // hybrid), an accepted caller's p95 in enforced mode is at most
 // max(1.2 x open p95, open p95 + 1 ms), the open-mode p95 measured on
 // the same corpus: at least 50,000 messages in at least 50
@@ -14,7 +14,7 @@ package acceptance
 // VisibilityOverheadAllowance, VisibilityOverheadBoundText) and applies
 // it (VisibilityPerfMode.Bound and WithinBound,
 // VisibilityPerfResult.WithinBound). The test computes the bound itself
-// from SR-20's literals (1.2 and 1 ms) and checks testkit's against it.
+// from the contract’s literals (1.2 and 1 ms) and checks testkit's against it.
 //
 // The measurement is testkit.MeasureVisibilityOverhead at its defaults:
 // the seeded connector corpus (test/perf/backlog, testkit.VisibilityPerfSeed)
@@ -23,8 +23,8 @@ package acceptance
 // over one store handle, the open arm under the explicit open decision
 // and the enforced arm through the caller gate of the resolved
 // deployment; only the query texts are embedded live, once each, through
-// RECALL_TEI_ENDPOINT. The test logs the helper's summary for the
-// ticket (a row per mode with the bound applied and its verdict, and a
+// RECALL_TEI_ENDPOINT. The test logs the helper's summary in the
+// test log (a row per mode with the bound applied and its verdict, and a
 // last line with the amended verdict over every mode), then one line per
 // mode adding the absolute delta. It fails on any mode over the bound,
 // and when a WithinBound verdict (a mode's, or the run's, which the
@@ -59,7 +59,7 @@ import (
 )
 
 // visibilityPerfMinMessages, visibilityPerfMinConversations and
-// visibilityPerfCallerConversations are SR-20's corpus floor.
+// visibilityPerfCallerConversations are the contract’s corpus floor.
 const (
 	visibilityPerfMinMessages         = 50_000
 	visibilityPerfMinConversations    = 50
@@ -67,24 +67,24 @@ const (
 )
 
 // TestVisibilityOverheadPerf measures every mode's enforced and open
-// p95 on the SR-20 corpus and fails when any mode's enforced p95
+// p95 on the corpus and fails when any mode's enforced p95
 // exceeds the amended bound.
 func TestVisibilityOverheadPerf(t *testing.T) {
 	parent := t.TempDir()
 	res, err := testkit.MeasureVisibilityOverhead(t, testkit.VisibilityPerfOptions{Parent: parent})
 	assertNoVisibilityPerfLeftovers(t, parent)
 	if errors.Is(err, testkit.ErrVisibilityPerfPendingDisk) {
-		t.Fatalf("SR-20 visibility overhead: pending, not measured: %v", err)
+		t.Fatalf("visibility overhead: pending, not measured: %v", err)
 	}
 	if err != nil {
-		t.Fatalf("SR-20 visibility overhead: %v", err)
+		t.Fatalf("visibility overhead: %v", err)
 	}
 	t.Logf("\n%s", res.Summary())
 
 	c := res.Corpus
 	if c.Messages < visibilityPerfMinMessages || c.Conversations < visibilityPerfMinConversations ||
 		c.CallerConversations != visibilityPerfCallerConversations {
-		t.Fatalf("corpus: %d messages in %d conversations, caller a member of %d; SR-20 needs at least %d in %d, caller in %d",
+		t.Fatalf("corpus: %d messages in %d conversations, caller a member of %d; the contract needs at least %d in %d, caller in %d",
 			c.Messages, c.Conversations, c.CallerConversations,
 			visibilityPerfMinMessages, visibilityPerfMinConversations, visibilityPerfCallerConversations)
 	}
@@ -98,10 +98,10 @@ func TestVisibilityOverheadPerf(t *testing.T) {
 	wantSamples := res.Queries * res.Rounds
 	var over []string
 	for i, m := range res.Modes {
-		// The bound from SR-20's literals, independent of testkit's.
+		// The bound from the contract’s literals, independent of testkit's.
 		bound := max(time.Duration(float64(m.Open.P95)*1.2), m.Open.P95+time.Millisecond)
 		if m.Bound() != bound {
-			t.Errorf("%s: Bound() is %s; SR-20 as amended gives %s for open p95 %s",
+			t.Errorf("%s: Bound() is %s; the contract as amended gives %s for open p95 %s",
 				m.Mode, visPerfDur(m.Bound()), visPerfDur(bound), visPerfDur(m.Open.P95))
 		}
 		delta := m.Enforced.P95 - m.Open.P95
@@ -111,7 +111,7 @@ func TestVisibilityOverheadPerf(t *testing.T) {
 			verdict = "OVER"
 			over = append(over, string(m.Mode))
 		}
-		t.Logf("SR-20 %-8s open p95 %s | enforced p95 %s | ratio %.3f | delta %s | bound %s = %s | %s (%d samples per arm)",
+		t.Logf("%-8s open p95 %s | enforced p95 %s | ratio %.3f | delta %s | bound %s = %s | %s (%d samples per arm)",
 			m.Mode, visPerfDur(m.Open.P95), visPerfDur(m.Enforced.P95), m.Ratio, visPerfDelta(delta),
 			testkit.VisibilityOverheadBoundText, visPerfDur(bound), verdict, m.Samples)
 		if m.WithinBound() != within {
@@ -129,7 +129,7 @@ func TestVisibilityOverheadPerf(t *testing.T) {
 			t.Errorf("%s: %d open and %d enforced results; a timed arm returned nothing", m.Mode, m.OpenResults, m.EnforcedResults)
 		}
 		if !within {
-			t.Errorf("SR-20 %s: enforced p95 %s exceeds the bound %s = %s (open p95 %s, ratio %.3f, delta %s)",
+			t.Errorf("%s: enforced p95 %s exceeds the bound %s = %s (open p95 %s, ratio %.3f, delta %s)",
 				m.Mode, visPerfDur(m.Enforced.P95), testkit.VisibilityOverheadBoundText, visPerfDur(bound),
 				visPerfDur(m.Open.P95), m.Ratio, visPerfDelta(delta))
 		}

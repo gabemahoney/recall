@@ -1,6 +1,6 @@
 package slackconn_test
 
-// Scope: the DM-list warning (SR-5.3 list warning, SR-18.5), in-process
+// Scope: the DM-list warning, in-process
 // through the testkit Slack harness against the fake's DM family
 // (testkit.SlackDMListFake), on the test clock, read back from durable
 // instance health (SlackHarness.Health) and admin status

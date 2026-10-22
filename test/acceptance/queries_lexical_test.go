@@ -1,18 +1,18 @@
-// Package acceptance holds the top-level SR-10.3 acceptance suite.
+// Package acceptance holds the top-level acceptance suite.
 //
-// Placement rationale: SR-10.3 wants the release-gate acceptance form
+// Placement rationale: keep the release-gate acceptance form
 // to live outside the packages that ship the runner and fixtures so
 // it exercises the same external surface a downstream user would.
 // Every fixture, constant, and runner is reached through testkit's
 // exported API; this package holds no corpus knowledge of its own
-// (SR-10.1 forbids it, and the lint enforces it).
+// (the contract forbids it, and the lint enforces it).
 //
 // Scope of this file: dynamically enumerate every shipped lexical
 // entry under testkit/testdata/queries/lexical/, run each through
 // the shared runner against a freshly-loaded corpus, and assert all
 // pass. The suite also verifies the shipped set contains at least
 // one positive-filter entry and at least one expected-empty entry
-// per the E2 acceptance criteria — a fixture drop that regressed
+// per the acceptance criteria — a fixture drop that regressed
 // either flavor would silently deflate this gate otherwise.
 package acceptance
 
@@ -23,7 +23,7 @@ import (
 	"github.com/gabemahoney/recall/testkit"
 )
 
-// TestAcceptance_AllLexicalQueriesPass is the E2 release-gate form of
+// TestAcceptance_AllLexicalQueriesPass is the release-gate form of
 // the "lexical entries pass" criterion. It runs every entry, per-entry
 // as a t.Run subtest, so a single failure names the exact entry and
 // its file:line origin without masking the rest.
@@ -47,7 +47,7 @@ func TestAcceptance_AllLexicalQueriesPass(t *testing.T) {
 	}
 }
 
-// TestAcceptance_LexicalCoverage_PositiveFilter enforces the E2
+// TestAcceptance_LexicalCoverage_PositiveFilter enforces the
 // criterion that at least one shipped lexical entry drives its query
 // with a non-empty filter (proving the pre-filter / positive-filter
 // path). Enumerating shipped entries dynamically means a later
@@ -62,10 +62,10 @@ func TestAcceptance_LexicalCoverage_PositiveFilter(t *testing.T) {
 			return
 		}
 	}
-	t.Fatalf("no shipped lexical entry carries a positive filter — E2 acceptance requires ≥1")
+	t.Fatalf("no shipped lexical entry carries a positive filter — acceptance requires ≥1")
 }
 
-// TestAcceptance_LexicalCoverage_ExpectedEmpty enforces the E2
+// TestAcceptance_LexicalCoverage_ExpectedEmpty enforces the
 // criterion that at least one shipped lexical entry expects an empty
 // result (the "negative case" / "token absent" flavor). Two shipped
 // today (negative-filter + token-absent) — this guard makes the
@@ -79,7 +79,7 @@ func TestAcceptance_LexicalCoverage_ExpectedEmpty(t *testing.T) {
 			return
 		}
 	}
-	t.Fatalf("no shipped lexical entry uses ordering=empty — E2 acceptance requires ≥1")
+	t.Fatalf("no shipped lexical entry uses ordering=empty — acceptance requires ≥1")
 }
 
 // entryFilterIsNonEmpty returns true when the entry carries at least

@@ -1,6 +1,6 @@
 package testkit
 
-// The connector-deployment status fixture (SR-14.2, SR-14.3, SR-18.3):
+// The connector-deployment status fixture:
 // a prepared JSONL connector deployment whose included conversations sit
 // in every state a status row shows, served by the real `recall serve`
 // and read through the real CLI and MCP. It is a MatrixDeployment
@@ -52,10 +52,10 @@ package testkit
 // upgrade-in-progress row; call it after serve started, as the
 // open-mode upgrade tests do (a row present at serve's start, with the
 // config naming the active model, reads as an upgrade whose config was
-// reverted: serve cancels it and clears the row, b.8cm).
+// reverted: serve cancels it and clears the row).
 //
 // The fixture's one new distinctive literal (the empty conversation's
-// ID) is registered in the SR-10.1 deny-set (AllStatusFixtureLiterals,
+// ID) is registered in the deny-set (AllStatusFixtureLiterals,
 // see lint_test.go); its name carries the JSONL name stem.
 
 import (
@@ -92,7 +92,7 @@ var StatusFixtureEmptyMembers = []string{JSONLBotOne, JSONLHuman}
 const StatusFixtureFreshAge = time.Minute
 
 // AllStatusFixtureLiterals enumerates the fixture's distinctive literals
-// for the SR-10.1 deny-set.
+// for the deny-set.
 var AllStatusFixtureLiterals = []string{StatusFixtureEmptyConversation}
 
 // Conversation references of the status fixture, each sorted bytewise as

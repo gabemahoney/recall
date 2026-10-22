@@ -1,5 +1,5 @@
 // Package fake is the deterministic llm.Client used at the unit test
-// tier (SR-10.2). It is NOT a mock or an HTTP transport — it never
+// tier. It is NOT a mock or an HTTP transport — it never
 // touches the network. Given a CompletionRequest it inspects the
 // request's schema (and/or prompt) to pick a canned response mode and
 // synthesises schema-conformant JSON bytes that unmarshal directly
@@ -11,14 +11,14 @@
 //   - One narrow contract: llm.Client. The production HTTPClient and
 //     this fake are drop-in replacements behind that interface, so
 //     tier-2 code (LLMBoundaryResolver in internal/worker/boundary.go)
-//     and E8-Task-3's summary generator can be exercised end-to-end
+//     and the summary generator can be exercised end-to-end
 //     with zero HTTP and zero GPU.
 //
 //   - Mode dispatch is schema-shape-driven. The Client sniffs the
 //     request's JSON Schema for known property names — a top-level
 //     "decisions" property means "boundary batch verdicts", a
 //     top-level "summary" property means "topic summary". This keeps
-//     callers (LLMBoundaryResolver, and E8-Task-3's summary
+//     callers (LLMBoundaryResolver, and summary
 //     generator) unchanged: they build their own schema, hand it to
 //     Complete, and the fake picks the right canned shape without
 //     any extra plumbing. When schema-sniffing is ambiguous a hint
@@ -42,7 +42,7 @@
 //
 // The llm.Client contract is what production callers hold. Adding a
 // "which fake mode?" field would either leak into the production
-// interface (an SR-3.2 violation — the interface is a transport, not
+// interface (a violation — the interface is a transport, not
 // a policy engine) or force the fake to grow a parallel constructor
 // per call site (churn). Sniffing the schema — which the caller
 // already built to describe the response shape — is a natural
@@ -85,7 +85,7 @@ const (
 	ModeBoundary
 
 	// ModeSummary produces a single-line topic summary in the shape
-	// E8-Task-3's SummaryWorker will consume:
+	// SummaryWorker will consume:
 	//   {"summary": "<deterministic one-line string>"}
 	// The exact string is derived from the prompt so identical input
 	// yields identical output across runs and goroutines.
@@ -119,7 +119,7 @@ type Client struct {
 	// boundaryDecider computes the Split verdict for a given 1-based
 	// boundary index. Defaults to "always split" — a pure function
 	// that matches testkit.RecordingResolver's zero-value semantics
-	// (E7 drop-the-boundary equivalence).
+	// (drop-the-boundary equivalence).
 	boundaryDecider func(index int) bool
 
 	// summaryFunc computes the summary string for a given prompt.
@@ -477,8 +477,8 @@ func boundaryCountFromSchema(schemaJSON []byte) (int, error) {
 }
 
 // alwaysSplit is the default boundaryDecider. Split=true matches the
-// E7 drop-the-boundary equivalence (a split verdict keeps the two
-// spans separate, which is what E7's no-Resolver path did) so tests
+// drop-the-boundary equivalence (a split verdict keeps the two
+// spans separate, which is what the no-Resolver path does) so tests
 // that only care that tier-2 was invoked see unchanged chunk shape.
 func alwaysSplit(index int) bool { return true }
 
@@ -489,9 +489,9 @@ func alwaysSplit(index int) bool { return true }
 //	{"summary":"<deterministic one-line string>"}
 //
 // The exact string is c.summaryFunc(prompt), which defaults to
-// defaultSummary. E8-Task-3's SummaryWorker will unmarshal into a
+// defaultSummary. SummaryWorker will unmarshal into a
 // {"summary": string} destination; matching that shape here means the
-// fake needs no follow-on plumbing when Task 3 lands.
+// fake needs no caller-specific plumbing.
 func (c *Client) renderSummaryContent(prompt string) ([]byte, error) {
 	s := c.summaryFunc(prompt)
 	// Guard against a caller-supplied summaryFunc that returned a

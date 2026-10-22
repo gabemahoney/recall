@@ -1,6 +1,6 @@
 package upgrade
 
-// Pre-flip coverage check (b.7qq).
+// Pre-flip coverage check.
 //
 // # Why
 //
@@ -28,20 +28,20 @@ package upgrade
 //     edited item's vectors under every model (store.PropagateEdit)
 //     and the item keeps its ID, so it sits below the resume key with
 //     no target vector. The edit's queued re-embed restores it only
-//     after the flip, as the embed worker holds through the window
-//     (b.i64); the check has it in place at the flip.
+//     after the flip, as the embed worker holds through the window;
+//     the check has it in place at the flip.
 //
 // Every target vector it lists is of its entry's current text: the
 // upgrade write skips an entry edited or deleted since its text was
-// read (b.kvg), and an edit deletes the item's vectors. So an item
+// read, and an edit deletes the item's vectors. So an item
 // edited while the re-embed loop embedded it has no target vector here
 // and is re-embedded, rather than keeping a vector of its old text that
 // the check would take as covered.
 //
 // # Known gaps
 //
-// Both are closed after the flip by the embed and chunk workers
-// (b.i64). They claim nothing while the upgrade_state row marks the
+// Both are closed after the flip by the embed and chunk workers.
+// They claim nothing while the upgrade_state row marks the
 // upgrade in progress, the store refuses their vector writes in that
 // window (store.ErrUpgradeInProgress), and from the flip on they write
 // under the new active model.
@@ -51,7 +51,7 @@ package upgrade
 //     has looked, so it has no vector at the flip. That includes an
 //     item edited while the check itself re-embeds it. Edited after the
 //     check read its text and before its batch's write, it is skipped
-//     by the write (b.kvg) and counted in the check's skip line, so it
+//     by the write and counted in the check's skip line, so it
 //     has no target vector, never one of its old text; edited after
 //     that write, it loses the vector the check wrote, and nothing is
 //     logged. In every case the edit's queued re-embed drains after the
@@ -80,7 +80,7 @@ package upgrade
 // a crash or halt during it leaves the durable row as the re-embed loop
 // left it, and the next run's check finds whatever is still missing.
 //
-// # Embedder gate (SR-10.5)
+// # Embedder gate
 //
 // The check's Embed calls are background embeds, so with
 // CoverageConfig.EmbedGate set they pass serve's embedder gate
@@ -88,7 +88,7 @@ package upgrade
 // do (reembed.go): each re-embedded batch is one stretch
 // (embedgate.ProducerUpgradeReembed), opened once the batch is full (or
 // is the final short batch) and closed after its write, that write's
-// re-check of each entry's text (b.kvg) included, or on halt, error or
+// re-check of each entry's text included, or on halt, error or
 // cancellation, and its one Embed call is one admitted message batch of
 // len(batch) inputs, completed when the call returns, before the
 // re-check and the write. The
@@ -156,7 +156,7 @@ type CoverageConfig struct {
 	// re-embedded. Optional: nil writes nothing.
 	Log io.Writer
 
-	// EmbedGate is serve's embedder gate (SR-10.5), not the flip pause
+	// EmbedGate is serve's embedder gate, not the flip pause
 	// gate. Optional: nil means ungated, and the check runs exactly as
 	// without it. With a gate, each re-embedded batch is one embedding
 	// stretch (embedgate.ProducerUpgradeReembed) and its Embed call is
@@ -166,7 +166,7 @@ type CoverageConfig struct {
 
 // coverageKind is one kind of entry in the pass, as the check walks it:
 // the table its entries live in, the column holding the text they are
-// embedded from (D3: a chunk's stored chunk_text, as the enumerator
+// embedded from (a chunk's stored chunk_text, as the enumerator
 // reads), the kind's snapshot cap, and the sorted IDs with a target
 // vector.
 type coverageKind struct {
@@ -189,7 +189,7 @@ type coverageKind struct {
 // entries with no target vector, and re-embeds those in batches that
 // may span the item / chunk boundary. An entry edited or deleted
 // between that read and its batch's write is skipped by the write
-// (b.kvg) and not counted.
+// and not counted.
 //
 // An Embed failure returns a *HaltError carrying cfg.Done / cfg.Total;
 // any other failure returns a plain error. Batches committed before a
@@ -278,7 +278,7 @@ func CoverMissing(ctx context.Context, cfg CoverageConfig) (int, error) {
 
 // coverBatch re-embeds and writes one non-empty batch of missing
 // entries, and returns how many the write skipped as edited or deleted
-// since their text was read (b.kvg). With cfg.EmbedGate set, the batch
+// since their text was read. With cfg.EmbedGate set, the batch
 // is one embedding stretch (embedgate.ProducerUpgradeReembed), opened
 // here and closed on return, whatever the outcome: after the write,
 // its re-check of each entry's text included, or on halt, error or

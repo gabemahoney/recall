@@ -2,7 +2,7 @@ package harness
 
 // Plan execution over the recall CLI (the chosen transport for the
 // whole eval: one surface, no resident server, and the CLI exercises
-// the same core query engine + SR-8 availability gate as serve).
+// the same core query engine + availability gate as serve).
 // The subprocess env pins the fake embedder tier so semantic/hybrid
 // queries embed with the SAME concept table the corpus was drained
 // with, and pins the config isolation (XDG_CONFIG_HOME to a fresh
@@ -39,7 +39,7 @@ type Envelope struct {
 		SourceRef string `json:"source_ref"`
 	} `json:"constituents"`
 	// MatchedConstituents is the precision-filtered subset of Constituents
-	// populated by the chunk retrieval path (b.dog). For FTS chunk hits it
+	// populated by the chunk retrieval path. For FTS chunk hits it
 	// contains only the constituents whose own text matched the query tokens;
 	// for KNN chunk hits it contains all constituents. Empty for singleton
 	// (item) envelopes in the legacy path — callers fall back to Constituents.
@@ -49,7 +49,7 @@ type Envelope struct {
 	} `json:"matched_constituents"`
 }
 
-// page mirrors the CLI's SR-5.4 JSON page shape.
+// page mirrors the CLI's JSON page shape.
 type page struct {
 	Results []Envelope `json:"results"`
 	HasMore bool       `json:"has_more"`

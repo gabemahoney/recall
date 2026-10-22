@@ -1,6 +1,6 @@
 package acceptance
 
-// Drain-tooling smoke test (SR-20 tooling, Epic AC 2): the seeded
+// Drain-tooling smoke test (tooling): the seeded
 // backlog generator plus the drain-run driver (test/perf/drainrun), run
 // end to end at small size through the driver's library entry point
 // drainrun.Run, against testkit.FakeTEIServer and testkit.FakeLlamaServer
@@ -20,7 +20,7 @@ package acceptance
 // /completion contract tests in testkit own them): generator
 // determinism and digest details, pre-flight arithmetic and the
 // pending-disk line, each refusal, and exit-code mapping. The full-size
-// 50,000-message run against the real sidecars is Epic 7, outside
+// 50,000-message run against the real sidecars is a separate check, outside
 // `go test`.
 //
 // Hermetic: free space is injected (no dependence on the host's disk),
@@ -77,7 +77,7 @@ func TestDrainTooling_SmokeSameSeedSameCountsAndCleanTeardown(t *testing.T) {
 		t.Helper()
 		stateDir := filepath.Join(parent, name)
 		// The driver's serve binds the port seconds after launch, and
-		// never relaunches: a serve-band port is one no :0 listener or
+		// never relaunches: a serve-band port is one no:0 listener or
 		// outgoing connection takes meanwhile.
 		port, err := testkit.PickServePort()
 		if err != nil {

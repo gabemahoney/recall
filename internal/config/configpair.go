@@ -1,7 +1,7 @@
 package config
 
-// The cross-file rule between connectors.yaml and visibility.yaml
-// (SR-3.4): the effective cycle_interval must be less than the effective
+// The cross-file rule between connectors.yaml and visibility.yaml: the
+// effective cycle_interval must be less than the effective
 // membership_max_age, so a membership snapshot taken every cycle is never
 // stale between two cycles. CheckConfigPair is the one place the rule
 // lives.

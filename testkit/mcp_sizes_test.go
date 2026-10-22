@@ -1,6 +1,6 @@
 package testkit
 
-// Pins the SRD's MCP transport figures (SR-14.5) once, against
+// Pins the specified MCP transport figures once, against
 // internal/mcp's exported constants: the request limit, the exact refusal
 // text a request over it gets, and the floor of the response-event
 // headroom. This is the only test file that spells these figures; every
@@ -14,19 +14,19 @@ import (
 	"github.com/gabemahoney/recall/internal/mcp"
 )
 
-func TestMCPSizes_MatchSRD(t *testing.T) {
+func TestMCPSizes_TransportLimits(t *testing.T) {
 	const (
-		srdRequestLimit       = 16777216 // 16 MiB
-		srdRefusal            = "MCP request too large: the limit is 16777216 bytes"
-		srdResponseEventFloor = 134217728 // 128 MiB
+		requestLimit       = 16777216 // 16 MiB
+		refusal            = "MCP request too large: the limit is 16777216 bytes"
+		responseEventFloor = 134217728 // 128 MiB
 	)
-	if mcp.MaxRequestBytes != srdRequestLimit {
-		t.Errorf("mcp.MaxRequestBytes = %d, want %d", mcp.MaxRequestBytes, srdRequestLimit)
+	if mcp.MaxRequestBytes != requestLimit {
+		t.Errorf("mcp.MaxRequestBytes = %d, want %d", mcp.MaxRequestBytes, requestLimit)
 	}
-	if mcp.RequestTooLargeText != srdRefusal {
-		t.Errorf("mcp.RequestTooLargeText = %q, want %q", mcp.RequestTooLargeText, srdRefusal)
+	if mcp.RequestTooLargeText != refusal {
+		t.Errorf("mcp.RequestTooLargeText = %q, want %q", mcp.RequestTooLargeText, refusal)
 	}
-	if mcp.MaxResponseEventBytes < srdResponseEventFloor {
-		t.Errorf("mcp.MaxResponseEventBytes = %d, want at least %d", mcp.MaxResponseEventBytes, srdResponseEventFloor)
+	if mcp.MaxResponseEventBytes < responseEventFloor {
+		t.Errorf("mcp.MaxResponseEventBytes = %d, want at least %d", mcp.MaxResponseEventBytes, responseEventFloor)
 	}
 }

@@ -1,15 +1,15 @@
 package testkit
 
-// Testkit query-runner (SR-10.2). Executes a loaded QueryEntry against
+// Testkit query-runner. Executes a loaded QueryEntry against
 // the core query entry point on a corpus-loaded temp state dir and
 // mechanically evaluates the entry's expectation.
 //
 // # Shape and forward compatibility
 //
 // The runner has one dispatch site: core.Query. Bindings (CLI, MCP)
-// execute the same core.Query, so E10's cross-surface equivalence
+// execute the same core.Query, so cross-surface equivalence
 // harness adds surface executors as alternate implementations of a
-// single Executor interface — never a rewrite of this file. E2 ships
+// single Executor interface — never a rewrite of this file. ships
 // the core executor only.
 //
 // # Determinism
@@ -37,7 +37,7 @@ import (
 // RunOption tunes one runner invocation. Variadic-option shape mirrors
 // core.QueryOption so a caller that already knows core's WithEmbedder
 // pattern reads this file without surprise. The zero-option call site
-// (RunEntry(ctx, h, entry)) is byte-identical to the pre-E3 signature —
+// (RunEntry(ctx, h, entry)) is byte-identical to the pre-signature —
 // no existing lexical/browse call needs a churn.
 type RunOption func(*runConfig)
 
@@ -131,7 +131,7 @@ func RunEntry(ctx context.Context, h *Handle, entry QueryEntry, opts ...RunOptio
 		}
 	}
 
-	// E9 setup-annotations: apply each step through the REAL core
+	// setup-annotations: apply each step through the REAL core
 	// annotate entry point BEFORE executing the query. The (source,
 	// external-id) reference form is used so the loader-time
 	// validation matches the runtime resolution path (a dangling
@@ -163,7 +163,7 @@ func RunEntry(ctx context.Context, h *Handle, entry QueryEntry, opts ...RunOptio
 	}
 
 	// Recency-ordering entries branch into a paired biased-vs-unbiased
-	// walk. Dispatch through core.QueryPage on BOTH legs so the SR-5.3
+	// walk. Dispatch through core.QueryPage on BOTH legs so the
 	// decay stage is reachable via the paginated orchestrator's
 	// HalfLifeDays plumbing (single-shot core.Query has no exported
 	// hook for the decay option today). Each leg evaluates a specific
@@ -172,7 +172,7 @@ func RunEntry(ctx context.Context, h *Handle, entry QueryEntry, opts ...RunOptio
 	if entry.Expected.Ordering == OrderingRecencyDelta || entry.Expected.Ordering == OrderingRecencyNoop {
 		return runRecencyEntry(ctx, h, entry, queryOpts)
 	}
-	// SR-10.4 contract entries (t3.o7w.yr.sc.bw). Each ordering owns
+	// contract entries. Each ordering owns
 	// its own dispatch branch and acceptance predicate.
 	switch entry.Expected.Ordering {
 	case OrderingMaxTotalCap:
@@ -235,18 +235,18 @@ func RunEntry(ctx context.Context, h *Handle, entry QueryEntry, opts ...RunOptio
 // Returns "" on pass or a diff-quality failure message describing the
 // first violation.
 //
-// Rules (SR-5.5 chunk envelope contract + SR-5.4 within-page dedup):
+// Rules (chunk envelope contract + within-page dedup):
 //
 //   - For each ChunkExpectation, some envelope must exist whose
 //     Constituents (ItemIDs, in order) match ConstituentIDs.
 //   - That envelope's MatchedConstituents (ItemIDs, in order) must
 //     match MatchedIDs.
 //   - That envelope must carry a non-nil TimestampRange (wire signal
-//     for "this is a chunk envelope", per SR-5.5).
+//     for "this is a chunk envelope").
 //   - No constituent of a matched chunk may appear as the first
 //     constituent of ANY OTHER envelope in the collection (a
 //     constituent singleton co-occurring with its chunk would violate
-//     SR-5.4 within-page dedup).
+//     within-page dedup).
 func evaluateChunkExpectations(entry QueryEntry, envs []coretype.Envelope, extByID map[int64]string) string {
 	if len(entry.ExpectedChunks) == 0 {
 		return ""
@@ -262,7 +262,7 @@ func evaluateChunkExpectations(entry QueryEntry, envs []coretype.Envelope, extBy
 		if env.TimestampRange == nil {
 			return fmt.Sprintf(
 				"expected_chunks[%d]: envelope for [%s] has nil TimestampRange — "+
-					"SR-5.5 requires chunk envelopes to populate it",
+					"chunk envelopes must populate it",
 				i, entriesJoin(ce.Constituents))
 		}
 		if !constituentIDsEqual(env.MatchedConstituents, ce.MatchedIDs) {
@@ -274,15 +274,15 @@ func evaluateChunkExpectations(entry QueryEntry, envs []coretype.Envelope, extBy
 				"expected_chunks[%d]: matched_constituents mismatch\n  want: [%s]\n   got: [%s]",
 				i, entriesJoin(ce.Matched), entriesJoin(gotExt))
 		}
-		// TopicSummary check (E8 Task 3). Empty expectation skips the
-		// comparison so pre-E8 entries pass unchanged; non-empty
+		// TopicSummary check. Empty expectation skips the
+		// comparison so pre-entries pass unchanged; non-empty
 		// expectation pins the persisted summary byte-exactly.
 		if ce.TopicSummary != "" && env.TopicSummary != ce.TopicSummary {
 			return fmt.Sprintf(
 				"expected_chunks[%d]: topic_summary mismatch\n  want: %q\n   got: %q",
 				i, ce.TopicSummary, env.TopicSummary)
 		}
-		// TopicSummaryContains check (E16 release-tier). Only evaluated
+		// TopicSummaryContains check (release-tier). Only evaluated
 		// when TopicSummary is empty (exact match takes precedence). All
 		// listed substrings must appear in the envelope's TopicSummary.
 		if ce.TopicSummary == "" && len(ce.TopicSummaryContains) > 0 {
@@ -548,7 +548,7 @@ func RunAll(ctx context.Context, h *Handle, entries []QueryEntry, opts ...RunOpt
 	return out
 }
 
-// runPaginatedEntry drives the SR-10.4 two-page walk for entries whose
+// runPaginatedEntry drives the two-page walk for entries whose
 // on-disk shape sets paginate:true. Assertions:
 //
 //   - Page 1 (fresh) must return HasMore=true with a non-nil
@@ -561,7 +561,7 @@ func RunAll(ctx context.Context, h *Handle, entries []QueryEntry, opts ...RunOpt
 //     page, never present-but-empty (the JSON codec's omitempty on a
 //     nil pointer holds this — this test enforces the invariant at the
 //     core.Page value, one layer under the JSON boundary).
-//   - No item ID appears on both pages (SR-5.4 no-double-delivery).
+//   - No item ID appears on both pages (no-double-delivery).
 //   - The union of page 1 ∪ page 2 equals Expected.ItemIDs as a set —
 //     no omission (a row silently dropped from the paginated walk) and
 //     no extra (a row the filter should have excluded reaching a
@@ -694,10 +694,10 @@ func runPaginatedEntry(ctx context.Context, h *Handle, entry QueryEntry, queryOp
 			entriesJoin(entry.Expected.Items)))
 	}
 
-	// Per-page exact-order pin (E16 t3.o7w.yr.sc.fb). When authored,
+	// Per-page exact-order pin. When authored,
 	// each page's returned envelopes must match the expected external-ID
 	// sequence position-by-position — stronger than the union check
-	// above, which would still pass under an SR-5.4 regression that
+	// above, which would still pass under a regression that
 	// shuffled which envelope landed on which page.
 	if len(entry.ExpectedPageIDs) == 2 {
 		checkPage := func(pageIdx int, gotIDs []int64, gotExt []string) *RunResult {
@@ -731,7 +731,7 @@ func runPaginatedEntry(ctx context.Context, h *Handle, entry QueryEntry, queryOp
 		}
 	}
 
-	// Chunk expectations (SR-5.5 / SR-5.4) evaluated across the UNION
+	// Chunk expectations evaluated across the UNION
 	// of both pages so a chunk envelope that landed on either page
 	// counts, and the constituent-co-occurrence sweep spans both pages.
 	if len(entry.ExpectedChunks) > 0 {
@@ -758,7 +758,7 @@ func runPaginatedEntry(ctx context.Context, h *Handle, entry QueryEntry, queryOp
 }
 
 // RunEntriesInCategory is the "load all entries in a category and run
-// them" convenience the E16 gate will later wrap. It loads (via
+// them" convenience the gate will later wrap. It loads (via
 // LoadQueriesInCategory) and runs (via RunAll) in one call so a
 // category-scoped suite reads as one line.
 func RunEntriesInCategory(ctx context.Context, tb testing.TB, h *Handle, category string, opts ...RunOption) []RunResult {
@@ -767,10 +767,10 @@ func RunEntriesInCategory(ctx context.Context, tb testing.TB, h *Handle, categor
 	return RunAll(ctx, h, entries, opts...)
 }
 
-// runRecencyEntry drives the SR-10.4 biased-vs-unbiased paired walk
+// runRecencyEntry drives the biased-vs-unbiased paired walk
 // for entries whose expected.ordering is recency_delta or
 // recency_noop. Both legs dispatch through core.QueryPage so the
-// SR-5.3 decay stage is reachable via the paginated orchestrator's
+// decay stage is reachable via the paginated orchestrator's
 // HalfLifeDays plumbing (single-shot core.Query has no exported hook
 // for the decay QueryOption).
 //
@@ -784,7 +784,7 @@ func RunEntriesInCategory(ctx context.Context, tb testing.TB, h *Handle, categor
 //   - recency_noop: the biased and unbiased leg produce byte-identical
 //     item-ID sequences. The acceptance predicate is item-ID identity
 //     (not envelope score) so a caller can pin either the time-range
-//     guard OR the browse-dispatch guard from SR-5.3 without leaking
+//     guard OR the browse-dispatch guard without leaking
 //     the decay math into a testdata expectation.
 func runRecencyEntry(ctx context.Context, h *Handle, entry QueryEntry, queryOpts []core.QueryOption) RunResult {
 	fail := func(msg string) RunResult {
@@ -854,7 +854,7 @@ func runRecencyEntry(ctx context.Context, h *Handle, entry QueryEntry, queryOpts
 			if unbiasedIDs[i] != id {
 				return fail(fmt.Sprintf(
 					"recency_noop: item-ID sequence differs at position %d "+
-						"(biased=%s, unbiased=%s); SR-5.3 guard failed to skip the decay stage\n"+
+						"(biased=%s, unbiased=%s); guard failed to skip the decay stage\n"+
 						"  biased:   [%s]\n  unbiased: [%s]",
 					i, biasedExt[i], unbiasedExt[i],
 					strings.Join(biasedExt, ", "), strings.Join(unbiasedExt, ", ")))
@@ -893,10 +893,10 @@ func runRecencyEntry(ctx context.Context, h *Handle, entry QueryEntry, queryOpts
 					strings.Join(biasedExt, ", "), strings.Join(unbiasedExt, ", ")))
 			}
 		}
-		// Per-leg exact-order pin (E16 t3.o7w.yr.sc.g1). When authored,
+		// Per-leg exact-order pin. When authored,
 		// both legs must match their expected envelope-ID sequences
 		// position-by-position — the "both ranked lists recorded"
-		// stronger form of the SR-10.4 delta requirement.
+		// stronger form of the delta requirement.
 		if len(entry.ExpectedUnbiasedOrderIDs) > 0 {
 			checkLeg := func(legName string, gotIDs []int64, gotExt []string, wantIDs []int64, wantExt []string) *RunResult {
 				if len(gotIDs) != len(wantIDs) {
@@ -934,7 +934,7 @@ func runRecencyEntry(ctx context.Context, h *Handle, entry QueryEntry, queryOpts
 	return fail(fmt.Sprintf("internal: runRecencyEntry called with ordering %q", entry.Expected.Ordering))
 }
 
-// runMaxTotalCapEntry drives the SR-5.4 cap contract: walk pages until
+// runMaxTotalCapEntry drives the cap contract: walk pages until
 // HasMore=false, count delivered envelopes, assert equal to
 // entry.ExpectedTotal, assert final-page HasMore=false + cursor absent.
 //
@@ -999,7 +999,7 @@ func runMaxTotalCapEntry(ctx context.Context, h *Handle, entry QueryEntry, query
 	}
 	return fail(fmt.Sprintf(
 		"max_total_cap: walk did not terminate within %d pages (safety bound); "+
-			"total delivered so far=%d, expected=%d — the SR-5.4 cap is not firing",
+			"total delivered so far=%d, expected=%d — the cap is not firing",
 		maxPages, total, entry.ExpectedTotal))
 }
 
@@ -1088,7 +1088,7 @@ func runErrorCaseEntry(ctx context.Context, h *Handle, entry QueryEntry, queryOp
 	// load time.
 	args := map[string]any{
 		"half_life_days": *entry.RawHalfLifeDays,
-		// intent is required on fresh (cursorless) MCP queries (SR-5.2);
+		// intent is required on fresh (cursorless) MCP queries;
 		// supply the runner default so the call reaches half_life_days
 		// validation rather than tripping the intent gate first.
 		"intent": DefaultMCPIntent,

@@ -1,6 +1,6 @@
 package ingest_test
 
-// Scope: the connector contract's value helpers (SR-4.1, SR-4.3):
+// Scope: the connector contract's value helpers:
 // MembershipReport.IsZero, which tells a failed Membership read with no
 // report from a partial one, the health detail an *Error records, and
 // HealthDetailLine, its reader (the line status shows for a

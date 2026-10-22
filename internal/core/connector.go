@@ -1,15 +1,15 @@
 package core
 
-// The connector core (SR-4.2): every store effect of a connector cycle
+// The connector core: every store effect of a connector cycle
 // goes through here, so the cycle runner (internal/connector) needs no
 // store access. Three groups of operations, all scoped to one instance
 // through a ConnectorInstance handle:
 //
 //   - the message path (connector_messages.go): messages are emitted
-//     through IngestSink and its ingest gate (SR-4.4);
+//     through IngestSink and its ingest gate;
 //   - the poster and membership recorder (connector_posters.go): not
 //     gated, so poster and membership refresh continue during an
-//     upgrade window (SR-4.4);
+//     upgrade window;
 //   - connector state (this file): conversations and their included
 //     flag, per-conversation ingest state and cursors, the posters
 //     observed since the last refresh, and instance health;
@@ -53,7 +53,7 @@ type (
 	MembershipChange = store.MembershipChange
 )
 
-// Instance health states besides the error classes (SR-14.3). A
+// Instance health states besides the error classes. A
 // stored state is one of these two or an ingest.ErrorClass.
 const (
 	ConnectorStateOK          = "ok"
@@ -62,8 +62,8 @@ const (
 
 // ErrConversationNotIncluded is returned for a message or membership
 // report of a conversation that is unknown or not included: authors,
-// members and mentions count only from included conversations
-// (SR-7.1), so nothing is recorded.
+// members and mentions count only from included conversations, so nothing is
+// recorded.
 var ErrConversationNotIncluded = errors.New("core: conversation is not included")
 
 // ConnectorCore is the connector-side core over one store. Construct
@@ -120,11 +120,11 @@ type ExternalIDFunc func(conversationID, messageID string) (string, error)
 type InstanceOption func(*ConnectorInstance)
 
 // WithExternalIDs sets the instance's external-ID composition, which
-// the message path uses to find a reply's stored thread root (SR-4.5).
+// the message path uses to find a reply's stored thread root.
 // It must be the composition the external IDs passed to ApplyMessage
 // were made with; the cycle runner passes its connector's ExternalID.
 // Nil keeps the default, ident.ExternalID (`<conversation-id>:
-// <message-id>`, SR-1.3).
+// <message-id>`).
 func WithExternalIDs(f ExternalIDFunc) InstanceOption {
 	return func(ci *ConnectorInstance) {
 		if f != nil {
@@ -148,7 +148,7 @@ func WithRenderer(r ingest.MessageRenderer) InstanceOption {
 }
 
 // Instance returns the handle for one connector instance. The name
-// must be valid (SR-1.1). The handle keeps, in memory, the set of
+// must be valid. The handle keeps, in memory, the set of
 // posters observed since the last poster refresh; use one handle per
 // instance for the life of the process.
 func (cc *ConnectorCore) Instance(name string, opts ...InstanceOption) (*ConnectorInstance, error) {
@@ -438,11 +438,10 @@ type HealthReport struct {
 	// FullPosterRefresh stamps the last full poster refresh with the
 	// clock's time.
 	FullPosterRefresh bool
-	// RateLimited records that the instance is being rate limited
-	// (SR-4.3); false clears it.
+	// RateLimited records that the instance is being rate limited; false clears it.
 	RateLimited bool
 	// ReplaceListExcluded makes the write replace the instance's list
-	// warning (SR-5.3) with ListExcluded: the partners the cycle's
+	// warning with ListExcluded: the partners the cycle's
 	// successful conversation listing left out only because an
 	// operator-configured list does not name them
 	// (ingest.ListExclusionReporter). An empty ListExcluded clears the
@@ -482,7 +481,7 @@ func (ci *ConnectorInstance) RecordHealth(ctx context.Context, h HealthReport) e
 // listExcludedPosterIDs composes the poster IDs of a list warning's
 // native IDs, ascending and once each. A native ID that composes no
 // poster ID is left out rather than failing the health write, and is
-// never echoed: it names a conversation partner (SR-14.2).
+// never echoed: it names a conversation partner.
 func (ci *ConnectorInstance) listExcludedPosterIDs(natives []string) []string {
 	seen := make(map[string]struct{}, len(natives))
 	out := make([]string, 0, len(natives))

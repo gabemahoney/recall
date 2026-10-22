@@ -1,6 +1,6 @@
 //go:build integration
 
-// Live-llama integration test (t3.o7w.fq.7d.7m). Excluded from the
+// Live-llama integration test. Excluded from the
 // unit tier by the `integration` build tag: only runs when the caller
 // opts in with `go test -tags integration ./internal/llm/...`.
 //
@@ -27,7 +27,7 @@ import (
 // integrationEndpointEnvVar lets a maintainer point the integration
 // suite at a scratch llama-server without perturbing production
 // operator config. Falls through to config.ResolveLLMEndpoint's default
-// (loopback :8081) when unset.
+// (loopback:8081) when unset.
 const integrationEndpointEnvVar = "RECALL_LLM_INTEGRATION_URL"
 
 // TestIntegration_LiveLlama probes a running llama-server via

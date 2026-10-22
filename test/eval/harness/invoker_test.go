@@ -4,9 +4,8 @@ package harness
 // seam (see invoker.go). These tests NEVER spawn claude; they only
 // assert on the InvokerCommand shape BuildCommand returns.
 //
-// Failure messages cite the pinned contract from Epic t1.ou8.y2's
-// "Amended permission model" section, as amended by Bug b.s3d (model
-// pin and stream-json guard), so a refactor that changes any flag
+// Failure messages describe the pinned permission model, model pin
+// and stream-json guard, so a refactor that changes any flag
 // fails loudly with the contract that must be preserved.
 //
 // No overlap with batch_test.go (which covers the seam semantics
@@ -24,8 +23,8 @@ import (
 
 // pinnedContract is embedded verbatim in every failure message so
 // reviewers see the source of the pin, not just the diff.
-const pinnedContract = `Epic t1.ou8.y2 pinned contract (amended permission model, CLI 2.1.187),
-plus the Bug b.s3d model pin and stream-json guard (CLI 2.1.280):
+const pinnedContract = `pinned contract (amended permission model, CLI 2.1.187),
+plus the model pin and stream-json guard (CLI 2.1.280):
   claude -p "/eval-planner input=<abs> output=<abs>" \
       --permission-mode acceptEdits \
       --setting-sources project \
@@ -77,8 +76,8 @@ func findFlagValue(argv []string, flag string) (string, bool) {
 }
 
 // TestInvoker_ArgvExactShape pins every flag and value in the exact
-// order the production invoker constructs them. It is also the Bug
-// b.s3d regression for the argv: unpinned, the CLI ran the planner on
+// order the production invoker constructs them. It is also the
+// regression for the argv: unpinned, the CLI ran the planner on
 // its account default, a model it did not recognize, and without
 // stream-json (which `claude -p` takes only with --verbose) the planner
 // guard has nothing to parse. The model is a literal, not PlannerModel,
@@ -114,8 +113,8 @@ func TestInvoker_ArgvExactShape(t *testing.T) {
 
 // TestInvoker_PromptFormat asserts the -p prompt is a single string
 // containing the slash-command and exactly two key=value tokens with
-// absolute, whitespace-free paths. This is the SR-2.2 argument
-// convention pinned by Epic t1.ou8.y2.
+// absolute, whitespace-free paths. This is the argument
+// convention the invoker requires.
 func TestInvoker_PromptFormat(t *testing.T) {
 	inv := newTestInvoker(t, "/tmp/wrapper-dir:/usr/bin")
 	in := absUnderRepo(t, inv.repoRoot, "input.json")
@@ -334,7 +333,7 @@ func TestInvoker_UnrelatedEnvPassthrough(t *testing.T) {
 // TestInvoker_ConstructorRejectsEmptyPath is a small guard on the
 // construction seam that pairs with the pinned PATH-first contract:
 // without a wrapper dir the bare-recall allow rule would resolve to
-// the user's real binary, defeating SR-8 isolation.
+// the user's real binary, defeating isolation.
 func TestInvoker_ConstructorRejectsEmptyPath(t *testing.T) {
 	if _, err := NewClaudeInvoker(""); err == nil {
 		t.Fatalf("NewClaudeInvoker(\"\") returned nil error; empty pathEnv must be rejected so wrapper-first PATH is guaranteed\n\n%s",

@@ -1,22 +1,22 @@
 package acceptance
 
-// SR-8 failure-matrix row: chunker down (E14 Task 3, t3.o7w.kh.hh.k7).
+// failure-matrix row: chunker down.
 //
-// Contract (from the ticket / SR-8 aggregator):
+// Contract (aggregator behavior):
 //
 //   - Query path OPERATIONAL and all four query modes succeed while the
-//     chunker is down — SR-8 evaluates the chunker and the ingest source
+//     chunker is down — evaluates the chunker and the ingest source
 //     on the ingest path only (D5).
 //   - Ingest path NOT_OPERATIONAL with availability.ReasonChunkerDown
 //     across all surfaces (CLI, MCP); parity honoured (byte-identical
 //     reason). The serve runs in open mode, with no ingest source, so
 //     this also shows the chunker naming the ingest path ahead of the
-//     ingest source (b.u26).
+//     ingest source.
 //   - Events accepted during the outage remain in the pending-work queue
-//     (durable enqueue per SR-1.7, nothing dropped) — proven by a
+//     (durable enqueue nothing dropped) — proven by a
 //     store-side count that no chunk row is lost between enqueue and
 //     the count re-read.
-//   - After restore, the chunker signal clears from the SR-8 status:
+//   - After restore, the chunker signal clears status:
 //     the ingest reason falls through to ReasonNoIngestSource, the one
 //     signal left in open mode, AND the pending-chunk queue drains
 //     within a bounded deadline. ingest=operational would need a
@@ -60,7 +60,7 @@ const chunkerDownDrainDeadline = 30 * time.Second
 // drop half" regression would surface.
 const chunkerDownDurableEnqueueN = 5
 
-// TestStatus_ChunkerDown_Row exercises the whole SR-8 row: status
+// TestStatus_ChunkerDown_Row exercises the whole row: status
 // parity across surfaces, per-mode query success, durable enqueue on
 // the pending-work queue, and drain-plus-status-transition on restore.
 func TestStatus_ChunkerDown_Row(t *testing.T) {
@@ -208,7 +208,7 @@ func TestStatus_ChunkerDown_Row(t *testing.T) {
 	// our synthetic payloads, and processRow completes the row as a
 	// no-op (matches the deleted-item path in worker/chunk.go). The
 	// exact per-row terminal status (done vs failed) is not asserted —
-	// the ticket asks for "queue drains", i.e. no row stays 'pending'.
+	// the contract asks for "queue drains", i.e. no row stays 'pending'.
 	if err := pollUntilChunkQueueDrained(pollCtx, testStore); err != nil {
 		t.Fatalf("post-restore chunk queue did not drain: %v", err)
 	}
@@ -276,8 +276,8 @@ func itoa(n int) string {
 // transition, MCP has too.
 //
 // The serve runs in open mode, with no connector instance, so once the
-// chunker recovers D5's aggregator falls through to the ingest source,
-// the last signal down (b.u26): the reason changes from the chunker
+// chunker recovers the aggregator falls through to the ingest source,
+// the last signal down: the reason changes from the chunker
 // constant to ReasonNoIngestSource, which is the signal this poller
 // watches for.
 func pollUntilChunkerSignalCleared(ctx context.Context, h *testkit.ServeHarness) error {

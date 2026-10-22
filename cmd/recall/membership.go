@@ -1,12 +1,12 @@
 package main
 
 // `recall poster conversations <poster-id>` and `recall conversation
-// members <conversation-ref>` bindings (SR-8.1, SR-8.7, SR-8.8). This
+// members <conversation-ref>` bindings. This
 // file wires the flag surface only: parse, validate through the core's
 // exposed membership validation, resolve the deployment, hand off to
 // core.PosterConversationsStateDir / core.ConversationMembersStateDir,
 // delegate to the renderer. No visibility logic, no pagination
-// arithmetic and no internal/store import (SR-17: `cmd/` never imports
+// arithmetic and no internal/store import (`cmd/` never imports
 // internal/store).
 //
 // # Caller-scoped reads
@@ -18,15 +18,15 @@ package main
 //  1. resolves the deployment (connectors.yaml, visibility.yaml and the
 //     latch) with core.ResolveDeploymentStateDir, as query and annotate
 //     do;
-//  2. reads the admin secret through Epic 12's one loader
+//  2. reads the admin secret through the shared loader
 //     (loadAdminSecret) — which reads the secrets file only in a
 //     connector deployment or under a config error, never in open mode —
 //     writing its fixed message to stderr when the file is rejected or
 //     the secret insecure;
-//  3. writes Epic 13's disabled-mode warning to stderr in disabled mode;
+//  3. writes the disabled-mode warning to stderr in disabled mode;
 //  4. passes core.GatedVisibility(deployment) and the caller's
 //     declaration (--principal / --principal-env) to core, which runs the
-//     SR-11.3 gate before opening the store.
+//     gate before opening the store.
 //
 // A refusal is core's *AccessRefusalError, returned bare: main prints
 // `recall: <text>` and exits non-zero. It is unstamped, so it writes no
@@ -63,18 +63,18 @@ func membershipDeployment(ctx context.Context, stateDir string, stderr io.Writer
 	if err != nil {
 		return core.Deployment{}, err
 	}
-	// SR-15.1: this command's own read of the admin secret, before the
+	// this command's own read of the admin secret, before the
 	// caller gate that compares it (or, under a config error, refuses).
 	// Open mode reads nothing.
 	deployment = loadAdminSecret(deployment, stateDir, stderr, "recall:")
-	// SR-13.1: in disabled mode every CLI read writes the fixed warning
+	// in disabled mode every CLI read writes the fixed warning
 	// line to stderr; stdout is unchanged.
 	warnDisabledMode(deployment, stderr, "recall:")
 	return deployment, nil
 }
 
 // membershipCallerHelp is the shared caller paragraph of both commands'
-// long help: the SR-11.3 caller gate's refusals as the CLI meets them.
+// long help: the caller gate's refusals as the CLI meets them.
 const membershipCallerHelp = "Declare the caller with --principal or --principal-env. In a connector deployment " +
 	"with enforcement on, an undeclared or unrecognized caller is refused, and without visibility.yaml every " +
 	"caller but admin is refused with \"visibility config missing\". While a recall config file is invalid, " +
@@ -92,7 +92,7 @@ func membershipPagingHelp(positional string) string {
 }
 
 // newPosterConversationsCmd registers `recall poster conversations
-// <poster-id>` (SR-8.7). The positional argument is the CLI form of
+// <poster-id>`. The positional argument is the CLI form of
 // recall_poster_conversations' poster_id.
 //
 // Flag surface (CLI → MCP recall_poster_conversations):
@@ -194,7 +194,7 @@ func newPosterConversationsCmd(flags *rootFlags, stdout, stderr io.Writer) *cobr
 
 // newConversationCmd registers the non-runnable `conversation` parent.
 // It defines no hook of its own: only the root has a persistent pre-run
-// hook (SR-17, persistentprerun_guard_test.go).
+// hook (persistentprerun_guard_test.go).
 func newConversationCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "conversation",
@@ -207,7 +207,7 @@ func newConversationCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Comma
 }
 
 // newConversationMembersCmd registers `recall conversation members
-// <conversation-ref>` (SR-8.7). The positional argument is the CLI form
+// <conversation-ref>`. The positional argument is the CLI form
 // of recall_conversation_members' conversation.
 //
 // Flag surface (CLI → MCP recall_conversation_members):

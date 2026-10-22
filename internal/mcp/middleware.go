@@ -1,6 +1,6 @@
 package mcp
 
-// Dispatch-rejection receiving middleware (SR-4.1/4.2/4.3). This is the
+// Dispatch-rejection receiving middleware. This is the
 // row-producing mechanism on the resident MCP server: the single hook that
 // turns a tools/call for a name that is NOT one of the canonical registered
 // tools into an mcp_dispatch rejection row, while staying a pure observer of
@@ -22,14 +22,14 @@ package mcp
 // mcp_dispatch row; its own rejections are recorded by the schema funnel
 // alone, redacted (topics.go).
 //
-// # Observer-only (SR-4.2)
+// # Observer-only
 //
 // On every path — recording, registered-name no-row, non-tools/call,
 // success — the middleware returns the EXACT result value and EXACT error
 // value it received from the wrapped handler. It never wraps, substitutes,
 // or synthesizes a result or error. Recording is a side effect only.
 //
-// # Name only, no argument text (SR-13.3)
+// # Name only, no argument text
 //
 // An unknown-tool row records the attempted name as given and NO argument
 // bytes: the middleware passes nil raw input to the recorder, and the core
@@ -61,12 +61,11 @@ const methodCallTool = "tools/call"
 // handler returned a non-nil Go error AND the attempted name is not a member
 // of the canonical tool collection — records one mcp_dispatch rejection
 // carrying the name and no argument bytes. The returned result and error are
-// always exactly those received from the wrapped handler (SR-4.2
-// observer-only).
+// always exactly those received from the wrapped handler (observer-only).
 //
 // The recorder is the serve-built closure that stamps the timestamp and the
 // surface and swallows any write failure; this middleware passes nil raw
-// input (SR-13.3), and the core invocation-log builder's single
+// input, and the core invocation-log builder's single
 // normalization point turns it into the stored {}. Do not add a second
 // normalization here.
 func dispatchRejectionMiddleware(record RejectionRecorderFunc) sdk.Middleware {
@@ -78,7 +77,7 @@ func dispatchRejectionMiddleware(record RejectionRecorderFunc) sdk.Middleware {
 			}
 
 			// Capture only the attempted name BEFORE dispatch; the arguments
-			// are never read or kept (SR-13.3). A params type other than
+			// are never read or kept. A params type other than
 			// *CallToolParamsRaw is a shape the SDK screens before dispatch;
 			// fall through as a pure observer rather than mis-handle it.
 			params, ok := req.GetParams().(*sdk.CallToolParamsRaw)
@@ -96,12 +95,12 @@ func dispatchRejectionMiddleware(record RejectionRecorderFunc) sdk.Middleware {
 			// as data (isRegisteredTool reads toolNames); no error-prose,
 			// code, or substring comparison anywhere. A non-nil error with a
 			// registered name records nothing. The row carries the name and
-			// nil raw input, which core stores as {} (SR-13.3).
+			// nil raw input, which core stores as {}.
 			if err != nil && !isRegisteredTool(attempted) {
 				record(core.RejectionMCPDispatch, attempted, nil, err.Error())
 			}
 
-			// SR-4.2: return the exact result and error received. No wrapping
+			// Return the exact result and error received. No wrapping
 			// or substitution on any path.
 			return res, err
 		}

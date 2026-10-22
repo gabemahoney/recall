@@ -1,10 +1,10 @@
-// llama-server HTTPClient tests (t3.o7w.fq.7d.7m). Pins the wire
+// llama-server HTTPClient tests. Pins the wire
 // shape, health envelope, typed error taxonomy, no-retry contract, and
 // the loopback constraint. Follows the TEI client's httptest precedent
 // (internal/embed/tei/client_test.go + localhost_test.go): every test
 // runs against httptest.Server, no real llama-server, no GPU, no
 // network. Canned llama-server JSON is a protocol fixture per the
-// ticket's SR-10.1 amendment — inline handlers are acceptable.
+// test-fixture rule — inline handlers are acceptable.
 package llm
 
 import (
@@ -22,7 +22,7 @@ import (
 	"time"
 
 	"github.com/gabemahoney/recall/testkit/closedport"
-	_ "github.com/gabemahoney/recall/testkit/proctmp" // a private, reaped TMPDIR for this test binary (b.hwb)
+	_ "github.com/gabemahoney/recall/testkit/proctmp" // a private, reaped TMPDIR for this test binary
 )
 
 // newTestServer wires an httptest.Server to a fresh *HTTPClient against
@@ -155,7 +155,7 @@ func TestHealth_Non2xx(t *testing.T) {
 }
 
 // TestHealth_MalformedEnvelope asserts a 2xx body that will not decode
-// as {"status": ...} surfaces as *UnreachableError (health treats any
+// as {"status":...} surfaces as *UnreachableError (health treats any
 // envelope failure as not-ready, distinct from Complete's
 // MalformedResponseError classification).
 func TestHealth_MalformedEnvelope(t *testing.T) {
@@ -197,7 +197,7 @@ type completionOutput struct {
 
 // TestComplete_RequestWireShape pins method, path, Content-Type, and
 // the presence + contents of the json_schema field on POST /completion.
-// This is the one integration point the E8 tier-2 code depends on —
+// This is the one integration point the tier-2 code depends on —
 // silent drift in field names would break the model-side grammar
 // constraint.
 func TestComplete_RequestWireShape(t *testing.T) {
@@ -446,7 +446,7 @@ func TestComplete_MalformedEnvelope(t *testing.T) {
 // TestComplete_SchemaViolatingContent asserts a valid envelope whose
 // `content` string cannot unmarshal into dst surfaces as
 // *MalformedResponseError with Reason "unmarshal content into dst".
-// This is the GBNF-divergence / schema-mismatch case the ticket names.
+// This is the GBNF-divergence / schema-mismatch case these tests cover.
 func TestComplete_SchemaViolatingContent(t *testing.T) {
 	var hits int32
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -811,7 +811,7 @@ func TestNew_BaseURLTrailingSlashStripped(t *testing.T) {
 // ---- helpers ----
 
 // unreachableClient returns a client pointed at a loopback port held
-// closed until the test ends (closedport.Reserve, b.zjo): any dial gets
+// closed until the test ends (closedport.Reserve): any dial gets
 // ECONNREFUSED, and no other test's listener can take the port first.
 func unreachableClient(t *testing.T) *HTTPClient {
 	t.Helper()

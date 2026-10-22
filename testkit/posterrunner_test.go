@@ -3,7 +3,7 @@ package testkit
 // Self-checks of the poster runners' name table and equivalence checker
 // (posterrunner.go). The acceptance tests only ever see the checker
 // pass and the table produce working calls, so this file proves the
-// table covers every request field with the SR-8.1 spelling rules, and
+// table covers every request field with the spelling rules, and
 // that the checker accepts exactly the documented per-surface
 // conventions and reports anything beyond them. The executors are
 // exercised by the acceptance tests that use them, apart from a CLI
@@ -26,9 +26,9 @@ import (
 
 // TestPosterParamSpellings_CoverEveryRequestField sets each
 // PosterRequest field alone and checks it reaches each surface as
-// exactly one parameter, under a name that follows SR-8.1's conventions
+// exactly one parameter, under a name that follows the conventions
 // (kebab-case flag, snake_case parameter, positional as the parameter's
-// usage form, or the usage SR-8.1's table states: conversation's
+// usage form, or the usage the table states: conversation's
 // <conversation-ref>), and that the operations' parameter lists, taken
 // together, name exactly the table's parameters.
 func TestPosterParamSpellings_CoverEveryRequestField(t *testing.T) {
@@ -76,7 +76,7 @@ func TestPosterParamSpellings_CoverEveryRequestField(t *testing.T) {
 			kebab := strings.ReplaceAll(name, "_", "-")
 			if spelling.Positional {
 				usage := "<" + kebab + ">"
-				if u, ok := sr81PositionalUsage[name]; ok {
+				if u, ok := posterPositionalUsage[name]; ok {
 					usage = u
 				}
 				if spelling.CLI != usage || len(extra) != 1 || strings.HasPrefix(extra[0], "-") {
@@ -126,10 +126,10 @@ func TestPosterParamSpellings_CoverEveryRequestField(t *testing.T) {
 	}
 }
 
-// sr81PositionalUsage are the positionals whose usage form SR-8.1's
-// table states other than as the parameter name: `recall conversation
+// posterPositionalUsage are the positionals whose usage form the
+// spelling table states other than as the parameter name: `recall conversation
 // members <conversation-ref>`.
-var sr81PositionalUsage = map[string]string{string(core.PosterParamConversation): "<conversation-ref>"}
+var posterPositionalUsage = map[string]string{string(core.PosterParamConversation): "<conversation-ref>"}
 
 // TestPosterCLIArgs_FullRequest pins the argv and arguments of a
 // request that sets everything: booleans in --flag=value form (the only

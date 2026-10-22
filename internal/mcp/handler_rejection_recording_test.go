@@ -1,18 +1,17 @@
 package mcp
 
-// mcp_handler rejection-recording and boundary-rule tests (SR-5.3 / SR-8.2,
-// epic t1.d9w.ph). This file pins the handler-tier half of the pre-core
+// mcp_handler rejection-recording and boundary-rule tests. This file pins the handler-tier half of the pre-core
 // rejection log: the mcp_handler class the handlers stamp through the
-// shared handlerRejection funnel (server.go), and the SR-5.3 discriminator
+// shared handlerRejection funnel (server.go), and the discriminator
 // that separates a recorded row from a silent tool error.
 //
-// # The SR-5.3 discriminator: "closure invoked"
+// # The discriminator: "closure invoked"
 //
 // The MCP no-record set is defined by whether the bound CORE CLOSURE
 // (Query / Annotate / Status / PosterList / PosterGet / PosterLookup /
 // PosterConversations / ConversationMembers / TopicUsage) was INVOKED — NOT by whether a core call
 // conceptually happened. This is the deliberate asymmetry with the CLI's
-// SR-3.3 rule (which keys on the core CALL). Concretely:
+//  rule (which keys on the core CALL). Concretely:
 //
 //   - A pre-closure rejection (bad args caught before the handler dispatches
 //     to the bound closure) records exactly ONE mcp_handler row and the
@@ -105,7 +104,7 @@ func callRawRecording(t *testing.T, tool string, raw json.RawMessage) (*sdk.Call
 	return res, rec
 }
 
-// TestMCPHandlerRejectionRecording is the pre-closure direction of the SR-5.3
+// TestMCPHandlerRejectionRecording is the pre-closure direction of the
 // discriminator: every reachable handler-tier raise site records EXACTLY ONE
 // mcp_handler row and dispatches to NO core closure. Each row carries the
 // class (core.RejectionMCPHandler), the attempted tool name, the VERBATIM raw
@@ -113,7 +112,7 @@ func callRawRecording(t *testing.T, tool string, raw json.RawMessage) (*sdk.Call
 // the exact tool-error text the client sees. Every closure counter must be
 // zero: a recorded row means the bound closure was NOT invoked.
 //
-// The poster cases pin SR-8.1's pre-closure rejections, each worded in
+// The poster cases pin pre-closure rejections, each worded in
 // recall_query's conventions: a cursor with one or with every fresh
 // parameter (every offender named in snake_case, in canonical order), the
 // k / max_total bounds, an empty source, and a malformed or empty
@@ -121,8 +120,7 @@ func callRawRecording(t *testing.T, tool string, raw json.RawMessage) (*sdk.Call
 // rejections the same way: a cursor with one or with every fresh
 // parameter (name and exact included, even when empty or false), a fresh
 // lookup with no name, the k / max_total bounds and an argument the
-// typed decode cannot hold. The recall_query poster cases pin SR-9.1's
-// pre-closure rejections: poster as a cursor offender (alone, empty and
+// typed decode cannot hold. The recall_query poster cases pin pre-closure rejections: poster as a cursor offender (alone, empty and
 // beside its neighbours) and a fresh poster empty after normalization.
 // The recall_poster_conversations and
 // recall_conversation_members cases pin the membership reads' pre-closure
@@ -148,7 +146,7 @@ func TestMCPHandlerRejectionRecording(t *testing.T) {
 		// pinExactText selects the assertion posture for the tool-error text.
 		// When true (the default for product-owned wording), the client-facing
 		// text and the row errText are pinned byte-equal to wantMsg. When false,
-		// wantMsg is left empty and the load-bearing SR-5.3 property — the row
+		// wantMsg is left empty and the load-bearing property — the row
 		// errText byte-equals the tool-error text the caller saw — is asserted
 		// against textOfResult(res) instead, so cases whose message embeds
 		// Go-stdlib error prose (time.Parse / encoding/json wording, fragile
@@ -156,7 +154,7 @@ func TestMCPHandlerRejectionRecording(t *testing.T) {
 		pinExactText bool
 	}{
 		{
-			// Fresh query with no cursor and no intent: SR-5.2 conditional
+			// Fresh query with no cursor and no intent: conditional
 			// requiredness the flat schema cannot express, enforced in-handler.
 			name:         "query/missing-intent",
 			tool:         queryToolName,
@@ -165,7 +163,7 @@ func TestMCPHandlerRejectionRecording(t *testing.T) {
 			pinExactText: true,
 		},
 		{
-			// Cursor exclusivity (SR-5.4): the offender is named so the caller
+			// Cursor exclusivity: the offender is named so the caller
 			// drops exactly the wrong parameter.
 			name:         "query/cursor-exclusivity",
 			tool:         queryToolName,
@@ -174,7 +172,7 @@ func TestMCPHandlerRejectionRecording(t *testing.T) {
 			pinExactText: true,
 		},
 		{
-			// SR-9.1: the poster filter is fresh-query only (its resolved
+			// the poster filter is fresh-query only (its resolved
 			// set is frozen in the cursor), so it is a cursor offender on
 			// its own.
 			name:         "query/cursor-exclusivity-poster",
@@ -204,7 +202,7 @@ func TestMCPHandlerRejectionRecording(t *testing.T) {
 			pinExactText: true,
 		},
 		{
-			// SR-9.1: a fresh query whose poster is empty after
+			// a fresh query whose poster is empty after
 			// normalization (whitespace only; the JSON \t escape decodes to
 			// a tab) is rejected in-handler before the closure runs.
 			name:         "query/poster-empty",
@@ -252,7 +250,7 @@ func TestMCPHandlerRejectionRecording(t *testing.T) {
 			// Malformed RFC3339 after: string type passes the schema; the parse
 			// is a handler check. The message embeds time.Parse's stdlib prose
 			// (fragile across Go releases), so the exact text is NOT pinned — only
-			// the SR-5.3 property (row errText == the tool-error text the caller
+			// the property (row errText == the tool-error text the caller
 			// saw) is asserted for this case.
 			name: "query/after-malformed",
 			tool: queryToolName,
@@ -262,7 +260,7 @@ func TestMCPHandlerRejectionRecording(t *testing.T) {
 			// Malformed RFC3339 before: the sibling field, to pin that both
 			// bounds funnel through the same handler raise site with their own
 			// field name. Same stdlib-prose fragility as after-malformed, so the
-			// exact text is not pinned — only the SR-5.3 errText == wire-text
+			// exact text is not pinned — only the errText == wire-text
 			// property is asserted.
 			name: "query/before-malformed",
 			tool: queryToolName,
@@ -284,7 +282,7 @@ func TestMCPHandlerRejectionRecording(t *testing.T) {
 			// accepts it; the handler's json.Unmarshal into queryArgs.k fails,
 			// funnelling through the same mcp_handler raise site. The message
 			// embeds encoding/json's stdlib prose (fragile across Go releases), so
-			// the exact text is not pinned — only the SR-5.3 errText == wire-text
+			// the exact text is not pinned — only the errText == wire-text
 			// property is asserted.
 			name:       "query/args-unmarshal-failure",
 			tool:       queryToolName,
@@ -292,7 +290,7 @@ func TestMCPHandlerRejectionRecording(t *testing.T) {
 			wantPrefix: "recall_query: invalid arguments: ",
 		},
 		{
-			// b.im2: max_total has no service-imposed maximum, but one past
+			// max_total has no service-imposed maximum, but one past
 			// math.MaxInt64 cannot be represented. It is rejected, like an
 			// oversized k above, never clamped into a silently truncating
 			// chain. math.MaxInt64 itself is accepted (see
@@ -543,7 +541,7 @@ func TestMCPHandlerRejectionRecording(t *testing.T) {
 			if !bytesEqual(row.rawArgs, tc.raw) {
 				t.Errorf("%s: row rawArgs = %s, want verbatim %s", tc.tool, row.rawArgs, tc.raw)
 			}
-			// The load-bearing SR-5.3 property (asserted for EVERY case): the row
+			// The load-bearing property (asserted for EVERY case): the row
 			// error_text is byte-equal to the tool-error text the caller saw — the
 			// recorder stamps the SAME string handed to the caller, with no second
 			// spelling or re-extraction. This holds regardless of whether the text
@@ -573,7 +571,7 @@ func TestMCPHandlerRejectionRecording(t *testing.T) {
 // always wired, so "zero rows" is a positive assertion on captured state.
 // This is the post-closure fixture the shared enforcementDeps cannot provide:
 // enforcementDeps counts invocations but its closures always succeed, and
-// invariantDeps injects errors but does not count invocations — the SR-5.3
+// invariantDeps injects errors but does not count invocations — the
 // boundary pin needs BOTH (an error-returning closure whose invocation is
 // proven), so it lives here rather than mutating a sibling helper.
 type boundaryDeps struct {
@@ -745,7 +743,7 @@ func (d *boundaryDeps) deps() Deps {
 }
 
 // TestMCPHandlerBoundaryRule_ClosureInvokedNoRow is the post-closure direction
-// of the SR-5.3 discriminator: when the bound core closure IS invoked and then
+// of the discriminator: when the bound core closure IS invoked and then
 // fails — a plain error, a QueryRefusalError, an IngestRefusalError, a
 // CursorError the handler restates, poster get's PosterNotFoundError,
 // poster lookup's empty-after-normalization name, or a membership read's
@@ -761,7 +759,7 @@ func TestMCPHandlerBoundaryRule_ClosureInvokedNoRow(t *testing.T) {
 	cursorErr := &core.CursorError{Kind: core.CursorErrMalformed, Msg: "cursor decode failed; re-issue the query"}
 
 	// The real codec's rejection of a query cursor handed to the poster
-	// list (SR-8.8): what core.PosterList returns for it.
+	// list: what core.PosterList returns for it.
 	queryToken, err := core.EncodeCursor(&core.CursorPayload{
 		Query: core.NormalizedQuery{Mode: coretype.RetrievalModeBrowse, K: 1, MaxTotal: 2},
 	})
@@ -780,7 +778,7 @@ func TestMCPHandlerBoundaryRule_ClosureInvokedNoRow(t *testing.T) {
 	// What core.PosterLookup returns for a name empty after normalization.
 	nameEmptyErr := lookupNameEmptyErr(t)
 	// The real codec's rejections of another operation's cursor by the
-	// membership reads (SR-8.8): a query cursor handed to poster
+	// membership reads: a query cursor handed to poster
 	// conversations, and a poster-conversations cursor handed to
 	// conversation members (the two membership reads do not share cursors).
 	_, convWrongOpErr := core.DecodePosterConversationsCursor(queryToken)
@@ -900,8 +898,7 @@ func TestMCPHandlerBoundaryRule_ClosureInvokedNoRow(t *testing.T) {
 			wantAnnotate: 1,
 		},
 		{
-			// Annotate closure returns the admin-only refusal (b.hat:
-			// annotate is admin only in a connector deployment) → its bare
+			// Annotate closure returns the admin-only refusal (annotate is admin only in a connector deployment) → its bare
 			// fixed text, NO recall_annotate prefix, the CLI's line minus
 			// "recall: ", no row.
 			name: "annotate/admin-only-refusal",
@@ -985,7 +982,7 @@ func TestMCPHandlerBoundaryRule_ClosureInvokedNoRow(t *testing.T) {
 			wantPosterLookup: 1,
 		},
 		{
-			// Another operation's cursor (SR-8.8), under recall_query's
+			// Another operation's cursor, under recall_query's
 			// "cursor: " convention, as on recall_poster_list.
 			name: "poster-lookup/cursor-wrong-operation",
 			tool: posterLookupToolName,
@@ -1467,7 +1464,7 @@ func TestMCPHandlerBoundaryRule_TopicAliasRefusalsNoRow(t *testing.T) {
 	}
 }
 
-// TestMCPHandlerRejectionRecording_NilRecorderControl is the SR-5.1
+// TestMCPHandlerRejectionRecording_NilRecorderControl is the
 // NOT-INSTALLED pin for the handler tier: with a nil recorder (the pre-feature
 // server), a pre-closure handler rejection surfaces the SAME tool-error result
 // — byte-identical Content and IsError — as the recording server, but records

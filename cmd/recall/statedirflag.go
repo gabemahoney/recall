@@ -1,6 +1,6 @@
 package main
 
-// A --state-dir given with no value is refused (bug b.qsm).
+// A --state-dir given with no value is refused.
 //
 // The global --state-dir names the state directory a command reads and
 // writes. Absent, the state directory follows recall's precedence

@@ -1,14 +1,14 @@
 package acceptance
 
-// E7 chunk-envelope behavioral pins (SR-5.5 envelope completeness,
-// SR-5.2 chunk admission + matched-constituent exactness, SR-5.4
-// cross-page dedup, SR-1.3 browse-singleton contract).
+// chunk-envelope behavioral pins (envelope completeness,
+// chunk admission + matched-constituent exactness,
+// cross-page dedup, browse-singleton contract).
 //
 // Every scenario runs the REAL core.QueryPage against the shared
 // chunker-drained handle so any regression that surfaces here points
 // straight at the shipped query pipeline (the chunkify fold,
 // dedupChunkVsConstituent, browseQuery). Nothing here reaches into
-// unexported helpers — the SR-5.5 contract is a wire contract, so the
+// unexported helpers — the contract is a wire contract, so the
 // assertion surface is the envelope struct itself.
 
 import (
@@ -62,21 +62,18 @@ func findChunkEnvelope(tb testing.TB, envs []coretype.Envelope) coretype.Envelop
 	return envs[found]
 }
 
-// TestAcceptance_ChunkEnvelope_Completeness pins every SR-5.5 field on
-// a chunk envelope and every SR-5.5 field on a singleton envelope from
+// TestAcceptance_ChunkEnvelope_Completeness pins every field on
+// a chunk envelope and every field on a singleton envelope from
 // the same query. Contract:
 //
 //   - Chunk: TimestampRange non-nil, Timestamp == TimestampRange.End,
 //     Constituents in constituent order, MatchedConstituents in
 //     constituent order and non-empty, Text non-empty, Score > 0,
 //     Mode == query mode, Scope == filter scope,
-//     TopicSummary == testkit.TopicSummaryStandupChunk (E8 Task 3
-//     flipped this from "reserved-but-empty" to the persisted canned
-//     summary — the chunking harness now drains PendingSummary via a
-//     canned fake LLM before returning).
+//     TopicSummary == testkit.TopicSummaryStandupChunk (flipped this from "reserved-but-empty" to the persisted canned summary — the chunking harness now drains PendingSummary via a canned fake LLM before returning).
 //   - Singleton: TimestampRange nil, Timestamp == item.Timestamp,
 //     Constituents length 1, MatchedConstituents == Constituents,
-//     TopicSummary == "" (SR-3.3 refusal — singletons NEVER carry a
+//     TopicSummary == "" (refusal — singletons NEVER carry a
 //     summary; the summary generator errors ErrSingletonSummary and
 //     the pending row completes without an UpdateChunkTopicSummary
 //     write, so the field stays empty from the chunk row's default).
@@ -97,7 +94,7 @@ func TestAcceptance_ChunkEnvelope_Completeness(t *testing.T) {
 
 	// Chunk envelope contract.
 	if chunk.TimestampRange == nil {
-		t.Fatalf("chunk envelope: TimestampRange is nil (SR-5.5 requires wire signal)")
+		t.Fatalf("chunk envelope: TimestampRange is nil (the contract requires wire signal)")
 	}
 	c1TS := h.Item(testkit.ItemStandupChunkOne).Timestamp
 	c4TS := h.Item(testkit.ItemStandupChunkFour).Timestamp
@@ -121,7 +118,7 @@ func TestAcceptance_ChunkEnvelope_Completeness(t *testing.T) {
 		t.Errorf("chunk MatchedConstituents: got %v, want %v (every constituent carries TokenChunkable)", gotMatched, wantCons)
 	}
 	if chunk.TopicSummary != testkit.TopicSummaryStandupChunk {
-		t.Errorf("chunk TopicSummary = %q; want %q (E8 Task 3: chunking harness now drains PendingSummary via a canned fake LLM)",
+		t.Errorf("chunk TopicSummary = %q; want %q (chunking harness now drains PendingSummary via a canned fake LLM)",
 			chunk.TopicSummary, testkit.TopicSummaryStandupChunk)
 	}
 	if chunk.Text == "" {
@@ -156,7 +153,7 @@ func TestAcceptance_ChunkEnvelope_Completeness(t *testing.T) {
 		t.Fatalf("SingleAlpha envelope not found in result set")
 	}
 	if single.TimestampRange != nil {
-		t.Errorf("singleton TimestampRange = %+v; want nil (SR-5.5 wire signal)", single.TimestampRange)
+		t.Errorf("singleton TimestampRange = %+v; want nil (wire signal)", single.TimestampRange)
 	}
 	itSA := h.Item(testkit.ItemStandupSingleAlpha)
 	if !single.Timestamp.Equal(itSA.Timestamp) {
@@ -173,7 +170,7 @@ func TestAcceptance_ChunkEnvelope_Completeness(t *testing.T) {
 	}
 }
 
-// TestAcceptance_ChunkEnvelope_TimeRangeAdmission pins SR-5.2's
+// TestAcceptance_ChunkEnvelope_TimeRangeAdmission pins the contract’s
 // "one constituent in-range admits the chunk, out-of-range text stays
 // visible in chunk text, full range is reported" behaviour. Filter
 // `after` past C1/C2 timestamps so only C3+C4 (and downstream
@@ -203,7 +200,7 @@ func TestAcceptance_ChunkEnvelope_TimeRangeAdmission(t *testing.T) {
 	gotMatched := constituentExternalIDs(chunk.MatchedConstituents, extByID)
 	wantMatched := []string{testkit.ItemStandupChunkThree, testkit.ItemStandupChunkFour}
 	if !stringsEqual(gotMatched, wantMatched) {
-		t.Errorf("chunk MatchedConstituents: got %v, want %v (SR-5.2 constituent order)", gotMatched, wantMatched)
+		t.Errorf("chunk MatchedConstituents: got %v, want %v (constituent order)", gotMatched, wantMatched)
 	}
 	c1TS := h.Item(testkit.ItemStandupChunkOne).Timestamp
 	c4TS := h.Item(testkit.ItemStandupChunkFour).Timestamp
@@ -272,8 +269,8 @@ func TestAcceptance_ChunkEnvelope_DedupAcrossPages_ChunkFirst(t *testing.T) {
 // the mirror scenario: the singleton's complete body gives it a strong
 // lexical match, while the direct chunk leg's OR-token match still
 // admits the chunk at a lower score. Unlike TokenChunkable's former
-// item-score tie, this ordering holds with b.qu7's MAX merge of direct
-// and folded chunk scores. SR-5.4 requires dedup in either direction;
+// item-score tie, this ordering holds with the MAX merge of direct
+// and folded chunk scores. The contract requires dedup in either direction;
 // it does not prescribe singleton-first ordering for TokenChunkable.
 func TestAcceptance_ChunkEnvelope_DedupAcrossPages_ConstituentFirst(t *testing.T) {
 	t.Parallel()
@@ -322,7 +319,7 @@ func TestAcceptance_ChunkEnvelope_DedupAcrossPages_ConstituentFirst(t *testing.T
 	}
 }
 
-// TestAcceptance_Browse_SingletonsOverChunkedCorpus pins SR-1.3: a
+// TestAcceptance_Browse_SingletonsOverChunkedCorpus pins a
 // no-text browse over a scope containing a multi-item chunk returns
 // only singleton envelopes — the chunk row exists in the store, but
 // browse deliberately does not fold. Multi-page walk (k=3, 6 items)
@@ -340,12 +337,12 @@ func TestAcceptance_Browse_SingletonsOverChunkedCorpus(t *testing.T) {
 	}
 	union := testkit.UnionEnvelopes(pages)
 	// Every envelope must be a singleton, and the union must cover
-	// every corpus item in the scope exactly once (SR-1.3: browse
+	// every corpus item in the scope exactly once (browse
 	// never folds items into chunks).
 	seen := map[string]struct{}{}
 	for i, e := range union {
 		if testkit.IsChunkEnvelope(e) {
-			t.Errorf("browse envelope[%d] is a chunk envelope; SR-1.3 requires singletons only", i)
+			t.Errorf("browse envelope[%d] is a chunk envelope; the contract requires singletons only", i)
 		}
 		if len(e.Constituents) != 1 {
 			t.Errorf("browse envelope[%d]: Constituents length %d; want 1 (singleton)", i, len(e.Constituents))

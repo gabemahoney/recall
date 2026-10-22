@@ -1,7 +1,7 @@
 package main
 
 // The refusal of a --state-dir given with no usable value (statedirflag.go;
-// bug b.qsm), driven in process through Execute.
+// driven in process through Execute.
 //
 // Every run of the wired tree sits in a hermetic tree (isolateSDF): HOME,
 // so the default state directory, the working directory and the
@@ -100,7 +100,7 @@ func isolateSDF(t *testing.T, envSet bool) envSDF {
 }
 
 // assertUnchanged fails if anything was created, removed or changed under
-// the root since before.
+// the root before this flag validation.
 func (e envSDF) assertUnchanged(t *testing.T, before testkit.DirSnapshot) {
 	t.Helper()
 	if diffs := before.Diff(testkit.SnapshotDir(t, e.root)); len(diffs) > 0 {

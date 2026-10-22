@@ -1,8 +1,7 @@
 package acceptance
 
-// Status shows the admin secret's state on both surfaces (Epic 12 AC 5;
-// SR-15.1, SR-11.2, SR-14.2, SR-18.3), over a real serve in a connector
-// deployment (one JSONL instance, Epic 10's connector fixture) against
+// Status shows the admin secret's state on both surfaces, over a real serve in a connector
+// deployment (one JSONL instance, the connector fixture) against
 // fake sidecars only, with the secrets file written by testkit through
 // ServeOptions.Secrets.
 //
@@ -182,12 +181,12 @@ func assertAdminSecretStatus(t *testing.T, ctx context.Context, srv *testkit.Ser
 		}
 		assertAdminSecretState(t, surface, st, want)
 		// Undeclared, in every admin-secret state: the caller block reads
-		// missing and no conversation row is shown (SR-14.2).
+		// missing and no conversation row is shown.
 		if st.Caller == nil || st.Caller.State.String() != testkit.StatusCallerMissing || len(st.Conversations) != 0 {
 			t.Errorf("%s: %s %+v with %d rows; want state %q and no row", surface, testkit.StatusFieldCaller, st.Caller, len(st.Conversations), testkit.StatusCallerMissing)
 		}
 		// Nor does an undeclared caller get a Topic block, whatever the
-		// admin secret's state (SR-12).
+		// admin secret's state.
 		if st.Topics != nil {
 			t.Errorf("%s: %s %+v; want none for an undeclared caller", surface, testkit.StatusFieldTopics, st.Topics)
 		}

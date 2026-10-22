@@ -1,6 +1,6 @@
 package testkit
 
-// The Slack DM caller roster (Epic 20; SR-5.5, SR-12.2): the callers of
+// The Slack DM caller roster: the callers of
 // the Slack DM visibility tests over the fake's DM family
 // (SlackDMListFake), each with the conversations it must see in the
 // roster deployment: the token owner (a human, listed in human_callers
@@ -18,8 +18,7 @@ package testkit
 //	visible = (allowlisted channels the poster is in ∪ its included DMs) − excluded
 //
 // where excluded is what the test made unreadable (a membership gone
-// stale, a channel the bot left). Every ID is a host-neutral placeholder
-// (REQ-0); the roster adds no literal of its own.
+// stale, a channel the bot left). Every ID is a host-neutral placeholder; the roster adds no literal of its own.
 
 import (
 	"slices"

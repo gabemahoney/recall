@@ -1,7 +1,7 @@
 package availability_test
 
-// Tests: the timeout-bounded health probes (t3.o7w.kh.r3.dk / SR-8 D1)
-// and the ingest-source signal (b.u26).
+// Tests: the timeout-bounded health probes
+// and the ingest-source signal.
 //
 // Coverage:
 //
@@ -18,7 +18,7 @@ package availability_test
 //   - ProbeUpgrade     — no-record (zero row), in-progress row read
 //                        correctly, read error (bad handle), hanging
 //                        reader → timeout Err.
-//   - ProbeConnectors  — (SR-14.3) nil seam, records judged on the
+//   - ProbeConnectors — nil seam, records judged on the
 //                        injected clock (and the wall clock when none is
 //                        injected), read error, hanging source → timeout
 //                        Err, panicking source → Err and a log entry; a
@@ -29,7 +29,7 @@ package availability_test
 //                        connector deployment); the query and ingest
 //                        refusal gates (and QueryVerdict) never read
 //                        connector health.
-//   - Panic recovery   — (b.f74) a dependency call that panics inside
+//   - Panic recovery — a dependency call that panics inside
 //                        each probe's supervised goroutine. A bool probe
 //                        reports down with its usual reason, and the
 //                        upgrade probe reports an Err. Each writes one
@@ -47,7 +47,7 @@ package availability_test
 // context deadline fires and the test reports a controlled failure —
 // so a regression never wall-clock-hangs the suite.
 //
-// SR-10: reason strings compare against the exported availability.*
+// Reason strings compare against the exported availability.*
 // constants; no bare literals.
 
 import (
@@ -388,7 +388,7 @@ func TestProbeChunker_HangingTimeout(t *testing.T) {
 }
 
 // -----------------------------------------------------------------------
-// ProbeIngestSource (b.u26)
+// ProbeIngestSource
 // -----------------------------------------------------------------------
 
 // TestProbeIngestSource pins the signal: up with no reason when the
@@ -597,7 +597,7 @@ func TestProbeUpgrade_TimeoutBounded(t *testing.T) {
 }
 
 // -----------------------------------------------------------------------
-// ProbeConnectors (SR-14.3)
+// ProbeConnectors
 // -----------------------------------------------------------------------
 
 // probeNow is the injected connector-health clock's time.
@@ -659,8 +659,7 @@ func (f *fakeConnectorHealthAt) ConnectorHealthAt(_ context.Context, now time.Ti
 }
 
 // TestProbeConnectors_TimeDependentSourceReadAtTheProbesClock pins the
-// optional time-dependent read (the request counts' 60-minute window,
-// SR-5.2): a source implementing ConnectorHealthAtSource is read once,
+// optional time-dependent read (the request counts' 60-minute window): a source implementing ConnectorHealthAtSource is read once,
 // through ConnectorHealthAt, at the injected clock's time (the same time
 // the result is stamped with), and its plain ConnectorHealth is never
 // read; an error is surfaced as from a plain source.
@@ -841,7 +840,7 @@ func TestRefusalGates_SkipConnectorHealthRead(t *testing.T) {
 }
 
 // TestProbes_QueryVerdict pins Probes.QueryVerdict, the core query
-// gate's checker (SR-14.4), on the one case its own wiring decides: an
+// gate's checker, on the one case its own wiring decides: an
 // embedder outage reported by the real probe fan-out reaches the verdict
 // as a refusal with the embedder's reason and the embedder-only fact.
 // The verdict's other rows (timeout reason, precedence, operational) are
@@ -860,13 +859,13 @@ func TestProbes_QueryVerdict(t *testing.T) {
 }
 
 // -----------------------------------------------------------------------
-// Panic recovery (b.f74)
+// Panic recovery
 // -----------------------------------------------------------------------
 
 // injectedProbePanic is the value every panicking dependency panics with.
 // A regression that stops recovering crashes the test binary, and this
 // value in the crash output names the cause.
-const injectedProbePanic = "b.f74: injected probe panic"
+const injectedProbePanic = "injected probe panic"
 
 // probePanicFrame is how raiseProbePanic appears in a goroutine stack. A
 // logged entry must contain it: it shows the stack was taken while the

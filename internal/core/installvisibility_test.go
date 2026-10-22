@@ -1,7 +1,7 @@
 package core_test
 
 // Scope: the install-time connector-deployment classification
-// (installvisibility.go; SR-16.1). One table runs every state-directory
+// (installvisibility.go). One table runs every state-directory
 // state of the install fixture (testkit.SeedInstallStateDir) through
 // ClassifyInstallStateDir and pins its verdict: no instance in
 // connectors.yaml and the latch unset is not a connector deployment (a

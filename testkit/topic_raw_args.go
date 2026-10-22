@@ -1,11 +1,10 @@
 package testkit
 
-// Raw MCP argument builders for the Topic tools (SR-14.4, SR-17.4;
-// PRD SD-2 and KV-5): payloads a Go map cannot carry, because
+// Raw MCP argument builders for the Topic tools: payloads a Go map cannot carry, because
 // encoding/json repairs invalid UTF-8 and lone surrogates on the way out.
 // Each is the exact argument bytes of one call, sent unmodified by
-// RunMCPTopicRaw. They live here, apart from Epic 2's topics_fixture.go,
-// and no test file spells one inline (SR-17.6).
+// RunMCPTopicRaw. They live here, apart from topics_fixture.go,
+// and no test file spells one inline.
 //
 // Every escape is built by rawUEsc and every invalid byte is written as an
 // escape in this file; the expected decoded bytes are worked out by hand
@@ -154,7 +153,7 @@ func TopicRawArgsOwnerWrongType() json.RawMessage {
 
 // TopicRedactedRawInput returns the raw_input a Topic schema rejection row
 // holds for an object argument: the property names in order, each value
-// core.CallerPlaceholder (SR-13.3).
+// core.CallerPlaceholder.
 func TopicRedactedRawInput(names ...string) string {
 	ph := strconv.Quote(core.CallerPlaceholder)
 	out := "{"
@@ -174,7 +173,7 @@ func TopicRedactedRawInputNonObject() string {
 }
 
 // ---------------------------------------------------------------------
-// recall_topic_add (SR-14.4)
+// recall_topic_add
 // ---------------------------------------------------------------------
 
 // TopicRawArgsAdd returns an argument object holding `key` and a `values`
@@ -233,7 +232,7 @@ func TopicRawAddCases() []TopicRawAddCase {
 }
 
 // ---------------------------------------------------------------------
-// recall_topic_remove and recall_topic_delete (SR-14.4)
+// recall_topic_remove and recall_topic_delete
 // ---------------------------------------------------------------------
 
 // TopicRawArgsRemove returns an argument object holding `key` and a `values`
@@ -280,7 +279,7 @@ func TopicRawDeleteCases() []TopicRawAddCase {
 }
 
 // ---------------------------------------------------------------------
-// recall_topic_alias_add and recall_topic_alias_remove (SR-14.4)
+// recall_topic_alias_add and recall_topic_alias_remove
 // ---------------------------------------------------------------------
 
 // TopicRawArgsAlias returns an argument object holding `key` and an `aliases`
@@ -301,7 +300,7 @@ func TopicRawArgsAlias(keyBody string, aliasBodies []string) json.RawMessage {
 	return json.RawMessage(out + "}")
 }
 
-// TopicRawAliasCase is one raw alias payload that refuses (KV-5): the exact
+// TopicRawAliasCase is one raw alias payload that refuses: the exact
 // MCP argument bytes, the CLI request whose argv holds the bytes the payload
 // decodes to, and the one refusal text both get.
 type TopicRawAliasCase struct {

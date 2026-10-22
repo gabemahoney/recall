@@ -1,8 +1,7 @@
 package acceptance
 
 // CLI invocation-log ROW-CONTENT acceptance over the real recall binary
-// (SRD t1.pss.22 SR-8.1 first bullet + user AC; Bee b.d9w Epic t1.d9w.i8,
-// Task t2.d9w.i8.jx, subtask t3.d9w.i8.jx.12). The funnel write in
+// The funnel write in
 // cmd/recall/main.go (Execute → recordCLIRejection) is the sole CLI write
 // site; this file is its positive-coverage witness: each rejection shape,
 // run through the REAL binary as a subprocess with the invocation log forced
@@ -23,7 +22,7 @@ package acceptance
 // It does NOT pin the operator-visible stderr BYTES — the exact "recall: <err>"
 // text, the usage-block augmentation split, and the exit code are the property
 // of the sibling mechanism-pin file cmd/recall/rejection_byte_identity_test.go
-// (t3.d9w.4i.1q.qv). That file drives Execute in-process and asserts byte-exact
+// That file drives Execute in-process and asserts byte-exact
 // stderr/stdout/exit; this file drives the real binary and asserts the row the
 // write site persisted. The two do not duplicate: byte-identity there, row
 // content here. The error_text assertions below DERIVE the expected text from
@@ -44,7 +43,7 @@ package acceptance
 // last-wins rule forces the invocation log ON regardless of the developer
 // shell's posture (mirrors query_log_off_switch_test.go's last-wins env note).
 //
-// # Caller declaration redaction (SR-11.4)
+// # Caller declaration redaction
 //
 // TestInvocationLogCLI_PrincipalValuesRedacted covers the first exception to
 // the verbatim raw_input: every --principal value, in both the bare
@@ -61,7 +60,7 @@ package acceptance
 // and asserted absent from raw_input and error_text. The flags' own
 // acceptance and rejection texts are pinned in cmd/recall, not here.
 //
-// # Unknown names (SR-13.3)
+// # Unknown names
 //
 // The other exception to the verbatim raw_input: a rejection naming an
 // unknown command records argv only up to and including that name, as the
@@ -72,14 +71,14 @@ package acceptance
 // (argvThroughUnknownName); the row still lands in the --state-dir
 // directory, even one named after the cut. These rejections are all root
 // unknown commands with no flag error, so error_text is still the printed
-// message. TestInvocationLogCLI_UnknownNameDemo is the Epic's demo witness:
+// message. TestInvocationLogCLI_UnknownNameDemo is the unknown-command demo witness:
 // a mistyped Topic group followed by a key and a value records only the
 // name, and with an owner placeholder declared first, the placeholder and
 // the name. The full case matrix (groups, flag errors and the fixed
 // error_text form, the no-row paths) is unit-tested in
 // cmd/recall/rejection_unknown_name_test.go.
 //
-// # Topic rejections (SR-13.3, SR-15.2)
+// # Topic rejections
 //
 // A rejection of a `recall topic` command is recorded by the Topic keep-rule:
 // recall's own names (the command path, defined flags) are kept and every
@@ -92,7 +91,7 @@ package acceptance
 // of a parsed command and leave no row. The topic_missing_flag_value case of
 // the parse table above is the keep-rule's third shape.
 //
-// # Where the row lands (b.gqy)
+// # Where the row lands
 //
 // TestInvocationLogCLI_RowOnlyInFlagStateDir pins the row's state dir: a
 // rejected command carrying --state-dir X records its row in X and in no
@@ -184,14 +183,14 @@ func runRecallArgv(t *testing.T, env, args []string) recallCLIResult {
 
 // recallErrPrefix is the fixed prefix Execute prints before a rejection's
 // error text ("recall: " via fmt.Fprintln(stderr, "recall:", err)). The
-// recorded error_text is the message AFTER this prefix (SR-1.1), so the
+// recorded error_text is the message AFTER this prefix, so the
 // expected value is derived by stripping it from the captured stderr's first
 // line. Named (not inlined) so the derivation reads clearly and a prefix change
-// has one edit site; not a corpus literal, so SR-10.1 does not apply.
+// has one edit site; not a corpus literal, so the corpus-literal lint does not apply.
 const recallErrPrefix = "recall: "
 
 // errorTextFromStderr derives the expected invocation_log error_text from a
-// run's captured stderr, per SR-1.1: the message printed after the "recall: "
+// run's captured stderr, per the message printed after the "recall: "
 // prefix, which is exactly the FIRST LINE minus the prefix and minus the
 // trailing newline. The usage block cobra appends after an unknown-command
 // rejection lands on LATER lines, so taking only the first line excludes it;
@@ -258,7 +257,7 @@ func expectedRawInputCLIRedacted(t *testing.T, stateDir string, argv []string, d
 const cliUnknownCommand = "this-command-does-not-exist"
 
 // argvThroughUnknownName is a case's own argv cut after its first token
-// equal to name, the unknown command: the argv an SR-13.3 row records
+// equal to name, the unknown command: the argv a row records
 // before redaction. Callers pass the result to expectedRawInputCLI or
 // expectedRawInputCLIRedacted, or marshal it themselves. It fatals if argv
 // does not hold name, so a case whose argv changes cannot pass with an
@@ -276,8 +275,7 @@ func argvThroughUnknownName(t *testing.T, argv []string, name string) []string {
 // asserts the full CLI row shape: surface cli, the given class, tool_name SQL
 // NULL, raw_input == the verbatim argv JSON array, and error_text == the
 // message derived from this run's stderr. Shared by the parse-shape and
-// conflict cases (the user AC rides the parse table as the
-// invalid_int_flag_value_user_ac row).
+// conflict cases (the user AC rides the parse table as the invalid_int_flag_value_user_ac row).
 func assertOneCLIRow(t *testing.T, stateDir string, argv []string, res recallCLIResult, wantClass core.RejectionClass) {
 	t.Helper()
 	assertOneCLIRowRaw(t, stateDir, expectedRawInputCLI(t, stateDir, argv), res, wantClass)
@@ -345,7 +343,7 @@ func assertOneCLIRowText(t *testing.T, stateDir, wantRaw, wantText string, res r
 	return row
 }
 
-// TestInvocationLogCLI_ParseShapesEachWriteOneRow is the SR-8.1 cli_parse
+// TestInvocationLogCLI_ParseShapesEachWriteOneRow is the cli_parse
 // row-content witness. Each of the five parse-phase rejection shapes runs
 // against its OWN fresh state dir (one prepareStateDir per case), so the
 // "exactly one row" claim reads the whole table without cumulative bookkeeping.
@@ -359,7 +357,7 @@ func TestInvocationLogCLI_ParseShapesEachWriteOneRow(t *testing.T) {
 		name string
 		argv []string
 		// unknown is the unknown command argv names, if any: the row
-		// records argv only through it (SR-13.3).
+		// records argv only through it.
 		unknown string
 		// topic marks a Topic command: its keep-rule keeps recall's own
 		// names and replaces every value, --state-dir's included.
@@ -437,11 +435,11 @@ func TestInvocationLogCLI_ParseShapesEachWriteOneRow(t *testing.T) {
 
 // TestInvocationLogCLI_ConflictWritesValidationRow pins the cli_validation
 // shape: --cursor supplied alongside a fresh-query flag (--source) trips the
-// SR-5.4 cursor-exclusivity check, which reaches the run phase (marker set) and
+// cursor-exclusivity check, which reaches the run phase (marker set) and
 // is stamped core.RejectionCLIValidation at its raise site. The row carries the
 // validation class rather than cli_parse; all other fields follow the shared
 // CLI-row shape. The --cursor/--source token values name nothing in the corpus
-// fixture, so the SR-10.1 no-literals lint does not apply.
+// fixture, so the no-literals lint does not apply.
 func TestInvocationLogCLI_ConflictWritesValidationRow(t *testing.T) {
 	t.Parallel()
 	stateDir := prepareStateDir(t)
@@ -453,11 +451,11 @@ func TestInvocationLogCLI_ConflictWritesValidationRow(t *testing.T) {
 	assertOneCLIRow(t, stateDir, argv, res, core.RejectionCLIValidation)
 }
 
-// TestInvocationLogCLI_SuccessWritesZeroRows is the SR-8.1 zero-row witness: a
+// TestInvocationLogCLI_SuccessWritesZeroRows is the zero-row witness: a
 // successful command records nothing. A bare browse query over the loaded
 // testkit corpus (fake embedder tier, primed by serveEnv()) against the
 // ChannelSecTriageRing scope returns items and exits zero, so the funnel's
-// SR-2.2 default-deny (no class ⇒ no row) leaves the invocation_log empty. This
+// default-deny (no class ⇒ no row) leaves the invocation_log empty. This
 // proves the write site fires ONLY on a classified rejection, never on a clean
 // run.
 func TestInvocationLogCLI_SuccessWritesZeroRows(t *testing.T) {
@@ -500,7 +498,7 @@ const (
 	rowInFallback
 )
 
-// TestInvocationLogCLI_RowOnlyInFlagStateDir is the b.gqy witness: a
+// TestInvocationLogCLI_RowOnlyInFlagStateDir is the witness: a
 // rejected command that carries --state-dir X writes its row in X and
 // nowhere else, in the bare and the `=` form, even where cobra rejects the
 // command before it parses the flag (an unknown command on either side of
@@ -512,7 +510,7 @@ const (
 // value or a positional after `--`, has no --state-dir: its row goes to the
 // fallback and X is never created.
 //
-// A row naming the unknown command records argv only through it (SR-13.3):
+// A row naming the unknown command records argv only through it:
 // where --state-dir X follows the name, the row holds the name alone, yet
 // it is still in X.
 //
@@ -670,7 +668,7 @@ func newCallerDecl(t *testing.T, unsendable bool) callerDecl {
 	return d
 }
 
-// TestInvocationLogCLI_PrincipalValuesRedacted is the SR-11.4 witness:
+// TestInvocationLogCLI_PrincipalValuesRedacted is the witness:
 // each rejected invocation that declares a caller writes exactly one row
 // of the expected class whose raw_input is the argv with every --principal
 // value (both forms, every position) replaced by core.CallerPlaceholder and
@@ -678,7 +676,7 @@ func newCallerDecl(t *testing.T, unsendable bool) callerDecl {
 // the named variable) appears in raw_input or error_text. Each case runs
 // against its own fresh state dir, with the named variable set in the
 // child env. A case naming the unknown command expects argv only through
-// the name (SR-13.3), redacted the same way.
+// the name, redacted the same way.
 func TestInvocationLogCLI_PrincipalValuesRedacted(t *testing.T) {
 	t.Parallel()
 	const cursorToken = "not-a-real-cursor"
@@ -688,7 +686,7 @@ func TestInvocationLogCLI_PrincipalValuesRedacted(t *testing.T) {
 		class      core.RejectionClass
 		unsendable bool
 		// unknown is the unknown command argv names, if any: the row
-		// records argv only through it (SR-13.3).
+		// records argv only through it.
 		unknown string
 	}{
 		// Parse rejections.
@@ -843,8 +841,8 @@ func TestInvocationLogCLI_PrincipalValuesRedacted(t *testing.T) {
 	}
 }
 
-// TestInvocationLogCLI_UnknownNameDemo is the Epic's demo witness (SR-13.3,
-// SR-15.2) over the real binary. A mistyped Topic group followed by a
+// TestInvocationLogCLI_UnknownNameDemo is the unknown-command demo witness
+// over the real binary. A mistyped Topic group followed by a
 // subcommand, a key and a value writes exactly one cli_parse row whose
 // raw_input ends at the mistyped name. With an owner placeholder declared
 // first through --principal, the row holds --principal,
@@ -909,7 +907,7 @@ func topicCLIRowRaw(t *testing.T, kept ...string) string {
 	return string(b)
 }
 
-// TestInvocationLogCLI_TopicRejectionRows (SR-13.3, SR-15.2; sprint-demo
+// TestInvocationLogCLI_TopicRejectionRows (demo
 // item 2) over the real binary: a Topic parse rejection writes one
 // cli_parse row of recall's own names and placeholders, whatever the
 // operator typed. An undefined flag and the owner given before it, and an
@@ -957,7 +955,7 @@ func TestInvocationLogCLI_TopicRejectionRows(t *testing.T) {
 }
 
 // TestInvocationLogCLI_TopicRefusalsWriteNoRow: a Topic refusal is a
-// parsed command's outcome, not a rejection (SR-13.3), so with the log on
+// parsed command's outcome, not a rejection, so with the log on
 // an undeclared caller, a bot naming an owner and an admin naming a
 // malformed owner each get their refusal on both surfaces and leave the
 // invocation log empty.

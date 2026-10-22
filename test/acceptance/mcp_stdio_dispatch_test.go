@@ -1,9 +1,7 @@
 package acceptance
 
-// mcp_stdio_dispatch_test.go — the stdio-bridge leg of the SR-4.4 / SR-8.3
-// dispatch-capture proof (Epic t1.d9w.72 Task t2.d9w.72.ys subtask
-// t3.d9w.72.ys.ar). This is the plan's headline defect proof: the `recall
-// mcp-stdio` bridge now FORWARDS every tools/call upstream (t3.d9w.36.sq.dy),
+// Stdio-bridge dispatch-capture proof: the `recall
+// mcp-stdio` bridge now FORWARDS every tools/call upstream,
 // so an unknown tool driven through a REAL `recall mcp-stdio` subprocess
 // against a REAL resident `recall serve` must land as exactly one
 // mcp_dispatch row in the RESIDENT's invocation_log — not swallowed by a
@@ -14,15 +12,15 @@ package acceptance
 // SCOPE note is explicit that the identity check alone does NOT prove the
 // call reached the resident (pre- and post-change wire errors are
 // byte-identical because both sides run the same SDK). THIS file supplies
-// the forwarding-happened proof the transparency file defers to Epic
-// t1.d9w.72: a row in the resident's log. It also re-pins the error-object
+// the forwarding-happened proof paired with the transparency file
+// a row in the resident's log. It also re-pins the error-object
 // identity here — but now against a LOGGING-ON resident with per-leg state
 // dirs — so the row bookkeeping is deterministic and the identity assertion
 // still fails loudly if the bridge ever stops unwrapping to the bare
 // *jsonrpc.Error (the `calling "tools/call": ` SDK wrapper prefix must not
 // leak into the compared Message).
 //
-// Real-wire only (SR-8.3): one healthy `recall serve` resident per leg
+// Real-wire only: one healthy `recall serve` resident per leg
 // (fake tier default, logging ON) plus a real `recall mcp-stdio`
 // subprocess, driven through the shared spawnBridge / dialBothTransports
 // seams (mcp_stdio_test.go) and the callToolRaw / unknownToolWireError /
@@ -35,19 +33,18 @@ package acceptance
 // identity subtest's HTTP + bridge calls and defeat the count.
 //
 // Case 3 (TestMCPStdioDispatch_SchemaViolationRowInResidentLog) closes the
-// mcp_schema-row half of the SR-4.4 / SR-8.3 proof that Epic t1.d9w.72
-// deferred to this epic (t1.d9w.ph): the resident's schema validator now
+// The schema-row proof: the resident's schema validator now
 // stamps an mcp_schema row (internal/mcp/server.go), and the bridge does NO
-// local schema validation (SR-4.4), so a schema-violating registered-tool
+// local schema validation, so a schema-violating registered-tool
 // call driven through the bridge reaches the resident and records upstream
-// (SR-8.3). That case asserts BOTH the resident's single mcp_schema row AND
+// That case asserts BOTH the resident's single mcp_schema row AND
 // cross-transport RESPONSE non-suppression (the upstream tool-error still
 // reaches the stdio client, in parity with HTTP).
 //
 // Case 4 (TestMCPStdioDispatch_TopicSchemaRejectionRowsInResidentLog) is the
 // Topic counterpart: a recall_topic_usage schema rejection sent through the
 // bridge records, in the resident's log, property names with placeholder
-// values only (SR-13.3), the same rows as over HTTP
+// values only, the same rows as over HTTP
 // (topicRejectionCases, mcp_invocation_log_test.go).
 //
 // Deliberately NOT asserted here:
@@ -67,7 +64,7 @@ import (
 )
 
 // startLoggingOnBridgeLeg starts one healthy resident `recall serve` with
-// the SR-7 query-log gate ON (config.QueryLogEnvVar=config.QueryLogOn — the
+// the query-log gate ON (config.QueryLogEnvVar=config.QueryLogOn — the
 // invocation-log recorder rides that gate, so the dispatch-capture
 // middleware is only installed when logging is on) against a FRESH state
 // dir, then dials both the Streamable HTTP session and the stdio-bridge
@@ -101,7 +98,7 @@ func startLoggingOnBridgeLeg(t *testing.T) (httpSession, bridgeSession *sdk.Clie
 // invocation_log carries exactly one row: an mcp_dispatch rejection (the
 // receiving-middleware unknown-tool class), stamped with the attempted tool
 // name and {} in place of the arguments, with none of the sent text in
-// raw_input or error_text (SR-13.3). This is the forwarding-happened
+// raw_input or error_text. This is the forwarding-happened
 // proof — a bridge-local rejection would swallow the call and leave the
 // resident's log empty.
 func TestMCPStdioDispatch_UnknownToolRowInResidentLog(t *testing.T) {
@@ -111,7 +108,7 @@ func TestMCPStdioDispatch_UnknownToolRowInResidentLog(t *testing.T) {
 
 	// Distinctive raw arguments so any trace of THIS call's text in the row
 	// is unmistakable (the no-sent-text assertion below needs it).
-	// testkit corpus literals keep the SR-10.1 no-literals discipline; the
+	// testkit corpus literals keep the no-literals discipline; the
 	// value is opaque to the resident since the tool name is unknown and the
 	// call is rejected at dispatch before any handler decodes arguments.
 	args := map[string]any{"source": testkit.SourceSlackfake}
@@ -141,7 +138,7 @@ func TestMCPStdioDispatch_UnknownToolRowInResidentLog(t *testing.T) {
 	if !row.ToolName.Valid || row.ToolName.String != unknownToolName {
 		t.Errorf("row tool_name = %+v, want the attempted name %q", row.ToolName, unknownToolName)
 	}
-	// SR-13.3 unknown-name rule: the row keeps the name and none of the
+	// unknown-name rule: the row keeps the name and none of the
 	// arguments, so raw_input is exactly {} and no sent text reaches
 	// raw_input or error_text. The bridge forwards the call as sent; the
 	// resident's dispatch middleware drops the arguments, so this holds on
@@ -157,7 +154,7 @@ func TestMCPStdioDispatch_UnknownToolRowInResidentLog(t *testing.T) {
 }
 
 // TestMCPStdioDispatch_UnknownToolErrorIdentityLoggingOn re-pins the
-// SR-8.3 cross-transport error-object identity — but against LOGGING-ON
+// cross-transport error-object identity — but against LOGGING-ON
 // residents with PER-LEG state dirs so the row bookkeeping is explicit and
 // deterministic. An identical unknown-tool tools/call is driven over the
 // HTTP session (leg 1) and the bridge session (leg 2), each against its own
@@ -210,8 +207,7 @@ func TestMCPStdioDispatch_UnknownToolErrorIdentityLoggingOn(t *testing.T) {
 // TestMCPStdioDispatch_SchemaViolationRowInResidentLog drives a REGISTERED
 // tool (recall_query) with a schema-violating argument through the stdio
 // BRIDGE and makes the two assertions that together close the mcp_schema
-// half of the SR-4.4 / SR-8.3 dispatch-capture proof deferred to this epic
-// (t1.d9w.ph) by t2.d9w.72.ys / t3.d9w.72.ys.ar:
+// half of the dispatch-capture proof:
 //
 //  1. RESPONSE non-suppression (parity): the upstream tool-error still
 //     reaches the stdio client — a tool-error CallToolResult (IsError=true)
@@ -222,8 +218,8 @@ func TestMCPStdioDispatch_UnknownToolErrorIdentityLoggingOn(t *testing.T) {
 //     recall_query tool name, the verbatim raw arguments (byte-equal to the
 //     marshaled args), and error_text equal to the tool-error text the stdio
 //     client observed. This is the forwarding-happened proof: the bridge
-//     performs NO local schema validation (SR-4.4), so the violating call
-//     reaches the resident and records upstream (SR-8.3). A bridge-local
+//     performs NO local schema validation, so the violating call
+//     reaches the resident and records upstream. A bridge-local
 //     rejection would leave the resident's log empty.
 //
 // Per-leg residents keep the row count deterministic: the HTTP leg and the
@@ -241,7 +237,7 @@ func TestMCPStdioDispatch_SchemaViolationRowInResidentLog(t *testing.T) {
 	ctx := context.Background()
 
 	// A mode outside the schema enum is rejected at the MCP schema boundary
-	// (additionalProperties/enum enforcement, b.sa4) and reshaped to the
+	// (additionalProperties/enum enforcement) and reshaped to the
 	// CLI-parity wording "not a valid retrieval mode" — a deterministic,
 	// state-independent schema violation. Both transports must surface the
 	// SAME tool-error to the client; the bridge must not swallow it.
@@ -286,7 +282,7 @@ func TestMCPStdioDispatch_SchemaViolationRowInResidentLog(t *testing.T) {
 	// (deterministic key sort) and recorded untouched by the schema
 	// validator, so json.Marshal of the same args map reproduces the exact
 	// recorded bytes. Schema rows keep their arguments verbatim; only the
-	// unknown-tool (mcp_dispatch) row above records {} instead (SR-13.3).
+	// unknown-tool (mcp_dispatch) row above records {} instead.
 	wantRawInput, err := json.Marshal(args)
 	if err != nil {
 		t.Fatalf("marshal args for expected raw_input: %v", err)

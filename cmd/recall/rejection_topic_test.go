@@ -1,6 +1,6 @@
 package main
 
-// The rejection rows of the Topic commands (SR-13.3, SR-8.1), driven
+// The rejection rows of the Topic commands, driven
 // in-process through Execute under isolate() over an enforced connector
 // deployment (the topic_test.go fixtures).
 //

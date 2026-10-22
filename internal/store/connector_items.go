@@ -1,6 +1,6 @@
 package store
 
-// Per connector item data (SR-2.2, SR-4.2, SR-9.2) on the 008
+// Per connector item data on the 008
 // connector_items table, written atomically with the item insert, the
 // edit enqueue or the delete enqueue of the connector message path in
 // internal/core.

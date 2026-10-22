@@ -1,6 +1,6 @@
 package ingest_test
 
-// Tests: ingester interface contract (t3.o7w.ad.oi.y9).
+// Tests: ingester interface contract.
 //
 // This file drives synthetic scripted event sequences through the
 // deterministic testingester -> core.IngestSink -> store path and
@@ -16,20 +16,20 @@ package ingest_test
 //   - repeated events under the same (source, external_id) resolve to
 //     the same internal item id (per-source uniqueness);
 //   - edit/delete for an unknown external id still durably enqueue with
-//     the documented "unresolved":true marker (pins the SR-2.1 contract);
-//   - structural rule (SR-4.1): no production file in internal/ingest,
+//     the documented "unresolved":true marker (pins the contract);
+//   - structural rule: no production file in internal/ingest,
 //     in any package beneath it (legacy slack packages, testingester,
 //     future connector packages), or in the connector cycle runner
 //     (internal/connector and beneath) imports internal/store. The walk
 //     discovers packages itself, so new connector packages are covered
 //     with no edit here;
-//   - structural rule (PM, SR-4.2): no production file in the connector
+//   - structural rule: no production file in the connector
 //     cycle runner (internal/connector and beneath) imports a package
 //     that reads files or environment variables.
 //
 // The sink under test is core.IngestSink; the ingester under test is
 // testingester.TestIngester. Both packages are exercised together on
-// purpose — the ticket asserts events flow through the interface and
+// purpose — the contract asserts events flow through the interface and
 // land as the right durable rows without any worker running.
 
 import (
@@ -94,7 +94,7 @@ func runEventsY9(t *testing.T, s *store.Store, events []ingest.Event) {
 }
 
 // pendingRowY9 is the durable pending_work shape this test file cares
-// about — the four columns that pin the E1 → E11 contract.
+// about — the four columns that pin the ingest → propagation contract.
 type pendingRowY9 struct {
 	Kind       string
 	Payload    string
@@ -104,7 +104,7 @@ type pendingRowY9 struct {
 
 // readPendingY9 dumps pending_work rows in id-ASC order (insertion
 // order under AUTOINCREMENT). id itself is intentionally not returned —
-// tests assert on kind/payload/enqueued_at/status, which is what E11
+// tests assert on kind/payload/enqueued_at/status, which is what
 // will consume, not on the rowid.
 func readPendingY9(t *testing.T, s *store.Store) []pendingRowY9 {
 	t.Helper()
@@ -154,7 +154,7 @@ func newItemEventY9(source, extID, text string, ts time.Time) ingest.Event {
 var baseTsY9 = time.Date(2026, 9, 16, 12, 0, 0, 0, time.UTC)
 
 // decodePayloadY9 parses a pending_work payload as generic JSON. Tests
-// assert on the fields that pin the SR-2.1 contract rather than on the
+// assert on the fields that pin the contract rather than on the
 // exact byte sequence — an added field is not a contract break, but
 // a missing field IS.
 func decodePayloadY9(t *testing.T, s string) map[string]any {
@@ -170,7 +170,7 @@ func decodePayloadY9(t *testing.T, s string) map[string]any {
 // New-item: canonical row + exactly chunk & embed pending rows
 // ---------------------------------------------------------------------
 
-// TestIngester_NewItemProducesCanonicalAndChunkEmbedPending is the SR-1.7
+// TestIngester_NewItemProducesCanonicalAndChunkEmbedPending is the
 // ack-at-durable-enqueue check for a new-item event: after Run returns,
 // the canonical row is queryable AND both required pending rows exist
 // with no worker having drained anything.
@@ -238,8 +238,8 @@ func TestIngester_NewItemProducesCanonicalAndChunkEmbedPending(t *testing.T) {
 // TestIngester_EditProducesOneEditPropagateReferencingItem: an edit
 // event whose external ID matches a previously-ingested item enqueues
 // exactly one edit-propagate row that carries the resolved item_id and
-// the new text, and does NOT mutate the canonical row (SR-2.1: E1 is
-// enqueue-only for edits; E11 owns rewrite).
+// the new text, and does NOT mutate the canonical row (ingest is
+// enqueue-only for edits; propagation owns rewrite).
 func TestIngester_EditProducesOneEditPropagateReferencingItem(t *testing.T) {
 	s := openStoreY9(t)
 	ctx := context.Background()
@@ -258,7 +258,7 @@ func TestIngester_EditProducesOneEditPropagateReferencingItem(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LookupItemByExternalID: %v", err)
 	}
-	// Canonical row unchanged: SR-2.1 forbids in-place mutation on edit.
+	// Canonical row unchanged: the contract forbids in-place mutation on edit.
 	if got.Text != "original body" {
 		t.Errorf("canonical text = %q, want %q (edit must not mutate)", got.Text, "original body")
 	}
@@ -311,7 +311,7 @@ func TestIngester_DeleteProducesOneDeletePropagateReferencingItem(t *testing.T) 
 	// Canonical row still present.
 	got, err := s.LookupItemByExternalID(ctx, "slack", "C1.msg3")
 	if err != nil {
-		t.Fatalf("canonical row disappeared on delete event (SR-2.1 violation): %v", err)
+		t.Fatalf("canonical row disappeared on delete event (violation): %v", err)
 	}
 
 	rows := readPendingY9(t, s)
@@ -336,7 +336,7 @@ func TestIngester_DeleteProducesOneDeletePropagateReferencingItem(t *testing.T) 
 
 // TestIngester_SameExternalIDResolvesToSameInternalID: two edits and
 // one delete against the same (source, external_id) all resolve to the
-// item_id assigned at first insert. This is what makes SR-1.2's
+// item_id assigned at first insert. This is what makes the contract’s
 // "internal ID is stable across edits" observable through the ingest
 // interface.
 func TestIngester_SameExternalIDResolvesToSameInternalID(t *testing.T) {
@@ -442,7 +442,7 @@ func TestIngester_UnknownExternalIDDeleteEnqueuedUnresolved(t *testing.T) {
 // cycle runner, may import internal/store
 // ---------------------------------------------------------------------
 
-// noStoreRootsY9 are the trees the SR-4.1 no-store rule covers. Every
+// noStoreRootsY9 are the trees the no-store rule covers. Every
 // Go package at or below each root is checked, so a new connector
 // package (nested or not) is covered without editing this test.
 var noStoreRootsY9 = []string{
@@ -453,13 +453,13 @@ var noStoreRootsY9 = []string{
 // minNoStorePackagesY9 is the number of packages the walk found when
 // this test was last set (ingest, ingest/jsonl, ingest/slack,
 // ingest/slack/slackconn, ingest/testingester, connector; the legacy
-// ingest/slack/backfill went with b.u26). Fewer means
+// ingest/slack/backfill was removed). Fewer means
 // the walk silently lost coverage — a moved root or a broken skip rule
 // — and must fail rather than pass vacuously. Packages may be added freely; raise this when
 // one is removed on purpose.
 const minNoStorePackagesY9 = 6
 
-// TestIngester_StructuralNoStoreImport is the grep-auditable SR-4.1
+// TestIngester_StructuralNoStoreImport is the grep-auditable
 // rule: internal/ingest, every package beneath it, and the connector
 // cycle runner (internal/connector and beneath) MUST NOT import
 // internal/store. If one does, the "core owns effects" seam has been
@@ -479,7 +479,7 @@ func TestIngester_StructuralNoStoreImport(t *testing.T) {
 		checked += walkProductionPackagesY9(t, root, func(importPath string, imports []importY9) {
 			for _, imp := range imports {
 				if imp.path == forbidden || strings.HasPrefix(imp.path, forbidden+"/") {
-					t.Errorf("package %s imports %s (in %s) — the SR-4.1 core-owned-effects seam is punctured. "+
+					t.Errorf("package %s imports %s (in %s) — the core-owned-effects seam is punctured. "+
 						"Connector and runner packages must persist only through internal/core.", importPath, imp.path, imp.file)
 				}
 			}
@@ -519,11 +519,11 @@ var noFileNoEnvForbiddenY9 = []string{
 	"github.com/gabemahoney/recall/internal/config",
 }
 
-// TestConnector_StructuralNoFileNoEnv is the grep-auditable PM rule for
+// TestConnector_StructuralNoFileNoEnv is the grep-auditable boundary rule for
 // the connector cycle runner: no production file in internal/connector,
 // or in any package beneath it, may import a package through which it
 // could read a file or an environment variable. Its settings are passed
-// in by its caller (Epic 10), never read by the runner itself.
+// in by its caller, never read by the runner itself.
 //
 // The check is on direct imports only: internal/core, which the runner
 // does import, legitimately owns the store's files. Like the no-store

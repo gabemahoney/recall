@@ -1,6 +1,6 @@
 package config_test
 
-// Tests: connectors.yaml (SR-3.1, SR-3.2, SR-1.1 name permanence) — its
+// Tests: connectors.yaml (including name permanence) — its
 // path helper, defaults, bounds, validation classes, the one error type
 // and its text, and name permanence over an instance-data set.
 //
@@ -25,7 +25,7 @@ package config_test
 //     typed problem kind, the schema key and line, that the text names
 //     the file and the key or line, and that no planted value appears in
 //     the text. Every file-level problem kind has at least one row.
-//   - Slack-kind entries (SR-3.2 slack keys), valid: the defaults
+//   - Slack-kind entries (slack keys), valid: the defaults
 //     (thread_horizon 30 days, thread_reread_window D equal to the
 //     effective horizon), D shorter than or equal to the horizon, a
 //     non-default horizon that D follows, an empty, absent or null
@@ -42,14 +42,14 @@ package config_test
 //     explicit; the text names both keys; reported for the right entry
 //     of several), and a slack key on a jsonl entry and path on a slack
 //     entry, both unknown keys.
-//   - The slack rescan keys (SR-3.2, SR-5.4: rescan_window,
+//   - The slack rescan keys (rescan_window,
 //     rescan_period), valid: neither given (exactly 7 days and 15
 //     minutes), each alone (the other keeps its default), both, and a
 //     window past the horizon with a period past the window (no
 //     cross-key rule). Invalid: a malformed, zero, negative, empty or
 //     non-scalar value of each key, a zero period beside a valid
 //     window, and each key on a jsonl entry, an unknown key there.
-//   - The slack DM keys (SR-3.2, SR-5.3: dm_include, dm_bots_add,
+//   - The slack DM keys (dm_include, dm_bots_add,
 //     dm_bots_only), valid: none given (dm_include true, both lists
 //     unset, which is nil and told apart from an empty list), dm_include
 //     true and false, each list alone and both, an empty list of each
@@ -75,7 +75,7 @@ package config_test
 //     text, and that a file problem outranks permanence.
 //
 // Not covered here: the read-only instance-data probe (internal/store),
-// and how serve, the CLI and status act on the error (later Tasks).
+// and how serve, the CLI and status act on the error (later).
 // Instance-name syntax is tabled by the internal/ident tests; one
 // malformed-name row here proves the loader applies that rule.
 
@@ -95,7 +95,7 @@ import (
 	"github.com/gabemahoney/recall/testkit/fakeslack"
 )
 
-// Documented values (SR-3.1, SR-3.2, SR-3.4), pinned here rather than
+// Documented values, pinned here rather than
 // read back from the constants under test.
 const (
 	documentedConnectorsFileName = "connectors.yaml"
@@ -107,11 +107,11 @@ const (
 	documentedSlackRescanPeriod  = 15 * time.Minute
 
 	// documentedPermanenceGuidance is the stable part of the
-	// name-permanence guidance (SR-1.1).
+	// name-permanence guidance.
 	documentedPermanenceGuidance = "enabled: false"
 )
 
-// Schema keys (SR-3.2), for specs that leave a value empty and for the
+// Schema keys, for specs that leave a value empty and for the
 // expected schema key of a problem.
 const (
 	keyInstances           = "instances"

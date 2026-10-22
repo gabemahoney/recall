@@ -1,6 +1,6 @@
 package testkit
 
-// Port ownership for subprocess readiness (b.wi1).
+// Port ownership for subprocess readiness.
 //
 // A port a harness picks is free only at that moment. The harness hands
 // it to a subprocess, which binds it later, after its own startup, and

@@ -1,4 +1,4 @@
-// The embed and chunk workers through a model upgrade (b.i64). Until
+// The embed and chunk workers through a model upgrade. Until
 // the upgrade's flip the active model is the old one, and the flip
 // deletes every vector under it, so neither worker writes while the
 // upgrade_state row marks an upgrade in progress: it claims nothing,
@@ -25,7 +25,7 @@
 //     model.
 //
 // The rig's workers pass the chunk harness's real embedder gate
-// (SR-10.5), as serve's do. A drain the upgrade holds opens no stretch
+// as serve's do. A drain the upgrade holds opens no stretch
 // and admits no batch. An attempt whose write the store refuses
 // (heldWrite) admitted and completed its embed call's message batch and
 // ends its stretch before the row goes back, so no stretch stays open
@@ -340,7 +340,7 @@ func TestWorkers_UpgradeDuringAttempt_RowWaitsInPlace(t *testing.T) {
 }
 
 // TestUpgradeRun_WorkersDrainingThroughIt_OneVectorPerEntryUnderNewModel
-// is the b.i64 end-to-end case. Conversation 0 is drained under the old
+// is the end-to-end case. Conversation 0 is drained under the old
 // model before the upgrade; conversation 1 is ingested with pending
 // embed and chunk rows; upgrade.Run enters, and while its re-embed waits
 // on its embedder, conversation 2 arrives and both workers drain. Once

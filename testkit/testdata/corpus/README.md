@@ -46,6 +46,6 @@ Enforced by `testkit.Load`:
   relative-to-now — so browse `after` / `before` assertions stay
   deterministic.
 
-The SR-10.1 no-literals rule: no test file outside `testkit` may
+The no-literals rule: no test file outside `testkit` may
 embed any of these channel names, external IDs, author names, or
 distinctive text fragments as a literal. Reach for a constant instead.

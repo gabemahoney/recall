@@ -1,12 +1,12 @@
 package main
 
-// End-to-end CLI tests for `recall query` (t3.o7w.ad.pz.up). Drives
+// End-to-end CLI tests for `recall query`. Drives
 // Execute in-process against a testkit-loaded state directory, asserts
-// the Epic-acceptance flow, empty-list contracts, --k honored, and
+// the browse flow, empty-list contracts, --k honored, and
 // table/JSON parity on identity+order.
 //
 // No corpus literals — item identity and ordering come from testkit
-// Handle data at runtime (SR-10.1).
+// Handle data at runtime.
 
 import (
 	"context"
@@ -21,7 +21,7 @@ import (
 	"github.com/gabemahoney/recall/testkit"
 )
 
-// TestQuery_FreshJSONCarriesWellFormedRequestID_B pins SR-2.2 at the CLI
+// TestQuery_FreshJSONCarriesWellFormedRequestID_B pins at the CLI
 // JSON tier: a fresh `recall query --json` mints and echoes a request_id
 // that is a canonical lowercase v4 UUID. The value is pulled through the
 // CENTRALIZED sibling accessor (queryPageRequestID) — no ad-hoc struct —
@@ -49,7 +49,7 @@ func TestQuery_FreshJSONCarriesWellFormedRequestID_B(t *testing.T) {
 	}
 }
 
-// TestQuery_FreshTableShowsRequestIDFooter_B pins the SR-2.2 human-table
+// TestQuery_FreshTableShowsRequestIDFooter_B pins the human-table
 // footer: a fresh browse query's default (table) output ends the trailer
 // block with a `--- request_id: <uuid>` line carrying a well-formed id.
 // The existing table/JSON parity assertion (TestQuery_TableAgreesWithJSON_B)
@@ -139,12 +139,12 @@ func extIDToInternalB(h *testkit.Handle, extIDs []string) []int64 {
 	return out
 }
 
-// TestEpicAcceptance_BrowseScopeAfterJSON_B is the executable form of
-// the Epic acceptance: temp state dir + corpus load +
+// TestQueryBrowse_ScopeAfterJSON is the executable form of
+// the browse acceptance flow: temp state dir + corpus load +
 // `--scope <chan> --after <t> --json` → matching items newest-first,
 // item identity and order match the testkit-derived expectation, capped
 // at k.
-func TestEpicAcceptance_BrowseScopeAfterJSON_B(t *testing.T) {
+func TestQueryBrowse_ScopeAfterJSON(t *testing.T) {
 	isolate(t)
 	h := testkit.Load(t)
 
@@ -174,7 +174,7 @@ func TestEpicAcceptance_BrowseScopeAfterJSON_B(t *testing.T) {
 		"--json",
 	)
 	if code != 0 {
-		t.Fatalf("epic acceptance: exit %d. stderr=%q", code, stderr)
+		t.Fatalf("browse acceptance: exit %d. stderr=%q", code, stderr)
 	}
 
 	envs := unmarshalQueryPage(t, stdout)
@@ -192,7 +192,7 @@ func TestEpicAcceptance_BrowseScopeAfterJSON_B(t *testing.T) {
 }
 
 // TestQuery_TableAgreesWithJSON_B pins that the human table default and
-// --json emit the same items in the same order (SR-5.5: one shared
+// --json emit the same items in the same order (one shared
 // result struct across both surfaces). Asserted on structure (IDs
 // appear in the same order) rather than exact whitespace.
 func TestQuery_TableAgreesWithJSON_B(t *testing.T) {
@@ -255,7 +255,7 @@ func TestQuery_TableAgreesWithJSON_B(t *testing.T) {
 	}
 }
 
-// TestQuery_BrowseTableShowsTotalMatchingTrailer_B pins the b.b81
+// TestQuery_BrowseTableShowsTotalMatchingTrailer_B pins the
 // CLI-surface affordance: a browse table (no --json) prints a "showing
 // newest N of TOTAL matching" trailer so an operator SEES the magnitude of
 // the newest-k window's truncation. Uses the opt-in bulk channel so TOTAL
@@ -355,7 +355,7 @@ func TestQuery_JSONEmptyList_B(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("empty-match json: exit %d. stderr=%q", code, stderr)
 	}
-	// E5 page shape: empty results is {"results":[],"has_more":false}
+	// page shape: empty results is {"results":[],"has_more":false}
 	// with no cursor field. The single-serialization-source invariant
 	// still holds — `results` is always a non-nil `[]`, never `null`.
 	envs := unmarshalQueryPage(t, stdout)
@@ -440,7 +440,7 @@ func TestQuery_InvalidFlagsNonZero_B(t *testing.T) {
 	}
 }
 
-// TestQuery_IntentPersistsToQueryLog_B pins the SR-5.3 end-to-end
+// TestQuery_IntentPersistsToQueryLog_B pins the end-to-end
 // contract at the CLI tier: --intent records the EXACT (untrimmed-visible)
 // string in query_log.intent, while omission and whitespace-only values
 // leave the column NULL. The core owns trim+empty⇒NULL; this test asserts
@@ -517,7 +517,7 @@ func TestQuery_IntentPersistsToQueryLog_B(t *testing.T) {
 }
 
 // TestQuery_PosterTableShowsMatchedPostersTrailer_B pins the human-table
-// side of SR-9.1: with --poster the table prints one "--- matched
+// side of with --poster the table prints one "--- matched
 // posters:" line after the browse total-matching trailer and before the
 // pagination trailer. Each matched poster shows how the value matched it
 // (the accrued name, or ID) and its current name, "-" when it has none; a

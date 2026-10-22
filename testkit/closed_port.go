@@ -12,7 +12,7 @@ import (
 // outgoing connection can take it. A bind on another loopback address
 // (127.0.0.2, ::1) can share the port, but a connection to 127.0.0.1
 // never reaches it. It calls closedport.Reserve, whose package doc says
-// why a test needs this and how the port is held (b.zjo). In-package
+// why a test needs this and how the port is held. In-package
 // tests of a package testkit imports, which cannot import testkit, call
 // closedport.Reserve directly.
 func ReserveClosedPort(tb testing.TB) int {

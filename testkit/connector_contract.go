@@ -1,15 +1,15 @@
 package testkit
 
 // This file is the exported constant surface for the connector-contract
-// fixture family (SR-1 identifiers, SR-18.2 fixture IDs): placeholder
+// fixture family (identifiers, fixture IDs): placeholder
 // instance names, native IDs, poster IDs and conversation references
 // that connector, core, config and binding tests use instead of typing
-// literals, plus the message texts, poster names and SR-8.6 lookup
+// literals, plus the message texts, poster names and lookup
 // cases the connector core tests use. Every value is a host-neutral
-// placeholder (REQ-0): the instance `work`, poster `work:U0EXAMPLE01`,
+// placeholder: the instance `work`, poster `work:U0EXAMPLE01`,
 // conversation `C0EXAMPLE01`.
 //
-// The distinctive native IDs are registered in the SR-10.1 deny-set
+// The distinctive native IDs are registered in the deny-set
 // (AllContractIDLiterals, see lint_test.go), so a test file outside
 // testkit that hand-types one fails the lint. The composed poster IDs
 // and conversation references contain those native IDs, so the same
@@ -22,7 +22,7 @@ import (
 	"time"
 )
 
-// Instance names. Both are valid under SR-1.1 and neither is reserved.
+// Instance names. Both are valid and neither is reserved.
 const (
 	// ContractInstance is the primary placeholder connector instance.
 	ContractInstance = "work"
@@ -32,7 +32,7 @@ const (
 )
 
 // Native IDs, as a source reports them. None contains ':', so each is
-// also usable as a JSONL conversation or message ID (SR-1.3).
+// also usable as a JSONL conversation or message ID.
 const (
 	// ContractPosterNative is the primary poster's native user ID.
 	ContractPosterNative = "U0EXAMPLE01"
@@ -48,7 +48,7 @@ const (
 	ContractMessageNative = "M0EXAMPLE01"
 )
 
-// Composed identifiers (SR-1.2, SR-1.3): `<instance>:<native-id>`.
+// Composed identifiers: `<instance>:<native-id>`.
 const (
 	// ContractPosterID is the primary poster's ID.
 	ContractPosterID = ContractInstance + ":" + ContractPosterNative
@@ -105,7 +105,7 @@ const (
 	ContractMessageTextOther = "contract fixture reply quillonthirdline"
 )
 
-// Poster names (SR-7.2 accrual cases). "Quillon" is the distinctive
+// Poster names (accrual cases). "Quillon" is the distinctive
 // stem every name shares, so the deny-set covers them all.
 const (
 	// ContractNameA and ContractNameB are the two names of a rename
@@ -128,12 +128,12 @@ const (
 	// ContractNameBlank is a whitespace-only name: unknown, never
 	// accrued.
 	ContractNameBlank = " \t "
-	// ContractConversationName is a conversation's name (SR-4.5
+	// ContractConversationName is a conversation's name (
 	// metadata cases).
 	ContractConversationName = "quillon-commons"
 )
 
-// SR-8.6 lookup-form cases: each input exercises one transformation of
+// lookup-form cases: each input exercises one transformation of
 // namenorm.Lookup; the expected result is the matching Lookup* const.
 const (
 	// ContractLookupPlain is the lookup form most cases reduce to.
@@ -192,7 +192,7 @@ const (
 var ContractEpoch = time.Date(2026, time.January, 2, 3, 4, 5, 0, time.UTC)
 
 // AllContractIDLiterals enumerates the distinctive connector-contract
-// literals a test file might type verbatim. The SR-10.1 lint deny-set
+// literals a test file might type verbatim. The lint deny-set
 // includes this set. Only distinctive IDs belong here, never a short
 // generic value such as an instance name.
 var AllContractIDLiterals = []string{
@@ -209,7 +209,7 @@ var AllContractIDLiterals = []string{
 }
 
 // AllContractTextLiterals enumerates the distinctive message-text and
-// name literals of this file for the SR-10.1 deny-set: the shared name
+// name literals of this file for the deny-set: the shared name
 // stem in each case form a test might type, the text tokens, and the
 // non-ASCII lookup inputs. Plain whitespace and '@' are generic and
 // deliberately not listed.

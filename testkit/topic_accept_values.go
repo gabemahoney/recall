@@ -1,7 +1,6 @@
 package testkit
 
-// Helpers for the acceptance tests of Topic keys, values and input forms
-// (Epic 6b, Task t2.f43.m5.ce; PRD KV-4, KV-5). They sit apart from
+// Helpers for the acceptance tests of Topic keys, values and input forms. They sit apart from
 // topic_raw_args.go and topic_add_fixture.go so they are only this lane's.
 //
 //   - TopicRawArgsAddBytes: the exact argument bytes of an add whose key and
@@ -83,8 +82,8 @@ func TopicsConfigOfCaps(caps TopicsCaps) TopicsConfigFixture {
 	return f
 }
 
-// The message-side scripts of the Topic durability and separation tests
-// (PRD EA-16, SP-1, SP-2): two new messages in channel one by the human (a
+// The message-side scripts of the Topic durability and separation tests:
+// two new messages in channel one by the human (a
 // member), then an edit of the first and a delete of the second. A Topic row
 // shares no table with them, so none of these may touch one.
 const (
@@ -113,7 +112,7 @@ var TopicSeparationScriptEditDelete = JSONLScript{Name: "topic-separation-edit-d
 	{Kind: jsonl.KindDelete, Conversation: JSONLChannelOne, ID: topicSeparationMsgSecond},
 }}
 
-// The sizes of the lowered-size-cap scenario (PRD CE-11): a Topic created
+// The sizes of the lowered-size-cap scenario: a Topic created
 // under the default caps with a key and a first value over the lowered caps
 // the scenario then sets.
 const (
@@ -168,7 +167,7 @@ const (
 	TopicAddTableHeader = "POSITION OUTCOME"
 )
 
-// The figures of the concurrent-add scenarios (PRD CE-4, CE-12): a cap the
+// The figures of the concurrent-add scenarios: a cap the
 // calls reach and more distinct adds than fit.
 const (
 	topicRaceTopicCap = 6

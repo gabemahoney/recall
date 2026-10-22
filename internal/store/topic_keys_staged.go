@@ -1,6 +1,6 @@
 package store
 
-// The staged alias add (SR-8.2, SR-8.3; Resolutions 53 and 61), the alias
+// The staged alias add, the alias
 // add's path when it names more than TopicInlineAliasKeys distinct folded keys
 // or when its single-transaction attempt returned ErrTopicMustStage (the
 // Topic's largest-live-value read would pass TopicValueReadBound). Design:
@@ -24,7 +24,7 @@ package store
 //  1. BeginStagedTopicAliasAdd takes the lease with the alias-add stage kind (a
 //     spaced lease batch), waiting through RetryTopicWrite while another write of
 //     the owner holds it. As for any staged write, an owner with no record gets
-//     one: the take creates it, which SR-7.1 allows.
+//     one: taking the lease may create the owner record.
 //  2. Check reads, each step in its own read snapshot within the read bounds
 //     and owner-scoped, the facts the visible commit gives core's check
 //     (TopicAliasAddFacts): one snapshot resolves the key and reads the

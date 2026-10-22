@@ -1,7 +1,7 @@
 package core_test
 
-// Tests: the no-truncation context option beside core.Embedder
-// (SR-10.8; t3.f43.u8.18.g9): core.WithNoTruncation marks a context so
+// Tests: the no-truncation context option beside core.Embedder:
+// core.WithNoTruncation marks a context so
 // embed calls on it forbid truncation, and core.NoTruncation reads the
 // mark back.
 //

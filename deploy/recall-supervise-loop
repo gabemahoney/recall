@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# recall-supervise-loop: recall's flock-guarded outer respawn loop (SR-16.2).
+# recall-supervise-loop: recall's flock-guarded outer respawn loop.
 #
 # It keeps `recall supervise run` running. The supervisor in turn keeps
 # `recall serve` running; this loop exists so the supervisor itself comes

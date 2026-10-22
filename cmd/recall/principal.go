@@ -1,6 +1,6 @@
 package main
 
-// Caller declaration flags (SR-11.1, SR-11.4, SR-0.4).
+// Caller declaration flags.
 //
 // `--principal <id>` and `--principal-env <VAR>` are root persistent
 // flags: the only way a CLI caller declares its poster ID. recall has no
@@ -148,7 +148,7 @@ func rejectsCallerFlags(cmd *cobra.Command) bool {
 }
 
 // redactPrincipalArgs returns args with every --principal value replaced
-// by core.CallerPlaceholder (SR-11.4): the token after a bare
+// by core.CallerPlaceholder: the token after a bare
 // `--principal` (whatever it is, as the flag parser would take it), and
 // the part after `--principal=`. A trailing `--principal` with no value is
 // kept as is. --principal-env and its variable name, and every other
@@ -188,7 +188,7 @@ func redactPrincipalArgs(args []string) []string {
 // printed after "recall: ". It reads only parse data, never error text,
 // and holds no state, so repeated in-process invocations stay independent.
 //
-// Topic commands (SR-13.3): when the resolved command is in the `topic`
+// Topic commands: when the resolved command is in the `topic`
 // subtree (isTopicCommand, topic.go's annotation read as data), the row's
 // argv is the Topic keep-rule's (topicRejectionArgs) and its error text
 // the printed message unchanged, which for a Topic command is one of the
@@ -197,7 +197,7 @@ func redactPrincipalArgs(args []string) []string {
 // subcommand there is recorded as the placeholder, never as given, and
 // the `unknown command %q for %q` form is never used.
 //
-// Unknown name (SR-13.3): argv is replayed as cobra's resolver (Find) read
+// Unknown name: argv is replayed as cobra's resolver (Find) read
 // it, down the chain of commands it resolved. At each command a token is
 // read as a name when it is the first non-empty token not starting with
 // "-", before any `--`; a flag token without "=" (`--name`, or `-x` of
@@ -323,7 +323,7 @@ func resolverName(args []string, rest []int, c *cobra.Command) int {
 	return -1
 }
 
-// topicRejectionArgs is the Topic keep-rule (SR-13.3): the argv a
+// topicRejectionArgs is the Topic keep-rule: the argv a
 // rejection of a command in the `topic` subtree records, given the
 // invocation's argv and the chain of commands from the root to the one
 // cobra resolved. It reads argv left to right as the parser reads it and

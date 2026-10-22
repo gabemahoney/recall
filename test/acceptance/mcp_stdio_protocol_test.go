@@ -1,12 +1,12 @@
 package acceptance
 
 // mcp_stdio_protocol_test.go — MCP protocol revision 2026-07-28 through the
-// real binaries (b.tzh). Scope: a client speaking 2026-07-28 to a real
+// real binaries. Scope: a client speaking 2026-07-28 to a real
 // `recall mcp-stdio` attached to a real `recall serve`, as Claude Code
 // 2.1.291 does (server/discover, tools/list, then tools/call for every tool
 // the bridge lists, each request naming the revision in its _meta, with no
 // initialize), gets resultType "complete" on every result and a content
-// array on every tool result. Before b.tzh no tool result carried
+// array on every tool result. Previously no tool result carried
 // resultType, and Claude Code refused them all. The client speaks raw
 // JSON-RPC over the bridge's stdin and stdout (spawnRawBridge: the go-sdk
 // CommandTransport's connection, with no client on it), because the go-sdk
@@ -153,7 +153,7 @@ func (b *rawBridge) callModernTool(t *testing.T, name string) {
 	}
 }
 
-// TestMCPStdioProtocol_ModernClientGetsCompleteResults is the b.tzh
+// TestMCPStdioProtocol_ModernClientGetsCompleteResults is the
 // regression test through the real binaries: server/discover through the
 // bridge offers 2026-07-28, and under it server/discover, tools/list and a
 // tools/call of every listed tool (with no arguments: a result or a tool

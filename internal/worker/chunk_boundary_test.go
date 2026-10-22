@@ -1,12 +1,12 @@
-// Tier-1 heuristic boundary unit tests (t3.o7w.23.x2.9m). These
+// Tier-1 heuristic boundary unit tests. These
 // exercise decideBoundary / partitionSpans directly — the pure Go core
 // of the chunker — with no store, no worker lifecycle, and no wall-
 // clock sleeps. Table-driven named subtests keep each signal / rule /
-// interaction case addressable in isolation, per SR-10.1 constants
+// interaction case addressable in isolation, constants
 // discipline (every author, source, scope, thread marker, and body
 // literal routes through testkit).
 //
-// Scope of coverage (mirrors the ticket acceptance):
+// Scope of coverage (mirrors the contract acceptance):
 //
 //   - Time-gap signal below / at / above ChunkTimeGapThreshold.
 //   - Author-run monologue-length semantics (run extends, monologue
@@ -14,8 +14,8 @@
 //     absence of a subsequent boundary within the new run).
 //   - Slack thread markers (legacy items): mismatch bounds; adjacent
 //     same-thread items DO NOT double-bound. These legacy cases are
-//     the SR-17 proof that legacy chunking is unchanged.
-//   - Connector thread keys (SR-4.5): same key stays together;
+//     the proof that legacy chunking is unchanged.
+//   - Connector thread keys: same key stays together;
 //     different keys, or keyed next to unkeyed, bound; unkeyed
 //     connector items share "no thread"; a root groups with its
 //     replies; a connector item's thread_ts is ignored; a mixed
@@ -114,7 +114,7 @@ func TestDecideBoundary_TimeGapAtThreshold_IsContinuation(t *testing.T) {
 //
 // The thread-wall cases come in two families: legacy items grouped by
 // their Slack thread_ts (unchanged since before connector items, the
-// SR-17 proof), and connector items grouped by their source-neutral
+// compatibility proof), and connector items grouped by their source-neutral
 // thread key. Every connector case also stamps a thread_ts that would
 // group the items differently, so a connector signal that read
 // thread_ts would fail it.
@@ -305,7 +305,7 @@ func TestPartitionSpans_TableDriven(t *testing.T) {
 			wantSpans: [][]int64{{1, 2, 3, 4}, {5}},
 		},
 
-		// Connector thread keys (SR-4.5). Same author and short gaps
+		// Connector thread keys. Same author and short gaps
 		// throughout, so signal 3 is the only signal that can fire.
 		// Every connector item also carries a thread_ts that would
 		// group the sequence differently, so each case fails if the
@@ -433,7 +433,7 @@ func TestPartitionSpans_UnresolvedReachesRecordingResolver(t *testing.T) {
 	if len(verdicts) != len(unresolved) {
 		t.Fatalf("verdicts = %d, want %d", len(verdicts), len(unresolved))
 	}
-	// Default Reply is all-split (E7-equivalent) so the sole verdict
+	// Default Reply is all-split (tier-1-equivalent) so the sole verdict
 	// must carry Split=true.
 	if !verdicts[0].Split {
 		t.Fatalf("verdict[0].Split = false, want true (RecordingResolver default Reply)")
@@ -451,7 +451,7 @@ func TestPartitionSpans_UnresolvedReachesRecordingResolver(t *testing.T) {
 // chunker's actual sequencing: processRow filters by (source, scope)
 // then partitions the surviving batch. Proving isolation at that
 // composed layer keeps the assertion honest — partitionSpans itself is
-// source-agnostic by design, and the filter is what upholds SR-3.1's
+// source-agnostic by design, and the filter is what upholds the contract’s
 // no-cross-source grouping. The test constructs an interleaved
 // two-source sequence, filters into per-source batches, partitions
 // each independently, and asserts no output span contains an item

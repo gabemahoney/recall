@@ -1,6 +1,6 @@
 package harness
 
-// SR-12.3 isolation smoke: drive the PATH-shadowing `recall` wrapper
+// isolation smoke: drive the PATH-shadowing `recall` wrapper
 // directly (never through Executor.Run, which deliberately calls the
 // real binary by BinPath) and prove that:
 //
@@ -8,25 +8,25 @@ package harness
 //     eval state dir (recall.db exists there; JSON page contains hits).
 //   - A decoy --state-dir in ANY position — first, mid-argv, `=` form,
 //     LAST — is stripped before the wrapper's appended eval --state-dir,
-//     and the decoy path is NEVER created (direct SR-8.2 tripwire on
+//     and the decoy path is NEVER created (direct tripwire on
 //     internal/config/statedir.go ResolveStateDir's MkdirAll rule).
 //   - The child env's default-state escape hatches (XDG_DATA_HOME,
 //     HOME, RECALL_STATE_DIR) are pinned to in-temp sentinels; those
-//     sentinels are never created or written (SR-8.3 regression
+//     sentinels are never created or written (regression
 //     tripwire — load-bearing even though the happy path never
 //     consults them, per ticket note).
 //   - `recall --help` and `recall query --help` pass through with real
 //     usage markers (--state-dir, --mode, --scope) and exit 0.
 //   - A hostile RECALL_EMBEDDER in the parent env is overridden by the
 //     wrapper's forced fake-tier env and the query still succeeds, and a
-//     sidecar the parent env names is never reached (b.ra1).
+//     sidecar the parent env names is never reached.
 //   - Real-binary exit status is preserved through the wrapper (an
 //     invalid flag exits non-zero).
 //   - The wrapper force-exports the executor's pins (sanitizedEnv)
 //     whether the caller left them unset or set them otherwise: both
 //     sidecar endpoints on testkit.ClosedSidecarEndpoint, XDG_CONFIG_HOME
 //     on the config home inside the wrapper dir, RECALL_SECRETS_FILE
-//     empty (b.ra1). Checked over a stub binary that prints the
+//     empty. Checked over a stub binary that prints the
 //     environment it got.
 //   - MaterializeWrapper rejects a wrapper Dir that is not shell-safe.
 //
@@ -96,7 +96,7 @@ type isolationShared struct {
 // "recall-isolation-shared-" dir per invocation and never removed it, on
 // the false premise that "$TMPDIR is reaped by the OS" — untrue on the
 // shared VM this repo is developed on, where os.TempDir() lands on the home
-// filesystem with no reaper (b.r1z; 13 leaked dirs, ~72 MB each — the
+// filesystem with no reaper (13 leaked dirs, ~72 MB each — the
 // largest per-directory footprint of the leak). A single reused location is
 // self-limiting at exactly one directory.
 //
@@ -107,7 +107,7 @@ type isolationShared struct {
 // fresh, empty instance of the stable dir that no other `go test` process
 // touches while this one lives, so the populated recall.db cannot be
 // pulled out from under an in-flight TestIsolation* subtest, and building
-// it never waits on another process (b.514).
+// it never waits on another process.
 var (
 	isolationSharedOnce   sync.Once
 	isolationSharedResult *isolationShared
@@ -287,7 +287,7 @@ func (f *isolationFixture) runWrapper(t *testing.T, args []string, extraEnv []st
 
 // assertSentinelsAbsent asserts that the pinned escape-hatch paths were
 // never created by any code path the wrapper delegates to. This is the
-// SR-8.3 tripwire — see file-level docstring.
+// tripwire — see file-level docstring.
 func (f *isolationFixture) assertSentinelsAbsent(t *testing.T) {
 	t.Helper()
 	for _, p := range []string{f.xdgSentinel, f.homeSentinel, f.stateSentinel} {
@@ -415,7 +415,7 @@ func TestIsolationDecoyStateDirStripped(t *testing.T) {
 				t.Fatalf("case %d (%s): wrapper failed: %v\nstderr: %s", i, tc.name, err, stderr)
 			}
 			_ = decodeJSONPage(t, stdout)
-			// Load-bearing SR-8.2 assertion: ResolveStateDir MkdirAll's
+			// Load-bearing assertion: ResolveStateDir MkdirAll's
 			// ONLY the winning path — if the eval --state-dir won the
 			// LAST-flag race, the decoy path must never have been touched.
 			if _, err := os.Stat(decoy); err == nil {
@@ -432,7 +432,7 @@ func TestIsolationDecoyStateDirStripped(t *testing.T) {
 	}
 }
 
-// TestIsolationSmuggledHelpValue is a regression for a PM-found escape:
+// TestIsolationSmuggledHelpValue is a regression for an escape:
 // `recall query <text> --scope --help --json` smuggles `--help` as the
 // VALUE of `--scope`, so the wrapper's help-intent heuristic misfires
 // and it omits the `--state-dir` append; cobra doesn't short-circuit
@@ -514,13 +514,13 @@ func TestIsolationTrailingBareStateDir(t *testing.T) {
 }
 
 // TestIsolationDecoyStateDirPastTerminator covers a decoy `--state-dir`
-// placed AFTER a `--` positional terminator: per SR-8.2 the stripper
+// placed AFTER a `--` positional terminator: the stripper
 // applies uniformly (fail-closed isolation beats plan fidelity), so the
 // decoy `--state-dir <val>` pair must still be stripped, and the decoy
-// path must never be created — the SR-8.2 MkdirAll tripwire.
+// path must never be created — the MkdirAll tripwire.
 //
 // Note on exit status: the wrapper does not special-case the `--`
-// terminator (SR-8.2 explicitly chooses fail-closed isolation over
+// terminator (explicitly chooses fail-closed isolation over
 // `--`-terminator plan fidelity), so a caller-supplied `--` survives
 // stripping and the wrapper's appended `--state-dir <eval>` lands
 // positionally after it. Cobra rejects that with a non-zero exit —
@@ -547,7 +547,7 @@ func TestIsolationDecoyStateDirPastTerminator(t *testing.T) {
 		"--", "--state-dir", decoy,
 	}, nil)
 
-	// SR-8.2 tripwire: even past `--`, the decoy path must never be
+	// tripwire: even past `--`, the decoy path must never be
 	// created (ResolveStateDir MkdirAll's only the winning path, and
 	// the stripper removes the decoy so it can never win).
 	if _, err := os.Stat(decoy); err == nil {
@@ -597,7 +597,7 @@ func TestIsolationHelpPassthrough(t *testing.T) {
 // hostile RECALL_EMBEDDER in the parent env must not defeat the wrapper's
 // export of RECALL_EMBEDDER=fake, and sidecar endpoints the parent env
 // names (standing in for the host's live sidecars) must never be reached,
-// since the wrapper pins both closed (b.ra1: a one-shot query probes the
+// since the wrapper pins both closed (a one-shot query probes the
 // chunker whatever the embedder tier).
 func TestIsolationHostileEnvOverridden(t *testing.T) {
 	if testing.Short() {
@@ -716,7 +716,7 @@ func runStubWrapper(t *testing.T, spec WrapperSpec, callerEnv []string) map[stri
 // inside the wrapper dir, and RECALL_SECRETS_FILE set and empty. That
 // holds when the caller left them unset (each endpoint would fall back to
 // the production default, the host's live sidecar) and when the caller
-// set them to the host's live sidecars and the developer's config (b.ra1).
+// set them to the host's live sidecars and the developer's config.
 func TestWrapperPinsSidecarAndConfigEnv(t *testing.T) {
 	devConfigHome := t.TempDir()
 	cases := []struct {

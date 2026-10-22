@@ -1,6 +1,6 @@
 package mcp
 
-// Per-request panic containment on the MCP surface (b.f74): the
+// Per-request panic containment on the MCP surface: the
 // recoverToolPanics and recoverRecorderPanics guards in recover.go and the
 // diagnostics entry both write through logPanic.
 //
@@ -8,12 +8,12 @@ package mcp
 //
 //   - recoverToolPanics, called directly. A panicking handler (string,
 //     error, runtime-error and nil panic values) is answered with the
-//     generic internal-error tool result and a nil Go error (SR-4.3
+//     generic internal-error tool result and a nil Go error (
 //     invariant (1)). The panic value and stack reach only the diagnostics
 //     writer, as exactly one Write. A nil writer is safe. A handler that
 //     does not panic has its result and error passed through untouched.
 //   - recoverRecorderPanics, called directly. A nil recorder stays nil
-//     (NOT INSTALLED, SR-5.1). A quiet recorder receives its arguments
+//     (NOT INSTALLED). A quiet recorder receives its arguments
 //     unchanged. A panicking recorder is swallowed and logged once.
 //   - The recorder guard's wiring through the REAL server (NewInProcess).
 //     A recorder that panics at the schema or handler hook site leaves the
@@ -21,7 +21,7 @@ package mcp
 //     and the session keeps serving.
 //   - The tool guard around the Topic usage tool (a panicking Topic
 //     closure through the real server; the diagnostics entry holds none
-//     of the call's argument text) and around the SR-8.1 poster tools (the record reads and
+//     of the call's argument text) and around the poster tools (the record reads and
 //     the membership reads) through the REAL server. A panicking poster
 //     closure is answered with the generic
 //     internal-error tool result under that tool's name, and the same
@@ -61,7 +61,7 @@ import (
 )
 
 // injectedPanic is the value the string-valued cases panic with.
-const injectedPanic = "b.f74: injected panic"
+const injectedPanic = "injected panic"
 
 // panicSiteFrame is how raisePanic appears in a goroutine stack. The logged
 // entry must contain it: it shows the stack was taken while the panicking
@@ -151,7 +151,7 @@ func TestRecoverToolPanics_PanicAnsweredWithGenericToolError(t *testing.T) {
 		{name: "error value", explode: func() { panic(errors.New(injectedPanic)) }},
 		{name: "runtime error", explode: func() {
 			var m map[string]int
-			m["b.f74"]++
+			m["panic-key"]++
 		}},
 		// Since Go 1.21 recover returns *runtime.PanicNilError for panic(nil),
 		// so a nil-valued panic must not slip past the guard as "no panic".
@@ -177,7 +177,7 @@ func TestRecoverToolPanics_PanicAnsweredWithGenericToolError(t *testing.T) {
 				t.Fatalf("panic escaped recoverToolPanics: %v", v)
 			}
 			if err != nil {
-				t.Fatalf("recovered panic returned a Go error %v; SR-4.3 invariant (1) requires a nil Go error", err)
+				t.Fatalf("recovered panic returned a Go error %v; handler invariant (1) requires a nil Go error", err)
 			}
 			if res == nil || !res.IsError {
 				t.Fatalf("recovered panic: got %+v, want an IsError tool result", res)
@@ -238,7 +238,7 @@ func TestRecoverToolPanics_NonPanickingHandlerUntouched(t *testing.T) {
 // arguments it was called with, once, with nothing logged.
 func TestRecoverRecorderPanics_NilAndQuietRecorderUnchanged(t *testing.T) {
 	if got := recoverRecorderPanics(nil, &diagWrites{}); got != nil {
-		t.Fatal("recoverRecorderPanics(nil) returned a non-nil recorder; nil must stay nil (SR-5.1)")
+		t.Fatal("recoverRecorderPanics(nil) returned a non-nil recorder; nil must stay nil")
 	}
 
 	diag := &diagWrites{}
@@ -262,7 +262,7 @@ func TestRecoverRecorderPanics_NilAndQuietRecorderUnchanged(t *testing.T) {
 }
 
 // TestRecoverRecorderPanics_PanicSwallowedAndLoggedOnce pins that a
-// recording panic is swallowed like any other recording failure (SR-1.3)
+// recording panic is swallowed like any other recording failure
 // and logged once, naming the class and attempted tool. A nil writer is
 // safe.
 func TestRecoverRecorderPanics_PanicSwallowedAndLoggedOnce(t *testing.T) {
@@ -450,7 +450,7 @@ func TestPosterClosurePanicAnsweredAndSessionKeepsServing(t *testing.T) {
 // recall_topic_usage through the real server: a panicking Topic closure is
 // answered with the generic internal-error tool result under the tool's
 // name, the same session keeps serving, and the diagnostics entry (one
-// Write naming the tool) holds none of the call's argument text (SR-13.2).
+// Write naming the tool) holds none of the call's argument text.
 // The owner and intent are distinctive and made at run time, so no fixed
 // literal can agree with them by accident.
 func TestTopicClosurePanicAnsweredWithoutArgumentText(t *testing.T) {

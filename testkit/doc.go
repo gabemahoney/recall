@@ -13,7 +13,7 @@
 // The two formats differ; the README in each testdata directory says
 // which is which.
 //
-// # No-literals-outside-testkit contract (SR-10.1)
+// # No-literals-outside-testkit contract
 //
 // No test file outside this package may embed a corpus channel name,
 // author, external ID, timestamp, or distinctive text fragment, or a
@@ -59,7 +59,7 @@
 // record (compared as JSON values), or when the parser does not report
 // exactly a failure fixture's declared line and reason.
 //
-// This tightens SR-10.1 into a runtime invariant: each fixture family
+// The no-literals rule also holds at runtime: each fixture family
 // and its exported constant surface are always synchronized.
 //
 // # The JSONL fixture family
@@ -138,7 +138,7 @@
 // test-spawned serve gets the connector base-URL override
 // (sanitisedServeEnv strips an inherited one); SlackServe.Restart(tb)
 // stops that serve and starts a new one over the same state directory,
-// fake and secrets file. Both take additive options for later Epics.
+// fake and secrets file. Both take additive options for new scenarios.
 //
 // DM tests (the file comment's "DMs" section has the details) run the
 // fake's DM family with SlackDMListFake as Fake and the DM keys as
@@ -153,8 +153,8 @@
 // lists the owner in human_callers and sets membership_max_age, and
 // SlackDMToken, SlackPosterID, SlackConversationRef and RosterCaller on
 // both harnesses) computes each caller's expected conversations from
-// the fake's constants. Slack DM visibility is asserted through Epic
-// 13's per-path runners on SlackServe's ServeHarness. Stale membership
+// the fake's constants. Slack DM visibility is asserted through the
+// per-path runners on SlackServe's ServeHarness. Stale membership
 // is prepared on the injected clock, never by waiting: start the
 // harness on SlackPrepareClock(span), cycle and advance it by at most
 // span in total, then SlackHarness.ServeState serves the prepared state
@@ -195,7 +195,7 @@
 // SlackRescanPeriod, SlackRescan (both rescan keys), SlackDMInclude,
 // SlackDMBotsAdd, SlackDMBotsOnly (none given renders []: set and
 // empty), SlackDisabled, SlackCycleInterval, and SlackExtra for keys a
-// later Epic adds), and SlackInstanceSpec renders any other slack entry.
+// later scenario adds), and SlackInstanceSpec renders any other slack entry.
 // Every invalid variant is available by name as a ConnectorsInvalid*
 // builder, one per file-level config.ConnectorsConfigProblem kind plus
 // an unknown key inside an entry and one per slack-key rule (no
@@ -211,7 +211,7 @@
 // ConnectorsInvalidJSONLRescanKey for a rescan key in a jsonl entry) by
 // AllConnectorsInvalidSlackRescanFixtures. Each records the
 // Problem and schema Key config reports for it and the Planted values
-// no error or status text may contain (registered in the SR-10.1
+// no error or status text may contain (registered in the
 // deny-set as AllConnectorsFixtureLiterals). The missing-file-over-
 // instance-data state is PrepareConnectorInstanceData: a state
 // directory whose database holds instance data for
@@ -261,7 +261,7 @@
 // invalid file that still says enforce false), which is not in that
 // list. Each records the Problem and schema Key config reports for it
 // and the Planted values no error or status text may contain
-// (registered in the SR-10.1 deny-set as AllVisibilityFixtureLiterals).
+// (registered in the deny-set as AllVisibilityFixtureLiterals).
 //
 // The cross-file-invalid pairs are ConfigPairFixture values, each a
 // connectors.yaml and a visibility.yaml valid alone whose cycle_interval
@@ -284,15 +284,15 @@
 // topics_config_fixture.go builds every topics.yaml state a test needs
 // as a TopicsConfigFixture, rendered from constants, so no test file
 // outside testkit holds the file's YAML, a key name, a cap, a size or a
-// limit (SR-17.6). It holds the documented file name, keys and defaults
+// limit. It holds the documented file name, keys and defaults
 // (TopicsConfigFileName, TopicsConfigKey*, TopicsConfigDefault*,
-// TopicsConfigKeys, TopicsConfigDefaults) and SR-4.4's documented bound
+// TopicsConfigKeys, TopicsConfigDefaults) and the documented bound
 // (TopicsDocumentedEmbedding*), which tests pin internal/config and
 // internal/core against; every size the family computes uses core's own
 // constants. Each fixture records its outcome: Want (a TopicsCaps; compare
 // a loaded config through TopicsCapsOf) for a valid variant, or the
 // Problem, Key and Line the loader reports and the Planted values no
-// error text may contain (registered in the SR-10.1 deny-set as
+// error text may contain (registered in the deny-set as
 // AllTopicsConfigFixtureLiterals).
 //
 //   - Valid: TopicsConfigAbsent, TopicsConfigEmpty,
@@ -301,9 +301,9 @@
 //     with TopicsCap; only the caps it sets are written),
 //     TopicsConfigOnlyKey, TopicsConfigAllPlanted,
 //     TopicsConfigSignedPositive and TopicsConfigInt64Max, all listed
-//     (with the valid sum-rule and CE-15 cases) by
+//     (with the valid sum-rule and cases) by
 //     AllTopicsConfigValidFixtures.
-//   - Invalid, one per SR-4.1 class in precedence order:
+//   - Invalid, one class in precedence order:
 //     TopicsConfigInvalidUnreadable, TopicsConfigInvalidUnparsable,
 //     TopicsConfigInvalidRepeatedKey, TopicsConfigInvalidUnknownKey,
 //     TopicsConfigInvalidRootNotMapping, TopicsConfigInvalidWrongType,
@@ -317,7 +317,7 @@
 //     TopicsConfigTooLargeSpellings and TopicsConfigUnparsableSpellings.
 //   - Precedence and the sum rule: TopicsConfigPrecedenceFixtures,
 //     TopicsConfigSameClassFixtures and TopicsConfigSumRuleFixtures.
-//   - The CE-15 cap-setting scenarios, computed from core's bound and
+//   - The cap-setting scenarios, computed from core's bound and
 //     overhead: TopicsConfigCE15DefaultCaps,
 //     TopicsConfigCE15LargestValueBytes, TopicsConfigCE15OneByteOver,
 //     TopicsConfigCE15OverWithoutOverhead and
@@ -361,11 +361,10 @@
 // fixture poster answers to are CallerUnknownPosterID (from
 // CallerUnknownPosterNative), CallerUnconfiguredInstancePosterID and
 // CallerMalformedPosterID; the roster's distinctive literal is
-// registered in the SR-10.1 deny-set as AllCallerRosterLiterals.
+// registered in the deny-set as AllCallerRosterLiterals.
 //
-// Each entry also carries its Topic expectation (Topics SRD SR-1.1,
-// SR-17.3), apart from Refusal, which stays the message gate's text.
-// TopicDeploymentState names every row of SR-1.1's table
+// Each entry also carries its Topic expectation, apart from Refusal, which stays the message gate's text.
+// TopicDeploymentState names every row of the deployment table
 // (TopicStateOpen, TopicStateEnforced, TopicStateDisabled,
 // TopicStateVisibilityMissing, TopicStateConfigError,
 // TopicStateUnresolved; all listed by TopicDeploymentStates).
@@ -388,15 +387,15 @@
 // SeedTopicUsageStateDir over a state directory (busy_timeout set first,
 // so it can write into a served deployment), SeedTopicUsageOwners for
 // every named figure set. It is usage-only: it creates no Topic, key or
-// value and bypasses the owner's lexical-index creation; Epic 6a's
+// value and bypasses the owner's lexical-index creation; the
 // seeding entry point supersedes it for anything else. The named figure
 // sets are TopicUsageBotOne, TopicUsageBotTwo and TopicUsageHuman (one
-// per SR-17.2 fixture owner, distinct in every counter), listed by
+// fixture owner, distinct in every counter), listed by
 // TopicUsageSeeds and looked up with TopicUsageSeedOf, so no count
-// literal appears outside testkit. TopicUsageResultKeys is SR-5.9's
+// literal appears outside testkit. TopicUsageResultKeys is the
 // usage object keys in order.
 //
-// jsonl_admin_only.go builds the admin-only populations (SR-12.3), each
+// jsonl_admin_only.go builds the admin-only populations, each
 // an AdminOnlyPopulation with its own token (Token):
 // AdminOnlyNeverSnapshotted (a JSONL connector conversation,
 // JSONLNeverSnapshottedConversation, with stored messages and current
@@ -407,13 +406,13 @@
 // same scope), all listed by AllAdminOnlyPopulations. Load adds them
 // through Options.AdminOnly; AddAdminOnlyPopulation adds one to a
 // loaded Handle; Handle.AdminOnly holds each population's stored items.
-// Their literals are registered in the SR-10.1 deny-set as
+// Their literals are registered in the deny-set as
 // AllAdminOnlyLiterals.
 //
 // # The visibility matrix harness
 //
 // visibility_matrix_harness.go is the harness of the hermetic
-// visibility matrix (SR-18.6, test/acceptance/visibility_matrix_test.go):
+// visibility matrix (test/acceptance/visibility_matrix_test.go):
 // a JSONL-only connector deployment with no network, served by the real
 // `recall serve` and read through the real CLI and MCP; its file comment
 // details setup and waits. StartVisibilityMatrix returns a
@@ -432,8 +431,8 @@
 // and StartExpectingRefusal (a MatrixServeRefusal); SetVisibility,
 // SetConnectors and Connectors (the deployment's valid
 // connectors.yaml). The prefix of the admin caller's
-// variable is registered in the SR-10.1 deny-set as
-// AllVisibilityMatrixLiterals. Epic 14 extends the harness with status
+// variable is registered in the deny-set as
+// AllVisibilityMatrixLiterals. The harness also covers status
 // rows and membership reads; they are not in the matrix yet.
 //
 // # The install fixture
@@ -441,7 +440,7 @@
 // install_fixture.go runs the repo's real `make install` hermetically
 // against a throwaway checkout (InstallFixture, NewInstallFixture,
 // RunInstall, RunInstallDefaultDirs); its file comment lists every
-// helper. For install's visibility step (SR-16.1), InstallStateDirSeed
+// helper. For install's visibility step, InstallStateDirSeed
 // values (InstallSeedAbsent, InstallSeedEmpty, the InstallSeedConnectors*,
 // InstallSeedDatabase* and InstallSeedVisibilityEdited states and
 // InstallSeedInstanceDataNoConnectors) put a state directory into one
@@ -453,7 +452,7 @@
 // runners pass; UseRecallHelper sets it to the testkit-built recall so
 // the step runs the real `recall install visibility-config`, and without
 // it the step runs the installed stand-in, which does nothing. For the
-// gate's release-tag path (Bug b.f5v), InstallFixture.Tag creates
+// gate's release-tag path, InstallFixture.Tag creates
 // InstallTag values (annotated or lightweight, at HEAD or another
 // revision, optionally under a ref name other than the recorded one, or
 // an annotated tag of another tag object with AsIs) after
@@ -463,20 +462,20 @@
 // # The poster performance dataset
 //
 // poster_perf_dataset.go is the shared poster performance dataset of
-// SR-18.4 and SR-20: the seeded generator the release-tagged poster
+// and the seeded generator the release-tagged poster
 // read performance tests (poster list, name lookup) run over.
 // PlanPosterPerfDataset decides, from a seed and PosterPerfSizes, the
 // posters, flags, names, renames and current names, the same for the
 // same seed; GeneratePosterPerfDataset writes the plan through the
 // core poster recorder into a tb.TempDir state directory, and
 // PosterPerfDataset.OpenStore opens a read handle on it.
-// PosterPerfSeed with PosterPerfFullSizes is the SR-20 size, 10,000
+// PosterPerfSeed with PosterPerfFullSizes is the size, 10,000
 // posters with 50,000 names; nothing of that size is committed.
 //
 // # The Topic performance dataset
 //
 // topic_perf_dataset.go is release only: PlanTopicPerf returns the fixed-seed
-// TopicPerfPlan for SR-16.1's seven-owner, default-cap workload, each owner
+// TopicPerfPlan for the seven-owner, default-cap workload, each owner
 // holding 100 Topics of 250 English values and two aliases per Topic.
 // NewTopicPerfDataset checks endpoints and projected disk headroom through
 // CheckTopicPerfDisk before owning one exact temporary directory, removed on
@@ -497,7 +496,7 @@
 //
 // ReadRequest, WriteRequest and CheckReadResult supply requests and expected
 // results. TopicPerf* constants hold sizes, queries, sample minima and design
-// targets. TestTopicsPerf_SR161 reuses initialized owner MCPCallerSessions;
+// targets. TestTopicsPerf_FullWorkload reuses initialized owner MCPCallerSessions;
 // CallTopicTimed returns the exact TopicCallTiming tool interval, excluding
 // dialing, initialization, argument construction and validation.
 // ReadTopicPerfWriteSnapshot returns independent exact live pages and usage
@@ -514,7 +513,7 @@
 // results belong only in the ticket. See docs/architecture/topics.md for the
 // performance targets and existing physical-work limits.
 //
-// NewTopicLockDataset extends the same base plan for SR-16.2, using
+// NewTopicLockDataset extends the same base plan for lock measurements, using
 // CheckTopicLockDisk and TopicLockProjectionBytes to require the floor plus
 // several GB of projected headroom and the watchdog before creating anything.
 // TopicLockDataset owns the exact directory, pause files and transaction/gate
@@ -542,7 +541,7 @@
 // Topic number and model, returning only chunk IDs and zero-based offsets from
 // one read-only, no-create/no-migrate snapshot. Filler then final-block insertion
 // and the slot read prove the inline delete's end-of-chunk layout before any
-// later compaction. TestTopicsWriteLock_SR162 asserts non-seed measured holds
+// later compaction. TestTopicsWriteLock_HoldSpacingAndAvailability asserts non-seed measured holds
 // and recorded-end spacing, with deterministic checks over setup too. Untagged
 // tests record holds without asserting the release ceiling. A prepared test is
 // no measured performance proof; authorized real results belong only in
@@ -572,7 +571,7 @@
 // # The poster-filter fixture
 //
 // poster_filter_fixture.go is the shared fixture of the query poster
-// filter and of posters on hits (SR-9.1, SR-9.2): a bot renamed
+// filter and of posters on hits: a bot renamed
 // A->B->A posting in two conversations, two bot callers each a member of
 // one of them, a shared name, a name equal to another poster's ID, a
 // gone and an author-only poster, messages with no name at ingest, a
@@ -583,7 +582,7 @@
 // are PosterFilterMessages (with each name at ingest),
 // PosterFilterMessagesBy, PosterFilterThread and the PosterFilterCase
 // values (PosterFilterCases, PosterFilterSharedNameAfterMidChain). Its
-// literals are registered in the SR-10.1 deny-set as
+// literals are registered in the deny-set as
 // AllPosterFilterIDLiterals and AllPosterFilterTextLiterals. Parity runs
 // put the filter on SurfaceRequest.Poster; CheckEquivalence compares
 // matched_posters.
@@ -615,7 +614,7 @@
 //
 // # The Topic runners
 //
-// topicrunner.go holds the cross-surface Topic runners (Epic 5b):
+// topicrunner.go holds the cross-surface Topic runners:
 // TopicOperations and TopicParamSpellings are the one name
 // table (command path, MCP tool, parameter order, flags), so no test
 // spells a Topic command or flag; TopicCLIArgs, TopicCommand,
@@ -649,7 +648,7 @@
 // preamble; RunCLITopicTable and the MCP structured-content check preserve the
 // exact surface contract.
 //
-// The read operations (get, list, owners; Epic 7) add rows to the same
+// The read operations (get, list, owners) add rows to the same
 // tables, paging fields to TopicRequest (K, MaxTotal and Cursor, each a
 // presence-tracked pointer made with TopicKArg, TopicMaxTotalArg and
 // TopicCursorArg) and decoded pages to TopicResult (Get, List, Owners,
@@ -661,16 +660,16 @@
 // bound; TopicPageItems and TopicChainItems flatten pages into comparable
 // strings.
 //
-// Search (Epic 9) joins the same tables: TopicOpSearch, with `text` as the
+// Search joins the same tables: TopicOpSearch, with `text` as the
 // CLI's one positional and `key` as --key there (TopicParamSpelling.CLIFor,
 // TopicFlagFor), TopicRequest.Text and Mode (TopicTextArg, TopicModeArg),
 // TopicResult.Search, and its rows in TopicPageItems as TopicSearchItem
 // renders them (display key, value and the score at full precision), so
 // TopicPages walks a search chain like any other. The raw text bytes of
-// SR-14.4 are topic_accept_search.go's TopicRawSearchCases, each with the
+// are topic_accept_search.go's TopicRawSearchCases, each with the
 // CLI request that carries the same decoded bytes.
 //
-// Alias add and alias remove (Epic 10) join the same tables:
+// Alias add and alias remove join the same tables:
 // TopicOpAliasAdd and TopicOpAliasRemove, with `aliases` (TopicParamAliases)
 // as the positionals after the key and --aliases-file, TopicRequest.Aliases
 // and AliasInput (the same three input modes as the values'; TopicAliasReq
@@ -712,11 +711,11 @@
 //
 // # The fake Slack Web API and run-time tokens
 //
-// The fake Slack Web API (SR-18.4) is the leaf package
+// The fake Slack Web API is the leaf package
 // testkit/fakeslack, which imports only the standard library so the
 // Slack packages' own tests, which cannot import testkit, can use it
 // too. Every Slack connector test talks to it; an untagged test never
-// dials real Slack or the network (SR-18.1). fakeslack.Start(tb,
+// dials real Slack or the network. fakeslack.Start(tb,
 // fakeslack.Options{Token, Now, PageSize, Scenario}) starts it and
 // registers its Close; Now is the test's TestClock.Now, from which
 // every message ts, phase reveal and request-log time is read. The
@@ -724,7 +723,7 @@
 // scenario families, controls, fault injection (429 with Retry-After,
 // 5xx, token revocation, per-conversation errors), observation points
 // (per-method counters, request log, users.info asked IDs) and how to
-// extend it. Its fixture literals are registered in the SR-10.1
+// extend it. Its fixture literals are registered in the
 // deny-set (fakeslack.AllIDLiterals and fakeslack.AllTextLiterals), so
 // tests outside testkit name them only through the fake's constants.
 //

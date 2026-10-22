@@ -1,6 +1,6 @@
 package core
 
-// Posters on query hits (SR-9.2).
+// Posters on query hits.
 //
 // Every envelope a query returns carries `posters`: one entry per
 // distinct author of its constituents that is a known poster, in order
@@ -23,7 +23,7 @@ package core
 // chunk legs) and every mode, because it works on the assembled
 // envelopes, not inside any leg.
 //
-// # Visibility (SR-12.1)
+// # Visibility
 //
 // Only the visibility-filtered query path reaches it, and it takes that
 // path's store restriction: the per-item read (store.ItemAuthorsAtIngest)
@@ -41,7 +41,8 @@ package core
 // # Additivity
 //
 // An envelope with no known-poster author keeps Posters nil, so its JSON
-// has no `posters` key and is byte-identical to the pre-SR-9.2 envelope.
+// has no `posters` key and is byte-identical to the envelope before the posters
+// field existed.
 // Open mode has no poster records: only connector ingest creates them
 // (InsertConnectorItem, ApplyConnectorEdit, the membership snapshot),
 // and a configured connector sets the latch, ending open mode. Legacy

@@ -1,7 +1,6 @@
 package main
 
-// CLI behaviour under a connectors.yaml config error (SR-3.4, SR-3.2,
-// SR-14.1, SR-14.2), driven in-process through Execute with
+// CLI behaviour under a connectors.yaml config error, driven in-process through Execute with
 // isolateConnectorCLI().
 //
 // A representative subset of the config-error states (the full set of
@@ -19,7 +18,7 @@ package main
 //     and a continuation with --cursor) exits non-zero, stderr is
 //     exactly the one line `recall: <config message>`, stdout is empty,
 //     and no planted value appears anywhere; `recall annotate`, admin
-//     only (b.hat) and run here with nothing declared, exits non-zero
+//     only and run here with nothing declared, exits non-zero
 //     with exactly `recall: admin caller required` and the same empty
 //     stdout and no planted value (admin's annotate under a config
 //     error gets the config message: test/acceptance);
@@ -29,16 +28,16 @@ package main
 //     admin secret `absent` (isolate() pins a config home with no
 //     secrets file), with the undeclared caller's block `missing`, no
 //     conversation row and no Topic block (only admin carries one under a
-//     config error, SR-12: test/acceptance), and with no planted value.
+//     config error, test/acceptance), and with no planted value.
 //
-// The re-read test proves the per-invocation re-read (SR-3.2) in both
+// The re-read test proves the per-invocation re-read in both
 // directions: fixing the file turns the next query's refusal into
 // "caller identity missing", and breaking it again brings the config
 // error back.
 //
 // One test covers a valid connector deployment instead: with the latch
 // already set, `recall status` exits 0 and reports the mode enforced
-// while another connection holds the write lock (SR-14.1).
+// while another connection holds the write lock.
 //
 // Out of scope here: the core gate's ordering against the availability
 // gate (internal/core), serve's start refusal and the MCP tools
@@ -143,7 +142,7 @@ func configErrorStates() []configErrorState {
 // messageReadInvocations are the refused commands: query in every mode,
 // fresh and continued, and annotate. Each runs after
 // "--state-dir <dir>". adminOnly marks annotate, which an undeclared
-// caller is refused as admin only (b.hat) ahead of the config error.
+// caller is refused as admin only ahead of the config error.
 var messageReadInvocations = []struct {
 	name      string
 	args      []string
@@ -221,8 +220,8 @@ func TestConnectorsConfigError_CLI(t *testing.T) {
 				t.Fatalf("status --json top-level keys = %v, want %v", got, want)
 			}
 			// Undeclared under a config error: no Topic block (only admin
-			// carries one under a config error, SR-12), and the caller
-			// block reads missing (SR-14.2).
+			// carries one under a config error), and the caller
+			// block reads missing.
 			if st.Topics != nil {
 				t.Fatalf("status --json carries a Topic block %+v for an undeclared caller", st.Topics)
 			}
@@ -306,7 +305,7 @@ func TestConnectorsConfigError_CLI(t *testing.T) {
 }
 
 // TestConnectorsConfigError_ReReadPerInvocation proves one-shot
-// commands re-read connectors.yaml on every invocation (SR-3.2): each
+// commands re-read connectors.yaml on every invocation: each
 // step rewrites the file in a state directory holding instance data,
 // and the very next query reflects it, in both directions.
 func TestConnectorsConfigError_ReReadPerInvocation(t *testing.T) {
@@ -352,7 +351,7 @@ func TestConnectorsConfigError_ReReadPerInvocation(t *testing.T) {
 // TestStatus_LatchedDeploymentUnderHeldWriteLock: in a connector
 // deployment whose latch is already set, `recall status` exits 0 and
 // reports the mode enforced while another connection holds the write
-// lock, as a running serve's writer can (SR-14.1: status never
+// lock, as a running serve's writer can (status never
 // refuses). The latch keeps its first-set time.
 func TestStatus_LatchedDeploymentUnderHeldWriteLock(t *testing.T) {
 	isolateConnectorCLI(t)

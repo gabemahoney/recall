@@ -1,14 +1,14 @@
-// Tests: deterministic fake embedder (t3.o7w.cc.v8.vj part 1).
+// Tests: deterministic fake embedder.
 //
 // These tests pin the fake's CONTRACT — not its internals — so a
 // future redesign that preserves the contract does not require test
 // changes, and a redesign that BREAKS the contract fails loudly here
 // rather than downstream in ranking suites. Every semantic-ranking
-// test in E3–E6 leans on the properties this file asserts.
+// test leans on the properties this file asserts.
 //
-// It also pins the paused-file seam (EnvFakePausedFile, b.6d6), the
+// It also pins the paused-file seam (EnvFakePausedFile), the
 // signal acceptance tests wait on to know an Embed call is held by the
-// pause, and the no-truncation controls (t3.f43.u8.j3.cw): the input
+// pause, and the no-truncation controls: the input
 // byte limit, failure injection and its release, and the call log's
 // no-truncation flag.
 package fake

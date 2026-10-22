@@ -1,13 +1,13 @@
 package acceptance
 
-// Per-surface query-log attribution acceptance (t3.vfd.ii.yy.h6, SR-3.1).
+// Per-surface query-log attribution acceptance.
 //
 // # Scope (and what this file is deliberately NOT)
 //
 // This file proves ONE thing: each live surface's wiring delivers its own
 // surface label into the persisted query_log row, and the row is linked
 // end-to-end to the response the caller received via the echoed request_id
-// (SR-2.1 → SR-1.1). For each surface we run ONE fresh browse query, take
+// For each surface we run ONE fresh browse query, take
 // the request_id the response echoed, locate the SINGLE query_log row that
 // carries that id (never by table index or total-row count — both
 // surfaces write into the same shared table under one resident serve
@@ -42,7 +42,7 @@ package acceptance
 // The CLI leg (testkit.RunCLI) execs the real `recall` binary as a
 // SEPARATE process that opens its OWN writer handle on the SAME state dir
 // while the serve subprocess still holds its writer handle. That is the
-// exact coexistence SR-3.5 calls out: SQLite in WAL journal mode
+// exact coexistence the contract calls out: SQLite in WAL journal mode
 // (verifyWAL enforces WAL at every store.Open) lets a second writer commit
 // its query_log row without corrupting the resident writer's WAL, and the
 // per-connection busy_timeout PRAGMA (identical on both handles — see
@@ -78,7 +78,7 @@ type surfaceLegCase struct {
 	run  func(ctx context.Context, h *testkit.ServeHarness, req testkit.SurfaceRequest) (*core.Page, error)
 }
 
-// TestQueryLogSurfaces_PerSurfaceRowAndRequestIDLinkage is the SR-3.1
+// TestQueryLogSurfaces_PerSurfaceRowAndRequestIDLinkage is the
 // acceptance witness: one fresh browse query on each live surface produces
 // exactly one query_log row, located by the echoed request_id, carrying the
 // correct core surface constant and matching query_results rows.
@@ -117,10 +117,10 @@ func assertSurfaceLogAttribution(ctx context.Context, t *testing.T, h *testkit.S
 	if err != nil {
 		t.Fatalf("%s: fresh browse query: %v", leg.name, err)
 	}
-	// A fresh query mints and echoes a well-formed request_id (SR-2.1); it
+	// A fresh query mints and echoes a well-formed request_id; it
 	// is the sole key we use to find the persisted row.
 	if page.RequestID == nil {
-		t.Fatalf("%s: response request_id absent; a fresh query mints one (SR-2.1)", leg.name)
+		t.Fatalf("%s: response request_id absent; a fresh query mints one", leg.name)
 	}
 	if !testkit.WellFormedRequestID(*page.RequestID) {
 		t.Fatalf("%s: response request_id %q is not a canonical lowercase v4 UUID", leg.name, *page.RequestID)

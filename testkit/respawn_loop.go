@@ -1,6 +1,6 @@
 package testkit
 
-// Respawn-loop launcher (SR-16.2, SR-18.4): runs recall's respawn loop
+// Respawn-loop launcher: runs recall's respawn loop
 // (deploy/recall-supervise-loop) and its start command
 // (deploy/recall-supervise-start) against one SupervisorHarness's
 // test-owned directories, finds every process they start, and reaps them.

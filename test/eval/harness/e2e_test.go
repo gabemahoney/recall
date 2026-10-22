@@ -11,7 +11,7 @@ package harness
 //   - econnrefused    A  — exact-token exact match (precision fix gate)
 //   - dana-latest     A  — browse exact match
 //   - crate-training  A  — content_check all terms present
-//   - deploy-failure  A  — b.56k regression: plan text "deploy failure" is
+//   - deploy-failure A — regression: plan text "deploy failure" is
 //                          vocabulary-mismatched ("failure" absent from all
 //                          corpus messages); OR matching surfaces both the
 //                          incident chunk (via "deploy") and the postmortem
@@ -33,7 +33,7 @@ import (
 // coordinates (author key + channel key + a substring of the message
 // text) rather than by its raw Slack ts. The keys resolve against the
 // same loaded manifest + corpus fixture the code under test uses, so
-// fixtures survive corpus regeneration (SR-13 hygiene; mirrors the
+// fixtures survive corpus regeneration (hygiene; mirrors the
 // derive-from-manifest pattern already used elsewhere in this package).
 type itemKey struct {
 	authorKey  string // manifest user key (matched against Record.UserName via manifest Name)
@@ -100,7 +100,7 @@ func TestEndToEndWithStubPlanner(t *testing.T) {
 
 	// Expected item IDs are derived from the loaded corpus fixture by a
 	// stable human-readable key (author + channel + text substring),
-	// never pinned as raw Slack ts literals (bee b.vtu / SR-13). Each
+	// never pinned as raw Slack ts literals. Each
 	// resolver call FAILS LOUDLY on zero or multiple matches.
 	econnrefusedID := resolveItemID(t, m, recs, itemKey{
 		authorKey: "chris", channelKey: "dev-help",
@@ -133,7 +133,7 @@ func TestEndToEndWithStubPlanner(t *testing.T) {
 	if state.EmbeddedRows != state.Ingested {
 		t.Fatalf("embedded %d rows for %d items", state.EmbeddedRows, state.Ingested)
 	}
-	// Chunk queue must have been drained by BuildState (b.dog: eval
+	// Chunk queue must have been drained by BuildState (eval
 	// corpora always have chunks after BuildState returns).
 	if state.ChunkedRows == 0 {
 		t.Fatal("expected chunk queue to have been drained (ChunkedRows == 0)")
@@ -151,13 +151,12 @@ func TestEndToEndWithStubPlanner(t *testing.T) {
 	//   - econnrefused    exact-token lexical (single-item exact match)
 	//   - dana-latest     filtered browse recency (author filter)
 	//   - crate-training  content_check over a semantic query
-	//   - deploy-failure  lexical content_check (b.56k: chunk surfaces
+	//   - deploy-failure lexical content_check (chunk surfaces
 	//                     vocabulary-mismatch content via chunk text)
 	//   - ts2345          exact-token lexical (item_set with near grade)
 	//
 	// Plans are hand-picked to be consistent with the 7B planner's
-	// lexical/low-k choices on the spike branch (spike b.hpq, see ticket
-	// b.dog). The batch stub is deterministic, so the expected grades
+	// lexical/low-k choices in the recorded experiments. The batch stub is deterministic, so the expected grades
 	// below are exact pins, not tolerances.
 	queries := []Query{
 		{
@@ -176,13 +175,13 @@ func TestEndToEndWithStubPlanner(t *testing.T) {
 			Expected: Expected{Kind: "content_check", MustContain: []string{"crate", "biscuit"}},
 		},
 		{
-			// deploy-failure: THIS IS THE b.56k REGRESSION TEST.
+			// deploy-failure: THIS IS THE REGRESSION TEST.
 			//
 			// The stub plan text "deploy failure" is deliberately
 			// vocabulary-mismatched: no corpus message contains the token
 			// "failure" (grep confirms only a YAML comment, not message
 			// text). Under AND semantics (old behaviour) the chunk FTS
-			// query returns nothing — grade F. Under OR semantics (b.56k
+			// query returns nothing — grade F. Under OR semantics (
 			// fix) "deploy" is a recognised token in the incident chunk
 			// (chris: "prod deploy just failed. api pods are
 			// crashlooping"), so the chunk leg matches and surfaces the
@@ -274,7 +273,7 @@ func TestEndToEndWithStubPlanner(t *testing.T) {
 		// message contains the token "failure"). The chunk leg's OR
 		// matching surfaces the incident chunk via "deploy"; it also
 		// reaches the postmortem chunk via the same token. This is the
-		// b.56k regression pin: AND semantics would return nothing
+		//  regression pin: AND semantics would return nothing
 		// (grade F) because "failure" is absent from all chunk texts.
 		designatedEntry("deploy-failure",
 			"recall query "+quoteArg("deploy failure")+
@@ -314,7 +313,7 @@ func TestEndToEndWithStubPlanner(t *testing.T) {
 			t.Errorf("query %s: grade = %s (%s), want %s",
 				res.QueryID, res.Grade, res.Reasoning, want)
 		}
-		// SR-9: every designated result carries the verbatim invocation
+		// every designated result carries the verbatim invocation
 		// string the skill (here: the batch stub) authored.
 		if res.RawInvocation == "" {
 			t.Errorf("query %s: raw_invocation empty; want the verbatim `recall query ...` string",

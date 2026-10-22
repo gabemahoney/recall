@@ -1,14 +1,12 @@
 package core_test
 
-// Scope: the Topic caller classification (Topics SRD SR-1) across every
+// Scope: the Topic caller classification across every
 // deployment state and the whole caller roster, on both core forms of
 // the usage operation: serve's open-store form (core.TopicUsage) and the
-// CLI's state-directory form (core.TopicUsageStateDir). Covers SR-1.1,
-// SR-1.2 (the refusal's byte identity across causes), SR-1.3 (part: a
-// retired owner), SR-1.4 (the classification side: who is admin) and
-// SR-2.3 (part: a caller reads exactly its own owner's record);
-// Resolutions 1, 2 and 3; PRD II-1, II-2, II-3, II-5 (part) and AD-1
-// (usage) at unit level.
+// CLI's state-directory form (core.TopicUsageStateDir). Covers the
+// refusal's byte identity across causes, retired owners, admin
+// classification and each caller reading exactly its own owner's record
+// at unit level.
 //
 // In process, as caller_visibility_test.go does: testkit.Load with
 // Options.JSONL (the JSONL main fixture, one cycle), each deployment
@@ -22,51 +20,51 @@ package core_test
 // core.Deployment (serve form only: the CLI always resolves). The same
 // resolved deployment drives both forms.
 //
-// The usage operation is the probe. Every SR-17.2 fixture owner has its
+// The usage operation is the probe. Every fixture owner has its
 // own seeded figure set (testkit.TopicUsageSeeds, distinct in every
 // counter), so an owner that read another's record would show it:
 //
-//   - TestTopicsIdentity_DeploymentStateByRoster: every SR-1.1 state x
+//   - TestTopicsIdentity_DeploymentStateByRoster: every state x
 //     every entry of testkit.CallerRoster and
 //     testkit.CallerRosterNotRecognized x both forms, against the
 //     roster's computed expectation (TopicExpectation): an owner reads
 //     its own seeded figures, admin with `owner` reads each seeded
 //     owner's, anything else gets exactly the tier-3 refusal and no
 //     result.
-//   - TestTopicsIdentity_MessageVisibilitySettingsChangeNoOutcome: II-3,
+//   - TestTopicsIdentity_MessageVisibilitySettingsChangeNoOutcome:
 //     for bot A and the human, with human_callers fixed.
 //   - TestTopicsIdentity_AdminNeedsAPresentSecret: with the admin secret
 //     absent, rejected or insecure, declaring a secret is refused.
 //   - TestTopicsIdentity_NoCachingAndRetiredOwner: no caching between
-//     calls, and admin still reads a retired owner's figures (SR-1.3).
+//     calls, and admin still reads a retired owner's figures.
 //   - TestTopicsIdentity_ClassifiedCallerAndTarget: the classification's
 //     and targeting's own values, no store, and the zero caller.
 //   - TestTopicsIdentity_TargetThenCheckOwner: the two targeting steps
 //     (Target: tiers 3 and 4; CheckOwner: the tier-5 owner check) each
 //     return only their own tiers, and a refused or zero pending target
 //     fails closed.
-//   - TestTopicsIdentity_RefusalIsOneTextForEveryCause: SR-1.2.
-//   - TestTopicsIdentity_AddByDeploymentStateAndRoster: Epic 6b, add joins
+//   - TestTopicsIdentity_RefusalIsOneTextForEveryCause: byte-identical refusals.
+//   - TestTopicsIdentity_AddByDeploymentStateAndRoster: add joins
 //     the matrix: the same states x roster x forms, over unseeded
 //     fixtures, with an add as the probe (an owner writes its own record,
 //     admin with `owner` each seed owner's, anything else is refused and
 //     writes nothing, and no add changes a non-target owner's usage).
-//   - TestTopicsIdentity_ReadByDeploymentStateAndRoster: Epic 7, get, list
+//   - TestTopicsIdentity_ReadByDeploymentStateAndRoster: get, list
 //     and owners join the matrix, over fixtures seeded through core (an owner
 //     reads its own Topics and is refused owners; admin reads each owner's and
 //     lists the owners; anything else gets the tier-3 refusal on all three).
-//   - TestTopicsIdentity_ReadSettingsChangeNoOutcome: II-3 for the reads.
-//   - TestTopicsIdentity_SearchByDeploymentStateAndRoster: Epic 3, lexical
+//   - TestTopicsIdentity_ReadSettingsChangeNoOutcome: for the reads.
+//   - TestTopicsIdentity_SearchByDeploymentStateAndRoster: lexical
 //     search joins the matrix (an owner searches its own Topics, admin needs
 //     `owner`, anything else gets the one tier-3 refusal in every mode).
-//   - TestTopicsIdentity_AliasSettingsChangeNoOutcome: II-3 for alias add and
+//   - TestTopicsIdentity_AliasSettingsChangeNoOutcome: for alias add and
 //     alias remove.
-//   - TestTopicsIdentity_AliasByDeploymentStateAndRoster: Epic 10, alias add
+//   - TestTopicsIdentity_AliasByDeploymentStateAndRoster: alias add
 //     and alias remove join the matrix (an owner acts on its own Topic, admin
 //     with `owner` on each seed owner's, anything else gets the tier-3 refusal;
 //     usage moves by the aliases' own bytes and only for the target).
 //
-// The II-3 variants are shared (iiThreeVariantsTI), as is assertReadRefusedTE
+// The variants are shared (settingVariantsTI), as is assertReadRefusedTE
 // from topics_errors_test.go.
 //
 // Not here: the catalogue texts, the tier table and pairs, and no-echo
@@ -328,7 +326,7 @@ func checkExpectationTI(t *testing.T, fx *topicFixtureTI, f topicFormTI, d core.
 	}
 }
 
-// TestTopicsIdentity_DeploymentStateByRoster: every SR-1.1 deployment
+// TestTopicsIdentity_DeploymentStateByRoster: every deployment
 // state x every roster entry x both forms matches the roster's computed
 // Topic expectation (see the file comment). Rows run in sequence: the
 // deployments load the admin secret from the test's own secrets file.
@@ -342,7 +340,7 @@ func TestTopicsIdentity_DeploymentStateByRoster(t *testing.T) {
 	// Premise: in each connector state the roster holds an admin, an
 	// owner and a refused entry, so a classification that ignored the
 	// caller would fail rows; and the human's outcome depends on
-	// visibility.yaml being present (Resolution 1).
+	// visibility.yaml being present.
 	for _, s := range testkit.TopicDeploymentStates {
 		seen := map[testkit.TopicOutcome]bool{}
 		for _, e := range entries {
@@ -375,12 +373,12 @@ func TestTopicsIdentity_DeploymentStateByRoster(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// II-3: message-visibility settings change no outcome
+// message-visibility settings change no outcome
 // ---------------------------------------------------------------------------
 
-// iiThreeCallersTI are the callers of the II-3 rows: bot A and the human, each
+// settingCallersTI are the callers of the rows: bot A and the human, each
 // with its fixture owner.
-var iiThreeCallersTI = []struct {
+var settingCallersTI = []struct {
 	name   string
 	native string
 	owner  string
@@ -389,18 +387,18 @@ var iiThreeCallersTI = []struct {
 	{"human", testkit.JSONLHuman, testkit.TopicUsageHuman.Owner},
 }
 
-// iiThreeVariantTI is one message-visibility setting of the II-3 rows: a
+// settingVariantTI is one message-visibility setting of the rows: a
 // visibility.yaml with human_callers fixed, read at a fresh or stale clock.
-type iiThreeVariantTI struct {
+type settingVariantTI struct {
 	name  string
 	spec  func(native string) testkit.VisibilitySpec
 	clock core.Clock
 }
 
-// iiThreeVariantsTI are the II-3 variants over fx (defaults, a grant, denies,
+// settingVariantsTI are the variants over fx (defaults, a grant, denies,
 // membership_max_age, enforce, stale memberships) and the base spec they
 // vary (only human_callers set).
-func iiThreeVariantsTI(fx *topicFixtureTI) ([]iiThreeVariantTI, func(string) testkit.VisibilitySpec) {
+func settingVariantsTI(fx *topicFixtureTI) ([]settingVariantTI, func(string) testkit.VisibilitySpec) {
 	fresh := fx.h.JSONL.Clock
 	stale := testkit.NewTestClock(fresh.Now().Add(testkit.RosterStaleAfter))
 	humanID := testkit.JSONLPosterID(testkit.JSONLHuman)
@@ -412,7 +410,7 @@ func iiThreeVariantsTI(fx *topicFixtureTI) ([]iiThreeVariantTI, func(string) tes
 			return s
 		}
 	}
-	return []iiThreeVariantTI{
+	return []settingVariantTI{
 		{"defaults, fresh memberships", base, fresh},
 		{"defaults, stale memberships", base, stale},
 		{"a grant", with(func(n string, s *testkit.VisibilitySpec) {
@@ -438,14 +436,14 @@ func iiThreeVariantsTI(fx *topicFixtureTI) ([]iiThreeVariantTI, func(string) tes
 // grants, denies, membership_max_age, enforce and the memberships
 // themselves (fresh, stale, and changed by a cycle) leaves each caller
 // reading exactly its own figures on both forms, byte for byte the same
-// result under every variant (Resolution 1, PRD II-3).
+// result under every variant.
 func TestTopicsIdentity_MessageVisibilitySettingsChangeNoOutcome(t *testing.T) {
 	assertSeedsDistinctTI(t)
 	secrets := topicSecretsTI(t)
 	fx := loadTopicFixtureTI(t, secrets, true)
 	conn := testkit.ConnectorsSingle(fx.h.JSONL.Path)
-	callers := iiThreeCallersTI
-	variants, base := iiThreeVariantsTI(fx)
+	callers := settingCallersTI
+	variants, base := settingVariantsTI(fx)
 
 	ctx := context.Background()
 	for _, c := range callers {
@@ -582,7 +580,7 @@ func TestTopicsIdentity_AdminNeedsAPresentSecret(t *testing.T) {
 // call, is refused on the next once a JSONL script reports it gone and
 // the cycle runs, on the deployment already resolved (nothing is cached
 // between calls) and on a fresh resolution alike. Admin naming it then
-// still reads its seeded figures unchanged (SR-1.3: a retired owner's
+// still reads its seeded figures unchanged (a retired owner's
 // Topics stay, reachable by admin only).
 func TestTopicsIdentity_NoCachingAndRetiredOwner(t *testing.T) {
 	secrets := topicSecretsTI(t)
@@ -711,7 +709,7 @@ func targetTI(c core.TopicCaller, in core.TopicTargeting) (core.TopicTarget, err
 }
 
 // TestTopicsIdentity_TargetThenCheckOwner: the two targeting steps each
-// return only their own tiers (SR-7.2). Target, over a classified admin
+// return only their own tiers. Target, over a classified admin
 // and bot, is tiers 3 and 4 only: it passes every supplied admin
 // `owner`, malformed, empty or the admin secret included, and never
 // returns the tier-5 error; a non-admin supplying `owner` (empty, its own
@@ -808,7 +806,7 @@ func TestTopicsIdentity_TargetThenCheckOwner(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// SR-1.2: one text for every cause
+// one text for every cause
 // ---------------------------------------------------------------------------
 
 // TestTopicsIdentity_RefusalIsOneTextForEveryCause: the refusal is
@@ -874,7 +872,7 @@ func TestTopicsIdentity_RefusalIsOneTextForEveryCause(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// Add joins the matrix (Epic 6b)
+// Add joins the matrix
 // ---------------------------------------------------------------------------
 
 // addIdentityTI is the add matrix's state: the next fresh value index, so no
@@ -1000,7 +998,7 @@ func (m *addIdentityTI) checkAddExpectationTI(t *testing.T, fx *topicFixtureTI, 
 }
 
 // TestTopicsIdentity_AddByDeploymentStateAndRoster: add joins the identity
-// matrix. Every SR-1.1 deployment state x every roster entry x both forms
+// matrix. Every deployment state x every roster entry x both forms
 // matches the roster's computed Topic expectation, as usage does: an owner
 // adds to its own record, admin with `owner` to each seed owner's, anything
 // else gets exactly the tier-3 refusal and writes nothing; and no add changes
@@ -1036,7 +1034,7 @@ func TestTopicsIdentity_AddByDeploymentStateAndRoster(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// Epic 7: get, list and owners join the matrix
+// get, list and owners join the matrix
 // ---------------------------------------------------------------------------
 
 // readSeedTI is what one seed owner holds in the read matrix: its Topics'
@@ -1220,7 +1218,7 @@ func checkReadExpectationTI(t *testing.T, fx *topicFixtureTI, seeds []readSeedTI
 }
 
 // TestTopicsIdentity_ReadByDeploymentStateAndRoster: get, list and owners
-// join the identity matrix. Every SR-1.1 deployment state x every roster
+// join the identity matrix. Every deployment state x every roster
 // entry x both forms matches the roster's computed Topic expectation: an
 // owner reads its own Topics through get and list (never another owner's) and
 // gets `admin caller required` on owners; admin with `owner` reads each seed
@@ -1276,7 +1274,7 @@ func readSnapshotTI(t *testing.T, fx *topicFixtureTI, f topicFormTI, d core.Depl
 	return b.String()
 }
 
-// TestTopicsIdentity_ReadSettingsChangeNoOutcome: II-3 for the reads. For bot A
+// TestTopicsIdentity_ReadSettingsChangeNoOutcome: for the reads. For bot A
 // and the human, with human_callers fixed (listing the human), varying
 // grants, denies, membership_max_age, enforce and the memberships themselves
 // (fresh, stale, and changed by a cycle) changes no get, list or owners
@@ -1288,9 +1286,9 @@ func TestTopicsIdentity_ReadSettingsChangeNoOutcome(t *testing.T) {
 	fx := loadTopicFixtureTI(t, secrets, false)
 	conn := testkit.ConnectorsSingle(fx.h.JSONL.Path)
 	seeds := seedReadsTI(t, fx, fx.enforcedTI(t))
-	variants, base := iiThreeVariantsTI(fx)
+	variants, base := settingVariantsTI(fx)
 
-	for _, c := range iiThreeCallersTI {
+	for _, c := range settingCallersTI {
 		seed := readSeedOfTI(t, seeds, c.owner)
 		decl := core.DeclareCaller(c.owner)
 		var first string
@@ -1326,7 +1324,7 @@ func TestTopicsIdentity_ReadSettingsChangeNoOutcome(t *testing.T) {
 	}
 	fx.h.JSONL.AppendScript(t, testkit.JSONLScriptLeave)
 	fx.h.JSONL.Cycle(t)
-	for _, c := range iiThreeCallersTI {
+	for _, c := range settingCallersTI {
 		t.Run(c.name+"/after a membership change", func(t *testing.T) {
 			d := fx.resolveTI(t, conn, testkit.VisibilityPresent("ii3-read-after-leave", base(c.native)), fx.h.JSONL.Clock)
 			for _, f := range topicFormsTI {
@@ -1337,7 +1335,7 @@ func TestTopicsIdentity_ReadSettingsChangeNoOutcome(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// Epic 3: search joins the matrix
+// search joins the matrix
 // ---------------------------------------------------------------------------
 
 // searchTI makes a lexical search of text on form f as decl, with `owner` when
@@ -1443,7 +1441,7 @@ func checkSearchExpectationTI(t *testing.T, fx *topicFixtureTI, f topicFormTI, d
 }
 
 // TestTopicsIdentity_SearchByDeploymentStateAndRoster: search joins the
-// identity matrix. Every SR-1.1 deployment state x every roster entry x both
+// identity matrix. Every deployment state x every roster entry x both
 // forms matches the roster's Topic expectation: an owner searches its own
 // Topics and never another's, admin needs `owner` and searches each seed
 // owner's, and every other declaration gets the one byte-identical tier-3
@@ -1472,7 +1470,7 @@ func TestTopicsIdentity_SearchByDeploymentStateAndRoster(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// Epic 8: remove and delete join the matrix
+// remove and delete join the matrix
 // ---------------------------------------------------------------------------
 
 // checkRemoveDeleteExpectationTI runs entry e's remove and delete on form
@@ -1564,7 +1562,7 @@ func (m *addIdentityTI) checkRemoveDeleteExpectationTI(t *testing.T, fx *topicFi
 }
 
 // TestTopicsIdentity_RemoveDeleteByDeploymentStateAndRoster: remove and
-// delete join the identity matrix. Every SR-1.1 deployment state x every
+// delete join the identity matrix. Every deployment state x every
 // roster entry x both forms matches the roster's Topic expectation: an owner
 // acts on its own Topic, admin with `owner` on each seed owner's, anything
 // else gets exactly the tier-3 refusal and writes nothing; and no call
@@ -1596,7 +1594,7 @@ func TestTopicsIdentity_RemoveDeleteByDeploymentStateAndRoster(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// Epic 10: alias add and alias remove join the matrix
+// alias add and alias remove join the matrix
 // ---------------------------------------------------------------------------
 
 // aliasCallTI runs alias add (op "add") or alias remove (op "remove") of key by
@@ -1729,7 +1727,7 @@ func (m *addIdentityTI) checkAliasExpectationTI(t *testing.T, fx *topicFixtureTI
 }
 
 // TestTopicsIdentity_AliasByDeploymentStateAndRoster: alias add and alias
-// remove join the identity matrix. Every SR-1.1 deployment state x every
+// remove join the identity matrix. Every deployment state x every
 // roster entry x both forms matches the roster's Topic expectation: an owner
 // acts on its own Topic, admin with `owner` on each seed owner's, anything
 // else gets exactly the tier-3 refusal and writes nothing; and no call changes
@@ -1760,7 +1758,7 @@ func TestTopicsIdentity_AliasByDeploymentStateAndRoster(t *testing.T) {
 	}
 }
 
-// TestTopicsIdentity_AliasSettingsChangeNoOutcome: II-3 for alias add and alias
+// TestTopicsIdentity_AliasSettingsChangeNoOutcome: for alias add and alias
 // remove. For bot A and the human, with human_callers fixed (listing the
 // human), varying grants, denies, membership_max_age, enforce and the
 // memberships themselves (fresh, stale, and changed by a cycle) changes no
@@ -1771,10 +1769,10 @@ func TestTopicsIdentity_AliasSettingsChangeNoOutcome(t *testing.T) {
 	secrets := topicSecretsTI(t)
 	fx := loadTopicFixtureTI(t, secrets, false)
 	conn := testkit.ConnectorsSingle(fx.h.JSONL.Path)
-	variants, base := iiThreeVariantsTI(fx)
+	variants, base := settingVariantsTI(fx)
 	key, a1, a2 := testkit.TopicKeyPlaceholder, testkit.TopicAliasPlatypus, testkit.TopicAliasCapybara
 	enforced := fx.enforcedTI(t)
-	for _, c := range iiThreeCallersTI {
+	for _, c := range settingCallersTI {
 		testkit.SeedTopicsThroughCore(t, fx.h.Store, enforced, fx.secrets.admin.Reveal(), c.owner,
 			[]testkit.TopicCoreSeed{{Key: key, Values: [][]byte{[]byte(testkit.TopicAliasValue)}}})
 	}
@@ -1821,7 +1819,7 @@ func TestTopicsIdentity_AliasSettingsChangeNoOutcome(t *testing.T) {
 			t.Errorf("%s: the alias results' bytes differ from the first variant's", what)
 		}
 	}
-	for _, c := range iiThreeCallersTI {
+	for _, c := range settingCallersTI {
 		for _, v := range variants {
 			t.Run(c.name+"/"+v.name, func(t *testing.T) {
 				d := fx.resolveTI(t, conn, testkit.VisibilityPresent("ii3-alias-"+v.name, v.spec(c.native)), v.clock)
@@ -1837,7 +1835,7 @@ func TestTopicsIdentity_AliasSettingsChangeNoOutcome(t *testing.T) {
 	// cycle. Last, since it changes the fixture.
 	fx.h.JSONL.AppendScript(t, testkit.JSONLScriptLeave)
 	fx.h.JSONL.Cycle(t)
-	for _, c := range iiThreeCallersTI {
+	for _, c := range settingCallersTI {
 		t.Run(c.name+"/after a membership change", func(t *testing.T) {
 			d := fx.resolveTI(t, conn, testkit.VisibilityPresent("ii3-alias-after-leave", base(c.native)), fx.h.JSONL.Clock)
 			check(t, "after a membership change", d, c)

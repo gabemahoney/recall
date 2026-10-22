@@ -1,7 +1,6 @@
 package slackconn_test
 
-// Scope: the full-history backfill and the fetched count (SR-5.4
-// backfill and skipped messages, SR-2.2, SR-1.3, SR-1.4; Epic 19 AC 1),
+// Scope: the full-history backfill and the fetched count (including skipped messages),
 // in-process through the testkit Slack harness against the fake Slack
 // Web API's default scenario, on the test clock:
 //
@@ -30,7 +29,7 @@ package slackconn_test
 // never pinned numbers.
 //
 // Not here: the per-cycle thread tracking, the emission rule and the
-// horizon gap (history_threads_test.go); Epic 9's generic budget and
+// horizon gap (history_threads_test.go); the generic budget and
 // cursor rules; bot attribution (posters_test.go); the trailing rescan
 // (its own tests next to rescan.go; the tests here that count every
 // request or every created item run with SlackOptions.NoRescan);
@@ -91,7 +90,7 @@ func scenarioMessages(channel string, phase int) []fakeslack.Message {
 	return out
 }
 
-// extID is the external ID SR-1.3 names: channelID:ts.
+// extID is the external ID format: channelID:ts.
 func extID(channel, ts string) string { return channel + ":" + ts }
 
 // wantStored returns the external IDs of channel's messages revealed by

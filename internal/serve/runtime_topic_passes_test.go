@@ -1,6 +1,6 @@
 package serve_test
 
-// Scope: SR-11.6 and Decision 19's Runtime ownership of vector passes, after
+// Scope: Runtime ownership of vector passes, after
 // reconciliation, on every served startup and before store close. Loop timing,
 // pass effects and restart/discard rules live in worker/store tests. These tests
 // use t.Setenv for hermetic in-process runtimes and therefore stay serial.

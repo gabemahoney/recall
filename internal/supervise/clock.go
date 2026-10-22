@@ -5,7 +5,7 @@ import (
 	"time"
 )
 
-// Clock is the supervisor's time seam (SR-18.4). Every heartbeat, backoff
+// Clock is the supervisor's time seam. Every heartbeat, backoff
 // wait and timestamp the supervisor records goes through it. RealClock is
 // the production clock; FakeClock is the controllable clock unit tests
 // inject. It follows the repo's existing seam shape (Now plus a

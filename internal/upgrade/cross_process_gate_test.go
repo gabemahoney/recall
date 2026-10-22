@@ -1,11 +1,11 @@
 package upgrade_test
 
-// E15 Task-3 subtask t3.o7w.zn.yg.xc — cross-process durable-gate test.
+// Cross-process durable-gate test.
 //
-// # Contract under test (SR-4.2, D7)
+// # Contract under test
 //
 // The durable upgrade gate must ride on WAL-mode concurrent opens
-// (SR-1.1) — not on a file lock. That means: with an upgrade recorded
+// — not on a file lock. That means: with an upgrade recorded
 // as in-progress against ONE open handle of the state directory's
 // SQLite file, any INDEPENDENTLY-opened second handle against the SAME
 // file MUST refuse:
@@ -37,7 +37,7 @@ package upgrade_test
 //
 // The second handle's availability.Probes bundle wires only DB +
 // Upgrade (leaving Embedder/Chunker nil and no ingest source, which
-// would normally project "down" reasons on their own). D5 upgrade precedence pre-
+// would normally project "down" reasons on their own). Upgrade precedence pre-
 // empts every other down signal, so the observed refusal text on both
 // query and ingest paths is unambiguously the upgrade reason — a lock
 // error or a probe timeout would break precedence and surface a
@@ -106,7 +106,7 @@ func setupCrossProcGate(t *testing.T) *crossProcGateFixture {
 			DB:      readerStore.DB(),
 			Upgrade: availability.NewUpgradeStateReader(readerStore.DB()),
 			// Embedder / Chunker are intentionally nil and no ingest
-			// source is configured. D5 upgrade precedence must pre-empt
+			// source is configured. Upgrade precedence must pre-empt
 			// those "down" reasons — asserting the reason IS the
 			// upgrade reason (not ReasonEmbedderDown /
 			// ReasonNoIngestSource / etc.) proves the precedence in
@@ -234,7 +234,7 @@ func assertIngestEmitRefusedWithUpgradeReason(t *testing.T, ctx context.Context,
 }
 
 // TestCrossProcess_DurableGate_RefusesSecondHandleWhenInProgress
-// pins the core SR-4.2 property: writer handle records
+// pins the core property: writer handle records
 // InProgress=(done=3,total=10); reader handle (an entirely separate
 // store.Open of the same file) refuses query, annotate, and ingest
 // emit — all with the byte-identical FormatUpgradeReason(3, 10) text.
@@ -267,7 +267,7 @@ func TestCrossProcess_DurableGate_RefusesSecondHandleWhenInProgress(t *testing.T
 }
 
 // TestCrossProcess_DurableGate_RefusalStandsWhileWriterChurns proves
-// the SR-4.2 property "works whether or not the serve process is
+// the property "works whether or not the serve process is
 // actively re-embedding at the moment of the call". A background
 // goroutine on the writer handle bumps Done from 0..Total in tight
 // SetInProgress calls (mimicking the resident engine's per-batch
@@ -366,7 +366,7 @@ func TestCrossProcess_DurableGate_RefusalStandsWhileWriterChurns(t *testing.T) {
 // longer refuses on the upgrade path. The reader still has nil
 // Embedder/Chunker probes and no ingest source, so the aggregator still projects a
 // down reason on other paths — but that reason is NOT the upgrade
-// reason (D5 upgrade precedence is off now), which is what this test
+// reason (upgrade precedence is off now), which is what this test
 // asserts: any residual refusal reason must NOT contain
 // "upgrade in progress".
 func TestCrossProcess_DurableGate_ClearAllowsSecondHandleAgain(t *testing.T) {
@@ -480,7 +480,7 @@ func assertIngestEmitRefusedWithUpgradeText(t *testing.T, ctx context.Context, s
 	}
 }
 
-// containsUpgradeText is the byte-content check for the SR-4.2
+// containsUpgradeText is the byte-content check for the
 // wording contract. FormatUpgradeReason renders either the bare
 // constant or the "<constant>: re-embedded X of Y" form — both
 // contain the constant as a substring, so a substring check catches

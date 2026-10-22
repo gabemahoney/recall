@@ -1,5 +1,5 @@
-// Package startup owns the pre-serve model-comparison + routing decision
-// (SR-1.4, E15 t3.o7w.zn.3b.kc). After the config loader
+// Package startup owns the pre-serve model-comparison + routing decision.
+// After the config loader
 // (internal/config/modelconfig.go) has accepted the operator's
 // model_config.yaml and probed the TEI backend, the serve entry point
 // asks this package what to do next: normal startup, first-run
@@ -7,10 +7,10 @@
 // cancellation of an interrupted upgrade whose config was reverted.
 //
 // Kept in its own package (not internal/config, not internal/serve) so
-// the routing decision is grep-visible in one place and Task 2 of the
-// epic — the actual upgrade engine — can plug in without churning the
+// the routing decision is grep-visible in one place and the upgrade
+// engine can plug in without churning the
 // serve wiring. Imports are deliberately narrow: internal/availability
-// (for the durable upgrade-state schema E14 owns, D3), the standard
+// (for the durable upgrade-state schema), the standard
 // library, and nothing else.
 package startup
 
@@ -32,7 +32,7 @@ type ActiveModelReader interface {
 }
 
 // ActiveModelWriter is the DB accessor for setting the active model
-// ID. Only first-run initialization (D6) uses it, once. The upgrade
+// ID. Only first-run initialization uses it, once. The upgrade
 // flip (upgrade.Flip) does not: it writes the row directly, in the
 // same transaction that clears the upgrade_state row. See
 // internal/store/embeddings.go for why no other code path may set
@@ -48,7 +48,7 @@ type ActiveModelStore interface {
 }
 
 // UpgradeStateReader is the narrow read of the canonical durable
-// upgrade-state schema (D3, E14 owner). Satisfied by
+// upgrade-state schema. Satisfied by
 // *availability.UpgradeStateReader.
 type UpgradeStateReader interface {
 	Read(ctx context.Context) (availability.UpgradeStateRow, error)
@@ -90,13 +90,13 @@ const (
 	// KindFirstRunInit — the DB has no recorded active model
 	// (nothing has ever been embedded). The config's model ID is
 	// written as the initial active model and serve proceeds
-	// normally. This is initialization, NOT an upgrade (D6). No
+	// normally. This is initialization, NOT an upgrade. No
 	// upgrade state is written.
 	KindFirstRunInit
 
 	// KindUpgrade — config's model differs from the DB's active
 	// model. Serve enters upgrade mode carrying both IDs; the actual
-	// upgrade engine (Epic Task 2 of E15) is invoked via
+	// upgrade engine is invoked via
 	// UpgradeStarter.
 	KindUpgrade
 
@@ -115,7 +115,7 @@ const (
 
 	// KindCancelUpgrade — the durable in-progress flag is set but the
 	// config names the DB's active model: the operator reverted the
-	// config mid-upgrade (b.8cm). The active model never changed (only
+	// config mid-upgrade. The active model never changed (only
 	// the flip changes it), so the pending upgrade is abandoned: the
 	// caller clears the upgrade-state row and deletes the abandoned
 	// target's partial vectors (upgrade.CancelPendingUpgrade), then

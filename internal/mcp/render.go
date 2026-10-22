@@ -1,6 +1,6 @@
 package mcp
 
-// Result rendering for the MCP surface (E10 Task 2 subtask ws).
+// Result rendering for the MCP surface.
 // Two shapes:
 //
 //   - renderPage marshals the shared *core.Page as JSON and returns
@@ -16,7 +16,7 @@ package mcp
 //     *core.PosterPage, core.PosterRecord, *core.PosterLookupPage,
 //     *core.PosterConversationsPage and *core.ConversationMembersPage.
 //
-// The dual rendering is deliberate. Per SR-5.5, JSON tags on the
+// The dual rendering is deliberate. JSON tags on the
 // core structs are the single serialization source; the SDK's
 // ToolHandlerFor auto-populates Content from StructuredContent, but
 // this package uses the raw AddTool form (schema is hand-written)
@@ -43,7 +43,7 @@ func renderPage(page *core.Page) (*sdk.CallToolResult, error) {
 	buf, err := json.MarshalIndent(page, "", "  ")
 	if err != nil {
 		// A marshal failure on a core.Page is a programmer error
-		// (the shape has been serialisable since E1) — surface it
+		// (the shape is serialisable) — surface it
 		// as a tool error so the model sees the reason rather than
 		// a protocol fault.
 		return toolError(fmt.Sprintf("recall_query: encode result: %v", err)), nil

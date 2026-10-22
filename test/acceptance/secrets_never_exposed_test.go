@@ -1,13 +1,13 @@
 package acceptance
 
-// The never-exposed sweep (SR-15.2, SR-11.4; Epic 12 AC for the admin
+// The never-exposed sweep (admin
 // secret and declared callers). Every secret and every declared value is
 // generated at run time; the sweep looks for each raw value with
 // testkit.AssertNoSecrets, which reports a location and a match count,
 // never a value.
 //
 // TestSecretsNeverExposed_ServeAndSurfaces runs real serves in a
-// connector deployment (Epic 10's connector fixture, fake sidecars, the
+// connector deployment (the connector fixture, fake sidecars, the
 // query log on) in three admin-secret states, each with its own
 // test-owned secrets file:
 //
@@ -16,7 +16,7 @@ package acceptance
 //     surfaces through the run-time named variable; a wrong secret and a
 //     run-time unknown poster ID, as literals and through the variable,
 //     refused with "caller not recognized" (annotate, admin only since
-//     b.hat, with "admin caller required"); the runners' own failure
+//     with "admin caller required"); the runners' own failure
 //     texts for those refusals; one MCP session whose header changes
 //     between calls; validation rejections with a caller declared (rows
 //     in invocation_log); the both-flags rejection and `serve
@@ -55,7 +55,7 @@ package acceptance
 //     accepted reads succeed, every other is refused, and one Topic
 //     rejection per surface carrying the owner as an argument value
 //     writes an invocation_log row that must not hold it. Then `topic
-//     add` on both surfaces (SR-13.2, SP-3, AD-6): the accepted bot's adds
+//     add` on both surfaces: the accepted bot's adds
 //     (--json, the table, --values-file, standard input), admin's add
 //     naming an owner, refusals at tiers 4, 5, 7 and 9 (a malformed owner
 //     and an owner at the Topic cap included), no declaration, the wrong
@@ -67,10 +67,9 @@ package acceptance
 //     value texts and the admin's target owners, and covers every output,
 //     serve's output and argv and every log table row, but not the state
 //     directory's files, which hold the stored values and owners by
-//     design. Key text is not swept (an Epic 20 Topic query-log row may
+//     design. Key text is not swept (a Topic query-log row may
 //     hold it), so the sweep stays valid when those rows exist; then
-//     `topic get`, `topic list` and `topic owners` (SR-7.4, SR-13.2, SP-3,
-//     AD-6) on both surfaces under the same callers: the accepted reads
+//     `topic get`, `topic list` and `topic owners` on both surfaces under the same callers: the accepted reads
 //     (the bot's own get and list, admin's get and list naming the bot,
 //     admin's owners) are followed through their cursors, and every
 //     output, error text and runner error, every cursor token and its
@@ -79,7 +78,7 @@ package acceptance
 //     one tier-1 rejection per surface (a CLI parse error, an MCP schema
 //     error) carries a run-time owner as an argument value, and its
 //     invocation_log row must not hold it; the log tables are swept at
-//     the end with the rest; `topic search` (SR-7.4, SR-13.2, SP-3, AD-6)
+//     the end with the rest; `topic search`
 //     is in the same read sweep (tables, --json and MCP results, and every
 //     search cursor token and its payload, decoded with core's search
 //     decoder, under every caller; the accepted chains follow their
@@ -89,7 +88,7 @@ package acceptance
 //     text, table or cursor holds it, nor the admin secret, the wrong
 //     secret or any declaration; one tier-1 rejection per surface carries
 //     the query text, and its invocation_log row must not hold it; then
-//     `topic alias-add` and `topic alias-remove` (SR-13.2, SP-3, AD-6) on both
+//     `topic alias-add` and `topic alias-remove` on both
 //     surfaces: run-time alias texts added and removed by the accepted bot
 //     and by admin naming an owner (the outcomes read back), refusals at
 //     tiers 4, 5 (an empty alias, none given, a malformed owner) and 8 (a
@@ -99,7 +98,7 @@ package acceptance
 //     must not hold it. Like the Topic add's, this sweep covers every output,
 //     serve's output and argv and the log rows, not the state directory's
 //     files, which hold the aliases as keys while they exist;
-//   - the Slack token (SR-15.2): a served Slack instance pointed at the
+//   - the Slack token: a served Slack instance pointed at the
 //     fake, started with a wrong-prefix token, then through serve
 //     restarts over the same state and secrets file the token the fake
 //     accepts (normal cycles), that token revoked, and a new token
@@ -114,8 +113,8 @@ package acceptance
 // Swept for every value of the test (all three files' secrets, the wrong
 // secret and the unknown ID): every CLI stdout and stderr, every MCP tool
 // result (all content and structured content), every runner error text,
-// serve's output, serve's argv and environment (/proc), the bridge's
-// argv (/proc), every bridge's stderr (its startup and attach lines, or
+// serve's output, serve's argv and environment (proc), the bridge's
+// argv (proc), every bridge's stderr (its startup and attach lines, or
 // the failed-dial line of a bridge whose upstream is unreachable) and the
 // unreachable bridges' raw stdout (the MCP stream, with their "recall
 // serve unavailable" tool error), every file under each state directory
@@ -219,7 +218,7 @@ const (
 // parallel subtest waits for a free slot after its parent's body returns,
 // and a t.Run whose subtests are parallel returns only once they have all
 // run, so a deadline set before either wait runs down while the test does
-// nothing (b.h7h). A parallel subtest therefore takes its own right after
+// nothing. A parallel subtest therefore takes its own right after
 // t.Parallel, and a step after a t.Run with parallel subtests takes a new
 // one.
 func neverExposedContext(t *testing.T) context.Context {
@@ -528,7 +527,7 @@ func checkCLIOutcome(t *testing.T, sw *neverExposedSweep, where string, out test
 }
 
 // checkCLIOutcomeRefusedWith is checkCLIOutcome with refusal as the
-// refusal text: annotate's, admin only (b.hat), is "admin caller
+// refusal text: annotate's, admin only, is "admin caller
 // required".
 func checkCLIOutcomeRefusedWith(t *testing.T, sw *neverExposedSweep, where string, out testkit.CLIOutcome, err error, accepted bool, refusal string) {
 	t.Helper()
@@ -745,7 +744,7 @@ func driveCaller(t *testing.T, ctx context.Context, sw *neverExposedSweep, v nev
 			driveContinuations(t, ctx, sw, v, srv, out, c.caller)
 		}
 	}
-	// Annotate is admin only (b.hat): every caller but admin is refused
+	// Annotate is admin only: every caller but admin is refused
 	// with "admin caller required".
 	out, err := testkit.RunCLIAnnotateOutcome(ctx, srv, d.target, c.caller)
 	checkCLIOutcomeRefusedWith(t, sw, "CLI annotate", out, err, c.accepted, core.RefusalAdminCallerRequired)
@@ -1135,7 +1134,7 @@ func driveTopic(t *testing.T, sw *neverExposedSweep, v neverExposedValues, d *te
 // owners. Those are stored (the value texts, the owners) or sent as values,
 // so the state directory's files hold them by design: the returned sweep is
 // for the printed and logged locations (the outputs, serve's output, the
-// log tables), never the tree. Key text is not swept: an Epic 20 Topic
+// log tables), never the tree. Key text is not swept: a Topic
 // query-log row may hold it.
 //
 // Rows, each on both surfaces: the accepted bot adds (--json, a table, a
@@ -2163,7 +2162,7 @@ func driveBridge(t *testing.T, ctx context.Context, sw *neverExposedSweep, v nev
 }
 
 // runUnreachableBridge runs the bridge with decl against a port nothing
-// can listen on while the test runs (testkit.ReserveClosedPort, b.zjo),
+// can listen on while the test runs (testkit.ReserveClosedPort),
 // so no parallel test's listener can answer its dial, and drives one
 // stdio session through it:
 // initialize, a recall_status call, which must be the bridge's "recall
@@ -2366,7 +2365,7 @@ func sweepSlackPhase(t *testing.T, ctx context.Context, sw *neverExposedSweep, v
 	sw.json(t, phase+" MCP k=0 result", res)
 }
 
-// driveSlackToken is the Slack token part of the serve sweep (SR-15.2):
+// driveSlackToken is the Slack token part of the serve sweep:
 // a served Slack instance pointed at the fake, started with a
 // wrong-prefix token (auth before any request), then, each through a
 // serve restart over the same state and secrets file, the token the fake
@@ -2430,7 +2429,7 @@ func driveSlackToken(t *testing.T, ctx context.Context, sw *neverExposedSweep, v
 // every value of the test, as before. The deployments wait for a free
 // slot after this function returns, so each takes its own deadlines once
 // it runs, a new one after each group of parallel subtests
-// (neverExposedContext, b.h7h).
+// (neverExposedContext).
 func TestSecretsNeverExposed_ServeAndSurfaces(t *testing.T) {
 	t.Parallel()
 	env := append(connectorServeEnv(t), config.QueryLogEnvVar+"="+config.QueryLogOn)

@@ -1,7 +1,7 @@
 package slackconn_test
 
 // Scope: the Web API client against the fake Slack Web API on the test
-// clock (SR-5.2 pacing, Retry-After and request counting; SR-4.3 error
+// clock (pacing, Retry-After and request counting; error
 // classes). Each test drives a slackconn.Client directly:
 //
 //   - the production URL: a client built with no BaseURL sends each
@@ -27,7 +27,7 @@ package slackconn_test
 // Not here: the token's shape and source, the owner and the legacy
 // variables (access_test.go); conversation listing and the connector's
 // cycle reports (conversations_test.go); the runner's rate_limited health
-// and persisted accounting (later Tasks).
+// and persisted accounting (later).
 
 import (
 	"context"
@@ -384,7 +384,7 @@ func (f faultTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 
 func TestClient_ErrorsMapToTheirClass(t *testing.T) {
 	t.Parallel()
-	// The documented mapping (SR-4.3), written out independently of
+	// The documented mapping, written out independently of
 	// slackconn.ErrorCodeClasses; the test fails when the two differ.
 	codes := map[string]ingest.ErrorClass{
 		fakeslack.ErrNotAuthed:      ingest.ClassAuth,

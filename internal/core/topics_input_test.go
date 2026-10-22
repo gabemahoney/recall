@@ -1,7 +1,6 @@
 package core_test
 
-// Scope: the value-input accumulator (core.TopicValueInput; SR-5.1, SR-4.5,
-// SR-3.4, SR-7.2, SR-14.1, SR-14.2, Resolution 30), the one place a call's
+// Scope: the value-input accumulator (core.TopicValueInput), the one place a call's
 // value facts are computed for both surfaces: the CLI feeds chunks, the MCP
 // handler whole items, and the facts must be identical for the same bytes.
 //

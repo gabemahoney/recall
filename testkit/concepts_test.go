@@ -1,13 +1,13 @@
 package testkit
 
-// Tests: E3 semantic fixture invariants — concept-table shape,
+// Tests: semantic fixture invariants — concept-table shape,
 // concept-keyword ↔ corpus alignment, query↔member token
 // disjointness, and the no-false-positive activation rule.
 //
 // These live in `package testkit` (not testkit_test) on purpose:
 // the invariants reference corpus texts, item constants, concept
 // keys, and the paraphrase-cluster/gradient/distractor sets — all
-// exported here but "internal" from the perspective of the SR-10.1
+// exported here but "internal" from the perspective of the
 // no-literals-outside-testkit rule.
 
 import (
@@ -114,7 +114,7 @@ func TestParaphraseClusters_NoSingleDistinctiveTokenSpansAllMembers(t *testing.T
 // TestConcepts_KeywordsAppearInCorpusOrQuery guarantees every concept
 // keyword is a real word — present in some corpus item's text OR in
 // the conceptual-query text — not a synthetic marker only the fake
-// understands. Real-embedder alignment (E16) depends on this: Qwen3
+// understands. Real-embedder alignment depends on this: Qwen3
 // can only rank on words the corpus/query actually contains.
 func TestConcepts_KeywordsAppearInCorpusOrQuery(t *testing.T) {
 	h := Load(t)
@@ -164,7 +164,7 @@ func TestConcepts_KeywordsAppearInCorpusOrQuery(t *testing.T) {
 // TestConcepts_NoFalsePositiveActivations proves the ONLY corpus items
 // that activate a concept are the paraphrase-cluster members and the
 // gradient members. Every other corpus row must be "concept-silent"
-// under the fake: distractors, existing E1/E2 fixtures, and lexical
+// under the fake: distractors, existing /fixtures, and lexical
 // items alike. This is what keeps the fake's designed cosine ranking
 // clean — a stray activation lets an unrelated item tie with a
 // designed paraphrase.
@@ -260,8 +260,7 @@ func TestParaphraseClusters_CrossScopeMemberExists(t *testing.T) {
 		}
 		if len(scopes) < 2 {
 			t.Errorf("cluster %q: all %d members live in scope %v — "+
-				"an out-of-scope member is required for the pre-filter proof "+
-				"(SR-10.1)", cluster.Name, len(cluster.IDs), scopes)
+				"an out-of-scope member is required for the pre-filter proof", cluster.Name, len(cluster.IDs), scopes)
 		}
 	}
 }

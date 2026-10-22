@@ -11,7 +11,7 @@ import (
 	"github.com/gabemahoney/recall/internal/core"
 )
 
-// b.afv: the fake first leg must use caller-owned state so a failed
+// The fake first leg must use caller-owned state so a failed
 // fake-to-real upgrade can retain its database after test cleanup.
 // Both endpoints are closed and embedding is the in-process fake.
 func TestStartReleaseFakeServe_CallerOwnedStateSurvivesCleanup(t *testing.T) {

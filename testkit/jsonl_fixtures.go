@@ -1,11 +1,11 @@
 package testkit
 
-// The JSONL connector fixture family (SR-18.4): constants for every
+// The JSONL connector fixture family: constants for every
 // ID, name, conversation, token and line number, the fixture specs the
 // embedded files under testdata/jsonl/ must match (the two-way drift
 // check in jsonl_harness.go), the append scripts, the expected states,
 // and the malformed-record cases. Every ID is a host-neutral
-// placeholder (REQ-0).
+// placeholder.
 //
 // Fixture roles (main fixture):
 //
@@ -21,7 +21,7 @@ package testkit
 //     edit and a delete;
 //   - messages with and without author_name.
 //
-// The distinctive literals are registered in the SR-10.1 deny-set
+// The distinctive literals are registered in the deny-set
 // (AllJSONLIDLiterals and AllJSONLTextLiterals, see lint_test.go).
 
 import (
@@ -131,7 +131,7 @@ const (
 	JSONLMsgCaseBase         = jsonlMessagePrefix + "60" // malformed cases
 )
 
-// IDs containing ':' (SR-6.2): refused as malformed.
+// IDs containing ':': refused as malformed.
 const (
 	JSONLColonConversationID = "C0EXAMPLE19:EXTRA"
 	JSONLColonMessageID      = jsonlMessagePrefix + "52:EXTRA"
@@ -318,7 +318,7 @@ var JSONLExpectedItems = []JSONLItemExpectation{
 }
 
 // JSONLExternalID composes a JSONL item's external ID
-// `<conversation-id>:<message-id>` (SR-1.3).
+// `<conversation-id>:<message-id>`.
 func JSONLExternalID(conversationID, messageID string) string {
 	return conversationID + ":" + messageID
 }
@@ -480,7 +480,7 @@ type JSONLFixtureName string
 
 // The JSONL fixtures.
 const (
-	// JSONLFixtureMain is the main fixture (SR-18.4).
+	// JSONLFixtureMain is the main fixture.
 	JSONLFixtureMain JSONLFixtureName = "main.jsonl"
 	// JSONLFixtureMalformedLine has a malformed record at
 	// JSONLMalformedLineNumber, with valid records before and after.
@@ -641,7 +641,7 @@ func JSONLFixture(name JSONLFixtureName) JSONLFixtureSpec {
 }
 
 // ---------------------------------------------------------------------
-// Malformed-record cases (SR-6.2), rendered from constants
+// Malformed-record cases, rendered from constants
 // ---------------------------------------------------------------------
 
 // JSONLMalformedCase is one whole file the parser refuses: Data, the
@@ -674,7 +674,7 @@ func jsonlCase(name, reason string, bad JSONLRecord) JSONLMalformedCase {
 	}
 }
 
-// JSONLMalformedCases returns one case per SR-6.2 rule a record can
+// JSONLMalformedCases returns one case per rule a record can
 // break, including ':' in every conversation-ID and message-ID field of
 // every record kind, and the header cases.
 func JSONLMalformedCases() []JSONLMalformedCase {
@@ -742,7 +742,7 @@ func JSONLMalformedCases() []JSONLMalformedCase {
 // ---------------------------------------------------------------------
 
 // AllJSONLIDLiterals enumerates the distinctive JSONL fixture IDs for
-// the SR-10.1 deny-set: every poster and conversation ID and the
+// the deny-set: every poster and conversation ID and the
 // message-ID prefix. The instance name is generic and not listed.
 var AllJSONLIDLiterals = []string{
 	JSONLBotOne,

@@ -1,14 +1,14 @@
 package testkit
 
-// Upgrade-state seeding helper (E14 Task 3, t3.o7w.kh.hh.r5).
+// Upgrade-state seeding helper.
 //
 // Writes the canonical D3 singleton row through the schema contract
 // declared in internal/availability/upgrade_schema.go — the SAME
-// contract E15's writer will import when it lands. Using the exported
+// contract writer will import when it lands. Using the exported
 // constants (UpgradeStateTableName, UpgradeStateCol*,
 // UpgradeStateCreateTableSQL) means a rename or schema tweak lands in
 // exactly one place; drift here would break the availability reader
-// AND E15's writer in the same commit, so the two sides can't
+// AND writer in the same commit, so the two sides can't
 // silently disagree.
 //
 // # No fake upgrade lifecycle
@@ -16,13 +16,13 @@ package testkit
 // The helper does NOT model an upgrade — no batch counting, no
 // progress ticks, no clear-on-completion timer. It just writes the row
 // so a test can pin the availability reader's view of "an upgrade is
-// happening, N of M done" without waiting for E15 to land. Tests
+// happening, N of M done" without waiting for to land. Tests
 // wanting to drive progress call SeedUpgradeState repeatedly with
 // changing (done, total).
 //
-// # Recorded target and the pre-b.uei table
+// # Recorded target and the legacy table
 //
-// Since b.uei the row also records the upgrade's target model
+// The row also records the upgrade's target model
 // (target_model). SeedUpgradeStateFor writes a row with one;
 // SeedUpgradeState leaves it unrecorded (NULL). For the migration of a
 // database whose table predates the column, LegacyUpgradeStateCreateTableSQL,
@@ -46,7 +46,7 @@ import (
 // The write path uses ONLY the exported schema constants from the
 // availability package: table name, column identifiers, and the
 // CREATE-TABLE SQL. That guarantees the availability reader will see
-// exactly what E15's writer would produce.
+// exactly what writer would produce.
 //
 // Idempotent: called twice with different (done, total) the second call
 // overwrites the first via INSERT OR REPLACE on id=1.
@@ -81,7 +81,7 @@ func SeedUpgradeState(tb testing.TB, db *sql.DB, done, total int) {
 
 // SeedUpgradeStateFor writes the singleton row with InProgress=true,
 // the supplied (done, total) counters and targetModelID as the
-// upgrade's recorded target, as the upgrade's entry records it (b.uei).
+// upgrade's recorded target, as the upgrade's entry records it.
 // The vectors are not touched: a test seeds the row alone to start
 // serve on a recorded upgrade whose re-embed has written nothing.
 //
@@ -129,8 +129,8 @@ func SeedUpgradeStateFor(tb testing.TB, db *sql.DB, targetModelID string, done, 
 }
 
 // LegacyUpgradeStateCreateTableSQL is the upgrade_state table as created
-// before it recorded the upgrade's target (b.uei): the four columns of
-// the pre-b.uei availability.UpgradeStateCreateTableSQL, with no
+// before it recorded the upgrade's target: the four columns of
+// the earlier availability.UpgradeStateCreateTableSQL, with no
 // target_model. A frozen snapshot of that shape, so it spells its
 // identifiers rather than taking the live schema constants. Plain CREATE
 // TABLE (no IF NOT EXISTS), so a table already there fails the create
@@ -143,7 +143,7 @@ CREATE TABLE upgrade_state (
     total        INTEGER NOT NULL DEFAULT 0 CHECK (total >= 0)
 );`
 
-// CreateLegacyUpgradeStateTable creates the pre-b.uei upgrade_state
+// CreateLegacyUpgradeStateTable creates the legacy upgrade_state
 // table (LegacyUpgradeStateCreateTableSQL) on db, with no row. Fails the
 // test if the table already exists.
 func CreateLegacyUpgradeStateTable(tb testing.TB, db *sql.DB) {
@@ -152,11 +152,11 @@ func CreateLegacyUpgradeStateTable(tb testing.TB, db *sql.DB) {
 		tb.Fatalf("testkit.CreateLegacyUpgradeStateTable: nil db")
 	}
 	if _, err := db.ExecContext(context.Background(), LegacyUpgradeStateCreateTableSQL); err != nil {
-		tb.Fatalf("testkit.CreateLegacyUpgradeStateTable: create pre-b.uei upgrade_state: %v", err)
+		tb.Fatalf("testkit.CreateLegacyUpgradeStateTable: create legacy upgrade_state: %v", err)
 	}
 }
 
-// SeedLegacyUpgradeState creates the pre-b.uei upgrade_state table on db
+// SeedLegacyUpgradeState creates the legacy upgrade_state table on db
 // and writes the old-format singleton row — in_progress=1 and the
 // supplied (done, total), no target — as a database with an upgrade in
 // flight across the version bump holds it. Fails the test if the table
@@ -170,12 +170,12 @@ func SeedLegacyUpgradeState(tb testing.TB, db *sql.DB, done, total int) {
 	if _, err := db.ExecContext(context.Background(),
 		`INSERT INTO upgrade_state (id, in_progress, done, total) VALUES (1, 1, ?, ?)`, done, total,
 	); err != nil {
-		tb.Fatalf("testkit.SeedLegacyUpgradeState: write pre-b.uei row: %v", err)
+		tb.Fatalf("testkit.SeedLegacyUpgradeState: write legacy row: %v", err)
 	}
 }
 
 // UpgradeStateHasTargetModelColumn reports whether db's upgrade_state
-// table has the target_model column: false for a pre-b.uei table not yet
+// table has the target_model column: false for a legacy table not yet
 // migrated, and for an absent table.
 func UpgradeStateHasTargetModelColumn(tb testing.TB, db *sql.DB) bool {
 	tb.Helper()

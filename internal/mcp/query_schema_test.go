@@ -1,6 +1,6 @@
 package mcp
 
-// recall_query schema-description tests (SR-9.3, MCP half). poster_test.go
+// recall_query schema-description tests (MCP half). poster_test.go
 // and status_test.go pin the input-schema declarations of the poster and
 // status tools; this file pins what the recall_query tool advertises about
 // its poster filter, as an MCP client sees it over tools/list:

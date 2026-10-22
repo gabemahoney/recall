@@ -1,6 +1,6 @@
 package core
 
-// Scope: foldItemHits' choice of item-leg depth (item_legs.go, b.vwm). On
+// Scope: foldItemHits' choice of item-leg depth (item_legs.go). On
 // the paginated path Query calls it with the base depth equal to want, the
 // retrieval limit max_total+1 (at least 2), and the depth it ranks at is
 // the smallest depth, from want up, whose item hits fold into want
@@ -20,9 +20,9 @@ package core
 // from readChunkifySnapshot and chunkifySnapshot.fold over a prefix of the
 // same ranking, not from the fold count foldItemHits deepens by. Not here:
 // the real legs and the budget contract they serve
-// (more_beyond_budget_test.go's b.vwm tests).
+// (more_beyond_budget_test.go's tests).
 //
-// Synthetic sources, scopes and texts only; no corpus literal (SR-10.1).
+// Synthetic sources, scopes and texts only; no corpus literal.
 
 import (
 	"context"

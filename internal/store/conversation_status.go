@@ -1,6 +1,6 @@
 package store
 
-// Per-conversation status rows (SR-14.2, SR-14.3, SR-12.4 item 10).
+// Per-conversation status rows.
 //
 // Status reports one row per conversation the connector's selection rules
 // currently include, read from the durable state serve writes (the 008
@@ -44,7 +44,7 @@ type ConversationStatusRow struct {
 	// LastErrorClass is the class of the last failed sync, or empty.
 	LastErrorClass string
 	// FetchedCount is the number of distinct messages fetched and not
-	// since seen deleted (SR-2.2); 0 before the first sync.
+	// since seen deleted; 0 before the first sync.
 	FetchedCount int64
 
 	// StoredCount is the number of items stored for the conversation's

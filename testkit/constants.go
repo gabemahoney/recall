@@ -4,7 +4,7 @@ import "fmt"
 
 // This file is the exported constant surface for the seed corpus. Every
 // channel, every author, every external ID, and both ends of the
-// timestamp range have a name here — SR-10.1 forbids test files
+// timestamp range have a name here — the fixture rule forbids test files
 // outside testkit from typing these values as literals. Drift between
 // this file and testdata/corpus/*.jsonl fails Load loudly (see
 // verifyChannels / verifyItemIDs in testkit.go).
@@ -17,11 +17,11 @@ const SourceSlackfake = "slackfake"
 // Channel constants. Each must be backed by a testdata/corpus/<name>.jsonl
 // file whose new-item events all carry Scope == the constant value.
 //
-// The three original E1 channels carry the narrative "browse-shaped"
+// The three original channels carry the narrative "browse-shaped"
 // content; the two search-quality-* channels carry engineered items
-// with pinned token distributions used by the lexical (E2) and later
-// hybrid/semantic (E4/E3) query entries. Keeping engineered content in
-// its own channels means an E1 browse assertion pinned to
+// with pinned token distributions used by the lexical and later
+// hybrid/semantic query entries. Keeping engineered content in
+// its own channels means a browse assertion pinned to
 // eng-infra/launchpad/sec content stays byte-identical when engineered
 // items are added or edited.
 const (
@@ -31,7 +31,7 @@ const (
 	ChannelSearchQualityAlpha = "search-quality-alpha"
 	ChannelSearchQualityBeta  = "search-quality-beta"
 
-	// ChannelRecallStandup is the E7 chunker fixture channel. Six items
+	// ChannelRecallStandup is the chunker fixture channel. Six items
 	// arranged so tier-1 heuristics chunk deterministically (see the
 	// testdata/corpus/recall-standup.jsonl header for the layout).
 	ChannelRecallStandup = "recall-standup"
@@ -87,11 +87,11 @@ const (
 	ItemInfraRunbookMerge = "corp-infra-runbook-merge"
 
 	// product-launchpad (5 items).
-	ItemLaunchPRDSigned   = "corp-launch-prd-signed"
-	ItemLaunchBetaInvites = "corp-launch-beta-invites"
-	ItemLaunchCopyDraft   = "corp-launch-copy-draft"
-	ItemLaunchMetricsPlan = "corp-launch-metrics-plan"
-	ItemLaunchLegalOK     = "corp-launch-legal-ok"
+	ItemLaunchRequirementsSigned = "corp-launch-prd-signed"
+	ItemLaunchBetaInvites        = "corp-launch-beta-invites"
+	ItemLaunchCopyDraft          = "corp-launch-copy-draft"
+	ItemLaunchMetricsPlan        = "corp-launch-metrics-plan"
+	ItemLaunchLegalOK            = "corp-launch-legal-ok"
 
 	// sec-triage-ring (4 items).
 	ItemSecPhishReport = "corp-sec-phish-report"
@@ -106,14 +106,14 @@ const (
 	ItemAlphaFreqSingle = "corp-alpha-freq-single"
 	ItemAlphaSoloToken  = "corp-alpha-solo-token"
 
-	// search-quality-beta (4 engineered items — lexical fixtures + 1 E4 hybrid fixture).
+	// search-quality-beta (4 engineered items — lexical fixtures + 1 hybrid fixture).
 	ItemBetaBeaconThree   = "corp-beta-beacon-three"
 	ItemBetaErrorPunct    = "corp-beta-error-punct"
 	ItemBetaNearMissOne   = "corp-beta-near-miss-one"
 	ItemBetaNearMissTwo   = "corp-beta-near-miss-two"
-	ItemBetaHybridLexical = "corp-beta-hybrid-lexical" // E4 hybrid "B": exact TokenHybrid, no concept activation
+	ItemBetaHybridLexical = "corp-beta-hybrid-lexical" // hybrid "B": exact TokenHybrid, no concept activation
 
-	// recall-standup — E7 chunker fixture (6 items). C1..C4 form ONE
+	// recall-standup — chunker fixture (6 items). C1..C4 form ONE
 	// tier-1 chunk (same author Mira, sub-10m gaps, no thread marker).
 	// SingleAlpha and SingleBeta sit behind >30m boundaries and remain
 	// singletons.
@@ -124,7 +124,7 @@ const (
 	ItemStandupSingleAlpha = "corp-standup-single-alpha"
 	ItemStandupSingleBeta  = "corp-standup-single-beta"
 
-	// E3 semantic fixtures added in eng-infra-emberwatch (+5).
+	// semantic fixtures added in eng-infra-emberwatch (+5).
 	// These sit alongside the ten original narrative-shaped items and
 	// participate in the paraphrase clusters, similarity gradient, and
 	// distractor sets exported below.
@@ -134,7 +134,7 @@ const (
 	ItemInfraPostmortemDraft = "corp-infra-postmortem-draft" // gradient (closest to incident-review query)
 	ItemInfraKeyRefresh      = "corp-infra-key-refresh"      // PC paraphrase (credential rotation)
 
-	// E3 semantic fixtures added in product-launchpad (+3). Two of
+	// semantic fixtures added in product-launchpad (+3). Two of
 	// these (budget-shock, backend-purge) live in this channel so a
 	// scope-filtered semantic query can prove the nearest cluster
 	// neighbor may sit outside the requested scope.
@@ -142,7 +142,7 @@ const (
 	ItemLaunchBackendPurge = "corp-launch-backend-purge" // PB paraphrase, out-of-scope member
 	ItemLaunchRetroSync    = "corp-launch-retro-sync"    // gradient (mid similarity)
 
-	// E3 semantic fixtures added in sec-triage-ring (+3).
+	// semantic fixtures added in sec-triage-ring (+3).
 	ItemSecCredPurge = "corp-sec-cred-purge" // PC paraphrase (credential rotation)
 	ItemSecTeamRetro = "corp-sec-team-retro" // gradient (weakest similarity)
 	ItemSecTeamLunch = "corp-sec-team-lunch" // distractor
@@ -160,7 +160,7 @@ var AllItemExternalIDs = []string{
 	ItemInfraStorageCompact, ItemInfraOnboardingDocs,
 	ItemInfraBillingSpike, ItemInfraPostmortemDraft, ItemInfraKeyRefresh,
 
-	ItemLaunchPRDSigned, ItemLaunchBetaInvites, ItemLaunchCopyDraft,
+	ItemLaunchRequirementsSigned, ItemLaunchBetaInvites, ItemLaunchCopyDraft,
 	ItemLaunchMetricsPlan, ItemLaunchLegalOK,
 	ItemLaunchBudgetShock, ItemLaunchBackendPurge, ItemLaunchRetroSync,
 
@@ -180,14 +180,14 @@ var AllItemExternalIDs = []string{
 
 // Lexical query tokens and expected result sets. Every lexical query
 // entry that names one of these values as its `text` refers to it via
-// the constant surface — SR-10.1 forbids test files outside testkit
+// the constant surface — the fixture rule forbids test files outside testkit
 // from typing the literal.
 //
 // # Token distributions (pinned by corpus edit)
 //
 //   - TokenBeacon appears in exactly three items across two channels:
 //     ItemAlphaBeaconOne, ItemAlphaBeaconTwo (search-quality-alpha) and
-//     ItemBetaBeaconThree (search-quality-beta). This is the SR-10.1
+//     ItemBetaBeaconThree (search-quality-beta). This is the
 //     "distinctive identifier in exactly-known item set spanning ≥2
 //     scopes" fixture, driving the pre-filter proof.
 //   - TokenSolo appears in exactly one item (ItemAlphaSoloToken).
@@ -197,7 +197,7 @@ var AllItemExternalIDs = []string{
 //   - TokenAbsent appears in NO corpus item; it's the "token absent
 //     from corpus" empty-result probe.
 //
-// QueryPunctError is the punctuated multi-word error string (SR-10.1
+// QueryPunctError is the punctuated multi-word error string (
 // "distinctive multi-word error string with punctuation" — exercises
 // the store's FTS5 sanitization on `:`, quoted-word, and hyphen).
 const (
@@ -243,7 +243,7 @@ const (
 )
 
 // -----------------------------------------------------------------------
-// E3 semantic fixture surface — paraphrase clusters, similarity gradient,
+// semantic fixture surface — paraphrase clusters, similarity gradient,
 // distractors, and the conceptual queries that pair with them.
 //
 // Design rules (enforced by testkit self-tests):
@@ -252,7 +252,7 @@ const (
 //     authored by different people at different timestamps.
 //   - At least one cluster member lives in a different scope from the
 //     rest so a scope-filtered semantic query proves the nearest
-//     neighbor may sit outside the requested scope (SR-10.1
+//     neighbor may sit outside the requested scope (
 //     out-of-filter proof for semantic mode).
 //   - Each cluster's paired ConceptQuery* text and every cluster
 //     member's text are token-disjoint (content tokens only, after
@@ -377,7 +377,7 @@ var ConceptQueryStopwords = map[string]struct{}{
 }
 
 // -----------------------------------------------------------------------
-// E9 annotation-fixture surface — tag/key literals used by the
+// annotation-fixture surface — tag/key literals used by the
 // setup_annotations block on entries under
 // testkit/testdata/queries/annotation/*.jsonl.
 //
@@ -388,7 +388,7 @@ var ConceptQueryStopwords = map[string]struct{}{
 // on a key that ALREADY exists as ingest-time metadata on one corpus
 // item (ItemInfraRedisFail) AND that setup attaches to a DIFFERENT
 // corpus item post-hoc; both matches must surface through the single
-// shared pair-evaluation path (SR-1.6 provenance-independence proof).
+// shared pair-evaluation path (provenance-independence proof).
 //
 // Names are deliberately verbose ("annot-fixture-*") so lint hits
 // against literal typing outside testkit read unambiguously as
@@ -408,7 +408,7 @@ const (
 	AnnotationTagAcrossScopes = "annot-fixture-tag-and-scope"
 
 	// AnnotationTagSemantic is attached to one paraphrase-cluster member
-	// so a semantic query + tag filter under E3's set-membership rule
+	// so a semantic query + tag filter under set-membership rule
 	// narrows the returned top-k to that member (semantic ranking
 	// composes with the same annotation filter path).
 	AnnotationTagSemantic = "annot-fixture-tag-semantic"
@@ -425,21 +425,21 @@ const (
 	// corpus item by the parity entry's setup step. A single filter
 	// on {AnnotationParityKey, AnnotationParityValue} must return
 	// both items — the mechanical proof of provenance-independent
-	// filtering (SR-1.6, Epic DONE).
+	// filtering.
 	AnnotationParityKey   = "severity"
 	AnnotationParityValue = "sev3"
 
 	// AnnotationEmptyMarkerKey is attached with an EMPTY value by the
 	// empty-marker entry's setup step. A filter expressed as
 	// {AnnotationEmptyMarkerKey, ""} must reach the marker item —
-	// SR-1.6's key-exists-marker reachability pin: the marker must be
+	// the key-exists-marker reachability pin: the marker must be
 	// writable AND reachable through the filter grammar, not
 	// writable-but-unreachable.
 	AnnotationEmptyMarkerKey = "annot-fixture-marker-only"
 )
 
 // AllAnnotationTagLiterals enumerates every annotation-fixture tag/key
-// literal that a test file might type verbatim. The SR-10.1 lint's
+// literal that a test file might type verbatim. The lint's
 // deny-set includes this set so a test file outside testkit that
 // hand-typed one of these strings fails the lint with the same "use a
 // constant" guidance as the corpus-literal case.
@@ -456,7 +456,7 @@ var AllAnnotationTagLiterals = []string{
 }
 
 // -----------------------------------------------------------------------
-// E4 hybrid three-hit-kinds fixture surface.
+// hybrid three-hit-kinds fixture surface.
 //
 // The hybrid entry pairs a paraphrase of ConceptQueryCostSurprise with
 // a distinctive lexical token (TokenHybrid). Three items constitute the
@@ -510,7 +510,7 @@ var HybridTokenBearingIDs = []string{
 }
 
 // -----------------------------------------------------------------------
-// E7 chunker fixture surface — tokens + expected constituent order for
+// chunker fixture surface — tokens + expected constituent order for
 // the recall-standup fixture. Every value here is authored to be
 // disjoint from every other token/text/constant so a lint hit on one
 // of these names points unambiguously at the chunking fixture.
@@ -538,7 +538,7 @@ const TokenChunkPeak = "ChunkablePeak77"
 // shapes only hybrid's ranking: hybrid's OR-token lexical leg matches
 // chunk constituents alone, so they crowd the head of the fused item
 // ranking, and the item hits at a depth of max_total+1 fold into fewer
-// envelopes than that (b.vwm). The semantic ranking is not designed: the
+// envelopes than that. The semantic ranking is not designed: the
 // phrase carries no concept keyword, so the fake embedder orders the
 // items by its hash component, which a small text edit can change. A test
 // that relies on constituents outranking a singleton in either mode
@@ -598,18 +598,18 @@ var itemChannelPrefix = []struct {
 }
 
 // -----------------------------------------------------------------------
-// Optional corpus surface (SR-10.4 default-max-total-cap fixture).
+// Optional corpus surface (default-max-total-cap fixture).
 //
 // The bulk-noise-fanout channel lives at testkit/testdata/corpus_optional/
 // and is loaded ONLY when the caller opts in via
 // Options.IncludeOptionalChannels. It carries 110 homogeneous items in
 // one scope authored by AuthorOrionMatsuda so a paginated walk under
-// the default max_total cap of 100 proves the cap fires (SR-5.4).
+// the default max_total cap of 100 proves the cap fires.
 //
-// Kept separate from the default corpus so the pre-E16 suite of unit
+// Kept separate from the default corpus so the pre-suite of unit
 // tests that implicitly assume a small corpus stays untouched: a
-// test that does not opt in sees the pre-E16 corpus population, and a
-// test that DOES opt in (the SR-10.4 contract acceptance) is by
+// test that does not opt in sees the pre-corpus population, and a
+// test that DOES opt in (the contract acceptance) is by
 // definition designed to reason about a candidate pool that exceeds
 // DefaultK (25) and DefaultMaxTotal (100) — the 110-item channel
 // forces the default max_total cap to fire across multiple pages.
@@ -637,7 +637,7 @@ var AllOptionalChannels = []string{
 }
 
 // BulkNoiseItemCount is the exact population of ChannelBulkNoiseFanout.
-// Used by SR-5.4 contract entries as the pre-cap candidate pool size.
+// Used by contract entries as the pre-cap candidate pool size.
 const BulkNoiseItemCount = 110
 
 // bulkNoiseExternalID renders the i-th bulk item's external ID (1-based).
@@ -659,12 +659,12 @@ var AllOptionalItemExternalIDs = func() []string {
 }()
 
 // -----------------------------------------------------------------------
-// SR-10.4 contract-entry constant surface: expected error strings,
+// contract-entry constant surface: expected error strings,
 // filter-dimension negatives, cursor-rejection kind labels, and the
 // per-request max_total override target.
 // -----------------------------------------------------------------------
 
-// SourceUnknown is the source string used by the SR-10.4 source-negative
+// SourceUnknown is the source string used by the source-negative
 // filter entry. No corpus item carries it — a filter on it must return
 // an empty envelope slice.
 const SourceUnknown = "no-such-source-slackfake"
@@ -676,19 +676,19 @@ const SourceUnknown = "no-such-source-slackfake"
 // store built from testkit fixtures holds. The visibility tests use it
 // to build a decision restricted to a nonexistent conversation, and to
 // compare a page for an invisible conversation with the page for a
-// nonexistent one (SR-12.4). Placeholder form (REQ-0).
+// nonexistent one. Placeholder form.
 const NonexistentConversation = "C0EXAMPLE90"
 
-// AuthorUnknown is the author string used by the SR-10.4 author-negative
+// AuthorUnknown is the author string used by the author-negative
 // filter entry. No corpus item is authored by it.
 const AuthorUnknown = "no.such.author"
 
-// MetadataUnknownKey is the metadata key used by the SR-10.4
+// MetadataUnknownKey is the metadata key used by the
 // metadata-negative filter entry. No corpus item's MetadataJSON carries
 // it and no setup step attaches it — a filter must return empty.
 const MetadataUnknownKey = "annot-fixture-metadata-no-such-key"
 
-// SR-10.4 cursor-rejection kind labels. These are the on-disk strings
+// cursor-rejection kind labels. These are the on-disk strings
 // entries author in `expected.expected_cursor_error_kind`; the runner
 // maps them to core.CursorErrorKind and asserts via errors.As on the
 // returned *core.CursorError.
@@ -716,7 +716,7 @@ const InvalidCursorMalformed = "not*valid*base64!"
 // a semantically hidden empty JSON string.
 const InvalidCursorEmpty = ""
 
-// HalfLifeErrorSubstring names the substring the SR-10.4 error_case
+// HalfLifeErrorSubstring names the substring the error_case
 // runner asserts is present in the rejection body when raw_half_life_days
 // carries an invalid value. The MCP handler (internal/mcp/server.go) uses
 // the "half_life_days must be" wording; asserting the substring keeps the
@@ -727,15 +727,15 @@ const HalfLifeErrorSubstring = "half_life_days must be"
 // (see internal/mcp/server.go queryToolName). Kept as a package-local
 // constant — mirroring mcpStatusToolName — so a spelling change on the
 // server side surfaces here as a test-visible failure rather than a
-// silent drift, and no runner inlines the literal (SR-10.3).
+// silent drift, and no runner inlines the literal.
 const MCPQueryToolName = "recall_query"
 
-// SR-10.4 per-request max_total override target. Chosen well under the
+// per-request max_total override target. Chosen well under the
 // bulk fixture's 110-item pool AND under the DefaultMaxTotal=100 so the
 // override entry proves the override applies without ambiguity.
 const MaxTotalOverride = 37
 
-// SR-10.4 surface-name labels for cursor round-trip entries. The
+// surface-name labels for cursor round-trip entries. The
 // queries loader validates against this set; the runner treats them as
 // metadata (execution goes through core.QueryPage at the unit tier —
 // the acceptance-tier cross-surface parity is asserted by
@@ -751,7 +751,7 @@ var AllSurfaceLabels = []string{SurfaceCLI, SurfaceMCP}
 
 // DefaultMCPIntent is the fresh-query intent RunMCP substitutes when an
 // acceptance SurfaceRequest reaches the MCP surface without an explicit
-// Intent (SR-5.2). The MCP recall_query handler requires a non-empty
+// Intent. The MCP recall_query handler requires a non-empty
 // intent on every fresh (cursorless) call — a deliberate breaking change
 // for existing clients — so this constant is the single place the runner
 // supplies one on the suite's behalf. It exists ONLY so the cross-surface
@@ -759,14 +759,14 @@ var AllSurfaceLabels = []string{SurfaceCLI, SurfaceMCP}
 // test file typing an intent literal: the CLI leaves intent absent (the
 // surface keeps it optional), and RunMCP fills THIS value in for the MCP
 // leg. The string is deliberately a generic, corpus-disjoint sentinel so
-// it never collides with a query_log.intent assertion or an SR-10.1
+// it never collides with a query_log.intent assertion or an
 // deny-set fragment. Registered in the lint deny-set (see
 // AllSurfaceIntentLiterals) so a test file that hand-types it fails the
 // same "use a constant" lint as a corpus literal.
 const DefaultMCPIntent = "acceptance harness default intent"
 
 // AllSurfaceIntentLiterals enumerates the testkit-authored intent
-// literals a test file might type verbatim. The SR-10.1 lint deny-set
+// literals a test file might type verbatim. The lint deny-set
 // includes this set so a test file outside testkit that hand-typed the
 // default intent fails the lint with the same "use a constant" guidance
 // as a corpus literal. Kept as a slice (mirroring

@@ -1,6 +1,6 @@
 package supervise
 
-// Restart backoff and restart accounting (SR-16.2).
+// Restart backoff and restart accounting.
 //
 // After a child exits that the supervisor did not stop on purpose, it is
 // relaunched after a delay:

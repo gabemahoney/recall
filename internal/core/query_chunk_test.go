@@ -1,11 +1,11 @@
 package core
 
-// Unit-level pins for the b.dog precision fix:
+// Unit-level pins for the precision fix:
 // lexicalMatchedConstituents and allConstituents (query_chunk.go).
 //
 // # Motivation
 //
-// The b.dog precision regression (exact-token queries graded C instead of A)
+// The precision regression (exact-token queries graded C instead of A)
 // was caused by chunk envelopes including ALL constituent items in
 // MatchedConstituents, even items whose own text did not contain the query
 // token. The fix restricts MatchedConstituents for FTS chunk hits to only

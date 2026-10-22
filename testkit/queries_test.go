@@ -1,6 +1,6 @@
 package testkit
 
-// Tests: query-file loader parse + validation (t3.o7w.co.f3.g2).
+// Tests: query-file loader parse + validation.
 //
 // Coverage in this file:
 //   - Real-fixture guard: every *.jsonl under testkit/testdata/queries/
@@ -11,7 +11,7 @@ package testkit
 //   - Round-trip on a well-formed synthetic entry that exercises every
 //     documented field (text mode, k, all filter dimensions incl. Pairs,
 //     ordering=exact). Valid fixtures reference testkit constants
-//     (SR-10.1 permits it inside package testkit).
+//     (permits it inside package testkit).
 //   - Ordering-semantics round-trip: an ordering=set entry preserves
 //     both Items (external, for diagnostics) and ItemIDs (resolved
 //     internal) with the same order the file authored, and OrderingSet
@@ -28,7 +28,7 @@ package testkit
 //     row or fixture file is mutated.
 //
 // The runner mechanics + acceptance layer land in a separate file
-// (t3.o7w.co.f3.5k / queryrunner_test.go).
+// (queryrunner_test.go).
 
 import (
 	"fmt"
@@ -121,7 +121,7 @@ func TestLoadQueries_CategoryStampedFromDir(t *testing.T) {
 // -----------------------------------------------------------------------
 // Synthetic-fixture tests driven through the unexported fs.FS seam.
 // The synthetic JSONL is constructed with testkit constants so the
-// SR-10.1 lint has nothing to complain about (this file is inside
+// The literal lint has nothing to complain about (this file is inside
 // package testkit anyway).
 // -----------------------------------------------------------------------
 
@@ -342,7 +342,7 @@ func TestLoadQueries_MalformedRejections(t *testing.T) {
 			relPath: "lexical/bad-dangling.jsonl",
 			body:    `{"name":"dangling-ref","mode":"lexical","text":"x","expected":{"ordering":"set","items":["corp-does-not-exist"]}}`,
 			// The dangling-ID literal is synthetic, not a real corpus ID,
-			// so SR-10.1 does not fire.
+			// so the literal lint does not fire.
 			wantSubs:    []string{"dangling-ref", "expected.items", "corp-does-not-exist"},
 			wantFileTag: true,
 		},
@@ -401,7 +401,7 @@ func TestLoadQueries_MalformedRejections(t *testing.T) {
 			wantFileTag: true,
 		},
 		{
-			// E3 tier-portability rule: a semantic entry with
+			// tier-portability rule: a semantic entry with
 			// ordering=exact must be rejected unless the fake_tier_only
 			// marker is set. The error message must name the rule so an
 			// operator can find the rationale without archaeology.
@@ -425,8 +425,8 @@ func TestLoadQueries_MalformedRejections(t *testing.T) {
 			wantSubs:    []string{"def-exact", "tier-portability"},
 			wantFileTag: true,
 		},
-		// E6 half_life_days surface-parity rejections (SR-10.4 rejection
-		// entry / t3.o7w.8b.og.ep). The testkit loader mirrors the CLI
+		// half_life_days surface-parity rejections (rejection
+		// entry). The testkit loader mirrors the CLI
 		// guard in cmd/recall/query.go so a mis-authored entry file
 		// cannot slip an invalid decay parameter through to the runner.
 		// Zero on-disk is rejected as a mis-authored disabled sentinel
@@ -601,7 +601,7 @@ func TestLoadQueries_SemanticFakeTierOnlyOptIn(t *testing.T) {
 	}
 }
 
-// TestLoadQueries_DefaultModeParsesAsUnspecified asserts the E3
+// TestLoadQueries_DefaultModeParsesAsUnspecified asserts the
 // sentinel-removal behavior at the loader boundary: mode omitted +
 // text present parses into RetrievalModeUnspecified (empty string),
 // leaving mode-resolution to core.Query.resolveMode.
@@ -623,14 +623,14 @@ func TestLoadQueries_DefaultModeParsesAsUnspecified(t *testing.T) {
 }
 
 // -----------------------------------------------------------------------
-// E9 setup_annotations loader coverage.
+// setup_annotations loader coverage.
 //
 // The loader validates each raw step (empty item, dangling item ref,
 // empty tag, empty key, zero-payload step) and resolves the (source,
 // external-id) reference against the corpus Handle at load time. The
 // tests below drive synthetic well-formed AND malformed setup blocks
 // through the fs.FS seam so no shipped fixture is mutated. They also
-// pin the backward-compat invariant: every pre-E9 entry (browse,
+// pin the backward-compat invariant: every pre-entry (browse,
 // lexical, semantic) still loads unmodified — i.e. the setup field is
 // truly optional, and its absence is not silently defaulted to
 // anything user-visible.
@@ -696,7 +696,7 @@ func TestLoadQueries_SetupAnnotationsRoundTrip(t *testing.T) {
 // TestLoadQueries_SetupAnnotationsMalformed enumerates the malformed
 // setup-block shapes the loader must reject at load time with a
 // diagnostic naming the file + offending field. The name-and-field
-// contract is exercised the same way the pre-E9 malformed cases are.
+// contract is exercised the same way the pre-malformed cases are.
 func TestLoadQueries_SetupAnnotationsMalformed(t *testing.T) {
 	h := Load(t)
 	cases := []badCase{
@@ -783,7 +783,7 @@ func TestLoadQueries_SetupAnnotationsMalformed(t *testing.T) {
 
 // TestLoadQueries_PreE9EntriesUnaffectedByOptionalSetup is the
 // backward-compat pin: every entry shipped under the browse / lexical /
-// semantic categories (all pre-E9) loads with SetupAnnotations left
+// semantic categories (all pre-) loads with SetupAnnotations left
 // nil. If a future loader change silently defaults setup_annotations to
 // a non-nil slice, this test flips red — otherwise the runner would
 // start applying phantom setup steps to entries that never asked for

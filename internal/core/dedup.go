@@ -1,6 +1,6 @@
 package core
 
-// Chunk-vs-constituent envelope dedup (SR-5.4, E7 Task 3). Pure
+// Chunk-vs-constituent envelope dedup. Pure
 // function over the scored, post-decay, pre-pagination envelope list.
 //
 // # Contract
@@ -16,7 +16,7 @@ package core
 // Stable across pages: this stage runs inside Query — which is called
 // once per page by the pagination engine (see pagination_engine.go's
 // QueryPage) — so every page sees the same deduped list before the
-// slice. E5's cursor / keyset logic is unaffected: the paginator
+// slice. The cursor / keyset logic is unaffected: the paginator
 // simply receives a shorter list. Keyset positions are computed from
 // envelopes (positionFrom / smallestConstituentID) and each chunk
 // envelope carries a stable smallest-constituent ID, so per-mode
@@ -31,7 +31,7 @@ package core
 //
 // # Pipeline placement
 //
-// Called by Query immediately AFTER the SR-5.3 recency-decay stage
+// Called by Query immediately AFTER the recency-decay stage
 // (applyRecencyDecay) and strictly BEFORE the pagination engine slices
 // (QueryPage in pagination_engine.go slices the list Query returns, so
 // placing dedup at the tail of Query satisfies "before slicing"). Dedup
@@ -55,8 +55,8 @@ package core
 // as a singleton unless it was in the hit list, and if it was in the
 // hit list it would have been folded into the chunk envelope) — the
 // dedup stage is nonetheless kept as a defence-in-depth so a future
-// refactor that reintroduces cross-shape hit routing inherits SR-5.4
-// by contract rather than by accident.
+// refactor that reintroduces cross-shape hit routing inherits
+// the dedup rule by contract rather than by accident.
 
 import (
 	"github.com/gabemahoney/recall/internal/coretype"
@@ -181,8 +181,8 @@ func dedupChunkVsConstituent(envs []coretype.Envelope) []coretype.Envelope {
 	return survivors
 }
 
-// isChunkEnvelope returns true if e is a multi-item chunk envelope
-// (SR-5.5). The wire-visible signal is the TimestampRange field: the
+// isChunkEnvelope returns true if e is a multi-item chunk envelope. The wire-visible
+// signal is the TimestampRange field: the
 // canonical envelope constructor (buildChunkEnvelope in chunkify.go)
 // sets it exactly when the envelope wraps a chunks row, and singleton
 // synthesis (singleton in envelope.go) leaves it nil. Reading that

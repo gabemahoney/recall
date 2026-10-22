@@ -1,6 +1,6 @@
 package testkit
 
-// Query-entry file format and loader (SR-10.1, SR-10.2).
+// Query-entry file format and loader.
 //
 // The seed query set lives at testkit/testdata/queries/<category>/*.jsonl,
 // embedded into the package binary via //go:embed. Each *.jsonl file
@@ -17,7 +17,7 @@ package testkit
 //	{
 //	  "name":   "exact-token-positive",
 //	  "mode":   "lexical",                 // "browse" | "lexical" | "semantic" | "hybrid"
-//	                                       //   or OMITTED entirely (E3 default-mode: text+omitted
+//	                                       //   or OMITTED entirely (default-mode: text+omitted
 //	                                       //   resolves to semantic in core.Query.resolveMode).
 //	  "text":   "topaz",                   // optional (browse omits it)
 //	  "k":      10,                        // optional; 0 or missing == core.DefaultK
@@ -36,7 +36,7 @@ package testkit
 //	  "fake_tier_only": false,             // optional; opts out of the
 //	                                       //   tier-portability rule for
 //	                                       //   semantic entries (see below).
-//	  "setup_annotations": [               // optional; E9 extension.
+//	  "setup_annotations": [               // optional; extension.
 //	    {
 //	      "item": "corp-...",              //   corpus external ID (any
 //	                                       //   loaded corpus item; the
@@ -62,7 +62,7 @@ package testkit
 //                  A negative k or k>core.MaxK fails at load, naming k.
 //   - filter     — optional; every sub-field is optional. RFC3339
 //                  timestamps parse loudly (bad string names the field).
-//   - setup_annotations — OPTIONAL (E9). List of setup steps the runner
+//   - setup_annotations — OPTIONAL. List of setup steps the runner
 //                  applies BEFORE executing the query, one core.Annotate
 //                  call per step, via the (source, external-id) reference
 //                  form using SourceSlackfake as the source. Loader
@@ -87,14 +87,14 @@ package testkit
 //                      belongs on a per-test opt-in, not the default.
 //                    * "set"   — every listed external ID must appear
 //                      somewhere in the returned top-k. Order among them
-//                      is unconstrained. This is the PRD's "required IDs
+//                      is unconstrained. This is the contract's "required IDs
 //                      within top-k, order unconstrained" flavor.
 //                    * "empty" — the result must be an empty envelope
 //                      slice. `items` is required to be empty for
 //                      "empty" so a stray ID next to ordering="empty"
 //                      fails at load rather than being silently ignored.
 //
-// # Tier-portability rule (E3, semantic mode)
+// # Tier-portability rule (semantic mode)
 //
 // Semantic entries default to a tier-portable posture: set-membership
 // (ordering=set) or expected-empty (ordering=empty). A semantic entry
@@ -102,12 +102,12 @@ package testkit
 // setting fake_tier_only=true. The reason: the concept-basis fake
 // embedder produces a deterministic rank order that a real embedding
 // model (e.g. Qwen3 via TEI) need not preserve, and a fake-tier-only
-// exact-order expectation quietly breaks the E16 real-model gate.
+// exact-order expectation quietly breaks the real-model gate.
 // Non-semantic modes (browse / lexical / hybrid) are unaffected.
 //
 // # Forward compatibility
 //
-// Fields are additive: E3–E6 (semantic, hybrid, recency, ...) grow the
+// Fields are additive: –(semantic, hybrid, recency, ...) grow the
 // entry by adding fields to this struct; renaming or removing a field
 // is a breaking change to every entry file. The Unmarshal path uses
 // json.Decoder with DisallowUnknownFields so a typo in an entry file
@@ -171,17 +171,17 @@ const (
 	// OrderingRecencyDelta — the entry must be re-run with and without
 	// its half_life_days knob; every expected.items ID must appear in
 	// BOTH result sets AND its ordinal rank in the biased run must be
-	// strictly less than in the unbiased run (SR-10.4 "≥1 doc changes
+	// strictly less than in the unbiased run ("≥1 doc changes
 	// ordinal rank, recent moves up"). Requires half_life_days > 0 at
 	// load time — the runner has nothing to compare against otherwise.
 	OrderingRecencyDelta QueryOrdering = "recency_delta"
 
 	// OrderingRecencyNoop — the entry must be re-run with and without
 	// its half_life_days knob; the two envelope sequences (by item ID)
-	// must be identical (SR-10.4 no-op equality for time-range and
+	// must be identical (no-op equality for time-range and
 	// browse). Requires half_life_days > 0 at load time — a no-op
 	// assertion with the parameter absent from both sides would prove
-	// nothing about the SR-5.3 guard actually firing. expected.items is
+	// nothing about the guard actually firing. expected.items is
 	// unused for this ordering; the loader requires it to be empty so a
 	// stray ID next to recency_noop fails at load rather than being
 	// silently ignored.
@@ -190,7 +190,7 @@ const (
 	// OrderingMaxTotalCap — the runner walks core.QueryPage pages until
 	// HasMore=false and asserts total delivered envelopes ==
 	// ExpectedTotal (last page must have HasMore=false and NextCursor
-	// nil). Used for the SR-5.4 default cap (ExpectedTotal=100 against
+	// nil). Used for the default cap (ExpectedTotal=100 against
 	// the opt-in ChannelBulkNoiseFanout 110-item pool) and per-request
 	// max_total override (entry sets MaxTotal, smaller ExpectedTotal).
 	// expected.items MUST be empty — the assertion is a count and a
@@ -246,7 +246,7 @@ type QueryEntry struct {
 	// SetupAnnotations is the ordered list of setup steps the runner
 	// applies (through the REAL core.Annotate entry point) BEFORE
 	// executing the query. Nil / empty means "no setup" and is the
-	// pre-E9 default (existing entry files load unmodified).
+	// pre-default (existing entry files load unmodified).
 	SetupAnnotations []SetupAnnotation
 
 	// FakeTierOnly opts an entry out of the tier-portability rule that
@@ -257,14 +257,14 @@ type QueryEntry struct {
 	// entry with ordering=exact and this flag unset fails at load.
 	FakeTierOnly bool
 
-	// Paginate flips the runner into two-page-walk mode (SR-10.4). A
+	// Paginate flips the runner into two-page-walk mode. A
 	// paginated entry asserts:
 	//   * page 1 returns HasMore=true with a non-nil cursor;
 	//   * page 2 (resumed via that cursor) returns HasMore=false with
 	//     NextCursor==nil (the design pin "cursor field ABSENT on the
 	//     final page");
 	//   * the concatenation of the two pages has no overlapping item
-	//     IDs (SR-5.4 no-double-delivery);
+	//     IDs (no-double-delivery);
 	//   * the union of the two pages equals Expected.ItemIDs EXACTLY —
 	//     no omission and no extra rows — so a store regression that
 	//     silently loses a row or a codec regression that walks past
@@ -285,7 +285,7 @@ type QueryEntry struct {
 	Paginate bool
 
 	// ExpectedChunks pins one-or-more CHUNK envelopes in the returned
-	// result set (E7). Each entry names the constituent external IDs in
+	// result set. Each entry names the constituent external IDs in
 	// their canonical (chronological) order plus the matched-constituent
 	// subset in constituent order. Populated by the loader from the
 	// on-disk `expected_chunks` optional field.
@@ -295,13 +295,13 @@ type QueryEntry struct {
 	//     set whose Constituents ItemID sequence == ConstituentIDs AND
 	//     whose MatchedConstituents ItemID sequence == MatchedIDs.
 	//   - The matched envelope must carry a non-nil TimestampRange
-	//     (SR-5.5 chunk-vs-singleton discriminator).
+	//     (chunk-vs-singleton discriminator).
 	//   - No constituent of a matched chunk may co-occur as the first
-	//     constituent of ANY OTHER envelope in the result set (SR-5.4
+	//     constituent of ANY OTHER envelope in the result set (
 	//     within-page pin).
 	ExpectedChunks []ChunkExpectation
 
-	// ExpectedPages / ExpectedPageIDs (E16 t3.o7w.yr.sc.fb) pin the
+	// ExpectedPages / ExpectedPageIDs pin the
 	// per-page external-ID sequence for a paginated entry beyond the
 	// baseline union pin. Length == 2 when set (two-page walk);
 	// length == 0 preserves the pre-fb runner behaviour (union +
@@ -309,7 +309,7 @@ type QueryEntry struct {
 	ExpectedPages   [][]string
 	ExpectedPageIDs [][]int64
 
-	// ExpectedUnbiasedOrder / ExpectedBiasedOrder (E16 t3.o7w.yr.sc.g1)
+	// ExpectedUnbiasedOrder / ExpectedBiasedOrder
 	// pin the full per-leg envelope-ID rank order on a recency_delta
 	// entry. Non-nil (and length-equal) on strengthened entries; nil
 	// on baseline entries (runner keeps the pre-g1 ordinal-rank riser
@@ -319,9 +319,9 @@ type QueryEntry struct {
 	ExpectedUnbiasedOrderIDs []int64
 	ExpectedBiasedOrderIDs   []int64
 
-	// SR-8 failure-matrix extension (t3.o7w.yr.sc.wu). Fault names the
+	// failure-matrix extension. Fault names the
 	// fault mode the runner injects (via a testkit FaultMode constant);
-	// ExpectedStatus pins the SR-8 status triple asserted across CLI
+	// ExpectedStatus pins the status triple asserted across CLI
 	// and MCP after injection; ExpectedQueryError is the reason
 	// substring the runner must find in a refused-query error (empty
 	// when the query path stays operational, in which case the entry's
@@ -332,8 +332,8 @@ type QueryEntry struct {
 	ExpectedStatus     *ExpectedStatusTriple
 	ExpectedQueryError string
 
-	// HalfLifeDays > 0 arms the SR-5.3 recency-bias decay stage when
-	// the runner dispatches through core.QueryPage (E6). 0 is the
+	// HalfLifeDays > 0 arms the recency-bias decay stage when
+	// the runner dispatches through core.QueryPage. 0 is the
 	// disabled sentinel — the field was omitted from the entry file and
 	// the runner takes the un-decayed path. Loader-time validation
 	// rejects <=0, ±Inf, and NaN when the field is present, mirroring
@@ -347,7 +347,7 @@ type QueryEntry struct {
 	// MaxTotal, when > 0, flows into core.PageRequest.MaxTotal on both
 	// pagination and max-total-cap walks. Zero means the entry omitted
 	// the field; the runner then leaves the field zero and core
-	// applies its DefaultMaxTotal. Used by SR-5.4 override entries.
+	// applies its DefaultMaxTotal. Used by override entries.
 	MaxTotal int
 
 	// ExpectedTotal is the delivery count OrderingMaxTotalCap asserts.
@@ -380,7 +380,7 @@ type QueryEntry struct {
 
 	// IssuingSurface / ResumingSurface annotate paginated round-trip
 	// entries with the surface names cross-surface acceptance tests
-	// resume through (SR-10.4 CLI→MCP and MCP→CLI). At the unit tier
+	// resume through (CLI→MCP and MCP→CLI). At the unit tier
 	// both legs execute via core.QueryPage — the acceptance-tier
 	// cross_surface_cursor_test.go pins byte-parity across surfaces
 	// independently. Loader validates against AllSurfaceLabels.
@@ -396,7 +396,7 @@ type QueryEntry struct {
 // without a Handle round-trip.
 //
 // Matched MUST be a subset of Constituents (loader-enforced) and
-// appear in the SAME order — SR-5.2's "in constituent order" rule.
+// appear in the SAME order — the "in constituent order" rule.
 type ChunkExpectation struct {
 	// Constituents is the ordered list of external IDs the chunk
 	// envelope is expected to carry, in chronological order (chunker
@@ -405,13 +405,13 @@ type ChunkExpectation struct {
 	// ConstituentIDs is Constituents resolved to internal IDs.
 	ConstituentIDs []int64
 	// Matched is the subset of Constituents whose text is expected to
-	// have passed the query filter (SR-5.2's MatchedConstituents),
+	// have passed the query filter (the MatchedConstituents),
 	// preserved in constituent order.
 	Matched []string
 	// MatchedIDs is Matched resolved to internal IDs.
 	MatchedIDs []int64
 	// TopicSummary optionally pins the chunk envelope's TopicSummary
-	// field (E8 Task 3). Empty (default) — no comparison. Non-empty —
+	// field. Empty (default) — no comparison. Non-empty —
 	// the runner asserts envelope.TopicSummary == TopicSummary exactly.
 	// See rawChunkExpect doc-comment for authoring guidance.
 	TopicSummary string
@@ -442,7 +442,7 @@ type SetupAnnotation struct {
 	// Tags is the bare-tag payload for this step.
 	Tags []string
 	// Entries is the kv-entry payload for this step. Value may be the
-	// empty string (SR-1.6 key-exists marker).
+	// empty string (key-exists marker).
 	Entries []SetupAnnotationEntry
 }
 
@@ -487,7 +487,7 @@ type rawEntry struct {
 	SetupAnnotations []rawSetupAnnotate `json:"setup_annotations,omitempty"`
 	ExpectedChunks   []rawChunkExpect   `json:"expected_chunks,omitempty"`
 
-	// ExpectedPages (optional, E16 t3.o7w.yr.sc.fb) pins the per-page
+	// ExpectedPages (optional, ) pins the per-page
 	// external-ID sequences on a paginated entry beyond the loader's
 	// baseline union-membership check. When present, must be exactly
 	// two sub-arrays (the two-page walk that Paginate authors); each
@@ -495,7 +495,7 @@ type rawEntry struct {
 	// page's envelopes (order preserved, one entry per envelope). The
 	// runner asserts page 1's returned IDs == ExpectedPages[0] and page
 	// 2's returned IDs == ExpectedPages[1] in exact order — stronger
-	// than the union pin, so an SR-5.4 regression that shuffled which
+	// than the union pin, so a regression that shuffled which
 	// envelope landed on which page is caught here even though the
 	// union still matches.
 	//
@@ -506,18 +506,18 @@ type rawEntry struct {
 	//   - Union of the two sub-arrays must equal expected.items as a
 	//     set — belt-and-braces against a stale per-page pin drifting
 	//     out of sync with the union pin.
-	//   - No duplicate IDs across the two pages (SR-5.4 no-overlap
+	//   - No duplicate IDs across the two pages (no-overlap
 	//     invariant at the schema layer).
 	ExpectedPages [][]string `json:"expected_pages,omitempty"`
 
-	// ExpectedUnbiasedOrder / ExpectedBiasedOrder (optional, E16
-	// t3.o7w.yr.sc.g1) strengthen a recency_delta entry from the
+	// ExpectedUnbiasedOrder / ExpectedBiasedOrder (optional)
+	// strengthen a recency_delta entry from the
 	// baseline "expected riser moves up in ordinal rank" into a full
 	// per-leg exact-order pin. When present, the runner asserts:
 	//   - unbiased envelope-ID sequence == ExpectedUnbiasedOrder exactly
 	//   - biased envelope-ID sequence == ExpectedBiasedOrder exactly
 	// so both ranked lists are recorded and mechanically checked
-	// (SR-10.4: "recency on/off with recorded ranking delta").
+	// ("recency on/off with recorded ranking delta").
 	//
 	// Loader validation (fail loud):
 	//   - Only valid on recency_delta entries. recency_noop is byte-
@@ -538,7 +538,7 @@ type rawEntry struct {
 	ExpectedUnbiasedOrder []string `json:"expected_unbiased_order,omitempty"`
 	ExpectedBiasedOrder   []string `json:"expected_biased_order,omitempty"`
 
-	// SR-8 failure-matrix extension (t3.o7w.yr.sc.wu). All three fields
+	// failure-matrix extension. All three fields
 	// are optional and pre-existing entry files continue to load
 	// unchanged. Validation semantics live in
 	// queries_failure_matrix.go::validateFailureMatrixFields, which is
@@ -547,7 +547,7 @@ type rawEntry struct {
 	ExpectedStatus     *rawExpectedStatus `json:"expected_status,omitempty"`
 	ExpectedQueryError string             `json:"expected_query_error,omitempty"`
 
-	// SR-10.4 contract-entry extensions (t3.o7w.yr.sc.bw). Each field
+	// contract-entry extensions. Each field
 	// is optional; loader validation pairs them with the ordering
 	// that requires them and rejects them on orderings that would
 	// silently ignore them. See QueryEntry doc-comments for semantics.
@@ -565,16 +565,16 @@ type rawEntry struct {
 // External IDs are authored verbatim; the loader resolves them and
 // verifies matched ⊆ constituents in constituent order.
 //
-// TopicSummary (optional, E8 Task 3) pins the chunk envelope's
+// TopicSummary (optional, ) pins the chunk envelope's
 // TopicSummary field byte-exactly. Empty (default / field omitted) —
-// the runner skips the summary comparison so pre-E8 entries load and
+// the runner skips the summary comparison so pre-entries load and
 // pass unchanged. Non-empty — the loaded envelope's TopicSummary MUST
 // equal this string exactly. The value is expected to be the
 // deterministic fake-LLM output (e.g. a canned WithSummaryFunc string);
 // the acceptance test that authored the entry is responsible for
 // wiring the fake so the persisted summary matches.
 //
-// TopicSummaryContains (optional, E16 release-tier) is a list of
+// TopicSummaryContains (optional, release-tier) is a list of
 // substrings ALL of which must appear in the envelope's TopicSummary.
 // Unlike TopicSummary (exact match), this allows cross-tier entries
 // where the fake LLM and a real LLM at temperature 0 produce
@@ -777,7 +777,7 @@ func validateAndResolve(raw rawEntry, h *Handle) (QueryEntry, error) {
 	// browse — a lexical entry with no text would silently degenerate
 	// to browse inside core.Query.resolveMode, which is exactly the
 	// kind of "passing because it changed shape" failure this loader
-	// exists to prevent. Unspecified (mode omitted) is the E3
+	// exists to prevent. Unspecified (mode omitted) is the
 	// default-mode sentinel-removal case: core resolves text+Unspecified
 	// to semantic, so we still require text.
 	textPresent := strings.TrimSpace(raw.Text) != ""
@@ -815,7 +815,7 @@ func validateAndResolve(raw rawEntry, h *Handle) (QueryEntry, error) {
 		return QueryEntry{}, err
 	}
 
-	// Tier-portability rule (E3): a real embedding model may not
+	// Tier-portability rule: a real embedding model may not
 	// preserve the fake's exact rank order, so semantic entries default
 	// to set-membership / expected-empty. An entry that genuinely needs
 	// to pin fake-tier rank order must opt in with fake_tier_only=true
@@ -838,7 +838,7 @@ func validateAndResolve(raw rawEntry, h *Handle) (QueryEntry, error) {
 		return QueryEntry{}, err
 	}
 
-	// Paginated-entry constraints (SR-10.4). Each is a loader-time
+	// Paginated-entry constraints. Each is a loader-time
 	// invariant, not a runtime assertion — a paginated entry that
 	// slipped through with k=0 would silently take DefaultK inside
 	// core.QueryPage, hiding schema drift under a "works today" alibi.
@@ -867,7 +867,7 @@ func validateAndResolve(raw rawEntry, h *Handle) (QueryEntry, error) {
 		}
 	}
 
-	// Half-life validation (SR-5.3 surface parity at the testkit
+	// Half-life validation (surface parity at the testkit
 	// schema layer, mirroring the CLI guard in cmd/recall/query.go).
 	// The pointer-vs-value distinction on rawEntry.HalfLifeDays keeps
 	// "field omitted" (nil → disabled) separate from an explicit
@@ -898,7 +898,7 @@ func validateAndResolve(raw rawEntry, h *Handle) (QueryEntry, error) {
 
 	// Recency-ordering entries require half_life_days > 0 on-disk —
 	// a recency assertion with the parameter absent from both the
-	// biased and unbiased side would prove nothing about the SR-5.3
+	// biased and unbiased side would prove nothing about the
 	// guard actually firing. Non-recency orderings ignore the field
 	// and are unaffected.
 	if expected.Ordering == OrderingRecencyDelta || expected.Ordering == OrderingRecencyNoop {
@@ -940,7 +940,7 @@ func validateAndResolve(raw rawEntry, h *Handle) (QueryEntry, error) {
 		return QueryEntry{}, err
 	}
 
-	// SR-8 failure-matrix extension (t3.o7w.yr.sc.wu). Fault-bearing
+	// failure-matrix extension. Fault-bearing
 	// entries carry the schema-side pins for the row (fault mode +
 	// per-surface status triple + query-behavior contract). Non-fault
 	// entries skip the validator so every pre-existing entry loads
@@ -974,7 +974,7 @@ func validateAndResolve(raw rawEntry, h *Handle) (QueryEntry, error) {
 		}
 	}
 
-	// SR-10.4 contract-entry field validation (t3.o7w.yr.sc.bw).
+	// contract-entry field validation.
 	// Each block validates the ordering/field pairing exhaustively so
 	// a mistyped entry surfaces at load rather than as a misleading
 	// runner failure.
@@ -1019,7 +1019,7 @@ func validateAndResolve(raw rawEntry, h *Handle) (QueryEntry, error) {
 	}, nil
 }
 
-// validateContractFields enforces the SR-10.4 contract-entry rules:
+// validateContractFields enforces the contract-entry rules:
 // each new ordering (max_total_cap / cursor_rejection / error_case)
 // requires and forbids a specific set of on-disk fields, and each new
 // field is only meaningful in the paired ordering. Loader rejects any
@@ -1169,7 +1169,7 @@ func validateContractFields(raw rawEntry, expected ExpectedResult) error {
 	}
 	if raw.IssuingSurface != "" && raw.IssuingSurface == raw.ResumingSurface {
 		return fmt.Errorf(
-			"entry %q: issuing_surface == resuming_surface (%q); the SR-10.4 "+
+			"entry %q: issuing_surface == resuming_surface (%q); the "+
 				"cross-surface round-trip requires DIFFERENT surfaces",
 			name, raw.IssuingSurface)
 	}
@@ -1182,8 +1182,7 @@ func validateContractFields(raw rawEntry, expected ExpectedResult) error {
 }
 
 // resolveExpectedPages validates and resolves the optional
-// `expected_pages` per-page pin against the corpus (SR-10.4
-// t3.o7w.yr.sc.fb). Enforced invariants (fail-loud at load):
+// `expected_pages` per-page pin against the corpus. Enforced invariants (fail-loud at load):
 //
 //   - Only permitted on paginated entries — a per-page pin on a
 //     non-paginated entry is a schema misuse.
@@ -1192,7 +1191,7 @@ func validateContractFields(raw rawEntry, expected ExpectedResult) error {
 //   - Union of the two sub-arrays == expected.items as a set, so a
 //     stale per-page pin cannot silently drift from the baseline
 //     union pin the runner already asserts.
-//   - No item ID appears in both sub-arrays (SR-5.4 no-overlap at
+//   - No item ID appears in both sub-arrays (no-overlap at
 //     the schema layer, mirroring the runner's own no-overlap check).
 func resolveExpectedPages(entryName string, paginate bool, raw [][]string, expected ExpectedResult, h *Handle) ([][]string, [][]int64, error) {
 	if len(raw) == 0 {
@@ -1235,7 +1234,7 @@ func resolveExpectedPages(entryName string, paginate bool, raw [][]string, expec
 			if prevPage, dup := seen[ext]; dup {
 				return nil, nil, fmt.Errorf(
 					"entry %q: expected_pages: item %q appears on both pages "+
-						"(first seen on page %d, again on page %d) — SR-5.4 "+
+						"(first seen on page %d, again on page %d) — "+
 						"forbids the paginated engine from re-delivering an item, "+
 						"so the schema enforces no-overlap at load time",
 					entryName, ext, prevPage, pIdx)
@@ -1275,7 +1274,7 @@ func resolveExpectedPages(entryName string, paginate bool, raw [][]string, expec
 
 // resolveRecencyOrders validates and resolves the optional
 // `expected_unbiased_order` / `expected_biased_order` per-leg exact-
-// order pins for a recency_delta entry (SR-10.4 t3.o7w.yr.sc.g1).
+// order pins for a recency_delta entry.
 // Both fields must be either both empty (baseline riser-rank check
 // only) or both non-empty; a one-sided pin is a schema misuse. The
 // two lists must have equal length, each expected.items riser must
@@ -1421,7 +1420,7 @@ func resolveChunkExpectations(entryName string, raw []rawChunkExpect, h *Handle)
 			}
 			if pos <= lastPos {
 				return nil, fmt.Errorf(
-					"entry %q: expected_chunks[%d].matched: entries must appear in constituent order (SR-5.2)",
+					"entry %q: expected_chunks[%d].matched: entries must appear in constituent order",
 					entryName, i)
 			}
 			lastPos = pos

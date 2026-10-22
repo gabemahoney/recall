@@ -1,7 +1,6 @@
 package config
 
-// connectors.yaml problem kinds, the typed error and its one formatter
-// (SR-3.2, SR-3.4, SR-1.1).
+// connectors.yaml problem kinds, the typed error and its one formatter.
 //
 // An invalid connectors.yaml, or a missing one while the database holds
 // instance data, is reported by one *ConnectorsConfigError. Its text,
@@ -71,7 +70,7 @@ const (
 	// ConnectorsConfigPathNotAbsolute: a jsonl path that is relative.
 	ConnectorsConfigPathNotAbsolute
 	// ConnectorsConfigMalformedName: an instance name outside the
-	// SR-1.1 rule (internal/ident).
+	// rule (internal/ident).
 	ConnectorsConfigMalformedName
 	// ConnectorsConfigReservedName: the reserved instance name.
 	ConnectorsConfigReservedName
@@ -89,10 +88,10 @@ const (
 	// than the effective cycle_interval.
 	ConnectorsConfigBudgetNotBelowCycle
 	// ConnectorsConfigMissingWithInstanceData: no file while the
-	// database holds instance data (SR-1.1, SR-3.1).
+	// database holds instance data.
 	ConnectorsConfigMissingWithInstanceData
 	// ConnectorsConfigInstanceOmitted: the file has no entry for an
-	// instance that holds instance data (SR-1.1).
+	// instance that holds instance data.
 	ConnectorsConfigInstanceOmitted
 	// ConnectorsConfigMalformedChannelID: a slack channels entry that is
 	// not a well-formed native conversation ID
@@ -193,7 +192,7 @@ func (p ConnectorsConfigProblem) Code() string {
 	return fmt.Sprintf("unknown_%d", int(p))
 }
 
-// Operator guidance on the name-permanence problems (SR-1.1).
+// Operator guidance on the name-permanence problems.
 const (
 	connectorsMissingGuidance = "restore the file, and set enabled: false on an instance instead of removing it"
 	connectorsOmittedGuidance = "set enabled: false on the instance instead of removing or renaming it"

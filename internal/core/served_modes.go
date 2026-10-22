@@ -1,13 +1,13 @@
 package core
 
-// The served-modes rule (SR-14.4, SR-4.4, SR-17; PRD Q31).
+// The served-modes rule.
 //
 // ServedQueryModes is the ONE definition of which retrieval modes a
 // query path serves. The query availability gate (checkAvailabilityGate)
 // and status (the every-caller query_modes_served element, set in
 // StatusAudience.scope) both call it, so the two can never disagree. It
 // is pure: no I/O, no clock, no reads outside its arguments, so the rule
-// stays reviewable as a table, like the availability aggregator's SR-8
+// stays reviewable as a table, like the availability aggregator's
 // matrix.
 //
 //	deployment kind          query path                           served modes
@@ -21,12 +21,12 @@ package core
 //
 // Notes on the table:
 //
-//   - A connector deployment is enforced or disabled alike (SR-13.1):
+//   - A connector deployment is enforced or disabled alike:
 //     the kind, never the visibility decision, decides.
 //   - In open mode an embedder outage still refuses every mode
-//     together, as at 237ea59 (SR-17).
+//     together.
 //   - Under a config error the mode is undetermined and the caller
-//     checks refuse every read anyway (SR-11.3 step 1), so nothing is
+//     checks refuse every read anyway (step 1), so nothing is
 //     served while the query path is down.
 //   - A chunker outage never makes the query path not
 //     operational (the aggregator's matrix), so it never removes a mode.

@@ -1,7 +1,6 @@
 package store_test
 
-// Scope: the Topic store's write-safety primitives (Epic 6a; SR-2.2,
-// SR-2.3, SR-8.1, SR-17.3 and SR-17.5, parts; Resolutions 15, 42 and 61)
+// Scope: the Topic store's write-safety primitives
 // in topic_txrecord.go, topic_owner.go, topic_lookup.go and topic_seed.go.
 //
 // Covered: the owner record and its two per-owner FTS5 indexes (created
@@ -18,7 +17,7 @@ package store_test
 // transaction, recorded, unrecorded and re-seeded vectors, the
 // refusals), each checked against totals recomputed from the rows.
 //
-// Epic 6b adds the single-transaction add (topic_add.go): see the TopicAdd
+// The single-transaction add (topic_add.go): see the TopicAdd
 // tests at the end of this file (outcomes, atomicity, the read-bound and
 // inline-limit signals, owner scoping, liveness, recorded transactions).
 // The liveness definition itself is topic_live_test.go's.
@@ -34,18 +33,18 @@ package store_test
 // failure mapping, cancellation, renewal) is internal/core's
 // topics_staging_test.go.
 //
-// Epic 12 adds the status counts (topic_status.go) at the end of this file:
+// Status counts are tested (topic_status.go) at the end of this file:
 // the owner and admin figures, scoping, a read-only store, only live values
 // counted (against an oracle restating the liveness rule), the current model
 // and recorded vectors, staged and abandoned stages, and the time of the
-// reads at a large seeded size. E6 adds selection and conditional outcomes:
+// reads at a large seeded size. It also covers selection and conditional outcomes:
 // exact owner-scoped snapshot reads, ordering/liveness/backlog exclusion,
 // atomic replacements, stale guards, retry durability and failure states.
 //
 // Not here: the schema (schema_test.go), statement plans
 // (schema_plan_test.go), the owner usage read (topic_read_test.go), the
 // operations' index rows and the transaction-record check of later
-// Epics, and lookups through an outstanding merge (Epic 11).
+// operations, and lookups through an outstanding merge.
 //
 // Package store_test, because package store tests cannot import testkit;
 // the unexported primitives come through export_test.go. Keys, values,
@@ -102,7 +101,7 @@ var tpErrRollback = errors.New("test: roll back")
 // tpOpenIn opens a store on dir, closed on cleanup, with the per-test record
 // hook installed: the test fails at cleanup on any row-budget, vector-cap,
 // inline-limit, point-form or chunk violation in the handle's Topic
-// transactions (SR-17.6). Every Topic store test opens its handles here.
+// transactions. Every Topic store test opens its handles here.
 func tpOpenIn(t *testing.T, dir string) (*store.Store, *testkit.TopicTxRecorder) {
 	t.Helper()
 	s, err := store.Open(dir)
@@ -1945,7 +1944,7 @@ func tpOneStderrLine(t *testing.T, out, path string, forbidden []string) {
 }
 
 // ---------------------------------------------------------------------
-// Batch spacing (SR-8.1, SR-2.3)
+// Batch spacing
 // ---------------------------------------------------------------------
 
 // tpBatchOne runs one empty batch and returns its record, which must have
@@ -2305,14 +2304,14 @@ func TestTopicBusyHandler_VersionPin(t *testing.T) {
 		{testkit.TopicBusyHandlerBindingsModule, testkit.TopicBusyHandlerBindingsVer},
 	} {
 		if got := have[pin.module]; got != pin.version || replaced[pin.module] {
-			t.Errorf("SR-8.1: %s is %q (replaced %v), not %q. The 150 ms batch spacing rests on the busy handler of that build re-polling a waiting writer at least every 100 ms, which was verified only there: re-verify the re-poll interval (SRD, Verified behaviour and measurements), then update the pin in testkit/topic_txlog.go",
+			t.Errorf("Topic batch spacing: %s is %q (replaced %v), not %q. The 150 ms batch spacing rests on the busy handler of that build re-polling a waiting writer at least every 100 ms, which was verified only there: re-verify the re-poll interval (the verified behaviour and measurements), then update the pin in testkit/topic_txlog.go",
 				pin.module, got, replaced[pin.module], pin.version)
 		}
 	}
 }
 
 // ---------------------------------------------------------------------
-// The single-transaction add (Epic 6b: topic_add.go, topic_live.go)
+// The single-transaction add (topic_add.go, topic_live.go)
 // ---------------------------------------------------------------------
 
 // tpFactsLog is a check callback that records the facts it is given and
@@ -2627,7 +2626,7 @@ func TestTopicAdd_RefusalRollsBackEverything(t *testing.T) {
 }
 
 // TestTopicAdd_LivenessDecidesPresence: a value is present when it is live
-// by the one liveness definition (SR-2.5): a visibly removed or collapsed
+// by the one liveness definition: a visibly removed or collapsed
 // value, and one staged by a stage that is not published, is not present
 // and is stored again at a new position; a value a still-staging stage
 // marks removed, and one a published stage staged, is.
@@ -2911,7 +2910,7 @@ func TestTopicAdd_TwoHandlesCreateOneTopic(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------
-// The staged add (Epic 6b: topic_add.go StagedTopicAdd, topic_lease.go
+// The staged add (topic_add.go StagedTopicAdd, topic_lease.go
 // RetryTopicWrite and the lease check of AddTopicValues)
 // ---------------------------------------------------------------------
 
@@ -3532,7 +3531,7 @@ func TestTopicStaged_ChecksAndStagingRefuseOutOfOrderCalls(t *testing.T) {
 }
 
 // TestTopicStaged_RefusedCheckLeavesOnlyTheOwnerRecordAndAbandonedStage: a
-// refusal under the lease (SR-7.5) writes nothing but the owner record and
+// refusal under the lease writes nothing but the owner record and
 // the stage the take made; releasing it leaves an owner with no Topics.
 func TestTopicStaged_RefusedCheckLeavesOnlyTheOwnerRecordAndAbandonedStage(t *testing.T) {
 	s, _, _ := tpOpenTimed(t)
@@ -3769,7 +3768,7 @@ func TestTopicLeaseCheck_AnotherOwnersLeaseNeverAffectsAnAdd(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------
-// The page reads (Epic 7: ReadTopicGet, ReadTopicList, ReadTopicOwners and
+// The page reads (ReadTopicGet, ReadTopicList, ReadTopicOwners and
 // their state-directory forms; topic_read.go). Helpers are tq-prefixed.
 // ---------------------------------------------------------------------
 
@@ -4089,7 +4088,7 @@ func TestTopicRead_OnlyLiveIsRead(t *testing.T) {
 	vals := testkit.TopicStoreValues(tqLongTopicValues, testkit.TopicStoreValueMinSize)
 
 	// A published Topic of owner B whose values are staged in a second add
-	// and then marked removed and collapsed (as the later write Epics will).
+	// and then marked removed and collapsed (as write operations do).
 	tpSeed(t, s, tpOwnerB, tpKeyOne, tpSeedValues(vals[:3]))
 
 	// Owner A's only Topic is staged, then abandoned.
@@ -4257,10 +4256,10 @@ func TestTopicRead_StateDirFormsReadReadOnly(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------
-// Status counts (Epic 12; topic_status.go: ReadTopicOwnerStatus and
-// ReadTopicAdminStatus; SR-12, SR-2.3, SR-10.2). Pending figures only: the
+// Status counts (topic_status.go: ReadTopicOwnerStatus and
+// ReadTopicAdminStatus). Pending figures only: the
 // failed and awaiting predicates are written there, and their behavioural
-// proofs belong to the Epics that can make those states. The statements'
+// proofs belong to the operations that can make those states. The statements'
 // plans are schema_plan_test.go's.
 // ---------------------------------------------------------------------
 
@@ -4797,7 +4796,7 @@ func TestTopicStatus_BulkReadsStayInsideTheProbeDeadline(t *testing.T) {
 	const model = "bulk-model"
 	tstSetModel(t, db, model)
 	// Every 10th value is recorded under the current model, every 100th
-	// removed, every 250th collapsed (raw marks, as the Epics that make them
+	// removed, every 250th collapsed (raw marks, as the operations that make them
 	// will leave them).
 	for _, q := range []string{
 		`UPDATE topic_values SET vector_model = ?, vector_key_version = (SELECT key_version FROM topics t WHERE t.topic_id = topic_values.topic_id) WHERE value_number % 10 = 0`,
@@ -4841,7 +4840,7 @@ func TestTopicStatus_BulkReadsStayInsideTheProbeDeadline(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------
-// The staged remove (Epic 8: topic_remove.go StagedTopicRemove)
+// The staged remove (topic_remove.go StagedTopicRemove)
 // ---------------------------------------------------------------------
 
 // tsrBegin takes owner A's lease for a staged remove of vals under key.
@@ -7981,7 +7980,7 @@ func TestTopicAwaitingPurge_MergePublishAbandonAndCompletion(t *testing.T) {
 	}
 }
 
-// TopicEmbedWork covers store selection and conditional outcomes (E6 T1).
+// TopicEmbedWork covers store selection and conditional outcomes.
 // Batch input/text limits belong to the worker; this API's own safety limits
 // and snapshot/owner-read exception are tested here.
 func teModel(t *testing.T, s *store.Store, model string) {
@@ -10006,7 +10005,7 @@ func TestTopicStatus_ReembedPhasePartition(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------
-// Vector-space batches and churn (SR-8.4). Raw dependency layout/copy pins
+// Vector-space batches and churn. Raw dependency layout/copy pins
 // are in vec_test.go; background scheduling belongs to the worker tests.
 // ---------------------------------------------------------------------
 
@@ -10703,7 +10702,7 @@ func TestTopicVectorSpace_MessageShadowsRemainByteIdentical(t *testing.T) {
 	tpvDrain(t, s, dir, nil)
 	for i, q := range queries {
 		if !bytes.Equal(before[i], tpvSnapshot(t, s, q)) {
-			t.Fatalf("SR-15.1 Topic cleanup changed message table/shadow bytes: %s", q)
+			t.Fatalf("Topic cleanup changed message table/shadow bytes: %s", q)
 		}
 	}
 	testkit.CheckTopicTxUntagged(t, rec.Records())

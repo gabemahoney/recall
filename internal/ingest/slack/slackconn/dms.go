@@ -1,6 +1,6 @@
 package slackconn
 
-// The token owner's 1:1 DMs with bots (SR-5.3 DMs, SR-5.5, SR-7.1).
+// The token owner's 1:1 DMs with bots.
 // See the package comment's "DMs" section for the rule; this file holds
 // the discovery, the selection and the DM membership.
 
@@ -103,7 +103,7 @@ func (c *Connector) ListExcluded() []string {
 	return c.DMBotsOnlyExcluded()
 }
 
-// selectDMs applies the DM rule (SR-5.3) to the token owner's 1:1 DMs
+// selectDMs applies the DM rule to the token owner's 1:1 DMs
 // and returns the included ones as dm descriptors, with no name, in
 // users.conversations' order. skip holds conversation IDs already
 // listed (the allowlisted channels), which are never listed twice.

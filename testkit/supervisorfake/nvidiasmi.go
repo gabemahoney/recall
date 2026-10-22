@@ -1,6 +1,6 @@
 package supervisorfake
 
-// The `nvidia-smi -L` stand-in's protocol (SR-16.3, SR-18.4). The
+// The `nvidia-smi -L` stand-in's protocol. The
 // stand-in is the main package testkit/supervisorfake/fakenvidiasmi; the
 // testkit hook binary links its absolute path in place of nvidia-smi
 // (supervise.NvidiaSMILinkSymbol), so no supervisor test build can run the

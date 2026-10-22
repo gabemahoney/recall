@@ -1,7 +1,7 @@
 package main
 
 // CLI flag surface of the caller declaration flags `--principal <id>` and
-// `--principal-env <VAR>` (SR-11.1, SR-17), driven in-process through
+// `--principal-env <VAR>`, driven in-process through
 // Execute under isolate(), like query_flags_test.go.
 //
 // Covers:
@@ -12,8 +12,8 @@ package main
 //     stderr of the same invocation with no flag. An unset or empty
 //     variable, an empty variable name and an empty --principal value
 //     are no declaration and give the same bytes too. `conversation …`
-//     joins the table when Epic 14 adds it;
-//   - SR-17 on a loaded corpus: a declared `query` (browse and semantic,
+//     is covered with the other caller flags;
+//   - on a loaded corpus: a declared `query` (browse and semantic,
 //     table and --json, and a cursor continuation) is byte-identical to
 //     an undeclared one;
 //   - both flags together: the fixed errCallerFlagsExclusive on every
@@ -219,7 +219,7 @@ func TestPrincipalFlags_AcceptedAndInertInOpenMode(t *testing.T) {
 	}
 }
 
-// TestPrincipalFlags_DeclaredQueryByteIdenticalOnCorpus is SR-17 on real
+// TestPrincipalFlags_DeclaredQueryByteIdenticalOnCorpus is on real
 // results: browse and semantic queries, table and --json, page 1 and the
 // cursor continuation, with each declaring form, against the undeclared
 // run, with the per-run request_id and cursor masked (a cursor must

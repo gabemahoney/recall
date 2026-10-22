@@ -1,7 +1,7 @@
 package acceptance
 
-// The topics.yaml restart rule through the real `recall serve` (Epic 1
-// T2; SR-4.2, CE-22 part): serve reads topics.yaml once, at start, so an
+// The topics.yaml restart rule through the real `recall serve`: serve reads
+// topics.yaml once, at start, so an
 // edit reaches serve only at its next start. Each serve is started
 // through testkit.StartServe: the first start writes a valid file through
 // ServeOptions.TopicsConfig, and every later start passes a nil option

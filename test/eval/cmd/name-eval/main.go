@@ -1,6 +1,6 @@
-// name-eval runs the name-matching eval (SR-10.3): the adoption-deciding
+// name-eval runs the name-matching eval: the adoption-deciding
 // arms over the committed labeled set in test/eval/names, with the
-// SR-10.2 metrics and, when both arms run, the SR-10.4 bar verdict. No
+// metrics and, when both arms run, the bar verdict. No
 // go test tier runs it.
 //
 // # Usage

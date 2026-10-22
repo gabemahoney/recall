@@ -1,6 +1,6 @@
 package mcp
 
-// Request-end cancellation of Topic writes (SR-8.3: a staged write whose
+// Request-end cancellation of Topic writes (a staged write whose
 // caller goes away before publish abandons its stage and releases its
 // lease).
 //
@@ -27,7 +27,7 @@ package mcp
 //     so the handler finds the token, looks up the request context and
 //     ties its call context to it with context.AfterFunc.
 //
-// Every other tool is unchanged (SR-15.1): only a name in
+// Every other tool is unchanged: only a name in
 // topicWriteToolNames gets the tie. A call that arrives with no token (an
 // in-memory transport, or a header map that is not serve's) is not tied.
 

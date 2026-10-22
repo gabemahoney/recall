@@ -5,14 +5,14 @@
 //
 // Assets:
 //
-//   - supervisor.yaml: the documented supervisor config template (SR-3.5).
+//   - supervisor.yaml: the documented supervisor config template.
 //     Install creates the operator's supervisor config from it only when
 //     that file is absent. Its embedder and chunker paths and
 //     embedder.model_id are empty, so the real loader refuses it verbatim
 //     (empty value) until the operator fills them in; filled in, it loads
 //     as valid. It holds no user path, device UUID or host name.
 //   - recall-supervise-loop: the flock-guarded respawn loop that keeps
-//     `recall supervise run` running (SR-16.2). Its header is its
+//     `recall supervise run` running. Its header is its
 //     contract: arguments, environment, files, exit codes and test-only
 //     timing overrides. Install puts it beside the binary.
 //   - recall-supervise-start: the documented start command. It clears the

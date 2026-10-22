@@ -1,6 +1,6 @@
 package names_test
 
-// Integrity of the committed name-eval labeled set (SR-10.1): the data
+// Integrity of the committed name-eval labeled set: the data
 // in this directory, loaded through LoadCommitted.
 //
 // Scope:
@@ -9,8 +9,8 @@ package names_test
 //     (go test -v -run TestIntegrity is the evidence paste);
 //   - the cap selection rule records its uncapped yield, and the cap
 //     keeps one corpus-sourced query per target up to its limit;
-//   - exactly three queries are marked as PRD examples, each the PRD's
-//     query labeled with a poster of the PRD's given name, in the PRD's
+//   - exactly three queries are marked as project examples, each the example's
+//     query labeled with a poster of the example's given name, in the example's
 //     category;
 //   - the sound-alike distractor poster exists and no query labels it;
 //   - no query equals, after the matcher's normalization
@@ -108,8 +108,8 @@ func TestIntegritySummary(t *testing.T) {
 		t.Errorf("summary categories = %v, want %v", got, names.Categories())
 	}
 
-	t.Logf("posters: %d (distractors: %d), queries: %d, PRD examples: %d",
-		len(set.Posters), len(set.Distractors()), len(set.Queries), integrityPRDCount(set))
+	t.Logf("posters: %d (distractors: %d), queries: %d, project examples: %d",
+		len(set.Posters), len(set.Distractors()), len(set.Queries), integrityProjectExampleCount(set))
 	t.Logf("counts and shortfall:\n%s", sum.String())
 	t.Logf("shortfall recorded: %t", sum.HasShortfall())
 }
@@ -122,7 +122,7 @@ const integrityCapTargets = 30
 // yield: the rule records uncapped rows (logged as evidence), and each
 // category keeps one corpus-sourced query from each of the first
 // integrityCapTargets targets with an entry, so the cap drops nothing
-// below it. PRD examples are on top of the cap and not counted.
+// below it. project examples are on top of the cap and not counted.
 func TestIntegrityCapRule(t *testing.T) {
 	set := integrityLoad(t)
 	var rows []names.UncappedRow
@@ -137,7 +137,7 @@ func TestIntegrityCapRule(t *testing.T) {
 	for _, row := range rows {
 		corpus := 0
 		for _, q := range set.QueriesIn(row.Category) {
-			if !set.IsPRDExample(q) {
+			if !set.IsProjectExample(q) {
 				corpus++
 			}
 		}
@@ -151,35 +151,35 @@ func TestIntegrityCapRule(t *testing.T) {
 	}
 }
 
-func integrityPRDCount(set *names.Set) int {
+func integrityProjectExampleCount(set *names.Set) int {
 	n := 0
 	for _, q := range set.Queries {
-		if set.IsPRDExample(q) {
+		if set.IsProjectExample(q) {
 			n++
 		}
 	}
 	return n
 }
 
-// TestIntegrityPRDExamples pins the three PRD-named examples: exactly
-// three queries are marked, they are the PRD's queries, and each is
-// labeled with a poster carrying the PRD's given name, in the PRD's
+// TestIntegrityProjectExamples pins the three project-authored examples: exactly
+// three queries are marked, they are the example's queries, and each is
+// labeled with a poster carrying the example's given name, in the example's
 // category. Removing or unmarking an example fails it.
-func TestIntegrityPRDExamples(t *testing.T) {
+func TestIntegrityProjectExamples(t *testing.T) {
 	set := integrityLoad(t)
 
 	cases := []struct {
 		query, target string
 		category      names.Category
 	}{
-		{testkit.NameEvalPRDSoundAlikeQuery, testkit.NameEvalPRDSoundAlikeTargetName, names.SoundAlike},
-		{testkit.NameEvalPRDNicknameQuery, testkit.NameEvalPRDNicknameTargetName, names.Nickname},
-		{testkit.NameEvalPRDShortFormQuery, testkit.NameEvalPRDShortFormTargetName, names.Nickname},
+		{testkit.NameEvalExampleSoundAlikeQuery, testkit.NameEvalExampleSoundAlikeTargetName, names.SoundAlike},
+		{testkit.NameEvalExampleNicknameQuery, testkit.NameEvalExampleNicknameTargetName, names.Nickname},
+		{testkit.NameEvalExampleShortFormQuery, testkit.NameEvalExampleShortFormTargetName, names.Nickname},
 	}
 
 	var marked []string
 	for _, q := range set.Queries {
-		if set.IsPRDExample(q) {
+		if set.IsProjectExample(q) {
 			marked = append(marked, q.Text)
 		}
 	}
@@ -190,14 +190,14 @@ func TestIntegrityPRDExamples(t *testing.T) {
 	slices.Sort(marked)
 	slices.Sort(want)
 	if !slices.Equal(marked, want) {
-		t.Errorf("queries marked as PRD examples = %q, want exactly %q", marked, want)
+		t.Errorf("queries marked as project examples = %q, want exactly %q", marked, want)
 	}
 
 	for _, c := range cases {
 		t.Run(c.query, func(t *testing.T) {
 			q := integrityQueryByText(t, set, c.query)
-			if !set.IsPRDExample(q) {
-				t.Errorf("query %s (%q): not marked as a PRD example (source %q)", q.ID, q.Text, q.Source)
+			if !set.IsProjectExample(q) {
+				t.Errorf("query %s (%q): not marked as a project example (source %q)", q.ID, q.Text, q.Source)
 			}
 			if q.Category != c.category {
 				t.Errorf("query %s (%q): category %q, want %q", q.ID, q.Text, q.Category, c.category)

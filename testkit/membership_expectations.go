@@ -1,6 +1,6 @@
 package testkit
 
-// Membership expectations (SR-8.7, SR-12.2, SR-18.3): the current
+// Membership expectations: the current
 // memberships a prepared JSONL deployment holds, and what each
 // membership read must return to a caller, computed from fixture
 // constants alone, never read from recall. A test compares recall's
@@ -43,7 +43,7 @@ package testkit
 // are MembershipMalformedConversationRef and CallerMalformedPosterID.
 // MembershipBotOneNonMemberConversation is a conversation bot one is not
 // in. Every value is built from existing placeholder constants, so this
-// file adds no literal to the SR-10.1 deny-set.
+// file adds no literal to the deny-set.
 
 import (
 	"maps"

@@ -1,6 +1,6 @@
 package main
 
-// b.rgh CLI table-trailer tests. The human table renderer (renderTable in
+// CLI table-trailer tests. The human table renderer (renderTable in
 // render.go) must print a TRUTHFUL terminal marker: when a chain stopped
 // because the delivery budget (max_total) was exhausted while matching
 // items remain, it prints the "delivery budget ... more matching results
@@ -64,7 +64,7 @@ func loadBulkCLIBT(t *testing.T) *testkit.Handle {
 // TestQueryBudgetTrailer_ExhaustionPrintsTruthfulLine pins that a browse
 // query whose matching population (110 bulk items) exceeds --max-total
 // prints the truthful budget-reached trailer and NOT the "(no more
-// results)" completion marker. This is the CLI half of the b.rgh
+// results)" completion marker. This is the CLI half of the
 // truthful-truncation fix: pre-fix the table printed "--- (no more
 // results)" here, actively asserting completion that was false.
 func TestQueryBudgetTrailer_ExhaustionPrintsTruthfulLine(t *testing.T) {

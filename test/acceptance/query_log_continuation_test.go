@@ -1,22 +1,21 @@
 package acceptance
 
-// Cross-surface continuation attribution in query_log (SR-3.3 acceptance,
-// E10 Task t2.vfd.ii.yy subtask t3.vfd.ii.yy.8b). Proves the PERSISTENCE
+// Cross-surface continuation attribution in query_log (acceptance). Proves the PERSISTENCE
 // side of a cursor chain paged across two DIFFERENT surfaces: every page of
 // the chain attributes to ONE originating query_log row keyed by the
 // original request_id — a continuation APPENDS to that single row (absolute
 // cumulative counters), it never mints a second row, never re-stamps the
 // surface, and never re-times latency.
 //
-// # Placement ruling (why a sibling file, not an extension)
+// # Scope relative to cursor-response tests
 //
 // cross_surface_cursor_test.go proves RESPONSE-level binding neutrality (the
 // resume token issued by one surface is accepted by any other and the
 // resumed page equals the surface-native next page byte-for-byte). This test
 // proves the ORTHOGONAL persistence-side invariant — one query_log row per
 // chain, cumulative counters, immutable latency/surface — by reading the
-// query_log table back through the testkit reader. Per the PM RULING on this
-// subtask these are separate concerns with separate scope docstrings, so this
+// query_log table back through the testkit reader. These are separate
+// concerns with separate scope docstrings, so this
 // lands as a SIBLING file rather than extending cross_surface_cursor_test.go.
 // The two share only the harness PATTERN (browse over
 // testkit.ChannelSecTriageRing at k=4 → exactly two pages over seven items);
@@ -74,7 +73,7 @@ func TestQueryLogContinuation_CrossSurfaceAttribution(t *testing.T) {
 		t.Fatalf("MCP page 1: %v", err)
 	}
 	if mcpP1.RequestID == nil || !testkit.WellFormedRequestID(*mcpP1.RequestID) {
-		t.Fatalf("MCP page 1 request_id absent or malformed; SR-2.1 mints one per fresh query")
+		t.Fatalf("MCP page 1 request_id absent or malformed; the contract mints one per fresh query")
 	}
 	if !mcpP1.HasMore {
 		t.Fatalf("MCP page 1 has_more=false; scope must span >1 page at k=%d "+
@@ -92,7 +91,7 @@ func TestQueryLogContinuation_CrossSurfaceAttribution(t *testing.T) {
 		t.Fatalf("read query_log after page 1: %v", err)
 	}
 	if !found {
-		t.Fatalf("no query_log row for chain %q after page 1; a fresh query inserts one (SR-1.1)", chainID)
+		t.Fatalf("no query_log row for chain %q after page 1; a fresh query inserts one", chainID)
 	}
 	if snap.Surface != core.SurfaceMCP {
 		t.Errorf("page-1 row surface = %q, want originating surface %q (core.SurfaceMCP)",
@@ -106,7 +105,7 @@ func TestQueryLogContinuation_CrossSurfaceAttribution(t *testing.T) {
 		t.Errorf("page-1 row has_more = %v, want true (chain has a second page)", snap.HasMore)
 	}
 	if !snap.LatencyMS.Valid {
-		t.Fatalf("page-1 row latency_ms is NULL; a fresh query captures latency (SR-3.3)")
+		t.Fatalf("page-1 row latency_ms is NULL; a fresh query captures latency")
 	}
 
 	// --- Page 2 over the CLI (the OTHER surface). ---
@@ -118,12 +117,12 @@ func TestQueryLogContinuation_CrossSurfaceAttribution(t *testing.T) {
 	if cliP2.HasMore {
 		t.Errorf("CLI page 2 has_more=true; want false on the terminal page")
 	}
-	// The continuation must ECHO the chain id, never mint (SR-7.4).
+	// The continuation must ECHO the chain id, never mint.
 	if cliP2.RequestID == nil {
-		t.Fatalf("CLI page 2 request_id absent; a continuation echoes the chain id (SR-7.4)")
+		t.Fatalf("CLI page 2 request_id absent; a continuation echoes the chain id")
 	}
 	if *cliP2.RequestID != chainID {
-		t.Errorf("CLI page 2 request_id=%q does not echo page-1 chain id %q; a continuation must NOT mint (SR-2.1/SR-7.4)",
+		t.Errorf("CLI page 2 request_id=%q does not echo page-1 chain id %q; a continuation must NOT mint",
 			*cliP2.RequestID, chainID)
 	}
 	page2Count := len(cliP2.Results)

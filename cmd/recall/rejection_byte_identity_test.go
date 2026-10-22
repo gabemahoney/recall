@@ -1,6 +1,6 @@
 package main
 
-// Byte-identity pins across the SR-3.1 heuristic replacement (Epic t1.d9w.4i).
+// Byte-identity pins across the heuristic replacement.
 //
 // This file guards the transition that replaces the isUsageError prose
 // heuristic with the typed rejectionError stamp: the mechanism must change
@@ -21,7 +21,7 @@ package main
 // case), the deterministic prefix/suffix bytes around the substituted path are
 // pinned rather than the whole string.
 //
-// Two unknown-name shapes (SR-13.3) pin that cutting the recorded row after
+// Two unknown-name shapes pin that cutting the recorded row after
 // the name changes no printed byte: an unknown root command followed by
 // argument tokens prints exactly what a lone unknown name prints, and an
 // unknown subcommand plus a flag error under a non-runnable group prints
@@ -39,11 +39,11 @@ import (
 // appended to stderr after the "recall: <err>" line ONLY for unknown-command
 // rejections (usageAugmentPrefix). Pinned verbatim so a change to the command
 // tree, flag set, or usage template is caught as a byte-identity regression.
-// The global --principal / --principal-env flags (SR-11.1), the
-// `conversation` command group (SR-8.1, whose name widens the command
-// column), the `topic` group (SR-14.1) and annotate's admin-only note (b.hat) are the extended --help
-// SR-17 allows. The `ingest` group (`ingest slack forget`) was removed
-// with the legacy Slack tail (b.u26).
+// The global --principal / --principal-env flags, the
+// `conversation` command group (whose name widens the command
+// column), the `topic` group and annotate's admin-only note are the extended --help
+// contract permits. The `ingest` group (`ingest slack forget`) was removed
+// with the legacy Slack tail.
 const rootUsageBlock = "Usage:\n" +
 	"  recall [command]\n" +
 	"\n" +
@@ -113,7 +113,7 @@ func TestRejectionByteIdentity_ParseAndValidation(t *testing.T) {
 		},
 		{
 			// Unknown command followed by positionals, a flag, `--` and more
-			// tokens: the row records the name only (SR-13.3), yet stderr is
+			// tokens: the row records the name only, yet stderr is
 			// byte-identical to the lone name's above.
 			name:       "unknown_command_with_trailing_tokens_prints_as_lone_name",
 			args:       []string{"this-command-does-not-exist", "stray-one", "--stray-flag", "--", "stray-two"},

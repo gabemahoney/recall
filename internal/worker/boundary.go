@@ -1,6 +1,6 @@
 package worker
 
-// Tier-2 boundary resolver (E8; SR-3.1 tier-2, SR-3.2 background-only).
+// Tier-2 boundary resolver (background-only).
 // The tier-1 heuristics in chunk.go partition a source+scope batch
 // into confident spans plus a slice of UnresolvedBoundary values —
 // pairs the heuristics deliberately refused to rule on. This file
@@ -29,12 +29,12 @@ package worker
 //     caller (ChunkWorker.processRow) halves the batch on a rejection
 //     and otherwise routes the containing pending_chunk row to
 //     retry, the queue-level retry surface. A parse-loop here would
-//     double-count backoff and defeat SR-9's promise that tier-2
+//     double-count backoff and defeat the promise that tier-2
 //     latency cannot back-pressure the tier-1 drain.
 //   - Deterministic prompt assembly. All heuristic-ish choices
 //     (window size around a boundary, max output tokens, temperature)
 //     are internal constants. No operator knobs, no config surface —
-//     the PM lock on chunker thresholds (t3.o7w.23.ca.93) applies to
+//     the fixed-constant rule for chunker thresholds applies to
 //     tier-2 decision knobs too.
 //   - Length invariant. len(verdicts) MUST equal len(boundaries).
 //     A short/long response is a MalformedResponseError at the llm
@@ -185,7 +185,7 @@ const boundaryItemTextMax = 400
 //   - boundaryBatchMax caps the count, which bounds the response, at four:
 //     ordinary chat still fits four boundaries a call, the byte cap
 //     allowing rendered items of ~225 bytes on average, a message of
-//     ~190 bytes with its timestamp and author. The b.pg9 drain run's
+//     ~190 bytes with its timestamp and author. A measured drain run’s
 //     generated messages render ~315 bytes a boundary, ~180 tokens with
 //     the labels: four take ~1,260 bytes, ~730 prompt tokens and, with
 //     the answer, ~25 s.

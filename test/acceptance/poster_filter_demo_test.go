@@ -1,7 +1,7 @@
 package acceptance
 
-// The Epic 17 sprint-demo flow as one ordered acceptance test (Epic 17
-// AC 1 to AC 3): on a scratch connector deployment loaded with the
+// The poster-filter demo flow as one ordered acceptance test: on a scratch
+// connector deployment loaded with the
 // testkit poster-filter fixture (a bot renamed A->B->A that posts in two
 // conversations), a declared bot caller that is a member of only one of
 // those conversations runs `recall query --poster` through the real CLI.
@@ -12,12 +12,12 @@ package acceptance
 // One named subtest per demo step; step 2 reads the hits step 1
 // returned, so the test stops at the first failed step:
 //
-//  1. --poster with the bot's old (non-current) name returns every
+// 1. --poster with the bot's old (non-current) name returns every
 //     message of that bot the caller can see and none it cannot, plus
 //     matched_posters;
-//  2. those hits carry posters, showing the name recorded at ingest and
+// 2. those hits carry posters, showing the name recorded at ingest and
 //     the current name;
-//  3. --poster with a name no poster ever had returns an empty page with
+// 3. --poster with a name no poster ever had returns an empty page with
 //     an empty matched_posters, exit 0 and no error.
 //
 // This is the narrative path only. The exhaustive variants live
@@ -26,8 +26,8 @@ package acceptance
 // every mode (internal/core poster_filter_test.go), posters on hits in
 // every mode and envelope kind (internal/core), and the JSON shapes
 // (cmd/recall query_json_shape_test.go). The deployment is
-// startPosterFilterDeployment's (Epic 10 connector serve env, Epic 13
-// enforced visibility, Epic 12 caller declaration through the runners).
+// startPosterFilterDeployment's (connector serve env,
+// enforced visibility, caller declaration through the runners).
 
 import (
 	"bytes"
@@ -43,7 +43,7 @@ import (
 	"github.com/gabemahoney/recall/testkit"
 )
 
-// TestPosterFilterDemo runs the Epic 17 sprint-demo flow, steps 1 to 3.
+// TestPosterFilterDemo runs the poster-filter demo flow, steps 1 to 3.
 func TestPosterFilterDemo(t *testing.T) {
 	t.Parallel()
 	d := startPosterFilterDeployment(t)

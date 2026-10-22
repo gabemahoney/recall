@@ -1,6 +1,6 @@
 package core
 
-// The caller classification (SR-11.2, SR-11.3, SR-13.1, SR-14.2).
+// The caller classification.
 //
 // One classification says who a call answers: its audience. The caller
 // gate for message reads and annotate (access.go) and caller-scoped
@@ -9,9 +9,9 @@ package core
 //
 //   - open: open mode. The declaration is ignored;
 //   - admin: the declaration matches the admin secret (adminSecretMatches);
-//   - accepted: an accepted caller (resolveCaller, SR-11.2), with its
+//   - accepted: an accepted caller (resolveCaller), with its
 //     poster ID and current name from its stored poster record and its
-//     restricted visible set (callerVisibleSet, SR-12.2);
+//     restricted visible set (callerVisibleSet);
 //   - disabled: a non-admin call in disabled mode. Everyone sees
 //     everything; status also carries the identity result enforced mode
 //     would give (missing, not recognized or accepted);
@@ -36,7 +36,7 @@ package core
 //
 // # What an audience withholds
 //
-// Upgrade done and total counts reach only admin and open mode (SR-14.2).
+// Upgrade done and total counts reach only admin and open mode.
 // An accepted or disabled-mode audience gets the bare "upgrade in
 // progress" reason in a query refusal and in annotate's ingest refusal
 // (withholdsUpgradeCounts; annotate's admin-only check refuses such a
@@ -113,7 +113,7 @@ type CallerAudience struct {
 }
 
 // withholdsUpgradeCounts reports whether the audience may not see the
-// upgrade done and total counts (SR-14.2): every audience in a connector
+// upgrade done and total counts: every audience in a connector
 // deployment or under a config error but admin. Only accepted and
 // disabled-mode audiences ever reach a refusal or reason text that could
 // carry them; the zero audience (no gate) keeps today's text.
@@ -232,9 +232,9 @@ func (d Deployment) classifySteps(caller CallerDeclaration, p classifyPurpose) (
 // resolveAudience is steps 5 and 6 for a declaration classifySteps sent
 // on, within a.kind: the one place a non-admin declaration is judged, and
 // the seam where later work authenticates the claim before it is
-// resolved. Step 5 resolves the declaration (resolveCaller, SR-11.2): one
+// resolved. Step 5 resolves the declaration (resolveCaller): one
 // refusal value for every way it is not recognized. Step 6 builds an
-// accepted caller's restricted decision (callerVisibleSet, SR-12.2), with
+// accepted caller's restricted decision (callerVisibleSet), with
 // freshness measured on d's clock. Within disabled mode only the identity
 // result is recorded: the decision stays open. A non-nil error is a
 // failure to read the records, never a refusal.
@@ -277,8 +277,8 @@ func (d Deployment) callerAudience(ctx context.Context, recs callerRecords, call
 	return d.resolveAudience(ctx, recs, caller, a)
 }
 
-// StatusAudience is who one status call answers and what it may show
-// (SR-14.2): the deployment, the caller's classification and the
+// StatusAudience is who one status call answers and what it may show: the
+// deployment, the caller's classification and the
 // conversation rows that caller may see and its Topic block, read when the
 // audience was built.
 // Build it with Deployment.StatusAudience; the zero value has no
@@ -295,8 +295,7 @@ type StatusAudience struct {
 
 // StatusAudience classifies caller for a status call in deployment d over
 // the open store s (nil: an empty database), and reads the conversation
-// rows it may see from s. It never fails, because status never refuses
-// (SR-14.1):
+// rows it may see from s. It never fails, because status never refuses:
 //
 //   - open mode: the open audience, no rows read;
 //   - admin (checked first, under a config error too): every included

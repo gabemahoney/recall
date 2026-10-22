@@ -1,8 +1,7 @@
 package core_test
 
 // Scope: core's Topic search (core.TopicSearch and TopicSearchStateDir,
-// lexical mode; SR-4.4, SR-5.9, SR-6.1, SR-6.5, SR-7.1 to SR-7.3, SR-9.1 to
-// SR-9.5), over the testkit's search world (testkit.TopicSearchSeeds) seeded
+// lexical mode), over the testkit's search world (testkit.TopicSearchSeeds) seeded
 // through core add. Both core forms run each case.
 //
 //   - ..._MatchingCases: the hand-worked cases: every word must match the
@@ -14,7 +13,7 @@ package core_test
 //   - ..._ScoresEqualMessageLexicalSearch: with no query word in the keys, the
 //     scores equal Store.LexicalSearch's on a clean message corpus.
 //   - ..._ScoreIsAdditiveOverTheKeyDocument and ..._HigherScoreIsBetter.
-//   - ..._OrderIsScoreThenFoldedKeyThenPosition: SR-6.5's order, which
+//   - ..._OrderIsScoreThenFoldedKeyThenPosition: the documented order, which
 //     neither creation order nor written-key order nor recency decides.
 //   - ..._FoundAndResultShape: `found` only within a Topic, `display_key`
 //     only across Topics, any casing of the key, a missing Topic.

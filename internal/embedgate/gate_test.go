@@ -1,6 +1,6 @@
 package embedgate_test
 
-// Unit tests of the embedder gate (SR-10.5, SR-17.5, Resolution 20):
+// Unit tests of the embedder gate:
 // admission rules 1 to 5, message turns, producer stretches, one side
 // alone, transparency with no Topic-side work, the two kinds of wait, a
 // seeded mixed schedule run through every testkit gate check,
@@ -11,7 +11,7 @@ package embedgate_test
 // testkit.SubmitBacklog). The message producers are package-local
 // stand-ins that open a stretch, submit a batch and hold it in flight.
 // The wiring of serve's real producers through the gate, and the seam
-// in a served process, are tested with the producers (T2), not here.
+// in a served process, are tested with the producers, not here.
 //
 // The file is an external test package because testkit imports the
 // gate: an in-package test importing testkit would be an import cycle.

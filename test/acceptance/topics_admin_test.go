@@ -1,25 +1,24 @@
 package acceptance
 
-// Admin Topic writes and reads over the real binaries (Topics SRD SR-1.4
-// part, AD-2 add, AD-5; Epic 6b; SR-1.5, SR-9.4, AD-1, AD-3, AD-4, AD-6 for
-// the reads): `recall topic add`, `get`, `list` and `owners` as one-shot CLI
+// Admin Topic writes and reads over the real binaries: `recall topic add`,
+// `get`, `list` and `owners` as one-shot CLI
 // children and the recall_topic_ tools over a real `recall serve`, the admin
 // secret generated at run time and declared only through testkit.CallerEnv
-// (MatrixDeployment.Admin). Later Epics add the admin rows of alias and merge
+// (MatrixDeployment.Admin). Later changes add the admin rows of alias and merge
 // here.
 //
-//   - TestTopicAdmin_AddActsOnTheTargetOnly (AD-2): an admin add with `owner`
+//   - TestTopicAdmin_AddActsOnTheTargetOnly: an admin add with `owner`
 //     naming bot A creates and appends in bot A's Topics alone (bot B's, which
 //     hold the same key, are unchanged), counts against bot A's usage as
 //     bot A reads it, is refused at bot A's lowered Topic cap while bot B can
 //     still add, and gives exactly the result bot A's own identical call gives
 //     on a twin deployment, a refusal included.
-//   - TestTopicAdmin_AddToUnknownTarget (AD-5, SR-1.4): an admin add naming a
+//   - TestTopicAdmin_AddToUnknownTarget: an admin add naming a
 //     well-formed owner nothing has written under creates the Topic under that
 //     identity; admin's usage read with the same `owner` shows it, a second
 //     add finds it, and bot A's figures are unchanged.
 //
-//   - TestTopicAdmin_Reads (AD-1, AD-3, AD-4, AD-5, AD-6): over a seeded
+//   - TestTopicAdmin_Reads: over a seeded
 //     deployment, admin's get and list with `owner` give exactly the result
 //     the target's own identical call gives (its items, flags and cursor presence) and none
 //     of another bot's; owners lists exactly the owners holding a Topic,
@@ -31,21 +30,21 @@ package acceptance
 //     read of a target echoes its text. The reads change nothing, so one
 //     deployment serves every row, each on both surfaces.
 //
-// The remove and delete rows (Epic 6c; AD-2, AD-5, AD-6, AD-7):
+// The remove and delete rows:
 //
-//   - TestTopicAdmin_RemoveDeleteActOnTheTargetOnly (AD-2): an admin remove or
+//   - TestTopicAdmin_RemoveDeleteActOnTheTargetOnly: an admin remove or
 //     delete with `owner` naming bot A works on bot A's Topics alone (bot B
 //     holds the same key and is unchanged) and gives, step for step, exactly
 //     the result or error bot A's own identical call gives on a twin
 //     deployment.
-//   - TestTopicAdmin_DeleteReclaimsAMistypedTarget (AD-5): an admin add to a
+//   - TestTopicAdmin_DeleteReclaimsAMistypedTarget: an admin add to a
 //     well-formed mistyped owner creates a Topic under it, admin deletes it,
 //     and `owners` lists the target while it holds one and not after.
-//   - TestTopicAdmin_RetiredBotKeepsItsTopics (AD-7): a bot reported gone is
+//   - TestTopicAdmin_RetiredBotKeepsItsTopics: a bot reported gone is
 //     refused, keeps its Topics and its usage; admin lists, gets and deletes
 //     them one at a time, each delete freeing the usage at once, and `owners`
 //     drops the bot after the last.
-//   - TestTopicAdmin_NoCallEchoesItsTarget (AD-6): no remove or delete naming
+//   - TestTopicAdmin_NoCallEchoesItsTarget: no remove or delete naming
 //     a target leaves its text in an output, an error, a query_log row or an
 //     invocation_log row.
 //
@@ -630,7 +629,7 @@ func TestTopicAdmin_NoCallEchoesItsTarget(t *testing.T) {
 	}
 }
 
-// Search rows (AD-1, AD-4, AD-6; Epic 3 E3). Admin's search is wanted with an
+// Search rows. Admin's search is wanted with an
 // owner on its first page and continues from its cursor alone, like get and
 // list.
 //
@@ -640,7 +639,7 @@ func TestTopicAdmin_NoCallEchoesItsTarget(t *testing.T) {
 //     fresh search naming no owner or a malformed one is refused; a chain
 //     continues from its cursor alone, page for page what the bot's own chain
 //     gives, and is refused with `owner` beside the cursor.
-//   - TestTopicAdmin_SearchNoCallEchoesItsTarget (AD-6): no search naming a
+//   - TestTopicAdmin_SearchNoCallEchoesItsTarget: no search naming a
 //     target, read or refusal, leaves its text in an output, an error, a
 //     query_log row or an invocation_log row.
 
@@ -837,17 +836,17 @@ func TestTopicAdmin_SearchNoCallEchoesItsTarget(t *testing.T) {
 	}
 }
 
-// Alias rows (Epic 10, Task t2.f43.fz.mb; AD-2, AD-4, AD-6).
+// Alias rows.
 //
-//   - TestTopicAdmin_AliasesActOnTheTargetOnly (AD-2): an admin alias add or
+//   - TestTopicAdmin_AliasesActOnTheTargetOnly: an admin alias add or
 //     alias remove with `owner` naming bot A changes bot A's Topic alone (bot
 //     B holds the same key and is unchanged), counts against bot A's storage
 //     cap and its key-size cap, and gives, step for step, exactly the result
 //     or error bot A's own identical call gives on a twin deployment.
-//   - TestTopicAdmin_AliasesNeedAnOwner (AD-4): an admin alias add or remove
+//   - TestTopicAdmin_AliasesNeedAnOwner: an admin alias add or remove
 //     naming no owner or a malformed one is refused with the owner text, after
 //     the key's and the aliases' own tier-5 texts, and changes nothing.
-//   - TestTopicAdmin_AliasCallsNeverEchoTheirTarget (AD-6): no alias add or
+//   - TestTopicAdmin_AliasCallsNeverEchoTheirTarget: no alias add or
 //     alias remove naming a target leaves its text in an output, an error, a
 //     query_log row or an invocation_log row.
 

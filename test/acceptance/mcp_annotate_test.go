@@ -1,19 +1,19 @@
 package acceptance
 
 // mcp_annotate_test.go — recall_annotate behavior over the MCP
-// Streamable HTTP transport (E10 Task 2 subtask y1 / team task #4).
+// Streamable HTTP transport.
 // Uses the shared MCP client helpers in mcp_helpers_test.go (owned by
 // tw-query) to dial a real `recall serve` subprocess. Corpus items
 // reach the test via the testkit Item* constants; no external-ID or
 // corpus-body literals appear here.
 //
-// Scenarios pinned by the ticket (t3.o7w.w7.kw.y1):
+// Scenarios covered:
 //
 //   (a) Positive: a recall_annotate call attaches a tag AND a
 //       key/value entry to a corpus item referenced by
 //       source + external_id. A subsequent recall_query on the SAME
 //       session filtering on that annotation — first with the
-//       bare-key predicate (SR-1.6 marker form) and then with the
+//       bare-key predicate (marker form) and then with the
 //       {key, value} predicate — returns the annotated item.
 //       A second sub-test proves the item_id reference form works by
 //       reusing the internal ID returned from the first annotate.
@@ -23,7 +23,7 @@ package acceptance
 //       IsError=true with a non-empty error message — no panic, no
 //       transport-level error. After every failing call the server
 //       keeps serving; a follow-up valid call on the same session
-//       succeeds to prove liveness (SR-7.2's "the transport keeps
+//       succeeds to prove liveness (the contract’s "the transport keeps
 //       accepting; a session error is not a lifecycle failure").
 
 import (
@@ -85,7 +85,7 @@ func decodeAnnotate(t *testing.T, res *sdk.CallToolResult) core.AnnotateResult {
 // valid annotate attaches a tag + a key/value entry to a corpus item
 // referenced by source + external_id; a subsequent recall_query on
 // the SAME session finds the item through both the bare-key predicate
-// (SR-1.6 marker form) and the {key, value} pair predicate.
+// (marker form) and the {key, value} pair predicate.
 func TestMCPAnnotate_TagAndEntryFilterableViaQuery(t *testing.T) {
 	t.Parallel()
 	mt := startMCPServe(t)
@@ -121,7 +121,7 @@ func TestMCPAnnotate_TagAndEntryFilterableViaQuery(t *testing.T) {
 	}
 
 	// Bare-key predicate: filters:[{key:<tag>}] with no value is the
-	// SR-1.6 marker form (any-value key-exists). The tag we just wrote
+	// marker form (any-value key-exists). The tag we just wrote
 	// is unique to this test so exactly one envelope should come back.
 	pageBare := decodePage(t, callRecallQuery(t, mt, map[string]any{
 		"filters": []map[string]any{{"key": tag}},
@@ -157,7 +157,7 @@ func TestMCPAnnotate_ItemIDReferenceForm(t *testing.T) {
 
 	first := decodeAnnotate(t, callAnnotate(t, mt, map[string]any{
 		"source":      testkit.SourceSlackfake,
-		"external_id": testkit.ItemLaunchPRDSigned,
+		"external_id": testkit.ItemLaunchRequirementsSigned,
 		"tags":        []string{anchorTag},
 	}))
 	if first.ItemID <= 0 {
@@ -262,7 +262,7 @@ func TestMCPAnnotate_InvalidArgumentsSurfaceAsToolErrors(t *testing.T) {
 // page's envelopes. Kept a plain helper — the pages this test drives
 // carry O(1) results and the extra indirection of a set would obscure
 // the intent.
-// pageContainsItem walks each envelope's Constituents (SR-5.5: the
+// pageContainsItem walks each envelope's Constituents (the
 // envelope's item identity lives on its constituent list, singletons
 // carry exactly one) and returns true if any constituent matches id.
 func pageContainsItem(p *core.Page, id int64) bool {

@@ -1,8 +1,6 @@
 package testkit
 
-// Self-test for CheckStatusEquivalence's deployment fields (SR-14.2,
-// SR-3.4), admin-secret block (SR-15.1) and connector health block
-// (SR-14.3), and the served-modes element (SR-14.4): the diff walker
+// Self-test for CheckStatusEquivalence's deployment fields, admin-secret block and connector health block, and the served-modes element: the diff walker
 // names `query_modes_served`, `mode`, each `config_problem` field,
 // `admin_secret.state` and each connector entry's field by its JSON
 // path (the Slack health fields, each request count, by method, and the

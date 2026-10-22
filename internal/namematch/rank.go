@@ -25,7 +25,7 @@ var ErrEmptyQuery = errors.New("name query is empty after normalization")
 type Name struct {
 	// Display is the stored display (compare) form; candidates report it.
 	Display string
-	// LookupForm is the stored SR-8.6 lookup form of Display
+	// LookupForm is the stored lookup form of Display
 	// (namenorm.Lookup), matched against the query. A name with an empty
 	// lookup form never matches.
 	LookupForm string

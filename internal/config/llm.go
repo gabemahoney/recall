@@ -8,14 +8,14 @@ import (
 
 // LLMEndpointEnvVar is the environment variable consulted after the
 // flag when resolving the llama-server sidecar base URL. One
-// documented connection knob for the LLM tier (SR-3.2): the operator
+// documented connection knob for the LLM tier: the operator
 // points the recall service at their local llama-server; nothing
 // in-repo defaults to a remote host because the sidecar is on-box
 // by design.
 //
 // This is the SINGLE knob for LLM connectivity. The tier's decision
 // heuristics (temperature choice, boundary-window sizing, token
-// budgets) are locked to internal constants per PM directive — they
+// budgets) are locked to internal constants by design — they
 // are not operator-facing configuration.
 const LLMEndpointEnvVar = "RECALL_LLM_ENDPOINT"
 

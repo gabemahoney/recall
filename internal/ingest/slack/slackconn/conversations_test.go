@@ -1,6 +1,6 @@
 package slackconn_test
 
-// Scope: the included conversations (SR-5.3, channels), in-process
+// Scope: the included conversations (channels), in-process
 // through the testkit Slack harness against the fake Slack Web API:
 //
 //   - the recorded conversations are exactly the allowlisted channels,

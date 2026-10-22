@@ -1,7 +1,7 @@
 package mcp
 
 // Scope: recall_topic_alias_add's and recall_topic_alias_remove's bindings in
-// topics.go (SR-5.1, SR-14.1, SR-14.3, SR-14.4, SR-14.6, SR-7.3, SR-7.4), through
+// topics.go, through
 // the real in-process server and, for the bytes and the caller header, a
 // loopback Streamable HTTP server. The shared Topic helpers (callToolRawArgs,
 // uEsc, startTopicHTTP) are topics_schema_test.go's; the remove and delete

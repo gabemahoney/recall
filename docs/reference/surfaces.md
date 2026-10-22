@@ -2,7 +2,7 @@
 
 Complete caller-facing reference for the two `recall` surfaces: the CLI and the
 MCP tools (served over two transports — the stdio bridge and Streamable HTTP).
-Both surfaces share one implementation (SR-7.1): every operation — query,
+Both surfaces share one implementation: every operation — query,
 annotate, status, the poster reads, the membership reads and the Topic operations — executes
 through one core package; the bindings only parse arguments and render
 results.
@@ -11,14 +11,6 @@ recall is designed to be used by LLM agents, via a skill: agents call the MCP
 tools directly, or invoke the CLI from a skill's shell commands. The REST
 endpoints that once existed have been removed; the two surfaces above are the
 only ones real clients use.
-
-> **Amendment note.** The original three-surface requirement set (SR-7.x) —
-> defined by historical SRD t1.iib.mv and plan b.o7w — is amended to two
-> surfaces by idea b.256, which removed the REST surface. b.256 cites the
-> b.ext/b.8ym Unix-socket retirement as the same "keep only the surfaces real
-> clients use" precedent, and points to SRD t1.256.jq as the forward-looking
-> normative statement of the two-surface contract. SRD t1.iib.mv and plan
-> b.o7w remain byte-untouched historical records; t1.256.jq governs.
 
 Pagination and cursor semantics are described once in the
 [Shared pagination contract](#shared-pagination-contract) section and cross-
@@ -541,7 +533,7 @@ All filter flags are conjunctive (AND). All are mutually exclusive with
 | `--poster <id-or-name>` | Restrict to messages by every poster the value matches: a poster ID, or any name a poster has had, matched exactly. See [Poster filter](#poster-filter). |
 | `--filter <key>[=<value>]` | Metadata-or-annotation predicate. **Repeatable.** |
 
-`--filter` grammar (SR-5.2):
+`--filter` grammar:
 
 - `--filter urgent` — bare key: matches any item where the key `urgent` is
   present in either ingest-time metadata or annotations, with any value.
@@ -681,7 +673,7 @@ supplied, under the key `Poster`; the resolved poster set is not recorded
 
 A chunk envelope groups adjacent messages, which can differ in author,
 timestamp, metadata and annotations. Filters are checked against each message
-on its own, never against the chunk as a whole (SR-5.2 admission rule):
+on its own, never against the chunk as a whole:
 
 - A chunk is returned only if at least one of its messages passes **every**
   active filter on its own: `--source`, `--scope`, `--after`, `--before`,
@@ -734,7 +726,7 @@ cursor at page 1).
 Validation errors: zero, negative, `NaN`, `+Inf`, and `-Inf` are all rejected
 with a named error. Non-numeric input is caught by the flag parser.
 
-Silent no-ops (SR-5.3): `--half-life-days` is silently ignored when `--after`
+Silent no-ops: `--half-life-days` is silently ignored when `--after`
 or `--before` is supplied, or when the query has no text payload.
 
 Per-source suggested half-lives may be documented elsewhere as advisory-only;
@@ -1070,7 +1062,7 @@ Annotations are additive and idempotent. Re-attaching an identical tag or
 supported: attaching the same key with a different value accumulates a second
 row.
 
-No remove operation exists on any surface (SR-1.6).
+No remove operation exists on any surface.
 
 Tags become filterable immediately via `--filter <tagname>` (bare-key
 predicate). No GPU work is involved; the index update is synchronous.
@@ -1090,7 +1082,7 @@ recall status [--json] [--state-dir <path>]
               [--principal <id> | --principal-env <VAR>]
 ```
 
-Report SR-8 availability of the query and ingest paths. Exits 0 whatever
+Report availability of the query and ingest paths. Exits 0 whatever
 the paths' states; a down path is data, not an error. Status never refuses: it
 keeps working in a [connector deployment](#connector-deployments) and under a
 config problem, and reports both
@@ -4757,8 +4749,9 @@ at the defaults. Status shows both settings per instance
 
 D (`thread_reread_window`) is the per-cycle thread re-read window: each cycle
 picks up new replies in threads whose parent lies inside the newest D. D is
-never longer than the horizon and equals it by default. Under the Q32
-fallback, D is shorter than the horizon, and a reply to a thread older than D
+never longer than the horizon and equals it by default. Under the
+[older band fallback](../architecture/ingester.md#older-band-fallback), D
+is shorter than the horizon, and a reply to a thread older than D
 is findable within the rescan period plus one cycle, about 17 minutes at the
 defaults: the part of the horizon older than D is re-read once per
 `rescan_period`, so every thread inside the horizon is still followed. Status
@@ -6263,8 +6256,8 @@ prints a truthful trailer line —
 `--- (no more results)`.
 
 `more_beyond_budget` carries only the boolean signal, not a magnitude, on
-every paginated operation. The exact remaining/total count on ranked query modes (`semantic`/`lexical`/`hybrid`) is deferred
-(idea bee b.wxp); today no such count is emitted. On browse the population
+every paginated operation. Ranked query modes (`semantic`/`lexical`/`hybrid`)
+emit no exact remaining or total count. On browse the population
 magnitude is available separately via [`total_matching`](#browse-total_matching).
 
 ### Browse total_matching

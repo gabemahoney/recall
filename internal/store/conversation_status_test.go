@@ -1,8 +1,7 @@
 package store_test
 
 // Scope: the per-conversation status row reader
-// (Store.ConversationStatusRows, conversation_status.go; SR-14.2,
-// SR-14.3, SR-12.4 item 10, SR-18.5) over the JSONL main fixture with
+// (Store.ConversationStatusRows, conversation_status.go) over the JSONL main fixture with
 // every admin-only population, loaded and drained in process, plus one
 // included conversation that has not synced yet. Admin-only items share
 // channel one's scope under other sources, and the never-snapshotted

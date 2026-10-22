@@ -13,13 +13,12 @@
 //
 // -force-max-total N pins the recall --max-total delivery budget onto EVERY
 // invocation in the run, overriding the eval-planner's per-query choice. It
-// exists so an operator can run the graded depth sweep the b.wxp evidence gate
-// requires (PRD t1.wxp.7o); without it the planner, not the operator, sets
+// lets an operator run a graded depth sweep; without it the planner sets
 // --max-total, so no depth sweep is possible. The override forces the delivery
-// budget MECHANICALLY — it is NOT a "depth" knob (pre-b.wxp, retrieval depth is
+// budget MECHANICALLY — it is NOT a "depth" knob (retrieval depth is
 // maxTotal+1 envelopes [saturating at math.MaxInt; see core.QueryPage and
 // core.foldItemHits], so forcing the budget is currently the only way to reach
-// a depth; post-b.wxp a depth override would get its own flag). If the planner
+// a depth; a separate depth override would need its own flag). If the planner
 // also set
 // a DIFFERENT --max-total on any query, the whole run aborts with an error
 // naming the conflicts (no silent override). When active, the grader consumes
@@ -47,7 +46,7 @@ import (
 
 // repoRoot walks up from start looking for go.mod. It's used to
 // anchor the batch input/output temp files under the repo root per
-// the Epic t1.ou8.1a permission-model amendment.
+// the permission-model amendment.
 func repoRoot(start string) (string, error) {
 	dir, err := filepath.Abs(start)
 	if err != nil {
@@ -179,8 +178,8 @@ func run() error {
 	}
 
 	// Batch input/output temp files must live UNDER the repo root
-	// (Epic t1.ou8.1a permission-model amendment): the claude-CLI
-	// invoker Epic t1.ou8.y2 will only be allowed to Read/Write in-cwd.
+	// (permission-model amendment): the claude-CLI
+	// invoker will only be allowed to Read/Write in-cwd.
 	// Absolute, whitespace-free paths in a git-ignored temp dir,
 	// cleaned up after the run.
 	rr, err := repoRoot(*root)
@@ -209,7 +208,7 @@ func run() error {
 	inputPath := filepath.Join(batchTmp, "input.json")
 	outputPath := filepath.Join(batchTmp, "output.json")
 
-	// Materialize the PATH-shadowing `recall` wrapper (Epic t1.ou8.6v)
+	// Materialize the PATH-shadowing `recall` wrapper
 	// so bare `recall` in the eval-planner skill's Bash calls resolves
 	// to the wrapper, which pins state to the eval's state dir and
 	// forces fake-tier env. The wrapper dir must NOT collide with the
@@ -233,7 +232,7 @@ func run() error {
 	// Real headless claude-CLI invoker. It runs `claude -p` on the
 	// repo-local eval-planner skill for the whole batch under the
 	// pinned permission model (see harness/invoker.go). No fallback:
-	// launch or nonzero-exit failures abort the run via SR-7.
+	// launch or nonzero-exit failures abort the run.
 	invoker, err := harness.NewClaudeInvoker(pathEnv)
 	if err != nil {
 		return err

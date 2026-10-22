@@ -1,6 +1,6 @@
 package core_test
 
-// Scope: the pure served-modes rule (served_modes.go, SR-14.4, SR-17):
+// Scope: the pure served-modes rule (served_modes.go):
 // core.ServedQueryModes over deployment kind x availability outage, with
 // each verdict projected by availability.QueryVerdictOf from the status
 // availability.Aggregate computes for the outage, so the rows read as

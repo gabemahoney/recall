@@ -1,8 +1,7 @@
 // TEI HTTP client tests. These pin the wire shape, batch-order
 // preservation, decode behaviour, timeout enforcement, and the typed
-// error taxonomy (t3.o7w.cc.v8.jp acceptance criteria), and the
-// "truncate" field that only no-truncation calls send (SR-10.8,
-// SR-15.1), byte for byte. Everything runs against httptest.Server —
+// error taxonomy, and the
+// "truncate" field that only no-truncation calls send, byte for byte. Everything runs against httptest.Server —
 // the suite MUST pass with no real TEI, no GPU, and no external
 // network.
 package tei
@@ -24,7 +23,7 @@ import (
 
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/testkit/closedport"
-	_ "github.com/gabemahoney/recall/testkit/proctmp" // a private, reaped TMPDIR for this test binary (b.hwb)
+	_ "github.com/gabemahoney/recall/testkit/proctmp" // a private, reaped TMPDIR for this test binary
 )
 
 // newTestServer returns an httptest.Server serving handler and a
@@ -54,7 +53,7 @@ var wireBatch = []string{"alpha", `say "hi"`, "a<b>&c", "delta"}
 const wireBatchInputs = `["alpha","say \"hi\"","a` + "\\u003cb\\u003e\\u0026" + `c","delta"]`
 
 // TestEmbed_WireShape pins every /embed request Embed and EmbedOne
-// send, byte for byte (SR-10.8, SR-15.1). A plain call's body is the
+// send, byte for byte. A plain call's body is the
 // pre-truncate-field encoding {"inputs":[...]} exactly; a call whose
 // context carries core.WithNoTruncation adds only "truncate":false.
 // Method, path and headers are the same in both forms. Bodies are
@@ -143,10 +142,10 @@ func TestEmbed_NoTruncation_MixedOnOneClient(t *testing.T) {
 	}
 }
 
-// TestEmbed_DecodeAndBatchOrder verifies the client returns the
+// TestEmbed_DecodePreservesBatchSequence verifies the client returns the
 // server's rows in the same order the server sends them, and that
 // vectors round-trip byte-for-byte.
-func TestEmbed_DecodeAndBatchOrder(t *testing.T) {
+func TestEmbed_DecodePreservesBatchSequence(t *testing.T) {
 	rows := [][]float32{
 		{1, 0, 0, 0},
 		{0, 1, 0, 0},
@@ -204,7 +203,7 @@ func TestEmbedOne_UnwrapsSingleRow(t *testing.T) {
 // server's message, with no vectors — the worker/query path uses this
 // to distinguish "bug in our request" from "backend is down". The 422
 // cases are TEI's answer to an over-limit input on a no-truncation
-// call (SR-10.8): its Validation envelope, refusing the whole request.
+// call: its Validation envelope, refusing the whole request.
 func TestEmbed_HTTP4xx_RejectedInput(t *testing.T) {
 	embed := func(ctx context.Context, c *Client) (bool, error) {
 		vecs, err := c.Embed(ctx, []string{"over-limit input"})
@@ -345,8 +344,7 @@ func TestEmbed_RowCountMismatch(t *testing.T) {
 // port surfaces as *core.BackendUnreachableError (dial failure) —
 // distinct from the JSON / status paths above.
 func TestEmbed_ConnectionRefused(t *testing.T) {
-	// The port is held closed until the test ends (closedport.Reserve,
-	// b.zjo): a dial is refused at once, and no other test's listener
+	// The port is held closed until the test ends (closedport.Reserve): a dial is refused at once, and no other test's listener
 	// can take the port first.
 	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(closedport.Reserve(t)))
 
@@ -511,7 +509,7 @@ func TestHealth_InfoValidation(t *testing.T) {
 // TestProbe_WireShape pins Probe's wire behaviour: GET /info with no
 // body, then exactly one POST /embed for dimension measurement whose
 // raw body is {"inputs":["probe"]}, byte-identical to before the
-// truncate field existed (SR-15.1). Probe never sends the field, even
+// truncate field existed. Probe never sends the field, even
 // when its context carries core.WithNoTruncation. The returned
 // ProbeResult carries the model_id verbatim and the dimension the
 // backend actually produced.
@@ -561,8 +559,8 @@ func TestProbe_WireShape(t *testing.T) {
 
 // TestProbe_NonStandardDimNotRejected asserts Probe reports the
 // measured dimension AS-IS even when it disagrees with 1024. The
-// dimension-mismatch refusal is owned by the E15 config loader
-// (t3.o7w.zn.3b.fy) — Probe here just reports.
+// dimension-mismatch refusal is owned by the config loader
+// — Probe here just reports.
 func TestProbe_NonStandardDimNotRejected(t *testing.T) {
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -605,7 +603,7 @@ func TestProbe_MissingModelID(t *testing.T) {
 
 // TestProbe_InfoUnreachable asserts /info connection refused surfaces
 // as BackendUnreachableError with Op="probe". The port is held closed
-// until the test ends (closedport.Reserve, b.zjo).
+// until the test ends (closedport.Reserve).
 func TestProbe_InfoUnreachable(t *testing.T) {
 	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(closedport.Reserve(t)))
 

@@ -1,15 +1,15 @@
 package core
 
-// Recency-bias decay stage (SR-5.3, E6). This file is the pure algorithm
+// Recency-bias decay stage. This file is the pure algorithm
 // piece the top-level Query dispatcher calls after each ranked mode's
 // output — post-fusion for hybrid, post raw scoring for semantic/
 // lexical — and strictly BEFORE the pagination engine slices. Browse
 // never dispatches through this stage (browse ordering is by timestamp
-// and there is no similarity score to re-weight; the "no text" guard in
-// SR-5.3 falls out of Query's dispatch shape, not from an extra check
+// and there is no similarity score to re-weight; the "no text" guard
+// falls out of Query's dispatch shape, not from an extra check
 // here).
 //
-// # Formula (SR-5.3)
+// # Formula
 //
 //	weighted = score * 2^(−age_in_days / half_life_days)
 //
@@ -18,21 +18,18 @@ package core
 // fractional days. The reference time is a parameter — this file never
 // reads the wall clock. Callers (QueryPage) freeze the reference at page
 // 1 and round-trip it through the cursor so every page in a chain
-// computes ages against the same instant (SR-5.4 no-overlap/no-omission).
+// computes ages against the same instant (no-overlap/no-omission).
 //
 // # Newest-constituent semantics
 //
-// Envelopes are singletons today (item-shaped, one constituent = the
-// item itself), so env.Timestamp IS the newest constituent's timestamp
-// by construction (browseEnvelope / semanticEnvelope / lexicalEnvelope
-// all copy it verbatim from the underlying Item). E7 chunk envelopes
-// will carry multiple constituents; when they land, newestConstituentTS
-// grows a case that walks Envelope.Constituents. The signature does not
-// change — decay logic stays put.
+// For singleton envelopes, env.Timestamp is the item timestamp:
+// browseEnvelope, semanticEnvelope and lexicalEnvelope copy it verbatim
+// from the Item. Chunk envelopes set it to the newest constituent
+// timestamp. The same field therefore supplies decay for both shapes.
 //
 // # Determinism
 //
-// Post-decay ordering must preserve the per-mode SR-5.4 keyset tiebreak
+// Post-decay ordering must preserve the per-mode keyset tiebreak
 // so cursor resumption stays valid under bias:
 //
 //   - Semantic / lexical: score DESC, item-ID DESC on tie.
@@ -71,22 +68,19 @@ func decayFactor(newest, ref time.Time, halfLifeDays float64) float64 {
 	return math.Pow(2, -ageDays/halfLifeDays)
 }
 
-// hoursPerDay is the age-conversion constant. Named to avoid the
-// SR-10.1 magic-literal complaint spilling into implementation review.
+// hoursPerDay is the age-conversion constant.
 const hoursPerDay = 24
 
 // newestConstituentTS returns the newest constituent timestamp for an
 // envelope. Item-shaped envelopes carry exactly one constituent whose
 // timestamp is Envelope.Timestamp itself (all three envelope
-// constructors copy it verbatim from the Item), so this reduces to
-// env.Timestamp today. E7 chunk envelopes will add per-constituent
-// timestamps; when they do, this function grows a walk over
-// Envelope.Constituents and the callers do not change.
+// constructors copy it verbatim from the Item). Chunk envelopes set
+// that same field to their newest constituent timestamp.
 func newestConstituentTS(env coretype.Envelope) time.Time {
 	return env.Timestamp
 }
 
-// applyRecencyDecay re-scores and re-sorts envs by the SR-5.3 formula.
+// applyRecencyDecay re-scores and re-sorts envs by the formula.
 //
 //   - halfLifeDays <= 0 is the disabled sentinel: envs is returned
 //     unchanged (no allocation, no re-sort, scores untouched).

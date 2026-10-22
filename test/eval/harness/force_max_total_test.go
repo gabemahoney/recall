@@ -1,6 +1,6 @@
 package harness
 
-// -force-max-total override behavior (bee b.vo2). Scope: the Runner's
+// -force-max-total override behavior . Scope: the Runner's
 // force path in RunAll/runOne — planner-omitted plans take the forced
 // --max-total (Plan.MaxTotal + rendered Argv), a differing planner value
 // aborts the WHOLE run naming the conflict, a cursor-bearing plan is its
@@ -80,8 +80,7 @@ func main() {
 // $TMPDIR per invocation and never removed it, on the false premise that
 // "$TMPDIR is reaped by the OS" — untrue on the shared VM this repo is
 // developed on, where os.TempDir() lands on the home filesystem with no
-// reaper (b.xnf; 78 leaked dirs, ~190 MB, +1 per `go test ./...`; same class
-// as b.r1z). One dir per distinct fakeRecallMainSrc cannot accumulate across
+// reaper (78 leaked dirs, ~190 MB, +1 per `go test ./...`). One dir per distinct fakeRecallMainSrc cannot accumulate across
 // runs.
 func buildFakeRecall(t *testing.T) string {
 	t.Helper()
@@ -345,7 +344,7 @@ func TestForceMaxTotal_AppliedToOmittedPlan(t *testing.T) {
 // TestForceMaxTotal_ConflictAborts: a planner-authored --max-total that
 // DIFFERS from the forced value aborts the WHOLE run — RunAll returns an
 // error (naming the query ID and both values) and NO report. This is the
-// SR-7-style "no silent override" contract.
+// The "no silent override" contract.
 func TestForceMaxTotal_ConflictAborts(t *testing.T) {
 	m := testManifest()
 	bin := buildFakeRecall(t)
@@ -628,7 +627,7 @@ func TestForceMaxTotal_ReportJSONOmitempty(t *testing.T) {
 
 // TestForceMaxTotal_NonOKOutcomeSkipped: RunAll's conflict scan and the
 // force mutation loop both skip !o.OK outcomes. A forced run containing one
-// per-question failure (no-designation → grades F per SR-6) plus one OK
+// per-question failure (no-designation → grades F) plus one OK
 // omitted-MaxTotal plan must: grade the failed query F untouched (no spurious
 // conflict raised by the failed outcome's zero-value Plan), apply the force to
 // the OK plan, complete normally (no abort, report returned), and set the
@@ -660,7 +659,7 @@ func TestForceMaxTotal_NonOKOutcomeSkipped(t *testing.T) {
 	// conflict scan nor received the forced --max-total.
 	bad := resultByID(t, rep, "bad")
 	if bad.Grade != "F" {
-		t.Errorf("failed query grade = %s, want F (SR-6 per-question failure)", bad.Grade)
+		t.Errorf("failed query grade = %s, want F (per-question failure)", bad.Grade)
 	}
 	if bad.Plan.MaxTotal != 0 {
 		t.Errorf("failed query Plan.MaxTotal = %d, want 0 (force must skip !OK outcomes)", bad.Plan.MaxTotal)

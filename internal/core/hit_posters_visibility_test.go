@@ -1,7 +1,6 @@
 package core_test
 
-// Scope: the posters on query hits (SR-9.2) under a restricted caller
-// (SR-12.4): a declared bot caller, through the caller gate's own
+// Scope: the posters on query hits under a restricted caller: a declared bot caller, through the caller gate's own
 // decision (core.GatedVisibility over the poster-filter fixture's
 // enforced connector deployment, membership freshness on the fixture's
 // clock), on both entry points (single-shot Query; a QueryPage chain at

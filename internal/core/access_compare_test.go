@@ -1,7 +1,6 @@
 package core
 
-// Scope: the admin-secret comparison (adminSecretMatches, access.go;
-// SR-11.2). In-package because the comparison is unexported and because
+// Scope: the admin-secret comparison (adminSecretMatches, access.go). In-package because the comparison is unexported and because
 // its presence clauses guard cases the gate never reaches (an unset
 // secret, nothing declared). Cover: equal values; unequal values of the
 // same length; values one shorter, one longer and far shorter or longer

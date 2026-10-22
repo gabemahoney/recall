@@ -1,7 +1,7 @@
 package acceptance
 
-// E15 Task-3 subtask t3.o7w.zn.yg.x5 — acceptance: live progress
-// parity across surfaces (SR-4.2 D5 cross-surface parity).
+// Acceptance: live progress
+// parity across surfaces (cross-surface parity).
 //
 // # Contract under test
 //
@@ -28,7 +28,7 @@ package acceptance
 // RECALL_FAKE_SLOW_MS (progressParitySlowMs, 2s per Embed call, one
 // call per batch) slows the re-embed loop so that T1, read as soon as
 // the upgrade is in progress, lands before the last batch commits.
-// Done increments per batch commit under D1's 32-cap, so the corpus
+// Done increments per batch commit under the 32-entry cap, so the corpus
 // is progressParityCorpusSize items + 1 chunk = 66 entries: three
 // batches (Done 0 -> 32 -> 64 -> 66).
 //
@@ -41,7 +41,7 @@ package acceptance
 // there (Done == Total, still in progress) and reads both surfaces
 // with the upgrade held in progress however long the reads take, and
 // only then does the test release the gate and wait for the flip
-// (b.w1m: a CLI status read slowed by host load landed after the
+// (a CLI status read slowed by host load landed after the
 // flip).
 //
 // # No sleeps
@@ -96,7 +96,7 @@ const (
 )
 
 // TestUpgradeOfflineWindow_LiveProgressParityAcrossSurfaces pins
-// the SR-4.2 cross-surface parity contract at two instants during a
+// the cross-surface parity contract at two instants during a
 // SlowEmbed-paced upgrade.
 //
 // Serial: T1's CLI-then-MCP read must not straddle a 2s batch commit and
@@ -272,7 +272,7 @@ func waitForRow(t *testing.T, ctx context.Context, db *sql.DB, pred func(availab
 
 // runStatusUnderDeadline runs the cross-surface Status fan-out under
 // progressParityStatusDeadline. A deadline hit is a hard failure —
-// SR-4.2 pins that status stays responsive during the window.
+// the contract pins that status stays responsive during the window.
 func runStatusUnderDeadline(ctx context.Context, h *testkit.ServeHarness) (map[string]availability.Status, error) {
 	ctx, cancel := context.WithTimeout(ctx, progressParityStatusDeadline)
 	defer cancel()

@@ -1,7 +1,7 @@
 package core_test
 
 // Scope: presence-derived deletes at the connector core
-// (ConnectorInstance.ApplyPresence, SR-5.4, SR-2.2, SR-4.4) through the
+// (ConnectorInstance.ApplyPresence) through the
 // real store: which stored items a source-neutral presence report
 // (ingest.PresenceReport) deletes, and that each goes through the
 // message path's delete. Every case asserts persisted state: the
@@ -23,7 +23,7 @@ package core_test
 //     same report deletes;
 //   - an invalid report deletes nothing.
 //
-// Not here: Epic 9's own delete, edit and idempotency rules
+// Not here: message delete, edit and idempotency rules
 // (connector_messages_test.go), the runner's page order for presence
 // reports (internal/connector/runner_presence_test.go), the store's
 // candidate query itself (internal/store/connector_presence_test.go)

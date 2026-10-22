@@ -1,6 +1,6 @@
 package testkit
 
-// Supervisor state fixtures for status tests (SR-18.3). Status reads
+// Supervisor state fixtures for status tests. Status reads
 // the supervisor's durable state from the state directory. These
 // helpers write that state through the production writer
 // (supervise.WriteState), so a test can show a heartbeat of any age and

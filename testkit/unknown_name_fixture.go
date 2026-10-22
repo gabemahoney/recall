@@ -1,16 +1,16 @@
 package testkit
 
-// The unknown-name fixture (SR-13.3, SR-15.2, SR-17.5): the one source
+// The unknown-name fixture: the one source
 // of the texts the CLI unknown-name acceptance tests type. A rejection
 // naming an unknown command or subcommand records argv only up to and
 // including that name, so the argument texts typed after the name must
 // never reach the invocation_log row; the tests assert they are absent.
 //
-// Every value is a placeholder (REQ-0, SR-0.1): the key-like text is the
+// Every value is a placeholder: the key-like text is the
 // Topic placeholder key "Example Person", and the value-like text is a
 // generic phrase. No real person's name appears.
 //
-// The argument texts are registered in the SR-10.1 deny-set
+// The argument texts are registered in the deny-set
 // (AllUnknownNameArgLiterals, see lint_test.go), so a test file outside
 // testkit that hand-types one fails the lint. The mistyped group name is
 // a short word and is deliberately NOT registered: the lint matches
@@ -30,7 +30,7 @@ const (
 )
 
 // AllUnknownNameArgLiterals lists the argument texts typed after an
-// unknown name, for the SR-10.1 deny-set and for the absence checks.
+// unknown name, for the deny-set and for the absence checks.
 // Never the mistyped group name.
 var AllUnknownNameArgLiterals = []string{
 	UnknownNameKeyArg,

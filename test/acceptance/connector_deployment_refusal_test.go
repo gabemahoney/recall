@@ -1,14 +1,14 @@
 package acceptance
 
 // Connector deployment refusals and the enforcement latch, at the
-// surfaces (Epic 10 AC 2 and AC 5; SR-11.3 step 4, SR-13).
+// surfaces.
 //
 // Covered here:
 //
 //   - In a connector deployment, every message read (browse, lexical,
 //     semantic, hybrid, a cursor continuation) is refused on the CLI and
 //     over MCP with core.RefusalCallerIdentityMissing, and every
-//     annotate (by item ID, by external ref), admin only (b.hat), with
+//     annotate (by item ID, by external ref), admin only, with
 //     core.RefusalAdminCallerRequired, each byte-identical apart from
 //     the CLI's "recall: " prefix, with no page, items or counts, and a
 //     refused annotate writes nothing (read back through the store).
@@ -163,7 +163,7 @@ func TestConnectorDeployment_RefusesEveryReadAndAnnotate(t *testing.T) {
 // deployment). Removing the file leaves the directory a deployment: it
 // holds no instance data, so this is no config error, and CLI reads are
 // still refused with "caller identity missing" and annotate, admin only
-// (b.hat), with "admin caller required".
+// with "admin caller required".
 func TestConnectorDeployment_OneShotStatusSetsLatch(t *testing.T) {
 	t.Parallel()
 	env := connectorServeEnv(t)

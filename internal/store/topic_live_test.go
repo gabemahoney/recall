@@ -1,7 +1,6 @@
 package store
 
-// Scope: the one liveness definition for Topic values (topic_live.go;
-// SR-2.5): its two forms, the set form (topicValueLiveSQL, a predicate for
+// Scope: the one liveness definition for Topic values (topic_live.go): its two forms, the set form (topicValueLiveSQL, a predicate for
 // statements that filter rows) and the row form (topicValueLive, one
 // by-bytes match), stated equal over every combination of the facts the
 // rule depends on and equal to an independent statement of the rule.

@@ -28,7 +28,7 @@ exist:
   corpus by pushing events into the ingest sink (§1.5). It is not an
   operator surface.
 
-Audience: a reader who has NOT read the SRD and needs to explain, out
+Audience: a reader new to the design who needs to explain, out
 loud:
 
 - for connectors: the four outputs a connector reports and why it
@@ -478,7 +478,7 @@ For each `pending_chunk` row the ChunkWorker:
    unresolved boundary, so each side becomes its own chunk when it holds
    two or more items; only a one-item side stays a singleton. Before any
    chunk is written, unresolved boundaries are sent in order to the
-   optional tier-2 LLM `Resolver` (E8), at most four (and 1,800
+   optional tier-2 LLM `Resolver`, at most four (and 1,800
    bytes of rendered items) per request: a
    no-split verdict merges the two spans and a split verdict keeps them
    apart. Without a Resolver, the split stands. A rejected Resolver
@@ -749,15 +749,15 @@ line formats and what an operator does about them are in
 ### Relationship to the query path
 
 Chunk rows written by the ChunkWorker feed **two** production retrieval legs
-in `internal/core/query_chunk.go` (productionized in bug fix b.dog):
+in `internal/core/query_chunk.go`:
 
 - **Chunk FTS leg** (`appendChunkLexicalHits`): FTS5 search over `chunk_text`,
   finding chunks whose aggregate text matches the query even when no single
   constituent item's text does. This fixes vocabulary-mismatch misses
-  (b.56k) that the item-side retrieval path cannot cover.
+  that the item-side retrieval path cannot cover.
 - **Chunk KNN leg** (`appendChunkSemanticHits`): KNN over chunk embeddings,
   reusing the single query embedding already computed by the item semantic
-  leg (SR-9 single-embed invariant).
+  leg (single-embed invariant).
 
 The chunk legs run AFTER the item-side retrieval and chunkification stage;
 their envelopes enter the pipeline before the final re-sort so chunk results
@@ -897,7 +897,7 @@ gives the invariants and the reasons for them.
   bytewise, so `Alice` and `alice` are two entries. Each entry holds
   first-seen and last-seen times and first-seen and last-seen
   observation sequence numbers. It also holds `lookup_form`, the
-  SR-8.6 lookup normalization of the name: NFKC, case folding,
+  lookup normalization of the name: NFKC, case folding,
   combining accents removed, trimmed, internal whitespace collapsed,
   one leading `@` removed. Name lookup applies the same function to
   queries. `lookup_form` is the only stored normalized form. Later
@@ -1402,9 +1402,7 @@ conversation being fetched is `malformed_source`.
 1. the class of the cycle's instance-wide failure, with its detail (an
    `auth` failure replaces any earlier one, because it is why the cycle
    stopped; otherwise the first);
-2. `backfilling`, while any included conversation is still
-   backfilling (SR-14.3: while any of an instance's conversations is
-   backfilling, the instance reports `backfilling`);
+2. `backfilling`, while any included conversation is still backfilling;
 3. the class of the connector's cycle condition, with its detail;
 4. `rate_limited`, when the cycle met a rate limit
    ([Rate limits](#rate-limits));
@@ -1495,7 +1493,7 @@ and never allowed to skip data.
   conversation's `rate_limited` failure marks the instance at once,
   through the same mid-cycle write, and also stays that conversation's
   error class: a source limits the instance, and request counts are
-  never per conversation (SR-5.2).
+  never per conversation.
 - **Kept and cleared by cycles.** A cycle that met a rate limit records
   the flag with its health, and `rate_limited` as its state when
   nothing outranks it ([Errors and isolation](#errors-and-isolation)).
@@ -2493,7 +2491,7 @@ history and threads
 stretch for edits and deletes
 ([The trailing rescan](#the-trailing-rescan)), follows the threads
 older than D once per rescan period when D is below the horizon
-([The older band](#the-older-band-the-q32-fallback)), reports posters from
+([Older band fallback](#older-band-fallback)), reports posters from
 `users.info` and `bots.info` ([Posters and the
 directory](#posters-and-the-directory)), reads membership from
 `conversations.members` ([Membership from
@@ -2527,7 +2525,7 @@ The `slack` kind's keys (`channels`, `token_key`, `thread_horizon`,
 - **`thread_reread_window` never exceeds `thread_horizon`.** Both are
   positive; the window defaults to the effective horizon. A shorter
   window moves the part of the horizon older than it to a once-per-period
-  re-read ([The older band](#the-older-band-the-q32-fallback)).
+  re-read ([Older band fallback](#older-band-fallback)).
 - **The rescan keys stand alone.** `rescan_window` (default 7 days,
   `config.DefaultSlackRescanWindow`) and `rescan_period` (default 15
   minutes, `config.DefaultSlackRescanPeriod`) are positive durations
@@ -2886,7 +2884,7 @@ a **walk** over history, newest first
   recall has fetched), the walk's bounds and the threads still queued,
   and any trailing rescan or older-band re-read in progress
   ([The trailing rescan](#the-trailing-rescan),
-  [The older band](#the-older-band-the-q32-fallback)).
+  [Older band fallback](#older-band-fallback)).
   The runner stores it only after the step's messages are stored
   (§1d), so a restart resumes the walk with no gap; a step stored
   without its cursor is fetched again, and idempotent re-delivery
@@ -2950,7 +2948,7 @@ the trailing rescan is the path that re-delivers fetched messages to
 detect edits and deletes ([The trailing rescan](#the-trailing-rescan)).
 The older band re-delivers only incidentally, in two narrow cases core
 takes as `unchanged`
-([The older band](#the-older-band-the-q32-fallback)).
+([Older band fallback](#older-band-fallback)).
 Rationale: edit and delete semantics then live in one place, a top-level
 edit inside D is never counted twice, and no cycle hashes D's worth of
 messages.
@@ -2961,7 +2959,7 @@ refuses a longer window, [Configuration](#configuration)). At the
 defaults every thread inside the horizon is followed every cycle. With
 D below the horizon, the pass follows the threads inside D and the
 part of the horizon older than D is followed once per `rescan_period`
-([The older band](#the-older-band-the-q32-fallback)).
+([Older band fallback](#older-band-fallback)).
 
 ### Thread state: the mark
 
@@ -3009,7 +3007,7 @@ After the backfill, a new reply to an already-fetched parent older
 than the horizon is **not tracked**: no pass fetches that parent's
 thread (the pass follows the threads inside D), no older-band re-read
 reaches it (the band follows those between D and the horizon,
-[The older band](#the-older-band-the-q32-fallback)), and its thread
+[Older band fallback](#older-band-fallback)), and its thread
 state is pruned. Such a reply
 reaches recall only if it is also sent to the channel, where it
 appears in history. This is an accepted invariant, not a defect:
@@ -3046,7 +3044,7 @@ thread replies posted inside `rescan_window`
   first rescan follows its first steady-state pass. With D below the
   horizon the older-band re-read shares this schedule: it starts with
   each rescan and its steps run first, then the rescan's own, which it
-  leaves unchanged ([The older band](#the-older-band-the-q32-fallback)).
+  leaves unchanged ([Older band fallback](#older-band-fallback)).
 - **The schedule is in memory; the progress is in the cursor.** The
   first rescan after the process starts is due at each conversation's
   first steady-state pass, so a restart only brings the next rescan
@@ -3131,7 +3129,7 @@ the store.
 
 Nothing is ever deleted wrongly.
 
-### The older band: the Q32 fallback
+### Older band fallback
 
 When D is below the horizon, each cycle's pass re-reads only the
 newest D, and the rest of the horizon, the **older band**, is re-read
@@ -3380,7 +3378,7 @@ written
   ([The trailing rescan](#the-trailing-rescan)), while the message is
   inside `rescan_window`. The older band can also, rarely, re-deliver a
   fetched reply, and an edit made since is applied as an edit
-  ([The older band](#the-older-band-the-q32-fallback), D75). A mention
+  ([Older band fallback](#older-band-fallback), D75). A mention
   left raw in a message that is never edited stays raw.
 
 ### The base-URL override
@@ -3412,7 +3410,7 @@ redirect a deployed token.
 
 ## 2. The upgrade window
 
-During a model-upgrade window (E15) the ingest gate refuses message
+During a model-upgrade window the ingest gate refuses message
 ingestion. This section is what connector instances and the pending
 chunk and embed work do then. What opens and closes the window (startup
 routing and the upgrade engine) is in [model-upgrade.md](model-upgrade.md).
@@ -3487,7 +3485,7 @@ Connector instances meet the window as follows:
 | D35  | Serve runs one loop per enabled instance from the config loaded at start, each in its own goroutine, started only after the ingest gate is bound and stopped, after the Topic embed, vector-pass and clean-up workers, ahead of the runtime's other workers on shutdown; disabled instances never run (§1j). | Every message is gated from the first cycle; instances start and stop in a fixed, safe order. |
 | D36  | A recovered panic, a connector or runner that cannot be built, or a loop error is logged, and the instance restarts after one `cycle_interval` with a freshly built connector and runner; `RunAll` is not used (§1j). | One instance's failure never reaches another, a failed loop's state is never reused, and a persistent fault retries at the cycle's pace instead of spinning. |
 | D37  | Status reads connector health from the durable `connector_health` rows on every call and shows only enabled instances, with no conversation identities; an instance with no row shows its name only, with its configured thread windows and any request counts (§1j). | CLI and MCP status agree for the same state because both read the same durable rows (health from 008, the rate-limited mark and request counts from `connector_rate_limits` and `connector_request_counts` in 013), and every caller may see the block apart from its admin-only request counts (D66). |
-| D38  | The ingest path is not operational when an enabled instance is in `auth` error or has had no successful cycle strictly within the last 5 minutes, none recorded included, with no startup grace; backfill alone never counts; existing reasons keep precedence, then the first instance by name, auth before staleness; a failed health read reports `connector health unavailable` (§1j). | The literal SR-14.3 rule keeps the verdict a pure function of durable state; a fixed reason order makes the same state always give the same reason. |
+| D38  | The ingest path is not operational when an enabled instance is in `auth` error or has had no successful cycle strictly within the last 5 minutes, none recorded included, with no startup grace; backfill alone never counts; existing reasons keep precedence, then the first instance by name, auth before staleness; a failed health read reports `connector health unavailable` (§1j). | This rule keeps the verdict a pure function of durable state; a fixed reason order makes the same state always give the same reason. |
 | D40  | The query and ingest refusal gates never read connector health (§1j). | A stale or failing instance is reported, never turned into a refusal of queries, annotates or other instances' messages. |
 | D41  | `cycle_interval` in `connectors.yaml` must be less than the effective `membership_max_age` in `visibility.yaml` (15m when unset); the rule applies in every mode, with either file absent at its default, and its error names both files and both keys ([read-path-visibility.md, the cross-file rule](read-path-visibility.md#the-cross-file-rule)). | Membership is refreshed once per cycle, so a healthy instance's membership is never stale between two refreshes. |
 | D42  | Disabled mode needs a present, valid `visibility.yaml` saying `enforce: false` in a connector deployment; it writes a fixed warning to stderr at every serve start and every CLI read, and status reports mode `disabled` and `mode_warnings` ([read-path-visibility.md §2a](read-path-visibility.md#2a-deployment-modes-the-latch-and-the-refusal-order)). | Enforcement is turned off only explicitly, never by a missing or invalid file, and the operator is always told it is off. |
@@ -3510,7 +3508,7 @@ Connector instances meet the window as follows:
 | D59  | Slack membership pages `conversations.members` to the end and reports it complete; a failure on any page reports nothing (§1k). | A complete report is only ever a whole one; a failed read is a failed snapshot attempt and never clears members. |
 | D60  | Four optional, source-neutral runner hooks (`Reauthenticator`, `RateLimitObserver`, `ConditionReporter`, `RequestCounter`) carry re-authentication, rate limits, non-failing conditions and request counts; `EndCycle` stays instance-wide (§1.1). | Generic code learns about a source's credentials, limits and accounting without naming the source, and a connector without a hook behaves as before. |
 | D61  | After any `auth` failure the runner stops the cycle, calls no cycle method while it waits, and retries at most once every 5 minutes on the core clock (through `Reauthenticate`, else a full cycle), resuming at once from the stored cursors on success; a failed retry of any class keeps the pace and shows its class (§1d). | A revoked or expired token heals itself without a restart, never hammers the source, keeps stored data queryable and loses or duplicates nothing. |
-| D62  | Health state precedence is instance-wide failure, then `backfilling`, then cycle condition, then `rate_limited`, then `ok`; under `backfilling` an outranked condition's detail is still stored as the health detail, and the rate-limited flag is stored beside the state and always shown (§1d). | SR-14.3: while any of an instance's conversations is backfilling, the instance reports `backfilling`. The condition is kept and becomes the state once no conversation is backfilling, a transient limit never hides a persistent condition, and the limit stays visible under any state. |
+| D62  | Health state precedence is instance-wide failure, then `backfilling`, then cycle condition, then `rate_limited`, then `ok`; under `backfilling` an outranked condition's detail is still stored as the health detail, and the rate-limited flag is stored beside the state and always shown (§1d). | While any of an instance's conversations is backfilling, the instance reports `backfilling`. The condition is kept and becomes the state once no conversation is backfilling, a transient limit never hides a persistent condition, and the limit stays visible under any state. |
 | D63  | The first rate limit of a cycle is written to health at once, retried by the cycle's later reports until one write succeeds, at most once per cycle; the first cycle with no limit clears it (§1d). | Status shows a limit while a long retry wait is in progress, not only after it, with at most one extra health write per cycle. |
 | D64  | An unavailable allowlisted conversation is a cycle condition, not a failure: health shows `conversation_unavailable` and the cycle still succeeds (§1d, §1k). | A failure in one conversation never stops the others or makes the ingest path not operational. |
 | D65  | Requests are accounted per instance, per method and per UTC minute, never per conversation, in durable rows written at the end of every cycle and at shutdown; the 60-minute sum and busiest minute are computed at read; only a failed store write holds counts back (§1c, §1d). | Both status surfaces agree and survive a restart, figures age without writes, invalid counts never block valid ones, and no conversation's activity is exposed. |

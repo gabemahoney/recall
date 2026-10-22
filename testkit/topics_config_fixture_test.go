@@ -1,7 +1,7 @@
 package testkit
 
 // Self-tests for the topics.yaml fixture's replace semantics and the
-// TopicsConfig option plumbing that no other test exercises (SR-17.3):
+// TopicsConfig option plumbing that no other test exercises:
 //
 //   - TopicsConfigFixture.WriteTo replaces an existing file or directory,
 //     and an Absent fixture removes the file and writes nothing;

@@ -1,13 +1,12 @@
 package store
 
-// The Topic transaction wrapper and the Topic limits (SR-8.1, SR-8.5;
-// Resolution 42).
+// The Topic transaction wrapper and the Topic limits.
 //
 // Topic writes go through topicTx, the wrapper runTopicTx opens: each
 // statement helper declares the statement's table class, its
 // kind and the rows it changed (vector statements their form, bookkeeping
 // statements what they change); lookup reads charge its read counter. The
-// wrapper keeps the transaction record (TopicTxStats, SR-8.5): the kind, the
+// wrapper keeps the transaction record (TopicTxStats): the kind, the
 // statements in order, the vectors removed, the value rows read, the chunk
 // and compaction facts, the begin and end on the store's Clock, the lock
 // hold, whether it committed, whether it was an early spacing attempt and,
@@ -26,8 +25,8 @@ package store
 // stored rows (capped live values plus unpurged rows). These checks write
 // nothing, take no write lock or owner lease and consume no spacing.
 //
-// The transaction kinds are a closed set, extended only when the SRD adds
-// one: batch kinds are spaced (topic_spacing.go), visible commits make a
+// The transaction kinds are a closed set, extended only for a new
+// operation: batch kinds are spaced (topic_spacing.go), visible commits make a
 // write's effect visible, a publish is both, a lease release, embedding-state
 // reconciliation, background read-only checks and seeding are neither. The row
 // budget, vector cap and inline vector limit are enforced here and by the
@@ -51,7 +50,7 @@ import (
 	"github.com/gabemahoney/recall/internal/topicwritecontrol"
 )
 
-// The Topic limits (SR-8.1). Each is defined here and nowhere else.
+// The Topic limits. Each is defined here and nowhere else.
 const (
 	// TopicRowBudget is the most rows a Topic transaction changes in
 	// total across the value table, the owners' value lexical indexes and
@@ -71,7 +70,7 @@ const (
 	// unpurged rows. It relaxes no ordinary or write-transaction read bound.
 	TopicValueReadBound = 1000
 	// TopicHoldLimit is the longest a Topic transaction may hold the write
-	// lock, from its begin to its commit or roll-back (SR-8.5), at the
+	// lock, from its begin to its commit or roll-back, at the
 	// 25,000-value scale on the release machine. Tests check every record's
 	// LockHold against it.
 	TopicHoldLimit = 250 * time.Millisecond
@@ -84,7 +83,7 @@ const (
 // independent of the visible-commit inline limit.
 const topicVectorDeleteBatchLimit = 32
 
-// The vector-space figures (SR-8.4) a compaction check needs. A chunk is
+// The vector-space figures a compaction check needs. A chunk is
 // TopicChunkSlots vector slots of one partition. A partition is over the
 // compaction threshold when its slots exceed TopicCompactionFactor times
 // its valid vectors plus TopicCompactionAllowance, the figures a
@@ -104,7 +103,7 @@ var (
 	// more than TopicVectorCap vectors.
 	ErrTopicVectorCap = errors.New("topic transaction passes the vector cap")
 	// ErrTopicReadBound: a read would pass TopicValueReadBound value
-	// rows. The operation rolls back and runs staged (SR-8.1).
+	// rows. The operation rolls back and runs staged.
 	ErrTopicReadBound = errors.New("topic read passes the value-row read bound")
 )
 
@@ -177,7 +176,7 @@ type TopicStmt struct {
 }
 
 // TopicChunkDelete is the facts of one chunk a chunk-deletion transaction
-// deleted, read in that transaction (SR-8.4, SR-8.5): the chunk's id, its
+// deleted, read in that transaction: the chunk's id, its
 // count of valid slots (0 for a chunk that may be deleted) and the newest
 // chunk id of its partition (a newest chunk is never deleted). Numbers
 // only.
@@ -199,7 +198,7 @@ type TopicCompaction struct {
 // TopicTxKind is a Topic transaction's kind, from the closed set below.
 type TopicTxKind string
 
-// The Topic transaction kinds (SR-8.1).
+// The Topic transaction kinds.
 const (
 	// TopicTxVisibleCommit is a single-transaction write's visible
 	// commit.
@@ -227,7 +226,7 @@ const (
 	// read-only snapshot, with no write lock, lease or spacing facts.
 	TopicTxPhaseCheck TopicTxKind = "phase_check_read"
 	// TopicTxPhaseEnd is the guarded state-only phase-end write. It is a
-	// background Topic transaction, so SR-8.1's batch spacing applies.
+	// background Topic transaction, so batch spacing applies.
 	TopicTxPhaseEnd TopicTxKind = "phase_end"
 	// TopicTxEmbeddingState is an unspaced embedding-state reconciliation,
 	// neither a batch nor a visible commit.
@@ -237,7 +236,7 @@ const (
 )
 
 // IsBatch reports whether the kind is a batch transaction, kept 150 ms
-// apart from the previous one (SR-8.1). A publish is a batch and a
+// apart from the previous one. A publish is a batch and a
 // visible commit; a release, embedding-state reconciliation, read-only
 // background checks and seeding are neither.
 func (k TopicTxKind) IsBatch() bool {
@@ -256,7 +255,7 @@ func (k TopicTxKind) IsVisibleCommit() bool {
 	return k == TopicTxVisibleCommit || k == TopicTxPublish
 }
 
-// TopicTxStats is a Topic transaction's record (SR-8.5): no key, alias,
+// TopicTxStats is a Topic transaction's record: no key, alias,
 // value, owner or cursor text. The JSON tags are the file form
 // (RECALL_TOPIC_TX_LOG), one object per line, and testkit decodes it with
 // this type.
@@ -350,7 +349,7 @@ func (s *Store) SetTopicTxObserver(o TopicTxObserver) {
 }
 
 // noteChunkDeletion attaches one deleted chunk's facts to the record. The
-// chunk-deletion transaction (SR-8.4) calls it for the chunk it deletes,
+// chunk-deletion transaction calls it for the chunk it deletes,
 // with the facts it read in this transaction.
 func (t *topicTx) noteChunkDeletion(c TopicChunkDelete) {
 	t.stats.ChunkDeletes = append(t.stats.ChunkDeletes, c)

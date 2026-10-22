@@ -1,8 +1,7 @@
 package core
 
-// The Topic alias add and alias remove operations (SR-1.3, SR-1.4, SR-3.1,
-// SR-4.3 to SR-4.5, SR-5.1, SR-5.2, SR-5.6, SR-5.7, SR-7.1, SR-7.2, SR-7.4,
-// SR-8.1, SR-8.2, SR-13.2, SR-14.1). Design: docs/architecture/topics.md.
+// The Topic alias add and alias remove operations. Design:
+// docs/architecture/topics.md.
 //
 // # What they do
 //
@@ -45,7 +44,7 @@ package core
 // call that would leave the Topic with no keys.
 //
 // Alias add's database-dependent checks run in the visible commit
-// (checkTopicAliasAdd), on the facts the store read there, in SR-7's order:
+// (checkTopicAliasAdd), on the facts the store read there, in the order:
 //
 //	tier 7: the key-size cap on each new alias by position, then the
 //	  embedding bound once (the Topic's largest live value plus the key size the
@@ -62,12 +61,12 @@ package core
 // A database failure at any point, a constraint failure, a lock wait past
 // store.BusyTimeout and a cancelled context are the tier-2 error and leave
 // nothing visible. No error, diagnostic or panic text holds a key, alias or
-// owner byte (SR-13.2): a store error is dropped, never wrapped.
+// owner byte: a store error is dropped, never wrapped.
 //
 // # Staging
 //
 // An alias add whose single commit reports store.ErrTopicMustStage (its reads
-// would pass a read bound) is a staged write that stages nothing (SR-8.2).
+// would pass a read bound) is a staged write that stages nothing.
 // The supplied-item limit prevents public calls from passing the store's
 // count threshold. topicAliasAdd routes read-bound fallback to
 // topicAliasAddStaged (topics_staged.go): the shared staged-write flow over the
@@ -95,7 +94,7 @@ const (
 	TopicOutcomeNotSet = "not_set"
 )
 
-// TopicAliasAddRequest is the alias add operation's request (SR-5.1). A
+// TopicAliasAddRequest is the alias add operation's request. A
 // parameter is supplied whenever it is present, the empty string included. Its
 // common parameters are the embedded TopicRequest.
 type TopicAliasAddRequest struct {
@@ -124,7 +123,7 @@ type TopicAliasAddResult struct {
 
 func (TopicAliasAddResult) isTopicResult() {}
 
-// TopicAliasRemoveRequest is the alias remove operation's request (SR-5.1).
+// TopicAliasRemoveRequest is the alias remove operation's request.
 type TopicAliasRemoveRequest struct {
 	TopicRequest
 
@@ -314,7 +313,7 @@ func topicAliasAdd(ctx context.Context, s *store.Store, cfg topicConfig, pending
 	default:
 		// A database failure, a constraint failure, a lock wait past the busy
 		// timeout, a cancelled context: nothing is visible, and the store's
-		// error is dropped (SR-13.2).
+		// error is dropped.
 		return TopicAliasAddResult{}, ErrTopicDatabaseUnavailable
 	}
 	if !res.Found {
@@ -333,7 +332,7 @@ func storeAliasKeys(keys []topickey.Key) []store.TopicAddKey {
 }
 
 // checkTopicAliasAdd is the alias add's checks inside the visible commit, on
-// the facts the store read there, in SR-7's order: tier 7 (per-key cap by
+// the facts the store read there, in the order: tier 7 (per-key cap by
 // position, then the bound once), tier 8 (the key conflict), tier 9 (the
 // storage cap). It returns the one error, or nil to proceed.
 func checkTopicAliasAdd(cfg topicConfig, a topicAliasItems, f store.TopicAliasAddFacts) error {
@@ -417,7 +416,7 @@ func topicAliasRemove(ctx context.Context, s *store.Store, pending PendingTopicT
 	case errors.Is(err, store.ErrTopicAliasRemoveLastKey):
 		return TopicAliasRemoveResult{}, ErrTopicAliasesLastKey
 	default:
-		// Nothing is visible; the store's error is dropped (SR-13.2).
+		// Nothing is visible; the store's error is dropped.
 		return TopicAliasRemoveResult{}, ErrTopicDatabaseUnavailable
 	}
 	return TopicAliasRemoveResult{Outcomes: topicStateOutcomes(items.count, TopicOutcomeNotSet)}, nil

@@ -1,9 +1,9 @@
 package store
 
-// Chunk-side topic_summary column round-trip (E8 Task 3, t3.o7w.fq.t8.6u).
+// Chunk-side topic_summary column round-trip.
 //
 // These tests live in package store (not store_test) so they can reuse
-// the file-local helpers openStoreBAt / makeItemB defined in
+// the file-local helpers openSchemaStoreAt / makeSchemaItem defined in
 // schema_test.go and address WriteChunk / UpdateChunkTopicSummary /
 // LookupChunkForSummary / ChunksForItems directly. They prove:
 //
@@ -15,8 +15,8 @@ package store
 //   - A second UpdateChunkTopicSummary REPLACES the first — the rebuild
 //     contract: the summary path is upsert-by-id, not append.
 //
-// No corpus literals appear here (SR-10.1 exemption is store-package
-// internal test helpers; makeItemB fabricates synthetic items via unit-
+// No corpus literals appear here (exemption is store-package
+// internal test helpers; makeSchemaItem fabricates synthetic items via unit-
 // test-flavored fields that never intersect the corpus deny set).
 
 import (
@@ -42,16 +42,16 @@ func setupChunkForSummaryTest(t *testing.T, s *Store) (int64, []int64) {
 		t.Fatalf("SetActiveModelID: %v", err)
 	}
 
-	it1, err := s.InsertItem(ctx, makeItemB("chunk-summary-item-1", "hello alpha"))
+	it1, err := s.InsertItem(ctx, makeSchemaItem("chunk-summary-item-1", "hello alpha"))
 	if err != nil {
 		t.Fatalf("InsertItem 1: %v", err)
 	}
-	it2, err := s.InsertItem(ctx, makeItemB("chunk-summary-item-2", "hello beta"))
+	it2, err := s.InsertItem(ctx, makeSchemaItem("chunk-summary-item-2", "hello beta"))
 	if err != nil {
 		t.Fatalf("InsertItem 2: %v", err)
 	}
 
-	// Deterministic unit vector: [1, 0, 0, ...]. WriteChunk only
+	// Deterministic unit vector: [1, 0, 0,...]. WriteChunk only
 	// requires len == EmbeddingDim; the exact bits are irrelevant to
 	// the topic_summary round-trip.
 	vec := make([]float32, EmbeddingDim)
@@ -87,7 +87,7 @@ func setupChunkForSummaryTest(t *testing.T, s *Store) (int64, []int64) {
 // UpdateChunkTopicSummary the value flows back verbatim.
 func TestChunk_TopicSummary_InitialNULL_UpdateRoundTrip(t *testing.T) {
 	ctx := context.Background()
-	s := openStoreBAt(t, t.TempDir())
+	s := openSchemaStoreAt(t, t.TempDir())
 	t.Cleanup(func() { _ = s.Close() })
 
 	chunkID, itemIDs := setupChunkForSummaryTest(t, s)
@@ -149,7 +149,7 @@ func TestChunk_TopicSummary_InitialNULL_UpdateRoundTrip(t *testing.T) {
 // SummaryWorker can complete-no-op rather than dead-letter the row.
 func TestChunk_TopicSummary_UpdateMissingChunkID_ReturnsErrChunkNotFound(t *testing.T) {
 	ctx := context.Background()
-	s := openStoreBAt(t, t.TempDir())
+	s := openSchemaStoreAt(t, t.TempDir())
 	t.Cleanup(func() { _ = s.Close() })
 
 	err := s.UpdateChunkTopicSummary(ctx, 99999, "any summary")
@@ -164,7 +164,7 @@ func TestChunk_TopicSummary_UpdateMissingChunkID_ReturnsErrChunkNotFound(t *test
 // value, and the OLD value is gone from every read path.
 func TestChunk_TopicSummary_UpdateTwice_SecondReplacesFirst(t *testing.T) {
 	ctx := context.Background()
-	s := openStoreBAt(t, t.TempDir())
+	s := openSchemaStoreAt(t, t.TempDir())
 	t.Cleanup(func() { _ = s.Close() })
 
 	chunkID, itemIDs := setupChunkForSummaryTest(t, s)

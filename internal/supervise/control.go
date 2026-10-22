@@ -1,7 +1,7 @@
 package supervise
 
 // The control directory: single-instance lock, control record,
-// explicit-stop marker and restart requests (SR-16.2).
+// explicit-stop marker and restart requests.
 //
 // # Location
 //

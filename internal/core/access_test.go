@@ -1,6 +1,6 @@
 package core_test
 
-// Scope: the access gate (access.go; SR-11.3, SR-3.4, SR-13) as core
+// Scope: the access gate (access.go) as core
 // applies it to every message read, every annotate and every membership
 // read, with nothing declared.
 //
@@ -18,7 +18,7 @@ package core_test
 //     refuses with core.RefusalVisibilityConfigMissing (kind
 //     core.AccessRefusalVisibilityConfigMissing, step 3), or refuses
 //     with core.RefusalCallerIdentityMissing (kind
-//     core.AccessRefusalCaller). Annotate is admin only (b.hat): in
+//     core.AccessRefusalCaller). Annotate is admin only: in
 //     every state but open mode, the disabled one included, it refuses
 //     with *core.OperatorRefusalError ("admin caller required") ahead
 //     of the gate and of the ingest gate. A refusal carries no page,
@@ -30,8 +30,8 @@ package core_test
 //     availability gates seeded down: the access refusal wins (the
 //     row's reason is the access refusal, never the availability
 //     reason), and open and disabled modes keep the availability
-//     reason unchanged. The membership reads take no availability gate
-//     (SR-8.1), so they run only with the gates up.
+//     reason unchanged. The membership reads take no availability gate,
+//     so they run only with the gates up.
 //   - The refused query_log row's contents and when it is written, for
 //     the caller refusals and step 3: logging off, a continuation, k
 //     absent, an unknown mode, the state-directory form over an
@@ -245,7 +245,7 @@ type readKindA struct {
 	name     string
 	annotate bool
 	// membership marks a membership read: no availability gate applies
-	// to it (SR-8.1), so it runs only with the gates up.
+	// to it, so it runs only with the gates up.
 	membership bool
 	// logMode is the mode a refused query_log row records for a fresh
 	// query; empty for a continuation and annotate, which log nothing.
@@ -383,7 +383,7 @@ func TestAccessGate_RefusalTable(t *testing.T) {
 
 					switch {
 					case k.annotate && st.d.Kind != core.DeploymentOpen:
-						// Admin only (b.hat): outside open mode the
+						// Admin only: outside open mode the
 						// undeclared caller gets the operator refusal,
 						// ahead of the gate's own outcome and of the
 						// ingest gate, and nothing is written or logged.
@@ -615,7 +615,7 @@ func TestAccessGate_RunsBeforeEverythingElse(t *testing.T) {
 
 	cases := []struct {
 		name string
-		// annotate: the admin-only refusal (b.hat) is expected rather
+		// annotate: the admin-only refusal is expected rather
 		// than the gate's.
 		annotate bool
 		run      func() error

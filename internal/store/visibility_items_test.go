@@ -1,7 +1,6 @@
 package store
 
-// Store-level visibility contract on the item primitives (SR-12.1,
-// SR-12.4; Epic 8 t1.4oh.9c).
+// Store-level visibility contract on the item primitives.
 //
 // Scope: ConversationRestriction as applied in store query construction
 // by ListItems, CountItems, LexicalSearch and LexicalSearchAny, and the
@@ -27,7 +26,7 @@ package store
 //     then KNN over those candidate IDs) pages past vec0MaxK within the
 //     visible population: more than vec0MaxK visible embedded items all
 //     come back once, in rank order, and no invisible one does;
-//   - the annotate path's two primitives (SR-12.4 item 9):
+//   - the annotate path's two primitives:
 //     LookupItemByExternalIDWithin and AttachAnnotationsWithin. An item
 //     outside the restriction (including a NULL- or empty-scope item under
 //     any restriction) gives ErrNotFound with the same text as a
@@ -774,7 +773,7 @@ func seedVisBulkStore(t *testing.T, visible, invisible int) *visBulkFixture {
 	return fx
 }
 
-// TestVisibilityItems_RestrictedKNNPagesPastVec0MaxK is b.e4t under
+// TestVisibilityItems_RestrictedKNNPagesPastVec0MaxK exercises paging under
 // restriction: the semantic leg's restricted read over more than vec0MaxK
 // visible embedded items. The candidate set is what the leg collects,
 // ListItems under the restriction; the KNN over it must page across vec0

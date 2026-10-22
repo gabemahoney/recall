@@ -1,6 +1,6 @@
 package config
 
-// topics.yaml: the per-owner Topic caps (SR-4.1, SR-4.2, SR-4.4).
+// topics.yaml: the per-owner Topic caps.
 //
 // # Location
 //
@@ -129,7 +129,7 @@ func TopicsConfigKeys() []string {
 	return append([]string(nil), topicsConfigKeys...)
 }
 
-// topics.yaml defaults (SR-4.1).
+// topics.yaml defaults.
 const (
 	DefaultTopicsMaxTopics       = 100
 	DefaultTopicsMaxValues       = 25000

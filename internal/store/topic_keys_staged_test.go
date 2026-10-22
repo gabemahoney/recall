@@ -1,7 +1,6 @@
 package store_test
 
-// Scope: the staged alias add (topic_keys_staged.go; SR-7.1, SR-8.1, SR-8.2,
-// SR-8.3, SR-8.5; Resolutions 53 and 61).
+// Scope: the staged alias add (topic_keys_staged.go).
 //
 // Covered:
 //   - the lease transaction records a stage of kind alias add, and between it

@@ -1,8 +1,7 @@
 package core_test
 
-// Pagination cap-enforcement behavioral tests (ticket t3.o7w.4z.p1.z5,
-// end-to-end half). Covers the parts of the z5 acceptance that need to
-// run through the real QueryPage entry point over a real store:
+// Pagination cap-enforcement behavioral tests, end to end
+// through the real QueryPage entry point over a real store:
 //
 //   - Empty result set: one page, zero envelopes, HasMore=false, and the
 //     NextCursor field ABSENT on the wire (design pin: absent, not
@@ -59,7 +58,7 @@ func emptyFilter(t *testing.T) core.Filter {
 //     downstream JSON reader sees). If a future change set NextCursor
 //     to a pointer-to-empty-string, check (1) alone would still pass
 //     but check (2) would fail — that's the specific regression the
-//     ticket asks us to guard against.
+//     cap contract guards against.
 func assertCursorFieldAbsent(t *testing.T, page *core.Page) {
 	t.Helper()
 	if page.NextCursor != nil {
@@ -239,7 +238,7 @@ func TestQueryPage_QuotaExhaustedResume_ReturnsEmpty(t *testing.T) {
 	if page.HasMore {
 		t.Errorf("quota-exhausted resume: HasMore=true, want false")
 	}
-	// b.rgh: the quota<=0 early-return path runs no fetch, so it cannot
+	// the quota<=0 early-return path runs no fetch, so it cannot
 	// compute the truncation boolean itself and is consciously left
 	// signal-free (MoreBeyondBudget=false, pagination_engine.go:~234). Not
 	// a lie — the page that actually exhausted the budget already flipped
@@ -252,7 +251,7 @@ func TestQueryPage_QuotaExhaustedResume_ReturnsEmpty(t *testing.T) {
 }
 
 // minInt returns the smaller of two ints. Used to cap corpus-sized
-// test parameters against core.MaxK so E7's corpus growth doesn't
+// test parameters against core.MaxK so corpus growth doesn't
 // silently push a per-case k above the surface limit.
 func minInt(a, b int) int {
 	if a < b {

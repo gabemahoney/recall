@@ -1,6 +1,6 @@
 package acceptance
 
-// E15 SR-4.2 atomic-flip acceptance (t3.o7w.zn.r4.je).
+//   atomic-flip acceptance.
 //
 // # Contract under test
 //
@@ -89,7 +89,7 @@ const (
 	atomicFlipPreReleaseSnapshots = 5
 )
 
-// TestUpgrade_AtomicFlip_NoObservableMixedState drives the SR-4.2
+// TestUpgrade_AtomicFlip_NoObservableMixedState drives the
 // atomic-flip contract via the engine's pre-flip pause seam.
 func TestUpgrade_AtomicFlip_NoObservableMixedState(t *testing.T) {
 	t.Parallel()
@@ -347,7 +347,7 @@ func TestUpgrade_AtomicFlip_NoObservableMixedState(t *testing.T) {
 	// The subprocess opened its MCP surface after the flip.
 	// The one-shot CLI `recall query` uses the same core.QueryPage
 	// path the resident surfaces route through — spawning it here
-	// against the state dir verifies the SR-1.4 KNN filter serves
+	// against the state dir verifies the KNN filter serves
 	// hits under the NEW model.
 	// -----------------------------------------------------------------
 	queryCtx, queryCancel := context.WithTimeout(runCtx, 15*time.Second)

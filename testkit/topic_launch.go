@@ -1,7 +1,6 @@
 package testkit
 
-// The launchers' Topic transaction record (SR-8.5 part, SR-17.3, SR-17.6;
-// Epic 6b). Every Topic process testkit launches, a serve and every CLI
+// The launchers' Topic transaction record. Every Topic process testkit launches, a serve and every CLI
 // child of the same harness, runs with store.TopicTxLogEnvVar naming one
 // test-owned file, so a transaction a child ran is recorded whichever
 // process ran it. At the launching test's cleanup, after the processes it
@@ -64,6 +63,6 @@ func checkTopicTxLogFile(tb testing.TB, path string) {
 		return
 	}
 	if err := errors.Join(CheckTopicTxLimits(recs), CheckTopicTxSpacing(recs)); err != nil {
-		tb.Errorf("Topic transaction log check of the launched processes (SR-17.6): %v", err)
+		tb.Errorf("Topic transaction log check of the launched processes: %v", err)
 	}
 }

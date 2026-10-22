@@ -1,4 +1,4 @@
-# SR-10.4 recency-bias no-op-under-browse entry (t3.o7w.8b.og.ep).
+# recency-bias no-op-under-browse entry.
 #
 # Browse (no text) dispatches through browseQuery in core.Query and
 # returns BEFORE the decay call site — the "no text" guard falls out

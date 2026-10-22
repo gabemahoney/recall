@@ -1,15 +1,13 @@
 package store_test
 
-// Tests of the Topic lexical read (store.ReadTopicLexical; SR-2.2, SR-2.3,
-// SR-3.4, SR-6.2, SR-6.5; topic_lexical.go). The world is the testkit's
+// Tests of the Topic lexical read (store.ReadTopicLexical; topic_lexical.go). The world is the testkit's
 // search fixture (testkit.TopicSearchSeeds), seeded into the store as the
 // store's test-only seeder writes it. The core flow (flags, cursors, errors)
 // is core's topics_search_test.go; this file is what the store alone decides:
 // the owner's own statistics and rows, the rows a word may match, the order
 // and depth of the ranking, and that a read changes nothing.
 //
-// File name: SR-17.5 names topics_test.go for these tests; the store's Topic
-// tests are split by Epic and capability (topic_remove_test.go,
+// The store's Topic tests are split by capability (topic_remove_test.go,
 // topic_purge_test.go), so this one carries the lexical read's name.
 
 import (
@@ -88,7 +86,7 @@ func tlxRead(t *testing.T, s *store.Store, q store.TopicLexicalQuery) store.Topi
 		t.Fatalf("ReadTopicLexical(%q): %v", q.Text, err)
 	}
 	// Every existing matching, liveness, statistics, owner and cursor fixture
-	// also checks the frozen pre-b.ctw statement, including unchanged score bits.
+	// also checks the frozen pre-optimization statement, including unchanged score bits.
 	legacy, err := store.ReadLegacyTopicLexicalForTest(t.Context(), s, q)
 	if err != nil {
 		t.Fatalf("legacy lexical oracle: %v", err)
@@ -205,9 +203,9 @@ func TestTopicLexicalScopeByNumber(t *testing.T) {
 	}
 }
 
-// b.62o's rowid range can contain other Topics and owners. Exact membership,
+// The scoped rowid range can contain other Topics and owners. Exact membership,
 // pending-source placement and owner-wide BM25 statistics must survive the
-// seek. The frozen pre-b.ctw query independently checks both optimized scopes.
+// seek. The frozen pre-optimization query independently checks both optimized scopes.
 func TestTopicLexicalScopedMatchesAcrossTopics(t *testing.T) {
 	s := tpOpen(t)
 	seeds := testkit.TopicSearchSeeds()
@@ -505,7 +503,7 @@ func TestTopicLexicalStateDirMatchesOpenStore(t *testing.T) {
 	}
 }
 
-// TestTopicLexicalDepthAndOrder: the ranking is SR-6.5's order, Depth keeps
+// TestTopicLexicalDepthAndOrder: the ranking follows the contract,  Depth keeps
 // exactly the top candidates, and a resume is strictly after a place.
 func TestTopicLexicalDepthAndOrder(t *testing.T) {
 	s := tpOpen(t)
@@ -863,7 +861,7 @@ func tlxEqualBits(t *testing.T, got, want store.TopicLexicalPage) {
 	}
 }
 
-// b.ctw's direct value cursor must preserve owner-wide phrase statistics,
+// The direct value cursor must preserve owner-wide phrase statistics,
 // duplicate/token-equivalent words, ranking depth and every cursor boundary.
 // Keys deliberately contain no vocabulary word, so production selects that
 // path. Expected pages and resume positions come from the frozen old SQL.

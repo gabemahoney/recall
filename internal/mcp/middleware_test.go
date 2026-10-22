@@ -1,10 +1,10 @@
 package mcp
 
-// Dispatch-rejection middleware tests (SR-4.1 positive discrimination, SR-4.2
-// observer-only identity, SR-13.3 name-only unknown-tool rows). This file pins
+// Dispatch-rejection middleware tests (positive discrimination,
+// observer-only identity, name-only unknown-tool rows). This file pins
 // three things about dispatchRejectionMiddleware and its wiring:
 //
-//   - SR-4.2 identity: on EVERY path (recording, registered-name no-row,
+//   - identity: on EVERY path (recording, registered-name no-row,
 //     non-tools/call passthrough, nil-error success) the middleware returns the
 //     EXACT result and error values it received from the wrapped handler —
 //     asserted by pointer identity, not equality, so a future change that wraps
@@ -12,17 +12,17 @@ package mcp
 //     its distinctive argument bytes unchanged, to the wrapped handler. This is
 //     proven at the stub level by composing the middleware over a stub
 //     sdk.MethodHandler returning distinguished values; the stub composition is
-//     epic-sanctioned for the SR-4.2 identity test ONLY (the SR-8.3 no-mock rule
+//     permitted for the identity test ONLY (the no-mock rule
 //     applies to acceptance tests, not this unit).
 //
-//   - SR-4.1 positive discrimination: a row is produced IFF the wrapped handler
+//   - positive discrimination: a row is produced IFF the wrapped handler
 //     returned a non-nil Go error AND the attempted name is NOT a member of the
 //     canonical toolNames collection. A registered name with a Go error records
 //     nothing (that registered-name-with-Go-error case cannot be produced
-//     through a real server — the SR-4.3 invariant — so it is covered at stub
+//     through a real server — the invariant — so it is covered at stub
 //     level).
 //
-//   - SR-13.3 name only: an unknown name records exactly one row carrying the
+//   - name only: an unknown name records exactly one row carrying the
 //     attempted name as given, NO argument bytes (the recorder receives empty
 //     raw input; core's invocation-log builder stores that as {}, pinned end to
 //     end by the acceptance tests), and error_text == the Go error message. This
@@ -68,7 +68,7 @@ const (
 var mixedCaseQueryToolName = strings.ToUpper(queryToolName[:1]) + queryToolName[1:]
 
 // dispatchArgSentinel is distinctive argument text this file sends on unknown
-// names; an unknown-tool row must never carry it (SR-13.3).
+// names; an unknown-tool row must never carry it.
 const dispatchArgSentinel = "zq-dispatch-arg-sentinel-5a"
 
 // distinctiveArgs is a populated argument object carrying the sentinel in both
@@ -77,7 +77,7 @@ const distinctiveArgs = `{"` + dispatchArgSentinel + `-key":"` + dispatchArgSent
 
 // assertNameOnlyDispatchRow checks one captured unknown-tool row: class
 // mcp_dispatch, the attempted name exactly as given, empty raw input (no
-// argument bytes at all, SR-13.3), and error text free of the sentinel.
+// argument bytes at all), and error text free of the sentinel.
 func assertNameOnlyDispatchRow(t *testing.T, row rejectionRecord, attempted string) {
 	t.Helper()
 	if row.class != core.RejectionMCPDispatch {
@@ -140,7 +140,7 @@ func stubMiddlewareCall(
 // captureRecorder is a minimal RejectionRecorderFunc sink for the stub-level
 // tests: it appends the full row so a test can assert exactly-one/zero rows and
 // the captured field values. The through-the-real-server tests instead use
-// enforcement_test.go's newEnforcementSessionRecording capture (SR-9.4).
+// enforcement_test.go's newEnforcementSessionRecording capture.
 type captureRecorder struct {
 	rows []rejectionRecord
 }
@@ -154,7 +154,7 @@ func (c *captureRecorder) record(class core.RejectionClass, attempted string, ra
 	})
 }
 
-// TestMiddlewareObserverIdentity pins SR-4.2: on every path the middleware
+// TestMiddlewareObserverIdentity pins identity: on every path the middleware
 // returns the EXACT result and error values the wrapped handler produced.
 // Identity (pointer / errors.Is-on-the-same-value) is asserted, not equality,
 // so a future change that wraps or replaces either return value fails here.
@@ -270,15 +270,15 @@ func TestMiddlewareObserverIdentity(t *testing.T) {
 	}
 }
 
-// TestDispatchPositiveDiscrimination pins SR-4.1 at the stub level: the row
+// TestDispatchPositiveDiscrimination pins discrimination at the stub level: the row
 // condition keys on the attempted name being ABSENT from the canonical
 // collection, NEVER on the presence of a Go error.
 //
 //   - non-nil Go error + REGISTERED name => zero rows (the registered-name-with-
-//     Go-error case, which the SR-4.3 invariant prevents on a real server, so it
+//     Go-error case, which the invariant prevents on a real server, so it
 //     is proven here).
 //   - non-nil Go error + unknown name => exactly one row carrying the attempted
-//     name, no argument bytes (SR-13.3), class == RejectionMCPDispatch, and
+//     name, no argument bytes, class == RejectionMCPDispatch, and
 //     error_text == the Go error's message.
 func TestDispatchPositiveDiscrimination(t *testing.T) {
 	wrappedErr := errors.New("SDK-internal machinery error")
@@ -335,7 +335,7 @@ func largeDistinctiveArgs() json.RawMessage {
 	return json.RawMessage(b.String())
 }
 
-// TestDispatchUnknownNameArgumentShapes pins SR-13.3 over every argument shape
+// TestDispatchUnknownNameArgumentShapes pins name-only recording over every argument shape
 // a tools/call can carry on an unknown name: each records exactly one row with
 // the name and the same empty raw input, never any of the submitted bytes.
 // (Forwarding the arguments unchanged is pinned by
@@ -385,7 +385,7 @@ func TestDispatchUnknownNameArgumentShapes(t *testing.T) {
 // (a registered name in mixed case, a mistyped Topic-like name) — a call with
 // distinctive arguments via session.CallTool must surface a Go error to the
 // caller AND produce exactly one captured rejection row carrying the name
-// exactly as given, no argument bytes (SR-13.3) and the server-side error
+// exactly as given, no argument bytes and the server-side error
 // text; a subsequent valid call must still succeed, proving the middleware is
 // a pure observer that did not poison the session.
 func TestDispatchUnknownToolThroughRealServer(t *testing.T) {
@@ -434,7 +434,7 @@ func TestDispatchUnknownToolThroughRealServer(t *testing.T) {
 			}
 
 			// A subsequent valid call must still succeed: the observer did not
-			// corrupt the session. A no-text browse needs only intent (SR-5.2).
+			// corrupt the session. A no-text browse needs only intent.
 			res, verr := session.CallTool(ctx, &sdk.CallToolParams{
 				Name:      queryToolName,
 				Arguments: json.RawMessage(`{"mode":"browse","intent":"list newest items"}`),
@@ -452,7 +452,7 @@ func TestDispatchUnknownToolThroughRealServer(t *testing.T) {
 	}
 }
 
-// TestDispatchNilRecorderPin pins the SR-5.1 NOT-INSTALLED control: with a nil
+// TestDispatchNilRecorderPin pins the NOT-INSTALLED control: with a nil
 // recorder (newEnforcementSession leaves RecordRejection nil, so the middleware
 // is never registered), an unknown tool via the in-process session surfaces the
 // SAME Go error to the caller but records NOTHING. The error text is asserted

@@ -3,7 +3,7 @@
 package harness
 
 // Live end-to-end smoke test for the batch seam + real `claude -p`
-// invoker (SRD SR-13.5). Gated behind //go:build eval_live so untagged
+// invoker. Gated behind //go:build eval_live so untagged
 // `go test ./...` never dials Claude. Reachable only via the dedicated
 // make target; requires a logged-in Enterprise Claude host and MUST
 // succeed with no ANTHROPIC_API_KEY / ANTHROPIC_BASE_URL /
@@ -15,7 +15,7 @@ package harness
 // coverage those files already own.
 //
 // Artifacts (batch input, batch output, state dir) are logged after the
-// run and NOT deleted, so the Epic-t1.ou8.y2 acceptance criterion ("the
+// run and NOT deleted, so the acceptance criterion ("the
 // user can inspect the transcript/output to confirm --help discovery")
 // is satisfiable by hand off the retained JSON.
 
@@ -91,12 +91,12 @@ func TestLiveClaudeSmoke(t *testing.T) {
 	}
 
 	// 5) Batch input/output paths MUST be absolute, whitespace-free,
-	// and UNDER THE REPO ROOT (Epic t1.ou8.y2 amended permission model:
+	// and UNDER THE REPO ROOT (amended permission model:
 	// in-cwd Write is auto-accepted under --permission-mode acceptEdits;
 	// out-of-cwd Write remains DENIED). test/eval/.batch-tmp/ is
 	// git-ignored (see repo .gitignore). We create it under the module
 	// root discovered at build time; we do NOT delete the input/output
-	// files after the run — artifact retention is part of the SR-13.5
+	// files after the run — artifact retention is part of the
 	// acceptance criterion.
 	root, err := findModuleRoot()
 	if err != nil {
@@ -118,7 +118,7 @@ func TestLiveClaudeSmoke(t *testing.T) {
 
 	// 6) Wire the real seam. Leave Timeout at its default
 	// (DefaultBatchTimeout) so exactly one timeout layer governs the
-	// run (SR-11.1). Do NOT add any second timeout layer here.
+	// run. Do NOT add any second timeout layer here.
 	seam := &BatchSeam{
 		Invoker:      invoker,
 		StateDir:     state.StateDir,
@@ -199,7 +199,7 @@ func TestLiveClaudeSmoke(t *testing.T) {
 	}
 
 	// 9) RawInvocation must be non-empty for every result that carries
-	// a designation. In seam terms: every row EXCEPT the SR-6
+	// a designation. In seam terms: every row EXCEPT the
 	// per-question failure classes whose failure precedes designation
 	// (missing-entry, no-designation, duplicate-designation). Parse-
 	// error rows still carry RawInvocation. We approximate this by
@@ -225,7 +225,7 @@ func TestLiveClaudeSmoke(t *testing.T) {
 			continue
 		}
 		// Empty RawInvocation on an F row — check the error prefix:
-		// it must be one of the SR-6 pre-designation classes.
+		// it must be one of the pre-designation classes.
 		preDesignation := strings.HasPrefix(res.Error, errPrefixMissingEntry) ||
 			strings.HasPrefix(res.Error, errPrefixNoDesignation) ||
 			strings.HasPrefix(res.Error, errPrefixDuplicateDesignation)
@@ -269,7 +269,7 @@ func sanitizeForFilename(s string) string {
 }
 
 // assertPathSafe fails the test if p is not absolute or contains
-// whitespace — the amended permission model + SR-2.2 both require this.
+// whitespace — the amended permission model requires this.
 func assertPathSafe(t *testing.T, label, p string) {
 	t.Helper()
 	if !filepath.IsAbs(p) {

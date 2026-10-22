@@ -1,7 +1,6 @@
 package slackconn_test
 
-// Scope: the Q32 fallback (SR-5.4 Q32, the SR-5.2 Q32 rule; Epic 21
-// AC 2, finding half, and AC 3 for the band), in-process through the
+// Scope: the capped-read fallback (finding half, and for the band), in-process through the
 // testkit Slack harness against the fake's rescan variant, on the test
 // clock. Unless a case says otherwise, D (thread_reread_window) is
 // fakeslack.ShortRereadWindow, below the horizon, so the band (the part

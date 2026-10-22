@@ -1,8 +1,8 @@
 package core_test
 
-// Tests: SR-9 ingest-then-query race matrix (t3.o7w.cc.6t.e5).
+// Tests: ingest-then-query race matrix.
 //
-// The Epic DONE promise: content ingested but not yet embedded is
+// The visibility contract: content ingested but not yet embedded is
 // visible to lexical/browse immediately and to semantic once its
 // embedding lands — never an error while indexing is in flight. This
 // file proves that with ONE deterministic sequence (no sleeps, no
@@ -24,8 +24,8 @@ package core_test
 // No goroutines, no sleeps: DrainFull is synchronous. The ingest step
 // runs through h.Sink (already present on the Handle).
 //
-// TestSR9_PendingItemDoesNotHideEmbeddedItems pins the steady state of
-// continuous ingestion (b.xtx): the corpus is embedded and one newer
+// TestPendingItemDoesNotHideEmbeddedItems pins the steady state of
+// continuous ingestion: the corpus is embedded and one newer
 // item still waits on its embed row. That pending item must not change
 // what the semantic leg returns, in semantic or hybrid mode.
 //
@@ -47,28 +47,28 @@ import (
 )
 
 // freshItemRC returns the ingest.NewItem the race sequence appends to
-// the corpus. External ID is synthetic (SR-10.1 unaffected) and its
+// the corpus. External ID is synthetic (outside the fixture-literal rule) and its
 // text carries the paraphrase-cluster keywords for cost_surprise so
 // the fake's designed similarity places it near the cost-surprise
 // concept query.
 func freshItemRC() *ingest.NewItem {
 	return &ingest.NewItem{
 		Source:     testkit.SourceSlackfake,
-		ExternalID: "synthetic-sr9-race-fresh",
+		ExternalID: "synthetic-query-race-fresh",
 		Scope:      testkit.ChannelEngInfraEmberwatch,
 		Timestamp:  time.Date(2099, 6, 1, 12, 0, 0, 0, time.UTC),
-		Author:     "synthetic-sr9-race",
-		SourceRef:  "synthetic-sr9-race-ref",
+		Author:     "synthetic-query-race",
+		SourceRef:  "synthetic-query-race-ref",
 		// Text contains cost_surprise concept keywords AND the token
 		// TokenBeacon so a lexical query for TokenBeacon retrieves it
 		// immediately — proving lexical never waits on the queue.
-		Text: "synthetic sr9 race fresh item — unexpected cost surge in monthly infrastructure spending Nimbus7Beacon",
+		Text: "synthetic query race fresh item — unexpected cost surge in monthly infrastructure spending Nimbus7Beacon",
 	}
 }
 
-// TestSR9_RaceMatrixVisibility runs the deterministic sequence and
+// TestQueryRaceMatrixVisibility runs the deterministic sequence and
 // asserts the three visibility states in one t.Run-free flow.
-func TestSR9_RaceMatrixVisibility(t *testing.T) {
+func TestQueryRaceMatrixVisibility(t *testing.T) {
 	ctx := context.Background()
 
 	ct, err := testkit.NewFakeConceptTable()
@@ -216,10 +216,10 @@ func TestSR9_RaceMatrixVisibility(t *testing.T) {
 	}
 }
 
-// TestSR9_PendingItemDoesNotHideEmbeddedItems ingests one fresh item into
+// TestPendingItemDoesNotHideEmbeddedItems ingests one fresh item into
 // a fully embedded corpus and queries before its embed row is drained.
 // Every item is a KNN candidate, so the pending one is too, and before
-// b.xtx its missing vector emptied the whole KNN with no error: semantic
+// the fix, its missing vector emptied the whole KNN with no error: semantic
 // mode returned nothing and hybrid kept only its lexical leg.
 //
 // At k=MaxK the semantic leg returns every embedded item, so:
@@ -229,7 +229,7 @@ func TestSR9_RaceMatrixVisibility(t *testing.T) {
 //     lexical leg matches. HybridTrioAConceptualOnly is among them and
 //     shares no token with HybridQueryText, so only the semantic leg
 //     can return it.
-func TestSR9_PendingItemDoesNotHideEmbeddedItems(t *testing.T) {
+func TestPendingItemDoesNotHideEmbeddedItems(t *testing.T) {
 	ctx := context.Background()
 	h := loadSemanticSM(t)
 	f, err := core.NewFilter(core.FilterSpec{})
@@ -253,7 +253,7 @@ func TestSR9_PendingItemDoesNotHideEmbeddedItems(t *testing.T) {
 	}
 
 	fresh := freshItemRC()
-	fresh.ExternalID = "synthetic-sr9-pending-fresh"
+	fresh.ExternalID = "synthetic-query-pending-fresh"
 	if err := testingester.New([]ingest.Event{{Kind: ingest.KindNewItem, NewItem: fresh}}).
 		Run(ctx, h.Sink); err != nil {
 		t.Fatalf("ingest fresh: %v", err)

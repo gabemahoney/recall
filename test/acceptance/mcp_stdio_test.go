@@ -1,7 +1,7 @@
 package acceptance
 
 // mcp_stdio_test.go — cross-transport parity for the `recall mcp-stdio`
-// bridge (E2 Task 7 subtask t3.8ym.ak.7e.eq; SR-5.1 / SR-8.3). Scope:
+// bridge. Scope:
 // decoded tool-call results for recall_query, recall_status and
 // recall_annotate must be IDENTICAL whether a client speaks to the resident MCP surface over
 // its loopback Streamable HTTP transport OR to the stdio bridge that
@@ -34,10 +34,10 @@ package acceptance
 // serve restarts, upstream loss, exit status) lives in
 // mcp_stdio_failure_test.go, which reuses the spawn seam
 // (spawnBridgeCapturingStderr / bridgeSession) below. Results under MCP
-// protocol revision 2026-07-28 (b.tzh) live in mcp_stdio_protocol_test.go,
+// protocol revision 2026-07-28 live in mcp_stdio_protocol_test.go,
 // which speaks raw JSON-RPC to a bridge from the same seam (bridgeCommand).
 //
-// # Caller declaration through the bridge (SR-11.1, SR-11.5)
+// # Caller declaration through the bridge
 //
 // The bridge's own half of the caller declaration is also pinned here,
 // through spawnBridgeDeclaring (the declaring variant of the spawn seam:
@@ -67,19 +67,18 @@ package acceptance
 //   - a declared value that cannot be an HTTP header value is refused at
 //     start with mcp.UnrepresentablePrincipalText, the value is not
 //     echoed, stdout stays empty and nothing is dialled;
-//   - a bridge with no declaration in a connector deployment (Epic 10's
-//     connector fixture, Epic 11's poster-paging state) starts normally:
+//   - a bridge with no declaration in a connector deployment (the
+//     connector fixture, the poster-paging state) starts normally:
 //     recall_query (fresh and cursor) and the membership reads
 //     (recall_poster_conversations, recall_conversation_members) give
-//     core.RefusalCallerIdentityMissing, recall_annotate (admin only,
-//     b.hat) core.RefusalAdminCallerRequired, recall_topic_usage (a Topic
+//     core.RefusalCallerIdentityMissing, recall_annotate (admin only) core.RefusalAdminCallerRequired, recall_topic_usage (a Topic
 //     call, which needs an accepted caller or admin) the one
 //     core.RefusalAcceptedCallerIdentityRequired, and the poster record
 //     tools and recall_status succeed.
 //
 // Not covered here: the CLI flag surface (cmd/recall), serve's
-// per-request header read and the gate's use of the declaration (later
-// Tasks), and the invocation-log row of the start refusal
+// per-request header read and the gate's use of the declaration (later), and
+// the invocation-log row of the start refusal
 // (invocation_log_cli_rows_test.go).
 
 import (
@@ -165,7 +164,7 @@ type bridgeSession struct {
 // connects an SDK client over go-sdk's mcp.CommandTransport, returning
 // the live session plus the underlying *exec.Cmd.
 //
-// GUARD (PM-required, SR-2.1): mcpPort MUST be the concrete resolved
+// GUARD: mcpPort MUST be the concrete resolved
 // non-zero port of the resident surface. The harness's serve may have
 // been started with an ephemeral --mcp-port 0, but the resolved
 // ServeHarness.MCPPort is always a real port; passing 0 across the
@@ -308,9 +307,9 @@ func spawnBridgeCapturingStderr(t *testing.T, stateDir string, mcpPort int, decl
 func bridgeCommand(t *testing.T, stateDir string, mcpPort int, decl bridgeDeclaration, stderr *safeBuffer) *exec.Cmd {
 	t.Helper()
 
-	// PM guard: never let an ephemeral 0 cross the process boundary.
+	// Port guard: never let an ephemeral 0 cross the process boundary.
 	if mcpPort <= 0 {
-		t.Fatalf("spawnBridge: refusing to spawn bridge with non-concrete --mcp-port %d (SR-2.1); pass the resident harness's resolved MCPPort", mcpPort)
+		t.Fatalf("spawnBridge: refusing to spawn bridge with non-concrete --mcp-port %d; pass the resident harness's resolved MCPPort", mcpPort)
 	}
 
 	bin, err := testkit.EnsureRecallBinary()
@@ -320,10 +319,10 @@ func bridgeCommand(t *testing.T, stateDir string, mcpPort int, decl bridgeDeclar
 
 	// The bridge inherits the global --state-dir flag but does not open
 	// the store itself (the resident process owns it); passing it keeps
-	// the invocation contract identical across surfaces (SR-2.1).
+	// the invocation contract identical across surfaces.
 	// The base is serveEnv(), so the bridge, like every recall child,
 	// runs with XDG_CONFIG_HOME on the harness config home and
-	// RECALL_SECRETS_FILE pinned to empty (SR-18.3): it never resolves
+	// RECALL_SECRETS_FILE pinned to empty: it never resolves
 	// a developer's config or secrets file. Its sidecar endpoints stay on
 	// the closed pin, checked after the declaration's own entries.
 	cmd := exec.Command(bin, decl.command(stateDir, mcpPort)...)
@@ -373,7 +372,7 @@ func TestMCPStdio_HealthyParity(t *testing.T) {
 		})
 		httpPage := decodePage(t, callTool(t, http, toolQuery, args))
 		bridgePage := decodePage(t, callTool(t, bridge, toolQuery, args))
-		// SR-2.1: each fresh query mints its own unique v4 request-id, so
+		// each fresh query mints its own unique v4 request-id, so
 		// the HTTP and bridge calls (two independent fresh queries against
 		// one resident) legitimately carry DISTINCT request_ids. Everything
 		// else on the page must still be byte-identical. First strengthen
@@ -391,13 +390,13 @@ func TestMCPStdio_HealthyParity(t *testing.T) {
 	t.Run("recall_status", func(t *testing.T) {
 		httpStatus := decodeStatus(t, callTool(t, http, toolStatus, map[string]any{}))
 		bridgeStatus := decodeStatus(t, callTool(t, bridge, toolStatus, map[string]any{}))
-		// Exact scalar/text equality (SR-5.2): the whole availability
+		// Exact scalar/text equality: the whole availability
 		// snapshot must match field-for-field across transports.
 		assertJSONEqual(t, "recall_status snapshot", httpStatus, bridgeStatus)
 	})
 
 	t.Run("recall_annotate_error_path", func(t *testing.T) {
-		// Deterministic error path (PM-approved): a valid item reference
+		// Deterministic error path (approved): a valid item reference
 		// with zero tags AND zero entries is core.EmptyAnnotateError,
 		// state-independent. Both transports must surface IsError=true
 		// with byte-identical error text. Healthy-path mutation parity is
@@ -416,7 +415,7 @@ func TestMCPStdio_HealthyParity(t *testing.T) {
 // down (FakeTEIServer.SetHealthy(false); serve itself stays up) every
 // tool behaves identically across both transports.
 //
-// recall_query and recall_annotate are REFUSING tools: the SR-8 gate
+// recall_query and recall_annotate are REFUSING tools: the gate
 // sits before their work, so both return IsError=true with a
 // byte-identical refusal message on each transport. recall_status is a
 // REPORTING tool: it does NOT refuse — it succeeds and REPORTS
@@ -429,7 +428,7 @@ func TestMCPStdio_BackendUnavailableParity(t *testing.T) {
 	http, bridge := startBackendDownParityHarness(t)
 
 	// recall_query is a REFUSING tool that ALSO mints a per-fresh-query
-	// SR-2.3 request-id: the refusal payload is `<reason>\nrequest_id:
+	// request-id: the refusal payload is `<reason>\nrequest_id:
 	// <uuid>`, and the two transports run independent fresh queries so
 	// they legitimately carry DISTINCT ids. Exact-text parity would flake
 	// on that by-design distinctness, so recall_query is asserted with a
@@ -437,7 +436,7 @@ func TestMCPStdio_BackendUnavailableParity(t *testing.T) {
 	// tolerates the value difference (mirrors the HTTP/stdio id-distinct
 	// handling in the healthy-parity recall_query case above). recall_
 	// annotate is a REFUSING tool with NO id (IngestRefusalError is out of
-	// SR-2.3 scope), so it stays a byte-identical exact-text parity check.
+	// scope), so it stays a byte-identical exact-text parity check.
 	t.Run("recall_query", func(t *testing.T) {
 		args := withDefaultMCPIntent(map[string]any{"mode": string(coretype.RetrievalModeSemantic), "text": testkit.TokenSolo})
 		httpRes := callTool(t, http, toolQuery, args)
@@ -466,13 +465,13 @@ func TestMCPStdio_BackendUnavailableParity(t *testing.T) {
 
 // startParityHarness starts one healthy resident `recall serve` (fake
 // tier default) and returns an HTTP session and a stdio-bridge session,
-// both attached to the SAME resolved MCP port. The PM guard lives in
+// both attached to the SAME resolved MCP port. The Port guard lives in
 // spawnBridge; here we thread the harness's resolved MCPPort — never 0.
 //
 // The state dir is settled (prepareSettledStateDir): serve starts with no
 // queued work, so its chunk worker writes no chunk row into search_fts
 // between the HTTP and the bridge call and the two lexical scores compare
-// exactly (b.8f6).
+// exactly.
 func startParityHarness(t *testing.T) (*sdk.ClientSession, *sdk.ClientSession) {
 	t.Helper()
 	h := prepareSettledStateDir(t)
@@ -518,7 +517,7 @@ func startBackendDownParityHarness(t *testing.T) (*sdk.ClientSession, *sdk.Clien
 func dialBothTransports(t *testing.T, harness *testkit.ServeHarness) (*sdk.ClientSession, *sdk.ClientSession) {
 	t.Helper()
 
-	// PM guard, asserted at the call site too: the resident's resolved
+	// Port guard, asserted at the call site too: the resident's resolved
 	// port is what crosses into the bridge.
 	if harness.MCPPort <= 0 {
 		t.Fatalf("harness MCPPort = %d; expected a resolved non-zero port before spawning bridge", harness.MCPPort)
@@ -557,7 +556,7 @@ func assertJSONEqual(t *testing.T, what string, httpVal, bridgeVal any) {
 }
 
 // assertWellFormedRequestID pins that a recall_query page carries a
-// non-nil request_id (SR-2.1: minted on every fresh query) whose value is
+// non-nil request_id (minted on every fresh query) whose value is
 // a canonical lowercase v4 UUID. Called on BOTH transports before the
 // per-request id is normalised out of the cross-transport equality check:
 // the two transports run independent fresh queries and so legitimately
@@ -566,7 +565,7 @@ func assertJSONEqual(t *testing.T, what string, httpVal, bridgeVal any) {
 func assertWellFormedRequestID(t *testing.T, what string, page *core.Page) {
 	t.Helper()
 	if page.RequestID == nil {
-		t.Fatalf("%s: request_id absent; SR-2.1 mints one on every fresh query", what)
+		t.Fatalf("%s: request_id absent; the contract mints one on every fresh query", what)
 	}
 	if !testkit.WellFormedRequestID(*page.RequestID) {
 		t.Errorf("%s: request_id %q is not a canonical lowercase v4 UUID", what, *page.RequestID)
@@ -597,19 +596,19 @@ func assertErrorParity(t *testing.T, what string, httpRes, bridgeRes *sdk.CallTo
 	}
 }
 
-// refusalIDLineSep is the SR-2.3 MCP adjacency separator: a refusal's
+// refusalIDLineSep is the MCP adjacency separator: a refusal's
 // reason and its request_id line share one TextContent, newline-joined
 // (internal/mcp/server.go).
 const refusalIDLineSep = "\nrequest_id: "
 
 // assertRefusalReasonParityDistinctID pins cross-transport parity for a
-// REFUSING tool that mints a per-fresh-query SR-2.3 request-id. Both
+// REFUSING tool that mints a per-fresh-query request-id. Both
 // transports must return IsError=true; the REASON line (everything before
 // the adjacent `\nrequest_id: <uuid>` line) must be BYTE-IDENTICAL across
 // transports; and BOTH ids must be well-formed v4 UUIDs — but their
 // VALUES are allowed to differ, because each transport runs an
 // independent fresh query and so legitimately mints a distinct id
-// (SR-2.1). This is the refusal-path analogue of the healthy-parity
+// This is the refusal-path analogue of the healthy-parity
 // recall_query handling (assertWellFormedRequestID + id normalisation).
 func assertRefusalReasonParityDistinctID(t *testing.T, what string, httpRes, bridgeRes *sdk.CallToolResult) {
 	t.Helper()
@@ -636,13 +635,13 @@ func assertRefusalReasonParityDistinctID(t *testing.T, what string, httpRes, bri
 }
 
 // splitRefusalID splits a refusal payload into its reason line and the
-// adjacent request_id value, fatalling if the SR-2.3 `\nrequest_id: `
+// adjacent request_id value, fatalling if the `\nrequest_id: `
 // separator is absent (a fresh-query refusal always carries one).
 func splitRefusalID(t *testing.T, what, text string) (reason, id string) {
 	t.Helper()
 	idx := strings.LastIndex(text, refusalIDLineSep)
 	if idx < 0 {
-		t.Fatalf("%s: refusal text %q missing adjacent %q line (SR-2.3)", what, text, refusalIDLineSep)
+		t.Fatalf("%s: refusal text %q missing adjacent %q line", what, text, refusalIDLineSep)
 	}
 	return text[:idx], text[idx+len(refusalIDLineSep):]
 }
@@ -797,7 +796,7 @@ type declarationForwardingCase struct {
 	want string
 }
 
-// TestMCPStdio_DeclarationForwarding pins SR-11.1 for the bridge: each
+// TestMCPStdio_DeclarationForwarding pins for the bridge: each
 // bridge attaches to one open-mode resident through its own recording
 // proxy at its first tool call, after initialize and tools/list, drives
 // several tool calls, then closes. Every recorded request carries
@@ -917,7 +916,7 @@ func assertUpstreamPrincipal(t *testing.T, reqs []upstreamRequest, want string) 
 	}
 }
 
-// TestMCPStdio_DeclarationForwardedOnReattach pins SR-11.1 across a
+// TestMCPStdio_DeclarationForwardedOnReattach pins across a
 // reattach: a bridge declaring a literal caller attaches to serve
 // through a recording proxy at its first tool call, serve restarts on
 // the same port, and the next call, on the same stdio session, is served
@@ -1261,13 +1260,13 @@ const noDeclarationCursorK = 1
 // call would be a real mutation if the gate let it through.
 const noDeclarationAnnotateTag = "bridge-no-declaration"
 
-// TestMCPStdio_NoDeclarationConnectorDeployment pins SR-11.5 for the
+// TestMCPStdio_NoDeclarationConnectorDeployment pins for the
 // bridge: in a connector deployment (the poster-paging state served
 // with both fixture instances, connectorServeEnv's fake sidecars) a
 // bridge with no declaration starts normally. recall_query, fresh and
 // continuing a real cursor, and both membership reads return
 // core.RefusalCallerIdentityMissing as a tool error, and
-// recall_annotate, admin only (b.hat), core.RefusalAdminCallerRequired,
+// recall_annotate, admin only, core.RefusalAdminCallerRequired,
 // and recall_topic_usage core.RefusalAcceptedCallerIdentityRequired;
 // recall_poster_list, recall_poster_get and recall_status succeed.
 //

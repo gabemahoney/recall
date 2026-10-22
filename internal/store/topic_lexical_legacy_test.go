@@ -1,7 +1,7 @@
 package store
 
 // Frozen bf4f5b0 across-Topics candidate and ranking SQL supplies an independent
-// result oracle for b.ctw. Only the unchanged shared placement/liveness rules
+// result oracle for the optimized lexical query. Only the unchanged shared placement/liveness rules
 // are reused. This is test-only and never selects the production read path.
 
 import (
@@ -59,7 +59,7 @@ func (q topicLegacyQueryer) QueryContext(ctx context.Context, _ string, args ...
 	return q.rowQueryer.QueryContext(ctx, q.statement, args...)
 }
 
-// ReadLegacyTopicLexicalForTest runs the pre-b.ctw statement with the same
+// ReadLegacyTopicLexicalForTest runs the pre-optimization statement with the same
 // tokenization, arguments and read snapshot as the production entry point.
 func ReadLegacyTopicLexicalForTest(ctx context.Context, s *Store, q TopicLexicalQuery) (TopicLexicalPage, error) {
 	words, err := topicWordTokenizer.tokenWords(ctx, topicQueryWords(q.Text))

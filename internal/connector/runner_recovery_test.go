@@ -1,6 +1,6 @@
 package connector_test
 
-// Scope: the cycle runner's SR-4.3 recovery rules and its SR-5.2
+// Scope: the cycle runner's recovery rules and its
 // request accounting, driven with the testkit scripted fake connector
 // (with its optional re-auth, rate-limit, condition and request-count
 // hooks) and test clock over a real store:
@@ -585,7 +585,7 @@ func TestCycle_RateLimitedFetchMovesNoCursor(t *testing.T) {
 }
 
 // TestCycle_HealthStatePrecedenceKeepsTheRateLimitFlag pins the state a
-// cycle records (SR-14.3): an instance-wide failure, then backfilling,
+// cycle records: an instance-wide failure, then backfilling,
 // then the connector's cycle condition, then rate_limited, then ok. The
 // rate-limited flag is the cycle's whatever the state. While
 // backfilling outranks a condition, the condition's detail is the

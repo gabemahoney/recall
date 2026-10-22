@@ -1,6 +1,6 @@
 package supervise
 
-// Link-time test-build hook (SR-18.4).
+// Link-time test-build hook.
 //
 // Process-level supervisor tests run `recall supervise run` against a fake
 // child instead of a real `recall serve`. The substitution is a link-time

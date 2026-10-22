@@ -1,6 +1,6 @@
 package mcp
 
-// MCP recall_status binding tests (t3.o7w.kh.33.4s — MCP half).
+// MCP recall_status binding tests (MCP surface).
 //
 // The recall_status tool is a nullary render-over-a-shared-struct: it
 // takes no arguments (statusInputSchema pins additionalProperties=
@@ -8,7 +8,7 @@ package mcp
 // returns the shared availability.Status as BOTH StructuredContent
 // (the machine contract) and a single TextContent block (byte-
 // identical JSON — the fallback for MCP clients that don't consume
-// StructuredContent). Per design decision D2 the tool ALWAYS returns
+// StructuredContent). The tool ALWAYS returns
 // a success result — a down path is data, not an error.
 //
 // This file exercises the render surface directly: handleStatus is
@@ -25,7 +25,7 @@ package mcp
 //     object surfaces as IsError=true (the schema is the first line
 //     of defense; this pins the handler's defense-in-depth branch).
 //
-// One variant is a degraded connector deployment (SR-14.4): the
+// One variant is a degraded connector deployment: the
 // embedder alone down, carrying the served-modes element, which both
 // renderings must carry verbatim. Its mode values are the coretype
 // retrieval-mode wire strings (this package cannot import testkit; the
@@ -112,7 +112,7 @@ func mcpStatusCases() []mcpStatusCase {
 			},
 		},
 		{
-			// SR-14.4: a degraded connector deployment (the embedder alone
+			// a degraded connector deployment (the embedder alone
 			// down) lists the modes it still serves, for every caller.
 			name: "connector_deployment_embedder_down_served_modes",
 			in: availability.Status{
@@ -174,7 +174,7 @@ func textOfResult(res *sdk.CallToolResult) string {
 	return out
 }
 
-// TestStatusMCP_StructuredContentMatchesStub is the D2-plus-render
+// TestStatusMCP_StructuredContentMatchesStub covers the status-result and rendering
 // pin. For every state combination the result must be non-error, the
 // StructuredContent must be an availability.Status field-identical to
 // the stub, and StatusFunc must have been invoked exactly once.
@@ -186,7 +186,7 @@ func TestStatusMCP_StructuredContentMatchesStub(t *testing.T) {
 			stub := countingStatusStub(tc.in, &calls)
 			res, err := handleStatus(context.Background(), emptyReq(), stub)
 			if err != nil {
-				t.Fatalf("handleStatus returned err=%v (want nil for D2)", err)
+				t.Fatalf("handleStatus returned err=%v (want nil)", err)
 			}
 			if res == nil {
 				t.Fatalf("handleStatus returned nil result")
@@ -249,7 +249,7 @@ func TestStatusMCP_TextContentEqualsStructuredContent(t *testing.T) {
 // the defense-in-depth layer. The stray-argument reject is ENFORCED
 // upstream in the registration wrapper (schemaValidator.validate against
 // additionalProperties=false) — NOT by the SDK boundary itself, which
-// (b.sa4) never validated arguments against the input schema. This test
+// previously never validated arguments against the input schema. This test
 // exercises handleStatus DIRECTLY, below that wrapper, pinning the
 // retained in-handler probe: if a client somehow reaches handleStatus
 // with a non-empty object, it MUST surface IsError=true with a message
@@ -342,7 +342,7 @@ const (
 )
 
 // TestStatusMCP_SupervisorBlockCarriedVerbatim pins that a status with
-// a supervisor block (SR-16.4) comes back verbatim in both
+// a supervisor block comes back verbatim in both
 // StructuredContent and the TextContent JSON, every child field
 // included: a stopped supervisor with serve in backoff; every child the
 // supervisor runs with serve started degraded (both sidecars named) and

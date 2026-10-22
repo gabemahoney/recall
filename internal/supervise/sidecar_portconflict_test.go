@@ -1,6 +1,6 @@
 package supervise_test
 
-// Scope: an unknown holder of a sidecar's port (SR-16.4, Epic 4 AC 1),
+// Scope: an unknown holder of a sidecar's port,
 // table-driven over the embedder's and the chunker's port. Before the
 // supervisor starts, the test starts its own foreign fake listening on
 // that port (it answers every request with 200, so only ownership tells

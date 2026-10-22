@@ -1,6 +1,6 @@
 package main
 
-// `recall install visibility-config --state-dir <dir>` (SR-16.1): the
+// `recall install visibility-config --state-dir <dir>`: the
 // hidden, CLI-only operator helper `make install` runs with the binary
 // it just installed, to write the empty visibility.yaml before any
 // connector exists.
@@ -43,7 +43,7 @@ package main
 //     established: nothing is written; the fixed warning on stderr
 //     (installVisibilityNotCreatedFormat). Non-admin reads stay refused
 //     with "visibility config missing" until the operator writes the
-//     file (SR-3.4).
+//     file.
 //
 // Each of these exits 0. Only an I/O failure (the file's presence cannot
 // be checked, the directory cannot be created, the file cannot be

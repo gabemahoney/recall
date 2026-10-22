@@ -1,7 +1,6 @@
 package core_test
 
-// Scope: the connector message path (ConnectorInstance.ApplyMessage,
-// SR-4.2, SR-4.4, Epic 9 AC 5) through the real store: idempotent
+// Scope: the connector message path (ConnectorInstance.ApplyMessage) through the real store: idempotent
 // re-delivery, edits decided on the raw-text hash and their
 // propagation, deletes and their propagation, re-delivery after a
 // delete, the fetched count, the author name at ingest, and the ingest

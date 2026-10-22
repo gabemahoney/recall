@@ -1,7 +1,7 @@
 package testkit
 
 // Helpers of the staged-add acceptance tests across processes
-// (test/acceptance/topics_bulk_test.go; SR-8.3, SR-7.5, SR-17.5). One file,
+// (test/acceptance/topics_bulk_test.go). One file,
 // so no other lane's helper changes.
 //
 //   - Names and figures: TopicBulkLongLeasePeriod (a lease period no wait
@@ -14,7 +14,7 @@ package testkit
 //   - A held MCP add: StartTopicMCPCall runs the add on a session without
 //     waiting; WaitTopicCall collects it. DialTopicDroppable gives a
 //     session over Streamable HTTP whose TCP connections the test can drop
-//     (reset) mid-call, the real dropped connection of SR-8.3.
+//     (reset) mid-call, the real dropped connection.
 //   - WaitTopicStageAbandoned polls until a stage is abandoned and no
 //     lease is unexpired.
 //

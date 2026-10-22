@@ -1,7 +1,7 @@
 package main
 
 // Flag-surface parse & validation tests for `recall query`
-// (t3.o7w.ad.pz.9r). Drives Execute in-process, asserts each dimension
+// Drives Execute in-process, asserts each dimension
 // of the flag surface maps into the grammar / is rejected with an
 // operator-actionable error naming the flag.
 //
@@ -25,8 +25,7 @@ import (
 )
 
 // runFlagsB is a thin wrapper around the package-local run helper so a
-// suffix keeps helper names distinct from Test Writer A's work in the
-// core package (unique per-file suffix per task-lead coordination).
+// suffix keeps these CLI helpers distinct from other query test helpers.
 func runFlagsB(t *testing.T, args ...string) (int, string, string) {
 	t.Helper()
 	return run(t, args...)
@@ -49,7 +48,7 @@ func TestQueryFlags_ValidTimestampParse_B(t *testing.T) {
 	}
 }
 
-// TestQueryFlags_InvalidTimestampsRejected_B covers the SR-5.2/SR-7.2
+// TestQueryFlags_InvalidTimestampsRejected_B covers the timestamp
 // contract: garbage timestamps produce a non-zero exit with a message
 // naming the offending flag.
 func TestQueryFlags_InvalidTimestampsRejected_B(t *testing.T) {
@@ -80,7 +79,7 @@ func TestQueryFlags_InvalidTimestampsRejected_B(t *testing.T) {
 // TestQueryFlags_KBoundaries_B pins the --k default/reject envelope
 // (default core.DefaultK=25; k must be in [1, core.MaxK=1000]). k=51 —
 // previously rejected as > the old MaxK=50 — is now ACCEPTED under the
-// b.h7s product decision that the caller controls page size.
+// product decision that the caller controls page size.
 func TestQueryFlags_KBoundaries_B(t *testing.T) {
 	cases := []struct {
 		name       string
@@ -116,7 +115,7 @@ func TestQueryFlags_KBoundaries_B(t *testing.T) {
 }
 
 // TestQueryFlags_FilterGrammar_B covers the --filter surface grammar
-// (C1, t3.o7w.ad.pz.9r as amended): a bare key parses as the key-exists
+// (key-exists grammar): a bare key parses as the key-exists
 // predicate, `key=` as strict empty-equality, only an empty key is
 // rejected; plus the "no flags at all → valid" case.
 func TestQueryFlags_FilterGrammar_B(t *testing.T) {
@@ -207,7 +206,7 @@ func TestParseFilterPairs_ThreeShapes_B(t *testing.T) {
 // TestParseFilterPairs_MentionsPosterIDKeepsColon_B pins that
 // `--filter mentions=<poster-id>` splits only at the first `=`: a
 // poster ID's `<instance>:<native>` colon must survive intact in the
-// value (placeholder poster from testkit, REQ-0).
+// value (placeholder poster from testkit).
 func TestParseFilterPairs_MentionsPosterIDKeepsColon_B(t *testing.T) {
 	got, err := parseFilterPairs([]string{coretype.MetaMentions + "=" + testkit.ContractPosterID})
 	if err != nil {
@@ -289,7 +288,7 @@ func TestQueryFlags_RepeatedFilterAccumulatesAsAND_B(t *testing.T) {
 	}
 }
 
-// TestQueryFlags_InvalidModeRejected_M pins the E2 --mode surface: an
+// TestQueryFlags_InvalidModeRejected_M pins the --mode surface: an
 // unknown mode string must fail parse with a non-zero exit and a
 // stderr message that names the flag and the valid mode set so an
 // operator can self-correct without reading the source. Case-sensitive
@@ -334,7 +333,7 @@ func TestQueryFlags_InvalidModeRejected_M(t *testing.T) {
 	}
 }
 
-// TestQueryFlags_ModeIgnoredWithoutText_M pins the SR-5.1 degenerate
+// TestQueryFlags_ModeIgnoredWithoutText_M pins the degenerate
 // framing at the CLI surface: with no positional text, --mode lexical
 // (or any other mode value, including semantic/hybrid) must not error
 // — the request short-circuits to browse in core. This prevents a
@@ -359,7 +358,7 @@ func TestQueryFlags_ModeIgnoredWithoutText_M(t *testing.T) {
 	}
 }
 
-// TestQueryFlags_DefaultModeIsSemantic_M pins the SR-5.1 E3 default at
+// TestQueryFlags_DefaultModeIsSemantic_M pins the default at
 // the CLI flag surface: `recall query <text>` with no --mode produces
 // JSON envelopes whose mode field is "semantic". Full e2e (paraphrase
 // recall, table/JSON agreement, filter composition) lives in
@@ -392,7 +391,7 @@ func TestQueryFlags_DefaultModeIsSemantic_M(t *testing.T) {
 			t.Fatalf("envelope[%d].mode not a JSON string: %v (%T)", i, e["mode"], e["mode"])
 		}
 		if mode != "semantic" {
-			t.Fatalf("envelope[%d].mode = %q, want \"semantic\" (SR-5.1 default flip)", i, mode)
+			t.Fatalf("envelope[%d].mode = %q, want \"semantic\" (the default)", i, mode)
 		}
 	}
 }
@@ -465,7 +464,7 @@ func TestQueryFlags_KDefaultVsExplicit_B(t *testing.T) {
 	}
 }
 
-// TestQueryFlags_IntentAccepted_B pins the SR-5.3 --intent surface at the
+// TestQueryFlags_IntentAccepted_B pins the --intent surface at the
 // parse tier: --intent is an optional raw pass-through with no validation
 // (empty, whitespace-only, and a real string all parse) — the core owns
 // trim/empty⇒NULL, so the CLI must never reject any value here.
@@ -526,7 +525,7 @@ func TestQueryFlags_IntentWithCursorRejected_B(t *testing.T) {
 	}
 }
 
-// TestQueryFlags_PosterWithCursorRejected_B pins that --poster (the SR-9.1
+// TestQueryFlags_PosterWithCursorRejected_B pins that --poster (the
 // poster filter, whose resolved set is frozen in the cursor) is a
 // fresh-query flag on cursorConflictFlags. Alone beside --cursor it exits
 // non-zero and the offender list is exactly --poster; beside other
@@ -617,7 +616,7 @@ func itemIDFromEnvelopeB(env map[string]any) int64 {
 	return -1
 }
 
-// TestQueryFlags_HelpDescribesPoster_B pins the SR-9.3 CLI half of the
+// TestQueryFlags_HelpDescribesPoster_B pins the CLI half of the
 // poster documentation: `recall query --help` lists --poster with a
 // non-empty description, and the long text (everything before "Usage:")
 // mentions --poster. Stable substrings only — no help prose is pinned, so

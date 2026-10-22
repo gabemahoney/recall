@@ -1,6 +1,6 @@
 package config_test
 
-// Unit tests for the model_config.yaml loader (E15 t3.o7w.zn.3b.5d).
+// Unit tests for the model_config.yaml loader.
 //
 // # Contract under test
 //
@@ -11,14 +11,14 @@ package config_test
 // stable Kind and an operator-facing Msg that names the specific
 // evidence (path, model ID, dimensions).
 //
-// # Team-lead ruling (t3.o7w.zn.3b.5d): fault iii vs degraded startup
+// # Model mismatch vs degraded startup
 //
 // Fault iii (unservable-model) fires ONLY when the probe SUCCEEDS and
 // the served identity differs from the configured model — the error
 // then names BOTH IDs. A transport-level probe failure
 // (*core.BackendUnreachableError, arriving from the Prober adapter
 // wrapped with config.ErrProbeUnreachable) is NOT a refusal: the loader
-// skips model/dim validation and returns success so E14's availability
+// skips model/dim validation and returns success so the availability
 // aggregator can report the embedder-down state at runtime. That
 // "degraded startup" invariant is the sharpest edge here — it prevents
 // a transient TEI outage from wedging serve behind a config-refusal.
@@ -36,7 +36,7 @@ package config_test
 // uses, and pins the exact model-id / dimension evidence the operator
 // sees on stderr.
 //
-// # No literals outside testkit (SR-10.1)
+// # No literals outside testkit
 //
 // Model IDs come from the testkit upgrade-fixture surface
 // (UpgradeFakeModelIDAlpha / UpgradeFakeModelIDBeta). Corpus content
@@ -232,7 +232,7 @@ func TestLoadModelConfig_FaultI_MissingFile(t *testing.T) {
 func TestLoadModelConfig_FaultII_UnparsableYAML(t *testing.T) {
 	dir := t.TempDir()
 	path := config.ModelConfigPath(dir)
-	// Deliberately non-narrative bytes so the SR-10.1 lint (which scans
+	// Deliberately non-narrative bytes so the lint (which scans
 	// for distinctive corpus fragments outside testkit) cannot collide.
 	if err := os.WriteFile(path, []byte("::: not yaml :::\n"), 0o600); err != nil {
 		t.Fatalf("write: %v", err)
@@ -348,10 +348,10 @@ func TestLoadModelConfig_FaultIV_DimensionMismatch(t *testing.T) {
 }
 
 // -----------------------------------------------------------------------
-// Corrected semantics (team-lead E15 ruling, t3.o7w.zn.3b.5d):
+// Corrected semantics:
 // a probe transport failure — a *core.BackendUnreachableError wrapped
 // with config.ErrProbeUnreachable — must NOT refuse startup. The loader
-// treats it as "degraded" per E14: model/dim validation is skipped and
+// treats it as "degraded": model/dim validation is skipped and
 // LoadModelConfig returns success so the availability aggregator can
 // surface the embedder-down state at runtime.
 //

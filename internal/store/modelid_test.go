@@ -1,8 +1,8 @@
 package store
 
-// Active-model refusal tests (t3.o7w.cc.gg.pc).
+// Active-model refusal tests.
 //
-// SR-1.4's sharpest correctness edge: retrieval must NEVER score a
+// The sharpest correctness edge: retrieval must NEVER score a
 // vector that was written under a model ID other than the DB's
 // currently-recorded active model — and the enforcement is
 // structural (baked into the single KNN SQL constructor), not
@@ -14,7 +14,7 @@ package store
 //       positive coincidence result would not prove refusal.
 //   (2) A DB whose entire population is stale returns per the
 //       implemented contract (empty result, no error). This pins the
-//       ticket's "all-stale contract" so a future refactor can't
+//       "all-stale contract" so a future refactor can't
 //       silently switch to erroring.
 //   (3) Flipping the active model ID changes which rows are
 //       retrievable WITHOUT rewriting any vec0 row — the row_keys and
@@ -23,11 +23,11 @@ package store
 //
 // The file also holds the single KNN constructor's other guards: input
 // validation, the kind partition, and (4) the CandidateIDs pre-filter
-// (SR-5.2): the candidate set constrains vec0 BEFORE its top-k, so a
+// The candidate set constrains vec0 BEFORE its top-k, so a
 // candidate outside the unfiltered top-k is still returned, and a
-// candidate with no active-model vector (b.xtx) drops out of the ranking
+// candidate with no active-model vector drops out of the ranking
 // without emptying it; a set of only such candidates yields no hits
-// rather than an unconstrained KNN. (5) K past vec0's k limit (b.e4t):
+// rather than an unconstrained KNN. (5) K past vec0's k limit:
 // a candidate-set KNN returns its exact top-K for any K, and one without a
 // candidate set errors rather than truncating or panicking.
 //
@@ -102,7 +102,7 @@ func vecMID(coord int, val float32) []float32 {
 // legitimate route to seed a "stale" row via the public store API:
 // the writer's active-model check passes because the ID is active AT
 // THE TIME OF WRITE; after we flip active back, that row is stale.
-// SR-1.4 refusal is about read-time enforcement, so this seeding
+// Model refusal is about read-time enforcement, so this seeding
 // method is faithful to real-world lifecycles (probe/write, then
 // operator flips the active model).
 func seedUnderModel(t *testing.T, s *Store, ctx context.Context, e Embedding, modelID string) {
@@ -164,7 +164,7 @@ func vecRowSnapshotMID(t *testing.T, s *Store) []vecRow {
 // -----------------------------------------------------------------------------
 
 // TestKNN_RefusesStaleEvenWhenNearest constructs the adversarial
-// geometry the ticket requires:
+// required geometry:
 //
 //   - Query vector q points along coord 0.
 //   - The STALE row is the identity vector along coord 0 — its L2
@@ -176,7 +176,7 @@ func vecRowSnapshotMID(t *testing.T, s *Store) []vecRow {
 // come back first. The refusal is proven by asserting the ACTIVE row
 // is the sole hit — even though it is not the nearest neighbour.
 //
-// This is the exact acceptance criterion from the ticket body:
+// This is the exact retrieval contract:
 // "A stale-model vector that is geometrically nearest is provably
 // absent from KNN results."
 func TestKNN_RefusesStaleEvenWhenNearest(t *testing.T) {
@@ -241,7 +241,7 @@ func TestKNN_RefusesStaleEvenWhenNearest(t *testing.T) {
 // (2) Entirely-stale population contract
 // -----------------------------------------------------------------------------
 
-// TestKNN_AllStalePopulationReturnsEmpty pins the ticket's
+// TestKNN_AllStalePopulationReturnsEmpty pins the
 // "entirely-stale population" contract: when every row in vec0 is
 // under a stale model ID, KNNSearch returns an EMPTY result with a
 // nil error — not an error, not an "ignore active-model" fallback.
@@ -464,7 +464,7 @@ func TestKNN_RejectsInvalidQueryInputs(t *testing.T) {
 // TestKNN_KindPartitionEnforced asserts that a KNN with Kind=item does
 // NOT return chunk rows, and vice versa — the required kind constraint
 // in the single KNN SQL constructor is doing its job. This is the
-// forward-compat guarantee that when E7 begins writing chunk
+// forward-compatibility guarantee that when a worker writes chunk
 // embeddings alongside item embeddings, an item-scoped scoring query
 // cannot accidentally score a chunk vector.
 func TestKNN_KindPartitionEnforced(t *testing.T) {
@@ -482,7 +482,7 @@ func TestKNN_KindPartitionEnforced(t *testing.T) {
 	// Write another vec0 row under kind=chunk, with the same ID,
 	// straight into vec0 (insertRawVectorsVec): no chunks table row is
 	// needed, since KNN reads vec0 alone, and WriteEmbedding would skip
-	// a chunk-kind vector with none (b.ug1).
+	// a chunk-kind vector with none.
 	insertRawVectorsVec(t, s, modelActiveMID, []UpgradeEmbedding{{
 		Kind: EmbeddingKindChunk, ID: it.ID, Source: sourceMID, Scope: scopeMID, Vector: vecMID(0, 1.0),
 	}})
@@ -522,13 +522,13 @@ func TestKNN_KindPartitionEnforced(t *testing.T) {
 // (4) CandidateIDs is a pre-filter
 // -----------------------------------------------------------------------------
 
-// TestKNN_CandidateIDsPreFilterBeforeTopK pins SR-5.2's filter-first
+// TestKNN_CandidateIDsPreFilterBeforeTopK pins filter-first
 // pushdown in KNNSearch for both kinds. Two "near" rows fill the
 // unfiltered top-2 and two "far" rows sit outside it; each candidate set
 // must yield exactly its own embedded members. Every embedded row sits at
 // a distinct distance from the query, so each case also pins rank order.
 //
-// The one-far-candidate row is the b.x4h regression: SQLite rewrites a
+// The one-far-candidate row is the regression: SQLite rewrites a
 // one-element literal `row_key IN (?)` to `row_key = ?`, which vec0
 // applies AFTER the top-k rather than as a KNN pre-filter, so a lone
 // candidate outside the unfiltered top-k was silently dropped. That is
@@ -538,7 +538,7 @@ func TestKNN_KindPartitionEnforced(t *testing.T) {
 // parameter also keeps a candidate set past SQLite's bind-variable limit
 // legal, which the bind-limit row pins with one key repeated.
 //
-// The rows with a pending, superseded or deleted candidate are b.xtx.
+// The pending, superseded and deleted rows cover candidates without active vectors.
 // Callers pass their whole filtered population as candidates, so some
 // candidates routinely have no vec0 row under the active model: a pending
 // item (ingest lag), a row embedded only under the superseded model (an
@@ -556,7 +556,7 @@ func TestKNN_CandidateIDsPreFilterBeforeTopK(t *testing.T) {
 			// vector through WriteEmbedding (seedUnderModel for another
 			// model), and a chunk-kind one, whose ID has no chunks row,
 			// straight into vec0 (insertRawVectorsVec), since KNN reads
-			// vec0 alone and WriteEmbedding would skip it (b.ug1).
+			// vec0 alone and WriteEmbedding would skip it.
 			embed := func(it coretype.Item, model string, v []float32) {
 				t.Helper()
 				e := Embedding{ID: it.ID, Kind: kind, Source: sourceMID, Scope: scopeMID, Text: it.Text, Vector: v}
@@ -659,8 +659,8 @@ func TestKNN_CandidateIDsPreFilterBeforeTopK(t *testing.T) {
 // of moving with the test.
 const vec0KMaxMID = 4096
 
-// TestKNN_KBeyondVec0Limit is b.e4t. max_total has no upper bound and
-// QueryPage passes max_total+1 (saturating at math.MaxInt, b.im2) down as
+// TestKNN_KBeyondVec0Limit covers unbounded max_total. max_total has no upper bound and
+// QueryPage passes max_total+1 (saturating at math.MaxInt) down as
 // the KNN K, so K can pass vec0's cap. Before the fix that errored the
 // whole query, and a huge K panicked while sizing the result slice. With a candidate set, KNNSearch must return the
 // exact top-K of the embedded candidates for any K, with no duplicates and
@@ -679,7 +679,7 @@ const vec0KMaxMID = 4096
 // shows that every later statement still skips the hits of all the ones
 // before it, not just the one before. Paging does not depend on kind, so
 // only item pays for the larger population. A pending candidate with no
-// vector rides along in every candidate set (b.xtx). Two decoys sit on the
+// vector rides along in every candidate set. Two decoys sit on the
 // query vector itself but are never candidates, so a statement that lost
 // the candidate constraint would return them first. The premise row, K
 // exactly at the limit, held before the fix and shows the expected order is
@@ -728,7 +728,7 @@ func TestKNN_KBeyondVec0Limit(t *testing.T) {
 			// transaction (a WriteEmbedding each would cost thousands).
 			// KNNSearch reads only vec0, so no item or chunk rows are
 			// needed, and with none the upgrade write path would skip
-			// every vector (b.kvg).
+			// every vector.
 			insertRawVectorsVec(t, s, modelActiveMID, entries)
 
 			population := slices.Concat(byID, []int64{pending})

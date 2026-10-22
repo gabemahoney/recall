@@ -1,9 +1,9 @@
 package core_test
 
 // Tests: semantic pre-filter proof and k-honoring against the filtered
-// candidate population (t3.o7w.cc.6t.tk).
+// candidate population.
 //
-// The most-likely-to-regress contract in SR-5.1 semantic is "filters
+// The most-likely-to-regress semantic contract is "filters
 // are pre-filters, k is applied to the filtered candidates". A KNN-
 // then-post-filter implementation would silently under-fill k: the
 // engineered cluster fixtures place the GLOBAL nearest neighbor for
@@ -12,9 +12,9 @@ package core_test
 // silently under-fill in exactly the way this suite is engineered to
 // catch. Each test below fails under that regression.
 //
-// Every filter dimension from the E1 grammar is exercised in semantic
+// Every filter dimension from the grammar is exercised in semantic
 // mode with a positive AND a negative case. Corpus knowledge lives in
-// testkit constants and Handle lookups; SR-10.1 lint enforces.
+// testkit constants and Handle lookups; the fixture-literal lint enforces this.
 //
 // Helpers use the SF suffix to keep clear of Ka / B / M / L / F / SM
 // helpers already living in package core_test.
@@ -111,7 +111,7 @@ func mustParseTsSF(t *testing.T, s string) time.Time {
 }
 
 // insertAnnotationSF seeds an annotation on itemID via raw SQL — same
-// sanctioned direct-store use as the E1/E2 filter suites.
+// sanctioned direct-store use as the filter suites.
 func insertAnnotationSF(t *testing.T, h *testkit.Handle, itemID int64, key, value string) {
 	t.Helper()
 	_, err := h.Store.DB().ExecContext(context.Background(),
@@ -429,7 +429,7 @@ func TestSemanticFilters_MetadataPairComposition(t *testing.T) {
 	}
 }
 
-// TestSemanticFilters_AnnotationPairComposition proves SR-1.6
+// TestSemanticFilters_AnnotationPairComposition proves
 // (metadata∪annotation share ONE evaluation path) holds under semantic
 // mode: seed an annotation on one cluster member and assert the pair
 // narrows the semantic result to exactly that member.

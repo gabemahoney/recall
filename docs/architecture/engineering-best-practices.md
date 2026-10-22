@@ -49,7 +49,7 @@ Concretely:
   bytes, never a re-marshalled value. The poster tools' privacy sentence is shared
   the same way (`core.PosterNotPrivateSentence`).
 
-This generalizes the SR-7.1 principle documented in
+This generalizes the principle documented in
 [docs/reference/surfaces.md](../reference/surfaces.md): CLI and MCP share one
 core implementation — every operation executes through one core package, and
 the bindings only parse args and render results. The MCP surface's stdio and
@@ -341,7 +341,7 @@ actionable.
   [topics.md §18](topics.md#18-status-figures).
 - A staged Topic write's lease-renewal routine (`internal/core/topics_staged.go`)
   is such a goroutine and recovers for itself. A recovered panic is not logged
-  and its value is dropped (SR-13.2); the routine cancels the call's context,
+  and its value is dropped; the routine cancels the call's context,
   and the call fails with the tier-2 database-unavailable error and abandons
   its stage. A failed renewal does the same.
 - The one exception off the request path is serve's per-instance connector
@@ -465,7 +465,7 @@ It reads no other program's files, directories or environment variables.
 
 Enforcement:
 
-- `TestREQ0_HostNeutralityRepoWide` (`testkit/host_neutrality_lint_test.go`)
+- `TestHostNeutralityRepoWide` (`testkit/host_neutrality_lint_test.go`)
   runs in every untagged `go test ./...`. It searches every tracked file
   (binaries included, nothing excluded) and every commit message reachable
   from HEAD with the pattern list in the enforcement test, case-insensitively,
@@ -474,10 +474,22 @@ Enforcement:
   tracked-file list is a failure.
 - The pattern list is a floor. Patterns may be added; none is ever dropped or
   narrowed.
-- There is no exclusion, allowlist or escape mechanism, and none is ever
-  added. A chance match (inside a hash, a generated ID or `go.sum`) is fixed
+- The host-fragment guard has no exclusion, allowlist or escape mechanism,
+  and none is ever added. A chance match (inside a hash, a generated ID or
+  `go.sum`) is fixed
   by regenerating or rewording the content, or by choosing another module
   version. A matching commit message is reworded before it reaches `main`.
+
+`TestHostNeutralFilesRepoWide` in `testkit/host_neutrality_files_lint_test.go`
+separately checks tracked paths and content for internal process references,
+numbered requirement labels and host names. It checks Go comments and decoded
+strings as prose and identifiers for numbered labels, without mistaking field
+selectors for references. Its only file exception is
+`internal/store/migrations/*.sql`, whose bytes are pinned by migration hashes.
+This separate guard does not scan commit messages: existing history is retained
+without rewriting it. The original host-fragment guard still scans every
+tracked file, including those migrations and binaries, and every reachable
+commit message without exclusions.
 
 Review floor: the pattern list catches names, not behaviour. Reviewers reject
 host-specific behaviour that dodges the pattern list, for example:
@@ -495,7 +507,7 @@ poster ID `work:U0EXAMPLE01` and the conversation ID `C0EXAMPLE01`.
 
 **Rule:** every secret value lives in one recall-only file and never
 leaves it: not on argv, not in a log, a row, status, an error, an MCP
-config, a doc, a ticket or the repo. Code: `internal/config/secrets.go`.
+config, a doc, an external record or the repo. Code: `internal/config/secrets.go`.
 Operator steps: [setup.md](../operator/setup.md).
 
 **Location.** `$XDG_CONFIG_HOME/recall/secrets.env` (default
@@ -692,7 +704,7 @@ such a host until the disk is full.
   instead of rewriting a binary another process may be exec'ing. Growth is one
   dir per distinct source revision (bounded by edits, not runs). Reference
   implementation: `compileFakeRecall` / `compileFakeRecallInto` in
-  `test/eval/harness/force_max_total_test.go` (b.xnf).
+  `test/eval/harness/force_max_total_test.go`.
   **Use `EnsureProcessArtifact` instead** when the artifact is populated or
   mutable state (e.g. the eval harness's `isolation-shared` SQLite database)
   or is built from inputs that change (e.g. the `surface-bin` `recall` binary
@@ -739,33 +751,28 @@ Agent runs' scratch is in scope too, not just the Go suites' temp trees.
 
 ### Eval-output retention rule
 
-Eval JSON under `test/eval/results/` is committed by convention, so it grows
-monotonically unless pruned. The rule:
+Commit eval output only when a test reads it as a fixture. Keep other runs
+outside version control, record any useful conclusions in an external run
+record, and remove transient output when no longer needed.
 
-- **Evidence stays.** An eval run tied to a ticket's argument — cited in the
-  ticket as the basis for a conclusion — stays in git as a durable artifact.
-- **Transient runs are deleted** after their conclusion is recorded in the
-  ticket. Once the number in the ticket says what the run was for, the raw
-  JSON is no longer load-bearing; remove it in the same change that records
-  the conclusion.
-- This is **forward-looking.** Do not retroactively delete existing runs that
-  are cited as evidence (e.g. the `b.h7s-groom-*` runs) — they are the record
-  a ticket's argument rests on.
-- **Six reports are test fixtures.** `test/eval/results/b.h7s-groom-run{1,2,3}.json`
-  and `test/eval/results/b.dog-7b-chunks-run{1,2,3}.json` are inputs to
-  untagged tests, which read them in place. `TestGoldenLegacyItemSetRegrade`
-  (`test/eval/harness/golden_regrade_test.go`) re-grades their 48 `item_set`
-  rows and asserts each recorded grade, score and reasoning — the proof that
-  legacy grades stay comparable — after strictly decoding each report into
-  the extended report, proving legacy reports still decode. The
-  three `b.h7s-groom` reports are also the recorded legacy plans for
-  `TestStorylineIsolation*` (`test/eval/harness/storyline_isolation_test.go`),
-  which reads their plan query text, and `TestLegacyNonPerturbation`
-  (`test/eval/harness/legacy_nonperturbation_test.go`), which replays
-  their 60 `raw_invocation` strings verbatim; those recorded invocations
-  must stay exactly as they are. Never
-  delete, move, regenerate or hand-edit these six files: any change breaks
-  `go test ./...`. No other JSON under `test/eval/results/` is a test input.
+The six immutable fixtures are
+`test/eval/results/groom-run{1,2,3}.json` and
+`test/eval/results/7b-chunks-run{1,2,3}.json`. Never delete, move, regenerate
+or hand-edit them. Untagged tests read their exact bytes in place:
+
+- `TestGoldenLegacyItemSetRegrade` in
+  `test/eval/harness/golden_regrade_test.go` strictly decodes all six reports
+  and re-grades their 48 `item_set` rows, asserting each recorded grade,
+  score and reasoning to preserve legacy comparability.
+- `TestStorylineIsolation*` in
+  `test/eval/harness/storyline_isolation_test.go` reads the three groom
+  reports' plan query text.
+- `TestLegacyNonPerturbation` in
+  `test/eval/harness/legacy_nonperturbation_test.go` replays those groom
+  reports' 60 `raw_invocation` strings verbatim.
+
+No other JSON under `test/eval/results/` is a test input; the directory
+ignores other output by default.
 
 ### Requirement B — pre-flight disk check before a long suite
 
@@ -1094,7 +1101,7 @@ Row deletion has one function (`deleteTopicValueRows`,
 `internal/store/topic_purge.go`): one set statement per table per batch for the
 value rows and the value-index rows, and the point deletes for the vectors.
 Flag a second copy of it, and a per-row delete of a value or index row.
-The approved SR-8.1 merge-batch exception permits exactly one set UPDATE plus
+The approved merge-batch exception permits exactly one set UPDATE plus
 one set DELETE per value/value-index table only for qualified physical merge
 work; it does not exempt cleanup or publish by kind alone. Review its
 `MergeWork` marker and exact-pair check against the canonical rule and rationale

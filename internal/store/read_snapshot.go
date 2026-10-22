@@ -1,19 +1,19 @@
 package store
 
-// Read-snapshot helpers for the query path (SR-2.3, SR-9, E11 Task 3).
+// Read-snapshot helpers for the query path.
 //
 // # Why this file exists
 //
 // The query-side envelope-construction stage (internal/core/chunkify.go)
 // issues two sequential store reads: ChunksForItems to map each ranked
 // hit to its containing chunk, then ItemsByIDs to hydrate every
-// constituent of every touched chunk. Under the E1 write model each
+// constituent of every touched chunk. Under the write model each
 // read opens its own WAL read snapshot, so a PropagateDelete commit
 // (or any other write) landing between the two reads yields a spliced
 // view: a chunk row from the pre-write snapshot referencing a
 // constituent item that was removed by the write — the caller then
 // hits "chunk N constituent M missing from hydration set (store
-// invariant violation)". The E11 Task 3 guarantee is that queries
+// invariant violation)". The snapshot guarantee is that queries
 // observe an internally consistent pre- or post-change state, never a
 // mix; that guarantee requires the two reads to share ONE snapshot.
 //
@@ -51,7 +51,7 @@ type queryer interface {
 }
 
 // ReadChunkifySnapshot performs the ChunksForItems + ItemsByIDs read
-// pair the E7 envelope-construction stage needs, both queries executed
+// pair the envelope-construction stage needs, both queries executed
 // inside a single WAL read snapshot. Returns:
 //
 //   - chunkForItem: same shape as ChunksForItems — keyed by item ID,
@@ -72,7 +72,7 @@ type queryer interface {
 // envelope assembly logic — this method only owns the store-side "two
 // reads, one snapshot" primitive.
 //
-// r is the caller's conversation restriction (SR-12.4 item 6), applied
+// r is the caller's conversation restriction, applied
 // inside the snapshot to both reads: a chunk whose own (source, scope) is
 // outside a restricted set is never returned (so none of its text, topic
 // summary or constituent IDs leaves the store, and a hit in it passes
@@ -134,7 +134,7 @@ func (s *Store) ReadChunkifySnapshot(ctx context.Context, hitIDs []int64, r Conv
 // ReadDirectChunkSnapshot performs the ChunksByIDs + ItemsByIDs read
 // pair the direct chunk retrieval legs (appendChunkLexicalHits,
 // appendChunkSemanticHits) need, both queries executed inside a single
-// WAL read snapshot. Mirrors the SR-2.3 guarantee provided by
+// WAL read snapshot. Mirrors the guarantee provided by
 // ReadChunkifySnapshot for the item→chunk fold path.
 //
 // Returns:
@@ -149,7 +149,7 @@ func (s *Store) ReadChunkifySnapshot(ctx context.Context, hitIDs []int64, r Conv
 //     withAnnotations is true, each item's Annotations field is also
 //     populated from the same snapshot (mirrors ListFilter.WithAnnotations);
 //     callers ask for it only when pair predicates must be evaluated per
-//     constituent (SR-5.2 chunk admission, see core/query_chunk.go).
+//     constituent (chunk admission, see core/query_chunk.go).
 //
 // chunkIDs is the full set of FTS or KNN hit chunk IDs (before
 // duplicate filtering). Duplicates are tolerated; an empty slice
@@ -159,7 +159,7 @@ func (s *Store) ReadChunkifySnapshot(ctx context.Context, hitIDs []int64, r Conv
 // responsible for the dedup, filter admission and envelope assembly
 // logic — this method only owns the "reads in one snapshot" primitive.
 //
-// r is the caller's conversation restriction (SR-12.4 items 7-8), applied
+// r is the caller's conversation restriction, applied
 // inside the snapshot: a chunk ID naming a chunk outside a restricted set
 // is absent from chunks exactly as a nonexistent ID is, even when the
 // caller passes it directly, so its text and topic summary never leave

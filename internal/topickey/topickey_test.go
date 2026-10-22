@@ -1,11 +1,11 @@
 package topickey_test
 
-// Scope: the SR-3.1 key pipeline (trim, check order and rule texts,
-// written and folded forms), the SR-3.2 golden table and the Unicode
-// 15.0.0 version guard (SR-17.5, part). Topic operations, the store
+// Scope: the key pipeline (trim, check order and rule texts,
+// written and folded forms), the golden table and the Unicode
+// 15.0.0 version guard. Topic operations, the store
 // and the CLI and MCP surfaces that call the pipeline are tested by
-// later Epics. Every key input and expected outcome comes from
-// testkit/topics_fixture.go (SR-17.6); this file holds no key literal.
+// other packages. Every key input and expected outcome comes from
+// testkit/topics_fixture.go; this file holds no key literal.
 //
 // The package is tested from outside (topickey_test) because testkit
 // imports internal/core, which imports this package.
@@ -20,7 +20,7 @@ import (
 )
 
 // frozenUnicodeVersion is the Unicode version the pipeline is frozen
-// at (SR-3.2). The guard compares against this value, never against
+// at. The guard compares against this value, never against
 // topickey.UnicodeVersion, so editing the package's constant cannot
 // satisfy it.
 const frozenUnicodeVersion = "15.0.0"
@@ -172,7 +172,7 @@ func TestRuleTextsAndLabelsArePinned(t *testing.T) {
 	}
 }
 
-// TestDataSources_FrozenAtUnicode15 is the SR-3.2 guard. A toolchain or
+// TestDataSources_FrozenAtUnicode15 is the guard. A toolchain or
 // golang.org/x/text upgrade that moves any table off 15.0.0 fails the
 // first subtest; a data source dropped from DataSources fails the
 // second; an edited UnicodeVersion constant fails the third. The golden

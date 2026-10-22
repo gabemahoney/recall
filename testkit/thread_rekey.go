@@ -1,7 +1,6 @@
 package testkit
 
-// Store seeding and inspection helpers for the late-root re-key tests
-// (SR-4.5): a chunk over stored items with chunk-kind vectors under two
+// Store seeding and inspection helpers for the late-root re-key tests: a chunk over stored items with chunk-kind vectors under two
 // models (an upgrade window's coexistence, so "every model" is
 // observable), an item-kind vector, and a per-item count of pending
 // work. They write through the store's own APIs; no chunker runs.

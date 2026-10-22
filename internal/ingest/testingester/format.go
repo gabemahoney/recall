@@ -1,7 +1,7 @@
 // Package testingester provides a deterministic scripted ingester that
 // replays a declared sequence of ingest events through the standard
 // core sink. It is a non-test package (no _test.go, no build tags) so
-// the Task 4 testkit and any future acceptance suite can import it.
+// the testkit and any future acceptance suite can import it.
 //
 // # Corpus file format (also the testingester input format)
 //
@@ -42,7 +42,7 @@
 //     re-encode or normalize them.
 //
 // This format is intentionally minimal: no schema version, no envelope.
-// If Task 4 needs metadata about the corpus itself (a name, a seed
+// If a test needs metadata about the corpus itself (a name, a seed
 // note) that lives outside the JSONL file — the file is data only.
 package testingester
 

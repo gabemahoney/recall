@@ -1,8 +1,8 @@
 package fake_test
 
-// Tests: deterministic fake llm.Client (t3.o7w.fq.27.nf).
+// Tests: deterministic fake llm.Client.
 //
-// Covers, per the ticket + Stale-check amendments:
+// Covers:
 //
 //   - Determinism: identical CompletionRequest → byte-identical response
 //     bytes (as unmarshalled into dst) across 100 sequential invocations
@@ -36,7 +36,7 @@ import (
 
 	"github.com/gabemahoney/recall/internal/llm"
 	llmfake "github.com/gabemahoney/recall/internal/llm/fake"
-	_ "github.com/gabemahoney/recall/testkit/proctmp" // a private, reaped TMPDIR for this test binary (b.hwb)
+	_ "github.com/gabemahoney/recall/testkit/proctmp" // a private, reaped TMPDIR for this test binary
 )
 
 // boundarySchema returns the schema shape LLMBoundaryResolver builds —
@@ -67,7 +67,7 @@ func boundarySchema(n int) map[string]any {
 	}
 }
 
-// summarySchema mirrors E8-Task-3's expected summary shape (a
+// summarySchema mirrors the expected summary shape (a
 // top-level `properties.summary` string). Built locally for the same
 // reason as boundarySchema.
 func summarySchema() map[string]any {
@@ -121,7 +121,7 @@ func runSummary(t *testing.T, c *llmfake.Client, prompt string) summaryDst {
 	return dst
 }
 
-// TestDeterminism_100SequentialInvocations locks the ticket's primary
+// TestDeterminism_100SequentialInvocations locks the primary
 // promise: identical input produces byte-identical output across 100
 // runs. Both dispatch modes covered because the two use different
 // code paths (schema-driven boundary render vs prompt-driven summary).

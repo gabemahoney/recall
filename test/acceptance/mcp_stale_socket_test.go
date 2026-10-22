@@ -1,33 +1,33 @@
 package acceptance
 
-// New acceptance test (SR-3.2 / SR-8.3, E10 P5 Task 3 subtask vu):
+// Stale-socket acceptance test:
 // a stale legacy <state-dir>/mcp.sock left behind by a PRE-RETIREMENT
 // `recall serve` must never block the new binary's startup, and the
 // new binary must never create, listen on, or delete it.
 //
-// GREP CARVE-OUT (PM-required, documented on both sides): the modern
+// GREP CARVE-OUT (Required, documented on both sides): the modern
 // production code no longer names the legacy Unix-socket path at all —
-// Task 1 of this Epic deleted mcp.SocketPath / mcp.SocketFileName, so
+// The Unix-socket removal deleted mcp.SocketPath / mcp.SocketFileName, so
 // there is no production symbol to reference here. This test therefore
 // constructs the legacy filename itself as a documented LOCAL constant
 // (legacySocketFileName below). That literal is the SINGLE sanctioned
-// exemption from the SR-3.3 / Epic "zero-hit grep for mcp.sock" gate:
+// exemption for the "zero-hit grep for mcp.sock" guard:
 // the string is an ARTIFACT NAME under test (a stale on-disk file the
 // new binary must ignore), not a live production fixture. Never "fix"
-// the grep gate by deleting this mandated test — the swap Task's audit
-// subtask records the mirror exemption from its side.
+// the grep gate by deleting this mandated test — the transport-removal audit
+// test records the matching exemption.
 //
-// Note on the testkit SR-10.1 corpus-literal meta-lint
+// Note on the testkit corpus-literal meta-lint
 // (testkit/lint_test.go): that linter's deny-set is built from corpus
 // channel names / authors / external IDs / text fragments only, so the
 // non-corpus literal "mcp.sock" here does not trip it. If that lint is
 // ever broadened to a generic literal-corpus scan, the documented
 // fallback is a small exported legacy-name constant in testkit that
-// this file references instead — see the ticket.
+// this file references instead — see the fixture constants.
 //
 // The test drives the REAL recall binary through the same subprocess
 // harness the lifecycle suite uses (requireRecallBin / prepareStateDir
-// / startReadyServe) plus the MCP dial
+// startReadyServe) plus the MCP dial
 // helper (dialMCPHTTP / callRecallQuery). No fakes on the code path
 // under test.
 
@@ -178,7 +178,7 @@ func TestMCPStaleSocket_UnixInode(t *testing.T) {
 // a test that binds a unix socket in the state dir. A socket path holds at
 // most 107 bytes, and t.TempDir's
 // <$TMPDIR>/recall-tmp/proc-<n>/TestMCPStaleSocket_UnixInode<n>/001
-// (testkit/proctmp, b.hwb) leaves only a few to spare under a long
+// (testkit/proctmp) leaves only a few to spare under a long
 // $TMPDIR; this path is about 30 bytes shorter. The dir is in the
 // process's proctmp instance like any other temp dir and is removed when
 // the test ends.

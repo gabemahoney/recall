@@ -1,7 +1,7 @@
 package store
 
 // Scope: the read-only, no-migrate, no-create database access of
-// readonly.go (SR-1.1, SR-3.1, SR-3.4). withReadOnlyDB's open
+// readonly.go. withReadOnlyDB's open
 // contract: a missing database is not found and nothing is created,
 // what is not a database file is an error, fn receives the
 // user_version, writes are refused and fn's error is returned.
@@ -114,7 +114,7 @@ func roSeedConversation(t *testing.T, s *Store, instance, native string) {
 func roSeedConnectorItem(t *testing.T, s *Store) {
 	t.Helper()
 	roSeedConversation(t, s, csInstance, csConvNative)
-	it := makeItemB(roMessageExternalID, "connector item body")
+	it := makeSchemaItem(roMessageExternalID, "connector item body")
 	it.Source, it.Scope, it.Author = csInstance, csConvNative, csPoster
 	if _, err := s.InsertConnectorItem(context.Background(), ConnectorItemInsert{
 		Item: it, ConversationRef: csConv, RawTextHash: "raw-hash", ObservedAt: it.Timestamp,
@@ -181,7 +181,7 @@ func roSeedConnectorStateOnly(t *testing.T, s *Store) {
 // connector data) whose source equals csInstance.
 func roSeedLegacyItemNamedLikeAnInstance(t *testing.T, s *Store) {
 	t.Helper()
-	it := makeItemB("ext-legacy-1", "legacy item body")
+	it := makeSchemaItem("ext-legacy-1", "legacy item body")
 	it.Source = csInstance
 	if _, err := s.InsertItem(context.Background(), it); err != nil {
 		t.Fatalf("InsertItem: %v", err)
@@ -284,7 +284,7 @@ func TestWithReadOnlyDB_WhatIsNotADatabaseFileIsAnError(t *testing.T) {
 func TestWithReadOnlyDB_PassesVersionRefusesWritesAndReturnsFnError(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
-	s := openStoreBAt(t, dir)
+	s := openSchemaStoreAt(t, dir)
 	if err := s.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
@@ -381,7 +381,7 @@ func TestInstanceDataNames_EachDataKindMarksItsInstance(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
-			s := openStoreBAt(t, dir)
+			s := openSchemaStoreAt(t, dir)
 			t.Cleanup(func() { _ = s.Close() })
 			for _, seed := range tc.seed {
 				seed(t, s)

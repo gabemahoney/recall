@@ -1,7 +1,7 @@
 package testkit
 
-// Fault-injectable HTTP sidecar fakes for the E14 SR-8 acceptance
-// suite (t3.o7w.kh.hh.r5).
+// Fault-injectable HTTP sidecar fakes for the acceptance
+// suite.
 //
 // # Why HTTP sidecars, not in-process interface swaps
 //
@@ -20,7 +20,7 @@ package testkit
 //     production tei.Client.Probe and llm.HTTPClient.Health code paths
 //     end-to-end, including timeout propagation through the SDK — a
 //     hand-written HealthChecker would elide the transport layer that
-//     SR-9's "hung dependency uses the 500ms budget" acceptance
+//     the "hung dependency uses the 500ms budget" acceptance
 //     criterion is written against.
 //   - Non-health endpoints keep working unless an /embed control (embed
 //     outage, overload, input limit) is set. SetHealthy and SetHang act

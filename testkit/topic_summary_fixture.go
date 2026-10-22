@@ -1,6 +1,6 @@
 package testkit
 
-// Topic-summary fixture wiring for E8 Task 3 acceptance tests.
+// Topic-summary fixture wiring for acceptance tests.
 //
 // The acceptance tier needs a DETERMINISTIC, byte-pinnable summary
 // value so an on-disk fixture entry can carry the expected string and
@@ -33,7 +33,7 @@ import (
 
 // TopicSummaryStandupChunk is the canned one-line topic summary the
 // StandupSummaryFakeOptions helper pins on every summary produced by
-// the fake LLM client. Duplicated into the E8 topic-recall fixture
+// the fake LLM client. Duplicated into the topic-recall fixture
 // on-disk (testdata/queries/topic_recall/) so the runner's
 // expected_chunks[].topic_summary field can be compared byte-exactly.
 //
@@ -43,17 +43,17 @@ import (
 // congruent with a real llama-server output.
 const TopicSummaryStandupChunk = "topic: recall standup cadence"
 
-// TopicRecallEntryName is the fixture entry name for the E8 Task 3
+// TopicRecallEntryName is the fixture entry name for the
 // topic-recall acceptance query. Kept as a constant so the acceptance
 // test can look the entry up by symbol rather than by string literal
-// (SR-10.1 no-literals-in-tests posture).
+// (no-literals-in-tests posture).
 const TopicRecallEntryName = "topic-recall-standup-summary"
 
 // TopicRecallCategory is the testdata/queries subdirectory that holds
-// the topic-recall entry. The entry is co-located with the E7 chunking
+// the topic-recall entry. The entry is co-located with the chunking
 // fixtures (chunk_shape, dedup_cross_page) since it exercises the same
-// chunk-envelope surface — E8 layers TopicSummary onto the same chunk
-// row the E7 fixtures already pin.
+// chunk-envelope surface — layers TopicSummary onto the same chunk
+// row the fixtures already pin.
 const TopicRecallCategory = "chunking"
 
 // StandupSummaryFakeOptions returns the llmfake.Option slice that

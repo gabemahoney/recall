@@ -1,6 +1,6 @@
 package serve_test
 
-// b.dwj: queued inference must not turn the resident or one-shot health
+// queued inference must not turn the resident or one-shot health
 // provider into a false outage for Topic search, message search or status.
 // Metadata outages still refuse reads and recover without rebuilding providers.
 

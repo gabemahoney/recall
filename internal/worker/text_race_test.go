@@ -1,5 +1,5 @@
 // The embed and chunk workers when an item is edited or deleted while an
-// attempt waits on its embedder (b.ug1): after the worker read the
+// attempt waits on its embedder: after the worker read the
 // item's text, or the texts of a span's items, and before its write. The
 // store skips such a write (store.WriteEmbedding, store.WriteChunk,
 // pinned in internal/store/write_text_check_test.go), and:
@@ -18,7 +18,7 @@
 //     unchanged boundaries, while a boundary of the edited item is asked
 //     about again.
 //
-// The chunk worker meets a thread regroup the same way (b.4xb): a late
+// The chunk worker meets a thread regroup the same way: a late
 // root re-keyed by its first reply, or a root stored after its replies,
 // while it waits on its embedder, or (the root) just after it read the
 // conversation's items. The store skips the chunk (pinned in

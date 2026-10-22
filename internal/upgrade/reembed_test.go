@@ -1,17 +1,17 @@
 package upgrade
 
-// Unit tests for E15 t3.o7w.zn.r4.3k — batched re-embed loop.
-// Covers the spec's acceptance criteria:
+// Unit tests for batched re-embed loop.
+// Covers:
 //
 //   - argument-guard rejection (nil / empty / malformed config)
 //   - happy-path completion, fresh and resumed after a saved key: every
 //     enumerated entry is embedded once, in order, and gets a
 //     new-model vec0 row; each batch is followed by exactly one
 //     progress write recording the target model, the running Done
-//     (ending at Total) and the resume key of the batch (b.7qq): the
+//     (ending at Total) and the resume key of the batch: the
 //     last item and chunk the batch held, never the end of the
 //     enumerator's loaded page
-//   - D1 batch-size ceiling: BatchSize > MaxBatchSize is clamped
+//   - batch-size ceiling: BatchSize > MaxBatchSize is clamped
 //     silently, so no Embed call ever carries > 32 texts
 //   - TEI failure at the first batch halts with HaltError, preserves
 //     Done, and writes no vec0 rows
@@ -24,17 +24,17 @@ package upgrade
 //     the resume key left at the last committed batch: no progress
 //     write follows the failed batch (idempotence backstop)
 //   - old-model rows in vec0 are byte-identical before and after the
-//     upgrade pass (SR-1.4 coexistence guarantee — the flip is a
-//     separate transaction, Task 3)
+//     upgrade pass (coexistence guarantee — the flip is a
+//     separate transaction)
 //   - an item edited and an item deleted after the loop read their text
-//     and before their batch's write (b.kvg), in the batch being
+//     and before their batch's write, in the batch being
 //     embedded or a later one read with the same page, get no target
 //     vector, nor do the chunks the edit dissolves; the skips count
 //     toward Done and the resume key, and the loop logs one line with
 //     their count
 //   - IsHalt classifies HaltError under wrap
 //
-// Embedder gate (SR-10.5, SR-15.1). Every ReEmbed call here runs through
+// Embedder gate. Every ReEmbed call here runs through
 // a real gate (embedgate.New): the reEmbed fixture gives each pass its
 // own and, where no Topic-side work exists, checks afterwards that the
 // record holds only message batches admitted at once and no open
@@ -65,7 +65,7 @@ package upgrade
 // the fake so failure timing is deterministic without touching
 // testkit's fault-injection surface (which is scoped to Probe /
 // slow-embed / pause-after / fail-after-probe patterns, none of
-// which are the fail-after-K-batches shape this ticket needs). The b.kvg
+// which are the fail-after-K-batches shape these tests need). The
 // tests here, in coverage_test.go and in engine_test.go use raceEmbedder,
 // which embeds each text as a vector that names it (textVector) and runs
 // an edit and a delete at its first call, after the texts were read.
@@ -319,7 +319,7 @@ func textVector(text string) []float32 {
 // raceEmbedder embeds each text as textVector and records the texts of
 // each call. At its first call, before it embeds, it runs race once:
 // the edit or delete that lands between the upgrade's read of a batch's
-// text and the batch's write (b.kvg).
+// text and the batch's write.
 type raceEmbedder struct {
 	race  func()
 	calls [][]string
@@ -382,7 +382,7 @@ func storedItemVector(t *testing.T, s *store.Store, id int64, modelID string) []
 
 // raceSkipLine is the operator line a stage logs, once at its end, when
 // its writes skipped count entries edited or deleted between the read of
-// their text and the write (b.kvg). stage is "re-embed" or "coverage
+// their text and the write. stage is "re-embed" or "coverage
 // check".
 func raceSkipLine(stage string, count int) string {
 	return fmt.Sprintf("%s skipped entries edited or deleted while they were re-embedded (count=%d)", stage, count)
@@ -437,7 +437,7 @@ func (f progressFunc) SetInProgressAt(target string, done, total int, key availa
 // untouched across the upgrade pass. The entry's row must exist: its
 // stored text (an item's text, a chunk's chunk_text) is read and passed
 // as the text embedded, since WriteEmbedding writes a vector only for
-// an entry holding it (b.ug1).
+// an entry holding it.
 func seedOldModelEmbedding(t *testing.T, s *store.Store, kind store.EmbeddingKind, id int64) {
 	t.Helper()
 	ctx := context.Background()
@@ -511,7 +511,7 @@ func TestReEmbed_NilAndInvalidArgs(t *testing.T) {
 	}
 }
 
-// TestReEmbed_EmptyCorpus_NoOp pins the D8 empty-corpus branch: Total=0
+// TestReEmbed_EmptyCorpus_NoOp pins the empty-corpus branch: Total=0
 // means straight to the flip. No embed calls, no writer calls, no
 // progress ticks.
 func TestReEmbed_EmptyCorpus_NoOp(t *testing.T) {
@@ -587,7 +587,7 @@ func res_or_zero() int { return 0 }
 // shape, for a fresh pass and for one resumed after a saved key: every
 // entry the pass emits is embedded exactly once, in enumeration order
 // (items, then chunks, each ascending), and gets a vec0 row under the
-// target. Each batch is followed by exactly one progress write (b.7qq)
+// target. Each batch is followed by exactly one progress write
 // saving the target, the running Done (ending at Total) and the resume
 // key of that batch: the last item and the last chunk the pass has
 // embedded. The batch (2) is smaller than the enumerator's page
@@ -705,7 +705,7 @@ func TestReEmbed_HappyPath_CoversEveryEntry(t *testing.T) {
 	}
 }
 
-// TestReEmbed_BatchSizeClampedToMax pins the D1 ceiling: a caller who
+// TestReEmbed_BatchSizeClampedToMax pins the ceiling: a caller who
 // asks for BatchSize > MaxBatchSize (32) is silently clamped so no
 // Embed call carries more than 32 texts.
 func TestReEmbed_BatchSizeClampedToMax(t *testing.T) {
@@ -739,7 +739,7 @@ func TestReEmbed_BatchSizeClampedToMax(t *testing.T) {
 }
 
 // sizeSniffer records the texts-slice length of each Embed call, in
-// call order, and the largest, so a caller that busts the D1 ceiling is
+// call order, and the largest, so a caller that busts the ceiling is
 // caught here rather than in a slow TEI backpressure symptom.
 type sizeSniffer struct {
 	delegate Embedder
@@ -1012,7 +1012,7 @@ func TestReEmbed_ProgressPublishFailure_ErrorsNoHalt(t *testing.T) {
 // Old-model rows untouched
 // -----------------------------------------------------------------------------
 
-// TestReEmbed_OldModelRowsUntouched proves the SR-1.4 coexistence
+// TestReEmbed_OldModelRowsUntouched proves the coexistence
 // guarantee: an upgrade pass under the NEW model MUST leave every
 // old-model vec0 row byte-identical. The row_key encoding
 // (kind:id:model_id) makes new-model rows sit at different primary
@@ -1149,10 +1149,10 @@ func TestReEmbed_ResumeFromExactBoundary_NoDoubleEmbed(t *testing.T) {
 }
 
 // -----------------------------------------------------------------------------
-// An entry edited or deleted between the read of its text and its write (b.kvg)
+// An entry edited or deleted between the read of its text and its write
 // -----------------------------------------------------------------------------
 
-// TestReEmbed_EntryEditedOrDeletedBeforeItsWrite_Skipped pins b.kvg in
+// TestReEmbed_EntryEditedOrDeletedBeforeItsWrite_Skipped pins write-time text checks in
 // the re-embed loop. The race embedder's first call edits the second
 // item and deletes the third after the loop has read their text: the
 // write skips both, and the chunks the edit dissolves, so none has a
@@ -1234,7 +1234,7 @@ func TestReEmbed_EntryEditedOrDeletedBeforeItsWrite_Skipped(t *testing.T) {
 }
 
 // -----------------------------------------------------------------------------
-// Embedder gate (SR-10.5, SR-15.1) — each batch passes serve's gate
+// Embedder gate — each batch passes serve's gate
 // -----------------------------------------------------------------------------
 
 // openGateStretches returns rec's stretches that have not ended.
@@ -1311,7 +1311,7 @@ func (o *gateObserver) requireOneOpenStretch(rec testkit.GateRecord, at string) 
 }
 
 // TestReEmbed_EmbedGate_EachEmbedCallIsOneAdmittedBatch pins the loop's
-// use of the gate on a pass of two batches, the first at the D1 clamp:
+// use of the gate on a pass of two batches, the first at the clamp:
 // each Embed call is one message batch admitted before it, of the
 // call's input count (never above MaxBatchSize), in flight during the
 // call and completed before the write; batches are admitted in call

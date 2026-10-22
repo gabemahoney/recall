@@ -1,7 +1,7 @@
 package core_test
 
-// Scope: the query poster filter's selection and resolution semantics
-// (SR-9.1), once, at the core every surface calls: core.QueryPage with
+// Scope: the query poster filter's selection and resolution semantics,
+// once, at the core every surface calls: core.QueryPage with
 // testkit.OpenVisibility over the testkit poster-filter fixture
 // (testkit/poster_filter_fixture.go), in browse, lexical, semantic (the
 // fixture's fake embedder) and hybrid. Names, IDs, message sets and the
@@ -33,8 +33,8 @@ package core_test
 //   - TestPosterFilter_EmptyValueIsValidationError: a whitespace-only or
 //     empty value is the validation error at NewFilter and at resolution.
 //
-// Not here: normalization and exact-mode scoring (Epic 16's
-// internal/namematch and poster_lookup_test.go); chunk admission on the
+// Not here: normalization and exact-mode scoring
+// (internal/namematch and poster_lookup_test.go); chunk admission on the
 // direct chunk legs (chunk_filter_admission_test.go); the store's
 // author-set primitives (internal/store); the cursor codec
 // (cursor_test.go); query_log capture (query_log_capture_test.go);

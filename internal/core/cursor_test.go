@@ -1,7 +1,6 @@
 package core_test
 
-// Cursor codec unit tests (t3.o7w.4z.ez.ae, t3.4oh.6b.yp.eo,
-// t3.4oh.fh.5p.p5, t3.4oh.j7.2d.da, t3.4oh.wn.5v.5k). The codec boundary
+// Cursor codec unit tests. The codec boundary
 // of every cursor-bearing operation — query (EncodeCursor /
 // DecodeCursor), poster list (EncodePosterListCursor /
 // DecodePosterListCursor), poster name lookup (EncodePosterLookupCursor /
@@ -18,12 +17,12 @@ package core_test
 //     lookup), and the positional, k, max_total, delivered count and
 //     last delivered key (the two membership reads);
 //   - a query cursor carrying a poster filter and its frozen matched-poster
-//     set (SR-9.1) keeps the filter value and every entry — order, poster
+//     set keeps the filter value and every entry — order, poster
 //     IDs, null matched_name and null current_name included — under
 //     version byte 1, here and in a fresh process;
 //   - the lookup position score survives the codec bit-exactly
 //     (math.Float64bits), on the wire and after decode, for scores a
-//     15-digit or otherwise rounded rendering would change (SR-8.6);
+//     15-digit or otherwise rounded rendering would change;
 //   - a token minted in this process decodes, and re-encodes
 //     byte-identically, in a fresh process of the test binary (restart
 //     survival, no hidden in-process state), the lookup score bit-exact
@@ -32,20 +31,19 @@ package core_test
 //   - every failure mode returns a *CursorError (errors.As-detectable)
 //     whose message carries the re-issue guidance, none panic, and
 //     errors.Is(err, ErrCursor) holds — at every decode entry point;
-//   - operation binding (SR-8.8): each decode entry point rejects
+//   - operation binding: each decode entry point rejects
 //     another operation's token (and an untagged token, for the poster
 //     operations) as CursorErrMalformed wrapping ErrCursorOperation,
 //     and the poster-list, poster-lookup and membership-read entry
 //     points reject payloads no page could have issued;
-//   - pre-feature query cursors (SR-8.8, SR-9.1, SR-17): a
+//   - pre-feature query cursors: a
 //     pre-request-id body and tokens minted by the 237ea59 encoder (no
 //     operation marker, no poster filter) decode as query cursors with no
 //     poster set, and today's encoder reproduces the 237ea59 bytes
 //     exactly, so an unused poster filter adds nothing to the wire;
-//   - no payload carries visibility or caller data (SR-12.5): the wire
+//   - no payload carries visibility or caller data: the wire
 //     keys of every payload are a closed set;
-//   - the Topic cursors (topic_get, topic_list, topic_owners, topic_search; SR-9.2,
-//     SR-9.3, SR-9.4): the one place a payload carries caller identity,
+//   - the Topic cursors (topic_get, topic_list, topic_owners, topic_search): the one place a payload carries caller identity,
 //     the TopicCursorBinding (an owner's identity, or the admin marker, a
 //     flag that holds no secret, with the target on a single-owner
 //     operation). Round trip field by field for every binding form, in
@@ -104,9 +102,9 @@ import (
 
 // samplePayloadRequestID is the request-id the round-trip fixture pins.
 // It is a canonical lowercase RFC 4122 v4 UUID (the shape core.newRequestID
-// mints, SR-2.1) — NOT corpus data (no channel/author/external-id/text
+// mints) — NOT corpus data (no channel/author/external-id/text
 // fragment), so it lives inline here rather than in testkit: the request-id
-// is chain-identity metadata, outside the SR-10.1 corpus-literal deny-set.
+// is chain-identity metadata, outside the corpus-literal deny-set.
 const samplePayloadRequestID = "3f2a1c8e-9b47-4d61-a2f0-1e5c7b90d834"
 
 // cursorReIssueGuidance is the stable substring every decode failure carries.
@@ -155,12 +153,12 @@ func samplePayload() *core.CursorPayload {
 func cursorStrPtr(s string) *string { return &s }
 
 // posterFilterPayloadCases are query payloads carrying an active poster
-// filter and the matched-poster set its fresh query froze (SR-9.1), in
+// filter and the matched-poster set its fresh query froze, in
 // poster-ID order as resolution mints it: an ID match (null
 // matched_name), a renamed poster matched by its past name, and a shared
 // name matching several posters, one with no known current name (null
 // current_name). Every other field is samplePayload's. Poster IDs, names
-// and filter values are name-lookup fixture constants (SR-18.4).
+// and filter values are name-lookup fixture constants.
 func posterFilterPayloadCases() []struct {
 	name string
 	in   *core.CursorPayload
@@ -211,7 +209,7 @@ func cursorBoolPtr(b bool) *bool { return &b }
 // samplePosterListCursor returns a poster-list payload with every field
 // set to a non-zero value, so a dropped or mis-tagged field shows up as
 // a diff. Instances and poster IDs are the testkit contract
-// placeholders (REQ-0, SR-10.1).
+// placeholders.
 func samplePosterListCursor() *core.PosterListCursor {
 	return &core.PosterListCursor{
 		Bot:         cursorBoolPtr(true),
@@ -256,7 +254,7 @@ func posterListCursorCases() []struct {
 // samplePosterLookupCursor returns a poster-lookup payload with every
 // field set to a non-zero value, the exact flag on, a non-ASCII query
 // and a score a 15-significant-digit rendering would change. The query and
-// poster ID are name-lookup fixture constants (SR-18.4).
+// poster ID are name-lookup fixture constants.
 func samplePosterLookupCursor() *core.PosterLookupCursor {
 	return &core.PosterLookupCursor{
 		Query:      testkit.NameLookupQueryMultiWholeWins,
@@ -324,8 +322,7 @@ func fmtPosterLookupCursor(p *core.PosterLookupCursor) string {
 
 // samplePosterConversationsCursor and sampleConversationMembersCursor
 // return membership-read payloads with every field set to a non-zero
-// value. IDs are the testkit membership-seed placeholders (REQ-0,
-// SR-10.1).
+// value. IDs are the testkit membership-seed placeholders.
 func samplePosterConversationsCursor() *core.PosterConversationsCursor {
 	return &core.PosterConversationsCursor{
 		PosterID: testkit.MembershipSeedHubID, K: 7, MaxTotal: 40, Delivered: 14, After: testkit.MembershipSeedDMRef,
@@ -407,7 +404,7 @@ func TestCursorCodec_RoundTripFieldIdentity(t *testing.T) {
 	if out.Delivered != in.Delivered {
 		t.Errorf("Delivered: got %d want %d", out.Delivered, in.Delivered)
 	}
-	// RequestID (SR-2.1/2.2): round-tripped verbatim alongside every
+	// RequestID: round-tripped verbatim alongside every
 	// other field. Guard against an empty want so a fixture that stopped
 	// populating the id can't make this assertion vacuously pass.
 	if in.RequestID == "" {
@@ -471,7 +468,7 @@ func TestCursorCodec_RoundTripFieldIdentity(t *testing.T) {
 }
 
 // TestCursorCodec_PosterFilterRoundTrip pins the frozen poster set at the
-// codec (SR-9.1): a query cursor carrying a poster filter decodes with
+// codec: a query cursor carrying a poster filter decodes with
 // the filter value and the matched-poster list identical to the input —
 // same entries in the same order, a null matched_name or current_name
 // still null (not an empty string) — and its version byte is still 1:
@@ -1242,7 +1239,7 @@ func TestCursorCodec_DecodeFailureModes(t *testing.T) {
 }
 
 // TestCursorCodec_CrossOperationRejected pins operation binding at the
-// codec (SR-8.8): a decode entry point accepts only its own operation's
+// codec: a decode entry point accepts only its own operation's
 // tokens. A poster-list or poster-lookup token at the query entry point,
 // a query token (today's or a 237ea59 one) at either poster entry point,
 // a poster-list token at the poster-lookup entry point and the reverse,
@@ -1603,7 +1600,7 @@ func golden237ea59Cursors() []goldenQueryCursor {
 
 // TestCursorCodec_PreFeatureQueryCursors pins the additive-v1
 // compatibility contract for query cursors minted before a v1 extension
-// existed (pagination.go / cursor.go version-byte rule; SR-8.8, SR-17).
+// existed (pagination.go / cursor.go version-byte rule).
 // The version byte stays 0x01 and the current decoder accepts them with
 // no error:
 //   - pre-request-id: a body with no RequestID key decodes with an empty
@@ -1613,7 +1610,7 @@ func golden237ea59Cursors() []goldenQueryCursor {
 //     payload they were minted from, and today's EncodeCursor of that
 //     payload reproduces the 237ea59 token byte for byte (no "Op" key is
 //     written);
-//   - pre-poster-filter (SR-9.1): both kinds decode with no poster filter
+//   - pre-poster-filter: both kinds decode with no poster filter
 //     and no frozen poster set, and the byte-identical re-encoding shows
 //     an unused poster filter writes neither key.
 func TestCursorCodec_PreFeatureQueryCursors(t *testing.T) {
@@ -1760,7 +1757,7 @@ func cursorSortedKeys(t *testing.T, raw []byte) []string {
 	return keys
 }
 
-// TestCursorCodec_PayloadKeysCarryNoCallerData pins SR-12.5 and the
+// TestCursorCodec_PayloadKeysCarryNoCallerData pins the
 // payload shapes at the wire: with every field populated, each payload
 // object has exactly the listed keys — chain parameters and position,
 // never visibility, caller identity or any other per-caller data — so a
@@ -1832,7 +1829,7 @@ func TestCursorCodec_PayloadKeysCarryNoCallerData(t *testing.T) {
 		{"conversation-members payload", membersBody, []string{"After", "Conversation", "Delivered", "K", "MaxTotal", "Op"}},
 	}
 	// The Topic payloads: each binding form's closed key set. The binding
-	// is the one caller identity a payload carries (SR-9.3): an owner's
+	// is the one caller identity a payload carries: an owner's
 	// own identity, or the admin marker with, on get and list, the target.
 	for _, tc := range topicCursorWireCases(t) {
 		cases = append(cases, struct {
@@ -1881,7 +1878,7 @@ func TestCursorCodec_PayloadKeysCarryNoCallerData(t *testing.T) {
 	}
 }
 
-// --- Topic cursors (SR-9.2 to SR-9.4) ------------------------------------
+// --- Topic cursors ------------------------------------
 
 // topicCursorOps are the Topic operation tags, in the order the tables
 // below run them.

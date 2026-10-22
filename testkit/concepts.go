@@ -11,7 +11,7 @@ package testkit
 //   - Every keyword is a real word present in either a paraphrase-
 //     cluster member's text, a gradient member's text, or the paired
 //     conceptual query text. Nothing is invented purely to steer the
-//     fake — a real Qwen3 embedder run at E16 must plausibly rank the
+//     fake — a real Qwen3 embedder run at must plausibly rank the
 //     same items on the same query, and inventing tokens the corpus
 //     does not use would silently break that alignment.
 //

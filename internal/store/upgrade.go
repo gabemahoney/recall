@@ -1,13 +1,13 @@
 package store
 
-// Upgrade-side embedding writes (E15 t3.o7w.zn.r4.my). The upgrade
+// Upgrade-side embedding writes. The upgrade
 // engine (internal/upgrade) drives a batched re-embed pass under a
 // NEW model while the DB's active model ID is still the OLD one; the
 // canonical WriteEmbedding path refuses that write via ErrModelInactive
-// by design (SR-1.4 active-model gate is the query-time guarantee).
+// by design (active-model gate is the query-time guarantee).
 // This file adds the narrow write path that lets the upgrade engine
 // insert new-model vector rows alongside the old-model ones without
-// weakening the SR-1.4 refusal for every other caller.
+// weakening the refusal for every other caller.
 //
 // # Discipline
 //
@@ -19,11 +19,11 @@ package store
 //   - The row_key format (kind:id:model_id) makes new-model rows sit
 //     at DIFFERENT primary keys from any old-model rows for the same
 //     (kind, id) entry — the two coexist without displacement, which
-//     is the E15 upgrade coexistence guarantee (t3.o7w.zn.r4.je).
+//     is the upgrade coexistence guarantee.
 //
 //   - Each batch is committed in ONE real-table transaction. The
 //     underlying vec0 virtual-table INSERTs are NOT relied on for
-//     transactional atomicity (D2 rules that out); durable progress
+//     transactional atomicity; durable progress
 //     (Done += batchSize) is advanced only AFTER a successful batch
 //     Commit. A crash mid-batch redoes the batch on resume — the
 //     inserts are idempotent per (kind, id, model_id) because DELETE
@@ -31,7 +31,7 @@ package store
 //     regardless of prior state.
 //
 //   - Only an entry that still holds the text its vector was embedded
-//     from is written (b.kvg): an entry edited or deleted between the
+//     from is written: an entry edited or deleted between the
 //     upgrade's read of its text and the write is skipped. See
 //     WriteUpgradeEmbeddings.
 //
@@ -53,7 +53,7 @@ import (
 // called with a modelID equal to the DB's currently-active model. The
 // upgrade write path is exclusively for the INCOMING model during a
 // pending upgrade — a same-model write is a caller-side bug (that
-// belongs on WriteEmbedding, which enforces SR-1.4 structurally).
+// belongs on WriteEmbedding, which enforces the active-model gate structurally).
 var ErrUpgradeModelIsActive = errors.New("store: upgrade write refused — modelID equals the active model")
 
 // UpgradeEmbedding is one row destined for the embeddings vec0 table
@@ -63,7 +63,7 @@ var ErrUpgradeModelIsActive = errors.New("store: upgrade write refused — model
 // WriteUpgradeEmbeddings.
 //
 // Text is the text Vector was embedded from: the item's text, or the
-// chunk's stored chunk_text (D3), as read before the embed. It is
+// chunk's stored chunk_text, as read before the embed. It is
 // required: WriteUpgradeEmbeddings writes the entry only while its row
 // still holds exactly this text, and skips it otherwise.
 type UpgradeEmbedding struct {
@@ -78,8 +78,8 @@ type UpgradeEmbedding struct {
 // WriteUpgradeEmbeddings inserts a batch of embedding rows tagged
 // with modelID and returns how many entries it skipped because they no
 // longer hold the text they were embedded from (see below). modelID
-// MUST differ from the currently-recorded active model ID (SR-1.4
-// preservation: no active-model row is ever written via this path —
+// MUST differ from the currently-recorded active model ID (model isolation: no
+// active-model row is ever written via this path —
 // the flip transaction is the sole authority for switching the active
 // ID).
 //
@@ -88,14 +88,14 @@ type UpgradeEmbedding struct {
 // which the caller advances only after a successful return, cannot get
 // ahead of what landed on disk.
 //
-// # Only current entries are written (b.kvg)
+// # Only current entries are written
 //
 // The upgrade reads an entry's text, embeds it, and only then calls
 // this, so an edit (PropagateEdit) or a delete (PropagateDelete, or a
 // chunk dissolved by either) can land in between. Inside the
 // transaction each entry is written only if its row still exists and
 // holds exactly e.Text (entryHoldsText, the check WriteEmbedding makes
-// too, b.ug1); any other entry is skipped, its row_key left
+// too); any other entry is skipped, its row_key left
 // untouched. Without the check the write would restore a vector of the
 // old text under a surviving ID, which the pre-flip coverage check
 // takes as covered, or an orphan vector for a deleted entry under the
@@ -115,8 +115,7 @@ type UpgradeEmbedding struct {
 // (kind:id:model_id). A resumed batch after a crash produces the
 // same rows byte-identically — no duplicates, no orphans — for the
 // entries still current, and skips the rest. Old-model rows sitting at
-// different row_keys are UNTOUCHED (t3.o7w.zn.r4.my acceptance
-// criterion).
+// different row_keys are UNTOUCHED.
 func (s *Store) WriteUpgradeEmbeddings(ctx context.Context, modelID string, entries []UpgradeEmbedding) (skipped int, err error) {
 	if s == nil || s.db == nil {
 		return 0, fmt.Errorf("store.WriteUpgradeEmbeddings: nil store")
@@ -205,7 +204,7 @@ func (s *Store) WriteUpgradeEmbeddings(ctx context.Context, modelID string, entr
 
 // EmbeddingIDsByModel returns the IDs of the items and of the chunks
 // that have a vector under modelID, each in ascending order. The
-// upgrade engine's pre-flip coverage check (b.7qq) compares them with
+// upgrade engine's pre-flip coverage check compares them with
 // the entries in the re-embed pass, to find any that would be left
 // with no vector once the flip's deferred deletion removes the old
 // model's.
@@ -214,7 +213,7 @@ func (s *Store) WriteUpgradeEmbeddings(ctx context.Context, modelID string, entr
 //
 // One pass over vec0's row-key shadow table, embeddings_rowids: a plain
 // SQLite table holding exactly the live row_keys, the same table
-// KNNSearch's candidate filter reads (b.xtx; the dependency is pinned
+// KNNSearch's candidate filter reads (the dependency is pinned
 // by TestVec0RowidsShadowTableMirrorsRowKeys). Not the embeddings table
 // itself: vec0 answers a query on it with a full scan whatever the
 // WHERE clause, and resolves each column of each row with lookups of
@@ -272,8 +271,8 @@ func (s *Store) EmbeddingIDsByModel(ctx context.Context, modelID string) (items,
 // DeleteEmbeddingsByModel removes every embedding row tagged with the
 // given modelID. Used by:
 //
-//   - the E15 flip's deferred old-vector deletion pass
-//     (t3.o7w.zn.r4.3p) — modelID is the SUPERSEDED model,
+//   - the flip's deferred old-vector deletion pass
+//     — modelID is the SUPERSEDED model,
 //   - the startup orphan cleanup — modelID is anything != active.
 //
 // Idempotent: repeat calls after all matching rows are gone are a

@@ -1,6 +1,6 @@
 package config
 
-// The GPU and MIG device UUID grammar, kept in one place (SR-3.5, SR-16.3).
+// The GPU and MIG device UUID grammar, kept in one place.
 //
 // `nvidia-smi -L` names each GPU by a UUID of the form GPU-<uuid> and each
 // MIG device by MIG-<uuid>, where <uuid> is the canonical 8-4-4-4-12

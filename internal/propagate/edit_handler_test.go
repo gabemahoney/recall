@@ -1,10 +1,10 @@
 package propagate_test
 
-// Unit tests for the E11 Task 1 edit-propagation handler
-// (t3.o7w.4m.qq.74). Table-driven per-payload behavioural cases plus a
+// Unit tests for the edit-propagation handler.
+// Table-driven per-payload behavioural cases plus a
 // per-invariant assertion suite driven off a testkit-loaded corpus.
 //
-// Scope pins (from the ticket + Stale-check amendment on t2.o7w.4m.qq):
+// Scope pins:
 //
 //   - canonical text is REPLACED (not appended, not versioned)
 //   - pre-edit text is unreachable via the search_fts virtual table AND
@@ -23,7 +23,7 @@ package propagate_test
 //   - exactly ONE PendingChunk trigger + ONE PendingEmbed trigger are
 //     enqueued for the edited item's (source, external_id).
 //   - annotations are byte-identical (row content, not just count).
-//   - summary regeneration is observable via the E8 path — after the
+//   - summary regeneration is observable via the chunk-worker path — after the
 //     edit propagates, DrainChunkQueue + DrainSummaryQueue drive the
 //     testkit fake LLM and Recorded() grows.
 //   - crash / rollback: PropagateEdit's error path leaves the store in
@@ -44,7 +44,7 @@ import (
 	"github.com/gabemahoney/recall/testkit"
 )
 
-// loadEditHandle stands up a corpus-loaded handle wired for the E8
+// loadEditHandle stands up a corpus-loaded handle wired for the chunk-worker
 // chunker seam so the edit handler exercises real chunks + a real fake
 // LLM, then fully drains all three queues so we start from a
 // steady-state "everything embedded, chunked, summarised" fixture. Uses
@@ -72,7 +72,7 @@ func loadEditHandle(t *testing.T) *testkit.Handle {
 }
 
 // annotationRow is a byte-identical snapshot of one annotations row.
-// Used to prove SR-1.6 "annotations survive edit unchanged" at row-
+// Used to prove "annotations survive edit unchanged" at row-
 // content granularity, not just row-count granularity.
 type annotationRow struct {
 	Kind, Key  string
@@ -131,7 +131,7 @@ func chunkIDsContainingItem(t *testing.T, s *store.Store, itemID int64) []int64 
 
 // itemFTSMatches counts FTS-MATCH hits restricted to a single item
 // rowid. Non-zero after the edit means the item's own tokenised text
-// still carries the pre-edit token — the E11 "no query surface scores
+// still carries the pre-edit token — the "no query surface scores
 // the item on pre-edit tokens" invariant is violated.
 func itemFTSMatches(t *testing.T, s *store.Store, rowid int64, token string) int {
 	t.Helper()
@@ -147,7 +147,7 @@ func itemFTSMatches(t *testing.T, s *store.Store, rowid int64, token string) int
 
 // ftsShadowContentForToken counts rows in the FTS shadow content table
 // whose c0 column (the tokenised text stored by a non-contentless FTS5
-// — the E11 Stale-check amendment supersedes the 001_initial.sql
+// — the current annotation contract supersedes the 001_initial.sql
 // "content=”" comment) contains sub AND whose id matches rowid. A
 // zero return post-edit proves DELETE+INSERT of the row physically
 // dropped the prior text bytes from search_fts_content for this item.
@@ -229,8 +229,8 @@ func pickPreEditToken(text string) string {
 // clearer than one-invariant-per-test.
 // ------------------------------------------------------------------
 
-// TestEditHandler_Invariants exercises every acceptance criterion of
-// ticket t3.o7w.4m.qq.74 against a real chunk-containing item.
+// TestEditHandler_Invariants exercises each invariant
+// against a real chunk-containing item.
 func TestEditHandler_Invariants(t *testing.T) {
 	h := loadEditHandle(t)
 	ctx := context.Background()
@@ -283,8 +283,8 @@ func TestEditHandler_Invariants(t *testing.T) {
 	// byte-identical annotation preservation across the edit even when
 	// annotations were authored post-ingest.
 	if _, err := h.Store.AttachAnnotations(ctx, itemID,
-		[]string{"e11-preserve-tag"},
-		[]store.AnnotationEntry{{Key: "e11-preserve-key", Value: "e11-preserve-value"}},
+		[]string{"propagation-preserve-tag"},
+		[]store.AnnotationEntry{{Key: "propagation-preserve-key", Value: "propagation-preserve-value"}},
 	); err != nil {
 		t.Fatalf("AttachAnnotations: %v", err)
 	}
@@ -305,7 +305,7 @@ func TestEditHandler_Invariants(t *testing.T) {
 	}
 
 	// Enqueue the edit + drive the worker.
-	newText := "e11 edit handler replacement body EditSentinelABC42"
+	newText := "propagation edit handler replacement body EditSentinelABC42"
 	enqueueEditPayload(t, h.Store, item.Source, itemExt, itemID, newText, false)
 
 	w, err := propagate.NewEditWorker(propagate.Options{Store: h.Store})
@@ -411,7 +411,7 @@ func TestEditHandler_Invariants(t *testing.T) {
 		t.Errorf("annotations changed across edit\n pre:  %+v\n post: %+v", preAnn, postAnn)
 	}
 
-	// 8. Summary regeneration observable via the E8 path — after the
+	// 8. Summary regeneration observable via the chunk-worker path — after the
 	// re-chunk trigger drains, the fake LLM is called (chunk-kind
 	// summary generator uses the fake). Recorded() must grow.
 	recBefore := len(h.LLMClient.Recorded())
@@ -419,13 +419,13 @@ func TestEditHandler_Invariants(t *testing.T) {
 	testkit.DrainSummaryQueue(t, h)
 	if recAfter := len(h.LLMClient.Recorded()); recAfter <= recBefore {
 		t.Errorf("fake LLM Recorded() did not grow across post-edit drain: before=%d after=%d — "+
-			"summary regeneration not observable via E8 path", recBefore, recAfter)
+			"summary regeneration not observable via the chunk-worker path", recBefore, recAfter)
 	}
 }
 
 // assertLatestPendingPayload confirms the most-recently enqueued row of
 // the given kind carries the expected (source, external_id) tuple —
-// the E1↔E11 wire-shape contract.
+// the wire-shape contract.
 func assertLatestPendingPayload(t *testing.T, s *store.Store, kind coretype.PendingKind, source, extID string) {
 	t.Helper()
 	var payload string

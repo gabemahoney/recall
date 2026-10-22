@@ -1,6 +1,6 @@
 package core_test
 
-// Scope: the posters on query hits (SR-9.2), once, at the core every
+// Scope: the posters on query hits, once, at the core every
 // surface calls: core.Query and core.QueryPage with testkit.OpenVisibility
 // over the testkit poster-filter fixture (testkit/poster_filter_fixture.go),
 // in browse, lexical, semantic (the fixture's fake embedder) and hybrid,
@@ -46,7 +46,7 @@ package core_test
 //
 // Not here: the JSON key shape, null and absence on the wire
 // (cmd/recall/query_json_shape_test.go); cross-surface parity of posters
-// (test/acceptance/cross_surface_equivalence_test.go); the Epic 17 demo
+// (test/acceptance/cross_surface_equivalence_test.go); the demo
 // flow (test/acceptance); the poster filter's own resolution and
 // selection semantics (poster_filter_test.go, whose modesPF, textPF,
 // runChainPF and assertSelectedPF this file reuses).

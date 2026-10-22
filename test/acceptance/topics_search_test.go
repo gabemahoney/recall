@@ -1,8 +1,6 @@
 package acceptance
 
-// Topic search over the real binaries (Topics PRD RS-3 to RS-8,
-// RS-10 part, RS-11 part, AD-1, CE-3, CE-11 part, CE-20, CE-23, SP-1 search
-// part; SRD SR-6, SR-7.1, SR-7.5, SR-11.1, SR-14.4; Epic 9): `recall topic
+// Topic search over the real binaries: `recall topic
 // search` as a one-shot CLI child and recall_topic_search over a real `recall
 // serve`, every call compared across the surfaces with
 // testkit.CheckTopicEquivalence and then with the result worked out by hand
@@ -12,31 +10,31 @@ package acceptance
 //
 // Groups, by top-level test:
 //
-//   - TestTopicSearch_LexicalMatches (RS-3, RS-4, RS-5, RS-6): every
+//   - TestTopicSearch_LexicalMatches: every
 //     testkit.TopicSearchCases query, across Topics and within one: the hits,
 //     the page's JSON keys, the display keys across Topics only, `found`
 //     within one Topic only, scores that never rise down the page.
-//   - TestTopicSearch_KeyLimitsTheSearch (RS-6): a key limits the search to
+//   - TestTopicSearch_KeyLimitsTheSearch: a key limits the search to
 //     its Topic, any casing of it.
-//   - TestTopicSearch_TopicNotFound (RS-6): `found` false, an empty page, and
+//   - TestTopicSearch_TopicNotFound: `found` false, an empty page, and
 //     `--- Topic not found` on the CLI.
-//   - TestTopicSearch_Ordering (RS-7): ties by folded display key then
+//   - TestTopicSearch_Ordering: ties by folded display key then
 //     position, a value holding the word more often outscores one holding it
 //     once, and repeating a search repeats the result.
-//   - TestTopicSearch_Tables (the Epic's demo): the CLI's tables, the scores
+//   - TestTopicSearch_Tables (table demo): the CLI's tables, the scores
 //     to four places, the refusals' exact lines.
-//   - TestTopicSearch_TextAndModeRefusals (RS-8, CE-23): the refusal texts
+//   - TestTopicSearch_TextAndModeRefusals: the refusal texts
 //     and the tier order of tier 5, the effective-mode rule included.
-//   - TestTopicSearch_EmbeddingBackendUnavailable (SR-11.1, CE-3): semantic,
+//   - TestTopicSearch_EmbeddingBackendUnavailable: semantic,
 //     hybrid and the default mode get `embedding backend unavailable` with a
 //     recorded model during a full outage; lexical sends no embed request.
-//   - TestTopicSearch_EmbeddingByteLimit (CE-20, SR-7.5): the 8,000-byte
+//   - TestTopicSearch_EmbeddingByteLimit: the 8,000-byte
 //     limit for semantic and hybrid text, with the embedder up and down;
 //     lexical search is not bound by it and needs no embedder.
-//   - TestTopicSearch_RawText (SR-14.4): text sent as raw MCP bytes, invalid
+//   - TestTopicSearch_RawText: text sent as raw MCP bytes, invalid
 //     UTF-8 and unpaired surrogate escapes included, against the CLI given the
 //     bytes it decodes to.
-//   - TestTopicSearch_MessageCorpusSeparation (SP-1): with a message holding
+//   - TestTopicSearch_MessageCorpusSeparation: with a message holding
 //     the query words, a Topic search returns only Topic values and message
 //     search returns no Topic value, unchanged by Topic data.
 //
@@ -170,7 +168,7 @@ func tsJSONKeys(t *testing.T, raw []byte) []string {
 }
 
 // tsRequireShape requires r's JSON to be a search page of the documented
-// shape (SR-5.9): within one Topic `found` first and no display key on a row,
+// shape: within one Topic `found` first and no display key on a row,
 // across Topics no `found` and a display key on every row; scores never rise.
 func tsRequireShape(t *testing.T, label string, r testkit.TopicResult, within bool) {
 	t.Helper()

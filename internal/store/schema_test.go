@@ -25,10 +25,9 @@ import (
 	"github.com/gabemahoney/recall/internal/coretype"
 )
 
-// openStoreB opens a Store rooted in t.TempDir() and registers Close()
-// on cleanup. Named to avoid collision with test-writer-a's helpers in
-// store_test.go (same package).
-func openStoreB(t *testing.T) *Store {
+// openSchemaStore opens a Store rooted in t.TempDir() and registers Close()
+// on cleanup.
+func openSchemaStore(t *testing.T) *Store {
 	t.Helper()
 	dir := t.TempDir()
 	s, err := Open(dir)
@@ -39,9 +38,9 @@ func openStoreB(t *testing.T) *Store {
 	return s
 }
 
-// openStoreBAt opens a Store rooted at a caller-supplied directory,
+// openSchemaStoreAt opens a Store rooted at a caller-supplied directory,
 // so tests that need close/reopen can reuse the same state dir.
-func openStoreBAt(t *testing.T, dir string) *Store {
+func openSchemaStoreAt(t *testing.T, dir string) *Store {
 	t.Helper()
 	s, err := Open(dir)
 	if err != nil {
@@ -50,10 +49,10 @@ func openStoreBAt(t *testing.T, dir string) *Store {
 	return s
 }
 
-// makeItemB constructs a synthetic Item for tests. Distinct external_id
+// makeSchemaItem constructs a synthetic Item for tests. Distinct external_id
 // per call keeps the (source, external_id) UNIQUE constraint out of the
 // way when the caller only cares about "some item".
-func makeItemB(externalID, text string) coretype.Item {
+func makeSchemaItem(externalID, text string) coretype.Item {
 	return coretype.Item{
 		Source:       "unit-test",
 		ExternalID:   externalID,
@@ -66,13 +65,13 @@ func makeItemB(externalID, text string) coretype.Item {
 	}
 }
 
-// TestSchema_RequiredFieldsPersist covers SR-1.2: every non-optional
+// TestSchema_RequiredFieldsPersist covers every non-optional
 // column round-trips through InsertItem + LookupItemByExternalID.
 func TestSchema_RequiredFieldsPersist(t *testing.T) {
-	s := openStoreB(t)
+	s := openSchemaStore(t)
 	ctx := context.Background()
 
-	in := makeItemB("ext-req-1", "hello world")
+	in := makeSchemaItem("ext-req-1", "hello world")
 	inserted, err := s.InsertItem(ctx, in)
 	if err != nil {
 		t.Fatalf("InsertItem: %v", err)
@@ -114,7 +113,7 @@ func TestSchema_RequiredFieldsPersist(t *testing.T) {
 // TestSchema_MetadataRoundTripsNestedJSON covers the acceptance
 // criterion "metadata blob round-trips JSON-equal for nested values".
 func TestSchema_MetadataRoundTripsNestedJSON(t *testing.T) {
-	s := openStoreB(t)
+	s := openSchemaStore(t)
 	ctx := context.Background()
 
 	nested := map[string]any{
@@ -133,7 +132,7 @@ func TestSchema_MetadataRoundTripsNestedJSON(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal fixture: %v", err)
 	}
-	in := makeItemB("ext-json-1", "meta round trip")
+	in := makeSchemaItem("ext-json-1", "meta round trip")
 	in.MetadataJSON = string(raw)
 
 	inserted, err := s.InsertItem(ctx, in)
@@ -154,11 +153,11 @@ func TestSchema_MetadataRoundTripsNestedJSON(t *testing.T) {
 	}
 }
 
-// TestSchema_EmptyOptionalFieldsAccepted covers PRD edge case: an item
+// TestSchema_EmptyOptionalFieldsAccepted covers the optional-field edge case: an item
 // with no source-specific properties (empty scope/author/source_ref,
 // '{}' metadata) is accepted.
 func TestSchema_EmptyOptionalFieldsAccepted(t *testing.T) {
-	s := openStoreB(t)
+	s := openSchemaStore(t)
 	ctx := context.Background()
 
 	in := coretype.Item{
@@ -203,15 +202,15 @@ func TestSchema_EmptyOptionalFieldsAccepted(t *testing.T) {
 }
 
 // TestSchema_IDsUniqueAndAutoIncrement asserts each insert yields a
-// strictly greater ID than the last (SR-1.2 stability / no reuse).
+// strictly greater ID than the last (stability / no reuse).
 func TestSchema_IDsUniqueAndAutoIncrement(t *testing.T) {
-	s := openStoreB(t)
+	s := openSchemaStore(t)
 	ctx := context.Background()
 
 	seen := make(map[int64]bool)
 	var last int64
 	for i := 0; i < 5; i++ {
-		it, err := s.InsertItem(ctx, makeItemB(
+		it, err := s.InsertItem(ctx, makeSchemaItem(
 			"ext-uniq-"+time.Now().Format("150405.000000000")+string(rune('a'+i)),
 			"row",
 		))
@@ -230,14 +229,14 @@ func TestSchema_IDsUniqueAndAutoIncrement(t *testing.T) {
 }
 
 // TestSchema_IDStableAcrossContentUpdate — an in-place UPDATE of the
-// text column keeps the same ID (SR-1.2 "ID never changes across edits").
-// The store has no UpdateItem API yet (E11); the invariant is at the
+// text column keeps the same ID ("ID never changes across edits").
+// The store has no UpdateItem API yet; the invariant is at the
 // schema level, so we drive raw SQL.
 func TestSchema_IDStableAcrossContentUpdate(t *testing.T) {
-	s := openStoreB(t)
+	s := openSchemaStore(t)
 	ctx := context.Background()
 
-	in, err := s.InsertItem(ctx, makeItemB("ext-upd-1", "before"))
+	in, err := s.InsertItem(ctx, makeSchemaItem("ext-upd-1", "before"))
 	if err != nil {
 		t.Fatalf("InsertItem: %v", err)
 	}
@@ -263,16 +262,16 @@ func TestSchema_IDStableAcrossContentUpdate(t *testing.T) {
 
 // TestSchema_IDNeverReusedAfterDelete: delete the highest item, insert
 // a fresh one, assert the new ID is strictly greater than the deleted
-// one (AUTOINCREMENT contract, load-bearing per SR-1.2).
+// one (AUTOINCREMENT contract).
 func TestSchema_IDNeverReusedAfterDelete(t *testing.T) {
-	s := openStoreB(t)
+	s := openSchemaStore(t)
 	ctx := context.Background()
 
-	first, err := s.InsertItem(ctx, makeItemB("ext-nr-1", "first"))
+	first, err := s.InsertItem(ctx, makeSchemaItem("ext-nr-1", "first"))
 	if err != nil {
 		t.Fatalf("InsertItem first: %v", err)
 	}
-	second, err := s.InsertItem(ctx, makeItemB("ext-nr-2", "second"))
+	second, err := s.InsertItem(ctx, makeSchemaItem("ext-nr-2", "second"))
 	if err != nil {
 		t.Fatalf("InsertItem second: %v", err)
 	}
@@ -287,7 +286,7 @@ func TestSchema_IDNeverReusedAfterDelete(t *testing.T) {
 		t.Fatalf("DELETE items: %v", err)
 	}
 
-	third, err := s.InsertItem(ctx, makeItemB("ext-nr-3", "third"))
+	third, err := s.InsertItem(ctx, makeSchemaItem("ext-nr-3", "third"))
 	if err != nil {
 		t.Fatalf("InsertItem third: %v", err)
 	}
@@ -304,13 +303,13 @@ func TestSchema_IDNeverReusedAfterDelete(t *testing.T) {
 // TestSchema_UniqueSourceExternalID verifies the natural-key UNIQUE
 // constraint (source, external_id).
 func TestSchema_UniqueSourceExternalID(t *testing.T) {
-	s := openStoreB(t)
+	s := openSchemaStore(t)
 	ctx := context.Background()
 
-	if _, err := s.InsertItem(ctx, makeItemB("ext-dup", "one")); err != nil {
+	if _, err := s.InsertItem(ctx, makeSchemaItem("ext-dup", "one")); err != nil {
 		t.Fatalf("first insert: %v", err)
 	}
-	if _, err := s.InsertItem(ctx, makeItemB("ext-dup", "two")); err == nil {
+	if _, err := s.InsertItem(ctx, makeSchemaItem("ext-dup", "two")); err == nil {
 		t.Fatalf("expected UNIQUE(source, external_id) violation, got nil")
 	}
 }
@@ -321,7 +320,7 @@ func TestSchema_UniqueSourceExternalID(t *testing.T) {
 func TestSchema_MigrationIdempotent(t *testing.T) {
 	dir := t.TempDir()
 
-	s1 := openStoreBAt(t, dir)
+	s1 := openSchemaStoreAt(t, dir)
 	ctx := context.Background()
 
 	var v1 int
@@ -332,7 +331,7 @@ func TestSchema_MigrationIdempotent(t *testing.T) {
 		t.Fatalf("expected user_version > 0 after migrate, got %d", v1)
 	}
 
-	in, err := s1.InsertItem(ctx, makeItemB("ext-idem-1", "durable"))
+	in, err := s1.InsertItem(ctx, makeSchemaItem("ext-idem-1", "durable"))
 	if err != nil {
 		t.Fatalf("InsertItem: %v", err)
 	}
@@ -345,7 +344,7 @@ func TestSchema_MigrationIdempotent(t *testing.T) {
 		t.Fatalf("dir: %v", err)
 	}
 
-	s2 := openStoreBAt(t, dir)
+	s2 := openSchemaStoreAt(t, dir)
 	defer s2.Close()
 
 	var v2 int
@@ -371,7 +370,7 @@ func TestSchema_MigrationIdempotent(t *testing.T) {
 	if err := s2.Close(); err != nil {
 		t.Fatalf("Close s2: %v", err)
 	}
-	s3 := openStoreBAt(t, dir)
+	s3 := openSchemaStoreAt(t, dir)
 	defer s3.Close()
 	var v3 int
 	if err := s3.DB().QueryRowContext(ctx, "PRAGMA user_version").Scan(&v3); err != nil {
@@ -383,7 +382,7 @@ func TestSchema_MigrationIdempotent(t *testing.T) {
 }
 
 // TestSchema_MigrationAnotherConnectionAppliedIsSkipped covers two
-// processes opening a new database at once (b.2az): both read
+// processes opening a new database at once: both read
 // user_version before either migrated, so each goes on to apply every
 // migration, one after the other under the write lock. The second
 // connection's apply of a migration the first already applied must
@@ -418,13 +417,13 @@ func TestSchema_MigrationAnotherConnectionAppliedIsSkipped(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------
-// Migration 005 (query_log / query_results) — SR-1.1.
+// Migration 005 (query_log / query_results).
 //
 // These are schema-level assertions on the raw DB handle: no typed
-// query-log API exists yet (Task 2), so every check runs through
+// query-log API exists yet, so every check runs through
 // s.DB() with raw SQL. They cover fresh-migrate table presence and
 // user_version, upgrade-from-004 + reopen idempotence, the exact
-// column sets, the SRD-pinned constraints (UNIQUE request_id, NOT NULL
+// column sets, the specified constraints (UNIQUE request_id, NOT NULL
 // surface, refused default 0), the query_results index, FK enforcement
 // on query_log_id, and the deliberate absence of an item_id FK.
 // ---------------------------------------------------------------------
@@ -557,7 +556,7 @@ func insertQueryLog(t *testing.T, db *sql.DB, requestID, surface string) int64 {
 // a store on an empty dir yields both query_log and query_results and
 // leaves user_version at the latest embedded migration version.
 func TestSchema005_FreshMigrateCreatesTables(t *testing.T) {
-	s := openStoreB(t)
+	s := openSchemaStore(t)
 	ctx := context.Background()
 
 	for _, tbl := range []string{"query_log", "query_results"} {
@@ -601,7 +600,7 @@ func TestSchema005_UpgradeFrom004ThenReopen(t *testing.T) {
 	}
 
 	// Open via store.Open — this runs the 004→005 upgrade.
-	s1 := openStoreBAt(t, dir)
+	s1 := openSchemaStoreAt(t, dir)
 	for _, tbl := range []string{"query_log", "query_results"} {
 		if !tableExists(t, s1.DB(), tbl) {
 			t.Errorf("expected table %q after upgrade to 005", tbl)
@@ -623,7 +622,7 @@ func TestSchema005_UpgradeFrom004ThenReopen(t *testing.T) {
 	}
 
 	// Reopen: no-op, user_version stable, data intact.
-	s2 := openStoreBAt(t, dir)
+	s2 := openSchemaStoreAt(t, dir)
 	defer s2.Close()
 	var v2 int
 	if err := s2.DB().QueryRowContext(ctx, "PRAGMA user_version").Scan(&v2); err != nil {
@@ -643,11 +642,11 @@ func TestSchema005_UpgradeFrom004ThenReopen(t *testing.T) {
 	}
 }
 
-// TestSchema005_QueryLogColumns asserts the exact SR-1.1 column-name set
+// TestSchema005_QueryLogColumns asserts the exact column-name set
 // on query_log. Type affinities are intentionally not asserted beyond the
 // pinned constraints checked in the sibling tests.
 func TestSchema005_QueryLogColumns(t *testing.T) {
-	s := openStoreB(t)
+	s := openSchemaStore(t)
 	want := []string{
 		"filters_json", "half_life_days", "has_more", "id", "intent",
 		"k", "latency_ms", "mode", "refusal_reason", "refused",
@@ -663,7 +662,7 @@ func TestSchema005_QueryLogColumns(t *testing.T) {
 // TestSchema005_QueryResultsColumns asserts the exact column-name set on
 // query_results.
 func TestSchema005_QueryResultsColumns(t *testing.T) {
-	s := openStoreB(t)
+	s := openSchemaStore(t)
 	want := []string{"item_id", "query_log_id", "rank", "score"}
 	got := columnNames(t, s.DB(), "query_results")
 	if !reflect.DeepEqual(got, want) {
@@ -671,10 +670,10 @@ func TestSchema005_QueryResultsColumns(t *testing.T) {
 	}
 }
 
-// TestSchema005_QueryLogConstraints covers the SRD-pinned constraints on
+// TestSchema005_QueryLogConstraints covers the specified constraints on
 // query_log: UNIQUE(request_id), NOT NULL surface, and refused DEFAULT 0.
 func TestSchema005_QueryLogConstraints(t *testing.T) {
-	s := openStoreB(t)
+	s := openSchemaStore(t)
 	ctx := context.Background()
 	db := s.DB()
 
@@ -708,7 +707,7 @@ func TestSchema005_QueryLogConstraints(t *testing.T) {
 // TestSchema005_QueryResultsIndex asserts the query_results(query_log_id)
 // index is present via sqlite_master introspection.
 func TestSchema005_QueryResultsIndex(t *testing.T) {
-	s := openStoreB(t)
+	s := openSchemaStore(t)
 	var name string
 	err := s.DB().QueryRowContext(context.Background(),
 		`SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='query_results' AND name='query_results_by_log'`,
@@ -728,7 +727,7 @@ func TestSchema005_QueryResultsIndex(t *testing.T) {
 // inserting a query_results row referencing a nonexistent query_log id
 // fails, while referencing a real row succeeds.
 func TestSchema005_QueryLogIDForeignKeyEnforced(t *testing.T) {
-	s := openStoreB(t)
+	s := openSchemaStore(t)
 	ctx := context.Background()
 	db := s.DB()
 
@@ -753,7 +752,7 @@ func TestSchema005_QueryLogIDForeignKeyEnforced(t *testing.T) {
 // row inserts successfully, and deleting a real item does not cascade to
 // or invalidate an existing query_results row that referenced it.
 func TestSchema005_ItemIDHasNoForeignKey(t *testing.T) {
-	s := openStoreB(t)
+	s := openSchemaStore(t)
 	ctx := context.Background()
 	db := s.DB()
 
@@ -768,7 +767,7 @@ func TestSchema005_ItemIDHasNoForeignKey(t *testing.T) {
 
 	// Insert a real item, reference it, then delete it. The query_results
 	// row must survive (no cascade, no FK failure on delete).
-	item, err := s.InsertItem(ctx, makeItemB("ext-noitemfk-1", "referenced"))
+	item, err := s.InsertItem(ctx, makeSchemaItem("ext-noitemfk-1", "referenced"))
 	if err != nil {
 		t.Fatalf("InsertItem: %v", err)
 	}
@@ -794,11 +793,11 @@ func TestSchema005_ItemIDHasNoForeignKey(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------
-// Migration 006 (invocation_log) — SR-1.1.
+// Migration 006 (invocation_log).
 //
 // Schema-level assertions on the raw DB handle mirroring the Schema005
 // group: fresh-migrate table presence + user_version, upgrade-from-005 +
-// reopen idempotence, the exact SR-1.1 column set (with an explicit
+// reopen idempotence, the exact column set (with an explicit
 // assertion that no request_id column exists), and the deliberate absence
 // of foreign keys. Behavioral write-path assertions (InsertInvocationLog,
 // cap eviction) live in invocationlog_test.go, not here.
@@ -827,7 +826,7 @@ func insertInvocationLog(t *testing.T, db *sql.DB, surface, errorText string) in
 // store on an empty dir yields invocation_log and leaves user_version at
 // the latest embedded migration version.
 func TestSchema006_FreshMigrateCreatesTable(t *testing.T) {
-	s := openStoreB(t)
+	s := openSchemaStore(t)
 	ctx := context.Background()
 
 	if !tableExists(t, s.DB(), "invocation_log") {
@@ -869,7 +868,7 @@ func TestSchema006_UpgradeFrom005ThenReopen(t *testing.T) {
 	}
 
 	// Open via store.Open — this runs the 005→006 upgrade.
-	s1 := openStoreBAt(t, dir)
+	s1 := openSchemaStoreAt(t, dir)
 	if !tableExists(t, s1.DB(), "invocation_log") {
 		t.Errorf("expected table %q after upgrade to 006", "invocation_log")
 	}
@@ -889,7 +888,7 @@ func TestSchema006_UpgradeFrom005ThenReopen(t *testing.T) {
 	}
 
 	// Reopen: no-op, user_version stable, data intact.
-	s2 := openStoreBAt(t, dir)
+	s2 := openSchemaStoreAt(t, dir)
 	defer s2.Close()
 	var v2 int
 	if err := s2.DB().QueryRowContext(ctx, "PRAGMA user_version").Scan(&v2); err != nil {
@@ -909,13 +908,13 @@ func TestSchema006_UpgradeFrom005ThenReopen(t *testing.T) {
 	}
 }
 
-// TestSchema006_InvocationLogColumns asserts the exact SR-1.1 column-name
+// TestSchema006_InvocationLogColumns asserts the exact column-name
 // set on invocation_log — the seven names and nothing else — and includes
 // an explicit assertion that no request_id column exists (the table is
 // separate from query_log by construction: a rejected invocation never
 // minted a request_id).
 func TestSchema006_InvocationLogColumns(t *testing.T) {
-	s := openStoreB(t)
+	s := openSchemaStore(t)
 	want := []string{
 		"error_text", "id", "raw_input", "rejection_class",
 		"surface", "timestamp", "tool_name",
@@ -940,7 +939,7 @@ func TestSchema006_InvocationLogColumns(t *testing.T) {
 // TestSchema005_ItemIDHasNoForeignKey's intent (deliberate absence of a
 // reference) at the schema level.
 func TestSchema006_InvocationLogHasNoForeignKey(t *testing.T) {
-	s := openStoreB(t)
+	s := openSchemaStore(t)
 	rows, err := s.DB().QueryContext(context.Background(),
 		"PRAGMA foreign_key_list(invocation_log)")
 	if err != nil {
@@ -958,7 +957,7 @@ func TestSchema006_InvocationLogHasNoForeignKey(t *testing.T) {
 // ---------------------------------------------------------------------
 // Migrations 007 (posters, accrued names, observation sequence) and 008
 // (conversations, ingest state, connector item data, memberships,
-// snapshot state, connector health) — SR-2.1, SR-2.2, SR-2.3.
+// snapshot state, connector health).
 //
 // Schema-level assertions on the raw DB handle: pinned digests of
 // 001-006, fresh-migrate tables/columns/indexes/triggers, the forward
@@ -984,7 +983,7 @@ const (
 )
 
 // csPinnedDigests are the SHA-256 digests of migrations 001-006 at
-// 237ea59. SR-2.1: these files stay byte-unchanged forever.
+// 237ea59. These files stay byte-unchanged forever.
 var csPinnedDigests = map[string]string{
 	"001_initial.sql":         "b899c0a444e6b6efc2e766527cd4ae123e3d514dbff0f9eac8f116aab4e84a43",
 	"002_embeddings.sql":      "39ad5fd69400af26bf5ec7440b58e5a6263f4f3a3eae2008ac07d44156d9194f",
@@ -1420,7 +1419,7 @@ func csAssertObjects(t *testing.T, db *sql.DB, tables []string, indexes, trigger
 // exact columns, indexes, triggers, the seeded sequence row and the
 // latest user_version.
 func TestSchema007_FreshMigrate(t *testing.T) {
-	s := openStoreB(t)
+	s := openSchemaStore(t)
 	db := s.DB()
 	csAssertObjects(t, db,
 		[]string{"posters", "poster_names", "observation_sequence"},
@@ -1440,7 +1439,7 @@ func TestSchema007_FreshMigrate(t *testing.T) {
 // TestSchema008_FreshMigrate covers 008 on a fresh database: tables,
 // exact columns, the membership index and the latest user_version.
 func TestSchema008_FreshMigrate(t *testing.T) {
-	s := openStoreB(t)
+	s := openSchemaStore(t)
 	db := s.DB()
 	csAssertObjects(t, db,
 		[]string{"conversations", "conversation_ingest_state", "connector_items",
@@ -1520,7 +1519,7 @@ func csAssertLatchUnset(t *testing.T, s *Store) {
 	}
 }
 
-// TestSchema_ForwardMigration covers SR-2.1 and SR-13.2: a version-6
+// TestSchema_ForwardMigration covers a version-6
 // (237ea59) database, a pre-latch (version 8) database, a database
 // before the thread-key index (version 10), one before the thread
 // state (version 11), one before request accounting (version 12), one
@@ -1536,7 +1535,7 @@ func csAssertLatchUnset(t *testing.T, s *Store) {
 // when set. A reopen is a no-op.
 func TestSchema_ForwardMigration(t *testing.T) {
 	latest := latestMigrationVersion(t)
-	freshTables := csTableNames(t, openStoreB(t).DB())
+	freshTables := csTableNames(t, openSchemaStore(t).DB())
 	cases := []struct {
 		name    string
 		version int
@@ -1574,7 +1573,7 @@ func TestSchema_ForwardMigration(t *testing.T) {
 				t.Fatalf("close version-%d db: %v", tc.version, err)
 			}
 
-			s1 := openStoreBAt(t, dir)
+			s1 := openSchemaStoreAt(t, dir)
 			if v := csUserVersion(t, s1.DB()); v != latest {
 				t.Errorf("user_version after forward migration: got %d want %d", v, latest)
 			}
@@ -1590,7 +1589,7 @@ func TestSchema_ForwardMigration(t *testing.T) {
 				t.Fatalf("Close s1: %v", err)
 			}
 
-			s2 := openStoreBAt(t, dir)
+			s2 := openSchemaStoreAt(t, dir)
 			defer s2.Close()
 			reopened := csTakeSnapshot(t, s2.DB(), freshTables)
 			if !reflect.DeepEqual(reopened, migrated) {
@@ -1666,7 +1665,7 @@ func csRunCases(t *testing.T, db *sql.DB, cases []csCase) {
 // table and returns its handle and the connector item's id.
 func csSeededStore(t *testing.T) (*sql.DB, int64) {
 	t.Helper()
-	s := openStoreB(t)
+	s := openSchemaStore(t)
 	return s.DB(), csSeedConnectorRows(t, s.DB())
 }
 
@@ -1777,19 +1776,18 @@ func TestSchema007_ChecksAndTriggers(t *testing.T) {
 	})
 }
 
-// TestSchema007_ObservationSequenceDurableAcrossReopen covers SR-7.2's
-// durable counter: an advanced value survives close and reopen, and the
+// TestSchema007_ObservationSequenceDurableAcrossReopen covers the durable counter: an advanced value survives close and reopen, and the
 // migration does not re-seed it.
 func TestSchema007_ObservationSequenceDurableAcrossReopen(t *testing.T) {
 	dir := t.TempDir()
-	s1 := openStoreBAt(t, dir)
+	s1 := openSchemaStoreAt(t, dir)
 	for i := 0; i < 3; i++ {
 		csExec(t, s1.DB(), `UPDATE observation_sequence SET last_value = last_value + 1`)
 	}
 	if err := s1.Close(); err != nil {
 		t.Fatalf("Close s1: %v", err)
 	}
-	s2 := openStoreBAt(t, dir)
+	s2 := openSchemaStoreAt(t, dir)
 	defer s2.Close()
 	got := csDumpRows(t, s2.DB(), `SELECT id, last_value FROM observation_sequence`)
 	if want := [][]any{{int64(1), int64(3)}}; !reflect.DeepEqual(got, want) {
@@ -1879,7 +1877,7 @@ func TestSchema008_ChecksAndForeignKeys(t *testing.T) {
 }
 
 // TestSchema008_DefaultsAndItemLifetime covers 008's column defaults
-// and SR-4.2's per-item lifetime: deleting an item removes its
+// and per-item lifetime: deleting an item removes its
 // connector_items row (no tombstone) and nothing else.
 func TestSchema008_DefaultsAndItemLifetime(t *testing.T) {
 	db, itemID := csSeededStore(t)
@@ -1920,7 +1918,7 @@ func TestSchema008_DefaultsAndItemLifetime(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------
-// Migration 009 (the enforcement latch) — SR-13.2, SR-2.1, SR-2.2.
+// Migration 009 (the enforcement latch).
 //
 // The table, its columns and the schema-enforced rules 009's header
 // lists, plus the rules it deliberately leaves to the application. The
@@ -1935,7 +1933,7 @@ const csLatchTable = "enforcement_latch"
 // table with exactly its documented columns, no row (the latch starts
 // unset) and the latest user_version.
 func TestSchema009_FreshMigrate(t *testing.T) {
-	s := openStoreB(t)
+	s := openSchemaStore(t)
 	db := s.DB()
 	if !tableExists(t, db, csLatchTable) {
 		t.Fatalf("expected table %q after fresh migrate", csLatchTable)
@@ -1953,7 +1951,7 @@ func TestSchema009_FreshMigrate(t *testing.T) {
 // header lists as schema-enforced, and the one-row and never-cleared
 // rules it leaves to the application (no CHECK, no trigger).
 func TestSchema009_Constraints(t *testing.T) {
-	s := openStoreB(t)
+	s := openSchemaStore(t)
 	db := s.DB()
 	csExec(t, db, `INSERT INTO enforcement_latch (id, set_at) VALUES (1, 100)`)
 	insertLatch := `INSERT INTO enforcement_latch (id, set_at) VALUES (?, ?)`
@@ -1968,7 +1966,7 @@ func TestSchema009_Constraints(t *testing.T) {
 
 // ---------------------------------------------------------------------
 // Migration 010 (the conversation recency index and the per-conversation
-// item counts) — SR-20, SR-12.4, SR-2.1.
+// item counts).
 //
 // The index, the table, its columns and the three triggers on a fresh
 // database; the schema-enforced primary key, CHECK and NOT NULLs 010's
@@ -2034,7 +2032,7 @@ func cs010AssertCounts(t *testing.T, db *sql.DB, want map[string]int64) {
 // exactly its columns and no row, the three triggers on items, and the
 // latest user_version.
 func TestSchema010_FreshMigrate(t *testing.T) {
-	db := openStoreB(t).DB()
+	db := openSchemaStore(t).DB()
 	if !tableExists(t, db, cs010Table) {
 		t.Fatalf("expected table %q", cs010Table)
 	}
@@ -2078,8 +2076,8 @@ func TestSchema010_FreshMigrate(t *testing.T) {
 // TestSchema010_Constraints covers the primary key, the n > 0 CHECK and
 // the NOT NULLs 010's header lists as schema-enforced.
 func TestSchema010_Constraints(t *testing.T) {
-	s := openStoreB(t)
-	if _, err := s.InsertItem(context.Background(), makeItemB("ext-010-constraints", "one")); err != nil {
+	s := openSchemaStore(t)
+	if _, err := s.InsertItem(context.Background(), makeSchemaItem("ext-010-constraints", "one")); err != nil {
 		t.Fatalf("InsertItem: %v", err)
 	}
 	insert := `INSERT INTO item_conversation_counts (source, scope, n) VALUES (?, ?, ?)`
@@ -2102,7 +2100,7 @@ func TestSchema010_Constraints(t *testing.T) {
 // InsertItem and deletes PropagateDelete (the store's only item delete);
 // no store API moves an item, so moves are raw UPDATEs.
 func TestSchema010_CountsFollowItemWrites(t *testing.T) {
-	s := openStoreB(t)
+	s := openSchemaStore(t)
 	db := s.DB()
 	ctx := context.Background()
 	const (
@@ -2112,7 +2110,7 @@ func TestSchema010_CountsFollowItemWrites(t *testing.T) {
 	ids := map[string]int64{}
 	insert := func(t *testing.T, name, source, scope string) {
 		t.Helper()
-		it := makeItemB("ext-010-"+name, name)
+		it := makeSchemaItem("ext-010-"+name, name)
 		it.Source, it.Scope = source, scope
 		got, err := s.InsertItem(ctx, it)
 		if err != nil {
@@ -2259,11 +2257,11 @@ func TestSchema010_ForwardMigrationFillsCounts(t *testing.T) {
 				t.Fatalf("close version-%d db: %v", tc.version, err)
 			}
 
-			s := openStoreBAt(t, dir)
+			s := openSchemaStoreAt(t, dir)
 			defer s.Close()
 			cs010AssertCounts(t, s.DB(), want)
 
-			it := makeItemB("ext-010-after-migration", "after")
+			it := makeSchemaItem("ext-010-after-migration", "after")
 			it.Source, it.Scope = "src-010-a", "conv-010-2"
 			if _, err := s.InsertItem(context.Background(), it); err != nil {
 				t.Fatalf("InsertItem: %v", err)
@@ -2291,9 +2289,9 @@ func TestSchema010_RerunIsIdempotent(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			ctx := context.Background()
-			s1 := openStoreBAt(t, dir)
+			s1 := openSchemaStoreAt(t, dir)
 			for i, scope := range []string{"chan-a", "chan-a", "chan-b", ""} {
-				it := makeItemB(fmt.Sprintf("ext-010-rerun-%d", i), "rerun")
+				it := makeSchemaItem(fmt.Sprintf("ext-010-rerun-%d", i), "rerun")
 				it.Scope = scope
 				if _, err := s1.InsertItem(ctx, it); err != nil {
 					t.Fatalf("InsertItem: %v", err)
@@ -2307,7 +2305,7 @@ func TestSchema010_RerunIsIdempotent(t *testing.T) {
 				t.Fatalf("Close s1: %v", err)
 			}
 
-			s2 := openStoreBAt(t, dir)
+			s2 := openSchemaStoreAt(t, dir)
 			defer s2.Close()
 			if v, want := csUserVersion(t, s2.DB()), latestMigrationVersion(t); v != want {
 				t.Fatalf("user_version after the re-run: got %d want %d", v, want)
@@ -2316,7 +2314,7 @@ func TestSchema010_RerunIsIdempotent(t *testing.T) {
 			csAssertPreserved(t, before, after)
 			cs010AssertCounts(t, s2.DB(), map[string]int64{"unit-test/chan-a": 2, "unit-test/chan-b": 1})
 
-			if _, err := s2.InsertItem(ctx, makeItemB("ext-010-rerun-after", "after")); err != nil {
+			if _, err := s2.InsertItem(ctx, makeSchemaItem("ext-010-rerun-after", "after")); err != nil {
 				t.Fatalf("InsertItem: %v", err)
 			}
 			cs010AssertCounts(t, s2.DB(), map[string]int64{"unit-test/chan-a": 3, "unit-test/chan-b": 1})
@@ -2326,7 +2324,7 @@ func TestSchema010_RerunIsIdempotent(t *testing.T) {
 
 // ---------------------------------------------------------------------
 // Migrations 011 (the thread-key index) and 012 (per-root thread state)
-// — SR-2.1, SR-2.2, SR-4.5, SR-5.4.
+//
 //
 // 011: the partial expression index on a fresh database; its build over
 // the rows of a version-10 database, including metadata that is not
@@ -2442,7 +2440,7 @@ func csIndexOn(t *testing.T, db *sql.DB, index string) (table string, partial bo
 // index on items keyed by source, scope and the thread-key expression,
 // and the latest user_version.
 func TestSchema011_FreshMigrate(t *testing.T) {
-	db := openStoreB(t).DB()
+	db := openSchemaStore(t).DB()
 	if tbl, partial := csIndexOn(t, db, cs011Index); tbl != "items" || !partial {
 		t.Errorf("index %s: on %q, partial %v; want a partial index on items", cs011Index, tbl, partial)
 	}
@@ -2467,7 +2465,7 @@ func TestSchema011_ForwardMigrationIndexesExistingRows(t *testing.T) {
 		t.Fatalf("close version-10 db: %v", err)
 	}
 
-	s := openStoreBAt(t, dir)
+	s := openSchemaStoreAt(t, dir)
 	defer s.Close()
 	csIntegrityOK(t, s.DB())
 	ctx := context.Background()
@@ -2492,7 +2490,7 @@ func TestSchema011_ForwardMigrationIndexesExistingRows(t *testing.T) {
 // foreign key to conversations, its root-time index, and the latest
 // user_version.
 func TestSchema012_FreshMigrate(t *testing.T) {
-	db := openStoreB(t).DB()
+	db := openSchemaStore(t).DB()
 	if !tableExists(t, db, cs012Table) {
 		t.Fatalf("expected table %q", cs012Table)
 	}
@@ -2560,7 +2558,7 @@ func TestSchema011And012_RerunIsIdempotent(t *testing.T) {
 		t.Run(fmt.Sprintf("user_version set back to %d", back), func(t *testing.T) {
 			dir := t.TempDir()
 			ctx := context.Background()
-			s1 := openStoreBAt(t, dir)
+			s1 := openSchemaStoreAt(t, dir)
 			csSeedConnectorRows(t, s1.DB())
 			cs011SeedItems(t, s1.DB())
 			mark := ThreadMark{
@@ -2577,7 +2575,7 @@ func TestSchema011And012_RerunIsIdempotent(t *testing.T) {
 				t.Fatalf("Close s1: %v", err)
 			}
 
-			s2 := openStoreBAt(t, dir)
+			s2 := openSchemaStoreAt(t, dir)
 			defer s2.Close()
 			if v, want := csUserVersion(t, s2.DB()), latestMigrationVersion(t); v != want {
 				t.Fatalf("user_version after the re-run: got %d want %d", v, want)
@@ -2594,7 +2592,6 @@ func TestSchema011And012_RerunIsIdempotent(t *testing.T) {
 
 // ---------------------------------------------------------------------
 // Migration 013 (request accounting and the rate-limited mark) —
-// SR-2.1, SR-2.2, SR-4.3, SR-5.2.
 //
 // The two tables, their exact columns (no conversation column) and
 // primary keys on a fresh database; every CHECK, NOT NULL and key its
@@ -2636,7 +2633,7 @@ func csSeedPreAccounting(t *testing.T, db *sql.DB) {
 // their primary keys, no foreign key and no row, and the latest
 // user_version.
 func TestSchema013_FreshMigrate(t *testing.T) {
-	db := openStoreB(t).DB()
+	db := openSchemaStore(t).DB()
 	cases := []struct {
 		table   string
 		columns []string
@@ -2678,7 +2675,7 @@ func TestSchema013_FreshMigrate(t *testing.T) {
 // application: a count lowered, a minute before the window and a mark
 // for an instance with no health row are not refused by the schema.
 func TestSchema013_Constraints(t *testing.T) {
-	db := openStoreB(t).DB()
+	db := openSchemaStore(t).DB()
 	counts := `INSERT INTO connector_request_counts (instance, method, minute_at, count) VALUES (?, ?, ?, ?)`
 	limits := `INSERT INTO connector_rate_limits (instance, limited_since) VALUES (?, ?)`
 	csExec(t, db, counts, csInstance, "test.read", cs013Minute, 3)
@@ -2718,7 +2715,7 @@ func TestSchema013_RerunIsIdempotent(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
 	minute := time.Unix(cs013Minute, 0).UTC()
-	s1 := openStoreBAt(t, dir)
+	s1 := openSchemaStoreAt(t, dir)
 	if err := s1.AddRequestCounts(ctx, csInstance, []RequestCount{{Method: "test.read", Minute: minute, Count: 3}}, time.Time{}); err != nil {
 		t.Fatalf("AddRequestCounts: %v", err)
 	}
@@ -2732,7 +2729,7 @@ func TestSchema013_RerunIsIdempotent(t *testing.T) {
 		t.Fatalf("Close s1: %v", err)
 	}
 
-	s2 := openStoreBAt(t, dir)
+	s2 := openSchemaStoreAt(t, dir)
 	defer s2.Close()
 	if v, want := csUserVersion(t, s2.DB()), latestMigrationVersion(t); v != want {
 		t.Fatalf("user_version after the re-run: got %d want %d", v, want)
@@ -2781,7 +2778,7 @@ func TestSchema011Onward_HeadersDocumentUnenforcedConstraints(t *testing.T) {
 		}},
 		{"015_topics.sql", []string{
 			"a value's bytes are unique among the live values of the Topic it belongs to",
-			"liveness (SR-2.5) is derived, never stored",
+			"is derived, never stored. A value is live exactly when",
 			"positions stay unique within the Topic a value belongs to",
 			"the usage counters (topics_used, values_used, bytes_used) and every Topic's live_values and live_bytes equal the totals",
 			"a merge target is a Topic of the same owner, and no value is ever more than one merge away",
@@ -2792,13 +2789,13 @@ func TestSchema011Onward_HeadersDocumentUnenforcedConstraints(t *testing.T) {
 			"hash is one fixed 64-bit function of the bytes alone",
 			"vector_key is derived from the value number and the model by one function",
 			"each owner's two lexical indexes exist from the creation of its owner record",
-			"only the Topic paths of SR-2.4 write these tables",
-			"the key-place rule above (SR-3.3)",
+			"write these tables: the Topic write operations, the Topic embed worker",
+			"every Topic with keys has exactly one key at place 0, its display key",
 			"written and folded come from the key pipeline",
 			"counters only move forward and hand out unique numbers",
-			"the lease (SR-8.3)",
+			"A held lease's holder is a stage of the owner in state 'staging'",
 			"stage marks name stages of the right kind and owner",
-			"the embedding facts follow SR-10.7 and SR-11",
+			"charged_failures and failed_retries as defined above; retry_due_ms is the failing attempt's time plus min(2 ^ failed_retries, 30) minutes",
 			"pass progress belongs to the note or list it was made for",
 		}},
 		{"016_topic_query_log.sql", []string{
@@ -2844,8 +2841,7 @@ func TestSchema011Onward_HeadersDocumentUnenforcedConstraints(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------
-// Migration 014 (the list warning's posters) — SR-2.1, SR-5.3, SR-14.2,
-// SR-14.3.
+// Migration 014 (the list warning's posters).
 //
 // The table, its exact columns and primary key on a fresh database;
 // every CHECK, NOT NULL and key its header lists as schema-enforced, and
@@ -2899,7 +2895,7 @@ func csSeedPreTopics(t *testing.T, db *sql.DB) {
 // with exactly its documented columns, its primary key, no foreign key
 // (to posters or anything else) and no row, and the latest user_version.
 func TestSchema014_FreshMigrate(t *testing.T) {
-	db := openStoreB(t).DB()
+	db := openSchemaStore(t).DB()
 	if !tableExists(t, db, cs014Table) {
 		t.Fatalf("expected table %q", cs014Table)
 	}
@@ -2931,7 +2927,7 @@ func TestSchema014_FreshMigrate(t *testing.T) {
 // application: a poster with no posters row, an instance with no health
 // row and a malformed native part are not refused by the schema.
 func TestSchema014_Constraints(t *testing.T) {
-	db := openStoreB(t).DB()
+	db := openSchemaStore(t).DB()
 	ins := `INSERT INTO connector_list_exclusions (instance, poster_id) VALUES (?, ?)`
 	csExec(t, db, ins, csInstance, csPoster)
 	notNull := "NOT NULL constraint failed: " + cs014Table + "."
@@ -2961,7 +2957,7 @@ func TestSchema014_Constraints(t *testing.T) {
 func TestSchema014_RerunIsIdempotent(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
-	s1 := openStoreBAt(t, dir)
+	s1 := openSchemaStoreAt(t, dir)
 	if err := s1.UpdateConnectorHealth(ctx, csInstance, HealthUpdate{State: "ok", ReplaceListExcluded: true, ListExcluded: []string{csPoster2, csPoster}}); err != nil {
 		t.Fatalf("UpdateConnectorHealth: %v", err)
 	}
@@ -2972,7 +2968,7 @@ func TestSchema014_RerunIsIdempotent(t *testing.T) {
 		t.Fatalf("Close s1: %v", err)
 	}
 
-	s2 := openStoreBAt(t, dir)
+	s2 := openSchemaStoreAt(t, dir)
 	defer s2.Close()
 	if v, want := csUserVersion(t, s2.DB()), latestMigrationVersion(t); v != want {
 		t.Fatalf("user_version after the re-run: got %d want %d", v, want)
@@ -2985,9 +2981,7 @@ func TestSchema014_RerunIsIdempotent(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------
-// Migration 015 (the Topic store) — SR-2.1, SR-6.3, SR-8.4 (part: the
-// vector layout), SR-10.6 (part: the counters), SR-11.1 (the seed),
-// Resolutions 25 and 41, Plan Decision 15.
+// Migration 015 (the Topic store): vector layout, counters and seed.
 //
 // Here: the nine objects 015 creates, with exactly their columns, keys,
 // foreign keys (none with an action), defaults and indexes, no trigger
@@ -3001,7 +2995,7 @@ func TestSchema014_RerunIsIdempotent(t *testing.T) {
 // which index each access path's query uses (schema_plan_test.go), and
 // vec0's internal chunk behaviour (vec_test.go).
 //
-// Package store cannot import testkit, so SR-17.6's testkit-literal
+// Package store cannot import testkit, so testkit-literal
 // rule is met through these schema-local placeholders, distinct from
 // testkit's Topic and Topic-config fixture literals.
 // ---------------------------------------------------------------------
@@ -3131,7 +3125,7 @@ var cs015Indexes = map[string]cs015Index{
 
 // cs015ActualIndexes reads every index on the 015 tables, failing on a
 // key column that does not use binary collation (the owner identity and
-// folded key compare bytewise, SR-1.5, SR-5.9).
+// folded key compare bytewise).
 func cs015ActualIndexes(t *testing.T, db *sql.DB) map[string]cs015Index {
 	t.Helper()
 	got := map[string]cs015Index{}
@@ -3166,7 +3160,7 @@ func cs015ActualIndexes(t *testing.T, db *sql.DB) map[string]cs015Index {
 // header lists, with their uniqueness, keys, partial conditions and
 // binary collation, and an index usable by an equality on every foreign
 // key whose parent rows a Topic path deletes; the defaults (the
-// awaiting-purge count 0, Decision 15); the seeded embedding-state,
+// awaiting-purge count 0); the seeded embedding-state,
 // batch-spacing and key-version records and the value-number counter at
 // their starting state; and the latest user_version.
 func TestSchema015_FreshMigrate(t *testing.T) {
@@ -3180,7 +3174,7 @@ func TestSchema015_FreshMigrate(t *testing.T) {
 	if err := at15.Close(); err != nil {
 		t.Fatalf("close version-15 db: %v", err)
 	}
-	s := openStoreBAt(t, dir)
+	s := openSchemaStoreAt(t, dir)
 	defer s.Close()
 	db := s.DB()
 	ctx := context.Background()
@@ -3295,7 +3289,7 @@ func TestSchema015_FreshMigrate(t *testing.T) {
 			query string
 			want  [][]any
 		}{
-			// Steady, phase 0, no current model (Resolution 25), an
+			// Steady, phase 0, no current model, an
 			// empty model list, no note, no progress on either pass.
 			{`SELECT id, phase, phase_number, current_model, upgrade_start_number, model_list, stale_vector_model,
 				deletion_pass_progress, stale_pass_progress FROM topic_embedding_state`,
@@ -3339,15 +3333,15 @@ func cs015Vec0Args(t *testing.T, db *sql.DB, table string) []string {
 }
 
 // TestSchema015_TopicVectorTable covers the Topic vector table's layout
-// under recall's WASM SQLite (SR-8.4, Resolution 41): a vec0 table with
+// under recall's WASM SQLite: a vec0 table with
 // a TEXT key, the owner then model_id partitions and an EmbeddingDim
 // float column declared as embeddings' is (same element type, default
 // distance metric), and nothing else (no chunk-size option, no metadata
-// or auxiliary column), so exactly the four shadow tables SR-8.4 lists;
+// or auxiliary column), so exactly the four specified shadow tables;
 // a vector stored under a key in an owner and model partition reads
 // back by that key, and one of the wrong dimension is refused.
 func TestSchema015_TopicVectorTable(t *testing.T) {
-	db := openStoreB(t).DB()
+	db := openSchemaStore(t).DB()
 	embedding := fmt.Sprintf("embedding float[%d]", EmbeddingDim)
 	want := []string{"vector_key TEXT PRIMARY KEY", "owner TEXT PARTITION KEY", "model_id TEXT PARTITION KEY", embedding}
 	if got := cs015Vec0Args(t, db, cs015Vectors); !reflect.DeepEqual(got, want) {
@@ -3509,7 +3503,7 @@ func cs015Seed(t *testing.T, db *sql.DB) {
 // cs015SeededStore opens a fresh store holding cs015Seed's rows.
 func cs015SeededStore(t *testing.T) *sql.DB {
 	t.Helper()
-	db := openStoreB(t).DB()
+	db := openSchemaStore(t).DB()
 	cs015Seed(t, db)
 	return db
 }
@@ -3783,7 +3777,7 @@ func TestSchema015_Constraints(t *testing.T) {
 // TestSchema015_UnenforcedConstraintsNotRefused shows the schema does not
 // refuse what each DELIBERATELY UNENFORCED CONSTRAINT entry in 015's
 // header leaves to the store, for every entry rows can exercise (the
-// writers of SR-2.4 cannot be). Each case breaks the rule in one
+// Topic-only writers cannot be). Each case breaks the rule in one
 // rolled-back statement.
 func TestSchema015_UnenforcedConstraintsNotRefused(t *testing.T) {
 	db := cs015SeededStore(t)
@@ -3864,7 +3858,7 @@ func TestSchema015_InternalNumbersNeverReused(t *testing.T) {
 // unchanged: no object rebuilt, no record reseeded.
 func TestSchema015_RerunIsIdempotent(t *testing.T) {
 	dir := t.TempDir()
-	s1 := openStoreBAt(t, dir)
+	s1 := openSchemaStoreAt(t, dir)
 	db := s1.DB()
 	cs015Seed(t, db)
 	csExec(t, db, `UPDATE topic_embedding_state SET current_model = ?, phase = 'topic_reembed', phase_number = 3,
@@ -3877,7 +3871,7 @@ func TestSchema015_RerunIsIdempotent(t *testing.T) {
 		t.Fatalf("Close s1: %v", err)
 	}
 
-	s2 := openStoreBAt(t, dir)
+	s2 := openSchemaStoreAt(t, dir)
 	defer s2.Close()
 	if v, want := csUserVersion(t, s2.DB()), latestMigrationVersion(t); v != want {
 		t.Fatalf("user_version after the re-run: got %d want %d", v, want)
@@ -3892,9 +3886,8 @@ func TestSchema015_RerunIsIdempotent(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------
-// Migration 016 (the Topic query-log companion table) — SR-13.1 (part:
-// the schema), SR-15.1 (part: query_log's columns unchanged),
-// Resolution 34.
+// Migration 016 (the Topic query-log companion table): schema and
+// unchanged query_log columns.
 //
 // Here: the one table and the one (automatic) index 016 adds and
 // nothing else, with exactly its columns, its unique reference and its
@@ -3906,7 +3899,7 @@ func TestSchema015_RerunIsIdempotent(t *testing.T) {
 // identical there), query_log's columns TestSchema005_QueryLogColumns,
 // the header entries
 // TestSchema011Onward_HeadersDocumentUnenforcedConstraints. Not here:
-// writing companion rows and reading them back (Epic 20's).
+// writing companion rows and reading them back.
 // ---------------------------------------------------------------------
 
 // The version and table 016 adds.
@@ -3948,7 +3941,7 @@ func TestSchema016_FreshMigrate(t *testing.T) {
 	if err := at15.Close(); err != nil {
 		t.Fatalf("close version-15 db: %v", err)
 	}
-	s := openStoreBAt(t, dir)
+	s := openSchemaStoreAt(t, dir)
 	defer s.Close()
 	db := s.DB()
 
@@ -3994,7 +3987,7 @@ func TestSchema016_FreshMigrate(t *testing.T) {
 // for each DELIBERATELY UNENFORCED CONSTRAINT entry rows can exercise,
 // that the schema does not refuse a row breaking it.
 func TestSchema016_Constraints(t *testing.T) {
-	db := openStoreB(t).DB()
+	db := openSchemaStore(t).DB()
 	topicRow := insertQueryLog(t, db, "req-topic-1", "mcp")
 	otherRow := insertQueryLog(t, db, "req-topic-2", "mcp")
 	messageRow := insertQueryLog(t, db, "req-message-1", "cli")
@@ -4041,7 +4034,7 @@ func TestSchema016_Constraints(t *testing.T) {
 // unchanged, and no object added.
 func TestSchema016_RerunIsIdempotent(t *testing.T) {
 	dir := t.TempDir()
-	s1 := openStoreBAt(t, dir)
+	s1 := openSchemaStoreAt(t, dir)
 	db := s1.DB()
 	logID := insertQueryLog(t, db, "req-topic-rerun", "mcp")
 	csExec(t, db, cs016Insert, logID, "topic_alias_add", `{"aliases":["Alpha Alias"],"key":"Schema Topic Alpha"}`)
@@ -4052,7 +4045,7 @@ func TestSchema016_RerunIsIdempotent(t *testing.T) {
 		t.Fatalf("Close s1: %v", err)
 	}
 
-	s2 := openStoreBAt(t, dir)
+	s2 := openSchemaStoreAt(t, dir)
 	defer s2.Close()
 	if v, want := csUserVersion(t, s2.DB()), latestMigrationVersion(t); v != want {
 		t.Fatalf("user_version after the re-run: got %d want %d", v, want)
@@ -4156,7 +4149,7 @@ func TestSchema019_SeekPathsForwardAndIdempotent(t *testing.T) {
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	s := openStoreBAt(t, dir)
+	s := openSchemaStoreAt(t, dir)
 	t.Cleanup(func() { _ = s.Close() })
 	db = s.DB()
 	after := csTakeSnapshot(t, db, cs015Tables)
@@ -4195,7 +4188,7 @@ func TestSchema020_EmbedRangesForwardAndIdempotent(t *testing.T) {
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	s := openStoreBAt(t, dir)
+	s := openSchemaStoreAt(t, dir)
 	t.Cleanup(func() { _ = s.Close() })
 	db = s.DB()
 	after := csTakeSnapshot(t, db, cs015Tables)

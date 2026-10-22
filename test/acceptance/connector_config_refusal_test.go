@@ -1,7 +1,7 @@
 package acceptance
 
 // connectors.yaml config refusals through the real serve, and the
-// read-at-start rule (SR-3.4 serve refusal, SR-3.2).
+// read-at-start rule (serve refusal).
 //
 // Covered here:
 //

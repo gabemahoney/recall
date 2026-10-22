@@ -1,7 +1,7 @@
 package core_test
 
 // Scope: the connector message path's render step (core.WithRenderer,
-// ingest.MessageRenderer; SR-4.2, SR-5.5) through the real store, with
+// ingest.MessageRenderer) through the real store, with
 // testkit's scripted FakeRenderer: the step runs once for a new
 // message and once for a raw-text change (the seam that re-renders a
 // later source edit), and never for an unchanged re-delivery (so a

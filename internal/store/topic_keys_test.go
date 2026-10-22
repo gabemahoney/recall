@@ -1,7 +1,6 @@
 package store_test
 
-// Scope: the single-transaction alias add and alias remove (topic_keys.go;
-// SR-2.1, SR-2.2, SR-3.3, SR-5.6, SR-5.7, SR-8.1, SR-8.2, SR-10.6).
+// Scope: the single-transaction alias add and alias remove (topic_keys.go).
 //
 // Covered: an alias add appends keys after the Topic's highest place in call
 // order, takes a fresh key version from the one counter, rewrites the one key

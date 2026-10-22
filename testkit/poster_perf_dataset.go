@@ -1,8 +1,8 @@
 package testkit
 
-// The seeded poster performance dataset (SR-18.4, SR-20): the shared
-// data set of the poster-read performance tests. Epic 11's poster-list
-// p95 test and Epic 16's name-lookup p95 test both run over it, so the
+// The seeded poster performance dataset: the shared
+// data set of the poster-read performance tests. poster-list
+// p95 test and name-lookup p95 test both run over it, so the
 // names are realistic enough for lookup. Nothing of that size is
 // committed: the data is generated at run time, from a seed, into a
 // test-owned state directory.
@@ -15,7 +15,7 @@ package testkit
 //     seed gives a different one. The plan is also the expected data a
 //     test compares reads against.
 //   - GeneratePosterPerfDataset writes a plan into a fresh tb.TempDir
-//     state directory through the real poster write path: Epic 9's
+//     state directory through the real poster write path:
 //     core poster recorder (core.ConnectorInstance.ApplyPosterReports)
 //     on a TestClock, one poster-report round per name, so names are
 //     normalized and accrued by the store's own rules and nothing is
@@ -47,11 +47,11 @@ package testkit
 //
 // The draws use a PCG source and this file's own reductions, never
 // math/rand's derived helpers, so a plan does not change with the Go
-// release. Epic 16 may extend the generator (a new option, a new
+// release. The generator can be extended (a new option, a new
 // accessor) but must not change the plan PosterPerfSeed and
-// PosterPerfFullSizes give, which this Epic's result was measured on.
+// PosterPerfFullSizes give, which the measured result used.
 //
-// The native-ID prefix is registered in the SR-10.1 deny-set
+// The native-ID prefix is registered in the deny-set
 // (AllPosterPerfIDLiterals): a test outside testkit reads IDs and
 // names from the plan, never types them. The name-lookup timing's
 // query mix (PosterPerfLookupQueries) lives here for the same reason.
@@ -73,9 +73,9 @@ import (
 	"github.com/gabemahoney/recall/internal/store"
 )
 
-// The SR-20 dataset parameters.
+// The dataset parameters.
 const (
-	// PosterPerfSeed is the seed of the SR-20 performance dataset.
+	// PosterPerfSeed is the seed of the performance dataset.
 	PosterPerfSeed uint64 = 20261005
 	// PosterPerfMaxNamesPerPoster caps one poster's accrued names.
 	PosterPerfMaxNamesPerPoster = 24
@@ -99,7 +99,7 @@ const (
 var PosterPerfInstances = []string{PosterPerfInstanceWork, PosterPerfInstanceHome, PosterPerfInstanceLab}
 
 // AllPosterPerfIDLiterals is the dataset's distinctive ID literal for
-// the SR-10.1 deny-set: the native-ID prefix, which every generated
+// the deny-set: the native-ID prefix, which every generated
 // poster ID carries. Names are generic words and are not listed.
 var AllPosterPerfIDLiterals = []string{PosterPerfNativePrefix}
 
@@ -110,11 +110,11 @@ type PosterPerfSizes struct {
 	Names   int
 }
 
-// PosterPerfFullSizes is the SR-20 size: 10,000 posters with 50,000
+// PosterPerfFullSizes is the size: 10,000 posters with 50,000
 // accrued names.
 var PosterPerfFullSizes = PosterPerfSizes{Posters: 10_000, Names: 50_000}
 
-// PosterPerfLookupClass is a class of the SR-20 name-lookup query mix.
+// PosterPerfLookupClass is a class of the name-lookup query mix.
 type PosterPerfLookupClass string
 
 // The lookup query classes. PosterPerfLookupContinuation has no query
@@ -147,7 +147,7 @@ var PosterPerfLookupClasses = []PosterPerfLookupClass{
 	PosterPerfLookupContinuation,
 }
 
-// PosterPerfLookupQuery is one query of the SR-20 name-lookup mix.
+// PosterPerfLookupQuery is one query of the name-lookup mix.
 type PosterPerfLookupQuery struct {
 	Class PosterPerfLookupClass
 	// Name is the raw lookup name.
@@ -164,7 +164,7 @@ type PosterPerfLookupQuery struct {
 	TopKind string
 }
 
-// PosterPerfLookupQueries is the fixed SR-20 name-lookup query mix over
+// PosterPerfLookupQueries is the fixed name-lookup query mix over
 // the plan of PosterPerfSeed and PosterPerfFullSizes. Each query is
 // built from the name pools below, so every class has hundreds of
 // candidates or more. It is data for the lookup timing only; nothing

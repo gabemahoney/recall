@@ -1,7 +1,6 @@
 package harness
 
-// Report shape: per-category rollups and the rollup print lines (bee
-// b.55k, Task 1.3).
+// Report shape: per-category rollups and the rollup print lines.
 //
 // Scope:
 //   - Report.CategoryRollup as produced by RunAll: exactly the expected
@@ -10,7 +9,7 @@ package harness
 //     current_rank / stale_rank serialize as documented (present when set,
 //     omitted otherwise).
 //   - PrintReport: the `rollup:` line is pinned byte-for-byte in its
-//     pre-b.55k format (no other test pins it), followed by exactly one
+//     legacy format (no other test pins it), followed by exactly one
 //     `rollup[<category>]:` line per category, sorted, bytes pinned; a
 //     nil/empty CategoryRollup prints no per-category lines.
 //
@@ -98,7 +97,7 @@ var rrTestWantCategoryRollup = map[string]map[string]int{
 var rrTestWantRollup = map[string]int{"A": 3, "B": 2, "C": 2, "D": 0, "F": 4}
 
 // rrTestWantPrintTail is the exact tail PrintReport must emit for the
-// fixture run. Its first line is the `rollup:` line in the pre-b.55k
+// fixture run. Its first line is the `rollup:` line in the legacy
 // format ("\nrollup:" then "  <G>=<n>" per GradeOrder grade, then "\n");
 // the per-category lines follow, sorted, same two-space spacing.
 const rrTestWantPrintTail = "\nrollup:  A=3  B=2  C=2  D=0  F=4\n" +
@@ -152,7 +151,7 @@ func TestReportRollup_RunAll(t *testing.T) {
 					row.q.ID, res.CurrentRank, res.StaleRank, row.wantCurrent, row.wantStale, res.Reasoning)
 			}
 		}
-		// The batch-failure row must be a real SR-6 failure, not a graded miss.
+		// The batch-failure row must be a real failure, not a graded miss.
 		if fail := resultByID(t, rep, "m-batch-fail"); !strings.HasPrefix(fail.Reasoning, "batch planner:") || fail.Error == "" {
 			t.Errorf("m-batch-fail: want a batch-planner failure F with an error; got reasoning %q error %q",
 				fail.Reasoning, fail.Error)
@@ -215,7 +214,7 @@ func TestReportRollup_RunAll(t *testing.T) {
 		}
 	})
 
-	// PrintReport: the output ends with the `rollup:` line in its pre-b.55k
+	// PrintReport: the output ends with the `rollup:` line in its legacy
 	// format followed by one `rollup[<category>]:` line per category in
 	// sorted order — the whole tail pinned byte-for-byte — and each appears
 	// exactly once.
@@ -249,7 +248,7 @@ func rrTestJSONInt(n int) string {
 
 // TestReportRollup_NoCategoryLines: a report without category rollups
 // (nil, as categoryRollup returns for no results, or an empty map)
-// prints the `rollup:` line in the pre-b.55k format and nothing after it,
+// prints the `rollup:` line in the legacy format and nothing after it,
 // and a Report with no CategoryRollup omits category_rollup from JSON.
 func TestReportRollup_NoCategoryLines(t *testing.T) {
 	if got := categoryRollup(nil); got != nil {

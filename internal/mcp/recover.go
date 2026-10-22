@@ -1,6 +1,6 @@
 package mcp
 
-// Per-request panic containment for the MCP surface (b.f74). go-sdk runs
+// Per-request panic containment for the MCP surface. go-sdk runs
 // each tools/call on a goroutine it spawns itself, and net/http's
 // per-connection recover does not reach it, so without these guards one
 // panicking request kills the resident `recall serve` process for every
@@ -36,7 +36,7 @@ const internalErrorText = "internal error: unexpected server fault; the request 
 // recoverToolPanics wraps a registered tool handler so a panic while it
 // serves one tools/call is contained to that call. The panic is logged once
 // with its stack to diag and answered as an IsError tool result with a NIL
-// Go error, keeping SR-4.3 invariant (1) — a registered tool never returns a
+// Go error, keeping the error-return invariant — a registered tool never returns a
 // Go error — true on the panic path too.
 func recoverToolPanics(name string, diag io.Writer, h sdk.ToolHandler) sdk.ToolHandler {
 	return func(ctx context.Context, req *sdk.CallToolRequest) (res *sdk.CallToolResult, err error) {
@@ -52,9 +52,9 @@ func recoverToolPanics(name string, diag io.Writer, h sdk.ToolHandler) sdk.ToolH
 
 // recoverRecorderPanics wraps the rejection recorder so a panic while
 // recording is logged and swallowed, like every other recording failure
-// (SR-1.3: recording never disturbs the served invocation). It matters most
+// (recording never disturbs the served invocation). It matters most
 // for the dispatch middleware, which records outside any tool handler. A
-// nil recorder stays nil so the NOT INSTALLED semantics (SR-5.1) hold.
+// nil recorder stays nil so the NOT INSTALLED semantics hold.
 func recoverRecorderPanics(record RejectionRecorderFunc, diag io.Writer) RejectionRecorderFunc {
 	if record == nil {
 		return nil

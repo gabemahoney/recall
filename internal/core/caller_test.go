@@ -1,6 +1,6 @@
 package core
 
-// CallerDeclaration rendering tests (t3.4oh.ue.88.tx; SR-11.4, SR-15.2).
+// CallerDeclaration rendering tests.
 // In-package so the test can confirm a declaration really carries its
 // value (Declared and *claim) before asserting that no rendering shows
 // it. The declared value is generated at run time (crypto/rand) and is

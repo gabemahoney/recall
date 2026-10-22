@@ -1,4 +1,4 @@
-// Package ident holds the connector identifier rules (SR-1): instance
+// Package ident holds the connector identifier rules: instance
 // names, poster IDs, conversation references, JSONL external IDs and
 // the mapping of a connector item onto the items table's source,
 // scope and author columns.
@@ -9,7 +9,7 @@
 //
 // Error texts never echo the rejected value. A caller that may show
 // the value (for example a poster-get validation error) adds it
-// itself; config loading must not (SR-3.4).
+// itself; config loading must not.
 package ident
 
 import (
@@ -29,7 +29,7 @@ const Separator = ":"
 const MaxInstanceNameLen = 32
 
 // ReservedInstanceName is the name kept for the legacy Slack source.
-// It is never a valid connector instance name (SR-1.1).
+// It is never a valid connector instance name.
 const ReservedInstanceName = "slack"
 
 // Sentinel errors. Every validation error returned by this package
@@ -59,7 +59,7 @@ var (
 )
 
 // ValidateInstanceName reports whether name is a valid connector
-// instance name (SR-1.1): 1 to 32 characters from lowercase ASCII
+// instance name: 1 to 32 characters from lowercase ASCII
 // letters, digits, '-' and '_', and not the reserved name.
 func ValidateInstanceName(name string) error {
 	if name == "" {
@@ -81,7 +81,7 @@ func ValidateInstanceName(name string) error {
 }
 
 // ValidateNative reports whether native is a well-formed native part
-// of a poster ID or conversation reference (SR-1.2): non-empty, valid
+// of a poster ID or conversation reference: non-empty, valid
 // UTF-8, with no whitespace, no control characters and no invisible
 // format characters (Unicode category Cf, such as U+200B, U+2060 and
 // U+FEFF). It may contain ':'.
@@ -109,7 +109,7 @@ func nativeRuneOK(r rune) bool {
 }
 
 // ValidateComposableNative reports whether native is usable as a
-// component of a composed external ID (SR-1.3, SR-6.2): a well-formed
+// component of a composed external ID: a well-formed
 // native part that also contains no ':'. JSONL conversation and
 // message IDs must satisfy it.
 func ValidateComposableNative(native string) error {
@@ -123,8 +123,7 @@ func ValidateComposableNative(native string) error {
 }
 
 // Ref is a parsed instance-qualified identifier: a poster ID or a
-// conversation reference. Both share one form, `<instance>:<native>`
-// (SR-1.2, SR-1.3).
+// conversation reference. Both share one form, `<instance>:<native>`.
 type Ref struct {
 	Instance string
 	Native   string
@@ -157,13 +156,13 @@ func ParseRef(s string) (Ref, error) {
 	return NewRef(instance, native)
 }
 
-// ParsePosterID parses a poster ID `<instance>:<native-id>` (SR-1.2).
+// ParsePosterID parses a poster ID `<instance>:<native-id>`.
 func ParsePosterID(s string) (Ref, error) {
 	return ParseRef(s)
 }
 
 // ParseConversationRef parses a conversation reference
-// `<instance>:<native-conversation-id>` (SR-1.3).
+// `<instance>:<native-conversation-id>`.
 func ParseConversationRef(s string) (Ref, error) {
 	return ParseRef(s)
 }
@@ -186,14 +185,14 @@ func ConversationRef(instance, nativeConversationID string) (string, error) {
 	return r.String(), nil
 }
 
-// Compare orders poster IDs and conversation references bytewise
-// (SR-1.2). It applies no normalization of any kind.
+// Compare orders poster IDs and conversation references bytewise. It applies no
+// normalization of any kind.
 func Compare(a, b string) int {
 	return strings.Compare(a, b)
 }
 
 // ExternalID composes a JSONL item's external ID
-// `<conversation-id>:<message-id>` (SR-1.3). Both parts must satisfy
+// `<conversation-id>:<message-id>`. Both parts must satisfy
 // ValidateComposableNative, which makes the composition unambiguous.
 func ExternalID(conversationID, messageID string) (string, error) {
 	if err := ValidateComposableNative(conversationID); err != nil {
@@ -206,7 +205,7 @@ func ExternalID(conversationID, messageID string) (string, error) {
 }
 
 // ItemFields are the items-table columns a connector item's identity
-// maps onto (SR-1.1, SR-1.4).
+// maps onto.
 type ItemFields struct {
 	// Source is the instance name.
 	Source string

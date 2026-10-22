@@ -1,7 +1,7 @@
 package config_test
 
-// Tests: visibility.yaml (SR-3.1, SR-3.3, SR-3.4) and the cross-file
-// rule between it and connectors.yaml (SR-3.4) — the path helper, the
+// Tests: visibility.yaml and the cross-file
+// rule between it and connectors.yaml — the path helper, the
 // defaults, every key, every validation class, the one error type per
 // file and its text, which problem a file with several reports, and
 // CheckConfigPair over every side of the strictly-less rule.
@@ -64,7 +64,7 @@ import (
 	"github.com/gabemahoney/recall/testkit"
 )
 
-// Documented visibility.yaml names and values (SR-3.3, SR-3.4), pinned
+// Documented visibility.yaml names and values, pinned
 // here rather than read back from the constants under test.
 const (
 	documentedVisibilityFileName = "visibility.yaml"

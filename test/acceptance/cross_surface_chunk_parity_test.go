@@ -1,6 +1,6 @@
 package acceptance
 
-// Cross-surface chunk parity acceptance (b.dog scope 1 acceptance gate).
+// Cross-surface chunk parity acceptance (chunk-envelope acceptance gate).
 //
 // Proves that chunk retrieval is surface-neutral: CLI and MCP return
 // IDENTICAL envelope streams — including multi-constituent chunk
@@ -15,31 +15,31 @@ package acceptance
 //
 // # Coverage
 //
-// Five cases exercise the b.dog acceptance criteria:
+// Five cases exercise the acceptance criteria:
 //
-//  1. chunk_page1 — lexical query that returns a chunk envelope on page
+// 1. chunk_page1 — lexical query that returns a chunk envelope on page
 //     1. Assert both surfaces agree on the full page (IDs, order,
 //     scores, has_more, cursor presence) AND that the page contains at
 //     least one chunk envelope (TimestampRange non-nil).
 //
-//  2. chunk_cursor_page2 — resume each surface's page-2 using the cursor
+// 2. chunk_cursor_page2 — resume each surface's page-2 using the cursor
 //     from case 1. Assert both surfaces agree on the resumed page.
-//     Together with case 1 this pins the b.dog requirement "at least one
+//     Together with case 1 this pins the requirement "at least one
 //     chunk hit and a cursor continuation" with cross-surface parity.
 //
-//  3. chunk_and_singleton — a k=10 query over the full standup scope
+// 3. chunk_and_singleton — a k=10 query over the full standup scope
 //     that returns the chunk envelope PLUS both singletons. Assert both
 //     surfaces agree. This covers dedup: the constituents of the
 //     chunk envelope must not also appear as separate singleton envelopes
 //     on the same page.
 //
-//  4. chunk_dedup_across_pages — two-page walk (k=2) using TokenChunkable
+// 4. chunk_dedup_across_pages — two-page walk (k=2) using TokenChunkable
 //     over the chunk and both singletons. Assert
 //     both pages agree across both surfaces AND that no constituent of the
 //     chunk reappears as a singleton anywhere in the union (cross-page
-//     dedup SR-5.4).
+//     dedup).
 //
-//  5. chunk_dedup_constituent_first_cross_surface — singleton-body query
+// 5. chunk_dedup_constituent_first_cross_surface — singleton-body query
 //     with an explicit ordering assertion: the chunk must appear strictly
 //     after at least one singleton in the two-page union. Covers the
 //     constituent-first dedup direction across both surfaces.
@@ -83,8 +83,8 @@ func startChunkParityHarness(t *testing.T) (*testkit.ServeHarness, string) {
 // epsilon protects against a future JSON float-codec swap.
 const chunkParityEpsilon = 1e-9
 
-// TestCrossSurfaceChunkParity is the load-bearing b.dog acceptance pin.
-// One settled serve subprocess, five query cases covering the b.dog
+// TestCrossSurfaceChunkParity is the load-bearing acceptance pin.
+// One settled serve subprocess, five query cases covering the
 // acceptance criteria: chunk hit, cursor continuation, dedup.
 func TestCrossSurfaceChunkParity(t *testing.T) {
 	t.Parallel()
@@ -184,7 +184,7 @@ func TestCrossSurfaceChunkParity(t *testing.T) {
 			t.Fatalf("chunk_cursor_page2: got 0 results; want at least one envelope on page 2")
 		}
 		// No constituent of the chunk envelope from page 1 should appear
-		// as a singleton on page 2 (cross-page dedup SR-5.4).
+		// as a singleton on page 2 (cross-page dedup).
 		// Re-issue page 1 via CLI to get the chunk envelope for the
 		// dedup check (req is the same TokenChunkPeak page-1 request).
 		p1check := runSurface(ctx, t, "cli", h, req)
@@ -204,7 +204,7 @@ func TestCrossSurfaceChunkParity(t *testing.T) {
 			}
 			if len(e.Constituents) > 0 {
 				if _, hit := chunkConstituentIDs[e.Constituents[0].ItemID]; hit {
-					t.Errorf("chunk_cursor_page2: page 2 result[%d] is a constituent of the page-1 chunk — SR-5.4 cross-page dedup violated", i)
+					t.Errorf("chunk_cursor_page2: page 2 result[%d] is a constituent of the page-1 chunk — cross-page dedup violated", i)
 				}
 			}
 		}
@@ -214,7 +214,7 @@ func TestCrossSurfaceChunkParity(t *testing.T) {
 	// Case 3: chunk_and_singleton
 	// k=10 returns all three envelopes (chunk + SingleAlpha + SingleBeta).
 	// Assert both surfaces agree and that no constituent of the
-	// chunk appears as a co-present singleton (within-page dedup SR-5.4).
+	// chunk appears as a co-present singleton (within-page dedup).
 	// ----------------------------------------------------------------
 	t.Run("chunk_and_singleton", func(t *testing.T) {
 		req := testkit.SurfaceRequest{
@@ -262,7 +262,7 @@ func TestCrossSurfaceChunkParity(t *testing.T) {
 			}
 			if len(e.Constituents) > 0 {
 				if _, hit := chunkConstIDs[e.Constituents[0].ItemID]; hit {
-					t.Errorf("chunk_and_singleton: result[%d] is a constituent of a co-present chunk — SR-5.4 within-page dedup violated", i)
+					t.Errorf("chunk_and_singleton: result[%d] is a constituent of a co-present chunk — within-page dedup violated", i)
 				}
 			}
 		}
@@ -278,14 +278,14 @@ func TestCrossSurfaceChunkParity(t *testing.T) {
 	// per page).
 	//
 	// TokenChunkable + k=2 splits the three-envelope population across
-	// two pages. b.qu7's MAX merge can promote the direct chunk score
+	// two pages. the MAX merge can promote the direct chunk score
 	// above the singleton scores; this case checks dedup for that order.
 	// Case 5 explicitly exercises singleton-first ordering separately.
 	//
 	// This subtest asserts the cross-surface mirror:
 	//   1. Both surfaces agree on both pages.
 	//   2. The union carries no constituent of the chunk envelope as a
-	//      co-present singleton (SR-5.4 cross-page dedup).
+	//      co-present singleton (cross-page dedup).
 	// ----------------------------------------------------------------
 	t.Run("chunk_dedup_across_pages", func(t *testing.T) {
 		req := testkit.SurfaceRequest{
@@ -326,7 +326,7 @@ func TestCrossSurfaceChunkParity(t *testing.T) {
 			t.Errorf("chunk_dedup_across_pages page 2 cross-surface divergence:\n%v", err)
 		}
 
-		// SR-5.4 dedup: no constituent of the chunk envelope on either
+		// dedup: no constituent of the chunk envelope on either
 		// page should appear as a singleton on any other page in the
 		// walk. We check via the CLI surface's union (all surfaces agreed
 		// above, so one surface's union is representative).
@@ -354,7 +354,7 @@ func TestCrossSurfaceChunkParity(t *testing.T) {
 			}
 			if len(e.Constituents) > 0 {
 				if _, hit := chunkConstIDs[e.Constituents[0].ItemID]; hit {
-					t.Errorf("chunk_dedup_across_pages: union envelope[%d] (singleton) is a constituent of a co-present chunk — SR-5.4 cross-page dedup violated", i)
+					t.Errorf("chunk_dedup_across_pages: union envelope[%d] (singleton) is a constituent of a co-present chunk — cross-page dedup violated", i)
 				}
 			}
 		}
@@ -365,10 +365,10 @@ func TestCrossSurfaceChunkParity(t *testing.T) {
 	// Mirror of TestAcceptance_ChunkEnvelope_DedupAcrossPages_ConstituentFirst
 	// but across both surfaces. The singleton's complete body gives it
 	// a strong lexical match; the direct chunk's OR-token match scores
-	// lower, including after b.qu7's MAX merge. With k=1 the singleton
+	// lower, including after the MAX merge. With k=1 the singleton
 	// lands on page 1 and the chunk on page 2. Assert cross-surface
 	// parity on both pages AND that no chunk constituent appears as a
-	// singleton in the union (SR-5.4 cross-page dedup, constituent-first
+	// singleton in the union (cross-page dedup, constituent-first
 	// direction).
 	//
 	// This case explicitly verifies the
@@ -453,7 +453,7 @@ func TestCrossSurfaceChunkParity(t *testing.T) {
 			t.Errorf("constituent_first: expected a singleton before the chunk in the union; got firstSingleton=%d firstChunk=%d", firstSingleton, firstChunk)
 		}
 
-		// SR-5.4 dedup: chunk constituents must not appear as singletons.
+		// dedup: chunk constituents must not appear as singletons.
 		chunkConstIDs := map[int64]struct{}{}
 		for _, e := range union {
 			if e.TimestampRange != nil {
@@ -468,7 +468,7 @@ func TestCrossSurfaceChunkParity(t *testing.T) {
 			}
 			if len(e.Constituents) > 0 {
 				if _, hit := chunkConstIDs[e.Constituents[0].ItemID]; hit {
-					t.Errorf("constituent_first: union envelope[%d] (singleton) is a constituent of the chunk envelope — SR-5.4 cross-page dedup violated", i)
+					t.Errorf("constituent_first: union envelope[%d] (singleton) is a constituent of the chunk envelope — cross-page dedup violated", i)
 				}
 			}
 		}

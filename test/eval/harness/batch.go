@@ -1,7 +1,6 @@
 package harness
 
-// Batch planner seam (SRD SR-1.2/1.3, SR-3.1, SR-6, SR-7, SR-11.1,
-// SR-12.1). Replaces the per-question Planner.PlanQuery loop with a
+// Batch planner seam. Replaces the per-question Planner.PlanQuery loop with a
 // single up-front acquisition: write ONE input file describing the
 // entire question set + workspace roster, hand it to an injected
 // skill invoker, then read/parse the invoker's output file and
@@ -18,24 +17,22 @@ package harness
 //      has been deleted. Roster entries carry name+ID only — no
 //      About/Persona.
 //      The output_contract is prose only: no flag references, no
-//      example recall command, no CLI usage text of any kind. This
-//      keeps SR-1.5 (agent authors the argv from workspace context)
-//      honest.
+//      example recall command, no CLI usage text of any kind. The agent must author argv from workspace context
+//      without a command template.
 //
 //   2. BatchInvoker — the injected seam. Context-aware, input path +
 //      output path in, error out. Its Name() feeds
-//      Report.PlannerBackend without any per-question call (SR-3.1).
-//      In this Epic the only implementation is a test stub; the real
-//      claude-CLI invoker lands in Epic t1.ou8.y2 and must NOT add a
-//      second timeout.
+//      Report.PlannerBackend without any per-question call.
+//      The real claude-CLI invoker and test stub share this interface.
+//      The invoker must NOT add a second timeout.
 //
-//   3. BatchSeam — owns the acquisition flow. Applies the SR-11.1
+//   3. BatchSeam — owns the acquisition flow. Applies the
 //      whole-batch deadline (tunable Timeout field, default 15 min),
 //      invokes the seam exactly once, reads the output file, and
 //      correlates by ID. Timeout ownership lives HERE so it is
 //      hermetically testable with the stub.
 //
-//   4. Output correlation + failure classification (SR-6, SR-7). Per
+//   4. Output correlation + failure classification. Per
 //      question: either a successful Plan (from ParseInvocation in
 //      capture.go, called byte-for-byte on the designated string) plus
 //      the verbatim raw_invocation string, or ONE of the distinguishable
@@ -57,18 +54,17 @@ import (
 	"github.com/gabemahoney/recall/test/eval/corpusfmt"
 )
 
-// DefaultBatchTimeout is the SR-11.1 whole-batch deadline applied when
+// DefaultBatchTimeout is the whole-batch deadline applied when
 // BatchSeam.Timeout is zero. Tunable per seam instance.
 const DefaultBatchTimeout = 15 * time.Minute
 
 // -----------------------------------------------------------------------------
-// Input file schema (pinned by Epic t1.ou8.1a)
+// Input file schema
 // -----------------------------------------------------------------------------
 
 // BatchInput is the JSON written to the input file the skill reads.
-// The field set and spellings are the pinned cross-epic contract with
-// Epic t1.ou8.y2's SKILL.md — do not rename or reorder without an
-// amendment.
+// The field set and spellings are the pinned shared contract with
+// SKILL.md — do not rename or reorder without updating both.
 type BatchInput struct {
 	Questions      []BatchQuestion `json:"questions"`
 	Channels       []RosterEntry   `json:"channels"`
@@ -109,7 +105,7 @@ type BatchTimeRange struct {
 // these values for every `recall` the skill runs, so the skill must
 // never echo them into an invocation or export them itself (an
 // `export` is outside the Bash(recall:*) grant and is denied, which
-// the planner guard turns into a failed run; Bug b.s3d).
+// the planner guard turns into a failed run).
 type BatchEnv struct {
 	RecallEmbedder         string `json:"RECALL_EMBEDDER"`
 	RecallFakeConceptTable string `json:"RECALL_FAKE_CONCEPT_TABLE"`
@@ -118,7 +114,7 @@ type BatchEnv struct {
 // outputContractProse describes the pinned output shape without any
 // flag references, invocation examples, or CLI usage text. The skill
 // authors argv from the roster + question, not from a cheat sheet
-// embedded in the input file (SR-1.5).
+// embedded in the input file.
 const outputContractProse = "Write a single JSON object to the file named by output_file. " +
 	"It must have exactly one top-level key, \"results\", whose value is an array. " +
 	"Each element is an object with two string fields: \"id\" (matching one of the input question ids) and " +
@@ -133,7 +129,7 @@ const outputContractProse = "Write a single JSON object to the file named by out
 // appear in the rendered roster. name+ID only.
 //
 // Callers must supply already-absolute, whitespace-free paths for
-// stateDir, conceptsPath, and outputFile (Epic t1.ou8.y2 permission
+// stateDir, conceptsPath, and outputFile (permission
 // model requires all three to sit under the repo root).
 func BuildBatchInput(queries []Query, m *corpusfmt.Manifest, stateDir, conceptsPath, outputFile string) BatchInput {
 	in := BatchInput{
@@ -212,20 +208,19 @@ type BatchOutputEntry struct {
 // Invoker seam
 // -----------------------------------------------------------------------------
 
-// BatchInvoker is the SR-3.1 injected seam. Implementations write the
-// output file at outputPath given the input at inputPath. In this Epic
-// the only implementation is a test stub; Epic t1.ou8.y2 supplies the
-// live claude-CLI invoker.
+// BatchInvoker is the injected seam. Implementations write the
+// output file at outputPath given the input at inputPath. Both the real
+// claude-CLI invoker and test stub implement it.
 //
 // The invoker MUST honor ctx cancellation. It MUST NOT apply its own
-// whole-batch timeout — the BatchSeam owns that (SR-11.1, pinned).
+// whole-batch timeout — the BatchSeam owns that (pinned).
 type BatchInvoker interface {
 	// Invoke runs the skill once. On success the output file at
 	// outputPath is present and readable; on error the returned error
-	// is surfaced verbatim as the SR-7 invoker-error abort.
+	// is surfaced verbatim as the invoker-error abort.
 	Invoke(ctx context.Context, inputPath, outputPath string) error
 	// Name identifies the backend for Report.PlannerBackend, replacing
-	// the per-question Planner.Name() call (SR-3.1).
+	// the per-question Planner.Name() call.
 	Name() string
 }
 
@@ -236,7 +231,7 @@ type BatchInvoker interface {
 // BatchOutcome is the per-question result of ID correlation. Exactly
 // one of {OK, FailClass != ""} is set. When OK is true Plan is the
 // parsed capture and RawInvocation is the verbatim designated string.
-// When OK is false FailClass names the SR-6 per-question failure and
+// When OK is false FailClass names the per-question failure and
 // Err carries the distinguishable error string.
 //
 // RawInvocation is recorded verbatim for EVERY question that had a
@@ -252,7 +247,7 @@ type BatchOutcome struct {
 	Err           string
 }
 
-// BatchFailClass enumerates the SR-6 per-question failure classes.
+// BatchFailClass enumerates the per-question failure classes.
 // Each maps to a distinct error-string prefix so downstream reporting
 // can distinguish them without string sniffing beyond the prefix.
 type BatchFailClass string
@@ -267,7 +262,7 @@ const (
 	// empty or missing (skill produced a prose answer, not a designation).
 	BatchFailNoDesignation BatchFailClass = "no-designation"
 	// BatchFailDuplicateDesignation: more than one output entry
-	// designates the same ID (SR-1.5 exactly-one violation).
+	// designates the same ID (exactly-one violation).
 	BatchFailDuplicateDesignation BatchFailClass = "duplicate-designation"
 	// BatchFailParseError: the capture parser rejected the designated
 	// string (CaptureParseError).
@@ -284,10 +279,10 @@ const (
 )
 
 // -----------------------------------------------------------------------------
-// Whole-batch abort errors (SR-7)
+// Whole-batch abort errors
 // -----------------------------------------------------------------------------
 
-// Sentinel errors for the SR-7 whole-batch abort conditions. Each is a
+// Sentinel errors for the whole-batch abort conditions. Each is a
 // distinct value so callers can errors.Is() to route without string
 // matching. Acquisition returns one of these (wrapped) instead of any
 // partial outcome set — no fallback exists.
@@ -315,14 +310,14 @@ var (
 // BatchSeam: acquisition flow
 // -----------------------------------------------------------------------------
 
-// BatchSeam owns the SR-3.1 single-invocation acquisition. Callers
+// BatchSeam owns the single-invocation acquisition. Callers
 // (Task B's runner cutover) construct one, then call Acquire with the
 // filtered query list, the loaded manifest, and the pre-chosen input
 // and output paths.
 //
-// Timeout is the SR-11.1 whole-batch deadline. Zero means
+// Timeout is the whole-batch deadline. Zero means
 // DefaultBatchTimeout. The value is tunable per seam instance — the
-// real invoker (Epic t1.ou8.y2) must not add a second timeout.
+// real invoker must not add a second timeout.
 //
 // StateDir and ConceptsPath are baked into the input file as
 // INFORMATIONAL context only — they record where the eval's state and
@@ -348,7 +343,7 @@ func (s *BatchSeam) PlannerName() string {
 	return s.Invoker.Name()
 }
 
-// Acquire runs the SR-3.1 up-front batch: writes the input file at
+// Acquire runs the up-front batch: writes the input file at
 // inputPath, invokes the seam exactly once under the whole-batch
 // deadline, reads the output at outputPath, and correlates by ID.
 //
@@ -357,7 +352,7 @@ func (s *BatchSeam) PlannerName() string {
 //     covering every ID exactly once. Empty on whole-batch abort.
 //   - err: nil on successful acquisition (including per-question
 //     failures — those live INSIDE outcomes); non-nil only for
-//     SR-7 whole-batch aborts, always one of the Err* sentinels
+//     whole-batch aborts, always one of the Err* sentinels
 //     (wrapped with fmt.Errorf %w). Never a partial outcome set.
 //
 // The caller (Task B) still owns writing/cleaning the temp paths.
@@ -413,7 +408,7 @@ func (s *BatchSeam) Acquire(ctx context.Context, queries []Query, m *corpusfmt.M
 	}
 
 	// Count designated entries across ALL output IDs. Zero is the
-	// SR-7 misconfiguration abort; >=1 lets per-question correlation
+	// misconfiguration abort; >=1 lets per-question correlation
 	// classify each ID individually.
 	designated := 0
 	for _, e := range out.Results {
@@ -449,14 +444,14 @@ func deadlineFired(ctx context.Context) bool {
 //   - Exactly one entry with empty Invocation → BatchFailNoDesignation.
 //   - Two or more entries for the same ID → BatchFailDuplicateDesignation
 //     for that ID regardless of any individual entry's content
-//     (SR-1.5 exactly-one; ambiguity is not resolvable).
+//     (exactly-one; ambiguity is not resolvable).
 //   - Exactly one entry with a non-empty Invocation → hand the string
 //     byte-for-byte to ParseInvocation and route on its class:
 //     CaptureOK           → BatchOutcome{OK:true, Plan, RawInvocation}
 //     CaptureParseError   → BatchFailParseError (RawInvocation kept)
 //
 // Output IDs that match no input query are ignored and noted via
-// s.Log (never fatal — SR-12.1).
+// s.Log (never fatal).
 func (s *BatchSeam) correlate(queries []Query, out BatchOutput) []BatchOutcome {
 	// Bucket output entries by ID.
 	byID := map[string][]BatchOutputEntry{}

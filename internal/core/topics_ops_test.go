@@ -190,7 +190,7 @@ func TestTopicsOps_UsageLimitsFromTopicsConfig(t *testing.T) {
 }
 
 // TestTopicsOps_UsageResultShape: the encoded usage result is one JSON
-// object holding exactly SR-5.9's six keys, in order, each the result's
+// object holding exactly six keys, in order, each the result's
 // figure, and nothing else.
 func TestTopicsOps_UsageResultShape(t *testing.T) {
 	secrets := topicSecretsTI(t)
@@ -291,8 +291,7 @@ func TestTopicsOps_UsageIntentHasNoEffect(t *testing.T) {
 // TestTopicsOps_UsageIgnoresMessageAvailability: an upgrade in progress
 // (the upgrade state row) and a failing connector (its source file gone,
 // recorded by a cycle) refuse no usage call: each form still reads the
-// owner's figures (SR-7.5; the reconcile note's ingest source and
-// connector health). Usage takes no message-path option, so the message
+// owner's figures regardless of ingest source and connector health. Usage takes no message-path option, so the message
 // availability gate cannot be given to it.
 func TestTopicsOps_UsageIgnoresMessageAvailability(t *testing.T) {
 	secrets := topicSecretsTI(t)
@@ -345,7 +344,7 @@ func readDBStateTO(t *testing.T, dir string) dbStateTO {
 
 // TestTopicsOps_StateDirFormReadsOnly: a one-shot CLI call's usage
 // (cliUsageTE: ResolveTopicDeploymentStateDir, then TopicUsageStateDir)
-// with query logging disabled over a connector deployment never writes (Resolution 6):
+// with query logging disabled over a connector deployment never writes:
 //
 //   - its database does not exist: the call reads it as empty and
 //     creates nothing: admin naming a well-formed owner reads zeros and
@@ -492,7 +491,7 @@ func TestTopicsOps_AdminUnknownOwnerReadsAsOwnerWithNoTopics(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// Add (Epic 6b)
+// Add
 // ---------------------------------------------------------------------------
 
 // addEnvTO is an unseeded enforced connector deployment. Each add case acts
@@ -512,8 +511,9 @@ func newAddEnvTO(t *testing.T) *addEnvTO {
 	t.Helper()
 	fx := loadTopicFixtureTI(t, topicSecretsTI(t), false)
 	// The open-store form's transactions are recorded and checked against
-	// SR-17.6 at cleanup; the state-directory form opens its own handle per
-	// call, so its transactions come from the log file, checked the same way.
+	// the isolation invariant at cleanup; the state-directory form opens
+	// its own handle per call, so its transactions come from the log file,
+	// checked the same way.
 	rec := testkit.RecordTopicTx(t, fx.h.Store)
 	return &addEnvTO{fx: fx, d: fx.enforcedTI(t), txLog: testkit.LogTopicTxToFile(t), rec: rec}
 }
@@ -953,11 +953,11 @@ func TestTopicsOps_AddKeySizeCapOnlyWhenCreating(t *testing.T) {
 
 // TestTopicsOps_AddEmbeddingBound: a value passes only when its bytes plus
 // the Topic's whole key size plus the overhead are within the bound, for a
-// Topic that exists (whose long key passed the caps then, PRD CE-16: the key
+// Topic that exists (whose long key passed the caps then, the key
 // cap has since been lowered below it) and for one the call creates (the new
 // key's bytes); the refusal names the value's first position and the size,
-// and changes nothing. The existing Topic's refusal and acceptance are CE-16's
-// figures, then the bound's exact edge.
+// and changes nothing. The existing Topic exercises the documented
+// refusal and acceptance sizes, then the bound's exact edge.
 func TestTopicsOps_AddEmbeddingBound(t *testing.T) {
 	e := newAddEnvTO(t)
 	sc := testkit.TopicAddBypassScenario()
@@ -1209,7 +1209,7 @@ const addRaceRoundsTO = 5
 
 // secondHandleTO opens a second store handle on the fixture's state
 // directory, as a second process would hold, recorded and checked against
-// SR-17.6 like the first.
+// the isolation invariant like the first.
 func (e *addEnvTO) secondHandleTO(t *testing.T) *store.Store {
 	t.Helper()
 	s, err := store.Open(e.fx.h.StateDir)
@@ -1312,8 +1312,7 @@ func TestTopicsOps_AddTwoHandlesCreateTheSameTopic(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// Get, list and owners (Epic 7: SR-1.2, SR-1.4, SR-5.9, SR-7.1 to SR-7.3,
-// SR-9.1 to SR-9.5; PRD CE-2 to CE-4 at unit level)
+// Get, list and owners at unit level
 //
 // Every case runs on both core forms, for an owner caller and for admin
 // targeting that owner (owners: admin only), over one enforced deployment
@@ -1324,7 +1323,7 @@ func TestTopicsOps_AddTwoHandlesCreateTheSameTopic(t *testing.T) {
 //     default k, k at 1 and at MaxK, and every budget shape (equal to the
 //     population, smaller, not a multiple of k, one, above), each page's
 //     size, has_more, more_beyond_budget and cursor.
-//   - ..._ReadResultShapes: exactly SR-5.9's keys in order, no position,
+//   - ..._ReadResultShapes: exactly the documented keys in order, no position,
 //     timestamp, internal ID or request id; the not-found shape; the final
 //     page carries no cursor.
 //   - ..._ReadListUsageAndOwnersRowsMatchTheUsageRead.
@@ -1690,8 +1689,8 @@ func encodeResultTO(t *testing.T, r core.TopicResult) []byte {
 	return raw
 }
 
-// TestTopicsOps_ReadResultShapes: each page's encoded keys are exactly
-// SR-5.9's, in order, with `cursor` last and only on a page that has more;
+// TestTopicsOps_ReadResultShapes: each page has exactly the documented
+// encoded keys, in order, with `cursor` last and only on a page that has more;
 // no row carries a position, timestamp, internal ID or request id; a get of a
 // Topic the owner does not hold has the not-found shape.
 func TestTopicsOps_ReadResultShapes(t *testing.T) {
@@ -2114,7 +2113,7 @@ func TestTopicsOps_ReadIntentHasNoEffect(t *testing.T) {
 func ptrTO(s string) *string { return &s }
 
 // ---------------------------------------------------------------------------
-// Remove and delete (SR-1.3, SR-1.4, SR-5.1, SR-5.2, SR-5.4, SR-5.5, SR-7).
+// Remove and delete.
 // ---------------------------------------------------------------------------
 
 // rmFormTO is one core form of remove and delete, paired by index with
@@ -2225,8 +2224,8 @@ func TestTopicsOps_RemoveMatchesExactBytesAndReportsEachPosition(t *testing.T) {
 // TestTopicsOps_RemoveOfTheLastValueDeletesTheTopic: removing every live
 // value (in one call or over several) deletes the Topic in the same commit.
 // Each outcome is not_stored, usage drops to nothing, and the key is free.
-// The next add creates a new Topic and keeps the new written form of the key
-// (SR-3.3). A later remove still reports not_stored.
+// The next add creates a new Topic and keeps the new written form of the key.
+// A later remove still reports not_stored.
 func TestTopicsOps_RemoveOfTheLastValueDeletesTheTopic(t *testing.T) {
 	e := newAddEnvTO(t)
 	first, second := []byte(testkit.TopicAddValueFirst), []byte(testkit.TopicAddValueSecond)

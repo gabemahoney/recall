@@ -1,7 +1,7 @@
 package testkit
 
 // Helpers for the acceptance tests of Topic search over raw MCP arguments
-// (Epic 9, Task t2.f43.6i.uz; PRD SR-14.4's text rule). They sit apart from
+// (the text rule). They sit apart from
 // topic_raw_args.go so they are only this lane's.
 //
 //   - TopicRawArgsSearch: the exact argument bytes of a search whose text is
@@ -76,7 +76,7 @@ func TopicRawSearchCLIRequests() map[string]TopicRequest {
 	}
 }
 
-// The message-corpus item of the search separation test (PRD SP-1, search
+// The message-corpus item of the search separation test (search
 // part): one new message in channel one by the human (a member), holding the
 // first two search words and a marker no Topic value holds. A message search
 // for the words finds it and a Topic search for them never does.

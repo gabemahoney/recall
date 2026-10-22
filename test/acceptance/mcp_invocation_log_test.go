@@ -1,7 +1,7 @@
 package acceptance
 
 // MCP invocation-log row acceptance over the real Streamable HTTP wire
-// (SRD t1.pss.22 SR-8.2; Bee b.d9w Epic t1.d9w.ph subtask t3.d9w.ph.s7.1p).
+//
 // This file proves, against a REAL logging-on `recall serve` subprocess and the
 // actual on-disk SQLite invocation_log, that the five rejected recall_query
 // shapes that reach the recorder each write EXACTLY ONE row of the right class
@@ -40,9 +40,8 @@ package acceptance
 //     result and textOf reads the wire text.
 //
 //   - Zero-row negatives (the two failing core paths). Both reach the injected
-//     QueryFunc and fail POST-closure, where the MCP no-record set (SR-5.3,
-//     defined by closure RETURN VALUES) leaves them unrecorded:
-//       * an unhealthy embedder drives a FRESH semantic query into the SR-8
+//     QueryFunc and fail POST-closure, where the MCP no-record set (defined by closure RETURN VALUES) leaves them unrecorded:
+//       * an unhealthy embedder drives a FRESH semantic query into the
 //         refusal gate (a core.QueryRefusalError → toolError, no record). The
 //         refusal STILL writes its query_log row (the fresh-query closure runs
 //         far enough to mint and persist a refusal row), asserted via
@@ -56,13 +55,13 @@ package acceptance
 //   - Responses unchanged vs a logging-off control. For every rejection shape,
 //     the tool-error ARTIFACT (IsError + concatenated TextContent) must be
 //     identical to the same call against a logging-OFF control serve. The
-//     comparison is scoped to that content per SR-8.3's principle — recording is
+//     comparison is scoped to that content per the contract’s principle — recording is
 //     a pure side effect — and deliberately excludes session/SSE/HTTP framing
 //     (these rejections are IsError results, not JSON-RPC error objects, so
 //     there is no error-object framing to compare). One shared logging-off
 //     control server answers every shape.
 //
-//   - Topic rejections (SR-13.3). A recall_topic_usage schema rejection
+//   - Topic rejections. A recall_topic_usage schema rejection
 //     (TestInvocationLogMCP_TopicSchemaRejectionsRecordNamesOnly) writes an
 //     mcp_schema row whose raw_input keeps the argument object's property
 //     names and replaces every value with core.CallerPlaceholder (the
@@ -77,7 +76,7 @@ package acceptance
 // invocation_log_{dispatch,predispatch}_test.go row suites: those pin the
 // dispatch (unknown-tool) row and the pre-dispatch zero-row framing faults; this
 // file pins the schema/handler ROWS and the post-closure ZERO-row core paths —
-// the remaining SR-8.2 shapes. It reuses the package-shared MCP seams
+// the remaining shapes. It reuses the package-shared MCP seams
 // (startMCPServeEnv, callRecallQueryRaw, callToolRaw, textOf) and the testkit
 // state-dir readers; it hand-rolls no serve launch, no HTTP client, and no SQL.
 
@@ -98,7 +97,7 @@ import (
 
 // invocationLoggingOnEnv is the single KEY=VALUE the recorder-bearing hooks ride:
 // RECALL_QUERY_LOG=on installs both the query-log capture and (gated on the same
-// SR-7 switch) the invocation-log recorder, so a rejection that reaches a hook
+// switch) the invocation-log recorder, so a rejection that reaches a hook
 // site writes its row. Named once here so every logging-on launch in this file
 // shares one spelling.
 func invocationLoggingOnEnv() []string {
@@ -127,12 +126,12 @@ type recordedRejectionCase struct {
 	wantClass core.RejectionClass
 }
 
-// recordedRejectionCases enumerates the five SR-8.2 recorded shapes. The mode
+// recordedRejectionCases enumerates the five recorded shapes. The mode
 // value "lexcal" is the user-facing AC's canonical typo (a near-miss of
 // "lexical") — a value outside the retrieval-mode enum, rejected at the schema
 // boundary as mcp_schema. The wrong-type case sends k as a string, which the
 // schema's integer type rejects before the handler decodes it. None of the
-// argument values name anything in the corpus fixture, so the SR-10.1 no-corpus-
+// argument values name anything in the corpus fixture, so the no-corpus-
 // literals lint does not apply; the enum/type-tripping tokens are surface
 // contract, not fixture text.
 func recordedRejectionCases() []recordedRejectionCase {
@@ -183,7 +182,7 @@ func recordedRejectionCases() []recordedRejectionCase {
 // exact recorded bytes — building the expectation from the case's own map (not a
 // hand-typed literal) keeps the byte-equality assertion honest if a case's args
 // ever change. Schema and handler rows keep their arguments verbatim; the
-// unknown-tool (mcp_dispatch) row records {} instead (SR-13.3), pinned in
+// unknown-tool (mcp_dispatch) row records {} instead, pinned in
 // invocation_log_dispatch_test.go.
 func expectedRawInput(t *testing.T, args map[string]any) string {
 	t.Helper()
@@ -194,18 +193,18 @@ func expectedRawInput(t *testing.T, args map[string]any) string {
 	return string(b)
 }
 
-// TestInvocationLogMCP_RecordedRejectionsEachWriteOneRow is the SR-8.2 recorded-
+// TestInvocationLogMCP_RecordedRejectionsEachWriteOneRow is the recorded-
 // shape witness (user-facing AC included). Each rejection runs against its OWN
 // fresh logging-on serve subprocess, so the invocation_log holds exactly the one
 // row that call produced. Every row is checked (via the testkit reader and core
 // constants — no SQL) for: surface mcp, the expected class, verbatim raw_input,
 // and error_text byte-equal to the exact wire tool-error text the client saw.
 //
-// It ALSO folds in the SR-8.3 responses-unchanged pin: turning logging ON is a
+// It ALSO folds in the responses-unchanged pin: turning logging ON is a
 // pure side effect on the client-visible response, so for every shape the wire
 // tool-error text (already captured here as wireText) must byte-equal the SAME
 // call against one shared logging-OFF control serve. The comparison is scoped to
-// the tool-error TextContent (SR-8.3 principle) and excludes session/SSE/HTTP
+// the tool-error TextContent (principle) and excludes session/SSE/HTTP
 // framing — these are IsError results, not JSON-RPC error objects, so there is
 // no error-object framing in play. Folding the off comparison here (rather than
 // standing up a second per-case logging-on server elsewhere) reuses wireText and
@@ -239,7 +238,7 @@ func TestInvocationLogMCP_RecordedRejectionsEachWriteOneRow(t *testing.T) {
 				t.Fatalf("%s: rejection carried empty TextContent; want the wire tool-error text", tc.name)
 			}
 
-			// Responses-unchanged (SR-8.3): the SAME call against the shared
+			// Responses-unchanged: the SAME call against the shared
 			// logging-off control must yield a byte-identical tool-error artifact
 			// (IsError + TextContent). Recording must not perturb the response.
 			offRes := callRecallQueryRaw(t, offMT, tc.args)
@@ -286,7 +285,7 @@ func TestInvocationLogMCP_RecordedRejectionsEachWriteOneRow(t *testing.T) {
 	}
 }
 
-// TestInvocationLogMCP_FailingCorePathsWriteZeroRows is the SR-8.2 zero-row
+// TestInvocationLogMCP_FailingCorePathsWriteZeroRows is the zero-row
 // witness for the two failing core paths that do NOT reach a recorder hook. Both
 // run against a fresh logging-on serve (where a row WOULD be written if the path
 // recorded), and both must leave invocation_log empty. The refusal case
@@ -298,7 +297,7 @@ func TestInvocationLogMCP_FailingCorePathsWriteZeroRows(t *testing.T) {
 
 	t.Run("embedder_down_refusal_writes_query_log_not_invocation_log", func(t *testing.T) {
 		// A down fake TEI makes the query-refusal gate fire on a FRESH semantic
-		// query: the SR-8 gate sits before mode dispatch, so the query refuses
+		// query: the gate sits before mode dispatch, so the query refuses
 		// with availability.ReasonEmbedderDown. The refusal is post-closure
 		// (core.QueryRefusalError → toolError, no invocation_log record), but the
 		// fresh-query closure still persists a query_log refusal row.
@@ -323,7 +322,7 @@ func TestInvocationLogMCP_FailingCorePathsWriteZeroRows(t *testing.T) {
 			"intent": "any question",
 		})
 		if !res.IsError {
-			t.Fatalf("semantic query with embedder down: IsError=false; want the SR-8 refusal (payload=%s)", textOf(res))
+			t.Fatalf("semantic query with embedder down: IsError=false; want the availability refusal (payload=%s)", textOf(res))
 		}
 		// Sanity: the refusal names the embedder reason — this is the refusal
 		// gate, not some other rejection shape.
@@ -383,7 +382,7 @@ func TestInvocationLogMCP_FailingCorePathsWriteZeroRows(t *testing.T) {
 }
 
 // topicRejectionCase is one recall_topic_usage schema rejection: the exact
-// argument bytes sent, and the raw_input the row must hold (SR-13.3: the
+// argument bytes sent, and the raw_input the row must hold (the
 // property names kept, every value core.CallerPlaceholder, the placeholder
 // alone when the arguments are not an object). Values and the unknown
 // property's name are generated at run time.

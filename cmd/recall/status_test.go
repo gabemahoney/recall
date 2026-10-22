@@ -1,9 +1,9 @@
 package main
 
-// CLI `recall status` binding tests (t3.o7w.kh.33.ge).
+// CLI `recall status` binding tests.
 //
 // The `recall status` subcommand is pure render-over-a-shared-struct
-// (SR-5.5 + SR-7.2): its RunE resolves the state dir, opens the
+// Its RunE resolves the state dir, opens the
 // one-shot availability provider via internal/serve, calls
 // core.Status against that provider, and delegates the wire-shaping
 // to renderStatusJSON / renderStatusTable. Every field name, every
@@ -42,7 +42,7 @@ package main
 //     under "Health check" in docs/operator/setup.md (heartbeat time
 //     shown as "<time>").
 //
-// Deployment fields (SR-14.2, SR-3.4, SR-13.1): a status carrying the
+// Deployment fields: a status carrying the
 // mode, disabled mode's warnings and a config problem (connectors.yaml,
 // visibility.yaml, the "visibility config missing" condition, or the
 // cross-file pair with its pair_file, pair_key and pair_line) round-trips
@@ -54,7 +54,7 @@ package main
 // against a config-error state directory is covered in
 // connectors_config_error_test.go.
 //
-// Admin-secret block (SR-15.1): a connector-deployment status carrying
+// Admin-secret block: a connector-deployment status carrying
 // each of the four states (absent, rejected, insecure, present)
 // round-trips through --json with the testkit top-level key set and the
 // testkit admin_secret key set and state spelling, and the table adds
@@ -64,14 +64,14 @@ package main
 // real readers, over a real serve and secrets file, are covered in
 // test/acceptance/status_admin_secret_test.go.
 //
-// Connector health block (SR-14.3, SR-17): a status carrying the block
+// Connector health block: a status carrying the block
 // round-trips through --json with the testkit top-level and per-entry
 // key sets; the table adds only the connector table (header, then one
 // row per instance with its state, line and last successful cycle, "-"
 // where absent), after the deployment lines and before the supervisor
 // block. A status without the block (every open-mode and config-problem
 // case above) emits neither the key nor the table. `recall status
-// --help` states the ingest-source rule (b.u26) and no longer mentions
+// --help` states the ingest-source rule and no longer mentions
 // the removed legacy tail. A Slack
 // entry's thread windows, rate-limited flag, admin request counts and
 // DM-list warning add the table's extra columns and the admin-only
@@ -81,7 +81,7 @@ package main
 // them; absent when no entry has them), and `recall status --help` the
 // rescan sentence after the DM-list warning one.
 //
-// Caller-scoped blocks (SR-14.2): a status carrying the caller block
+// Caller-scoped blocks: a status carrying the caller block
 // (each state, an accepted caller with and without a name and with no
 // visible conversation), conversation rows (non-admin rows without lag,
 // admin rows with a lag value or a null lag) and a withheld upgrade
@@ -94,13 +94,13 @@ package main
 // `recall status` per caller is covered in
 // test/acceptance/cross_surface_status_test.go.
 //
-// Topic block (SR-12): an owner's or admin's block renders as exactly one
+// Topic block: an owner's or admin's block renders as exactly one
 // table line built from the testkit formats, after the conversation rows
 // (after the caller lines when there are none) and before the supervisor
 // block; with no block there is no line and the table is unchanged;
 // --json decodes to the same struct with the testkit block key sets.
 //
-// Served-modes element (SR-14.4): a degraded connector-deployment status
+// Served-modes element: a degraded connector-deployment status
 // (the embedder alone down, plain or probe-timeout reason) carrying the
 // element, for a refused, an accepted, an admin and a disabled-mode
 // caller, round-trips through --json with the element intact and exactly
@@ -404,7 +404,7 @@ func TestStatusCLI_HumanTableEmptyReasonRendersDash(t *testing.T) {
 	}
 }
 
-// TestStatusCLI_UpgradeTotalZeroOmitsCounts covers the E15 "not yet
+// TestStatusCLI_UpgradeTotalZeroOmitsCounts covers the "not yet
 // counted" branch: Upgrade.InProgress=true with Total=0. The
 // renderer must NOT print "re-embedded 0 of 0" — it uses the bare
 // "upgrade: in progress" wording so an operator does not read a
@@ -439,7 +439,7 @@ func keysOf(m map[string]any) []string {
 	return out
 }
 
-// Supervisor block (SR-16.4). The cases below carry a block; the cases
+// Supervisor block. The cases below carry a block; the cases
 // above carry none, and their unchanged expectations pin that a status
 // without a block renders exactly as before. Every block key, verdict
 // and child state comes from testkit constants.
@@ -1254,7 +1254,7 @@ func TestStatusCLI_SupervisorTableExactBytes(t *testing.T) {
 	}
 }
 
-// Deployment fields (SR-14.2, SR-3.4). The cases below carry a mode and
+// Deployment fields. The cases below carry a mode and
 // possibly a config problem; every case above is open mode and carries
 // neither.
 
@@ -1360,7 +1360,7 @@ func deploymentStatusCases() []deploymentStatusCase {
 		adminState:  testkit.StatusAdminSecretInsecure,
 		wantLines:   []string{modeLine(testkit.StatusModeUndetermined), problemLine(keyLine), adminLine(testkit.StatusAdminSecretInsecure)},
 	})
-	// visibility.yaml (SR-3.3, SR-3.4, SR-13.1): disabled mode carries its
+	// visibility.yaml: disabled mode carries its
 	// warning, the "visibility config missing" condition keeps the mode
 	// enforced, and an invalid file or pair leaves it undetermined.
 	visPath := config.VisibilityConfigPath(os.TempDir())
@@ -1653,7 +1653,7 @@ func TestStatusCLI_OpenModeHasNoDeploymentFields(t *testing.T) {
 	}
 }
 
-// Connector health block (SR-14.3). The cases below carry the block, as
+// Connector health block. The cases below carry the block, as
 // a connector deployment with an enabled instance does; every case above
 // carries none.
 
@@ -1884,7 +1884,7 @@ func TestStatusCLI_ConnectorTable(t *testing.T) {
 	}
 }
 
-// TestStatusCLI_NoConnectorBlockNoConnectorKeyOrTable pins SR-17: every
+// TestStatusCLI_NoConnectorBlockNoConnectorKeyOrTable pins every
 // status above without a block (open mode, with or without an upgrade
 // or a supervisor block, a connector deployment without an enabled
 // instance and each config problem) emits no `connectors` key and no
@@ -1938,7 +1938,7 @@ func TestStatusCLI_NoConnectorBlockNoConnectorKeyOrTable(t *testing.T) {
 }
 
 // statusHelpIngestSourceSentence is the ingest-source sentence of
-// `recall status --help` (b.u26). It replaced the three sentences about
+// `recall status --help`. It replaced the three sentences about
 // the removed legacy Slack tail, whose distinctive fragments are
 // statusHelpRemovedTailFragments.
 const statusHelpIngestSourceSentence = "When no connector instance is configured, or a recall config file is invalid, " +
@@ -1965,7 +1965,7 @@ func TestStatusCLI_HelpStatesIngestSourceSentence(t *testing.T) {
 	}
 }
 
-// statusHelpCallerScopeSentence is the caller-scope text SR-14.2 added
+// statusHelpCallerScopeSentence is the caller-scope text added
 // to `recall status --help`, right after the ingest-source sentence.
 const statusHelpCallerScopeSentence = "In a connector deployment, and whenever a recall config file is invalid, " +
 	"what status shows depends on the caller (--principal or --principal-env): " +
@@ -1990,7 +1990,7 @@ func TestStatusCLI_HelpAddsCallerScopeSentence(t *testing.T) {
 
 // statusHelpUpgradeReasonSentence is how `recall status --help` words
 // the upgrade reason: the progress fraction only in open mode and for
-// admin, the bare reason for everyone else (SR-14.2 count redaction).
+// admin, the bare reason for everyone else (count redaction).
 const statusHelpUpgradeReasonSentence = "When an upgrade is in progress the reason includes the re-embed progress fraction " +
 	"in open mode and for admin; any other caller in a connector deployment, or while a recall config file is invalid, " +
 	"sees the bare \"upgrade in progress\" reason."
@@ -2010,13 +2010,13 @@ func TestStatusCLI_HelpScopesUpgradeReasonSentence(t *testing.T) {
 }
 
 // statusHelpConnectorHealthSentence is the sentence the request
-// accounting work appended to `recall status --help` (SR-5.2, SR-4.3).
+// accounting work appended to `recall status --help`.
 const statusHelpConnectorHealthSentence = "For a connector instance that tracks thread replies within a horizon, " +
 	"every caller sees that thread-reply horizon, its per-cycle re-read window and whether it is being rate limited; " +
 	"admin also sees, per instance and per source method, the requests in the last 60 minutes and the busiest single minute."
 
 // statusHelpDMListWarningSentence is the sentence the DM-list warning
-// (SR-5.3, SR-14.2; Epic 20) appended after the connector-health one.
+// It was appended after the connector-health one.
 const statusHelpDMListWarningSentence = "When a configured DM list leaves out bots whose DM would otherwise be included, " +
 	"every caller sees that instance's DM-list warning with the number of bots; only admin sees their poster IDs."
 
@@ -2036,8 +2036,8 @@ func TestStatusCLI_HelpAddsConnectorHealthSentence(t *testing.T) {
 	}
 }
 
-// statusHelpRescanSentence is the sentence the trailing rescan (SR-5.4,
-// SR-14.3; Epic 21) appended after the DM-list warning one.
+// statusHelpRescanSentence is the sentence the trailing rescan appended after
+// the DM-list warning one.
 const statusHelpRescanSentence = "For a connector instance that runs a trailing rescan, every caller also sees its rescan window and period."
 
 // TestStatusCLI_HelpAddsRescanSentence pins that `recall status --help`
@@ -2065,12 +2065,12 @@ func TestStatusCLI_HelpAddsRescanSentence(t *testing.T) {
 // without windows, the flag as true or false), and, only when an entry
 // carries request counts (admin), the request table right after it, one
 // row per instance and method in block order. When an entry carries a
-// DM-list warning (SR-5.3), a last DM_LIST_WARNING_BOTS column holds its
+// DM-list warning, a last DM_LIST_WARNING_BOTS column holds its
 // bot count ("-" for an instance without one) for every caller, and only
 // when the warning carries poster IDs (admin) does the DM-list table
 // follow the request table, one row per instance and poster ID; without
 // a warning neither appears. When an entry carries a rescan window and
-// period (SR-5.4, SR-14.3), RESCAN_WINDOW and RESCAN_PERIOD sit between
+// period, RESCAN_WINDOW and RESCAN_PERIOD sit between
 // REREAD_WINDOW and RATE_LIMITED for every caller, "-" for an instance
 // without them (a JSONL instance next to a Slack one); a block with no
 // rescan value keeps the columns it had before them. Cutting the block
@@ -2186,7 +2186,7 @@ func TestStatusCLI_ConnectorTableThreadWindowsAndRequestCounts(t *testing.T) {
 	}
 }
 
-// Caller-scoped blocks (SR-14.2). The cases below carry a caller block
+// Caller-scoped blocks. The cases below carry a caller block
 // and, for an accepted caller, admin and a disabled-mode caller,
 // conversation rows; an accepted caller's upgrade counts are withheld.
 // Every case above carries neither block and renders exactly as before.
@@ -2534,7 +2534,7 @@ func TestStatusCLI_ScopedTable(t *testing.T) {
 	}
 }
 
-// Served-modes element (SR-14.4). The cases below are degraded connector
+// Served-modes element. The cases below are degraded connector
 // deployments (the embedder alone down) carrying the element, for each
 // caller tier; every case above carries none and renders exactly as
 // before. Which deployment and outage get the element is core's concern.
@@ -2670,7 +2670,7 @@ func TestStatusCLI_ServedModesTable(t *testing.T) {
 	}
 }
 
-// TestStatusCLI_OpenModeEmbedderDownNoServedModes pins SR-17 for the
+// TestStatusCLI_OpenModeEmbedderDownNoServedModes pins for the
 // table: an open-mode status with the embedder down (plain or
 // probe-timeout reason, with or without a supervisor block) carries no
 // served-modes line and names no served mode.

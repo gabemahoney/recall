@@ -1,6 +1,6 @@
 package supervise
 
-// The supervisor: `recall supervise run` (SR-16.2, SR-16.4).
+// The supervisor: `recall supervise run`.
 //
 // Run takes the single-instance lock, refuses while the explicit-stop
 // marker is set, records itself in the control record, then adopts or

@@ -1,6 +1,6 @@
 package testkit
 
-// Supervisor test harness (SR-18.4): runs `recall supervise ...` from the
+// Supervisor test harness: runs `recall supervise...` from the
 // hook binary (supervisor_fakes.go) against test-owned directories, waits
 // for child state transitions, inspects the fake child's records and
 // reaps every process it started or observed.

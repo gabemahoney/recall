@@ -1,6 +1,6 @@
 package acceptance
 
-// E15 SR-4.2 durable-progress acceptance (t3.o7w.zn.r4.kq).
+//   durable-progress acceptance.
 //
 // # Contract under test
 //
@@ -81,7 +81,7 @@ const (
 )
 
 // TestUpgrade_DurableProgress_MonotonicWithSlowEmbed drives the
-// SR-4.2 durable-progress contract end-to-end against a slowed fake
+// durable-progress contract end-to-end against a slowed fake
 // embedder.
 //
 // Serial: the poll must see a snapshot inside a 1s batch window while a
@@ -152,7 +152,7 @@ func TestUpgrade_DurableProgress_MonotonicWithSlowEmbed(t *testing.T) {
 	// the upgrade reason on BOTH paths.
 	if !sawCLIStatus {
 		t.Fatalf("did not capture a one-shot CLI status while the upgrade was in progress "+
-			"— the mid-window observability clause of SR-4.2 is unverified\n--- subprocess output ---\n%s",
+			"— the mid-window observability clause is unverified\n--- subprocess output ---\n%s",
 			buf.String())
 	}
 	assertUpgradeReasonBothPaths(t, cliStatus)

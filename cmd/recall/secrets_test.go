@@ -663,7 +663,7 @@ func TestSecretsCheckExposure_MCPRedirectNotFollowed(t *testing.T) {
 
 // TestCLIStatusOutput_ScopedToDeclaration: the CLI status producer
 // scopes the status to the run's declaration exactly as `recall status`
-// does (SR-14.2). Where status is not caller-scoped (open mode, and no
+// does. Where status is not caller-scoped (open mode, and no
 // database at all) the undeclared and the admin runs give identical
 // output. In a connector deployment the "as admin" run is admin's
 // status (the caller block reads admin, every included conversation has
@@ -813,7 +813,7 @@ func startExposureDeployment(t *testing.T, admin testkit.TestSecret, loopEnv ...
 	}
 
 	// Pinned, so StartServe cannot relaunch on another port: pick it from
-	// the serve band, where no :0 listener or outgoing connection takes it.
+	// the serve band, where no:0 listener or outgoing connection takes it.
 	port, err := testkit.PickServePort()
 	if err != nil {
 		t.Fatalf("pick serve port: %v", err)

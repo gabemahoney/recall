@@ -1,7 +1,6 @@
 package slackconn_test
 
-// Scope: posters, bot-ID attribution and membership (SR-5.5, SR-7.1;
-// Epic 19 AC 3, first half), in-process through the testkit Slack
+// Scope: posters, bot-ID attribution and membership, in-process through the testkit Slack
 // harness against the fake Slack Web API, on the test clock:
 //
 //   - poster reports end to end: the name precedence (display, real,
@@ -34,7 +33,7 @@ package slackconn_test
 // Expected names, IDs and flags come from fakeslack constants.
 //
 // Not here: mention rendering and lookups at ingest that fail the page
-// (mentions_test.go, mentions_render_test.go); Epic 9's generic poster
+// (mentions_test.go, mentions_render_test.go); the generic poster
 // recording (accrual order, A to B to A, tri-state storage) and core's
 // membership store rules (internal/core, internal/store).
 

@@ -1,6 +1,6 @@
 package testkit
 
-// Fault-injection helpers for atomicity tests (E11 Task 1/2 SR-1.5).
+// Fault-injection helpers for atomicity tests.
 //
 // # Why triggers, not a wrapped database/sql driver
 //

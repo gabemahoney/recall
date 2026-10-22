@@ -1,6 +1,6 @@
 package acceptance
 
-// E15 SR-4.2 config-refusal acceptance suite (t3.o7w.zn.3b.m4).
+//   config-refusal acceptance suite.
 //
 // # Contract under test
 //
@@ -18,7 +18,7 @@ package acceptance
 // Fault iii (unservable-model) is triggered by a backend that
 // SUCCEEDS its probe but reports a DIFFERENT model ID than the
 // config requests. An unreachable backend is degraded startup, not
-// refusal — that path is verified by the E14 embedder-down row test,
+// refusal — that path is verified by the embedder-down row test,
 // not here. This suite deliberately drives fault iii via
 // RECALL_FAKE_MODEL_ID=Y with config=X (probe succeeds, wrong ID)
 // rather than RECALL_FAKE_REFUSE_PROBE=1 (probe unreachable), so the
@@ -28,14 +28,14 @@ package acceptance
 //
 // The spec also calls for a "never-wedge" test: a fault after
 // successful probe but before the first embed must exit non-zero
-// rather than idle not_operational. That case requires E15's upgrade-
-// mode entry path (Task 2, not yet wired) or a fault during first-run
+// rather than idle not_operational. That case requires the upgrade-
+// mode entry path (not yet wired in this fixture) or a fault during first-run
 // init that propagates to process exit. Neither shape is testable
 // today — the current wiring routes mismatch/resume to startup
 // refusal (already covered by the four-case tests here) and leaves
 // FailAfterProbe in normal-mode as a degraded-status signal (not a
 // wedge, but also not a non-zero exit). Deferred to the sibling
-// t3.o7w.zn.3b.3t suite once Engineer's upgrade-mode-entry lands;
+// suite once the fixture drives upgrade-mode entry;
 // documented here so a future reader knows the gap is deliberate.
 
 import (
@@ -252,7 +252,7 @@ func assertOutputContains(t *testing.T, out []byte, wants ...string) {
 // assertNoUpgradeStateWritten opens the state dir, reads the
 // canonical upgrade-state row, and asserts it is the zero value
 // (absent-or-zero). Loader-refused startups MUST NOT write upgrade
-// state — the SR-4.2 clause "refused before any upgrade state is
+// state — the clause "refused before any upgrade state is
 // written" is the whole point of the four-fault gate.
 func assertNoUpgradeStateWritten(t *testing.T, stateDir string) {
 	t.Helper()

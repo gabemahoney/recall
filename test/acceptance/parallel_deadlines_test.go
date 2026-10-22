@@ -1,7 +1,7 @@
 package acceptance
 
 // A source audit of the rule "a parallel subtest creates its own
-// deadline" (b.w1m, b.h7h; docs/guides/test-writing-guide.md). A
+// deadline" (docs/guides/test-writing-guide.md). A
 // subtest that calls t.Parallel starts only after its parent's body
 // returns and then waits for a -parallel slot, so a context deadline set
 // before that wait runs down while the subtest does nothing; on a loaded

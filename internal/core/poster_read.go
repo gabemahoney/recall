@@ -1,6 +1,6 @@
 package core
 
-// Poster record reads: get one poster and list posters (SR-8.1–SR-8.5).
+// Poster record reads: get one poster and list posters.
 //
 // This is the ONE implementation behind `recall poster get|list` and
 // `recall_poster_get|list`; the bindings only parse and render. The CLI
@@ -8,7 +8,7 @@ package core
 // cmd/recall never imports internal/store); serve's MCP closures call
 // PosterGet / PosterList with the resident store handle.
 //
-// # Open records (SR-8.3)
+// # Open records
 //
 // Poster records are not private: visibility protects only message
 // content and conversation membership, and Topics are private to their
@@ -17,10 +17,10 @@ package core
 // configuration state. They are deliberately off every gate the message
 // reads pass through: no access gate (access.go), no deployment
 // resolution (deployment.go), no availability gate, no connectors.yaml
-// load. They write no query_log row and mint no request_id (SR-8.1), so
+// load. They write no query_log row and mint no request_id, so
 // they are served whenever the database is readable, whatever the state
 // of the embedder, chunker, connectors or an upgrade. The record
-// carries no message-derived data (SR-8.2).
+// carries no message-derived data.
 //
 // # Validation
 //
@@ -34,7 +34,7 @@ package core
 // own spelling. An unknown well-formed ID is *PosterNotFoundError, a
 // core result rather than a validation failure.
 //
-// # Pagination (SR-8.4)
+// # Pagination
 //
 // The shared contract, unchanged: k defaults to DefaultK (max MaxK),
 // max_total to DefaultMaxTotal, one poster is one result, has_more and
@@ -42,7 +42,7 @@ package core
 // page. The sort is poster ID ascending, bytewise, with resume strictly
 // after the last delivered ID, so a chain never repeats or skips a
 // poster. The filters, k and max_total are frozen in the poster-list
-// cursor (cursor.go), which only the poster list accepts (SR-8.8).
+// cursor (cursor.go), which only the poster list accepts.
 
 import (
 	"context"
@@ -56,8 +56,8 @@ import (
 )
 
 // PosterPrivacyClause is the one wording of the privacy clause every
-// poster help text and poster tool description carries (SR-8.3,
-// SR-15.2): what visibility protects, and that Topics are private to
+// poster help text and poster tool description carries: what visibility protects,
+// and that Topics are private to
 // their owner. The CLI's poster help (cmd/recall) and the MCP poster
 // tool descriptions (internal/mcp) both read it from here.
 const PosterPrivacyClause = "visibility protects only message content and conversation membership, " +
@@ -67,7 +67,7 @@ const PosterPrivacyClause = "visibility protects only message content and conver
 // get and lookup help texts and tool descriptions.
 const PosterNotPrivateSentence = "Poster records are not private: " + PosterPrivacyClause + "."
 
-// PosterRecord is the SR-8.2 poster record, the shared result struct of
+// PosterRecord is the poster record, the shared result struct of
 // poster get and of every poster-list result.
 type PosterRecord struct {
 	// ID is the poster ID `<instance>:<native-id>`.
@@ -227,7 +227,7 @@ func (e *PosterCursorConflictError) Is(target error) bool { return target == Err
 var ErrPosterNotFound = errors.New("core: poster not found")
 
 // PosterNotFoundError is poster get's result for a well-formed ID that
-// names no poster. The text names the requested ID (SR-8.5).
+// names no poster. The text names the requested ID.
 type PosterNotFoundError struct {
 	ID string
 }
@@ -235,8 +235,8 @@ type PosterNotFoundError struct {
 func (e *PosterNotFoundError) Error() string { return "poster not found: " + e.ID }
 func (e *PosterNotFoundError) Unwrap() error { return ErrPosterNotFound }
 
-// ValidatePosterID checks the shape of a poster ID `<instance>:<native-id>`
-// (SR-1.2). A malformed ID is a *PosterValidationError naming
+// ValidatePosterID checks the shape of a poster ID `<instance>:<native-id>`. A
+// malformed ID is a *PosterValidationError naming
 // PosterParamPosterID and quoting the value.
 func ValidatePosterID(posterID string) error {
 	if _, err := ident.ParsePosterID(posterID); err != nil {
@@ -281,7 +281,7 @@ func ValidatePosterListRequest(req PosterListRequest) error {
 
 // PosterGet returns the record of one poster. A malformed ID is a
 // *PosterValidationError; a well-formed ID naming no poster is a
-// *PosterNotFoundError. It takes no caller or visibility input (SR-8.3).
+// *PosterNotFoundError. It takes no caller or visibility input.
 func PosterGet(ctx context.Context, s *store.Store, posterID string) (PosterRecord, error) {
 	if err := ValidatePosterID(posterID); err != nil {
 		return PosterRecord{}, err
@@ -316,7 +316,7 @@ func PosterGetStateDir(ctx context.Context, stateDir, posterID string) (PosterRe
 // validated and its resolved filters, k and max_total are frozen in the
 // next cursor; a continuation takes everything from its cursor, which
 // must be a poster-list cursor (any other is a *CursorError). It takes
-// no caller or visibility input (SR-8.3).
+// no caller or visibility input.
 func PosterList(ctx context.Context, s *store.Store, req PosterListRequest) (*PosterPage, error) {
 	if err := ValidatePosterListRequest(req); err != nil {
 		return nil, err
@@ -412,7 +412,7 @@ func freshPosterListState(req PosterListRequest) PosterListCursor {
 	return st
 }
 
-// posterRecordFrom maps a stored poster to its SR-8.2 record.
+// posterRecordFrom maps a stored poster to its record.
 func posterRecordFrom(p store.Poster) PosterRecord {
 	rec := PosterRecord{
 		ID:               p.ID,

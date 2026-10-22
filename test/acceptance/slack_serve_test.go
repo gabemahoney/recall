@@ -1,7 +1,7 @@
 package acceptance
 
-// Serve wiring of the Slack connector (SR-5.3 channels through a served
-// instance; SR-18.1 and SR-15.3, the loopback-only base-URL override):
+// Serve wiring of the Slack connector (channels through a served
+// instance and the loopback-only base-URL override):
 //
 //   - a real serve over one slack instance pointed at the fake Slack Web
 //     API (testkit.StartSlackServe): admin status, on both surfaces,
@@ -10,7 +10,7 @@ package acceptance
 //     its served methods, authenticated with the secrets-file token;
 //     admin's per-method request counts on both surfaces equal the
 //     fake's counters exactly, so serve sent nothing the fake did not
-//     see (SR-5.2);
+//     see the connector;
 //   - serve with config.ConnectorBaseURLEnvVar set to a non-loopback URL
 //     refuses to start with the fixed message naming the variable, never
 //     the value;

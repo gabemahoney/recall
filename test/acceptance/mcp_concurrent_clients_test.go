@@ -1,8 +1,7 @@
 package acceptance
 
 // Concurrent-clients isolation test for the MCP Streamable HTTP surface
-// (SR-4.3 / SR-8.3, E10-successor Task t2.8ym.p5.k3, subtask
-// t3.8ym.p5.k3.z2). The SDK's StreamableHTTPHandler multiplexes many
+// The SDK's StreamableHTTPHandler multiplexes many
 // client sessions against ONE shared in-process SDK server living inside
 // a single resident `recall serve` subprocess. The requirement this file
 // pins is result independence: each tool call's decoded result depends
@@ -36,7 +35,7 @@ package acceptance
 // RESULTS ONLY. It makes zero assertions about SDK session IDs, the
 // one-session-per-connection shape, or any StreamableHTTPHandler
 // multiplexing internal — those are SDK implementation details out of
-// scope per the ticket. If the SDK changes its session model but tool
+// scope by design. If the SDK changes its session model but tool
 // results stay independent and correct, this test must still pass.
 
 import (
@@ -71,7 +70,7 @@ const concurrentCallTimeout = 10 * time.Second
 // concurrent goroutines, issues tool calls whose correct decoded results
 // differ per session. Each session asserts it only ever sees its own
 // scope's item population — proving no cross-session leakage through the
-// shared SDK server (SR-4.3 / SR-8.3).
+// shared SDK server.
 func TestMCPConcurrentClients_IndependentResults(t *testing.T) {
 	t.Parallel()
 	mt := startMCPServe(t)

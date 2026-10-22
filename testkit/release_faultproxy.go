@@ -1,6 +1,6 @@
 package testkit
 
-// Release-tier fault-injection seam (Epic E16 / t3.o7w.yr.qt.3y).
+// Release-tier fault-injection seam.
 //
 // # Why a TCP proxy and not the fake sidecars
 //
@@ -10,7 +10,7 @@ package testkit
 // (TEI + llama-server sidecars provisioned outside the test process)
 // that the recall subprocess dials via RECALL_TEI_ENDPOINT /
 // RECALL_LLM_ENDPOINT. Once the subprocess reads those env vars at
-// boot, there is no in-process seam to flip: an SR-8 failure-matrix
+// boot, there is no in-process seam to flip: a failure-matrix
 // entry that needs "embedder down" for its assertion window has to
 // break reachability of the real backend for the length of the window
 // and restore it after.
@@ -22,7 +22,7 @@ package testkit
 // (accepted TCP connections are closed immediately, no bytes forwarded),
 // which the production tei.Client.Probe / llm.HTTPClient.Health treat
 // exactly like a dead upstream — the same *core.BackendUnreachableError
-// path SR-8's aggregator reads. When the window ends the entry flips
+// path the aggregator reads. When the window ends the entry flips
 // the proxy back to forwarding and the resident process's next probe
 // observes the backend up again.
 //
@@ -31,7 +31,7 @@ package testkit
 // The proxy is INTENTIONALLY minimal — it does not parse HTTP, does
 // not rewrite bodies, and does not simulate hang latency. Its one
 // controllable behavior is accept-then-close vs. forward-verbatim. A
-// future test that needs a hung-dependency fault (SR-9's 500ms budget)
+// future test that needs a hung-dependency fault (the 500ms budget)
 // can add a Hang mode alongside Block without disturbing the accept
 // path.
 

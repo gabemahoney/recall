@@ -1,7 +1,6 @@
 package store
 
-// The Topic delete and the single-transaction remove (SR-5.4, SR-5.5, SR-8.1,
-// SR-8.2, SR-2.5, SR-3.3; Resolutions 42 and 52). Design: this comment and
+// The Topic delete and the single-transaction remove. Design: this comment and
 // docs/architecture/topics.md, section "Remove, delete and deferred physical
 // work".
 //
@@ -68,7 +67,7 @@ package store
 //     exactly the removed values' count and bytes.
 //
 // Removal never checks size caps or any bound beyond the read bound. The
-// value-index rows of marked values stay until purged (SR-2.5's exception
+// value-index rows of marked values stay until purged (exception
 // for lexical statistics); the rows of a Topic's other dead values stay too.
 //
 // # The staged remove
@@ -96,7 +95,7 @@ import (
 )
 
 // TopicInlineRemoveValues is the most distinct values one single-transaction
-// remove carries (SR-8.2): marking costs one budgeted row each.
+// remove carries: marking costs one budgeted row each.
 const TopicInlineRemoveValues = TopicRowBudget
 
 // ErrTopicRemoveTooManyValues: more than TopicInlineRemoveValues distinct
@@ -239,7 +238,7 @@ type TopicDeleteResult struct {
 	// RowsDeleted reports that the Topic's value, index and vector rows were
 	// deleted in the transaction; false means they were left to clean-up.
 	RowsDeleted bool
-	// Tx is the transaction's record (SR-8.5).
+	// Tx is the transaction's record.
 	Tx TopicTxStats
 }
 
@@ -352,7 +351,7 @@ type TopicRemoveResult struct {
 	// rows, when Deleted) were deleted in the transaction rather than marked
 	// or left to clean-up.
 	RowsDeleted bool
-	// Tx is the transaction's record (SR-8.5).
+	// Tx is the transaction's record.
 	Tx TopicTxStats
 }
 
@@ -514,7 +513,7 @@ func (s *Store) removeTopicValuesBody(ctx context.Context, t *topicTx, req Topic
 	return res, nil
 }
 
-// The staged remove's statements (SR-8.3), named so plan tests run the
+// The staged remove's statements, named so plan tests run the
 // production text. Each applies the owner and, where it acts on a stage, the
 // stage. The stage's other statements are the staged add's (topic_add.go:
 // recordStageDeltasSQL, readStageDeltasSQL, publishStageSQL,
@@ -536,7 +535,7 @@ const (
 // budgeted row each, within TopicRowBudget.
 const topicStageRemoveBatchValues = TopicRowBudget
 
-// StagedTopicRemove is one staged remove (SR-8.3) on the owner's lease, the
+// StagedTopicRemove is one staged remove on the owner's lease, the
 // remove's counterpart of StagedTopicAdd: Begin takes the lease, Check
 // resolves the key and matches the values in read snapshots, Stage marks the
 // matched values in batches, Publish makes the whole effect visible in one
@@ -548,7 +547,7 @@ const topicStageRemoveBatchValues = TopicRowBudget
 //
 // It runs for a remove of more than TopicInlineRemoveValues distinct values
 // and for one whose single-transaction attempt returned ErrTopicMustStage,
-// with results identical to the visible commit's (SR-8.2):
+// with results identical to the visible commit's:
 //
 //  1. BeginStagedTopicRemove takes the lease with a remove stage (a spaced lease
 //     batch), waiting through RetryTopicWrite while it is held. As for a staged
@@ -584,7 +583,7 @@ const topicStageRemoveBatchValues = TopicRowBudget
 //     once-live rows left to clean-up.
 //
 // A marked value is removed only once its stage is published: before that, and
-// for good once the stage is abandoned, the marks have no effect (SR-2.5), so a
+// for good once the stage is abandoned, the marks have no effect, so a
 // refusal, a failure, a lost lease or a caller that went away leaves every
 // value live and every count and usage unchanged. Release abandons the stage as
 // an expired lease is abandoned (abandonTopicLease); its marks stay until

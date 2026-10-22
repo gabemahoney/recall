@@ -1,16 +1,16 @@
 package core
 
-// Rejection-class attribution seam (SR-2.1, SR-2.2).
+// Rejection-class attribution seam.
 //
 // The rejection class names WHICH pre-core gate turned away a CLI or MCP
 // invocation before it reached the request-processing core — so the
-// invocation-log capture (SR-1.2, Task 2's record-rejection wrapper) can
+// invocation-log capture (the record-rejection wrapper) can
 // stamp it into the rejection_class column alongside the surface. Like
 // Surface (surface.go), it is a core LOGGING concern that never crosses
 // the wire: it is not part of any response, cursor, or error payload,
 // which is why it lives here in internal/core rather than in coretype.
 //
-// # Closed set, default-deny (SR-2.2)
+// # Closed set, default-deny
 //
 // The value set is CLOSED: exactly the five constants below and no sixth.
 // Classes are stamped as CONSTANTS at the hook sites, as data — a hook
@@ -24,8 +24,8 @@ package core
 
 // RejectionClass is the enumerated string naming the pre-core gate that
 // rejected an invocation. The value set is closed to the five constants
-// declared below (SR-2.1); it is stamped as a constant at each hook site
-// and never derived from error text (SR-2.2).
+// declared below; it is stamped as a constant at each hook site
+// and never derived from error text.
 type RejectionClass string
 
 const (

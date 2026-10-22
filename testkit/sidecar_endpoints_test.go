@@ -2,7 +2,7 @@ package testkit
 
 // Tests: the closed sidecar endpoint, the launch check that keeps a recall
 // child off the production sidecars, and the guard that a harness serve
-// and its CLI children reach no production sidecar (b.gbr, b.mzt, b.u7o).
+// and its CLI children reach no production sidecar.
 //
 // recall falls back to the production sidecar endpoints
 // (config.DefaultTEIEndpoint and config.DefaultLLMEndpoint, 127.0.0.1:8080

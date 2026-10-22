@@ -1,5 +1,5 @@
 // Package serve owns the surface-agnostic process lifecycle of the
-// resident `recall serve` command (SR-7.2, E10 Task 1). It answers
+// resident `recall serve` command. It answers
 // two orthogonal questions:
 //
 //  1. What is the shape of a hosted server? (Server interface, this file)
@@ -22,15 +22,15 @@
 // three obligations into a small interface lets the coordinator
 // treat every registered surface identically for the purposes of
 // startup ordering, error handling, and graceful shutdown — which is
-// the whole point of the E10 lifecycle promise: all registered
-// surfaces up together or none (SR-7.2).
+// the whole point of the lifecycle promise: all registered
+// surfaces up together or none.
 //
 // # Runtime split
 //
 // This package also owns internal/serve/runtime.go, which assembles
 // the store handle + background workers. That file DOES import
 // internal/store and internal/worker (it is the process host, not a
-// binding surface) — the constraint the E10 charter pins is that
+// binding surface) — the binding constraint is that
 // binding surfaces (e.g. internal/mcp) may only reach the
 // store/workers indirectly, through the *store.Store handle Runtime
 // exposes. Keeping the assembly here means cmd/recall/serve.go

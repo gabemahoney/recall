@@ -1,7 +1,7 @@
 package store_test
 
 // Scope: the conversation restriction of the membership reads
-// (memberships_read.go; SR-12.4's empty visible set, SR-18.5), over the
+// (memberships_read.go; empty visible set), over the
 // testkit membership seed: ListPosterConversations and
 // ListConversationMembers return no row and no "more" under a restricted
 // value whose set is empty (nil or not), names only a conversation that

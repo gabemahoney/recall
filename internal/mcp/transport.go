@@ -1,5 +1,5 @@
 // Package mcp hosts the Model Context Protocol binding surface of
-// the recall serve process (SR-7.1, SR-7.2). This file wires the
+// the recall serve process. This file wires the
 // SDK server built in server.go onto a loopback-only TCP listener
 // serving the MCP Streamable HTTP transport under the surface-
 // agnostic serve.Server lifecycle contract:
@@ -12,7 +12,7 @@
 //     "Request size"), on an http.Server so every HTTP session
 //     is multiplexed by the SDK's own Streamable HTTP machinery —
 //     no per-connection accept loop, no local listener file;
-//   - close readyCh once the listener is bound (SR-7.2 readiness
+//   - close readyCh once the listener is bound (readiness
 //     contract), so a caller that observes readiness can safely
 //     issue an MCP request;
 //   - serve until the caller's ctx is cancelled or Shutdown is
@@ -89,7 +89,7 @@
 //
 // # Binding constraint
 //
-// The E10 charter pins this package's imports to
+// This package's imports are limited to
 // core/coretype/config/serve/availability/stdlib + the MCP SDK
 // (net/http permitted). The store handle and embedder reach the tool
 // handlers through Deps closures the resident-process assembler
@@ -126,7 +126,7 @@ import (
 const LoopbackHost = "127.0.0.1"
 
 // PrincipalHeader is the HTTP request header that carries the caller's
-// declaration on the Streamable HTTP transport (SR-11.1). It is the one
+// declaration on the Streamable HTTP transport. It is the one
 // spelling shared by serve (which reads it), the stdio bridge (which sets
 // it on every upstream request) and testkit. Serve reads it per request in
 // the recall_query and recall_annotate handlers and never caches it; an

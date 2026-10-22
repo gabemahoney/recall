@@ -1,6 +1,6 @@
 package supervise_test
 
-// Scope: the durable supervisor state (SR-16.2, SR-16.4) — every child
+// Scope: the durable supervisor state — every child
 // state value round-trips through WriteState/ReadState with its last exit
 // and restart accounting; writes are atomic for a concurrent reader;
 // missing, corrupt and unreadable state are distinguished; the heartbeat

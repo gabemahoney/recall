@@ -1,7 +1,6 @@
 package main
 
-// Command-level tests for the `recall mcp-stdio` bridge (E1 Task gy,
-// subtask t3.8ym.ak.gy.39; bug b.5ja), all in process. Scope:
+// Command-level tests for the `recall mcp-stdio` bridge, all in process. Scope:
 //
 //   - the flag surface and the start/exit posture through Execute, the
 //     seam main_test.go / status_test.go drive: the subcommand is
@@ -10,7 +9,7 @@ package main
 //     at once whether or not anything listens on its port, having written
 //     only its startup line (naming the endpoint) to stderr and nothing to
 //     stdout;
-//   - the availability posture over a live stdio session (b.5ja):
+//   - the availability posture over a live stdio session:
 //     runMCPStdio serving pipes that stand in for os.Stdin and os.Stdout
 //     (startStdioBridge), attached to an in-process stand-in for serve's
 //     MCP surface (fakeResident) that the test takes down, brings up and
@@ -23,7 +22,7 @@ package main
 //     a JSON-RPC error the resident answers is passed through and keeps
 //     the session; stderr holds one line per state transition, one
 //     "cannot reach" per outage however many attempts fail;
-//   - a dial that never finishes (b.5ja re-work), against fakeResident
+//   - a dial that never finishes (dial-loop regression), against fakeResident
 //     holding the handshake and against legacyResident, a peer on the
 //     2025-11-25 protocol whose session the go-sdk client opens a
 //     standalone stream for inside its dial, holding that stream: a tool
@@ -41,7 +40,7 @@ package main
 //   - servedError's split between a JSON-RPC error the resident answered
 //     (passed through) and the go-sdk's own connection states (a lost
 //     session);
-//   - sizes (b.f43), against fakeResident serving behind internal/mcp's
+//   - sizes, against fakeResident serving behind internal/mcp's
 //     exported body check exactly as serve does. A tools/call whose
 //     upstream request would exceed mcp.MaxRequestBytes is the
 //     mcp.RequestTooLargeText tool error and is never forwarded, its
@@ -70,7 +69,7 @@ package main
 // declaration's other cases (no declaration, redirects, a value refused
 // at start) — test/acceptance/mcp_stdio_failure_test.go,
 // mcp_stdio_test.go and mcp_stdio_transparency_test.go. Results per MCP
-// protocol revision (resultType under 2026-07-28, b.tzh), the oversized-
+// protocol revision (resultType under 2026-07-28), the oversized-
 // call refusal's labelling included — mcpstdio_protocol_test.go, which
 // reuses launchStdioBridge and sizedArgs. Serve's own body check —
 // internal/mcp/transport_test.go. A dial that completes after the bridge
@@ -171,11 +170,11 @@ const (
 const bridgeNotAnsweredText = "it has not answered yet"
 
 // TestMCPStdio_StdinEOFExitsZero pins the bridge's start and exit with
-// no stdio client and no resident process (b.5ja): the bridge serves
+// no stdio client and no resident process: the bridge serves
 // stdio at once rather than dialling first, so with stdin at EOF it exits
 // 0 having written nothing to stdout (the MCP transport) and exactly its
 // startup line to stderr, naming the endpoint built from --mcp-port, or
-// from DefaultMCPPort when the flag is absent. Before b.5ja it dialled
+// from DefaultMCPPort when the flag is absent. Before it dialled
 // first and exited 1 on a refused dial.
 //
 // No tool call is made, so the bridge dials nothing: the default case
@@ -785,7 +784,7 @@ func startStdioBridge(t *testing.T, port int, principal string) *stdioBridge {
 
 // launchStdioBridge starts runMCPStdio against 127.0.0.1:port, declaring
 // principal ("" declares nothing), with no client: the caller speaks to it
-// over b.pipes. At cleanup it closes the bridge's stdin and waits for
+// over. At cleanup it closes the bridge's stdin and waits for
 // runMCPStdio to return, then ends the client session if one was
 // connected, before the stdio swap is undone.
 func launchStdioBridge(t *testing.T, port int, principal string) *stdioBridge {
@@ -962,7 +961,7 @@ func toolNamesOf(tools []*sdk.Tool) []string {
 	return names
 }
 
-// TestMCPStdio_OutlivesResidentOutages is the in-process pin of b.5ja:
+// TestMCPStdio_OutlivesResidentOutages is the in-process pin of the availability rule:
 // one stdio session, never reconnected, through every state of the
 // resident.
 //
@@ -1062,7 +1061,7 @@ func TestMCPStdio_OutlivesResidentOutages(t *testing.T) {
 // process that accepts but never answers), and one that answers the
 // handshake but holds the session's standalone stream, which the go-sdk
 // waits for inside Connect on a context nothing the bridge holds can end.
-// Before b.5ja's re-work the latter wedged the dial loop, and the bridge
+// Before the dial-loop fix the latter wedged the dial loop, and the bridge
 // never exited after its stdin closed.
 //
 // While the dial is held, a tool call is the unavailable tool error
@@ -1169,7 +1168,7 @@ const shortSessionGaps = 2
 // upstreamRetryMinDelay doubled n-1 times. A tool call can cut a wait
 // short, and the one call that starts the dial loop (two attempts at
 // most) can cut the first two, so the bound is checked from the third gap
-// on. Load only lengthens a gap. Before b.5ja's re-work every attach reset
+// on. Load only lengthens a gap. Before the dial-loop fix every attach reset
 // the wait, and each lost session was redialled after
 // upstreamRetryMinDelay.
 //
@@ -1330,7 +1329,7 @@ func sizedArgs(t *testing.T, name string, kind sizedText, size int) (json.RawMes
 // (sdk.DefaultMaxLineLength). The bridge drops inbound _meta, so none of
 // it reaches the upstream request.
 func paddedFrameMeta() sdk.Meta {
-	return sdk.Meta{"b.f43/pad": strings.Repeat("a", sdk.DefaultMaxLineLength)}
+	return sdk.Meta{"oversized-test/pad": strings.Repeat("a", sdk.DefaultMaxLineLength)}
 }
 
 // rawMixedArgs are small pre-encoded arguments of mixed JSON types: nested

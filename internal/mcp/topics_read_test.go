@@ -1,8 +1,7 @@
 package mcp
 
 // Scope: the binding of recall_topic_get, recall_topic_list and
-// recall_topic_owners and recall_topic_search in topics.go (SR-5.9, SR-7.4, SR-13.3, SR-14.3,
-// SR-14.4, SR-14.6, SR-15.2; PRD SD-2, SD-4 and SP-4, MCP part), through the
+// recall_topic_owners and recall_topic_search in topics.go (MCP part), through the
 // real in-process server and, for the caller header and the bytes, a
 // loopback Streamable HTTP server. The four tools share one table
 // (topicReadTools) because they share one decoder; get and search have `key`,

@@ -1,6 +1,6 @@
 package connector_test
 
-// Scope: the generic cycle runner (SR-4.2-SR-4.4, Epic 9 AC 7), driven
+// Scope: the generic cycle runner, driven
 // with the testkit scripted fake connector, test clock and ingest gate
 // over a real store: the cycle order (asserted from the fake's call
 // log), the poster refresh choice and request (with the optional
@@ -124,7 +124,7 @@ func callPosters(ids ...string) testkit.FakeCall {
 }
 
 // TestCycle_OrderMembershipPostersPollingThenBudgetedBackfill pins the
-// SR-4.2 order from the fake's call log: every cycle refreshes
+// Check the order from the fake's call log: every cycle refreshes
 // membership for each included conversation and the posters before it
 // polls the caught-up conversations, and polls before it backfills;
 // membership and poster refresh run in every cycle while a backfill is
@@ -442,7 +442,7 @@ func TestCycle_CatchUpAfterRestart(t *testing.T) {
 	}
 }
 
-// TestCycle_ErrorsAreIsolatedForEveryClass is the SR-4.3 table: every
+// TestCycle_ErrorsAreIsolatedForEveryClass is the table: every
 // error class but auth, raised by every contract method, is recorded as
 // that conversation's or that instance's last error, and never stops the
 // other conversation or the other instance (a conversation's
@@ -802,8 +802,8 @@ func TestCycle_PartWayFailureKeepsWhatWasReadThenRecovers(t *testing.T) {
 	}
 }
 
-// TestCycle_IngestGateBlocksMessagesNotMembershipOrPosters is Epic 9
-// AC 7: during an upgrade window a cycle fetches and stores no message
+// TestCycle_IngestGateBlocksMessagesNotMembershipOrPosters checks that
+// during an upgrade window a cycle fetches and stores no message
 // and queues no work, yet membership and poster records update; when
 // the gate clears the next cycle catches up.
 func TestCycle_IngestGateBlocksMessagesNotMembershipOrPosters(t *testing.T) {
@@ -882,7 +882,7 @@ func TestCycle_StoresMessagesWithNoSidecar(t *testing.T) {
 // TestCycle_ReplyFindsItsRootThroughTheConnectorsExternalIDs: the
 // runner hands the core its connector's external-ID composition, so a
 // reply re-keys a stored root whose external ID the core's default
-// composition would not find (SR-4.5).
+// composition would not find.
 func TestCycle_ReplyFindsItsRootThroughTheConnectorsExternalIDs(t *testing.T) {
 	ctx := context.Background()
 	rig := testkit.NewConnectorRig(t)

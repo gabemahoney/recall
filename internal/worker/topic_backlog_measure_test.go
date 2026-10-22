@@ -1,6 +1,6 @@
 package worker_test
 
-// Opt-in, sidecar-free reproduction of b.quq at the release gate's owner/value
+// Opt-in, sidecar-free reproduction of the Topic backlog at the release gate's owner/value
 // scale. It measures real worker rounds, vec0 replacement and recorded clocks;
 // fixture seeding is excluded from the measured windows. Default unit runs skip
 // it. RECALL_TOPIC_BACKLOG_MEASURE=windows measures three seeded progress windows;

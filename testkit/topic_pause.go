@@ -1,6 +1,6 @@
 package testkit
 
-// The staged-add test seams (SR-17.3, part; SR-17.4, part): what a test
+// The staged-add test seams: what a test
 // needs to hold a staged add before its publish, observe it held, move the
 // store's clock under it and release it.
 //

@@ -1,13 +1,13 @@
 package startup_test
 
-// Unit tests for the startup routing decision (E15 t3.o7w.zn.3b.t5).
+// Unit tests for the startup routing decision.
 //
 // # Contract under test
 //
 // DecideStartup consumes:
 //
 //   - the operator-declared config model ID (already validated by the
-//     E15 config loader);
+//      config loader);
 //   - the DB's recorded active model ID (via ActiveModelStore);
 //   - the durable upgrade-state row (via UpgradeStateReader).
 //
@@ -19,7 +19,7 @@ package startup_test
 //      decision itself performs NO writes:
 //      a. KindCancelUpgrade — config names the recorded active model:
 //                             the operator reverted the config
-//                             mid-upgrade (b.8cm); the caller cancels
+//                             mid-upgrade; the caller cancels
 //                             the pending upgrade.
 //      b. KindResumeUpgrade — config names any other model (the
 //                             upgrade's target, or a third model; the
@@ -27,19 +27,18 @@ package startup_test
 //   2. KindFirstRunInit    — no recorded active model. DecideStartup
 //                            writes configModelID as the initial
 //                            active ID via ActiveModelStore.
-//                            SR-1.4: this is initialization, NOT an
+//                            this is initialization, NOT an
 //                            upgrade; no upgrade-state row is written.
 //   3. KindNormalStartup   — config and DB agree; nothing to do.
 //   4. KindUpgrade         — config and DB disagree. The caller
 //                            (cmd/recall/serve.go) writes the canonical
-//                            in_progress=true, done=0 row via E14's
-//                            UpgradeStateWriter — DecideStartup itself
+//                            in_progress=true, done=0 row via UpgradeStateWriter — DecideStartup itself
 //                            does not write, but its Decision must
 //                            carry both PriorActiveModelID (old) and
 //                            ConfigModelID (new) so the caller can
 //                            format the row and its log message.
 //
-// # Team-lead ruling (t3.o7w.zn.3b.t5)
+// # Upgrade-state preservation
 //
 // On KindUpgrade the entry writes the canonical upgrade-state row;
 // on KindResumeUpgrade the entry MUST NOT rewrite the row (done
@@ -56,13 +55,13 @@ package startup_test
 // # In-memory fakes only
 //
 // No DB, no network, no goroutines. Every dependency is a hand-rolled
-// stub whose state is inspectable from the test body. This mirrors the
-// task spec's "in-memory/fake store accessor" acceptance criterion.
+// stub whose state is inspectable from the test body, keeping store
+// access in memory.
 //
-// # No literals outside testkit (SR-10.1)
+// # No literals outside testkit
 //
 // The two model IDs come from testkit.UpgradeFakeModelIDAlpha /
-// UpgradeFakeModelIDBeta — the same pair E15's acceptance tier uses.
+// UpgradeFakeModelIDBeta — the same pair acceptance tier uses.
 
 import (
 	"context"
@@ -176,7 +175,7 @@ func TestDecideStartup_Match_NormalNoStateWritten(t *testing.T) {
 // Route 2: mismatch → upgrade with correct old/new IDs.
 //
 // The caller (cmd/recall/serve.go) uses PriorActiveModelID as the "old"
-// side of the E14 upgrade-state row it writes. If DecideStartup
+// side of the upgrade-state row it writes. If DecideStartup
 // swapped or blanked either ID, the caller would write a wrong row —
 // this test pins the exact contract.
 // -----------------------------------------------------------------------
@@ -209,7 +208,7 @@ func TestDecideStartup_Mismatch_UpgradeCarriesOldAndNewIDs(t *testing.T) {
 			d.ConfigModelID, testkit.UpgradeFakeModelIDBeta)
 	}
 	// DecideStartup must NOT flip the active-model row itself —
-	// that's the upgrade engine's job at completion (Task 2).
+	// that's the upgrade engine's job at completion.
 	if store.setCalls != 0 {
 		t.Errorf("SetActiveModelID calls = %d; want 0 on upgrade routing "+
 			"(the upgrade engine, not DecideStartup, flips the active ID)",
@@ -220,7 +219,7 @@ func TestDecideStartup_Mismatch_UpgradeCarriesOldAndNewIDs(t *testing.T) {
 // -----------------------------------------------------------------------
 // Route 3: first-run → active ID initialized, normal startup.
 //
-// SR-1.4 pins this as initialization, not an upgrade. DecideStartup
+// This is initialization, not an upgrade. DecideStartup
 // writes the config's model ID via SetActiveModelID and returns
 // KindFirstRunInit; no upgrade state is written.
 // -----------------------------------------------------------------------
@@ -288,12 +287,12 @@ func TestDecideStartup_FirstRun_ActiveIDWriteFailurePropagates(t *testing.T) {
 // Route 4: durable in-progress flag → cancel or resume, by config.
 //
 // A config naming the recorded active model means the operator reverted
-// it mid-upgrade (b.8cm): routing to resume would drive an upgrade to
+// it mid-upgrade: routing to resume would drive an upgrade to
 // the model already active, which can never finish, so the route is
 // cancel. Any other config resumes; the engine then tells the row's own
 // target from a third model (internal/upgrade/engine_test.go). The
 // route is the same whether the row recorded its target at entry
-// (b.uei) or is a legacy row that records none. Either way the Decision
+// or is a legacy row that records none. Either way the Decision
 // carries the reader's row unchanged — Done/Total (a rewrite by
 // DecideStartup, or a zeroing on the way out, would cost the operator
 // the progress they last saw on the status surface) and the recorded

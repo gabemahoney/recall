@@ -1,5 +1,4 @@
-// Command fakenvidiasmi is the supervisor tests' `nvidia-smi -L` stand-in
-// (SR-16.3, SR-18.4). The testkit builds it once per test process beside
+// Command fakenvidiasmi is the supervisor tests' `nvidia-smi -L` stand-in. The testkit builds it once per test process beside
 // the fake child and links its absolute path into the recall hook binary
 // (supervise.NvidiaSMILinkSymbol), so a test-build supervisor runs it in
 // place of nvidia-smi; in-process tests run it through

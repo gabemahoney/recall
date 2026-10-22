@@ -1,7 +1,6 @@
 package store_test
 
-// Scope: the Topic owner write lease (Epic 6a; SR-8.3 part, SR-2.3, SR-17.3
-// and SR-17.4 parts, Resolution 53) in topic_lease.go: take with its stage,
+// Scope: the Topic owner write lease in topic_lease.go: take with its stage,
 // renew, confirm, release, check and abandon, the lease read, the
 // RECALL_TOPIC_LEASE_TTL_MS seam, and the read-only state readers of
 // testkit/topic_state.go.
@@ -17,14 +16,14 @@ package store_test
 // state directory; the readers while another connection holds the write
 // lock and on a directory with no database; and the seam (the period and
 // both derived intervals, each invalid form, read once per store); and the
-// expired-lease sweep function (SweepExpiredTopicLeases, Epic 8): every
+// expired-lease sweep function (SweepExpiredTopicLeases): every
 // expired lease across owners abandoned, including one recorded more than
 // two periods ahead, an add's Topic recorded deleted and its key freed,
 // unexpired leases and a lease renewed after the snapshot left alone, one
 // spaced transaction per abandoned owner, nothing written when none is
 // expired, and a cancelled context abandoning nothing.
 //
-// Not here: the staged-write flow and waiting writers (Epic 6b), the sweep's
+// Not here: the staged-write flow and waiting writers, the sweep's
 // schedule (internal/worker), the owner indexes' details (topics_test.go),
 // the statements' plans (schema_plan_test.go).
 //

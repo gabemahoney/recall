@@ -1,8 +1,8 @@
 package main
 
-// `recall annotate` binding (SR-7.2 + SR-7.1). This file wires the flag
+// `recall annotate` binding. This file wires the flag
 // surface and hands off to core.AnnotateStateDir; there is no resolution,
-// accumulation, or store import here (the SR-7.1 grep-audit —
+// accumulation, or store import here (the grep-audit —
 // `grep -R internal/store cmd/` returns empty — depends on that
 // discipline).
 //
@@ -23,9 +23,9 @@ package main
 //	                         `=`, so a value may itself contain `=`. Missing
 //	                         `=` or empty key is a parse error naming the
 //	                         offending argument, and no core call is made.
-//	--json                   emit AnnotateResult as JSON (E10 pre-mirror).
+//	--json                   emit AnnotateResult as JSON.
 //
-// SR-1.6 pin: no --remove / --delete / --untag / --clear / --detach /
+// By design, no --remove / --delete / --untag / --clear / --detach /
 // --unset / --drop / --purge flag is registered. The structural test in
 // internal/core/annotate_no_remove_test.go walks this package with go/ast
 // and fails if any such flag lands.
@@ -71,7 +71,7 @@ func newAnnotateCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			"re-attaching an identical tag or an exact (key,value) pair is an idempotent " +
 			"no-op reported as such. Attaching the same key with a different value " +
 			"accumulates a second row (multi-valued keys). No remove-flavored operation " +
-			"exists on this surface by design (SR-1.6).\n" +
+			"exists on this surface by design.\n" +
 			"\n" +
 			"--set values may contain '=': the split is on the FIRST '=' only. A --set " +
 			"argument with no '=' or with an empty key is a parse error naming the value.",
@@ -106,9 +106,9 @@ func newAnnotateCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 				Caller: flags.callerDeclaration(),
 			}
 
-			// SR-13 deployment (connectors.yaml, visibility.yaml and the
-			// latch), resolved on EVERY invocation (SR-3.2, SR-3.3),
-			// then core's admin-only check and the SR-11.3 caller gate
+			// deployment (connectors.yaml, visibility.yaml and the
+			// latch), resolved on EVERY invocation,
+			// then core's admin-only check and the caller gate
 			// before the availability provider is opened or consulted. A
 			// refusal prints exactly "recall: <text>" (no request_id
 			// line) and exits 1, unstamped (no invocation-log row); no
@@ -119,7 +119,7 @@ func newAnnotateCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			// SR-15.1: in a connector deployment or under a config
+			// in a connector deployment or under a config
 			// error the admin secret is read on every invocation (this
 			// command's own read, never serve's), before the caller
 			// gate that compares it (or, under a config error, refuses);
@@ -132,7 +132,7 @@ func newAnnotateCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			if err := deployment.AuthorizeOperator(req.Caller); err != nil {
 				return err
 			}
-			// SR-11.3 caller gate and SR-12.1 visibility decision: the CLI
+			// caller gate and visibility decision: the CLI
 			// annotate's one seam for them. The decision is the gate's
 			// outcome on this invocation's deployment: open in open and
 			// disabled mode and for admin, an accepted caller's visible
@@ -145,8 +145,8 @@ func newAnnotateCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 				return err
 			}
 
-			// SR-8 ingest-refusal gate (E15 D4): every process that
-			// runs an annotate must consult the SR-8 provider BEFORE
+			// ingest-refusal gate: every process that
+			// runs an annotate must consult the provider BEFORE
 			// touching the store so a down ingest path — most
 			// importantly "upgrade in progress" — refuses the write
 			// with the SAME reason string every other surface returns.
@@ -166,7 +166,7 @@ func newAnnotateCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 				core.WithIngestAvailability(av.Provider),
 			)
 			if err != nil {
-				// SR-8 ingest-refusal: surface the BARE reason string
+				// ingest-refusal: surface the BARE reason string
 				// so CLI stderr carries the reason CONSTANT verbatim
 				// (cobra prefixes "Error: "). Same identity property
 				// the query CLI upholds — the MCP tool returns it bare;
@@ -207,7 +207,7 @@ func newAnnotateCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 //
 //   - exactly one positional argument, OR both --source and --external-id;
 //   - mixing the two forms, supplying neither, or supplying only one of
-//     the pair, is a validation error naming the conflict (SR-5.4 style).
+//     the pair, is a validation error naming the conflict.
 //
 // The positional argument is parsed as a strictly-positive int64.
 func parseAnnotateRef(args []string, source, externalID string) (core.ItemRef, error) {
@@ -216,7 +216,7 @@ func parseAnnotateRef(args []string, source, externalID string) (core.ItemRef, e
 	haveExternalID := externalID != ""
 	haveExternalForm := haveSource || haveExternalID
 
-	// Placement rule (shared with query.go/poster.go per t2.d9w.4i.7z):
+	// Placement rule (shared with query.go/poster.go):
 	// stamp cli_validation at the point the validation error value is
 	// CONSTRUCTED. This helper owns every error it returns and they are all
 	// pre-core input validation, so each is stamped inside the helper.
@@ -281,10 +281,10 @@ func parseSetEntries(raw []string) ([]core.AnnotateEntry, error) {
 // informative; reshape only where the flag/argument name delivers a
 // better signpost than the internal wording.
 //
-// BOUNDARY (t2.d9w.4i.7z): every error this function produces arrives FROM
+// BOUNDARY: every error this function produces arrives FROM
 // the core.AnnotateStateDir call — EmptyAnnotateError and
 // InvalidAnnotationInputError originate in the core, so their reshapes are
-// post-core and are NOT stamped cli_validation (SR-2.2 default-deny: no
+// post-core and are NOT stamped cli_validation (default-deny: no
 // stamp => no row). The IngestRefusalError bare-reason return and the
 // environment-resolution errors (resolveStateDir, OpenOneshotAvailability)
 // in the RunE closure are likewise left unstamped.

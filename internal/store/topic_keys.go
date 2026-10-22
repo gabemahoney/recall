@@ -1,7 +1,7 @@
 package store
 
 // The one home of a Topic's key writes: key rows, the key document and the
-// key version (SR-2.1, SR-2.2, SR-3.3, SR-5.6, SR-5.7, SR-10.6; migration 015's
+// key version (migration 015's
 // key-place rule). The add (topic_add.go), the delete (topic_remove.go) and the
 // merge (topic_merge.go), alias add and alias remove below write keys only
 // through this file, so key order, the document format and the version rule
@@ -71,7 +71,7 @@ import (
 )
 
 // TopicInlineAliasKeys is the most distinct folded keys a single-transaction
-// alias add names (SR-8.2): its lookups are one statement of at most this many
+// alias add names: its lookups are one statement of at most this many
 // index probes. An alias add naming more is staged.
 const TopicInlineAliasKeys = 1000
 
@@ -115,7 +115,7 @@ const (
 	// owner).
 	deleteTopicKeysSQL = `DELETE FROM topic_keys WHERE topic_id = ? AND owner_id = ?`
 	// takeTopicKeyVersionSQL and readTopicKeyVersionSQL take and read the
-	// one key-version counter (SR-10.6).
+	// one key-version counter.
 	takeTopicKeyVersionSQL = `UPDATE topic_key_version_counter SET last_value = last_value + 1 WHERE id = 1`
 	readTopicKeyVersionSQL = `SELECT last_value FROM topic_key_version_counter WHERE id = 1`
 	// setTopicKeyVersionSQL gives a live Topic its new key version (args:
@@ -144,7 +144,7 @@ func deleteTopicKeyDocumentSQL(names topicIndexNames) string {
 	return `DELETE FROM ` + names.Key + ` WHERE rowid = ?`
 }
 
-// topicKeySize is a Topic's key size (SR-3.5) from its keys' bytes and key
+// topicKeySize is a Topic's key size from its keys' bytes and key
 // count: the bytes plus one per key after the first.
 func topicKeySize(keyBytes, keys int64) int64 { return keyBytes + max(keys-1, 0) }
 
@@ -385,7 +385,7 @@ type TopicAliasAddRequest struct {
 type TopicAliasAddFacts struct {
 	// Class[i] is Aliases[i]'s class.
 	Class []TopicAliasClass
-	// KeySize is the key size (SR-3.5) the Topic has now.
+	// KeySize is the key size the Topic has now.
 	KeySize int64
 	// LargestValue is the Topic's largest live value's bytes, read only when at
 	// least one alias is free (the bound is checked only then); 0 otherwise.
@@ -407,7 +407,7 @@ type TopicAliasAddResult struct {
 	Found bool
 	// Class[i] is Aliases[i]'s class; the TopicAliasFree ones were added.
 	Class []TopicAliasClass
-	// Tx is the transaction's record (SR-8.5).
+	// Tx is the transaction's record.
 	Tx TopicTxStats
 }
 
@@ -575,7 +575,7 @@ type TopicAliasRemoveResult struct {
 	Found bool
 	// Removed[i] reports that Keys[i] was a key of the Topic and is removed.
 	Removed []bool
-	// Tx is the transaction's record (SR-8.5).
+	// Tx is the transaction's record.
 	Tx TopicTxStats
 }
 

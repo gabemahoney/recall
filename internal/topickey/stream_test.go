@@ -14,7 +14,7 @@ package topickey_test
 //
 // Not here: the accumulator that feeds it (internal/core's topics_alias_test.go).
 // Every input and figure comes from testkit/topic_alias_fixture.go and
-// testkit/topics_fixture.go (SR-17.6).
+// testkit/topics_fixture.go.
 
 import (
 	"errors"

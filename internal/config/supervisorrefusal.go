@@ -1,7 +1,6 @@
 package config
 
-// Supervisor config validation classes and the fixed-form refusal line
-// (SR-3.5).
+// Supervisor config validation classes and the fixed-form refusal line.
 //
 // A missing or invalid supervisor.yaml starts no child. The supervisor
 // writes exactly one line naming the file and the class of problem, and

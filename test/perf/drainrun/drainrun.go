@@ -1,4 +1,4 @@
-// Package drainrun is the SR-20 drain-run driver's library: it measures
+// Package drainrun is the drain-run driver's library: it measures
 // how long a resident `recall serve` takes to drain the seeded backlog
 // (package backlog) against the embedding and chunking sidecars it is
 // given. The command in test/perf/cmd/drainrun wraps it; tests call
@@ -60,7 +60,7 @@ import (
 
 // Defaults for the optional Config fields.
 const (
-	// DefaultTimeout is the SR-20 window: every message embedded within
+	// DefaultTimeout is the window: every message embedded within
 	// 24 hours of the run's start.
 	DefaultTimeout          = 24 * time.Hour
 	DefaultPollInterval     = 5 * time.Second

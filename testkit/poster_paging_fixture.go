@@ -1,17 +1,17 @@
 package testkit
 
-// The poster-paging fixture (SR-8.2, SR-8.4, SR-8.5, SR-18.2): the
+// The poster-paging fixture: the
 // JSONL records, expected records and bytewise orders, append scripts
 // and bulk set that the poster record, poster list and poster get
 // tests share, in-process (core) and through a real serve (CLI, MCP,
 // parity, cursor binding, bridge, open records). Constants only: no
-// loader lives here. Every ID is a host-neutral placeholder (REQ-0).
+// loader lives here. Every ID is a host-neutral placeholder.
 //
 // # Deployment
 //
 // Two connector instances, PosterPagingInstanceWork (`work`) and
 // PosterPagingInstanceHome (`home`), the two enabled instances of
-// Epic 10's ConnectorsMulti. Each instance's source file holds
+// ConnectorsMulti. Each instance's source file holds
 // RenderJSONLFile(PosterPagingWorkRecords...) or
 // RenderJSONLFile(PosterPagingHomeRecords...):
 //
@@ -48,7 +48,7 @@ package testkit
 //     work, a channel under home), while some posters post nothing and
 //     belong to no conversation, for the open-records checks.
 //
-// Every name shares the stem "Quillmere", registered in the SR-10.1
+// Every name shares the stem "Quillmere", registered in the
 // deny-set with the IDs and the conversation tokens
 // (AllPosterPagingIDLiterals, AllPosterPagingTextLiterals).
 
@@ -268,7 +268,7 @@ var PosterPagingHomeRecords = []JSONLRecord{
 // Expected state after one cycle of each instance
 // ---------------------------------------------------------------------
 
-// PosterPagingPoster is one poster as the poster record (SR-8.2)
+// PosterPagingPoster is one poster as the poster record
 // should show it after the base fixture is loaded.
 type PosterPagingPoster struct {
 	// ID is the poster ID `<instance>:<native-id>`.
@@ -454,7 +454,7 @@ var PosterPagingBulkRecords, PosterPagingBulkIDs = func() ([]JSONLRecord, []stri
 // ---------------------------------------------------------------------
 
 // AllPosterPagingIDLiterals enumerates the fixture's distinctive IDs
-// for the SR-10.1 deny-set: every native poster and conversation ID
+// for the deny-set: every native poster and conversation ID
 // not already registered (ContractPosterNative is, through
 // AllContractIDLiterals), the message-ID prefix and the bulk prefix.
 // The instance names are generic and not listed.

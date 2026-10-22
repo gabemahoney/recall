@@ -1,7 +1,7 @@
 package jsonl_test
 
 // Scope: what the JSONL connector reports through the contract for a
-// given file (SR-6.2, SR-6.3 at the connector): every record kind's
+// given file (at the connector): every record kind's
 // contract report, restated poster and conversation state, complete
 // memberships, the author name at ingest, posterless authors and
 // mentions, queued poster changes (PosterChangeReporter), refusals of

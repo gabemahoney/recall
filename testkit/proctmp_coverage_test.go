@@ -1,11 +1,11 @@
 package testkit
 
-// Tests: every recall test binary links testkit/proctmp (b.hwb).
+// Tests: every recall test binary links testkit/proctmp.
 //
 // proctmp gives a test process a private temp dir that the next recall
 // test process reaps once it is gone, however it ended: a `go test
 // -timeout` panic or a kill skips every t.TempDir cleanup, and on a host
-// whose $TMPDIR has no reaper those dirs stayed for good (b.hwb). It
+// whose $TMPDIR has no reaper those dirs stayed for good. It
 // works only in a test binary that links it, through testkit or a blank
 // import. A new test package that does neither is a silent gap: its
 // aborted runs leak into $TMPDIR again. This file closes that gap
@@ -39,9 +39,8 @@ package testkit
 //     it would put proctmp in the eval binaries. Verified on a scratch copy
 //     of the module: a non-test file importing testkit added to
 //     test/eval/harness, and separately harness -> testkit/audit ->
-//     testkit, each failed this test with the chain from test/eval/cmd/eval
-//     and test/eval/cmd/loadstate; the previous direct-import check passed
-//     both.
+//     testkit, each failed this test with the chain from test/eval/cmd/eval;
+//     the previous direct-import check passed both.
 //
 // Directories go test ./... ignores (names starting with "." or "_",
 // testdata) and vendor trees are skipped.
@@ -169,7 +168,7 @@ func TestProctmp_EveryTestPackageLinksIt(t *testing.T) {
 	}
 	if len(uncovered) > 0 {
 		sort.Strings(uncovered)
-		t.Fatalf("%d test package dir(s) do not link testkit/proctmp, so a killed or timed-out run of their tests leaks its t.TempDir()s into $TMPDIR (b.hwb):\n  %s\n"+
+		t.Fatalf("%d test package dir(s) do not link testkit/proctmp, so a killed or timed-out run of their tests leaks its t.TempDir()s into $TMPDIR:\n  %s\n"+
 			"Fix: in one _test.go file of each, with no //go:build line, import %q or add the blank import _ %q.",
 			len(uncovered), strings.Join(uncovered, "\n  "), testkitImportPath, proctmpImportPath)
 	}
@@ -212,7 +211,7 @@ func TestProctmp_LinkedOnlyIntoTests(t *testing.T) {
 		}
 	}
 	if !testkitImportsIt {
-		t.Errorf("no untagged non-test file of package testkit imports %q; every test package that relies on testkit for it is uncovered (b.hwb)", proctmpImportPath)
+		t.Errorf("no untagged non-test file of package testkit imports %q; every test package that relies on testkit for it is uncovered", proctmpImportPath)
 	}
 	if len(progDeps) == 0 {
 		t.Fatalf("found no package main under %s; the program check would pass vacuously", root)
@@ -247,7 +246,7 @@ func TestProctmp_LinkedOnlyIntoTests(t *testing.T) {
 	}
 	if len(offenders) > 0 {
 		sort.Strings(offenders)
-		t.Errorf("proctmp is linked outside test code; it would point that program's TMPDIR at a dir the next recall test process reaps (b.hwb):\n  %s\n"+
+		t.Errorf("proctmp is linked outside test code; it would point that program's TMPDIR at a dir the next recall test process reaps:\n  %s\n"+
 			"Fix: import %q only from package testkit and _test.go files, and let no program (package main) link %q, directly or through another package of the module.",
 			strings.Join(offenders, "\n  "), proctmpImportPath, testkitImportPath)
 	}

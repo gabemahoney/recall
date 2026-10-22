@@ -592,8 +592,7 @@ therefore lands while the row is in progress:
 
 ### The flip
 
-`Flip` is one transaction over three real tables (decision D2 in the code
-comments):
+`Flip` is one transaction over three real tables:
 
 1. Read the active model. An absent or empty row is an error (a startup
    ordering bug).

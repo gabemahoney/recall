@@ -5,7 +5,7 @@ package namematch_test
 // recover around Rank (as the MCP tool handlers have) contains it, with
 // the original value, errors.Is reaching an error value, and the stack
 // of the goroutine that panicked. The panic is forced through the
-// test-only score-form hook (export_test.go) over the seeded SR-20
+// test-only score-form hook (export_test.go) over the seeded
 // poster plan, the one input large enough for several scoring
 // goroutines (multiWorkerPosters, matrix_test.go).
 //

@@ -13,7 +13,7 @@ import (
 )
 
 func TestTopicBM25NativeEquivalence(t *testing.T) {
-	s := openStoreB(t)
+	s := openSchemaStore(t)
 	for _, detail := range []string{"full", "column", "none"} {
 		t.Run(detail, func(t *testing.T) {
 			table := "bm25_oracle_" + detail
@@ -85,7 +85,7 @@ func TestTopicBM25NativeEquivalence(t *testing.T) {
 // large gaps need two- and three-byte position varints, whereas repeated and
 // overlapping phrases contribute multiple occurrences to a phrase frequency.
 func TestTopicBM25SingleColumnNativeEquivalence(t *testing.T) {
-	s := openStoreB(t)
+	s := openSchemaStore(t)
 	for _, detail := range []string{"full", "column", "none"} {
 		t.Run(detail, func(t *testing.T) {
 			table := "bm25_single_" + detail

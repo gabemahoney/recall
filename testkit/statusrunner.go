@@ -1,6 +1,6 @@
 package testkit
 
-// Cross-surface status runner (SR-10.2, E14 t3.o7w.kh.33.mn). Sibling
+// Cross-surface status runner. Sibling
 // of surfacerunner.go's query executors — same cross-surface fan-out,
 // same ServeHarness, but the operation is `recall status` /
 // recall_status MCP tool. Both responses are each decoded into the
@@ -10,7 +10,7 @@ package testkit
 //
 // # Extension rule (see surfacerunner.go's file header)
 //
-// The E10 charter pins that new surface executors land in a new file
+// The charter pins that new surface executors land in a new file
 // rather than a rewrite of surfacerunner.go. This file is that new
 // file for the status operation. The executors here reuse the
 // harness's env / bin path / base URL unchanged; they
@@ -20,7 +20,7 @@ package testkit
 //
 // # Field-identical, not byte-identical
 //
-// SR-10.2 pins that key ordering differences must not cause failures.
+// pins that key ordering differences must not cause failures.
 // availability.Status is a plain struct with primitive fields and a
 // pointers *UpgradeProgress and *SupervisorStatus; reflect.DeepEqual is
 // the natural field-identical comparator. When a mismatch is found, the
@@ -39,7 +39,7 @@ package testkit
 // down to one row's column, named by its reference, such as
 // conversations[ref=work:C0EXAMPLE01].snapshot.age_seconds; then the Topic
 // block, compared exactly, such as topics.values_used)
-// — the SR-10.2
+// The
 // acceptance rule "reports which surface diverged" answered concretely.
 //
 // # Now-relative values
@@ -214,7 +214,7 @@ func RunMCPStatusTextCaller(ctx context.Context, h *ServeHarness, c SurfaceCalle
 // returns the collected map. On a decode or transport failure the
 // error names the offending surface; on a field mismatch the error
 // names the surface AND the diverging field so the failure output
-// meets SR-10.2's "which surface, which field" acceptance criterion.
+// meets the "which surface, which field" acceptance criterion.
 //
 // The returned map's keys are StatusSurfaceCLI and StatusSurfaceMCP —
 // callers may inspect either surface's decoded result for a targeted
@@ -230,7 +230,7 @@ func StatusCaller(ctx context.Context, h *ServeHarness, c SurfaceCaller) (map[st
 		return nil, errors.New("testkit.Status: nil harness")
 	}
 	// Sequential fan-out. Concurrency would race the same resident
-	// process — SR-10.2 does not require it and a serial pass keeps
+	// process — the contract does not require it and a serial pass keeps
 	// the failure output easy to read.
 	cliStatus, err := RunCLIStatusCaller(ctx, h, c)
 	if err != nil {
@@ -526,7 +526,7 @@ func (w *statusDiffWalker) requestCounts(path string, a, b []availability.Connec
 // topics walks the Topic block, compared exactly (no age tolerance): the
 // block's form first (an owner shape against an admin shape, or a block
 // holding neither, is a difference at the block's own path), then each
-// figure of the shared form by its JSON path, in SR-12's order (for
+// figure of the shared form by its JSON path, in the order (for
 // example "topics.not_yet_searchable").
 func (w *statusDiffWalker) topics(path string, a, b *availability.TopicsStatus) {
 	form := func(t *availability.TopicsStatus) string {

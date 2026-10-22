@@ -1,7 +1,6 @@
 package slackconn_test
 
-// Scope: mention rendering and lookups at ingest end to end (SR-5.5,
-// SR-4.2; Epic 19 AC 3, second half), in-process through the testkit
+// Scope: mention rendering and lookups at ingest end to end, in-process through the testkit
 // Slack harness, core and the store, against the fake's mention
 // scenario:
 //
@@ -25,7 +24,7 @@ package slackconn_test
 // Not here: the render step's own table (mentions_render_test.go);
 // posters, attribution and membership (posters_test.go); core's
 // render-on-new-or-changed seam and the re-render on a raw-text change
-// (internal/core; the Slack edit path is a later rescan (SR-5.4)).
+// (internal/core; the Slack edit path is a later rescan).
 
 import (
 	"context"

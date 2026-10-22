@@ -1,7 +1,6 @@
 package supervise_test
 
-// Scope: recall's respawn loop and start command as processes (Epic 3
-// AC 1, SR-16.2, SR-18.5). Every test runs the tracked loop script
+// Scope: recall's respawn loop and start command as processes. Every test runs the tracked loop script
 // (deploy/recall-supervise-loop) or start command
 // (deploy/recall-supervise-start) through testkit's RespawnLoopKit, which
 // points them at the SupervisorHarness's test-owned HOME, XDG and control
@@ -992,7 +991,7 @@ func loopLogFiles(t *testing.T, k *testkit.RespawnLoopKit) map[string][]byte {
 }
 
 // loopRequireGenerations fails unless files are loop.log and rotated
-// generations .1 to .(LogFilesPerWriter-1) only, each generation at most
+// generations.1 to.(LogFilesPerWriter-1) only, each generation at most
 // the cap and the live file at most liveMax.
 func loopRequireGenerations(t *testing.T, files map[string][]byte, liveMax int) {
 	t.Helper()

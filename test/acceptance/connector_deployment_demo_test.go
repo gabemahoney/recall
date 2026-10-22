@@ -1,7 +1,7 @@
 package acceptance
 
-// The Epic 10 sprint-demo flow as one ordered acceptance test (Epic 10
-// AC 1 to AC 5): a scratch state directory becomes a connector
+// The deployment demo flow as one ordered acceptance test: a scratch state
+// directory becomes a connector
 // deployment, serve runs its instance, every read is refused, a
 // malformed source line shows in status and clears once fixed, and an
 // invalid or missing connectors.yaml never widens access. Its -v output
@@ -39,7 +39,7 @@ import (
 // demoQueryText is the demo's `recall query hello`.
 const demoQueryText = "hello"
 
-// TestConnectorDeploymentDemo runs the sprint-demo flow, steps 1 to 5.
+// TestConnectorDeploymentDemo runs the deployment demo flow, steps 1 to 5.
 func TestConnectorDeploymentDemo(t *testing.T) {
 	t.Parallel()
 	env := connectorServeEnv(t)

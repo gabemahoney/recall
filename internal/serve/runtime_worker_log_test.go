@@ -1,7 +1,7 @@
 package serve_test
 
 // Scope: serve.OpenRuntime hands its logSink to the chunk and summary
-// workers it starts (b.pg9), so their row failure lines reach the sink
+// workers it starts, so their row failure lines reach the sink
 // recall serve passes (its stderr) while the workers run. One malformed
 // row of each kind is enough to make each worker write a line. What the
 // workers log, and when, is pinned in internal/worker (retry_test.go).

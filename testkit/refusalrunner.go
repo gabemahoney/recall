@@ -1,6 +1,6 @@
 package testkit
 
-// Cross-surface refusal runner (SR-11.3, SR-18.2). Sibling of
+// Cross-surface refusal runner. Sibling of
 // surfacerunner.go (query pages) and statusrunner.go (status): the same
 // ServeHarness and env discipline, for operations that must be REFUSED.
 // RunCLI and RunMCP return pages only and treat a refusal as a plain
@@ -28,7 +28,7 @@ package testkit
 //     the diverging surface.
 //
 // The executors build every argv and MCP argument map here, so no test
-// file hand-builds them (SR-18.2). The binary comes from
+// file hand-builds them. The binary comes from
 // EnsureRecallBinary, and the child env is sanitisedServeEnv plus the
 // harness's recorded env, exactly as RunCLI's: no real backend is
 // dialled.

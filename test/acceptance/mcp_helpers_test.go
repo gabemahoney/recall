@@ -1,8 +1,7 @@
 package acceptance
 
-// Shared MCP-client-over-Streamable-HTTP helpers for the E10 Task 2
-// MCP acceptance suites (t3.o7w.w7.kw.an — recall_query behavior;
-// t3.o7w.w7.kw.y1 — recall_annotate behavior). Owned by tw-query.
+// Shared MCP-client-over-Streamable-HTTP helpers for the
+// MCP query and annotate acceptance suites.
 //
 // The helpers here layer on top of serve_lifecycle_test.go's binary
 // harness (requireRecallBin / startReadyServe / prepareStateDir /
@@ -37,7 +36,7 @@ package acceptance
 // `recall serve` process (the SDK handler is mounted at the root
 // path, so the MCP base URL is http://127.0.0.1:<mcp-port> with no
 // path suffix). Building an in-process SDK server would sidestep
-// exactly the code path the E10 Task 2 tickets pin.
+// exactly the public transport code path.
 
 import (
 	"bytes"
@@ -62,16 +61,16 @@ import (
 // test carries a bare tool-name literal (test-writing-guide: no
 // hardcoded surface strings). These are the surface contract, not corpus
 // literals. poster_surface_parity_test.go deliberately restates the
-// poster names in its own SR-8.1 table, to pin them independently.
+// poster names in its own table, to pin them independently.
 const (
 	toolQuery      = "recall_query"
 	toolStatus     = "recall_status"
 	toolAnnotate   = "recall_annotate"
 	toolPosterList = "recall_poster_list"
 	toolPosterGet  = "recall_poster_get"
-	// toolPosterLookup is the SR-8.6 name lookup.
+	// toolPosterLookup is the name lookup.
 	toolPosterLookup = "recall_poster_lookup"
-	// toolPosterConversations and toolConversationMembers are the SR-8.7
+	// toolPosterConversations and toolConversationMembers are the
 	// membership reads.
 	toolPosterConversations = "recall_poster_conversations"
 	toolConversationMembers = "recall_conversation_members"
@@ -124,9 +123,9 @@ func startMCPServe(t *testing.T, opts ...testkit.Options) *mcpTest {
 // through startReadyServe into the `recall serve` subprocess (os/exec last-wins, so
 // each entry overrides any same-key value in the sanitised serveEnv base). The
 // invocation-log suites use it to launch a LOGGING-ON server
-// (config.QueryLogEnvVar=config.QueryLogOn — the recorder rides the SR-7 query-
+// (config.QueryLogEnvVar=config.QueryLogOn — the recorder rides the query-
 // log gate, so the pre-dispatch middleware is only installed when logging is
-// on) and to set the SR-6.1 retention cap (config.InvocationLogCapEnvVar). Both
+// on) and to set the retention cap (config.InvocationLogCapEnvVar). Both
 // are stripped from the base env by serveEnv(), so the value the caller passes
 // is the only one the subprocess sees. Everything else — corpus load, readiness
 // wait, SDK dial, and t.Cleanup teardown — is identical to startMCPServe.
@@ -196,7 +195,7 @@ func dialMCPHTTP(t *testing.T, baseURL string) (*sdk.ClientSession, error) {
 	return testkit.DialMCPHTTP(ctx, baseURL)
 }
 
-// withDefaultMCPIntent returns args with the SR-5.2 fresh-query intent
+// withDefaultMCPIntent returns args with the fresh-query intent
 // filled in from testkit.DefaultMCPIntent when — and only when — the map
 // carries NEITHER an explicit intent NOR a cursor. The MCP recall_query
 // handler REQUIRES a non-empty intent on every fresh (cursorless) call
@@ -207,7 +206,7 @@ func dialMCPHTTP(t *testing.T, baseURL string) (*sdk.ClientSession, error) {
 // intent, so the round-trip and rejection tests that set intent
 // explicitly (including empty-string) keep full control. The default is
 // the exported constant, so no test file types an intent literal
-// (SR-10.1). Returns a fresh map so the caller's argument literal is not
+// Returns a fresh map so the caller's argument literal is not
 // mutated in place.
 func withDefaultMCPIntent(args map[string]any) map[string]any {
 	out := make(map[string]any, len(args)+1)
@@ -229,7 +228,7 @@ func withDefaultMCPIntent(args map[string]any) map[string]any {
 //
 // A fresh (cursorless) call that carries no explicit intent has
 // testkit.DefaultMCPIntent substituted via withDefaultMCPIntent, since
-// the handler requires intent on every fresh query (SR-5.2). Tests that
+// the handler requires intent on every fresh query. Tests that
 // need to drive the intent-required rejection path — a truly-absent,
 // empty, or whitespace-only intent on a fresh query — call
 // callRecallQueryRaw instead, which bypasses the substitution.
@@ -239,7 +238,7 @@ func callRecallQuery(t *testing.T, mt *mcpTest, args map[string]any) *sdk.CallTo
 }
 
 // callRecallQueryRaw is callRecallQuery WITHOUT the default-intent
-// substitution: it sends exactly the args map given. The SR-5.2
+// substitution: it sends exactly the args map given. The
 // intent-rejection cases (absent/empty/whitespace intent on a fresh
 // query) must reach the handler with no intent supplied on their behalf,
 // so they use this opt-out directly.
@@ -260,15 +259,14 @@ func callRecallQueryRaw(t *testing.T, mt *mcpTest, args map[string]any) *sdk.Cal
 
 // callToolRaw invokes a named tool on a session and returns the raw
 // result AND the transport-level error WITHOUT fatalling — the
-// SR-9.4 counterpart to mcp_stdio_test.go's fatal-on-error callTool.
+// counterpart to mcp_stdio_test.go's fatal-on-error callTool.
 // It takes any *sdk.ClientSession (not an *mcpTest) so the one helper
 // drives both the Streamable HTTP session and the stdio-bridge session,
-// which is what the SR-8.3 cross-transport unknown-tool case needs. By
+// which is what the cross-transport unknown-tool case needs. By
 // surfacing the error rather than fatalling, callers can errors.As it
 // into a *jsonrpc.Error and assert on the JSON-RPC code/message — the
 // path a raw CallTool for an arbitrary (unregistered) tool name takes.
-// First consumer is the epic t1.d9w.36 transparency test; epic
-// t1.d9w.72 reuses it for the row-assertion tests.
+// Used by the transparency and row-assertion tests.
 //
 // A call that gets the stdio bridge's own unavailable tool error
 // (bridgeUnavailableText) is made again on the same session until serve
@@ -338,7 +336,7 @@ func textOf(res *sdk.CallToolResult) string {
 	return out
 }
 
-// rawFramePOST (SR-9.4) sends caller-supplied JSON-RPC frame bytes to the MCP
+// rawFramePOST sends caller-supplied JSON-RPC frame bytes to the MCP
 // Streamable HTTP endpoint verbatim and returns the HTTP status code and the
 // full response body. The SDK client will not emit a malformed frame, so the
 // pre-dispatch rejection shapes (missing id, missing params, unknown method,
@@ -380,7 +378,7 @@ type jsonRPCError struct {
 	Data    json.RawMessage `json:"data"`
 }
 
-// extractJSONRPCError (SR-9.4) pulls the JSON-RPC error object out of a response
+// extractJSONRPCError pulls the JSON-RPC error object out of a response
 // body and reports whether one was present. It parses both framings the
 // Streamable HTTP transport may use: a bare JSON-RPC response object, and a
 // text/event-stream body whose data: lines each carry one JSON-RPC frame (the

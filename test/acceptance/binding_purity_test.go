@@ -1,19 +1,18 @@
 package acceptance
 
-// Binding-purity regression test (t3.o7w.w7.5k.z7). Drives the SR-7.1
+// Binding-purity regression test. Drives the
 // import-graph analyzer (testkit/audit) against the real thin-binding
 // packages and proves the analyzer's negative sensitivity via a
 // synthetic fixture whose sole production import is a forbidden path.
 //
-// Two-binding positive coverage & recorded SRD-4.1 deviation:
+// Two-binding positive coverage & recorded positive-gate scope:
 //
-//   SRD SR-4.1 literally says the positive gate must analyze exactly
+//   The original positive-gate rule says the positive gate must analyze exactly
 //   internal/mcp and cmd/recall. That is unimplementable as one Analyze
 //   call under DefaultBindingForbidden: cmd/recall is the composition
 //   root and LEGITIMATELY imports internal/embed/{tei,fake} in
 //   production code (cmd/recall/query.go) to wire the backends, which
-//   DefaultBindingForbidden forbids. This deviation was decided at
-//   hatching and PM-verified. The two-binding positive coverage is
+//   DefaultBindingForbidden forbids. The two-binding positive coverage is
 //   therefore split across two tests: TestBindingPurity_RealBindings
 //   analyzes internal/mcp under DefaultBindingForbidden (scenario (a));
 //   TestBindingPurity_CmdRecallCharter covers cmd/recall with a bespoke
@@ -25,7 +24,7 @@ package acceptance
 //
 //   (a) Positive gate — Analyze(internal/mcp, DefaultBindingForbidden)
 //       returns zero violations. A regression here signals a real
-//       SR-7.1 breach: a binding acquired a forbidden below-core import.
+//        breach: a binding acquired a forbidden below-core import.
 //
 //   (b) Negative sensitivity — a fixture package written under
 //       t.TempDir(), whose only production import is
@@ -38,10 +37,10 @@ package acceptance
 //
 //   (c) cmd/recall purity — Analyze(cmd/recall, cmdRecallForbidden)
 //       returns zero violations. The composition root may wire the
-//       embed backends but must reach the store and the SR-8.6 name
+//       embed backends but must reach the store and the name
 //       matcher (internal/namematch) only through core.
 //
-//   (d) Name-matcher sensitivity (SR-17 / SR-18.5) — a fixture
+//   (d) Name-matcher sensitivity — a fixture
 //       importing internal/namematch is reported under BOTH rule sets
 //       the positive gates use: DefaultBindingForbidden (internal/mcp)
 //       and cmdRecallForbidden (cmd/recall). The cmd/recall row's
@@ -73,7 +72,7 @@ var cmdRecallForbidden = []audit.Rule{
 	},
 	{
 		Path:   nameMatcherPath,
-		Reason: "cmd/recall charter (SR-8.6): bindings reach the name matcher only through core.",
+		Reason: "cmd/recall charter: bindings reach the name matcher only through core.",
 	},
 }
 
@@ -92,7 +91,7 @@ func TestBindingPurity_RealBindings(t *testing.T) {
 		t.Fatalf("audit.Analyze on real bindings: %v", err)
 	}
 	if len(violations) > 0 {
-		t.Fatalf("SR-7.1 binding purity breached — %d violation(s):\n%s",
+		t.Fatalf("binding purity breached — %d violation(s):\n%s",
 			len(violations), audit.FormatViolations(violations))
 	}
 }
@@ -214,7 +213,7 @@ import _ "github.com/gabemahoney/recall/internal/store"
 		t.Errorf("violation.Package = %q, want fixture dir %q", v.Package, dir)
 	}
 	if v.Reason == "" {
-		t.Errorf("violation.Reason is empty; DefaultBindingForbidden should carry an SR-7.1 rationale")
+		t.Errorf("violation.Reason is empty; DefaultBindingForbidden should carry a rationale")
 	}
 }
 

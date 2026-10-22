@@ -2,7 +2,7 @@ package propagate_test
 
 // Same-transaction FTS / canonical / embedding / annotation atomicity
 // fault-injection tests for the edit and delete propagation paths
-// (E11 t3.o7w.4m.qq.3x, SR-1.5).
+//
 //
 // # Contract under test
 //
@@ -38,7 +38,7 @@ package propagate_test
 //     shape as the edit fault.
 //
 // Both faults sit AFTER the canonical write / dissolution work in
-// their respective flows. The ticket's wording "after the canonical
+// their respective flows. The requirement "after the canonical
 // write but before the FTS update completes" is a directional pin —
 // what matters mechanically is that failure ANYWHERE mid-tx rolls
 // everything back, and the single Commit envelope guarantees that
@@ -101,7 +101,7 @@ func canonicalText(t *testing.T, s *store.Store, itemID int64) (string, bool) {
 }
 
 // assertFTSCanonicalConsistent checks that the FTS shadow row for the
-// item's rowid equals its canonical text — the SR-1.5 "FTS content
+// item's rowid equals its canonical text — the "FTS content
 // exactly matches canonical rows" invariant.
 func assertFTSCanonicalConsistent(t *testing.T, s *store.Store, itemID int64, ctx string) {
 	t.Helper()
@@ -149,7 +149,7 @@ func TestPropagateEdit_AtomicityUnderFault(t *testing.T) {
 	// Attach an annotation so the "annotations survive rollback" check
 	// has visible rows to preserve.
 	if _, err := h.Store.AttachAnnotations(ctx, itemID,
-		[]string{"e11-edit-atomicity-tag"}, nil); err != nil {
+		[]string{"propagation-edit-atomicity-tag"}, nil); err != nil {
 		t.Fatalf("AttachAnnotations: %v", err)
 	}
 	preAnn := snapshotAnnotations(t, h.Store, itemID)
@@ -157,7 +157,7 @@ func TestPropagateEdit_AtomicityUnderFault(t *testing.T) {
 	// Baseline mutual consistency between FTS and canonical.
 	assertFTSCanonicalConsistent(t, h.Store, itemID, "pre-op")
 
-	newText := "e11 atomicity edit replacement AtomicitySentinelEdit77"
+	newText := "propagation atomicity edit replacement AtomicitySentinelEdit77"
 
 	// -------- Faulty run ------------------------------------------------
 
@@ -292,7 +292,7 @@ func TestPropagateDelete_AtomicityUnderFault(t *testing.T) {
 		t.Fatalf("precondition: expected ≥1 containing chunk")
 	}
 	if _, err := h.Store.AttachAnnotations(ctx, itemID,
-		[]string{"e11-delete-atomicity-tag"}, nil); err != nil {
+		[]string{"propagation-delete-atomicity-tag"}, nil); err != nil {
 		t.Fatalf("AttachAnnotations: %v", err)
 	}
 	preAnnCount := annotationCountForItem(t, h.Store, itemID)

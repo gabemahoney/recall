@@ -3,7 +3,7 @@
 package testkit
 
 // Tests: the production-port exemption of the release and integration
-// tiers (b.gbr, b.mzt, b.u7o). The release harness serves the real
+// tiers. The release harness serves the real
 // sidecars, and an integration test targets a live one, by default on the
 // production ports, so a build with either tag (sidecar_tier_release.go,
 // sidecar_tier_integration.go) lets a production port through: in a

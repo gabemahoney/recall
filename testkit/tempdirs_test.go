@@ -1,7 +1,7 @@
 package testkit
 
-// Unit tests for the b.r1z leak fix (StableBuildDir / EnsureProcessArtifact /
-// WriteFileAtomic) and the b.514 lock-coupling fix (EnsureProcessArtifact
+// Unit tests for the leak fix (StableBuildDir / EnsureProcessArtifact /
+// WriteFileAtomic) and the lock-coupling fix (EnsureProcessArtifact
 // never waits on, and never evicts, another holder's instance).
 //
 // The load-bearing regression property is "a build helper adds NOTHING new
@@ -24,7 +24,7 @@ package testkit
 // HERMETICITY. Both StableBuildDir tests pin the cache base to a fresh
 // t.TempDir() by overriding the package var stableCacheBase for the duration
 // of the test (restored via t.Cleanup). The base is resolved EAGERLY at
-// package init (b.r1z reopened), so setting XDG_CACHE_HOME inside a test no
+// package init, so setting XDG_CACHE_HOME inside a test no
 // longer moves the stable root — the seam is the var, not the env. Overriding
 // stableCacheBase leaves zero residue in the real cache and removes the
 // fallback hazard where StableBuildDir under os.TempDir() could self-trip its
@@ -57,7 +57,7 @@ import (
 
 // recallTempNames returns the SET of names directly under os.TempDir() that
 // begin with "recall-". READ-ONLY: lists the dir only, never mutates it.
-// os.TempDir() is this process's private proctmp instance (b.hwb), or, if
+// os.TempDir() is this process's private proctmp instance, or, if
 // proctmp could not claim one, the temp dir the process started with, which
 // other processes share. A set (not a count) so callers can diff
 // before/after and flag only NEW names: in the shared fallback, a strict
@@ -78,7 +78,7 @@ func recallTempNames(t *testing.T) map[string]struct{} {
 	return out
 }
 
-// TestStableBuildDir_NoNewTempDir is the b.r1z fails-before/passes-after
+// TestStableBuildDir_NoNewTempDir is the fails-before/passes-after
 // guard: exercising the stable build mechanism must not add any recall-*
 // entry to os.TempDir(). It compares name SETS, not counts, and fails only
 // on a NEW name created during the test — should os.TempDir() be the shared
@@ -90,7 +90,7 @@ func TestStableBuildDir_NoNewTempDir(t *testing.T) {
 	// lands under this fresh dir, never the real ~/.cache — and, since the dir
 	// never resolves to os.TempDir(), it can never appear in the name-set diff
 	// below and self-trip the assertion. The base is a package var frozen at
-	// init (b.r1z reopened), so this is the seam a test must use; setting
+	// init, so this is the seam a test must use; setting
 	// XDG_CACHE_HOME here would be a no-op.
 	//
 	// This test MUST remain serial (no t.Parallel()): the stableCacheBase
@@ -145,7 +145,7 @@ func TestStableBuildDir_NoNewTempDir(t *testing.T) {
 }
 
 // processArtifactWait bounds one EnsureProcessArtifact call in these tests.
-// The call itself is a few file operations; the pre-b.514 shared-copy design
+// The call itself is a few file operations; the earlier shared-copy design
 // waited out another holder's whole life, which in these tests is forever
 // (the holder is this test process).
 const processArtifactWait = 10 * time.Second
@@ -173,7 +173,7 @@ func ensureWithin(t *testing.T, dir, content string) string {
 		}
 		return r.inst
 	case <-time.After(processArtifactWait):
-		t.Fatalf("EnsureProcessArtifact(%q) has not returned after %s: it is waiting on another holder of the artifact (b.514)", dir, processArtifactWait)
+		t.Fatalf("EnsureProcessArtifact(%q) has not returned after %s: it is waiting on another holder of the artifact", dir, processArtifactWait)
 		return ""
 	}
 }
@@ -223,7 +223,7 @@ func requireHeld(t *testing.T, inst string) {
 	}
 }
 
-// TestEnsureProcessArtifact_SecondHolderNeitherWaitsNorEvicts is the b.514
+// TestEnsureProcessArtifact_SecondHolderNeitherWaitsNorEvicts is the
 // fails-before/passes-after test. The old EnsureStableArtifact kept one
 // shared copy per stable dir: the first caller kept LOCK_SH on it for the
 // rest of its life, so a second caller's LOCK_EX waited until the first
@@ -337,7 +337,7 @@ func TestEnsureProcessArtifact_FailedBuildLeavesNothing(t *testing.T) {
 func TestStableBuildDir_ReusesSameDir(t *testing.T) {
 	// Hermetic: override the eagerly-resolved cache base so the expected path
 	// is recomputed from it and no residue lands in the real ~/.cache. The
-	// base is a package var frozen at init (b.r1z reopened); overriding it is
+	// base is a package var frozen at init; overriding it is
 	// the seam a test must use to relocate the stable root.
 	//
 	// This test MUST remain serial (no t.Parallel()): the stableCacheBase
@@ -372,7 +372,7 @@ func TestStableBuildDir_ReusesSameDir(t *testing.T) {
 	}
 }
 
-// TestStableBuildDir_ImmuneToPostInitEnvSwap is the b.r1z-REOPENED
+// TestStableBuildDir_ImmuneToPostInitEnvSwap is the lazy-resolution
 // fails-before/passes-after guard. It pins the exact mechanism that broke
 // cmd/recall's 56 tests: StableBuildDir must resolve its base ONCE, at
 // package init, so a test that mutates $HOME / $XDG_CACHE_HOME AFTER init
@@ -435,13 +435,13 @@ func TestStableBuildDir_ImmuneToPostInitEnvSwap(t *testing.T) {
 		t.Fatalf("StableBuildDir #2 (post env swap): %v", err)
 	}
 	if second != first {
-		t.Fatalf("StableBuildDir path moved after $HOME/$XDG_CACHE_HOME swap: #1=%q #2=%q (base was NOT frozen at init — the b.r1z-reopened lazy-resolution regression)", first, second)
+		t.Fatalf("StableBuildDir path moved after $HOME/$XDG_CACHE_HOME swap: #1=%q #2=%q (base was NOT frozen at init — the lazy-resolution regression)", first, second)
 	}
 	// And, critically, the path must still EXIST — the reopened failure was a
 	// vanished file, not merely a moved string. A frozen base under the real
 	// user cache dir survives the temp-HOME deletion that killed the old code.
 	if _, err := os.Stat(second); err != nil {
-		t.Fatalf("stable dir vanished after env swap: %v (a per-test temp HOME was baked into the path — b.r1z-reopened regression)", err)
+		t.Fatalf("stable dir vanished after env swap: %v (a per-test temp HOME was baked into the path — the lazy-resolution regression)", err)
 	}
 }
 
@@ -452,7 +452,7 @@ func TestStableBuildDir_ImmuneToPostInitEnvSwap(t *testing.T) {
 // nor $HOME is usable — resolveCacheBase must fall back to proctmp.Base(), the
 // temp dir the process started with, rather than return an empty base that
 // would place the stable root at the filesystem root. Not os.TempDir(): that
-// is now the process's proctmp instance (b.hwb), which the next recall test
+// is now the process's proctmp instance, which the next recall test
 // process reaps once this one exits, and the stable dir must outlive the
 // process.
 func TestResolveCacheBase_FallsBackToTempDir(t *testing.T) {

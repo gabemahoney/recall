@@ -1,9 +1,9 @@
 package main
 
-// CLI-surface pagination validation tests (t3.o7w.4z.p1.np). Drives
+// CLI-surface pagination validation tests. Drives
 // `recall query` in-process via Execute, asserting:
 //
-//   - SR-5.4 --cursor exclusivity: every fresh-query parameter that
+//   - --cursor exclusivity: every fresh-query parameter that
 //     exists today (positional text, --mode, --source, --scope,
 //     --after, --before, --author, --filter, --k, --max-total)
 //     combined with --cursor must yield a non-zero exit whose stderr
@@ -74,7 +74,7 @@ func mintCursorP(t *testing.T, stateDir string) string {
 	return *page.Cursor
 }
 
-// TestQueryPagination_CursorExclusivity_P pins SR-5.4 --cursor
+// TestQueryPagination_CursorExclusivity_P pins --cursor
 // exclusivity for every fresh-query parameter that exists TODAY. Every
 // case must exit non-zero AND stderr must name the offending
 // parameter. The positive-cursor value is minted at test time so a
@@ -166,7 +166,7 @@ func TestQueryPagination_CursorExclusivity_P(t *testing.T) {
 // state-dir path is passed so a "reached the store" bug would surface
 // as a state-dir error rather than a max-total error — the assertion
 // on --max-total in stderr wouldn't fire. The value one past
-// math.MaxInt64 (b.im2) cannot be represented, so flag parsing rejects
+// math.MaxInt64 cannot be represented, so flag parsing rejects
 // it as out of range rather than clamping it.
 func TestQueryPagination_MaxTotalRejected_P(t *testing.T) {
 	isolate(t)
@@ -290,7 +290,7 @@ func TestQueryPagination_KAbsentDefaultsToDefaultK_P(t *testing.T) {
 	}
 }
 
-// TestQueryPagination_GoldenPathTwoPageWalk_P is the SR-5.4 end-to-end
+// TestQueryPagination_GoldenPathTwoPageWalk_P is the end-to-end
 // pin at the CLI surface. Same corpus/query as the testkit
 // pagination entry (scope=target scope, k=4, 7 items), driven
 // through the CLI JSON path:
@@ -405,7 +405,7 @@ func TestQueryPagination_GoldenPathTwoPageWalk_P(t *testing.T) {
 		}
 	}
 	if len(overlaps) > 0 {
-		t.Fatalf("pages overlap on item IDs %v; SR-5.4 forbids double-delivery", overlaps)
+		t.Fatalf("pages overlap on item IDs %v; the contract forbids double-delivery", overlaps)
 	}
 
 	// Expected union = every target-scope item. Resolved through
@@ -436,7 +436,7 @@ func TestQueryPagination_GoldenPathTwoPageWalk_P(t *testing.T) {
 	}
 }
 
-// TestQueryPagination_ContinuationEchoesPage1RequestID_P pins SR-2.2 at
+// TestQueryPagination_ContinuationEchoesPage1RequestID_P pins at
 // the CLI JSON tier: a continuation via the CURRENT cursor echoes the
 // exact request_id minted on page 1 (the chain id rides the cursor
 // verbatim). Both ids route through the centralized queryPageRequestID
@@ -494,7 +494,7 @@ func TestQueryPagination_ContinuationEchoesPage1RequestID_P(t *testing.T) {
 	}
 }
 
-// TestQueryPagination_PreFeatureCursorOmitsRequestID_P pins the SR-2.2
+// TestQueryPagination_PreFeatureCursorOmitsRequestID_P pins the
 // backward-compat contract at the CLI tier: continuing a PRE-FEATURE-shaped
 // cursor (a chain minted before request_id existed) yields a page whose
 // --json OMITS the request_id key entirely and whose human table prints NO

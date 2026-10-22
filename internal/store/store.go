@@ -1,8 +1,8 @@
-// Package store owns the SQLite database that backs the recall service
-// (SR-1.1). Everything persistent — canonical items, chunks, annotations,
+// Package store owns the SQLite database that backs the recall service.
+// Everything persistent — canonical items, chunks, annotations,
 // pending work — lives in one file inside the state directory. Callers in
 // internal/core reach persistence through the typed API in this package;
-// per SR-7.1 nothing under cmd/ may import it directly.
+// nothing under cmd/ may import it directly.
 //
 // # Driver choice
 //
@@ -52,7 +52,7 @@ import (
 )
 
 // BusyTimeout is the SQLite `busy_timeout` applied to every connection.
-// SR-1.1 requires that writers wait on the write lock rather than fail
+// Writers must wait on the write lock rather than fail
 // immediately when another writer holds it. Five seconds is generous for
 // interactive CLI use while still surfacing genuine deadlock quickly.
 const BusyTimeout = 5 * time.Second
@@ -69,7 +69,7 @@ type Store struct {
 	dbPath string
 
 	// clock is the optional injectable time source for write paths that
-	// stamp rows (annotations attached-at today; SR-9's broader
+	// stamp rows (annotations attached-at today; the broader
 	// clock-of-record contract can extend here without churn). Nil means
 	// use time.Now UTC. See SetClock and Store.now.
 	clock Clock
@@ -146,9 +146,9 @@ func (s *Store) Close() error {
 
 // Open opens (creating if necessary) the recall database inside the given
 // resolved state directory. The DB path is derived through
-// config.DBPath — the single canonical path resolver (Task 1 contract).
+// config.DBPath — the single canonical path resolver (shared by all store opens).
 //
-// The connection is configured for the SR-1.1 concurrency model: WAL
+// The connection is configured for the concurrency model: WAL
 // journal so readers never block on writers, foreign keys on, and a
 // process-wide busy timeout so competing writers queue instead of erroring
 // (an open that loses a lock race to another process opening the same

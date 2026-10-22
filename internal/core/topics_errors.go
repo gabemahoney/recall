@@ -1,13 +1,12 @@
 package core
 
-// The Topic error catalogue and its tiers (SR-7.1 to SR-7.4, SR-1.2,
-// SR-1.4). Design: docs/architecture/topics.md §3.
+// The Topic error catalogue and its tiers. Design: docs/architecture/topics.md §3.
 //
 // # One error per call, the earliest tier
 //
 // A refused Topic call reports exactly one error: the one of the earliest
 // tier that applies. Within a tier, parameters are checked in their
-// documented order (SR-5.1) and items by position, lowest first. The nine
+// documented order and items by position, lowest first. The nine
 // tiers, in order:
 //
 //  1. parse and decode: CLI parsing (cobra and pflag, positional counts,
@@ -16,23 +15,23 @@ package core
 //     catalogue. On a one-shot CLI call three more errors follow tier 1
 //     and come before tier 2, in this order: an invalid topics.yaml, an
 //     invalid RECALL_QUERY_LOG, an unreadable --values-file or
-//     --aliases-file (SR-7.1). Their texts belong to the binding too;
+//     --aliases-file. Their texts belong to the binding too;
 //  2. database unavailable (TopicTextDatabaseUnavailable);
-//  3. caller identity: the one caller-identity refusal (SR-1.2,
+//  3. caller identity: the one caller-identity refusal (
 //     RefusalAcceptedCallerIdentityRequired);
 //  4. admin targeting: admin-only use by a non-admin
 //     (TopicTextAdminCallerRequired) and an admin call that names no
-//     owner (TopicTextOwnerRequired) (SR-1.4); a non-admin presenting an
-//     admin-issued cursor joins with cursors (SR-9.4);
+//     owner (TopicTextOwnerRequired); a non-admin presenting an
+//     admin-issued cursor joins with cursors;
 //  5. argument validation, each operation's parameters in its documented
-//     order: cursor exclusivity first where a cursor is taken (SR-9.4),
+//     order: cursor exclusivity first where a cursor is taken,
 //     and the well-formed owner check (TopicTextOwnerMalformed) at
 //     `owner`'s position (for usage, the only rule);
 //  6. embedding backend unavailable (semantic and hybrid search only);
 //  7. the per-call limit, then the key and value (or alias) size caps by
-//     position, then the embedding bound (SR-4.4, SR-4.5);
-//  8. the key conflict and the last-key refusal (SR-5.6, SR-5.7);
-//  9. the caps: Topic, then value, then storage (SR-4.3).
+//     position, then the embedding bound;
+//  8. the key conflict and the last-key refusal;
+//  9. the caps: Topic, then value, then storage.
 //
 // # Rendering
 //
@@ -42,7 +41,7 @@ package core
 // result; the CLI prints `recall: <text>` on stderr, exits 1 and writes
 // nothing to stdout. A TopicError carries no rejection class, so neither
 // the CLI funnel nor the MCP recorder writes an invocation_log row for it
-// (default-deny, rejectionclass.go, SR-13.3).
+// (default-deny, rejectionclass.go).
 //
 // Parameter names in texts are MCP property names (`owner`, `values`,
 // `max_total`), never CLI flag spellings; positions are written
@@ -56,7 +55,7 @@ package core
 // texts here are constants. A refusal of the owner `work:U0EXAMPLE01`
 // reads the same as a refusal of any other value. The only formatted
 // parts are numbers recall writes itself: positions and figures such as a
-// `k` value (SR-7.3).
+// `k` value.
 //
 // # Operation texts
 //
@@ -77,7 +76,7 @@ import (
 	"github.com/gabemahoney/recall/internal/topickey"
 )
 
-// TopicTier is a Topic error's tier, 1 to 9 (SR-7.2). A lower tier is
+// TopicTier is a Topic error's tier, 1 to 9. A lower tier is
 // reported first.
 type TopicTier int
 
@@ -116,7 +115,7 @@ const (
 )
 
 // Shared Topic error texts of tiers 2 to 5.
-// Later operation Epics append theirs (see the file comment).
+// Additional operations append theirs (see the file comment).
 const (
 	// TopicTextDatabaseUnavailable (tier 2): the database cannot be
 	// opened or read, or a database operation of the call failed. Exactly
@@ -211,7 +210,7 @@ func TopicErrorTier(err error) (TopicTier, bool) {
 	return te.tier, true
 }
 
-// Add's texts (SR-3.1, SR-3.4, SR-4.3 to SR-4.5, SR-5.1). Numbers in a
+// Add's texts. Numbers in a
 // text are figures recall writes itself: the call's own counts and sizes,
 // the configured limits, B and the per-call limit. Positions are 0-based.
 // A text never holds a submitted byte.
@@ -231,7 +230,7 @@ const (
 	TopicTextValuesNoneGiven = "values: none given"
 )
 
-// TopicValueRule is a value rule a tier-5 value error names (SR-3.4), in
+// TopicValueRule is a value rule a tier-5 value error names, in
 // check order: empty, then not valid UTF-8, then contains U+0000.
 type TopicValueRule int
 
@@ -355,7 +354,7 @@ func TopicValueBoundError(i, size int64) *TopicError {
 		" bytes with the Topic's keys exceeds the "+strconv.Itoa(TopicEmbeddingBound)+"-byte embedding bound")
 }
 
-// The tier-9 caps (SR-4.3), each reporting current usage and the limit,
+// The tier-9 caps, each reporting current usage and the limit,
 // in check order.
 
 // TopicCapTopicsError returns `Topic cap reached: <n> of <limit> Topics;
@@ -377,7 +376,7 @@ func TopicCapStorageError(n, limit int64) *TopicError {
 		strconv.FormatInt(limit, 10)+" bytes")
 }
 
-// The paging texts of get, list and owners (SR-7.3, SR-9.1, SR-9.4, SR-1.4),
+// The paging texts of get, list and owners,
 // all tier 5. Numbers are the call's own k and max_total. A text never holds
 // a cursor, an owner, a key or any submitted text.
 const (
@@ -424,8 +423,8 @@ func TopicCursorExclusiveError(names []string) *TopicError {
 	return newTopicError(TopicTierValidation, topicTextCursorExclusivePrefix+strings.Join(names, ", "))
 }
 
-// The documented parameter orders of get, list and owners (SR-5.1) and
-// their fresh-query parameters (SR-9.1): the orders include `cursor`; the
+// The documented parameter orders of get, list and owners and
+// their fresh-query parameters: the orders include `cursor`; the
 // fresh lists are what a cursor refuses. Each call returns a new slice.
 
 // TopicGetParams is get's parameters in documented order.
@@ -442,9 +441,9 @@ func TopicListParams() []string { return []string{"k", "max_total", "cursor", "o
 // TopicListFreshParams is list's and owners' fresh-query parameters.
 func TopicListFreshParams() []string { return []string{"k", "max_total", "owner", "intent"} }
 
-// Search's texts (SR-5.1, SR-4.4, SR-6.1, SR-11.1). The submitted `text`
+// Search's texts. The submitted `text`
 // is never echoed; the one submitted token a text quotes is a refused mode,
-// Go-quoted as message search quotes its mode (SR-6.1). Search also reuses
+// Go-quoted as message search quotes its mode. Search also reuses
 // the paging texts above.
 const (
 	// TopicTextTextRequired (tier 5): `text` is missing, empty or only
@@ -473,8 +472,8 @@ const (
 var ErrTopicEmbedderUnavailable = newTopicError(TopicTierEmbedder, TopicTextEmbedderUnavailable)
 
 // ErrTopicQueryTooLong means the single query input was refused whole.
-// Its zero tier marks the SR-6.6 tier-less refusal, reached only after all
-// checks; it does not add a tenth tier to the SR-7.2 catalogue.
+// Its zero tier marks the tier-less refusal, reached only after all
+// checks; it does not add a tenth tier to the catalogue.
 var ErrTopicQueryTooLong = newTopicError(0, TopicTextQueryTooLong)
 
 // ErrTopicTextRequired is the tier-5 missing-text error.
@@ -506,8 +505,8 @@ func TopicSearchFreshParams() []string {
 	return []string{"text", "key", "mode", "k", "max_total", "owner", "intent"}
 }
 
-// Alias add's and alias remove's texts (SR-3.1, SR-4.3 to SR-4.5, SR-5.1,
-// SR-5.6, SR-5.7, SR-7.2). Numbers are figures recall writes itself: the
+// Alias add's and alias remove's texts. Numbers are figures recall writes itself:
+// the
 // call's own counts and sizes, the configured limits, B and the per-call
 // limit. Positions are 0-based. A text never holds a submitted byte. The
 // per-call-limit text is values' with the label `aliases`; the storage-cap
@@ -579,10 +578,10 @@ func TopicAliasConflictError(i int64) *TopicError {
 }
 
 // TopicAliasParams is alias add's and alias remove's parameters in documented
-// order (SR-5.1). Each call returns a new slice.
+// order. Each call returns a new slice.
 func TopicAliasParams() []string { return []string{"key", "aliases", "owner", "intent"} }
 
-// Merge's parameter and bound texts (SR-5.1, SR-4.4). No submitted text
+// Merge's parameter and bound texts. No submitted text
 // enters the catalogue; the only formatted field is the computed byte size.
 const (
 	TopicTextIntoKeyRequired = topickey.ParamIntoKey + ": required"

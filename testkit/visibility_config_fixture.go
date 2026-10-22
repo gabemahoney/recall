@@ -1,6 +1,6 @@
 package testkit
 
-// The visibility.yaml fixture family (SR-18.2, SR-18.3): builders that
+// The visibility.yaml fixture family: builders that
 // render the file from constants, so no test file holds inline YAML. A
 // VisibilityFixture is written into a state directory with Write (or
 // WriteTo, which also replaces or removes the file between serve
@@ -24,9 +24,9 @@ package testkit
 // membership_max_age, with each side explicit or left at its default
 // (AllConfigPairInvalidFixtures).
 //
-// The planted distinctive values are registered in the SR-10.1
+// The planted distinctive values are registered in the
 // deny-set (AllVisibilityFixtureLiterals, see lint_test.go). Every ID is
-// a host-neutral placeholder (REQ-0).
+// a host-neutral placeholder.
 
 import (
 	"errors"
@@ -313,7 +313,7 @@ const (
 )
 
 // AllVisibilityFixtureLiterals enumerates the distinctive planted
-// literals for the SR-10.1 deny-set: the stem every planted string
+// literals for the deny-set: the stem every planted string
 // carries and the planted durations. Generic values (the JSONL IDs,
 // default durations) are not listed.
 var AllVisibilityFixtureLiterals = []string{

@@ -1,6 +1,6 @@
 package core
 
-// Core-owned ingest dispatch (SR-2.1). Ingesters push events into a
+// Core-owned ingest dispatch. Ingesters push events into a
 // Sink; this file implements that sink and performs ALL store effects
 // so no ingester ever writes to the store directly. The structural
 // audit is in internal/ingest: that package does not import
@@ -12,7 +12,8 @@ package core
 //     (chunk, embed). The item is queryable and its background work is
 //     enqueued atomically.
 //   - edit → enqueue an edit-propagate row ONLY. No in-place mutation
-//     of the canonical row, no re-chunk, no re-embed. E11 owns that.
+//     of the canonical row, no re-chunk, no re-embed. The propagation worker owns
+//     that.
 //   - delete → enqueue a delete-propagate row ONLY. Same reasoning.
 //
 // # Unknown external ID on edit/delete
@@ -21,12 +22,13 @@ package core
 // with an "unresolved":true marker in the payload, and log via the
 // returned error only when the store itself fails. Rationale:
 //
-//   - Enqueue-only is the whole point of E1 — refusing to record the
+//   - Enqueue-only preserves upstream events — refusing to record the
 //     event would drop upstream signal on the floor.
 //   - Returning a typed error would force every ingester to invent a
-//     buffering / retry policy, which is exactly the coupling SR-2.1's
+//     buffering / retry policy, which is exactly the coupling this
 //     seam is meant to prevent.
-//   - A payload marker gives E11 a cheap signal to decide policy (skip,
+//   - A payload marker gives the propagation worker a cheap signal to decide policy
+//     (skip,
 //     retry-once, resurrect-and-apply) without needing to re-derive
 //     the "was this ever a known item?" question.
 //
@@ -56,8 +58,8 @@ import (
 // Construct with NewIngestSink; the zero value is not usable.
 type IngestSink struct {
 	s *store.Store
-	// ingest is the SR-8 ingest-refusal gate consulted at the top of
-	// every Emit call and every connector message (E15 D4). Nil is
+	// ingest is the ingest-refusal gate consulted at the top of
+	// every Emit call and every connector message. Nil is
 	// legal — tests and in-process loaders that build a sink directly
 	// skip the gate. Serve's wiring (serve.Runtime.SetSinkAvailability)
 	// sets it once availability is assembled, before the connector
@@ -66,13 +68,13 @@ type IngestSink struct {
 }
 
 // IngestSinkOption tunes NewIngestSink. Variadic-option shape so
-// pre-E15 in-process callers (unit tests, worker tests that construct
+// existing in-process callers (unit tests, worker tests that construct
 // a sink over a fresh store) keep the one-argument constructor while
 // surface wiring threads WithSinkIngestAvailability to inherit the
-// SR-8 refusal gate.
+// refusal gate.
 type IngestSinkOption func(*IngestSink)
 
-// WithSinkIngestAvailability installs the SR-8 ingest-refusal gate on
+// WithSinkIngestAvailability installs the ingest-refusal gate on
 // an IngestSink. When set, every Emit call consults the checker BEFORE
 // touching the store; on refusal Emit returns *IngestRefusalError with
 // the verbatim reason string. Unset preserves the pre-gate behaviour.
@@ -90,7 +92,7 @@ func NewIngestSink(s *store.Store, opts ...IngestSinkOption) *IngestSink {
 	return sink
 }
 
-// SetIngestAvailability binds the SR-8 ingest-refusal gate on a sink
+// SetIngestAvailability binds the ingest-refusal gate on a sink
 // after construction (serve.Runtime.SetSinkAvailability). Safe to call
 // from serve wiring before any Emit fires; not safe under concurrent
 // Emit.
@@ -109,7 +111,7 @@ func (c *IngestSink) Emit(ctx context.Context, ev ingest.Event) error {
 	if c == nil || c.s == nil {
 		return errors.New("core.IngestSink: nil store")
 	}
-	// SR-8 ingest-refusal gate (E15 D4). The SAME reason string every
+	// ingest-refusal gate. The SAME reason string every
 	// other ingest entry point surfaces — "upgrade in progress" in
 	// particular — refuses the event before any store touch. On
 	// refusal the caller sees *IngestRefusalError.
@@ -153,9 +155,9 @@ func (c *IngestSink) handleNewItem(ctx context.Context, n ingest.NewItem) error 
 	// The pending-work payloads carry only (source, external_id) — not
 	// the freshly-assigned item ID — because InsertItem builds the
 	// pending rows before LastInsertId is available inside the same
-	// transaction. Downstream workers (chunker, embedder, E11) resolve
+	// transaction. Downstream workers (chunker, embedder, propagation) resolve
 	// the item ID from (source, external_id) at drain time. The pair
-	// is the authoritative identifier per SR-1.2.
+	// is the authoritative identifier.
 	payload := newItemPendingPayload(n)
 	if _, err := c.s.InsertItem(ctx, it,
 		store.PendingWork{Kind: coretype.PendingChunk, PayloadJSON: payload, EnqueuedAt: n.Timestamp},
@@ -221,7 +223,7 @@ func (c *IngestSink) resolveItemID(ctx context.Context, source, externalID strin
 	return 0, false, err
 }
 
-// Payload shapes below are the ONLY contract between E1 and the E11
+// Payload shapes below are the ONLY contract between ingest and the
 // propagation worker. Adding fields is safe; removing them is not.
 
 type newItemPayload struct {

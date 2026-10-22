@@ -1,7 +1,6 @@
 package acceptance
 
-// The embedder gate in a served `recall serve` (SR-10.5, SR-15.1,
-// SR-17.4; Epic 14's sprint demo).
+// The embedder gate in a served `recall serve` (served workload).
 //
 // Each test runs serve with the RECALL_EMBED_GATE_LOG seam
 // (embedgate.EnvLog) set, through ServeOptions.Env, to a test-owned

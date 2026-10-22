@@ -1,7 +1,7 @@
 package supervise
 
-// Durable supervisor state: the heartbeat and per-child state (SR-16.2,
-// SR-16.4). This file is the single on-disk contract: status, the
+// Durable supervisor state: the heartbeat and per-child state. This file is
+// the single on-disk contract: status, the
 // supervisor's crash recovery (adoption) and `recall supervise stop` all
 // read it through ReadState, and every write goes through WriteState.
 //

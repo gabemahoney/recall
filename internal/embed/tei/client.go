@@ -1,5 +1,5 @@
 // Package tei is the ONLY package in this repo that speaks HTTP for
-// embeddings (SR-4.1, SR-7.1). Grep-audit target: any `net/http`
+// embeddings. Grep-audit target: any `net/http`
 // import that names embedding traffic outside this file is a
 // violation. The client wraps the text-embeddings-inference server
 // running on localhost.
@@ -11,10 +11,10 @@
 //	  request  : {"inputs": ["...", "..."], "truncate": false}  // no-truncation call
 //	  response : [[f, f, ...], [f, f, ...]]         // one row per input
 //
-// The optional "truncate" field (SR-10.8) is sent, always as false,
+// The optional "truncate" field is sent, always as false,
 // only when the Embed or EmbedOne context carries core.WithNoTruncation;
 // every other request omits it, so its body is exactly
-// {"inputs": [...]} (SR-15.1). TEI truncates when the field is absent,
+// {"inputs": [...]}. TEI truncates when the field is absent,
 // and with it false answers an over-limit input with HTTP 422, refusing
 // the whole request; the client reports that as
 // core.BackendRejectedInputError. A no-truncation call has the same
@@ -30,7 +30,7 @@
 // the embedding dimension, so the startup Probe additionally embeds a
 // single-token probe string and measures the response. The reported
 // dimension is the actual production dimension rather than a metadata
-// claim. SR-1.4's dimension gate lives in the E15 config loader, which
+// claim. The dimension gate lives in the config loader, which
 // consumes ProbeResult verbatim.
 package tei
 
@@ -68,7 +68,7 @@ const probeText = "probe"
 type Options struct {
 	// BaseURL is the TEI server root — scheme, host, port. Path is
 	// preserved so an operator can front TEI behind a reverse proxy
-	// that adds a prefix, but see SR-7.1: the host still must be
+	// that adds a prefix, but the host still must be
 	// loopback.
 	BaseURL string
 
@@ -90,7 +90,7 @@ type Client struct {
 
 // New constructs a Client. Loopback enforcement is structural: any
 // non-loopback host in opts.BaseURL is a constructor error, matching
-// SR-7.1's "no embedding traffic leaves the box" posture. Accepted
+// the "no embedding traffic leaves the box" posture. Accepted
 // loopback spellings are 127.0.0.1, ::1, and localhost (config
 // package owns the predicate).
 func New(opts Options) (*Client, error) {
@@ -110,7 +110,7 @@ func New(opts Options) (*Client, error) {
 	if !config.IsLoopbackHost(u.Host) {
 		return nil, fmt.Errorf(
 			"tei.New: BaseURL host %q is not loopback (allowed: 127.0.0.1, ::1, localhost) — "+
-				"SR-7.1 forbids off-box embedding traffic",
+				"off-box embedding traffic is forbidden",
 			u.Host,
 		)
 	}
@@ -131,7 +131,7 @@ func New(opts Options) (*Client, error) {
 
 // embedRequest / embedResponse mirror TEI's /embed wire shape.
 // Kept as private types in this package: nothing outside speaks
-// this protocol (SR-7.1 grep-audit).
+// this protocol (grep-audit).
 //
 // Truncate is nil on every call except a no-truncation one, so
 // omitempty drops it and the body stays {"inputs":[...]}; on a
@@ -305,7 +305,7 @@ func (c *Client) readInfo(ctx context.Context, op string) (infoResponse, error) 
 // dimension the backend produces (measured by embedding probeText).
 // This full startup validation submits inference; runtime availability
 // uses Health instead. Probe does NOT refuse a non-1024 dimension —
-// that refusal is owned by the E15 config loader (t3.o7w.zn.3b.fy).
+// that refusal is owned by the config loader.
 func (c *Client) Probe(ctx context.Context) (core.ProbeResult, error) {
 	info, err := c.readInfo(ctx, "probe")
 	if err != nil {

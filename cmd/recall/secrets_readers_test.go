@@ -1,7 +1,7 @@
 package main
 
 // Which commands read the secrets file, and open-mode byte identity
-// (SR-15.1, SR-11.2, SR-17), driven in-process through Execute under
+// driven in-process through Execute under
 // isolateConnectorCLI() (isolate() plus a fake chunker, so status never
 // reaches a live sidecar). Each secrets file is written with
 // testkit.WriteSecretsFile into the config home isolate() pinned and
@@ -16,7 +16,7 @@ package main
 // annotate adds what a repeat reports as a no-op), with request_id values
 // and printed cursors normalised.
 //
-//   - Connector deployment (Epic 10's connector fixture over instance
+//   - Connector deployment (the connector fixture over instance
 //     data): the readers, `query` (browse, --json, lexical), `annotate`,
 //     `status` (table and --json), the membership reads `poster
 //     conversations` and `conversation members`, `topic usage`, `topic add`, `topic remove`, `topic delete`, `topic alias-add`, `topic alias-remove`,
@@ -24,7 +24,7 @@ package main
 //     (table and --json, refused as tier 3 when undeclared), write exactly one line,
 //     `recall: <fixed message>`, ahead of their unchanged stderr, so the
 //     read comes before the access gate's or the admin gate's refusal
-//     (annotate, admin only since b.hat, gets the admin gate's);
+//     (annotate, admin only, gets the admin gate's);
 //     every reader but status keeps its stdout and exit code. The
 //     rejection message names the path and the problem (and the line of
 //     a parse failure); the insecure one is
@@ -38,11 +38,10 @@ package main
 //     the table "admin secret: <state>" comes right after the
 //     config-problem line, the undeclared caller's block reads
 //     `missing`, no Topic block or topics line (an undeclared caller is
-//     refused by the Topic classification, SR-12), and stderr is the fixed line for rejected and insecure
+//     refused by the Topic classification), and stderr is the fixed line for rejected and insecure
 //     and empty otherwise. `query` and the membership reads write the
 //     fixed line first, then their unchanged config-error refusal, with
-//     the refusal's exit code and empty stdout; `annotate` (admin only,
-//     b.hat) writes it ahead of its unchanged "admin caller required"
+//     the refusal's exit code and empty stdout; `annotate` (admin only) writes it ahead of its unchanged "admin caller required"
 //     refusal; `topic usage`, `topic add` and the three reads (table and --json) write it ahead of
 //     their tier-3 refusal.
 //   - Open mode (a loaded legacy corpus, no connectors.yaml): with a
@@ -388,7 +387,7 @@ func TestSecretsReaders_ConfigError(t *testing.T) {
 	topics = append(topics, topicAliasRowsSR()...)
 	topics = append(topics, topicReadRowsSR()...)
 	// Undeclared, so the admin gate's refusal rather than the config
-	// error's: annotate, admin only (b.hat).
+	// error's: annotate, admin only.
 	operators := []invocationSR{
 		{"annotate", []string{"annotate", "1", "--tag", annotateTagSR}},
 	}
@@ -473,12 +472,12 @@ func TestSecretsReaders_ConfigError(t *testing.T) {
 				t.Errorf("status --json %s = %+v, want state %q", testkit.StatusFieldAdminSecret, st.AdminSecret, c.state)
 			}
 			// Undeclared under a config error: the caller block reads
-			// missing, and no row is shown (SR-14.2).
+			// missing, and no row is shown.
 			if st.Caller == nil || st.Caller.State.String() != testkit.StatusCallerMissing {
 				t.Errorf("status --json %s = %+v, want state %q", testkit.StatusFieldCaller, st.Caller, testkit.StatusCallerMissing)
 			}
 			// An undeclared caller is refused by the Topic classification:
-			// no Topic block, whatever the admin secret's state (SR-12).
+			// no Topic block, whatever the admin secret's state.
 			if st.Topics != nil {
 				t.Errorf("status --json carries a Topic block %+v for an undeclared caller", st.Topics)
 			}

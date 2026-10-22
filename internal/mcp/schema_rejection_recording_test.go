@@ -1,9 +1,9 @@
 package mcp
 
 // Schema-boundary rejection-RECORDING tests for the MCP tool surface
-// (b.d9w, SR-5.2 / SR-8.2). These extend enforcement_test.go's real-
+// These extend enforcement_test.go's real-
 // registration in-process pattern (mcp.NewInProcess through the same
-// newSDKServer wiring the HTTP transport uses) with the SR-9.4 capturing
+// newSDKServer wiring the HTTP transport uses) with the capturing
 // rejection-recorder — they do NOT re-assert the accept/reject decisions
 // enforcement_test.go already pins.
 //
@@ -81,13 +81,13 @@ func callSchemaTool(t *testing.T, session *InProcessSession, name string, args a
 	return res
 }
 
-// TestMCPSchemaRecording_OneRowPerRejection is the SR-5.2 recording pin. Each
+// TestMCPSchemaRecording_OneRowPerRejection is the recording pin. Each
 // case is a body enforcement_test.go already proves is rejected at the schema
 // boundary; here we drive it through the CAPTURING recorder and assert the
 // single mcp_schema row it stamps. The recall_query shapes cover the three
 // validate raise sites: the generic jsonschema violation (unknown property,
 // wrong type), the reshaped violation (mode enum), and the arguments-decode
-// failure (non-object body). The poster cases pin that the five SR-8.1
+// failure (non-object body). The poster cases pin that the five
 // tools' validators are armed with the recorder too: a generic violation of
 // each (unknown property, wrong type, missing required poster_id) stamps one
 // row.
@@ -100,7 +100,7 @@ func TestMCPSchemaRecording_OneRowPerRejection(t *testing.T) {
 		args any
 	}{
 		{
-			// Unknown property: the canonical {"txet": ...} typo. Generic
+			// Unknown property: the canonical {"txet":...} typo. Generic
 			// jsonschema violation → generic "invalid arguments" text.
 			name: "unknown-property",
 			tool: queryToolName,
@@ -114,7 +114,7 @@ func TestMCPSchemaRecording_OneRowPerRejection(t *testing.T) {
 			args: map[string]any{"text": 123, "intent": "q"},
 		},
 		{
-			// Wrong type on the SR-9.1 poster filter: poster is declared
+			// Wrong type on the poster filter: poster is declared
 			// string, sent as a number. Generic jsonschema violation.
 			name: "query/wrong-type-poster",
 			tool: queryToolName,
@@ -271,7 +271,7 @@ func TestMCPSchemaRecording_EnumWordingIsReshaped(t *testing.T) {
 // recorder does not alter the caller-visible response: for each rejection
 // shape, the tool-error result (IsError flag and concatenated TextContent
 // bytes) is identical between the capturing-recorder session and a nil-recorder
-// control session (SR-5.1: recording is off the response path). If recording
+// control session (recording is off the response path). If recording
 // ever mutated the returned result, this catches it.
 func TestMCPSchemaRecording_ResponseUnchangedByRecording(t *testing.T) {
 	cases := []struct {
@@ -310,7 +310,7 @@ func TestMCPSchemaRecording_ResponseUnchangedByRecording(t *testing.T) {
 }
 
 // TestMCPSchemaRecording_TopicRowsAreRedacted pins the Topic tool's recording
-// (Resolution 29 / SR-7.4): one mcp_schema row per rejection under the Topic
+// One mcp_schema row per rejection under the Topic
 // tool name, error_text byte-equal to the returned text, and raw arguments
 // that keep the submitted property names in object order (each once) with
 // every value replaced by core.CallerPlaceholder, or the placeholder alone

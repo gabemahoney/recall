@@ -1,5 +1,5 @@
 # Negative: setup attaches no annotation matching the filter tag, so
 # the filter on AnnotationTagUnmatched must return an empty result
-# without error. Covers the PRD's "value no item carries -> empty"
+# without error. Covers the contract's "value no item carries -> empty"
 # branch of Release Validation.
 {"name":"annotation-tag-negative-empty-result","mode":"browse","k":10,"filter":{"pairs":[{"key":"annot-fixture-tag-nomatch"}]},"expected":{"ordering":"empty","items":[]}}

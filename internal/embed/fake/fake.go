@@ -1,5 +1,5 @@
 // Package fake is the deterministic Embedder used at the unit test
-// tier (SR-10.2). It is NOT a mock — its output is a designed
+// tier. It is NOT a mock — its output is a designed
 // function of the input text and a testkit-supplied concept table,
 // so ranking behaviour under the fake is predictable and matches the
 // intent of the corpus / queries that also run against real TEI at
@@ -7,30 +7,30 @@
 //
 // # Test-tier env seams (RECALL_FAKE_*)
 //
-// Since the fake exists solely for SR-10.2 unit/acceptance tiers, a
+// Since the fake exists solely for unit/acceptance tiers, a
 // small set of default-off env vars steer its Probe identity and
 // arm fault modes so an acceptance test driving `recall serve` as a
-// subprocess can reproduce SR-4.2 refusal cases and the never-wedge
+// subprocess can reproduce refusal cases and the never-wedge
 // clause. With NONE of these vars set, behaviour is byte-identical
-// to the pre-E15 fake — production selectors (RECALL_EMBEDDER,
+// to the default fake — production selectors (RECALL_EMBEDDER,
 // RECALL_FAKE_CONCEPT_TABLE) are unchanged.
 //
 //	RECALL_FAKE_MODEL_ID        override the ModelID reported by
 //	                            Probe (default: fake.ModelID). Used
-//	                            by the two-model E15 tests to
+//	                            by the two-model tests to
 //	                            impersonate distinguishable models.
 //	RECALL_FAKE_PROBE_DIM       override the Dim reported by Probe
 //	                            (default: fake.Dim). A value that
 //	                            disagrees with the store's vec0
-//	                            dimension drives the E15 loader's
+//	                            dimension drives the loader's
 //	                            fault-iv (dimension-mismatch) branch.
 //	RECALL_FAKE_REFUSE_PROBE    "1" arms Probe to return
 //	                            core.BackendUnreachableError — the
-//	                            SR-4.2 "unservable model" refusal.
+//	                            "unservable model" refusal.
 //	RECALL_FAKE_FAIL_AFTER_PROBE "1" arms every Embed/EmbedOne call
 //	                            AFTER the first Probe to return
 //	                            core.BackendUnreachableError. Drives
-//	                            E15's never-wedge acceptance: a
+//	                            never-wedge acceptance: a
 //	                            successful probe followed by dead
 //	                            embed leg must exit non-zero, not
 //	                            idle not_operational.
@@ -119,8 +119,8 @@
 //	                            status 422 and no vectors, whatever
 //	                            the call's no-truncation choice. On a
 //	                            single-input no-truncation call this
-//	                            is SR-10.7's "refused whole" (and
-//	                            SR-6.6's refused query text). Unset
+//	                            is "refused whole" (and
+//	                            refused query text). Unset
 //	                            or empty (default): unarmed. In
 //	                            process: ArmRefusal.
 //	RECALL_FAKE_CHARGED_FAILURE_MARKER non-empty substring. Any Embed
@@ -129,8 +129,8 @@
 //	                            core.BackendRejectedInputError with
 //	                            status 0 and no vectors: exactly the
 //	                            TEI client's form for a malformed 2xx
-//	                            answer. That is SR-10.7's "charged
-//	                            failure" for a value, and SR-6.6's
+//	                            answer. That is "charged
+//	                            failure" for a value, and
 //	                            "embedding backend unavailable" for a
 //	                            query; never "refused whole". Unset
 //	                            or empty (default): unarmed. In
@@ -161,7 +161,7 @@
 // ReleaseInjection) replace the env-derived settings and are safe to
 // call while other goroutines embed.
 //
-// Design (per t3.o7w.cc.v8.n9):
+// Design:
 //
 //   - The concept table maps each concept keyword to a mutually
 //     orthogonal basis vector. Basis generation is seeded and
@@ -283,7 +283,7 @@ const (
 	// literal. Malformed values are treated as unset. Default-off:
 	// when the var is empty the basis uses defaultBasisSeed.
 	//
-	// Introduced by E15 acceptance so a resident-process fake can
+	// Introduced by acceptance so a resident-process fake can
 	// pretend to be one of two mutually-independent vector spaces
 	// (Alpha / Beta seeds paired with the two model IDs on the
 	// testkit UpgradeFakeEmbedder). The in-process fake.WithSeed
@@ -295,7 +295,7 @@ const (
 
 // ModelID is the fixed identity the fake reports through Probe. It
 // is stable across builds so unit-tier tests exercise the same
-// active-model-ID plumbing (SR-1.4) as production without depending
+// active-model-ID plumbing as production without depending
 // on the real Qwen3 identifier.
 const ModelID = "recall-fake-embedder-v1"
 
@@ -451,7 +451,7 @@ type Embedder struct {
 
 	// Env-driven fault mode fields. Populated once at New() time; a
 	// zero-value fields group means the fake behaves identically to
-	// the pre-E15 shape.
+	// the default shape.
 	modelIDOverride    string
 	dimOverride        int
 	refuseProbe        bool
@@ -815,7 +815,7 @@ func (e *Embedder) afterGates(ctx context.Context, texts []string) error {
 // Probe returns the fake's identity — the ModelID and Dim overrides
 // (from RECALL_FAKE_MODEL_ID / RECALL_FAKE_PROBE_DIM) when set,
 // otherwise the fixed defaults. Returns core.BackendUnreachableError
-// when RECALL_FAKE_REFUSE_PROBE=1 (SR-4.2 "unservable" fixture).
+// when RECALL_FAKE_REFUSE_PROBE=1 ("unservable" fixture).
 func (e *Embedder) Probe(ctx context.Context) (core.ProbeResult, error) {
 	e.probeCalls.Add(1)
 	if err := ctx.Err(); err != nil {
@@ -861,7 +861,7 @@ func (e *Embedder) beforeEmbed(ctx context.Context) error {
 	// then embed fails" semantics for in-process tests where a single
 	// embedder instance is probed then embed'd. Env-driven callers
 	// (RECALL_FAKE_FAIL_AFTER_PROBE=1) may target the runtime's
-	// embedder instance which is NEVER probed on the E15 upgrade
+	// embedder instance which is NEVER probed on the upgrade
 	// path — the engine's Run() reuses rt.Embedder without a probe
 	// (engine.go docs pin that invariant). The env var's intent is
 	// "embed fails after a healthy probe somewhere in the process",

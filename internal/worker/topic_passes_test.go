@@ -1,8 +1,8 @@
 package worker_test
 
 // Scope: vector-pass scheduling, restart/discard interleavings, embedding and
-// cleanup concurrency, retry/logging and cancellation. SR-17.5 placement follows
-// Plan Decision 18: loop tests live here. Per-batch semantics and return to the
+// cleanup concurrency, retry/logging and cancellation. Loop tests live here.
+// Per-batch semantics and return to the
 // partition-only KNN form belong in internal/store/topic_passes_test.go; Runtime
 // wiring belongs in internal/serve. Existing clock, logger and embedding fixtures
 // are reused unchanged. Strict transaction checks include every batch kind.

@@ -1,7 +1,7 @@
 package acceptance
 
-// SR-8 failure-matrix row: sqlite unavailable + SR-9/D1 hang
-// responsiveness (E14 Task 3, t3.o7w.kh.hh.p2).
+// failure-matrix row: sqlite unavailable + hang
+// responsiveness.
 //
 // Two contracts pinned in one file because both use the same
 // in-process two-surface harness (MCP + direct statusFn) built once and
@@ -17,7 +17,7 @@ package acceptance
 //     wall-clock sleep) with both paths not_op and
 //     reason=ReasonDatabaseUnavailable.
 //
-// # Hang responsiveness (SR-9 / D1)
+// # Hang responsiveness
 //
 //   - With FakeTEI.SetHang(true), Status answers within ~2×
 //     DefaultProbeTimeout on both surfaces; both paths not_op

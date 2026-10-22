@@ -1,6 +1,6 @@
 package testkit
 
-// The topics.yaml fixture family (SR-4.1, SR-4.4, SR-17.4, SR-17.6):
+// The topics.yaml fixture family:
 // every topics.yaml state a test needs, rendered from constants, so no
 // test file outside testkit holds YAML, a key name, a cap value, a size
 // or a limit. A TopicsConfigFixture is written into a state directory
@@ -22,7 +22,7 @@ package testkit
 //     the keys it sets are written), TopicsConfigOnlyKey,
 //     TopicsConfigAllPlanted, TopicsConfigSignedPositive and
 //     TopicsConfigInt64Max.
-//   - Invalid variants, one per SR-4.1 class in precedence order (a
+//   - Invalid variants, one class in precedence order (a
 //     repeated key and a root that is not a mapping each have their
 //     own), TopicsConfigInvalidSumOverflow, and
 //     AllTopicsConfigInvalidFixtures listing them in that order.
@@ -36,18 +36,18 @@ package testkit
 //     the sum rule's cases (TopicsConfigSumRuleFixtures: both key orders,
 //     unset keys at their defaults, the exact boundary, a single term
 //     above B, and an overflowing sum).
-//   - The CE-15 cap-setting scenarios (TopicsConfigCE15Scenarios),
+//   - The cap-setting scenarios (TopicsConfigCE15Scenarios),
 //     computed from core.TopicEmbeddingBound, core.TopicEmbeddingOverhead
-//     and the documented max_key_bytes default. SR-17.4 lists these under
+//     and the documented max_key_bytes default. These are listed under
 //     topics_fixture.go; they live here so this family is complete in
 //     one file.
 //   - TopicsConfigEnvNames: environment-variable spellings of each key,
 //     for the test that caps never come from the environment.
 //
 // The planted distinctive values (a stem every planted name carries,
-// and the distinctive numbers) are registered in the SR-10.1 deny-set
+// and the distinctive numbers) are registered in the deny-set
 // (AllTopicsConfigFixtureLiterals, see lint_test.go). Every value is a
-// host-neutral placeholder (REQ-0).
+// host-neutral placeholder.
 
 import (
 	"errors"
@@ -64,14 +64,14 @@ import (
 )
 
 // ---------------------------------------------------------------------
-// Documented names, defaults and the bound (SR-4.1, SR-4.4)
+// Documented names, defaults and the bound
 // ---------------------------------------------------------------------
 
 // TopicsConfigFileName is the documented file name at the
 // state-directory root.
 const TopicsConfigFileName = "topics.yaml"
 
-// The documented keys, in the SR-4.1 table's order.
+// The documented keys, in the table's order.
 const (
 	TopicsConfigKeyMaxTopics       = "max_topics"
 	TopicsConfigKeyMaxValues       = "max_values"
@@ -80,7 +80,7 @@ const (
 	TopicsConfigKeyMaxKeyBytes     = "max_key_bytes"
 )
 
-// The documented defaults (SR-4.1).
+// The documented defaults.
 const (
 	TopicsConfigDefaultMaxTopics       int64 = 100
 	TopicsConfigDefaultMaxValues       int64 = 25000
@@ -90,7 +90,7 @@ const (
 )
 
 // TopicsDocumentedEmbeddingBound and TopicsDocumentedEmbeddingOverhead
-// are SR-4.4's documented B and overhead. They exist only so a test can
+// are the documented B and overhead. They exist only so a test can
 // pin core's constants to the documented values; every size this family
 // computes uses core.TopicEmbeddingBound and core.TopicEmbeddingOverhead.
 const (
@@ -102,7 +102,7 @@ const (
 // resolved under, for path tests that cover the default resolution.
 const XDGDataHomeEnvVar = xdgDataHomeEnvVar
 
-// TopicsConfigKeys returns the documented keys in the SR-4.1 table's
+// TopicsConfigKeys returns the documented keys in the table's
 // order.
 func TopicsConfigKeys() []string {
 	return []string{
@@ -362,7 +362,7 @@ func TopicsConfigPlantedCaps() TopicsCaps {
 }
 
 // AllTopicsConfigFixtureLiterals enumerates the distinctive planted
-// literals for the SR-10.1 deny-set: the stem every planted name
+// literals for the deny-set: the stem every planted name
 // carries and the distinctive planted numbers.
 var AllTopicsConfigFixtureLiterals = []string{
 	topicsPlantStem,
@@ -554,7 +554,7 @@ func TopicsConfigInt64Max() TopicsConfigFixture {
 
 // AllTopicsConfigValidFixtures returns every valid variant: the empty
 // forms, each key alone, all five keys, the signed and int64-max
-// spellings, the sum rule's valid boundary cases and the CE-15 valid
+// spellings, the sum rule's valid boundary cases and the valid
 // scenarios.
 func AllTopicsConfigValidFixtures() []TopicsConfigFixture {
 	out := []TopicsConfigFixture{
@@ -578,7 +578,7 @@ func AllTopicsConfigValidFixtures() []TopicsConfigFixture {
 }
 
 // ---------------------------------------------------------------------
-// Invalid variants, one per class (SR-4.1)
+// Invalid variants, one per class
 // ---------------------------------------------------------------------
 
 // topicsValidLine is a valid max_topics line, so an invalid variant
@@ -681,7 +681,7 @@ func TopicsConfigInvalidSumOverflow() TopicsConfigFixture {
 		topicsLnAt(topicsKV(TopicsConfigKeyMaxKeyBytes, topicsInt(topicsHalfOverflow))))
 }
 
-// AllTopicsConfigInvalidFixtures returns one variant per SR-4.1 class
+// AllTopicsConfigInvalidFixtures returns one variant per class
 // (a repeated key and a root that is not a mapping each with their
 // own), and the overflowing sum, in precedence order.
 func AllTopicsConfigInvalidFixtures() []TopicsConfigFixture {
@@ -961,7 +961,7 @@ func TopicsConfigSameClassFixtures() []TopicsConfigFixture {
 }
 
 // ---------------------------------------------------------------------
-// The sum rule (SR-4.1 class 8, SR-4.4)
+// The sum rule (class 8)
 // ---------------------------------------------------------------------
 
 // TopicsConfigSumRuleFixtures returns the sum rule's cases. Invalid
@@ -1003,7 +1003,7 @@ func TopicsConfigSumRuleFixtures() []TopicsConfigFixture {
 }
 
 // ---------------------------------------------------------------------
-// CE-15 cap-setting scenarios
+// cap-setting scenarios
 // ---------------------------------------------------------------------
 
 // TopicsConfigCE15DefaultCaps writes every cap at its documented
@@ -1052,7 +1052,7 @@ func TopicsConfigCE15NonPositive() TopicsConfigFixture {
 		topicsMarked(topicsNotPositiveLine(TopicsConfigKeyMaxTopics)))
 }
 
-// TopicsConfigCE15Scenarios returns the CE-15 cap-setting scenarios:
+// TopicsConfigCE15Scenarios returns the cap-setting scenarios:
 // the default caps, 256 + 7,680 (valid), 256 + 7,681, 256 + 7,745 and a
 // non-positive cap (invalid).
 func TopicsConfigCE15Scenarios() []TopicsConfigFixture {

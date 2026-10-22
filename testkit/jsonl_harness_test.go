@@ -85,7 +85,7 @@ func wantDrift(t *testing.T, what string, err error, offenders ...string) {
 	}
 }
 
-// TestVerifyJSONLFixtures_DriftBothDirections is the SR-18.4 two-way
+// TestVerifyJSONLFixtures_DriftBothDirections is the two-way
 // drift check, modelled on TestVerifyChannels_DriftBothDirections:
 // a fixture constant with no file and a file with no constant both
 // fail, and so does removing any single constant record from any spec
@@ -192,7 +192,7 @@ func TestVerifyJSONLFixtures_DeclaredFailureIsProvedAgainstTheParser(t *testing.
 	}
 }
 
-// TestBuildDenySet_CoversEveryJSONLLiteral: the SR-10.1 deny-set holds
+// TestBuildDenySet_CoversEveryJSONLLiteral: the deny-set holds
 // every entry of the JSONL literal slices, and every distinctive value
 // the JSONL fixtures and append scripts carry (IDs, names, texts) is
 // caught by some deny-set entry, so a test file outside testkit that

@@ -1,6 +1,6 @@
 package slackconn
 
-// Membership from conversations.members (SR-5.5).
+// Membership from conversations.members.
 
 import (
 	"context"

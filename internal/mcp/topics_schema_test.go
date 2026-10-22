@@ -1,8 +1,6 @@
 package mcp
 
-// Scope: recall_topic_usage's binding in topics.go (SR-14.3, SR-14.4,
-// SR-14.6, SR-7.3, SR-7.4, Resolution 29; PRD SD-2 and KV-5 at unit
-// level), through the real in-process server and, where the transport
+// Scope: recall_topic_usage's binding in topics.go (at unit level), through the real in-process server and, where the transport
 // matters (the caller header, exact argument bytes through the HTTP
 // request path), through a loopback Streamable HTTP server.
 //

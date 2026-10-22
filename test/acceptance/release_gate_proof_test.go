@@ -2,7 +2,7 @@
 
 package acceptance
 
-// Release-tier negative gate-proof (Epic E16 / t3.o7w.yr.qt.8g).
+// Release-tier negative gate-proof.
 //
 // # Purpose
 //
@@ -34,7 +34,7 @@ package acceptance
 // 4. Assert res.Passed == false. Structuring the assertion this way
 //    means a hypothetical never-failing runner (one that always
 //    returned Passed=true) would make this test itself fail — the
-//    "gate-proof self-check" the ticket asks for.
+//    "gate-proof self-check" the contract asks for.
 //
 // # Non-goals
 //
@@ -115,7 +115,7 @@ func TestReleaseGateProof_PerturbedExpectedFails(t *testing.T) {
 	// The gate-proof: a runner that correctly detects the perturbation
 	// MUST report Passed=false. A hypothetical never-failing runner
 	// (one that always returned Passed=true) would fail this assertion
-	// — that is the self-check the ticket requires.
+	// — that is the self-check the contract requires.
 	if res.Passed {
 		t.Fatalf("gate-proof: runner reported Passed=true on a perturbed expected set — the release gate is not blocking, or a runner regression silently accepts absent IDs.\n  perturbed entry: %s\n  synthetic ID: %d (%s)",
 			perturbed.Name, syntheticAbsentItemID, syntheticAbsentExternalID)

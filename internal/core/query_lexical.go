@@ -1,11 +1,11 @@
 package core
 
-// Lexical query dispatch (SR-5.1 lexical). The FTS5/BM25 primitive
+// Lexical query dispatch (lexical). The FTS5/BM25 primitive
 // lives in the store; core's job here is (1) shape the store call from
 // the shared Filter, (2) evaluate the pair predicates (metadata∪
 // annotations) in Go — mirroring how core.Query handles browse's
-// WithAnnotations path so there is one pair-evaluation site (SR-1.6),
-// and (3) assemble SR-5.5 envelopes with the real relevance score and
+// WithAnnotations path so there is one pair-evaluation site,
+// and (3) assemble envelopes with the real relevance score and
 // mode=lexical.
 //
 // Ordering / cap discipline: the store returns rows ranked best-first
@@ -24,15 +24,15 @@ import (
 
 // lexicalLeg is the item lexical leg of one query, ranked at any depth by
 // rank (the itemLegs contract, item_legs.go). Pure lexical mode builds it
-// with anyToken=false, the AND path (E2 exact-token contract); hybrid's
+// with anyToken=false, the AND path (exact-token contract); hybrid's
 // lexical leg builds it with anyToken=true, routing to LexicalSearchAny.
 // The Mode label on emitted envelopes is RetrievalModeLexical in both
 // cases — hybrid re-labels via fusion.
 //
-// Why the hybrid leg needs OR: RRF (SR-5.1) expects each leg to
+// Why the hybrid leg needs OR: RRF expects each leg to
 // produce a ranked recall population that BM25 can order by
-// token-overlap density. Pure lexical mode remains AND (E2 exact-token
-// contract). Decision recorded on t2.o7w.id.ot.
+// token-overlap density. Pure lexical mode remains AND (exact-token
+// contract).
 //
 // restr (the converted visibility decision) rides on the ListFilter, so
 // the store applies it in the same WHERE as MATCH: invisible items are
@@ -89,7 +89,7 @@ func (l *lexicalLeg) rank(ctx context.Context, s *store.Store, k int) ([]coretyp
 		// pair predicates we can't push a LIMIT: pairs are evaluated in Go
 		// and might reject rows, so we read the full ranked population
 		// (limit=0 → no LIMIT clause) and cap after filtering. Matches
-		// browse's pair-predicate branch and honors SR-5.2: k is applied
+		// browse's pair-predicate branch and ensures k is applied
 		// against the filtered candidate population, never truncated before
 		// pair filtering had a chance to reject non-matching rows above it.
 		limit := k
@@ -125,9 +125,10 @@ func (l *lexicalLeg) rank(ctx context.Context, s *store.Store, k int) ([]coretyp
 	return envelopes, l.full, nil
 }
 
-// lexicalEnvelope maps one store.LexicalHit to the SR-5.5 envelope for
+// lexicalEnvelope maps one store.LexicalHit to the envelope for
 // mode=lexical. Constructs a singleton via the shared constructor in
-// envelope.go; E7 folds singletons into chunk envelopes downstream when
+// envelope.go; the chunkify stage folds singletons into chunk envelopes downstream
+// when
 // the underlying item belongs to a chunk (see chunkify.go).
 func lexicalEnvelope(h store.LexicalHit) coretype.Envelope {
 	return singleton(h.Item, h.Score, coretype.RetrievalModeLexical)

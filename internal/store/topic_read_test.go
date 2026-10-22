@@ -1,7 +1,6 @@
 package store
 
-// Scope: one owner's Topic usage read (topic_read.go; SR-2.3 part,
-// SR-5.9 part, SR-1.1 and Resolution 6), in both forms: Store.TopicUsage
+// Scope: one owner's Topic usage read (topic_read.go), in both forms: Store.TopicUsage
 // over the open store and ReadTopicUsage, the read-only, no-create,
 // no-migrate form the CLI uses.
 //
@@ -69,7 +68,7 @@ func trSetUsage(t *testing.T, db *sql.DB) {
 // cs015Seed's rows with trSetUsage's counters.
 func trSeededStoreAt(t *testing.T, dir string) *Store {
 	t.Helper()
-	s := openStoreBAt(t, dir)
+	s := openSchemaStoreAt(t, dir)
 	t.Cleanup(func() { _ = s.Close() })
 	cs015Seed(t, s.DB())
 	trSetUsage(t, s.DB())
@@ -114,7 +113,7 @@ func trOwnerRecords(t *testing.T, db *sql.DB, owner string) int {
 	return n
 }
 
-// trAssertNoOwner fails if err's text holds owner (SR-7: no error echoes
+// trAssertNoOwner fails if err's text holds owner (no error echoes
 // the owner).
 func trAssertNoOwner(t *testing.T, err error, owner string) {
 	t.Helper()
@@ -123,7 +122,7 @@ func trAssertNoOwner(t *testing.T, err error, owner string) {
 	}
 }
 
-// TestTopicRead_EachOwnerReadsOnlyItsOwnRecord covers SR-2.3's one-owner
+// TestTopicRead_EachOwnerReadsOnlyItsOwnRecord covers one-owner
 // read over the open store: each recorded owner reads its own counters
 // and never the other's, an identity with no record (compared bytewise)
 // reads zeros, and no read writes anything, an owner record least of all.
@@ -201,7 +200,7 @@ func TestTopicRead_UsageStatementPlan(t *testing.T) {
 	}
 }
 
-// TestTopicRead_OneSnapshot covers SR-5.9's one read snapshot for usage,
+// TestTopicRead_OneSnapshot covers one read snapshot for usage,
 // on both forms: while a writer holds an uncommitted change to all three
 // of owner A's counters, the read returns all three as they were (and is
 // not blocked by the writer); once it commits, all three as written.
@@ -393,7 +392,7 @@ func TestTopicRead_ReadOnlyFormUnreadableDatabaseIsAnError(t *testing.T) {
 		}},
 		{"database file without read permission", trSkipIfRoot(), func(t *testing.T) string {
 			dir := t.TempDir()
-			if err := openStoreBAt(t, dir).Close(); err != nil {
+			if err := openSchemaStoreAt(t, dir).Close(); err != nil {
 				t.Fatalf("Close: %v", err)
 			}
 			if err := os.Chmod(config.DBPath(dir), 0); err != nil {
@@ -404,7 +403,7 @@ func TestTopicRead_ReadOnlyFormUnreadableDatabaseIsAnError(t *testing.T) {
 		}},
 		{"migrated database whose owner table is missing", "", func(t *testing.T) string {
 			dir := t.TempDir()
-			s := openStoreBAt(t, dir)
+			s := openSchemaStoreAt(t, dir)
 			csExec(t, s.DB(), `DROP TABLE topic_owners`)
 			if err := s.Close(); err != nil {
 				t.Fatalf("Close: %v", err)
@@ -471,7 +470,7 @@ func TestTopicRead_OpenStoreErrorsDoNotHoldTheOwner(t *testing.T) {
 				return ctx
 			}},
 		{"owner table missing", func(t *testing.T) *Store {
-			s := openStoreB(t)
+			s := openSchemaStore(t)
 			csExec(t, s.DB(), `DROP TABLE topic_owners`)
 			return s
 		}, context.Background},

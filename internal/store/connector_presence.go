@@ -1,6 +1,6 @@
 package store
 
-// The read side of presence-derived deletes (SR-5.4, SR-2.2). A
+// The read side of presence-derived deletes. A
 // connector that has completely re-read a range of one conversation
 // reports the messages present in it (ingest.PresenceReport), and the
 // connector message path in internal/core deletes the stored items of

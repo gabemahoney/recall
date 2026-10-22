@@ -8,15 +8,15 @@ import (
 	"strings"
 )
 
-// UpgradeStateReader reads the canonical upgrade-state row (D3). E14
-// owns the read path only; E15 owns writes via UpgradeStateWriter.
+// UpgradeStateReader reads the canonical upgrade-state row.
+// It owns the read path only; the upgrade engine writes via UpgradeStateWriter.
 //
 // # Absent-means-not-in-progress
 //
 // Two absence flavors are treated as identical to "no upgrade":
 //
-//   - The table exists but no row is present (E15 has never run).
-//   - The table itself does not exist yet (E15's migration has not
+//   - The table exists but no row is present (no upgrade has run).
+//   - The table itself does not exist yet (the schema migration has not
 //     landed on this database).
 //
 // Both cases return the zero UpgradeStateRow with no error, so the
@@ -41,8 +41,8 @@ func NewUpgradeStateReader(db *sql.DB) *UpgradeStateReader {
 //
 // # Legacy table
 //
-// A table created before target_model (b.uei) or the resume key
-// (b.7qq) existed and not yet migrated — the reader never migrates, and
+// A table created before target_model or the resume key
+// existed and not yet migrated — the reader never migrates, and
 // `recall status` opens the database read-only — is read without the
 // missing columns: the row's TargetModelID is empty and it has no
 // resume key, exactly as for a row whose columns are NULL.
@@ -61,10 +61,10 @@ func (r *UpgradeStateReader) Read(ctx context.Context) (UpgradeStateRow, error) 
 	case err == nil:
 		return row, nil
 	case errors.Is(err, sql.ErrNoRows):
-		// No record — E15 has not opened an upgrade. Not in progress.
+		// No record — no upgrade has been opened. Not in progress.
 		return UpgradeStateRow{}, nil
 	case isMissingTableErr(err):
-		// The table itself is not present yet (E15's migration hasn't
+		// The table itself is not present yet (the schema migration hasn't
 		// landed on this DB). Absent-record semantics apply here too so
 		// the aggregator does not need to probe the schema first.
 		return UpgradeStateRow{}, nil
@@ -79,12 +79,12 @@ func (r *UpgradeStateReader) Read(ctx context.Context) (UpgradeStateRow, error) 
 type upgradeStateCols int
 
 const (
-	// upgradeStateColsBase: in_progress, done, total (before b.uei).
+	// upgradeStateColsBase: in_progress, done, total (before target_model).
 	upgradeStateColsBase upgradeStateCols = iota
-	// upgradeStateColsTarget adds target_model (b.uei).
+	// upgradeStateColsTarget adds target_model.
 	upgradeStateColsTarget
 	// upgradeStateColsResumeKey adds resume_item_id and
-	// resume_chunk_id (b.7qq).
+	// resume_chunk_id.
 	upgradeStateColsResumeKey
 )
 
@@ -130,7 +130,7 @@ func (r *UpgradeStateReader) readRow(ctx context.Context, cols upgradeStateCols)
 // reads as no upgrade). It is for a writer that must decide in the same
 // transaction as its write, so the decision cannot race the row's own
 // writes: the store's ordinary vector writes refuse while it reports
-// true (b.i64). Like Read, it never migrates.
+// true. Like Read, it never migrates.
 func UpgradeInProgressTx(ctx context.Context, tx *sql.Tx) (bool, error) {
 	if tx == nil {
 		return false, fmt.Errorf("availability: read upgrade state: nil transaction")

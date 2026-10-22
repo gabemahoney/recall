@@ -34,7 +34,7 @@ package harness
 // MatchedConstituents lists only the messages that matched every
 // query term, so a message the reader sees can go ungraded (e.g. a
 // reversal counted as absent). The cd-notes-fact/
-// b3pi-run18-F-matched-only pin in current_decision_e2e_test.go
+// matched-only-chunk-omits-current-reversal pin in current_decision_e2e_test.go
 // documents this.
 
 import (

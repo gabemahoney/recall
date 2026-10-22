@@ -1,4 +1,4 @@
-# SR-10.4 cursor-rejection contract (t3.o7w.yr.sc.bw). Two entries
+# cursor-rejection contract. Two entries
 # name the CursorErrorKind values core.QueryPage IS reachable for on a
 # hand-crafted invalid token: Malformed (base64 decode fails) and
 # Version (byte-0 != 0x01 after decode).

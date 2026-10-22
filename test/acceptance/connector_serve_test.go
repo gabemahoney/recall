@@ -1,8 +1,7 @@
 package acceptance
 
 // Serve runs every enabled connector instance, and status reports
-// their health (Epic 10 AC 1, AC 3 and AC 6; SR-4.2 serve wiring,
-// SR-14.3 base, SR-17).
+// their health (serve wiring).
 //
 // Covered here, through a real serve over two copies of the JSONL main
 // fixture (instances ConnectorsInstanceWork and ConnectorsInstanceHome)
@@ -20,7 +19,7 @@ package acceptance
 //     source);
 //   - serve logs no line about Slack: the legacy Socket Mode tail and
 //     its slackdump cold-start backfill, whose "slack cold-start backfill
-//     skipped" line every start used to log, are gone (b.u26);
+//     skipped" line every start used to log, are gone;
 //   - CLI and MCP status agree field for field, show the enforced mode
 //     and the per-instance health, and neither JSON nor table output
 //     holds a fixture conversation ID, name or token;

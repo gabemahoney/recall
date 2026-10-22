@@ -1,7 +1,6 @@
 package main
 
-// `recall topic` group and its subcommands (SR-14.1, SR-14.2, SR-4.2,
-// SR-7.1 to SR-7.4, SR-1.1, SR-13.3). Design: docs/architecture/topics.md.
+// `recall topic` group and its subcommands. Design: docs/architecture/topics.md.
 //
 // This file is a binding: it parses, calls core and renders. It checks no
 // identity, emptiness or well-formedness; every rule from tier 2 down is
@@ -18,7 +17,7 @@ package main
 //  1. resolve the state directory;
 //  2. load topics.yaml (config.ReadTopicsConfig) on every call: an invalid
 //     file is its typed error, unwrapped, printed as `recall: <line>`,
-//     with nothing else read or opened (SR-4.2);
+//     with nothing else read or opened;
 //  3. resolve RECALL_QUERY_LOG (config.ResolveQueryLogging): an invalid
 //     value is its existing message; pass the resolved switch and stderr
 //     to core for shared Topic query logging;
@@ -48,7 +47,7 @@ package main
 // killed add leaves its lease to expire.
 //
 // Every error from step 1 on is unstamped, so it carries no rejection
-// class and the funnel writes no invocation_log row for it (SR-13.3).
+// class and the funnel writes no invocation_log row for it.
 // Errors print `recall: <text>` on stderr, exit 1 and put nothing on
 // stdout (cobra's usage block is silenced).
 //
@@ -63,7 +62,7 @@ package main
 // commands never write the disabled-mode warning (core.DisabledModeWarning)
 // and never consult the message availability gate or the ingest gate.
 //
-// # Tier 1: fixed parse texts (SR-7.4)
+// # Tier 1: fixed parse texts
 //
 // No Topic error text holds an argv token. The group's flag-error hook
 // (topicFlagError) replaces pflag's prose, chosen by pflag's typed errors,
@@ -94,7 +93,7 @@ package main
 //
 // # Registered operations
 //
-// topicSubcommands holds each constructor in SR-7.4's order (add, remove,
+// topicSubcommands holds each constructor in the order (add, remove,
 // delete, get, search, list, usage, alias-add, alias-remove, merge, owners),
 // which is also the unknown-subcommand text's order. Descriptions and
 // refusal texts come from core.
@@ -158,7 +157,7 @@ const (
 )
 
 // topicUnknownFlagClass is the problem class of an undefined flag, worded
-// as SR-7.4 gives it.
+// with fixed text shared by all Topic commands.
 const topicUnknownFlagClass = `unknown flag; a value that begins with "-" goes after "--"`
 
 // newTopicCmd registers the `recall topic` group. marker is the
@@ -193,8 +192,8 @@ func newTopicCmd(flags *rootFlags, marker *invocationMarker, stdout, stderr io.W
 	return cmd
 }
 
-// topicSubcommands returns the group's subcommands, in SR-7.4's order.
-// Each operation Epic inserts its constructor at its place.
+// topicSubcommands returns the group's subcommands in their fixed order.
+// Each operation's constructor belongs at its place.
 func topicSubcommands(flags *rootFlags, stdout, stderr io.Writer) []*cobra.Command {
 	return []*cobra.Command{
 		newTopicAddCmd(flags, stdout, stderr),
@@ -211,7 +210,7 @@ func topicSubcommands(flags *rootFlags, stdout, stderr io.Writer) []*cobra.Comma
 	}
 }
 
-// topicSubcommandOrder is SR-7.4's order of the Topic subcommands: the
+// topicSubcommandOrder is the order of the Topic subcommands: the
 // order the unknown-subcommand text names the registered ones in,
 // whatever order cobra keeps them in.
 var topicSubcommandOrder = []string{
@@ -226,7 +225,7 @@ func topicCommandName(cmd *cobra.Command) string {
 }
 
 // topicUnknownSubcommandError is the group's fixed refusal of a stray
-// name. It names the subcommands registered on the group, in SR-7.4's
+// name. It names the subcommands registered on the group, in their fixed
 // order (topicSubcommandOrder), and never the name given.
 func topicUnknownSubcommandError(group *cobra.Command) error {
 	registered := map[string]bool{}
@@ -294,7 +293,7 @@ func topicFlagError(c *cobra.Command, err error) error {
 }
 
 // topicValuesFileUnreadable is the one fixed text for a --values-file that
-// cannot be opened or read (SR-7.1). It names the flag only: never the
+// cannot be opened or read. It names the flag only: never the
 // path, whether it was "-", or any content.
 const topicValuesFileUnreadable = "topic add: --values-file: cannot read the input"
 
@@ -311,7 +310,7 @@ const (
 // topicValuesChunk is the read size of a streamed values input.
 const topicValuesChunk = 32 * 1024
 
-// newTopicAddCmd registers `recall topic add <key> [<value>...]` (SR-5.1).
+// newTopicAddCmd registers `recall topic add <key> [<value>...]`.
 //
 // Flag surface (CLI → MCP recall_topic_add):
 //
@@ -396,10 +395,10 @@ func newTopicAddCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 	return cmd
 }
 
-// newTopicRemoveCmd registers `recall topic remove <key> [<value>...]`
-// (SR-5.1, SR-14.2). Its flags are add's; the value input is add's reader and
+// newTopicRemoveCmd registers `recall topic remove <key> [<value>...]`.
+// Its flags are add's; the value input is add's reader and
 // counting, and the call is core's state-directory form. The one-shot CLI does
-// no clean-up beyond its own calls (SR-8.4).
+// no clean-up beyond its own calls.
 //
 // Flag surface (CLI → MCP recall_topic_remove):
 //
@@ -479,7 +478,7 @@ func newTopicRemoveCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Comman
 	return cmd
 }
 
-// newTopicDeleteCmd registers `recall topic delete <key>` (SR-5.1, SR-14.2).
+// newTopicDeleteCmd registers `recall topic delete <key>`.
 //
 // Flag surface (CLI → MCP recall_topic_delete):
 //
@@ -565,8 +564,8 @@ func topicAliasRequest(flags *rootFlags, f *pflag.FlagSet, owner, intent string,
 	return tr, args[0], true, in
 }
 
-// newTopicAliasAddCmd registers `recall topic alias-add <key> [<alias>...]`
-// (SR-5.1, SR-14.2). Its input is add's reader and counting, into the
+// newTopicAliasAddCmd registers `recall topic alias-add <key>
+// [<alias>...]`. Its input is add's reader and counting, into the
 // accumulator's alias mode, and the call is core's state-directory form.
 //
 // Flag surface (CLI -> MCP recall_topic_alias_add):
@@ -635,7 +634,7 @@ func newTopicAliasAddCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Comm
 }
 
 // newTopicAliasRemoveCmd registers `recall topic alias-remove <key>
-// [<alias>...]` (SR-5.1, SR-14.2). Its flags and input are alias-add's.
+// [<alias>...]`. Its flags and input are alias-add's.
 //
 // Flag surface (CLI -> MCP recall_topic_alias_remove): as alias-add's, with
 // the keys to remove as the aliases.
@@ -874,7 +873,7 @@ func renderTopicMergeTable(w io.Writer, res core.TopicMergeResult) error {
 	return nil
 }
 
-// newTopicUsageCmd registers `recall topic usage` (SR-5.9).
+// newTopicUsageCmd registers `recall topic usage`.
 //
 // Flag surface (CLI → MCP recall_topic_usage):
 //
@@ -1069,7 +1068,7 @@ func (c *topicReadCommon) request(cmd *cobra.Command, flags *rootFlags) core.Top
 	}
 }
 
-// newTopicGetCmd registers `recall topic get [<key>]` (SR-5.1, SR-14.2).
+// newTopicGetCmd registers `recall topic get [<key>]`.
 //
 // Flag surface (CLI → MCP recall_topic_get):
 //
@@ -1123,7 +1122,7 @@ func newTopicGetCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 	return cmd
 }
 
-// newTopicListCmd registers `recall topic list` (SR-5.1, SR-14.2). Its flags
+// newTopicListCmd registers `recall topic list`. Its flags
 // are get's without the key.
 func newTopicListCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 	var c topicReadCommon
@@ -1161,7 +1160,7 @@ func newTopicListCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command 
 	return cmd
 }
 
-// newTopicOwnersCmd registers `recall topic owners` (SR-5.1, SR-14.2). Its
+// newTopicOwnersCmd registers `recall topic owners`. Its
 // flags are list's; --owner is accepted so core can refuse it as the
 // catalogue says.
 func newTopicOwnersCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
@@ -1292,8 +1291,8 @@ func renderTopicOwnersTable(w io.Writer, res core.TopicOwnersResult) error {
 	return renderPaginationTrailer(w, res.HasMore, topicCursorPtr(res.Cursor), res.MoreBeyondBudget)
 }
 
-// newTopicSearchCmd registers `recall topic search [<text>]` (SR-5.1,
-// SR-14.2). The binding validates nothing beyond tier 1: a blank text, an
+// newTopicSearchCmd registers `recall topic search [<text>]`. The
+// binding validates nothing beyond tier 1: a blank text, an
 // unknown mode and --k 0 all reach core. Core calls the lazy embedder
 // resolver only for semantic and hybrid once tier 6 is reached.
 //

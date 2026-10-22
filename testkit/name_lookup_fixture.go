@@ -1,6 +1,6 @@
 package testkit
 
-// The name-lookup fixture (SR-8.6, SR-18.2, SR-18.4): the posters,
+// The name-lookup fixture: the posters,
 // name histories and lookup queries that the matcher's table-driven
 // matrix (internal/namematch), the core lookup, its CLI and MCP
 // surfaces and the offline name eval share. Read-only for every
@@ -18,20 +18,20 @@ package testkit
 // # Identity
 //
 // Every poster is on instance NameLookupInstance (`work`) with a
-// placeholder native ID (REQ-0): "U0EXAMPLEN" and two digits, and one
+// placeholder native ID: "U0EXAMPLEN" and two digits, and one
 // lowercase "u0examplen" ID, so the bytewise ID order (the only
 // tie-break) differs from both the name order and the case-insensitive
 // ID order. Tests never type a name, query or ID: they use these
 // constants. Every poster name (display form) is registered in the
-// SR-10.1 deny-set (AllNameLookupNameLiterals), and so are the ID
+// deny-set (AllNameLookupNameLiterals), and so are the ID
 // prefixes; short query fragments are not, but are constants all the
 // same. Identifiers here name roles, never the person, because the
 // deny-set matches identifiers in test files too.
 //
 // # Expected values
 //
-// Every expected score below is derived by hand from the SR-8.6 table,
-// never by running the matcher: lookup forms by the SR-8.6
+// Every expected score below is derived by hand from the table,
+// never by running the matcher: lookup forms by the
 // normalization, lengths in code points, Double Metaphone codes from
 // the published algorithm (primary/alternate, cut to 4), true
 // Damerau–Levenshtein distances, and trigram sets padded with two
@@ -473,10 +473,10 @@ const (
 	NameLookupQueryNickname = "peggy"
 )
 
-// Queries empty after normalization (SR-8.6): each normalizes to the
+// Queries empty after normalization: each normalizes to the
 // empty lookup form, so a fresh lookup with any of them is the one
 // fixed empty-name error, raised before any read. They are not names:
-// outside the SR-10.1 deny-set and outside NameLookupQueries (which
+// outside the deny-set and outside NameLookupQueries (which
 // holds only queries the matcher can rank).
 const (
 	// NameLookupEmptyQueryBlank is the empty string: present, so it
@@ -583,7 +583,7 @@ const (
 	NameLookupDemoName = "Elizabeth"
 )
 
-// NameLookupQueryDemo is the Epic demo's substring query.
+// NameLookupQueryDemo is the demo's substring query.
 const NameLookupQueryDemo = "liz"
 
 // ---------------------------------------------------------------------
@@ -593,7 +593,7 @@ const NameLookupQueryDemo = "liz"
 // NameLookupObservation is one observation of a poster's name: a
 // poster report (Report true), which accrues the name and makes it the
 // current name, or a message's author name (Report false), which only
-// accrues it (SR-7.2).
+// accrues it.
 type NameLookupObservation struct {
 	Native string
 	Name   string
@@ -983,7 +983,7 @@ func PrepareNameLookupState(tb testing.TB, s NameLookupSet) NameLookupState {
 // ---------------------------------------------------------------------
 
 // AllNameLookupNameLiterals enumerates every poster name of the fixture
-// (each display form, variants included) for the SR-10.1 deny-set.
+// (each display form, variants included) for the deny-set.
 // Query fragments are not listed.
 var AllNameLookupNameLiterals = []string{
 	NameLookupLadderExactName,

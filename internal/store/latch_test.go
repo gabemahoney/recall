@@ -1,7 +1,6 @@
 package store
 
-// Scope: the enforcement-latch accessors of latch.go (SR-13.2,
-// migration 009). SetEnforcementLatch stamps the store clock, UTC to
+// Scope: the enforcement-latch accessors of latch.go (migration 009). SetEnforcementLatch stamps the store clock, UTC to
 // the second, and is a no-op once set, through the same or another
 // handle; the latch survives close, reopen and a re-run of the
 // migrations; the readers treat any row as set, with the earliest set
@@ -61,7 +60,7 @@ func ltAssert(t *testing.T, what string, got EnforcementLatch, err error, want E
 // ltOpenAt opens a store at dir whose clock reads at, closed on cleanup.
 func ltOpenAt(t *testing.T, dir string, at time.Time) *Store {
 	t.Helper()
-	s := openStoreBAt(t, dir)
+	s := openSchemaStoreAt(t, dir)
 	t.Cleanup(func() { _ = s.Close() })
 	s.SetClock(func() time.Time { return at })
 	return s

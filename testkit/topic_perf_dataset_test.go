@@ -67,7 +67,7 @@ func TestTopicPerfDataset_RetainsSuiteDeadlineMargin(t *testing.T) {
 	at := time.Now().Add(time.Hour)
 	d := NewTopicPerfDataset(topicPerfDeadlineTB{T: t, at: at, ok: true})
 	if deadline, ok := d.Context.Deadline(); !ok || !deadline.Equal(at.Add(-visibilityPerfDeadlineMargin)) {
-		t.Fatalf("SR-16.1 deadline=%v (set=%t), want suite deadline minus %s", deadline, ok, visibilityPerfDeadlineMargin)
+		t.Fatalf("deadline=%v (set=%t), want suite deadline minus %s", deadline, ok, visibilityPerfDeadlineMargin)
 	}
 }
 

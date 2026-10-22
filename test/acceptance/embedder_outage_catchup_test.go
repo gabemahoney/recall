@@ -1,7 +1,7 @@
 package acceptance
 
 // Ingest during an embedder outage, and the catch-up after it, in a
-// connector deployment (SR-4.4, SR-14.4, PRD Q31; Epic 15 scope).
+// connector deployment (lexical and browse remain available).
 //
 // # Scope
 //

@@ -1,6 +1,6 @@
 package core
 
-// Merge (SR-5.8) is one visible commit: the source keys follow the target's,
+// Merge is one visible commit: the source keys follow the target's,
 // byte-identical values collapse into the target's copies, and its other
 // values follow at reserved positions. Reads apply any deferred placement at
 // once. Before committing, core finishes earlier moves on both Topics in
@@ -29,7 +29,7 @@ import (
 	"github.com/gabemahoney/recall/internal/topicwritecontrol"
 )
 
-// Merge outcomes and missing-parameter words (SR-5.2).
+// Merge outcomes and missing-parameter words.
 const (
 	TopicOutcomeMerged   = "merged"
 	TopicOutcomeNotFound = "not_found"

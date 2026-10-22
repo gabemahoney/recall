@@ -1,7 +1,6 @@
 package acceptance
 
-// Cross-surface cursor handoff acceptance (E10 Task 4 subtask x5 —
-// t3.o7w.w7.5k.x5). Proves the pagination cursor is BINDING-NEUTRAL:
+// Cross-surface cursor handoff acceptance. Proves the pagination cursor is BINDING-NEUTRAL:
 // a resume token issued by one surface must be accepted by any other
 // surface, and the resumed page must equal the surface-native next
 // page byte-for-byte (IDs / order / scores / cursor-presence).
@@ -16,14 +15,14 @@ package acceptance
 //
 // Browse mode over ChannelSecTriageRing at k=4 is used for both. The
 // scope carries 7 items, so k=4 yields exactly two pages and the final
-// page's NextCursor is nil (SR-5.4 "cursor field ABSENT on the final
+// page's NextCursor is nil ("cursor field ABSENT on the final
 // page"). Browse is deterministic across surfaces with no embedder
 // involvement — the cleanest mode in which to exercise cursor
 // portability across bindings.
 //
-// Cursor binding (SR-8.8) is the operation × operation table of
+// Cursor binding is the operation × operation table of
 // TestCrossSurfaceCursor_OperationBinding: a cursor issued by one
-// operation (a query, a poster list, a poster lookup, and Epic 14's
+// operation (a query, a poster list, a poster lookup, and the
 // membership reads, poster conversations and conversation members) and
 // presented to another, on both surfaces, is rejected with the codec's
 // malformed-cursor re-issue guidance and the same text apart from the
@@ -35,8 +34,8 @@ package acceptance
 // internal/core's (cursor_test.go); poster chains across surfaces are
 // poster_surface_parity_test.go's.
 //
-// The Topic reads' cursors (SR-9.1, SR-9.2; get and list as the owner,
-// owners as admin) join all three: TestCrossSurfaceCursor_TopicHandoff
+// The Topic reads' cursors (get and list as the owner, owners as admin) join
+// all three: TestCrossSurfaceCursor_TopicHandoff
 // resumes every chain, page by page, from the surface that did not issue
 // the page, in both directions, and ends it with no cursor;
 // TestCrossSurfaceCursor_TopicSurvivesRestart resumes each across a serve
@@ -46,7 +45,7 @@ package acceptance
 // cursor with the one invalid-cursor text. A Topic cursor's binding to its
 // caller is topics_pagination_test.go's; its codec causes are core's.
 //
-// Topic search (PC-4, PC-7) joins them: TestCrossSurfaceCursor_TopicSearchHandoff
+// Topic search joins them: TestCrossSurfaceCursor_TopicSearchHandoff
 // and TestCrossSurfaceCursor_TopicSearchSurvivesRestart do for search chains
 // what the two above do for the reads, and topic search is an issuer and a
 // target of OperationBinding beside the three reads.
@@ -156,7 +155,7 @@ func TestCrossSurfaceCursor_CLItoMCP(t *testing.T) {
 	if err := testkit.CheckEquivalence(pages, equivEpsilon); err != nil {
 		t.Errorf("CLI cursor -> MCP resume diverges from CLI-native page 2:\n%v", err)
 	}
-	// Continuation attribution (SR-2.1/SR-7.4): the resumed page must
+	// Continuation attribution: the resumed page must
 	// ECHO page 1's request_id VERBATIM — a continuation never mints. We
 	// compare the MCP-resumed page's id against the CLI page-1 id across
 	// the surface boundary; this is the load-bearing cross-surface echo
@@ -247,7 +246,7 @@ func TestCrossSurfaceCursor_MCPtoCLI(t *testing.T) {
 	}
 }
 
-// assertEchoesRequestID pins the SR-2.1/SR-7.4 continuation invariant: a
+// assertEchoesRequestID pins the continuation invariant: a
 // continuation NEVER mints — the resumed page carries the SAME request_id
 // the fresh query (page 1) minted, byte-for-byte. p1 is the fresh page
 // whose minted id is authoritative; resumed is the cross-surface
@@ -257,16 +256,16 @@ func TestCrossSurfaceCursor_MCPtoCLI(t *testing.T) {
 func assertEchoesRequestID(t *testing.T, p1, resumed *core.Page, p1What, resumedWhat string) {
 	t.Helper()
 	if p1.RequestID == nil {
-		t.Fatalf("%s: request_id absent; a fresh query mints one (SR-2.1)", p1What)
+		t.Fatalf("%s: request_id absent; a fresh query mints one", p1What)
 	}
 	if !testkit.WellFormedRequestID(*p1.RequestID) {
 		t.Fatalf("%s: request_id %q is not a canonical lowercase v4 UUID", p1What, *p1.RequestID)
 	}
 	if resumed.RequestID == nil {
-		t.Fatalf("%s: request_id absent; a continuation echoes the chain id, never drops it (SR-7.4)", resumedWhat)
+		t.Fatalf("%s: request_id absent; a continuation echoes the chain id, never drops it", resumedWhat)
 	}
 	if *resumed.RequestID != *p1.RequestID {
-		t.Errorf("%s request_id=%q does not echo %s request_id=%q; a continuation must NOT mint (SR-2.1/SR-7.4)",
+		t.Errorf("%s request_id=%q does not echo %s request_id=%q; a continuation must NOT mint",
 			resumedWhat, *resumed.RequestID, p1What, *p1.RequestID)
 	}
 }
@@ -301,7 +300,7 @@ func TestCrossSurfaceCursor_ContinuationCursorCarriesID(t *testing.T) {
 		t.Fatalf("MCP page 1: %v", err)
 	}
 	if mcpP1.RequestID == nil || !testkit.WellFormedRequestID(*mcpP1.RequestID) {
-		t.Fatalf("MCP page 1 request_id absent or malformed; SR-2.1 mints one per fresh query")
+		t.Fatalf("MCP page 1 request_id absent or malformed; the contract mints one per fresh query")
 	}
 	if mcpP1.NextCursor == nil || *mcpP1.NextCursor == "" {
 		t.Fatalf("MCP page 1 NextCursor missing; scope must span >1 page at k=%d", k)
@@ -328,19 +327,19 @@ func TestCrossSurfaceCursor_ContinuationCursorCarriesID(t *testing.T) {
 		t.Fatalf("decode CLI page-2 cursor via core codec: %v", err)
 	}
 	if payload.RequestID != *mcpP1.RequestID {
-		t.Errorf("continuation cursor RequestID=%q does not carry chain id %q; the next hop would mint (SR-7.4)",
+		t.Errorf("continuation cursor RequestID=%q does not carry chain id %q; the next hop would mint",
 			payload.RequestID, *mcpP1.RequestID)
 	}
 }
 
 // preFeatureCursor builds a "pre-feature" resume token: a valid, decodable
 // cursor whose payload OMITS RequestID — exactly the shape a cursor minted
-// before SR-2.1 landed would carry (the field is an additive, omitempty v1
+// before request-id attribution was added would carry (the field is an additive, omitempty v1
 // extension; see internal/core/pagination.go CursorPayload). We derive it
 // from a REAL page-1 cursor so every OTHER field (Query / ReferenceTime /
 // Position / Delivered) stays valid and the server resumes normally; only
 // RequestID is cleared before re-encoding through the core codec. This is
-// the codec-level fixture the PM ruling calls for — no hand-rolled bytes.
+// the codec-level fixture the contract calls for — no hand-rolled bytes.
 func preFeatureCursor(t *testing.T, freshCursor string) string {
 	t.Helper()
 	payload, err := core.DecodeCursor(freshCursor)
@@ -366,7 +365,7 @@ func preFeatureCursor(t *testing.T, freshCursor string) string {
 
 // requestIDKeyPresent reports whether the top-level "request_id" key is
 // present in a raw page JSON body. Decoding into core.Page collapses
-// "absent" and "present-but-null" to a nil *string; the PM ruling demands
+// "absent" and "present-but-null" to a nil *string; the contract demands
 // KEY ABSENCE (absent, not empty), so we inspect the raw object. Returns
 // (present, ok) where ok is false if body is not a JSON object.
 func requestIDKeyPresent(t *testing.T, body []byte) (present bool) {
@@ -382,7 +381,7 @@ func requestIDKeyPresent(t *testing.T, body []byte) (present bool) {
 // TestCrossSurfaceCursor_PreFeatureNullAttribution submits a pre-feature
 // cursor (payload without RequestID) on each surface and asserts the
 // continuation SUCCEEDS and its response OMITS the request_id key entirely
-// (key-absence, not an empty/null value). Per the PM ruling these pages
+// (key-absence, not an empty/null value). Per the contract these pages
 // are NOT routed through CheckEquivalence — each surface is asserted
 // directly. A pre-feature chain has no id, so distinctness assertions do
 // not apply; every resumed page of the chain shares the same (absent) id.
@@ -491,7 +490,7 @@ type cursorBindingSurface struct {
 }
 
 // TestCrossSurfaceCursor_OperationBinding presents each operation's
-// cursor to every other operation on both surfaces (SR-8.8). Every
+// cursor to every other operation on both surfaces. Every
 // cursor is presented in an open directory (the corpus, served with
 // connectorServeEnv's fake sidecars), where a query and a membership
 // read reach their cursor decode: a connector deployment refuses an
@@ -504,7 +503,7 @@ type cursorBindingSurface struct {
 // The deadline set here bounds the setup only and ends with this
 // function. Each presentation is a parallel subtest that waits for a free
 // slot after this function returns, so it sets its own deadline once it
-// runs and hands it to the target (b.h7h).
+// runs and hands it to the target.
 func TestCrossSurfaceCursor_OperationBinding(t *testing.T) {
 	t.Parallel()
 	env := connectorServeEnv(t)
@@ -838,7 +837,7 @@ func csSearchChain(key string) testkit.TopicRequest {
 	return req
 }
 
-// TestCrossSurfaceCursor_TopicSearchHandoff (PC-4) reads the search chains,
+// TestCrossSurfaceCursor_TopicSearchHandoff reads the search chains,
 // across Topics and within one, alternating between the surfaces and
 // starting on each in turn, and requires every page to equal the native
 // chain's page and the chain to end with no cursor.

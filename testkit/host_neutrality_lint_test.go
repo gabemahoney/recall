@@ -1,6 +1,6 @@
 package testkit
 
-// Tests: REQ-0 host-neutrality guard (SR-0.1 to SR-0.5, SR-18.2).
+// Tests: host-neutrality guard for tracked content and commit messages.
 //
 // recall must stay host agnostic: no tracked file and no commit message may
 // name the bot host that runs it, its repository, its environment variables,
@@ -20,10 +20,9 @@ package testkit
 //   - The pattern is assembled at run time from fragments
 //     (hostNeutralFragments), so this file never contains a forbidden
 //     string in any form a case-insensitive search would match, and the
-//     guard can run over its own source. The requirement (SR-0.2) is the
-//     authority for the list; hostNeutralFragments is the only form of it
-//     in tracked files. The list is a floor: entries may be added,
-//     never removed or narrowed; the scanner refuses to run with fewer
+//     guard can run over its own source. hostNeutralFragments is the only
+//     form of the list in tracked files. The list is a floor: entries may
+//     be added, never removed or narrowed; the scanner refuses to run with fewer
 //     than hostNeutralPatternFloor distinct entries.
 //   - There is no exclusion, allowlist, pathspec filter or skip path, and
 //     there never will be. A chance match (inside a hash, or in go.sum) is
@@ -47,7 +46,7 @@ package testkit
 //     reverted in the work tree is not seen. CI scans a clean checkout or
 //     clone, where the two are the same.
 //
-// Test-cache correctness (SR-0.3). Go's test cache replays a PASS unless an
+// Test-cache correctness. Go's test cache replays a PASS unless an
 // input the test observed has changed. It re-checks only what the test
 // itself touched through package os, and (verified in the Go 1.26 source,
 // cmd/go/internal/test computeTestInputsID) it re-checks opened and stat-ed
@@ -78,10 +77,10 @@ package testkit
 //     Limit: this relies on cmd/go's undocumented chdir handling (verified
 //     for Go 1.26). If a future toolchain filters chdir records by module
 //     root, linked worktrees fall back to content-edit invalidation only;
-//     `go test -count=1` always re-runs, and every Task runs the suite with
+//     `go test -count=1` always re-runs, and every change runs the suite with
 //     -count=1.
 //
-// Self-sensitivity and never-vacuous proof (SR-0.3). The guard proves it can
+// Self-sensitivity and never-vacuous proof. The guard proves it can
 // fail without adding a violation to this repository: every such case runs
 // in a throwaway repository (newHostNeutralRepo: git init in a t.TempDir()
 // outside this work tree, removed by the test's cleanup, every git call
@@ -150,12 +149,13 @@ var hostNeutralFragments = [][]string{
 	{"persona-", "connections"},
 	{"claude-", "infhub"},
 	{"agent-", "director"},
+	{"/tmp/", "claude-"},
+	{"dg", "xc"},
 }
 
-// hostNeutralPatternFloor is the number of distinct forbidden strings the
-// list held when the guard was introduced. The list may grow past it, never
-// fall below it.
-const hostNeutralPatternFloor = 13
+// hostNeutralPatternFloor is the minimum number of distinct forbidden strings
+// the list must retain. The list may grow past it, never fall below it.
+const hostNeutralPatternFloor = 15
 
 // Precondition errors. Each names its condition with a stable substring so
 // callers and tests can tell them apart; none may be treated as a pass.
@@ -177,7 +177,7 @@ const hostNeutralFixHint = "Fix: reword or regenerate the offending content so i
 type hostNeutralityOffender struct {
 	Path   string // repository-relative path of the tracked file; empty for a commit
 	Commit string // full hash of the commit; empty for a file
-	Line   int    // 1-based line number within the file or the commit message
+	Line   int    // 1-based content line; 0 for a match in the tracked path itself
 	Text   string // the matching commit message line; empty for a file
 	Match  string // the text the pattern matched
 }
@@ -185,6 +185,9 @@ type hostNeutralityOffender struct {
 func (o hostNeutralityOffender) String() string {
 	if o.Commit != "" {
 		return fmt.Sprintf("commit %s message line %d: %q (matched %q)", o.Commit, o.Line, o.Text, o.Match)
+	}
+	if o.Line == 0 {
+		return fmt.Sprintf("%s (path): matched %q", o.Path, o.Match)
 	}
 	return fmt.Sprintf("%s:%d: matched %q", o.Path, o.Line, o.Match)
 }
@@ -220,17 +223,29 @@ func hostNeutralPattern() (*regexp.Regexp, error) {
 	return regexp.Compile("(?i)" + strings.Join(alts, "|"))
 }
 
-// scanHostNeutrality runs the SR-0.2 check on the git work tree containing
+// scanHostNeutrality runs the host check on the git work tree containing
 // root, using g for every git call. It returns offenders sorted (files by
 // path and line, then commits by hash and line), or a precondition error:
 // one wrapping ErrGitUnavailable, errHostNeutralNotWorkTree or
 // errHostNeutralNoTracked. It never fails or skips the test itself.
 func scanHostNeutrality(g GitRunner, root string) (hostNeutralityScan, error) {
-	var scan hostNeutralityScan
 	re, err := hostNeutralPattern()
 	if err != nil {
-		return scan, err
+		return hostNeutralityScan{}, err
 	}
+	return scanHostNeutralRepository(g, root, func(path string, content []byte, regular bool) ([]hostNeutralityOffender, error) {
+		return hostNeutralContentMatches(path, content, re), nil
+	}, re)
+}
+
+// hostNeutralFileCheck receives tracked content and whether it is a regular
+// file. Symlink targets are plain text even when the link's name ends in .go.
+type hostNeutralFileCheck func(path string, content []byte, regular bool) ([]hostNeutralityOffender, error)
+
+// scanHostNeutralRepository shares tracked-file enumeration and cache inputs
+// between the guards. A nil history pattern leaves commit messages alone.
+func scanHostNeutralRepository(g GitRunner, root string, check hostNeutralFileCheck, history *regexp.Regexp) (hostNeutralityScan, error) {
+	var scan hostNeutralityScan
 
 	// --no-optional-locks keeps these read-only calls from refreshing the
 	// index, which would change the very state the test cache watches.
@@ -260,7 +275,7 @@ func scanHostNeutrality(g GitRunner, root string) (hostNeutralityScan, error) {
 		return scan, err
 	}
 
-	fileOffenders, n, err := scanTrackedFiles(git, top, re)
+	fileOffenders, n, err := scanTrackedFiles(git, top, check)
 	if err != nil {
 		return scan, err
 	}
@@ -269,13 +284,15 @@ func scanHostNeutrality(g GitRunner, root string) (hostNeutralityScan, error) {
 		return scan, fmt.Errorf("%w (work tree %s): stage or commit the repository's files", errHostNeutralNoTracked, top)
 	}
 
-	commitOffenders, n, err := scanCommitMessages(git, top, re)
-	if err != nil {
-		return scan, err
+	var commitOffenders []hostNeutralityOffender
+	if history != nil {
+		commitOffenders, scan.Commits, err = scanCommitMessages(git, top, history)
+		if err != nil {
+			return scan, err
+		}
 	}
-	scan.Commits = n
 
-	sort.Slice(fileOffenders, func(i, j int) bool {
+	sort.SliceStable(fileOffenders, func(i, j int) bool {
 		a, b := fileOffenders[i], fileOffenders[j]
 		if a.Path != b.Path {
 			return a.Path < b.Path
@@ -295,7 +312,7 @@ func scanHostNeutrality(g GitRunner, root string) (hostNeutralityScan, error) {
 
 // scanTrackedFiles scans the full working-tree content of every tracked
 // entry and returns its offenders and the number of entries listed.
-func scanTrackedFiles(git func(string, ...string) ([]byte, error), top string, re *regexp.Regexp) ([]hostNeutralityOffender, int, error) {
+func scanTrackedFiles(git func(string, ...string) ([]byte, error), top string, check hostNeutralFileCheck) ([]hostNeutralityOffender, int, error) {
 	// --stage gives each entry's mode; -z keeps paths unquoted and raw.
 	out, err := git(top, "ls-files", "-z", "--stage")
 	if err != nil {
@@ -349,16 +366,42 @@ func scanTrackedFiles(git func(string, ...string) ([]byte, error), top string, r
 				return nil, 0, fmt.Errorf("reading tracked file %s: %w", path, err)
 			}
 		}
-		if !re.Match(content) {
-			continue
+		hits, err := check(path, content, mode != "120000")
+		if err != nil {
+			return nil, 0, err
 		}
-		for i, line := range bytes.Split(content, []byte("\n")) {
-			if m := re.Find(line); m != nil {
-				offenders = append(offenders, hostNeutralityOffender{Path: path, Line: i + 1, Match: string(m)})
-			}
-		}
+		offenders = append(offenders, hits...)
 	}
 	return offenders, len(listed), nil
+}
+
+// hostNeutralContentMatches reports the first match on each physical line.
+func hostNeutralContentMatches(path string, content []byte, re *regexp.Regexp) []hostNeutralityOffender {
+	if !re.Match(content) {
+		return nil
+	}
+	var offenders []hostNeutralityOffender
+	for i, line := range bytes.Split(content, []byte("\n")) {
+		if m := hostNeutralMatch(line, re); m != nil {
+			offenders = append(offenders, hostNeutralityOffender{Path: path, Line: i + 1, Match: string(m)})
+		}
+	}
+	return offenders
+}
+
+// hostNeutralMatch reports the captured reference, when present, without a
+// component-boundary prefix. Patterns without captures report the whole match.
+func hostNeutralMatch(content []byte, re *regexp.Regexp) []byte {
+	matches := re.FindSubmatch(content)
+	if matches == nil {
+		return nil
+	}
+	for _, match := range matches[1:] {
+		if match != nil {
+			return match
+		}
+	}
+	return matches[0]
 }
 
 // scanCommitMessages scans the full message of every commit reachable from
@@ -474,7 +517,7 @@ func pinGitStateInTestCache(t *testing.T, dirs []string) {
 	t.Chdir(orig)
 }
 
-// TestREQ0_HostNeutralityRepoWide is the REQ-0 gate: it fails if any tracked
+// TestHostNeutralityRepoWide fails if any tracked
 // file or any commit message reachable from HEAD in this repository matches
 // a forbidden host-specific pattern, naming every file and line and every
 // commit. It also fails if the scan cannot run (git missing, no work tree,
@@ -482,11 +525,11 @@ func pinGitStateInTestCache(t *testing.T, dirs []string) {
 // amend a named commit message before it reaches main, or choose another
 // module version for a chance match in go.sum. Never add an exclusion.
 // New files are covered once staged.
-func TestREQ0_HostNeutralityRepoWide(t *testing.T) {
+func TestHostNeutralityRepoWide(t *testing.T) {
 	root := moduleRoot(t)
 	scan, err := scanHostNeutrality(GitRunner{}, root)
 	if err != nil {
-		t.Fatalf("REQ-0 host-neutrality scan of %s could not run: %v", root, err)
+		t.Fatalf("host-neutrality scan of %s could not run: %v", root, err)
 	}
 	pinGitStateInTestCache(t, scan.GitStateDirs)
 	t.Logf("scanned %d tracked files and %d commit messages", scan.TrackedFiles, scan.Commits)
@@ -497,7 +540,7 @@ func TestREQ0_HostNeutralityRepoWide(t *testing.T) {
 	for i, o := range scan.Offenders {
 		lines[i] = o.String()
 	}
-	t.Fatalf("REQ-0 violation: %d host-specific match(es) in tracked files or commit messages:\n  %s\n%s",
+	t.Fatalf("host-neutrality violation: %d host-specific match(es) in tracked files or commit messages:\n  %s\n%s",
 		len(lines), strings.Join(lines, "\n  "), hostNeutralFixHint)
 }
 
@@ -596,6 +639,8 @@ var hostNeutralFixturePieces = [][]string{
 	{"perso", "na-conn", "ections"},
 	{"clau", "de-inf", "hub"},
 	{"ag", "ent-dir", "ector"},
+	{"/tm", "p/clau", "de-"},
+	{"d", "gx", "c"},
 }
 
 // hostNeutralMixCase alternates the case of letters, upper first, so every
@@ -617,12 +662,12 @@ func hostNeutralMixCase(s string) string {
 	return b.String()
 }
 
-// hostNeutralFixtures returns the 13 forbidden strings followed by the
+// hostNeutralFixtures returns the 15 forbidden strings followed by the
 // prefixed environment-variable form of the first, each in mixed case. It
-// fails the test unless the 13 are distinct case-insensitively.
+// fails the test unless the 15 are distinct case-insensitively.
 func hostNeutralFixtures(t *testing.T) []hostNeutralFixture {
 	t.Helper()
-	const want = 13
+	const want = 15
 	seen := map[string]bool{}
 	var fx []hostNeutralFixture
 	for i, pieces := range hostNeutralFixturePieces {
@@ -676,7 +721,7 @@ func requireHostNeutralOffenders(t *testing.T, scan hostNeutralityScan, err erro
 
 // TestHostNeutralitySelfSensitivity proves in throwaway repositories that
 // the scanner reports each forbidden string with its exact location, in
-// every form and place SR-0.2 covers, and nothing outside the tracked set.
+// every covered form and place, and nothing outside the tracked set.
 func TestHostNeutralitySelfSensitivity(t *testing.T) {
 	fx := hostNeutralFixtures(t)
 
@@ -746,16 +791,20 @@ func TestHostNeutralitySelfSensitivity(t *testing.T) {
 	}
 
 	t.Run("commit-message", func(t *testing.T) {
-		repo := newHostNeutralRepo(t)
-		repo.stage("readme.txt", hostNeutralClean)
-		body := "Mentions " + fx[4].text + " in the body."
-		hash := repo.commit("Neutral subject\n\nNeutral body line.\n" + body)
-		repo.commit("Neutral follow-up", "--allow-empty") // the hit is below HEAD
-		scan, err := scanHostNeutrality(GitRunner{}, repo.dir)
-		requireHostNeutralOffenders(t, scan, err,
-			hostNeutralityOffender{Commit: hash, Line: 4, Text: body, Match: fx[4].match})
-		if scan.Commits != 2 {
-			t.Errorf("scanned %d commits, want 2", scan.Commits)
+		for _, f := range []hostNeutralFixture{fx[4], fx[13], fx[14]} {
+			t.Run(f.label, func(t *testing.T) {
+				repo := newHostNeutralRepo(t)
+				repo.stage("readme.txt", hostNeutralClean)
+				body := "Mentions " + f.text + " in the body."
+				hash := repo.commit("Neutral subject\n\nNeutral body line.\n" + body)
+				repo.commit("Neutral follow-up", "--allow-empty") // the hit is below HEAD
+				scan, err := scanHostNeutrality(GitRunner{}, repo.dir)
+				requireHostNeutralOffenders(t, scan, err,
+					hostNeutralityOffender{Commit: hash, Line: 4, Text: body, Match: f.match})
+				if scan.Commits != 2 {
+					t.Errorf("scanned %d commits, want 2", scan.Commits)
+				}
+			})
 		}
 	})
 
@@ -879,7 +928,7 @@ func TestHostNeutralityScanRefusesVacuousPass(t *testing.T) {
 
 // TestHostNeutralityGitIsolation shows that hostile global, system and
 // environment git settings cannot refuse or alter a throwaway commit or
-// change what the scanner sees (SR-0.3, SR-18.2). It uses t.Setenv, so it
+// change what the scanner sees. It uses t.Setenv, so it
 // is never parallel.
 func TestHostNeutralityGitIsolation(t *testing.T) {
 	hostile := t.TempDir()

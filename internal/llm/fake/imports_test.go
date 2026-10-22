@@ -1,9 +1,8 @@
 package fake_test
 
 // Tests: zero-HTTP structural isolation for the fake llm.Client
-// (t3.o7w.fq.27.nf — ticket's "zero HTTP calls observed from the
-// fakes" acceptance criterion, restated as an import-graph assertion
-// per the Stale-check amendments).
+// (the "zero HTTP calls observed from the fakes" contract,
+// enforced as an import-graph assertion).
 //
 // The fake takes no URL / no transport by construction — its
 // constructor signature contains no HTTP-shaped fields, so there is

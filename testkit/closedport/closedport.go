@@ -1,6 +1,6 @@
 // Package closedport reserves closed loopback ports: ports a test can
 // dial and be refused on, which nothing else can take while the test
-// runs (b.zjo).
+// runs.
 //
 // A test that dials a port expecting nothing to answer (a bridge whose
 // upstream is unreachable, a client pointed at a dead serve or sidecar)
@@ -45,8 +45,7 @@ import (
 
 // Reserve returns a port on which every connection to 127.0.0.1 is
 // refused until tb's cleanup runs: until then no other socket can bind
-// or listen on it at 127.0.0.1 or a wildcard address, by number or on
-// :0, and no outgoing connection is handed it. A bind on another loopback
+// or listen on it at 127.0.0.1 or a wildcard address, by number or on :0, and no outgoing connection is handed it. A bind on another loopback
 // address (127.0.0.2, ::1) can share the port, but a connection to
 // 127.0.0.1 never reaches it (see the package doc). It holds a TCP
 // socket bound to 127.0.0.1 on a port the kernel chooses from its

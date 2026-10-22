@@ -49,8 +49,8 @@ type StretchEvent struct {
 	Time time.Time `json:"time"`
 }
 
-// Record is a copy of the gate's bounded in-memory record (SR-10.5
-// Observation), owned by the caller.
+// Record is a copy of the gate's bounded in-memory observation
+// record, owned by the caller.
 type Record struct {
 	// Batches are the most recently admitted batches, in sequence
 	// order, including those still in flight (Completed zero).

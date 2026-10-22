@@ -7,7 +7,7 @@ import (
 
 // Clock is the connector core's time seam: the observation clock that
 // stamps poster names, memberships, snapshots, ingest state and health
-// (SR-7.2: observation times are recall's, from an injectable clock),
+// (observation times are recall's, from an injectable clock),
 // and the clock the cycle runner measures its backfill budget, poster
 // refresh period and loop interval on. It has the repo's usual seam
 // shape (Now plus a cancellable Sleep, as internal/worker.Clock and

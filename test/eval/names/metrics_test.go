@@ -1,6 +1,6 @@
 package names
 
-// Tests: the SR-10.2 metric arithmetic (Evaluate), the SR-10.4 bar
+// Tests: the metric arithmetic (Evaluate), the bar
 // verdict (BarVerdict) and the results document's JSON shape
 // (BuildResults, Marshal), over synthetic sets (synthset_test.go) and
 // stub-arm candidate lists, so every expectation is hand-computed and
