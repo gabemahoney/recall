@@ -265,6 +265,44 @@ type InstallFixture struct {
 	// which does nothing. UseRecallHelper sets it to the testkit-built
 	// recall; a refusal case may set it to a bad value directly.
 	HelperBin string
+	// goShimDir is set only for build-info fault injection. Successful
+	// install cases always use the real Go executable on PATH.
+	goShimDir string
+}
+
+// UseLinkedWorktree moves the fixture to a clean detached linked worktree
+// at its current HEAD. The primary checkout and all Git metadata remain
+// under the fixture's temporary directory.
+func (f *InstallFixture) UseLinkedWorktree(t testing.TB) {
+	t.Helper()
+	root := filepath.Join(filepath.Dir(f.Root), "linked-checkout")
+	f.git(t, "worktree", "add", "--quiet", "--detach", root, "HEAD")
+	f.Root = root
+	info, err := os.Lstat(filepath.Join(root, ".git"))
+	if err != nil || !info.Mode().IsRegular() {
+		t.Fatalf("install fixture: linked checkout must have a .git file: %v", err)
+	}
+	if status := f.git(t, "status", "--porcelain=v1", "--untracked-files=all"); status != "" {
+		t.Fatalf("install fixture: linked checkout is dirty: %s", status)
+	}
+}
+
+// OverrideBuildInfo replaces only make's `go version -m` output. Builds
+// still use real Go; the shim is private to this fixture's subprocesses.
+func (f *InstallFixture) OverrideBuildInfo(t testing.TB, output string) {
+	t.Helper()
+	goBin, err := exec.LookPath("go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.goShimDir = t.TempDir()
+	script := "#!/bin/sh\n" +
+		"if [ \"$1\" = version ] && [ \"$2\" = -m ]; then\n" +
+		"  printf '%s' " + shellQuote(output) + "\n  exit 0\nfi\n" +
+		"exec " + shellQuote(goBin) + " \"$@\"\n"
+	if err := WriteExecutable(filepath.Join(f.goShimDir, "go"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // UseRecallHelper sets HelperBin to the recall binary testkit builds
@@ -1266,6 +1304,9 @@ func (f *InstallFixture) installEnv(t testing.TB) []string {
 	path := os.Getenv("PATH")
 	if path == "" {
 		t.Fatalf("install fixture: PATH is empty")
+	}
+	if f.goShimDir != "" {
+		path = f.goShimDir + string(os.PathListSeparator) + path
 	}
 	caches := goCachePins(t)
 	return HermeticGitEnv([]string{

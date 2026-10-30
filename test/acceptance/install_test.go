@@ -17,6 +17,8 @@ package acceptance
 //     absent. The gate line names main or the tag, the stamp's
 //     revision is that commit, vcs.modified is true only for untracked
 //     files, and the dirty warning appears exactly then.
+//     Clean linked worktrees at main and a newer release tag use real Go
+//     too, covering .git files as well as primary .git directories.
 //   - The default install location under HOME (binary, scripts, autostart
 //     entry and supervisor.yaml).
 //   - Atomic replacement and reinstall over a running binary.
@@ -108,8 +110,14 @@ func TestInstallProceedingStates(t *testing.T) {
 		// empty means main.
 		wantTag      string
 		wantModified bool
+		linked       bool
 	}{
 		{name: testkit.InstallClean.String()},
+		{name: "clean linked worktree at main", linked: true},
+		{name: "clean linked worktree at a newer annotated release tag",
+			states:  []testkit.InstallState{testkit.InstallDetachedDifferentCommit},
+			tags:    []testkit.InstallTag{release},
+			wantTag: testkit.InstallReleaseTag, linked: true},
 		{name: testkit.InstallOtherBranchMainCommit.String(), states: []testkit.InstallState{testkit.InstallOtherBranchMainCommit}},
 		{name: testkit.InstallDetachedMainCommit.String(), states: []testkit.InstallState{testkit.InstallDetachedMainCommit}},
 		{name: testkit.InstallUntrackedOnly.String(), states: []testkit.InstallState{testkit.InstallUntrackedOnly}, wantModified: true},
@@ -134,6 +142,9 @@ func TestInstallProceedingStates(t *testing.T) {
 			t.Parallel()
 			fx := testkit.NewInstallFixture(t, tc.states...)
 			fx.Tag(t, tc.tags...)
+			if tc.linked {
+				fx.UseLinkedWorktree(t)
+			}
 			accepted, wantRev := "main", ""
 			if tc.wantTag == "" {
 				wantRev = fx.MainCommit(t)

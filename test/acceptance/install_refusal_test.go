@@ -2,6 +2,10 @@ package acceptance
 
 // Tests: `make install` refusals (binary and supervisor assets).
 //
+// Post-build stamp rejection also preserves prior binaries and supervisor
+// assets when build info is missing or its revision/modified fields disagree.
+// Those cases allow Git's build-time index refresh, unlike gate refusals.
+//
 // The install gate refuses when HEAD's commit is neither local main's nor
 // one an annotated vMAJOR.MINOR.PATCH release tag points at (another
 // branch or detached at a different commit, or no local main at all; with
@@ -360,6 +364,52 @@ func TestInstallRefusesBadSupervisorAssetLocations(t *testing.T) {
 			}
 			if diffs := before.Diff(owned.SnapshotRefusalUntouched(t)); len(diffs) > 0 {
 				t.Errorf("refusal changed directories it must not touch:\n  %s", strings.Join(diffs, "\n  "))
+			}
+		})
+	}
+}
+
+// TestInstallRejectsBadBuildInfo keeps revision and dirty-state verification
+// mandatory even when a build succeeds. Only stamp read-back is faulted;
+// the initial install and both builds use real Go.
+func TestInstallRejectsBadBuildInfo(t *testing.T) {
+	t.Parallel()
+	for _, fault := range []string{"missing stamp", "wrong revision", "wrong modified"} {
+		t.Run(fault, func(t *testing.T) {
+			t.Parallel()
+			fx := testkit.NewInstallFixture(t)
+			if res := fx.RunInstall(t); res.ExitCode != 0 {
+				t.Fatalf("initial make install exit %d\nstdout:\n%s\nstderr:\n%s", res.ExitCode, res.Stdout, res.Stderr)
+			}
+			info, reason := "", "stamp vcs.revision=<missing>"
+			switch fault {
+			case "wrong revision":
+				info = "\tbuild\tvcs.revision=" + strings.Repeat("0", 40) + "\n\tbuild\tvcs.modified=false\n"
+				reason = "stamp vcs.revision=" + strings.Repeat("0", 40)
+			case "wrong modified":
+				info = "\tbuild\tvcs.revision=" + fx.MainCommit(t) + "\n\tbuild\tvcs.modified=true\n"
+				reason = "stamp vcs.modified=true"
+			}
+			fx.OverrideBuildInfo(t, info)
+			binBefore := testkit.SnapshotDir(t, fx.BinDir)
+			before := fx.SnapshotUntouched(t)
+			// A build may refresh Git's index; all installed assets must
+			// nevertheless retain their bytes and inodes, with no scratch.
+			before.Autostart = testkit.SnapshotDir(t, fx.AutostartDir)
+			before.ConfigHome = testkit.SnapshotDir(t, fx.ConfigHome)
+
+			res := fx.RunInstall(t)
+			if res.ExitCode == 0 || !strings.Contains(res.Stderr, "install: aborted: "+reason) || !strings.Contains(res.Stderr, "nothing replaced") {
+				t.Fatalf("make install must abort for %s; exit %d\nstdout:\n%s\nstderr:\n%s", fault, res.ExitCode, res.Stdout, res.Stderr)
+			}
+			if diffs := binBefore.Diff(testkit.SnapshotDir(t, fx.BinDir)); len(diffs) > 0 {
+				t.Errorf("stamp rejection changed installed binaries:\n  %s", strings.Join(diffs, "\n  "))
+			}
+			after := fx.SnapshotUntouched(t)
+			after.Autostart = testkit.SnapshotDir(t, fx.AutostartDir)
+			after.ConfigHome = testkit.SnapshotDir(t, fx.ConfigHome)
+			if diffs := before.Diff(after); len(diffs) > 0 {
+				t.Errorf("stamp rejection changed fixture directories:\n  %s", strings.Join(diffs, "\n  "))
 			}
 		})
 	}
