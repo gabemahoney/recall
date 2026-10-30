@@ -462,7 +462,7 @@ fmt-check:
 # (recall's config loaders and latch schema), writes the file with an
 # exclusive create, and prints its own line.
 #
-# Sequence, all in the checkout make runs in (its working directory):
+# Sequence, starting in the checkout make runs in (its working directory):
 #   1. Checkout-state gate (read-only queries only: `realpath -m`, git
 #      rev-parse, git for-each-ref and `git --no-optional-locks status
 #      --porcelain`; no identity needed, no
@@ -513,15 +513,24 @@ fmt-check:
 #        line below listing them, and the build is stamped modified (Go's
 #        own vcs.modified rule). Gitignored files neither refuse, warn nor
 #        mark the build modified.
-#   2. Create RECALL_INSTALL_BIN_DIR and RECALL_INSTALL_AUTOSTART_DIR
+#   2. Require local Go 1.26.x (GOTOOLCHAIN=local; never switch toolchains).
+#      Create RECALL_INSTALL_BIN_DIR and RECALL_INSTALL_AUTOSTART_DIR
 #      (mkdir -p), and <config>'s directory only when <config> is absent,
 #      only after the gate passes.
 #   3. `go build -buildvcs=true -o <temp file> ./cmd/recall`. The
 #      command-line -buildvcs=true overrides any -buildvcs in the caller's
 #      GOFLAGS, so the binary is always VCS-stamped. The temp file is
 #      created by mktemp INSIDE the install directory (same filesystem) as
-#      `.recall.install.XXXXXXXXXX`; no temp directory is used and nothing
-#      is written into the checkout.
+#      `.recall.install.XXXXXXXXXX`; nothing is written into the checkout.
+#      For a .git-file checkout, copy the entire working tree (including
+#      untracked and ignored files) into `.recall.source.XXXXXXXXXX/tree`
+#      beside the binary. Replace only the copy's .git file with a symlink
+#      to the real Git directory: Go 1.26 discovers .git directories but
+#      skips .git files. Git reads the real HEAD, index, objects and ignore
+#      rules against the copied tree, without optional index writes. Require
+#      its status to match the gate, then let Go stamp the build normally.
+#      Remove the copy before installing anything. No clone, checkout,
+#      synthetic commit, fabricated stamp or source-tree mutation is used.
 #   4. Verify the temp binary's stamp (`go version -m`): vcs.revision must
 #      equal the accepted commit (HEAD's commit, accepted as main's or as
 #      the release tag's), and vcs.modified must equal the gate's verdict
@@ -591,11 +600,18 @@ fmt-check:
 # Abort lines (after the gate; stderr, exit non-zero, temp files removed).
 # Up to the first rename every previously installed file is byte-identical
 # and the line ends "nothing replaced":
+#   install: aborted: cannot determine the local Go version; nothing replaced
+#   install: aborted: Go 1.26.x is required (found <version>); nothing replaced
 #   install: aborted: cannot create install directory <dir>; nothing replaced
 #   install: aborted: cannot create autostart directory <dir>; nothing replaced
 #   install: aborted: cannot create supervisor config directory <dir>; nothing replaced
 #   install: aborted: <target> is a directory; nothing replaced
 #   install: aborted: cannot create temp file in <dir>; nothing replaced
+#   install: aborted: cannot resolve the Git directory; nothing replaced
+#   install: aborted: cannot create temporary source directory in <dir>; nothing replaced
+#   install: aborted: cannot prepare temporary source directory; nothing replaced
+#   install: aborted: temporary source status differs from the gate; nothing replaced
+#   install: aborted: cannot remove temporary source directory <dir>; nothing replaced
 #   install: aborted: go build failed; nothing replaced
 #   install: aborted: cannot read build info from <temp file>; nothing replaced
 #   install: aborted: stamp vcs.revision=<value|<missing>> is not <main|tag vX.Y.Z> <commit>; nothing replaced
@@ -612,21 +628,24 @@ fmt-check:
 #   install: aborted: visibility.yaml step failed; already replaced: <targets>
 #
 # Guarantees (later extensions of this target must keep them):
-#   - Temp-file cleanup: an EXIT trap removes exactly the temp files on any
-#     failure or on SIGINT/SIGTERM/SIGHUP; after the renames the trap has
-#     nothing left to remove. Only SIGKILL can leave a `.<name>.install.*`
-#     file behind in the install, autostart or config directory.
-#   - No build scratch: no binary in the checkout root, no temp directory
-#     created by this recipe. Go's own build cache is used as-is and is
-#     never cleaned or swept.
+#   - Temp-file cleanup: an EXIT trap removes exactly the temp files and
+#     any private source copy on failure or on SIGINT/SIGTERM/SIGHUP; after
+#     the renames the trap has nothing left to remove. SIGKILL or a cleanup
+#     I/O failure can leave a `.<name>.install.*` file or `.recall.source.*`
+#     directory behind. Source cleanup errors name the directory; failure
+#     to remove the copy after building aborts before any file is replaced.
+#   - No build scratch in the checkout: .git-file installs use a private
+#     copy beside the destination binary, requiring room for the working
+#     tree (GNU cp uses copy-on-write when available). Go's own build cache
+#     is used as-is and is never cleaned or swept.
 #   - Restarts nothing: never starts, stops, signals or restarts any
 #     process (serve, a supervisor, a respawn loop or any other program),
 #     and never touches the supervisor control directory or its stop
 #     marker. A running respawn loop keeps running the script it started
 #     with; the documented restart step is `recall supervise stop`, then
 #     the start command.
-#   - Writes only the temp files, the four installed files above,
-#     <config> when it is absent and <state>/visibility.yaml under the
+#   - Writes only the temp files and private source copy, the four installed
+#     files above, <config> when it is absent and <state>/visibility.yaml under the
 #     rule above (plus the directories holding them, when absent), apart
 #     from the Go toolchain's own build cache and telemetry files; edits no
 #     other file in those directories and no other program's files. It
@@ -636,11 +655,13 @@ fmt-check:
 #     replaces the binary with an identically stamped one and the scripts
 #     and autostart entry with identical bytes, and keeps <config> and
 #     <state>/visibility.yaml.
-#   - Requires GNU mv (-T, -n) so a directory or a symlink-to-directory at
+#   - Requires GNU cp (-a, --reflink=auto) for the private copy, GNU mv (-T,
+#     -n) so a directory or a symlink-to-directory at
 #     a target is never moved into, and GNU realpath (-m) for the
 #     inside-the-checkout check (without it the gate refuses).
 install:
-	@bindir="$$recall_install_bin_dir"; \
+	@export GOTOOLCHAIN=local; \
+	bindir="$$recall_install_bin_dir"; \
 	autostartdir="$$recall_install_autostart_dir"; \
 	config="$$recall_install_config"; \
 	statedir="$$recall_install_state_dir"; \
@@ -745,6 +766,10 @@ install:
 		printf '%s\n' "$$untracked" | sed 's/^/  /' >&2; \
 	fi; \
 	echo "install: checkout at $$accepted $$head (modified=$$modified)"; \
+	go_version="$$(go env GOVERSION)" \
+		|| { echo "install: aborted: cannot determine the local Go version; nothing replaced" >&2; exit 1; }; \
+	printf '%s\n' "$$go_version" | grep -Eq '^go1\.26\.[0-9]+$$' \
+		|| { echo "install: aborted: Go 1.26.x is required (found $$go_version); nothing replaced" >&2; exit 1; }; \
 	mkdir -p -- "$$bindir" \
 		|| { echo "install: aborted: cannot create install directory $$bindir; nothing replaced" >&2; exit 1; }; \
 	mkdir -p -- "$$autostartdir" \
@@ -760,14 +785,41 @@ install:
 		mkdir -p -- "$$configdir" \
 			|| { echo "install: aborted: cannot create supervisor config directory $$configdir; nothing replaced" >&2; exit 1; }; \
 	fi; \
-	tmp=""; tmp_loop=""; tmp_start=""; tmp_desktop=""; tmp_config=""; \
-	trap 'for f in "$$tmp" "$$tmp_loop" "$$tmp_start" "$$tmp_desktop" "$$tmp_config"; do if [ -n "$$f" ]; then rm -f -- "$$f"; fi; done' EXIT; \
+	tmp=""; tmp_loop=""; tmp_start=""; tmp_desktop=""; tmp_config=""; source_copy=""; \
+	cleanup_source() { \
+		if [ -n "$$source_copy" ]; then \
+			chmod -R u+w -- "$$source_copy" && rm -rf -- "$$source_copy" \
+				|| { echo "install: aborted: cannot remove temporary source directory $$source_copy; nothing replaced" >&2; return 1; }; \
+			source_copy=""; \
+		fi; \
+	}; \
+	trap 'for f in "$$tmp" "$$tmp_loop" "$$tmp_start" "$$tmp_desktop" "$$tmp_config"; do if [ -n "$$f" ]; then rm -f -- "$$f"; fi; done; cleanup_source' EXIT; \
 	trap 'echo "install: aborted: interrupted; nothing replaced" >&2; exit 130' INT TERM HUP; \
 	tmp="$$(mktemp -- "$$bindir/.recall.install.XXXXXXXXXX")" \
 		|| { tmp=""; echo "install: aborted: cannot create temp file in $$bindir; nothing replaced" >&2; exit 1; }; \
 	echo "install: building ./cmd/recall (VCS stamp forced on)..."; \
-	go build -buildvcs=true -o "$$tmp" ./cmd/recall \
-		|| { echo "install: aborted: go build failed; nothing replaced" >&2; exit 1; }; \
+	if [ -f "$$top/.git" ]; then \
+		gitdir="$$(git rev-parse --absolute-git-dir)" \
+			|| { echo "install: aborted: cannot resolve the Git directory; nothing replaced" >&2; exit 1; }; \
+		source_copy="$$(mktemp -d -- "$$bindir/.recall.source.XXXXXXXXXX")" \
+			|| { source_copy=""; echo "install: aborted: cannot create temporary source directory in $$bindir; nothing replaced" >&2; exit 1; }; \
+		{ cp -a --reflink=auto -- "$$top/." "$$source_copy/tree" \
+			&& chmod u+w -- "$$source_copy/tree" \
+			&& rm -- "$$source_copy/tree/.git" \
+			&& ln -s -- "$$gitdir" "$$source_copy/tree/.git"; } \
+			|| { echo "install: aborted: cannot prepare temporary source directory; nothing replaced" >&2; exit 1; }; \
+		( export GIT_DIR="$$gitdir" GIT_WORK_TREE="$$source_copy/tree" GIT_OPTIONAL_LOCKS=0; \
+			cd "$$source_copy/tree" || exit 1; \
+			copy_status="$$(git status --porcelain=v1 --untracked-files=normal)" || exit 1; \
+			[ "$$copy_status" = "$$status" ] \
+				|| { echo "install: aborted: temporary source status differs from the gate; nothing replaced" >&2; exit 1; }; \
+			go build -buildvcs=true -o "$$tmp" ./cmd/recall \
+		) || { echo "install: aborted: go build failed; nothing replaced" >&2; exit 1; }; \
+		cleanup_source || exit 1; \
+	else \
+		go build -buildvcs=true -o "$$tmp" ./cmd/recall \
+			|| { echo "install: aborted: go build failed; nothing replaced" >&2; exit 1; }; \
+	fi; \
 	info="$$(go version -m "$$tmp")" \
 		|| { echo "install: aborted: cannot read build info from $$tmp; nothing replaced" >&2; exit 1; }; \
 	rev="$$(printf '%s\n' "$$info" | awk '$$1 == "build" && index($$2, "vcs.revision=") == 1 { print substr($$2, 14) }')"; \
