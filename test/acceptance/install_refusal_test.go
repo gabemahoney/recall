@@ -50,6 +50,76 @@ import (
 	"github.com/gabemahoney/recall/testkit"
 )
 
+// TestInstallLinkedTrackedDirtyRefusal checks the linked index and shared
+// Git metadata as well as the working tree and prior install.
+func TestInstallLinkedTrackedDirtyRefusal(t *testing.T) {
+	t.Parallel()
+	fx := testkit.NewInstallFixture(t)
+	fx.UseLinkedWorktree(t)
+	fx.Apply(t, testkit.InstallDetachedMainCommit, testkit.InstallStagedModification, testkit.InstallUnstagedModification)
+	fx.PlaceOldBinary(t, fx.BinDir)
+	before := fx.SnapshotRefusalUntouched(t)
+	binBefore := testkit.SnapshotDir(t, fx.BinDir)
+
+	res := fx.RunInstall(t)
+	assertInstallRefused(t, res, "tracked files have staged or unstaged changes")
+	if diffs := before.Diff(fx.SnapshotRefusalUntouched(t)); len(diffs) > 0 {
+		t.Errorf("linked refusal changed protected files:\n%s", strings.Join(diffs, "\n"))
+	}
+	if diffs := binBefore.Diff(testkit.SnapshotDir(t, fx.BinDir)); len(diffs) > 0 {
+		t.Errorf("linked refusal changed prior install:\n%s", strings.Join(diffs, "\n"))
+	}
+}
+
+// TestInstallGo126LocalPolicy uses synthetic version answers: no Go 1.27
+// executable is selected. The probe blocks delegation unless make forces local.
+func TestInstallGo126LocalPolicy(t *testing.T) {
+	t.Parallel()
+	for _, version := range []string{"go1.26.99", "go1.25.9", "go1.27.0", "go1.26rc1"} {
+		t.Run(version, func(t *testing.T) {
+			t.Parallel()
+			fx := testkit.NewInstallFixture(t)
+			fx.UseLinkedWorktree(t)
+			fx.PlaceOldBinary(t, fx.BinDir)
+			log := fx.ProbeGoToolchain(t, version)
+			before := fx.SnapshotRefusalUntouched(t)
+			binBefore := testkit.SnapshotDir(t, fx.BinDir)
+
+			res := fx.RunInstall(t)
+			calls := strings.Split(strings.TrimSpace(string(installMustRead(t, log))), "\n")
+			if calls[0] != "local env GOVERSION" {
+				t.Fatalf("version probe = %q, want local env GOVERSION", calls[0])
+			}
+			if version == "go1.26.99" {
+				if res.ExitCode != 0 {
+					t.Fatalf("Go 1.26 patch refused: %d\n%s\n%s", res.ExitCode, res.Stdout, res.Stderr)
+				}
+				if len(calls) != 3 || !strings.HasPrefix(calls[1], "local build ") || !strings.HasPrefix(calls[2], "local version -m ") {
+					t.Errorf("Go calls = %q, want local version probe, build and stamp readback", calls)
+				}
+				info := fx.ReadBuildInfo(t, fx.InstallPath())
+				if info.Revision != fx.MainCommit(t) || info.Modified {
+					t.Errorf("installed build info = %+v, want main revision, unmodified", info)
+				}
+				return
+			}
+			if res.ExitCode == 0 {
+				t.Fatalf("unsupported version %s installed successfully", version)
+			}
+			installRequireLine(t, res.Stderr, "install: aborted: Go 1.26.x is required (found "+version+"); nothing replaced")
+			if len(calls) != 1 {
+				t.Errorf("Go calls after refused version: %q", calls)
+			}
+			if diffs := before.Diff(fx.SnapshotRefusalUntouched(t)); len(diffs) > 0 {
+				t.Errorf("toolchain refusal changed protected files:\n%s", strings.Join(diffs, "\n"))
+			}
+			if diffs := binBefore.Diff(testkit.SnapshotDir(t, fx.BinDir)); len(diffs) > 0 {
+				t.Errorf("toolchain refusal changed prior install:\n%s", strings.Join(diffs, "\n"))
+			}
+		})
+	}
+}
+
 // TestInstallRefusals: every checkout state the gate must reject. The tag
 // cases put a stale local main behind a detached HEAD, so only
 // a qualifying release tag at HEAD could let the install through.

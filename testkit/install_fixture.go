@@ -265,9 +265,10 @@ type InstallFixture struct {
 	// which does nothing. UseRecallHelper sets it to the testkit-built
 	// recall; a refusal case may set it to a bad value directly.
 	HelperBin string
-	// goShimDir is set only for build-info fault injection. Successful
-	// install cases always use the real Go executable on PATH.
-	goShimDir string
+	// Private subprocess overrides for fault injection and toolchain probes.
+	toolShimDir  string
+	goToolchain  string
+	gitCommonDir string
 }
 
 // UseLinkedWorktree moves the fixture to a clean detached linked worktree
@@ -278,6 +279,7 @@ func (f *InstallFixture) UseLinkedWorktree(t testing.TB) {
 	root := filepath.Join(filepath.Dir(f.Root), "linked-checkout")
 	f.git(t, "worktree", "add", "--quiet", "--detach", root, "HEAD")
 	f.Root = root
+	f.gitCommonDir = strings.TrimSpace(f.git(t, "rev-parse", "--path-format=absolute", "--git-common-dir"))
 	info, err := os.Lstat(filepath.Join(root, ".git"))
 	if err != nil || !info.Mode().IsRegular() {
 		t.Fatalf("install fixture: linked checkout must have a .git file: %v", err)
@@ -295,14 +297,54 @@ func (f *InstallFixture) OverrideBuildInfo(t testing.TB, output string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.goShimDir = t.TempDir()
 	script := "#!/bin/sh\n" +
 		"if [ \"$1\" = version ] && [ \"$2\" = -m ]; then\n" +
 		"  printf '%s' " + shellQuote(output) + "\n  exit 0\nfi\n" +
 		"exec " + shellQuote(goBin) + " \"$@\"\n"
-	if err := WriteExecutable(filepath.Join(f.goShimDir, "go"), []byte(script), 0o755); err != nil {
+	f.overrideInstallTool(t, "go", script)
+}
+
+func (f *InstallFixture) overrideInstallTool(t testing.TB, name, script string) {
+	t.Helper()
+	if f.toolShimDir == "" {
+		f.toolShimDir = t.TempDir()
+	}
+	if err := WriteExecutable(filepath.Join(f.toolShimDir, name), []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// ProbeGoToolchain reports a synthetic GOVERSION and logs every Go call.
+// It supplies GOTOOLCHAIN=auto; the shim refuses non-local selections before
+// reaching real Go, even when testing a removed or broken installer guard.
+func (f *InstallFixture) ProbeGoToolchain(t testing.TB, version string) string {
+	t.Helper()
+	goBin, err := exec.LookPath("go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	log := filepath.Join(t.TempDir(), "go-calls")
+	f.goToolchain = "auto"
+	f.overrideInstallTool(t, "go", "#!/bin/sh\n"+
+		"printf '%s %s\\n' \"$GOTOOLCHAIN\" \"$*\" >> "+shellQuote(log)+"\n"+
+		"[ \"$GOTOOLCHAIN\" = local ] || exit 97\n"+
+		"if [ \"$1\" = env ] && [ \"$2\" = GOVERSION ]; then\n"+
+		"  printf '%s\\n' "+shellQuote(version)+"\n  exit 0\nfi\n"+
+		"exec "+shellQuote(goBin)+" \"$@\"\n")
+	return log
+}
+
+// FailSourceCopy injects a copy failure after real cp has populated its
+// destination, exercising cleanup of both the source copy and binary temp.
+func (f *InstallFixture) FailSourceCopy(t testing.TB) {
+	t.Helper()
+	cpBin, err := exec.LookPath("cp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.overrideInstallTool(t, "cp", "#!/bin/sh\n"+
+		shellQuote(cpBin)+" \"$@\" || exit $?\n"+
+		"echo 'install fixture: injected copy failure' >&2\nexit 98\n")
 }
 
 // UseRecallHelper sets HelperBin to the recall binary testkit builds
@@ -738,19 +780,20 @@ func (f *InstallFixture) SnapshotCheckout(t testing.TB) DirSnapshot {
 
 // InstallUntouched snapshots every fixture directory `make install` must
 // leave as it was in the override mode (RunInstall): the checkout (see
-// SnapshotCheckout), TMPDIR, HOME, the state directory, and the autostart
-// directory and config home less the paths install owns there (recall's
+// SnapshotCheckout), linked worktree Git metadata, TMPDIR, HOME, the state
+// directory, and the autostart directory and config home less the paths
+// install owns there (recall's
 // autostart entry; the config home's recall/ directory holding
 // supervisor.yaml), so every other file in them must stay byte-identical.
 // The install directory is not included.
 type InstallUntouched struct {
-	Checkout, TmpDir, Home, Autostart, ConfigHome, State DirSnapshot
+	Checkout, TmpDir, Home, Autostart, ConfigHome, State, GitMetadata DirSnapshot
 }
 
 // SnapshotUntouched takes an InstallUntouched snapshot.
 func (f *InstallFixture) SnapshotUntouched(t testing.TB) InstallUntouched {
 	t.Helper()
-	return InstallUntouched{
+	u := InstallUntouched{
 		Checkout:   f.SnapshotCheckout(t),
 		TmpDir:     SnapshotDir(t, f.TmpDir),
 		Home:       SnapshotDir(t, f.Home),
@@ -758,6 +801,12 @@ func (f *InstallFixture) SnapshotUntouched(t testing.TB) InstallUntouched {
 		ConfigHome: SnapshotDir(t, f.ConfigHome, config.ConfigDirName),
 		State:      SnapshotDir(t, f.StateDir),
 	}
+	if f.gitCommonDir != "" {
+		// Includes the linked worktree index and the primary checkout's
+		// metadata: installs must never refresh either through the copy.
+		u.GitMetadata = SnapshotDir(t, f.gitCommonDir)
+	}
+	return u
 }
 
 // SnapshotRefusalUntouched is SnapshotUntouched for runs the gate refuses:
@@ -784,6 +833,7 @@ func (u InstallUntouched) Diff(after InstallUntouched) []string {
 		before, after DirSnapshot
 	}{
 		{"checkout", u.Checkout, after.Checkout},
+		{"Git metadata", u.GitMetadata, after.GitMetadata},
 		{"TMPDIR", u.TmpDir, after.TmpDir},
 		{"HOME", u.Home, after.Home},
 		{"autostart dir", u.Autostart, after.Autostart},
@@ -1305,8 +1355,12 @@ func (f *InstallFixture) installEnv(t testing.TB) []string {
 	if path == "" {
 		t.Fatalf("install fixture: PATH is empty")
 	}
-	if f.goShimDir != "" {
-		path = f.goShimDir + string(os.PathListSeparator) + path
+	if f.toolShimDir != "" {
+		path = f.toolShimDir + string(os.PathListSeparator) + path
+	}
+	toolchain := f.goToolchain
+	if toolchain == "" {
+		toolchain = "local"
 	}
 	caches := goCachePins(t)
 	return HermeticGitEnv([]string{
@@ -1321,7 +1375,7 @@ func (f *InstallFixture) installEnv(t testing.TB) []string {
 		"GOFLAGS=",
 		"GOPROXY=off",
 		"GOSUMDB=off",
-		"GOTOOLCHAIN=local",
+		"GOTOOLCHAIN=" + toolchain,
 		"GOWORK=off",
 	})
 }
@@ -1377,7 +1431,7 @@ type InstallBuildInfo struct {
 func (f *InstallFixture) ReadBuildInfo(t testing.TB, path string) InstallBuildInfo {
 	t.Helper()
 	cmd := exec.Command("go", "version", "-m", path)
-	cmd.Env = f.installEnv(t)
+	cmd.Env = append(f.installEnv(t), "GOTOOLCHAIN=local")
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("go version -m %s: %v\n%s", path, err, out)

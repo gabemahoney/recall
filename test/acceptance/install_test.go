@@ -17,8 +17,8 @@ package acceptance
 //     absent. The gate line names main or the tag, the stamp's
 //     revision is that commit, vcs.modified is true only for untracked
 //     files, and the dirty warning appears exactly then.
-//     Clean linked worktrees at main and a newer release tag use real Go
-//     too, covering .git files as well as primary .git directories.
+//     Linked worktrees at main and a newer release tag use real Go too,
+//     including untracked-dirty and ignored-clean states at main.
 //   - The default install location under HOME (binary, scripts, autostart
 //     entry and supervisor.yaml).
 //   - Atomic replacement and reinstall over a running binary.
@@ -111,9 +111,14 @@ func TestInstallProceedingStates(t *testing.T) {
 		wantTag      string
 		wantModified bool
 		linked       bool
+		linkedStates []testkit.InstallState
 	}{
 		{name: testkit.InstallClean.String()},
 		{name: "clean linked worktree at main", linked: true},
+		{name: "linked worktree with untracked files", linked: true,
+			linkedStates: []testkit.InstallState{testkit.InstallUntrackedOnly}, wantModified: true},
+		{name: "linked worktree with ignored files", linked: true,
+			linkedStates: []testkit.InstallState{testkit.InstallGitignoredOnly}},
 		{name: "clean linked worktree at a newer annotated release tag",
 			states:  []testkit.InstallState{testkit.InstallDetachedDifferentCommit},
 			tags:    []testkit.InstallTag{release},
@@ -144,6 +149,9 @@ func TestInstallProceedingStates(t *testing.T) {
 			fx.Tag(t, tc.tags...)
 			if tc.linked {
 				fx.UseLinkedWorktree(t)
+				if len(tc.linkedStates) > 0 {
+					fx.Apply(t, append([]testkit.InstallState{testkit.InstallDetachedMainCommit}, tc.linkedStates...)...)
+				}
 			}
 			accepted, wantRev := "main", ""
 			if tc.wantTag == "" {
@@ -293,40 +301,63 @@ func TestInstallAtomicReplacementAndReinstall(t *testing.T) {
 	}
 }
 
-// TestInstallBuildFailureKeepsPriorBinary: when main's commit passes the
-// gate but fails to compile, install exits non-zero, the prior binary is
+// TestInstallBuildFailureKeepsPriorBinary: when source copying or compilation
+// fails in an accepted checkout, install exits non-zero, the prior binary is
 // unchanged (same content and inode), no supervisor asset is written and
 // no temp file is left: the autostart directory is unchanged in full,
 // and the config home differs only by the empty recall/ directory install
 // creates (step 2, before the build) for an absent supervisor.yaml.
 func TestInstallBuildFailureKeepsPriorBinary(t *testing.T) {
 	t.Parallel()
-	fx := testkit.NewInstallFixture(t, testkit.InstallMainFailsToBuild)
-	fx.PlaceOldBinary(t, fx.BinDir)
-	binBefore := testkit.SnapshotDir(t, fx.BinDir)
-	before := fx.SnapshotUntouched(t)
-	autostartBefore := testkit.SnapshotDir(t, fx.AutostartDir)
-	configBefore := testkit.SnapshotDir(t, fx.ConfigHome)
+	cases := []struct {
+		name        string
+		linked      bool
+		copyFailure bool
+	}{
+		{name: "primary compile failure"},
+		{name: "linked compile failure", linked: true},
+		{name: "linked copy failure", linked: true, copyFailure: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			fx := testkit.NewInstallFixture(t, testkit.InstallMainFailsToBuild)
+			if tc.linked {
+				fx.UseLinkedWorktree(t)
+			}
+			wantFailure := "install: aborted: go build failed; nothing replaced"
+			if tc.copyFailure {
+				fx.FailSourceCopy(t)
+				wantFailure = "install: aborted: cannot prepare temporary source directory; nothing replaced"
+			}
+			fx.PlaceOldBinary(t, fx.BinDir)
+			binBefore := testkit.SnapshotDir(t, fx.BinDir)
+			before := fx.SnapshotUntouched(t)
+			autostartBefore := testkit.SnapshotDir(t, fx.AutostartDir)
+			configBefore := testkit.SnapshotDir(t, fx.ConfigHome)
 
-	res := fx.RunInstall(t)
-	if res.ExitCode == 0 {
-		t.Fatalf("make install exit 0 on a commit that does not compile\nstdout:\n%s", res.Stdout)
-	}
-	if !strings.Contains(res.Stderr, "go build failed") {
-		t.Errorf("stderr does not report the build failure:\n%s", res.Stderr)
-	}
-	if diffs := binBefore.Diff(testkit.SnapshotDir(t, fx.BinDir)); len(diffs) > 0 {
-		t.Errorf("install dir changed after a failed build:\n  %s", strings.Join(diffs, "\n  "))
-	}
-	if diffs := before.Diff(fx.SnapshotUntouched(t)); len(diffs) > 0 {
-		t.Errorf("install changed directories it must not touch:\n  %s", strings.Join(diffs, "\n  "))
-	}
-	if diffs := autostartBefore.Diff(testkit.SnapshotDir(t, fx.AutostartDir)); len(diffs) > 0 {
-		t.Errorf("autostart dir changed after a failed build:\n  %s", strings.Join(diffs, "\n  "))
-	}
-	wantConfig := []string{"added: " + filepath.Base(filepath.Dir(fx.ConfigPath()))}
-	if diffs := configBefore.Diff(testkit.SnapshotDir(t, fx.ConfigHome)); strings.Join(diffs, "\n") != strings.Join(wantConfig, "\n") {
-		t.Errorf("config home changes after a failed build = %q, want only the empty config dir %q", diffs, wantConfig)
+			res := fx.RunInstall(t)
+			if res.ExitCode == 0 {
+				t.Fatalf("make install exit 0 with an injected failure\nstdout:\n%s", res.Stdout)
+			}
+			installRequireLine(t, res.Stderr, wantFailure)
+			if tc.copyFailure {
+				installRequireLine(t, res.Stderr, "install fixture: injected copy failure")
+			}
+			if diffs := binBefore.Diff(testkit.SnapshotDir(t, fx.BinDir)); len(diffs) > 0 {
+				t.Errorf("install dir changed after a failed build:\n  %s", strings.Join(diffs, "\n  "))
+			}
+			if diffs := before.Diff(fx.SnapshotUntouched(t)); len(diffs) > 0 {
+				t.Errorf("install changed directories it must not touch:\n  %s", strings.Join(diffs, "\n  "))
+			}
+			if diffs := autostartBefore.Diff(testkit.SnapshotDir(t, fx.AutostartDir)); len(diffs) > 0 {
+				t.Errorf("autostart dir changed after a failed build:\n  %s", strings.Join(diffs, "\n  "))
+			}
+			wantConfig := []string{"added: " + filepath.Base(filepath.Dir(fx.ConfigPath()))}
+			if diffs := configBefore.Diff(testkit.SnapshotDir(t, fx.ConfigHome)); strings.Join(diffs, "\n") != strings.Join(wantConfig, "\n") {
+				t.Errorf("config home changes after a failed build = %q, want only the empty config dir %q", diffs, wantConfig)
+			}
+		})
 	}
 }
 
