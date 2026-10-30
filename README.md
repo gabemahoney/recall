@@ -22,7 +22,7 @@ STATE="$HOME/.local/share/recall"              # recall's default state director
 
 - **Tools:** bash 5.1+, `flock` and `setsid` (util-linux), GNU coreutils, git,
   make, curl, python3, tar with xz, openssl and `ss` (Ubuntu 22.04 has all).
-- **Go 1.26** (`go.mod` names 1.26.1), with `~/.local/bin` on `PATH`:
+- **Local Go 1.26.x** (`go.mod` names 1.26.1), with `~/.local/bin` on `PATH`:
 
   ```
   curl -fsSL https://go.dev/dl/go1.26.1.linux-amd64.tar.gz | sudo tar -C /usr/local -xz

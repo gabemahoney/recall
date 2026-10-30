@@ -114,7 +114,9 @@ session in the bot's working directory.
 
 ## Install
 
-Prerequisites: Go, git and make. From a checkout whose HEAD is local
+Prerequisites: local Go 1.26.x, git, make and GNU coreutils. `make install`
+sets `GOTOOLCHAIN=local` and rejects other Go versions before building;
+it does not switch or download toolchains. From a checkout whose HEAD is local
 `main`'s commit, or the commit of an annotated `vX.Y.Z` release tag (see
 [Checkout state](#checkout-state)), run:
 
@@ -344,8 +346,18 @@ restart reminder for the directory it installed to:
 install: restarted nothing; to run the new version: <dir>/recall supervise stop && <dir>/recall-supervise-start
 ```
 
-Install leaves no binary in the repo root and creates no temporary
-directories.
+### Temporary install space
+
+Install leaves no binary or build scratch in the checkout. Linked worktrees
+and other checkouts with a `.git` file build from a private full source copy
+at `<install directory>/.recall.source.XXXXXXXXXX/tree`. Reserve space beside
+the destination binary for the whole working tree, including untracked and
+ignored files; GNU `cp` uses copy-on-write when the filesystem supports it.
+
+The copy must be removed before any installed file is replaced; cleanup
+failure aborts and names the directory. Exit and interruption cleanup also
+remove the copy and temporary install files. SIGKILL or a cleanup I/O failure
+can leave `.recall.source.*` directories or `.<name>.install.*` files behind.
 
 ---
 

@@ -439,6 +439,14 @@ the config template alongside the binary. The assets are tracked files in
 `deploy/`, also embedded by the `deploy` package so tests check the same
 bytes install copies.
 
+- **Native VCS verification.** For `.git`-file checkouts, install uses the
+  [private source copy](../operator/setup.md#temporary-install-space) with
+  its `.git` file replaced by a symlink to the real Git directory, because
+  Go 1.26's VCS discovery requires a directory. `GIT_WORK_TREE` selects the
+  copy and `GIT_OPTIONAL_LOCKS=0` prevents optional index writes. The copy's
+  status must match the checkout gate before Go builds with
+  `-buildvcs=true`. The binary's native `vcs.revision` and `vcs.modified`
+  must match the accepted commit and gate verdict before replacement.
 - **Write-then-rename.** Each script, the autostart entry and the binary is
   written in full to a temporary file beside its destination and renamed
   over it. Rationale: bash reads a script incrementally while it runs, so
