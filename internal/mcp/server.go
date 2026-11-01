@@ -1237,9 +1237,6 @@ func handleQuery(ctx context.Context, req *sdk.CallToolRequest, fn QueryFunc, re
 		if args.Text != "" {
 			offenders = append(offenders, "text")
 		}
-		if args.Intent != "" {
-			offenders = append(offenders, "intent")
-		}
 		if args.Mode != "" {
 			offenders = append(offenders, "mode")
 		}
@@ -1249,17 +1246,17 @@ func handleQuery(ctx context.Context, req *sdk.CallToolRequest, fn QueryFunc, re
 		if args.Scope != "" {
 			offenders = append(offenders, "scope")
 		}
-		if args.Author != "" {
-			offenders = append(offenders, "author")
-		}
-		if args.Poster != nil {
-			offenders = append(offenders, "poster")
-		}
 		if args.After != "" {
 			offenders = append(offenders, "after")
 		}
 		if args.Before != "" {
 			offenders = append(offenders, "before")
+		}
+		if args.Author != "" {
+			offenders = append(offenders, "author")
+		}
+		if args.Poster != nil {
+			offenders = append(offenders, "poster")
 		}
 		if len(args.Filters) > 0 {
 			offenders = append(offenders, "filters")
@@ -1272,6 +1269,9 @@ func handleQuery(ctx context.Context, req *sdk.CallToolRequest, fn QueryFunc, re
 		}
 		if args.HalfLifeDays != nil {
 			offenders = append(offenders, "half_life_days")
+		}
+		if args.Intent != "" {
+			offenders = append(offenders, "intent")
 		}
 		if len(offenders) > 0 {
 			return handlerRejection(record, queryToolName, rawArgs, fmt.Sprintf(

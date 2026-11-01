@@ -6095,6 +6095,12 @@ and `max_total`. The `--json` flag is presentation, and `--state-dir`,
 `--principal` and `--principal-env` are environment — they are allowed
 alongside `--cursor` and are never offenders.
 
+A query names its offenders in the order `text`, `mode`, `source`, `scope`,
+`after`, `before`, `author`, `poster`, `filters`, `k`, `max_total`,
+`half_life_days`, `intent` on both surfaces, each in its own spelling: the CLI
+writes the positional as `[text]` and the flags as `--filter`, `--max-total`
+and so on.
+
 The Topic reads follow the same rule with their own fresh parameters: `key`
 (`get`, the CLI positional, and `search`), `k`, `max_total`, `owner` and
 `intent`; `search` adds `text` (the CLI positional) first and `mode` after
