@@ -926,13 +926,19 @@ func TestConnectorScheduler_StopIsBoundedByItsContext(t *testing.T) {
 	const bound = 50 * time.Millisecond
 	ctx, cancel := context.WithTimeout(context.Background(), bound)
 	defer cancel()
+	deadline, _ := ctx.Deadline()
 	began := time.Now()
 	err := sched.Stop(ctx)
-	took := time.Since(began)
+	returned := time.Now()
+	took := returned.Sub(began)
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Errorf("Stop with a wedged loop = %v, want the deadline error", err)
 	}
-	if took < bound || took > bound+time.Second {
+	// Context creation precedes the stopwatch; use its actual deadline.
+	if returned.Before(deadline) {
+		t.Errorf("Stop returned before its context deadline by %s", deadline.Sub(returned))
+	}
+	if took > bound+time.Second {
 		t.Errorf("Stop returned after %s, want about its %s deadline", took, bound)
 	}
 }
