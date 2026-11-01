@@ -110,6 +110,10 @@ type stubBatchInvoker struct {
 	LastInputPath  string
 	LastOutputPath string
 	Invocations    int
+
+	// BeforeInvoke varies a sequence of fresh planning passes. Called after
+	// recording the call and paths, before applying the configured outcome.
+	BeforeInvoke func(*stubBatchInvoker)
 }
 
 // newStubBatchInvoker constructs a stub with default name "stub" and
@@ -136,6 +140,9 @@ func (s *stubBatchInvoker) Invoke(ctx context.Context, inputPath, outputPath str
 	s.Invocations++
 	s.LastInputPath = inputPath
 	s.LastOutputPath = outputPath
+	if s.BeforeInvoke != nil {
+		s.BeforeInvoke(s)
+	}
 
 	if s.InvokeErr != nil {
 		return s.InvokeErr

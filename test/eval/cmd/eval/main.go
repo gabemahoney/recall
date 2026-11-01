@@ -9,7 +9,11 @@
 //
 //	go run ./test/eval/cmd/eval [-root test/eval]
 //	                            [-state-dir DIR] [-query id] [-out FILE]
-//	                            [-force-max-total N]
+//	                            [-force-max-total N] [-repeats N]
+//
+// -repeats N (default 1) acquires fresh plans for each run. For N > 1, stdout
+// summarizes grade-count means and spread, and -out contains an aggregate with
+// every individual report. N = 1 preserves the single-run output and report.
 //
 // -force-max-total N pins the recall --max-total delivery budget onto EVERY
 // invocation in the run, overriding the eval-planner's per-query choice. It
@@ -92,6 +96,7 @@ func run() error {
 	stateDir := flag.String("state-dir", "", "recall state directory (default: a fresh temp dir, removed on exit)")
 	only := flag.String("query", "", "run only the query with this id")
 	out := flag.String("out", "", "report path (default <root>/results/last-run.json)")
+	repeats := flag.Int("repeats", 1, "number of fresh planner runs (>=1; multiple runs report grade-count mean and spread)")
 	// -force-max-total pins recall --max-total onto every invocation (0 = off,
 	// matching the Plan.MaxTotal absent sentinel). Validated below: value >= 1
 	// when provided; 0 is off; negatives are rejected — mirroring Plan.MaxTotal,
@@ -100,6 +105,9 @@ func run() error {
 	forceMaxTotal := flag.Int("force-max-total", 0, "pin recall --max-total onto every invocation for a depth sweep (>=1; 0 = off; overrides the planner's per-query choice, aborts on planner conflict)")
 	flag.Parse()
 
+	if *repeats < 1 {
+		return fmt.Errorf("-repeats: must be >= 1 (got %d)", *repeats)
+	}
 	if *forceMaxTotal < 0 {
 		return fmt.Errorf("-force-max-total: must be >= 1 (got %d); use 0 or omit to disable", *forceMaxTotal)
 	}
@@ -255,21 +263,34 @@ func run() error {
 		OutputPath:    outputPath,
 		ForceMaxTotal: *forceMaxTotal,
 	}
-	fmt.Printf("running %d queries ...\n", len(queries))
-	rep, err := runner.RunAll(ctx, queries, os.Stdout)
-	if err != nil {
-		return err
-	}
-
-	harness.SortResults(rep.Results)
-	harness.PrintReport(os.Stdout, rep)
-
 	outPath := *out
 	if outPath == "" {
 		outPath = filepath.Join(*root, "results", "last-run.json")
 	}
-	if err := harness.WriteReport(rep, outPath); err != nil {
-		return err
+	if *repeats == 1 {
+		fmt.Printf("running %d queries ...\n", len(queries))
+		rep, err := runner.RunAll(ctx, queries, os.Stdout)
+		if err != nil {
+			return err
+		}
+		harness.SortResults(rep.Results)
+		harness.PrintReport(os.Stdout, rep)
+		if err := harness.WriteReport(rep, outPath); err != nil {
+			return err
+		}
+	} else {
+		fmt.Printf("running %d queries, %d repeats ...\n", len(queries), *repeats)
+		rep, err := runner.RunRepeated(ctx, queries, *repeats, os.Stdout)
+		if err != nil {
+			return err
+		}
+		for _, run := range rep.Reports {
+			harness.SortResults(run.Results)
+		}
+		harness.PrintRepeatedReport(os.Stdout, rep)
+		if err := harness.WriteRepeatedReport(rep, outPath); err != nil {
+			return err
+		}
 	}
 	fmt.Printf("report written to %s\n", outPath)
 	return nil

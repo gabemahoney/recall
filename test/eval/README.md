@@ -227,8 +227,8 @@ grader consumes only the first 100 delivered envelopes (pinned to recall's
 that head counts as not surfaced. Item-set
 grading penalizes extras, so grading a deep delivery (e.g. 500 results)
 would collapse grades at every sweep point regardless of ranking quality;
-a constant head holds the graded window fixed so grade deltas are
-attributable to ranking depth. The full delivered count is still surfaced
+a constant head keeps the graded window from confounding the sweep.
+Planner variation still affects grades. The full delivered count is surfaced
 per query (`envelopes`, `returned_item_ids`) — only the grader's view is
 truncated. In practice the `query` command delivers one page of
 `min(--k, --max-total)` envelopes (default `--k` is 25) and the harness
@@ -240,15 +240,30 @@ The report records the run's own conditions so a sweep artifact is
 self-describing: `forced_max_total` (the value forced, omitted when off)
 and `graded_head` (the head size the grader consumed, omitted when off).
 
-**Running a sweep.** Loop over the depth-emulating budget values and write
-one report per value:
+**Running a sweep.** Use `-repeats N` (default `1`, must be `>= 1`) to
+plan, execute and grade the selected queries afresh at each repeat, sharing
+the loaded corpus and state. Plans are never replayed. Write one aggregate
+per budget value:
 
     for n in 101 250 500 5000; do
-      go run ./test/eval/cmd/eval -force-max-total "$n" \
+      go run ./test/eval/cmd/eval -force-max-total "$n" -repeats 3 \
         -out "test/eval/results/sweep-$n.json"
     done
 
-Compare the `rollup` and `category_rollup` across the resulting reports.
+Both `3` repeats and the `5000` full-corpus budget are illustrative. Choose
+the repetition count from the observed spread; no fixed count establishes
+statistical significance. Calibrate the full-corpus budget to the actual
+corpus being evaluated.
+
+For `N > 1`, `-out` JSON retains all individual `reports` in repeat order
+and records `repeats`, overall `grade_counts` and `category_grade_counts`.
+Compare their per-grade count `mean`, `min`, `max` and `sample_stddev`
+across budgets; absent grades count as zero. Sample standard deviation
+uses `N-1` (zero for one sample). The console prints the same summaries.
+`N = 1` preserves the existing single-run output and report format.
+A whole-run failure in any repeat, including a planner conflict, aborts
+without writing a partial successful aggregate; per-query failures retain
+their existing F grades.
 
 ## The batch planner
 
@@ -512,9 +527,9 @@ eval-planner skill so compliance is possible; it is not a hidden trap.
 
 The rollup (`A/B/C/D/F` counts) is the headline. `rollup` counts every
 graded query in the run; `category_rollup` holds the same counts per
-category (category → grade → count). Planner output varies between
-runs, so judge a change by the mean and spread of the rollup over
-repeated `-out` runs, not by a single rollup.
+category (category → grade → count). Use the
+[`-repeats` summaries](#forcing---max-total-for-a-depth-sweep) to judge
+changes against planner variation.
 
 **Comparability rule.** Compare a historical 20-query rollup only with
 the subtotal of the seven pre-existing categories taken from

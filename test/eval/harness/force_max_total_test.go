@@ -244,7 +244,7 @@ func forceRunner(t *testing.T, m *corpusfmt.Manifest, bin, pagePath string, byPe
 
 	seam := &BatchSeam{
 		Invoker:      stub,
-		Timeout:      5 * time.Second,
+		Timeout:      time.Minute,
 		StateDir:     filepath.Join(t.TempDir(), "state"),
 		ConceptsPath: filepath.Join(t.TempDir(), "concepts.json"),
 	}

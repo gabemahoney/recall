@@ -124,6 +124,8 @@ type Runner struct {
 	// free paths for the single batch invocation's input and output
 	// files. The caller (cmd/eval/main.go) owns creating and cleaning
 	// them; the runner only reads/writes at these locations.
+	// RunRepeated instead creates and cleans fresh files in a temporary
+	// subdirectory of InputPath's directory for each repeat.
 	InputPath  string
 	OutputPath string
 
@@ -479,6 +481,10 @@ func (r *Runner) userName(id string) string {
 // WriteReport writes the JSON report, creating the directory if
 // needed.
 func WriteReport(rep *Report, path string) error {
+	return writeReport(rep, path)
+}
+
+func writeReport(rep any, path string) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return fmt.Errorf("harness: mkdir results: %w", err)
 	}
