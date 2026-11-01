@@ -49,6 +49,26 @@ binary to the host, point `embedder.binary` at it, restart the supervisor
 (`recall supervise stop`, then the start command) and repeat the
 [GPU proof](#gpu-proof).
 
+For CUDA 12.8, [issue #1, point 3](https://github.com/gabemahoney/semantic-search/issues/1)
+reports that these packages from NVIDIA's apt repository sufficed instead of
+the full `cuda-toolkit-12-8` metapackage:
+
+```text
+cuda-compiler-12-8
+cuda-libraries-dev-12-8
+cuda-cccl-12-8
+cuda-nvml-dev-12-8
+cuda-driver-dev-12-8
+```
+
+The reported build used Ubuntu with glibc 2.39, an RTX 4090,
+`nvcc` 12.8.93 and TEI v1.9.4 with `CUDA_COMPUTE_CAP=89` and the
+`candle-cuda`, `http` and `dynamic-linking` features. This package set has
+not been independently validated here or established as a minimum for other
+toolkit versions, distributions or GPUs. These are build dependencies; the
+[runtime-only download](#step-3-cuda-runtime-only-if-step-2-failed) supplies
+runtime libraries, not the compiler and development files needed to build TEI.
+
 ### Writing the secrets file
 
 **Operator-only.** Write recall's secrets file and every secret in it, with
