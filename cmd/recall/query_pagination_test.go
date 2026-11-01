@@ -249,16 +249,30 @@ func TestQueryPagination_MalformedCursorRejected_P(t *testing.T) {
 	isolate(t)
 	h := testkit.Load(t)
 
+	const token = "not-a-valid-base64url-cursor-token!!!"
 	code, _, stderr := runP(t,
 		"--state-dir", h.StateDir,
 		"query",
-		"--cursor", "not-a-valid-base64url-cursor-token!!!",
+		"--cursor", token,
 	)
 	if code == 0 {
 		t.Fatalf("malformed --cursor must exit non-zero")
 	}
 	if !strings.Contains(stderr, "--cursor") {
 		t.Fatalf("stderr must name --cursor for a codec re-issue error; got %q", stderr)
+	}
+	// The flag names the parameter once, replacing the codec's own
+	// "cursor: " word rather than stacking on it.
+	_, derr := core.DecodeCursor(token)
+	if derr == nil {
+		t.Fatalf("premise: the codec accepted the cursor")
+	}
+	reason, ok := strings.CutPrefix(derr.Error(), "cursor: ")
+	if !ok {
+		t.Fatalf("codec message %q lacks the %q prefix", derr.Error(), "cursor: ")
+	}
+	if want := "recall: --cursor: " + reason + "\n"; stderr != want {
+		t.Fatalf("stderr %q; want %q", stderr, want)
 	}
 }
 

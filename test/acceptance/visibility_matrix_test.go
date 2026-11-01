@@ -1856,9 +1856,16 @@ func TestVisibilityMatrix_CursorReplay(t *testing.T) {
 					if !errorsAsCursor(derr, &cerr) {
 						t.Fatalf("codec decode = %v; want the wrong-operation cursor error", derr)
 					}
+					// Each surface names the parameter once: MCP adds only the
+					// tool name to the codec's "cursor: " message, the CLI
+					// replaces that word with its flag.
+					reason, ok := strings.CutPrefix(cerr.Error(), "cursor: ")
+					if !ok {
+						t.Fatalf("codec message %q lacks the %q prefix", cerr.Error(), "cursor: ")
+					}
 					want := map[string]string{
-						testkit.StatusSurfaceCLI: testkit.CLIRefusalPrefix + "--cursor: " + cerr.Error(),
-						testkit.StatusSurfaceMCP: tgt.tool + ": cursor: " + cerr.Error(),
+						testkit.StatusSurfaceCLI: testkit.CLIRefusalPrefix + "--cursor: " + reason,
+						testkit.StatusSurfaceMCP: tgt.tool + ": " + cerr.Error(),
 					}
 					got := tgt.present(t, ctx, is.cursor)
 					for s, w := range want {

@@ -192,7 +192,10 @@ func TestCheckPosterEquivalence_AcceptsOnlyTheConventions(t *testing.T) {
 			"mcp": {Surface: StatusSurfaceMCP, Op: op, ErrText: mcpText, IsError: true},
 		}
 	}
-	const reissue = "cursor: issued by a different operation; re-issue the query from page 1"
+	// reissue is the codec's wrong-operation reason without its "cursor: "
+	// word: each surface names the parameter once, the CLI as --cursor, MCP
+	// as the codec's own "cursor: ".
+	const reissue = "issued by a different operation; re-issue the query from page 1"
 
 	passing := []struct {
 		name    string

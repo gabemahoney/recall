@@ -610,11 +610,11 @@ func TestPosterMCP_ResultIsJSONOfClosureResult(t *testing.T) {
 
 // TestPosterMCP_CursorErrorWordedLikeQuery pins surface-internal parity for
 // cursor rejections: a cursor the core rejects reads the same on
-// recall_poster_list as on recall_query — "<tool>: cursor: " followed by the
+// recall_poster_list as on recall_query — "<tool>: " followed by the
 // codec's message. The errors are the real codec's wrong-operation
 // rejections: a poster-list cursor handed to the query, and a
 // query cursor handed to the poster list. The codec's message itself begins
-// "cursor: ", so on both tools the word appears twice; the doubling is
+// "cursor: ", so on both tools the word appears once; the wording is
 // pinned here as shared behaviour, so a change to it is a change to both.
 func TestPosterMCP_CursorErrorWordedLikeQuery(t *testing.T) {
 	posterToken, err := core.EncodePosterListCursor(&core.PosterListCursor{IncludeGone: true, K: 1, MaxTotal: 2, Delivered: 1, After: mcpTestPosterID})
@@ -645,7 +645,7 @@ func TestPosterMCP_CursorErrorWordedLikeQuery(t *testing.T) {
 		t.Fatalf("IsError: poster list=%v query=%v; want both true", posterRes.IsError, queryRes.IsError)
 	}
 	posterText, queryText := textOfResult(posterRes), textOfResult(queryRes)
-	const want = ": cursor: cursor: issued by a different operation; re-issue the query from page 1"
+	const want = ": cursor: issued by a different operation; re-issue the query from page 1"
 	if posterText != posterListToolName+want {
 		t.Errorf("poster list text = %q; want %q", posterText, posterListToolName+want)
 	}

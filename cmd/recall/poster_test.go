@@ -339,7 +339,8 @@ func TestPosterCLI_CursorChainWalk(t *testing.T) {
 
 // TestPosterCLI_QueryCursorRejected pins that a cursor issued by `recall
 // query` is refused by `recall poster list` under the flag name with
-// the codec's re-issue guidance.
+// the codec's re-issue guidance, the parameter named once: the flag
+// replaces the codec's own "cursor: " word.
 func TestPosterCLI_QueryCursorRejected(t *testing.T) {
 	isolateConnectorCLI(t)
 	stateDir, _ := loadPosterBasePS(t)
@@ -349,8 +350,19 @@ func TestPosterCLI_QueryCursorRejected(t *testing.T) {
 	}
 
 	stderr := runPosterFailPS(t, stateDir, "poster", "list", "--cursor", tok)
-	if !strings.HasPrefix(stderr, "recall: --cursor: ") || !strings.Contains(stderr, "different operation") || !strings.Contains(stderr, "re-issue") {
+	if !strings.Contains(stderr, "different operation") || !strings.Contains(stderr, "re-issue") {
 		t.Fatalf("stderr %q: want the --cursor wrong-operation rejection with re-issue guidance", stderr)
+	}
+	_, derr := core.DecodePosterListCursor(tok)
+	if derr == nil {
+		t.Fatalf("premise: the codec accepted the cursor")
+	}
+	reason, ok := strings.CutPrefix(derr.Error(), "cursor: ")
+	if !ok {
+		t.Fatalf("codec message %q lacks the %q prefix", derr.Error(), "cursor: ")
+	}
+	if want := "recall: --cursor: " + reason + "\n"; stderr != want {
+		t.Fatalf("stderr %q; want %q", stderr, want)
 	}
 }
 

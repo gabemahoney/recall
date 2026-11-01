@@ -755,8 +755,9 @@ func (d *boundaryDeps) deps() Deps {
 func TestMCPHandlerBoundaryRule_ClosureInvokedNoRow(t *testing.T) {
 	// A CursorError reshaped by reshapeQueryError: the handler runs the Query
 	// closure (a cursor resume dispatches to the core), which returns the typed
-	// error; the tool-error text carries the reshaped "cursor:" prefix.
-	cursorErr := &core.CursorError{Kind: core.CursorErrMalformed, Msg: "cursor decode failed; re-issue the query"}
+	// error; its message already starts "cursor: " as the core's codec
+	// messages do, so the tool-error text adds only the tool name.
+	cursorErr := &core.CursorError{Kind: core.CursorErrMalformed, Msg: "cursor: malformed base64; re-issue the query from page 1"}
 
 	// The real codec's rejection of a query cursor handed to the poster
 	// list: what core.PosterList returns for it.
@@ -851,7 +852,7 @@ func TestMCPHandlerBoundaryRule_ClosureInvokedNoRow(t *testing.T) {
 		},
 		{
 			// Query closure returns a CursorError → reshapeQueryError restates
-			// it with the "cursor:" prefix, no row.
+			// it under the tool name, "cursor:" once, no row.
 			name: "query/cursor-error-reshaped",
 			tool: queryToolName,
 			raw:  json.RawMessage(`{"cursor":"opaque"}`),
@@ -862,7 +863,7 @@ func TestMCPHandlerBoundaryRule_ClosureInvokedNoRow(t *testing.T) {
 					},
 				}
 			},
-			wantMsg:   "recall_query: cursor: cursor decode failed; re-issue the query",
+			wantMsg:   "recall_query: cursor: malformed base64; re-issue the query from page 1",
 			wantQuery: 1,
 		},
 		{
@@ -916,10 +917,10 @@ func TestMCPHandlerBoundaryRule_ClosureInvokedNoRow(t *testing.T) {
 		},
 		{
 			// Poster-list closure rejects another operation's cursor: the
-			// codec's text under recall_query's "cursor: " convention. The
-			// codec's own message already starts "cursor: ", so the word
-			// repeats — exactly as recall_query renders its own cursor
-			// errors (poster_test.go pins that parity).
+			// codec's text under the tool name. The codec's own message
+			// already starts "cursor: ", so the word appears once — exactly
+			// as recall_query renders its own cursor errors (poster_test.go
+			// pins that parity).
 			name: "poster-list/cursor-wrong-operation",
 			tool: posterListToolName,
 			raw:  json.RawMessage(`{"cursor":"opaque"}`),
@@ -930,7 +931,7 @@ func TestMCPHandlerBoundaryRule_ClosureInvokedNoRow(t *testing.T) {
 					},
 				}
 			},
-			wantMsg:        "recall_poster_list: cursor: cursor: issued by a different operation; re-issue the query from page 1",
+			wantMsg:        "recall_poster_list: cursor: issued by a different operation; re-issue the query from page 1",
 			wantPosterList: 1,
 		},
 		{
@@ -982,8 +983,8 @@ func TestMCPHandlerBoundaryRule_ClosureInvokedNoRow(t *testing.T) {
 			wantPosterLookup: 1,
 		},
 		{
-			// Another operation's cursor, under recall_query's
-			// "cursor: " convention, as on recall_poster_list.
+			// Another operation's cursor, worded as recall_query's and
+			// recall_poster_list's: "cursor: " once.
 			name: "poster-lookup/cursor-wrong-operation",
 			tool: posterLookupToolName,
 			raw:  json.RawMessage(`{"cursor":"opaque"}`),
@@ -994,7 +995,7 @@ func TestMCPHandlerBoundaryRule_ClosureInvokedNoRow(t *testing.T) {
 					},
 				}
 			},
-			wantMsg:          "recall_poster_lookup: cursor: cursor: issued by a different operation; re-issue the query from page 1",
+			wantMsg:          "recall_poster_lookup: cursor: issued by a different operation; re-issue the query from page 1",
 			wantPosterLookup: 1,
 		},
 		{
@@ -1038,7 +1039,7 @@ func TestMCPHandlerBoundaryRule_ClosureInvokedNoRow(t *testing.T) {
 					},
 				}
 			},
-			wantMsg:                 "recall_poster_conversations: cursor: cursor: issued by a different operation; re-issue the query from page 1",
+			wantMsg:                 "recall_poster_conversations: cursor: issued by a different operation; re-issue the query from page 1",
 			wantPosterConversations: 1,
 		},
 		{
@@ -1080,7 +1081,7 @@ func TestMCPHandlerBoundaryRule_ClosureInvokedNoRow(t *testing.T) {
 					},
 				}
 			},
-			wantMsg:                 "recall_conversation_members: cursor: cursor: issued by a different operation; re-issue the query from page 1",
+			wantMsg:                 "recall_conversation_members: cursor: issued by a different operation; re-issue the query from page 1",
 			wantConversationMembers: 1,
 		},
 		{

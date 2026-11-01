@@ -680,9 +680,16 @@ func TestCrossSurfaceCursor_OperationBinding(t *testing.T) {
 					if !errors.Is(derr, core.ErrCursorOperation) || !errors.As(derr, &cerr) || !strings.Contains(cerr.Msg, "re-issue") {
 						t.Fatalf("codec decode = %v; want the wrong-operation cursor error with re-issue guidance", derr)
 					}
+					// Each surface names the parameter once: MCP adds only the
+					// tool name to the codec's "cursor: " message, the CLI
+					// replaces that word with its flag.
+					reason, ok := strings.CutPrefix(cerr.Error(), "cursor: ")
+					if !ok {
+						t.Fatalf("codec message %q lacks the %q prefix", cerr.Error(), "cursor: ")
+					}
 					want = map[string]string{
-						testkit.StatusSurfaceCLI: testkit.CLIRefusalPrefix + "--cursor: " + cerr.Error(),
-						testkit.StatusSurfaceMCP: target.tool + ": cursor: " + cerr.Error(),
+						testkit.StatusSurfaceCLI: testkit.CLIRefusalPrefix + "--cursor: " + reason,
+						testkit.StatusSurfaceMCP: target.tool + ": " + cerr.Error(),
 					}
 				}
 				got := target.present(t, ctx, issuer.cursor)
