@@ -193,12 +193,25 @@ func TestMCPHandlerRejectionRecording(t *testing.T) {
 		},
 		{
 			// poster beside its canonical neighbours, given in reverse key
-			// order: offenders are named in canonical order with poster
-			// right after author and before after.
+			// order: offenders are named in canonical order, after before
+			// author and poster right after author.
 			name:         "query/cursor-exclusivity-poster-combined-order",
 			tool:         queryToolName,
-			raw:          json.RawMessage(`{"cursor":"opaque","after":"2026-01-01T00:00:00Z","poster":"` + mcpTestPosterID + `","author":"` + mcpTestPosterIDOther + `"}`),
-			wantMsg:      "recall_query: cursor is exclusive with fresh-query parameters; remove: author, poster, after",
+			raw:          json.RawMessage(`{"cursor":"opaque","poster":"` + mcpTestPosterID + `","author":"` + mcpTestPosterIDOther + `","after":"2026-01-01T00:00:00Z"}`),
+			wantMsg:      "recall_query: cursor is exclusive with fresh-query parameters; remove: after, author, poster",
+			pinExactText: true,
+		},
+		{
+			// Every fresh parameter, in scrambled key order: each is named
+			// in the CLI's cursorConflictFlags order (positional text
+			// first, intent last), in snake_case.
+			name: "query/cursor-exclusivity-every-fresh-parameter",
+			tool: queryToolName,
+			raw: json.RawMessage(`{"half_life_days":7,"k":5,"intent":"q","filters":[{"key":"k"}],"before":"2026-02-01T00:00:00Z",` +
+				`"poster":"` + mcpTestPosterID + `","max_total":10,"author":"` + mcpTestPosterIDOther + `","after":"2026-01-01T00:00:00Z",` +
+				`"scope":"s","source":"src","mode":"lexical","text":"x","cursor":"opaque"}`),
+			wantMsg: "recall_query: cursor is exclusive with fresh-query parameters; remove: " +
+				"text, mode, source, scope, after, before, author, poster, filters, k, max_total, half_life_days, intent",
 			pinExactText: true,
 		},
 		{

@@ -530,8 +530,9 @@ func TestQueryFlags_IntentWithCursorRejected_B(t *testing.T) {
 // fresh-query flag on cursorConflictFlags. Alone beside --cursor it exits
 // non-zero and the offender list is exactly --poster; beside other
 // fresh-query flags given in reverse argv order, the offenders are named
-// in canonical cursorConflictFlags order (--author, --poster, --filter).
-// The exclusivity check runs before any DB access or poster resolution, so
+// in canonical cursorConflictFlags order (--author, --poster, --filter);
+// with every fresh flag and [text], [text] leads and --intent ends the list,
+// the order recall_query shares. The exclusivity check runs before any DB access or poster resolution, so
 // a bogus cursor and an unopened state dir suffice.
 func TestQueryFlags_PosterWithCursorRejected_B(t *testing.T) {
 	cases := []struct {
@@ -547,6 +548,15 @@ func TestQueryFlags_PosterWithCursorRejected_B(t *testing.T) {
 			name:      "poster_between_author_and_filter_in_reverse_argv_order",
 			fresh:     []string{"--filter", "k=v", "--poster", testkit.ContractPosterID, "--author", testkit.ContractPosterIDOther},
 			offenders: "--author, --poster, --filter",
+		},
+		{
+			name: "every_fresh_flag_and_text_out_of_order",
+			fresh: []string{"--intent", "q", "--half-life-days", "7", "--max-total", "10", "--k", "5",
+				"--filter", "k=v", "--poster", testkit.ContractPosterID, "--author", testkit.ContractPosterIDOther,
+				"--before", "2026-02-01T00:00:00Z", "--after", "2026-01-01T00:00:00Z", "x",
+				"--scope", "s", "--source", "src", "--mode", "lexical"},
+			offenders: "[text], --mode, --source, --scope, --after, --before, --author, --poster, --filter, " +
+				"--k, --max-total, --half-life-days, --intent",
 		},
 	}
 	for _, tc := range cases {

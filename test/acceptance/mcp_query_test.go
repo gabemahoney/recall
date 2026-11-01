@@ -37,6 +37,7 @@ package acceptance
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"testing"
 
@@ -305,13 +306,9 @@ func TestMCPQuery_CursorRoundTrip(t *testing.T) {
 // stays asserted.
 const intentRequiredSubstr = "intent is required on fresh queries"
 
-// cursorExclusiveSubstr is the cursor-exclusivity refusal prefix;
-// the offender list follows. intentOffenderToken is the token intent
-// contributes to that list when supplied alongside a cursor.
-const (
-	cursorExclusiveSubstr = "cursor is exclusive with fresh-query parameters"
-	intentOffenderToken   = "intent"
-)
+// cursorExclusiveRemove is the cursor-exclusivity refusal up to its
+// offender list, after each surface's own prefix.
+const cursorExclusiveRemove = "cursor is exclusive with fresh-query parameters; remove: "
 
 // TestMCPQuery_FreshIntentRequired_RejectsWithoutInvokingQuery pins the
 // The intent-required contract on the MCP surface: a FRESH (cursorless)
@@ -393,30 +390,51 @@ func TestMCPQuery_FreshIntentRequired_RejectsWithoutInvokingQuery(t *testing.T) 
 	}
 }
 
-// TestMCPQuery_IntentAlongsideCursor_RejectedAsExclusivityOffender pins
-// that supplying intent alongside a cursor joins the
-// cursor-exclusivity offender list (intent is a fresh-query parameter,
-// forbidden on a continuation). The refusal is the exclusivity shape and
-// the offender list names intent. Uses callRecallQueryRaw so the harness
-// does not strip/insert intent — the test controls both cursor and
-// intent explicitly.
-func TestMCPQuery_IntentAlongsideCursor_RejectedAsExclusivityOffender(t *testing.T) {
+// TestQueryCursorOffenders_SameOrderOnBothSurfaces sends one cursor with
+// fresh parameters out of canonical order (intent included, a fresh-query
+// parameter forbidden on a continuation) to `recall query` and to
+// recall_query on one serve, and pins that both name the same offenders in
+// the same canonical order. These names are spelled alike on both surfaces
+// apart from the CLI's "--"; each surface's full list is pinned in
+// cmd/recall and internal/mcp. Uses callRecallQueryRaw so the harness does
+// not strip or insert intent.
+func TestQueryCursorOffenders_SameOrderOnBothSurfaces(t *testing.T) {
 	t.Parallel()
 	mt := startMCPServe(t)
+	const (
+		cursor = "not-a-real-cursor"
+		intent = "why is this here"
+		after  = "2026-01-01T00:00:00Z"
+		mode   = "lexical"
+	)
+	want := []string{"mode", "after", "author", "intent"}
+
+	cli := runRecallCLI(t, mt.StateDir, []string{"query", "--cursor", cursor,
+		"--intent", intent, "--after", after, "--author", testkit.ContractPosterID, "--mode", mode})
+	cliList, ok := strings.CutPrefix(strings.TrimSuffix(cli.stderr, "\n"), testkit.CLIRefusalPrefix+"--"+cursorExclusiveRemove)
+	if cli.exitCode == 0 || cli.stdout != "" || !ok {
+		t.Fatalf("CLI: exit %d, stdout %q, stderr %q; want the cursor-exclusivity refusal", cli.exitCode, cli.stdout, cli.stderr)
+	}
+	var cliNames []string
+	for _, flag := range strings.Split(cliList, ", ") {
+		cliNames = append(cliNames, strings.TrimPrefix(flag, "--"))
+	}
 
 	res := callRecallQueryRaw(t, mt, map[string]any{
-		"cursor": "not-a-real-cursor",
-		"intent": "why is this here",
+		"cursor": cursor,
+		"intent": intent,
+		"after":  after,
+		"author": testkit.ContractPosterID,
+		"mode":   mode,
 	})
-	if !res.IsError {
-		t.Fatalf("intent+cursor: IsError=false; want the cursor-exclusivity refusal (payload=%s)", textOf(res))
+	mcpList, ok := strings.CutPrefix(textOf(res), toolQuery+": "+cursorExclusiveRemove)
+	if !res.IsError || !ok {
+		t.Fatalf("MCP: IsError=%v, text %q; want the cursor-exclusivity refusal", res.IsError, textOf(res))
 	}
-	body := textOf(res)
-	if !strings.Contains(body, cursorExclusiveSubstr) {
-		t.Errorf("refusal text = %q; want the cursor-exclusivity shape %q", body, cursorExclusiveSubstr)
-	}
-	if !strings.Contains(body, intentOffenderToken) {
-		t.Errorf("refusal text = %q; want intent named in the offender list", body)
+	mcpNames := strings.Split(mcpList, ", ")
+
+	if !slices.Equal(cliNames, want) || !slices.Equal(mcpNames, want) {
+		t.Errorf("offenders: CLI %q, MCP %q; want both %q", cliNames, mcpNames, want)
 	}
 }
 
