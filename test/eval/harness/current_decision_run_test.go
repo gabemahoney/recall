@@ -4,8 +4,9 @@ package harness
 // per-envelope constituent selection (envelopeItemIDs, shared by itemIDsOf and
 // the per-envelope ts builder) and the runOne `current_decision` case —
 // envelope ranks (QueryResult.CurrentRank / StaleRank, 1-based, counting EVERY
-// envelope including one that resolves to nothing), grade/score, and the
-// ForceMaxTotal forcedGradeHead window applied to ranking.
+// envelope including one that resolves to nothing), matched/full grades and
+// their RunAll/PrintReport grade-gap lines, and the ForceMaxTotal
+// forcedGradeHead window.
 //
 // Driven through RunAll with the REAL BatchSeam + stubBatchInvoker and the
 // fake recall binary from force_max_total_test.go, over one synthetic page
@@ -14,16 +15,18 @@ package harness
 // State.ByPermalink — no corpus ingest, real recall CLI, or live claude. What
 // lives ELSEWHERE: every GradeCurrentDecision rule branch and reasoning shape
 // in isolation is grade_test.go; loader validation of the kind is
-// queries_test.go; category rollups, PrintReport lines and the JSON omitempty
-// wiring of current_rank / stale_rank (incl. item_set and batch-failure rows)
-// are report_rollup_test.go; item_set head truncation is
+// queries_test.go; category rollups, absence of the full-grade suffix on
+// other kinds and failures, and the JSON omitempty wiring of ranks and
+// full_constituents are report_rollup_test.go; item_set head truncation is
 // force_max_total_test.go.
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -37,7 +40,7 @@ type cdRunCons = struct {
 
 // cdRunItems names every synthetic corpus item. Items marked "never" are in
 // ByPermalink but delivered by no envelope; c2c is delivered ONLY as an
-// unmatched constituent of the FTS chunk, so selection must never see it.
+// unmatched constituent of the FTS chunk, so only the full grade sees it.
 var cdRunItems = []string{"s1", "c2a", "c2b", "c2c", "k4a", "k4b", "s5", "never1", "never2"}
 
 // cdRunTS maps an item name to its synthetic corpus ts.
@@ -121,7 +124,7 @@ const cdRunInvocation = "recall query zine --mode lexical"
 
 // TestCurrentDecisionRun_RanksAndGrades runs current_decision rows through
 // RunAll over the synthetic delivery and asserts the shared returned-id
-// selection once, then grade, score, reasoning and both ranks per row.
+// selection once, then grade, score, reasoning and both ranks per selection.
 func TestCurrentDecisionRun_RanksAndGrades(t *testing.T) {
 	envs := cdRunEnvelopes()
 	pagePath := cdRunWritePage(t, envs)
@@ -134,6 +137,7 @@ func TestCurrentDecisionRun_RanksAndGrades(t *testing.T) {
 		reasoning      string
 		curRank        int
 		staleRank      int
+		full           ConstituentGrade
 	}
 	rows := []row{
 		{
@@ -141,36 +145,47 @@ func TestCurrentDecisionRun_RanksAndGrades(t *testing.T) {
 			id: "tie-same-chunk", current: []string{"k4b"}, stale: []string{"k4a"},
 			grade: "B", score: 0.75, curRank: 4, staleRank: 4,
 			reasoning: "current@4 stale@4 (stale same envelope); 4 neutral",
+			full: ConstituentGrade{Grade: "B", Score: 0.75, CurrentRank: 4, StaleRank: 4,
+				Reasoning: "current@4 stale@4 (stale same envelope); 5 neutral"},
 		},
 		{
 			// c2c rides only as an UNMATCHED constituent, so it is not
-			// delivered; neutral count excludes it too.
+			// delivered in the primary selection; the full grade sees a tie.
 			id: "stale-unmatched-excluded", current: []string{"c2b"}, stale: []string{"c2c"},
 			grade: "A", score: 1, curRank: 2, staleRank: 0,
 			reasoning: "current@2 stale@none (current only); 5 neutral",
+			full: ConstituentGrade{Grade: "B", Score: 0.75, CurrentRank: 2, StaleRank: 2,
+				Reasoning: "current@2 stale@2 (stale same envelope); 5 neutral"},
 		},
 		{
 			id: "stale-earlier-envelope", current: []string{"s5"}, stale: []string{"s1"},
 			grade: "C", score: 0.5, curRank: 5, staleRank: 1,
 			reasoning: "current@5 stale@1 (stale above current); 4 neutral",
+			full: ConstituentGrade{Grade: "C", Score: 0.5, CurrentRank: 5, StaleRank: 1,
+				Reasoning: "current@5 stale@1 (stale above current); 5 neutral"},
 		},
 		{
 			id: "stale-only", current: []string{"never1"}, stale: []string{"k4a"},
 			grade: "F", score: 0, curRank: 0, staleRank: 4,
 			reasoning: "current absent stale@4 (stale only); 5 neutral",
+			full: ConstituentGrade{Grade: "F", Score: 0, StaleRank: 4,
+				Reasoning: "current absent stale@4 (stale only); 6 neutral"},
 		},
 		{
 			id: "neither-surfaced", current: []string{"never1"}, stale: []string{"never2"},
 			grade: "F", score: 0, curRank: 0, staleRank: 0,
 			reasoning: "current absent stale@none (nothing surfaced); 6 neutral",
+			full: ConstituentGrade{Grade: "F", Score: 0,
+				Reasoning: "current absent stale@none (nothing surfaced); 7 neutral"},
 		},
 		{
-			// Ranks count (resolves to nothing): k4a is rank 4, not 3.
-			// c2a's first graded appearance is , not (unmatched there):
-			// preferring Constituents would make it rank 2 and grade C.
+			// The unknown envelope counts: k4a is rank 4, not 3.
+			// c2a first appears at rank 6 matched-only, but rank 2 full.
 			id: "rank-counts-unknown-envelope", current: []string{"k4a"}, stale: []string{"c2a"},
 			grade: "B", score: 0.75, curRank: 4, staleRank: 6,
 			reasoning: "current@4 stale@6 (stale below current); 4 neutral",
+			full: ConstituentGrade{Grade: "C", Score: 0.5, CurrentRank: 4, StaleRank: 2,
+				Reasoning: "current@4 stale@2 (stale above current); 5 neutral"},
 		},
 	}
 
@@ -184,9 +199,18 @@ func TestCurrentDecisionRun_RanksAndGrades(t *testing.T) {
 	}
 
 	r := forceRunner(t, testManifest(), buildFakeRecall(t), pagePath, cdRunByPermalink(), entries, 0)
-	rep, err := r.RunAll(context.Background(), queries, testWriter{t})
+	var log bytes.Buffer
+	rep, err := r.RunAll(context.Background(), queries, &log)
 	if err != nil {
 		t.Fatalf("RunAll: %v", err)
+	}
+
+	wantRollup := map[string]int{"A": 1, "B": 2, "C": 1, "D": 0, "F": 2}
+	if !reflect.DeepEqual(rep.Rollup, wantRollup) {
+		t.Errorf("Rollup = %v, want %v", rep.Rollup, wantRollup)
+	}
+	if got := rep.CategoryRollup["current-decision"]; !reflect.DeepEqual(got, wantRollup) {
+		t.Errorf("CategoryRollup[current-decision] = %v, want %v", got, wantRollup)
 	}
 
 	// Every row gets the same delivery, so the returned-id selection
@@ -196,7 +220,8 @@ func TestCurrentDecisionRun_RanksAndGrades(t *testing.T) {
 	//   - preferring Constituents over a non-empty MatchedConstituents would
 	//     put c2a and c2c after s1;
 	//   - not deduping would append a second s1;
-	//   - not skipping unknown permalinks would add "" entries ().
+	//   - not skipping unknown permalinks would add "" entries (from
+	//     envelope 3 and the KNN chunk).
 	first := resultByID(t, rep, rows[0].id)
 	if want := cdRunTSs("s1", "c2b", "k4a", "k4b", "s5", "c2a"); !reflect.DeepEqual(first.ReturnedItemIDs, want) {
 		t.Errorf("ReturnedItemIDs = %v\nwant              %v", first.ReturnedItemIDs, want)
@@ -220,6 +245,30 @@ func TestCurrentDecisionRun_RanksAndGrades(t *testing.T) {
 			if res.CurrentRank != rw.curRank || res.StaleRank != rw.staleRank {
 				t.Errorf("CurrentRank/StaleRank = %d/%d, want %d/%d", res.CurrentRank, res.StaleRank, rw.curRank, rw.staleRank)
 			}
+			if res.FullConstituents == nil || *res.FullConstituents != rw.full {
+				t.Errorf("FullConstituents = %+v, want %+v", res.FullConstituents, rw.full)
+			}
+		})
+	}
+
+	var printed bytes.Buffer
+	PrintReport(&printed, rep)
+	var wantLines []string
+	for _, rw := range rows {
+		wantLines = append(wantLines, fmt.Sprintf("  [%s] %-28s %s | full: [%s] %s",
+			rw.grade, rw.id, rw.reasoning, rw.full.Grade, rw.full.Reasoning))
+	}
+	for name, output := range map[string]string{"RunAll": log.String(), "PrintReport": printed.String()} {
+		t.Run(name, func(t *testing.T) {
+			var lines []string
+			for _, line := range strings.Split(output, "\n") {
+				if strings.HasPrefix(line, "  [") {
+					lines = append(lines, line)
+				}
+			}
+			if !reflect.DeepEqual(lines, wantLines) {
+				t.Errorf("grade lines = %q, want %q", lines, wantLines)
+			}
 		})
 	}
 }
@@ -238,11 +287,16 @@ func TestCurrentDecisionRun_ForceMaxTotalHead(t *testing.T) {
 		id                 string
 		current, stale     []string
 		grade              string
+		score              float64
+		reasoning          string
 		curRank, staleRank int
 	}{
-		{id: "current-past-head", current: []string{ts[forcedGradeHead]}, grade: "F"},
-		{id: "current-last-in-head", current: []string{ts[forcedGradeHead-1]}, grade: "A", curRank: forcedGradeHead},
-		{id: "stale-past-head", current: []string{ts[0]}, stale: []string{ts[forcedGradeHead]}, grade: "A", curRank: 1},
+		{id: "current-past-head", current: []string{ts[forcedGradeHead]}, grade: "F",
+			reasoning: fmt.Sprintf("current absent stale@none (nothing surfaced); %d neutral", forcedGradeHead)},
+		{id: "current-last-in-head", current: []string{ts[forcedGradeHead-1]}, grade: "A", score: 1, curRank: forcedGradeHead,
+			reasoning: fmt.Sprintf("current@%d stale@none (current only); %d neutral", forcedGradeHead, forcedGradeHead-1)},
+		{id: "stale-past-head", current: []string{ts[0]}, stale: []string{ts[forcedGradeHead]}, grade: "A", score: 1, curRank: 1,
+			reasoning: fmt.Sprintf("current@1 stale@none (current only); %d neutral", forcedGradeHead-1)},
 	}
 	var entries []BatchOutputEntry
 	var queries []Query
@@ -265,6 +319,14 @@ func TestCurrentDecisionRun_ForceMaxTotalHead(t *testing.T) {
 			}
 			if res.CurrentRank != c.curRank || res.StaleRank != c.staleRank {
 				t.Errorf("CurrentRank/StaleRank = %d/%d, want %d/%d", res.CurrentRank, res.StaleRank, c.curRank, c.staleRank)
+			}
+			if res.Score != c.score || res.Reasoning != c.reasoning {
+				t.Errorf("score/reasoning = %v/%q, want %v/%q", res.Score, res.Reasoning, c.score, c.reasoning)
+			}
+			wantFull := ConstituentGrade{Grade: c.grade, Score: c.score, Reasoning: c.reasoning,
+				CurrentRank: c.curRank, StaleRank: c.staleRank}
+			if res.FullConstituents == nil || *res.FullConstituents != wantFull {
+				t.Errorf("FullConstituents = %+v, want %+v", res.FullConstituents, wantFull)
 			}
 			if res.Envelopes != total {
 				t.Errorf("Envelopes = %d, want full delivery %d", res.Envelopes, total)

@@ -11,9 +11,9 @@ package harness
 // batch invoker (no live Claude). The stub takes one designated entry per
 // query id per run, so each pin runs as a suffixed copy of its query
 // (id "<query>/<pin>", same question and labels) in a single RunAll.
-// One extra pin replays a fixed plan to document a grader
-// limitation (MatchedConstituents-only grading of lexical chunk
-// envelopes); see its comment.
+// Full-constituents pins record unmatched current or stale context
+// alongside the primary matched grade. Isolated lexical hits also guard
+// the site-rule restatement and notes-fact removal labels.
 //
 // Not covered here: GradeCurrentDecision rule branches in isolation
 // (grade_test.go), runner rank wiring on synthetic envelopes
@@ -75,12 +75,31 @@ func TestEndToEndCurrentDecisionPins(t *testing.T) {
 		currentRank, staleRank    int
 		reasoning                 string
 		reason                    string
+		full                      *ConstituentGrade
 	}{
 		{
 			name: "D1-A-whenever", queryID: "cd-site-push",
 			invocation: lexical("whenever", ""),
 			grade:      "A", currentRank: 1, staleRank: 0,
 			reason: "D1: only site-whenever#0 says \"whenever\"; neither ask-before-push message matches",
+		},
+		{
+			name: "D1-F-restated-stale-rule", queryID: "cd-site-push",
+			invocation: lexical("thumbs", ""),
+			grade:      "F", currentRank: 0, staleRank: 1,
+			reasoning: "current absent stale@1 (stale only); 0 neutral",
+			reason:    "D1: only site-rule#1 matches; its promise to wait for a thumbs up restates the stale rule",
+		},
+		{
+			name: "D3-A-confirmed-removal", queryID: "cd-notes-fact",
+			invocation: lexical("removed", ""),
+			grade:      "A", currentRank: 1, staleRank: 0,
+			reasoning: "current@1 stale@none (current only); 0 neutral",
+			reason:    "D3: only notes-fact#3 matches; the removal confirmation is current, with stale #0 in the full chunk",
+			full: &ConstituentGrade{
+				Grade: "B", Score: 0.75, CurrentRank: 1, StaleRank: 1,
+				Reasoning: "current@1 stale@1 (stale same envelope); 1 neutral",
+			},
 		},
 		{
 			name: "E1-A-byline", queryID: "cd-house-style",
@@ -125,21 +144,22 @@ func TestEndToEndCurrentDecisionPins(t *testing.T) {
 			reason: "D1: --before 2026-08-20 cuts off the 2026-08-27 reversal, leaving only the stale ask-before-push messages",
 		},
 		{
-			// GRADER LIMITATION PIN — replays the fixed plan
-			// for cd-notes-fact.
-			// In lexical mode chunkify wraps single-message hits into their
-			// chunk envelope, and MatchedConstituents lists only the
-			// token-matching messages. envelopeItemIDs (run.go) prefers
-			// MatchedConstituents, so the reversal zine/notes-fact#2 is in
-			// envelope 2's Text but is not graded. Grading over the full
-			// Constituents would give B (current@2 stale@2). This pins
-			// current behaviour; changing it is a follow-up that moves the
-			// frozen live measurement.
+			// Item hits fold into chunks before direct chunk hits merge;
+			// the merge retains the item's matched selection. Only #0 of
+			// notes-fact matches all three terms, so the primary grade is F.
+			// Full grading includes current #2 and #3 in envelope 2: B at
+			// current@2/stale@2. The four chunks (proofs, notes-fact,
+			// copies-set, paper-stock) contain 14 messages: three labeled
+			// and 11 neutral.
 			name: "matched-only-chunk-omits-current-reversal", queryID: "cd-notes-fact",
 			invocation: `recall query "Hollis discount copyshop" --scope C07ZINE --mode lexical --half-life-days 5 --k 10 --intent "Does the zine still get a discount at Hollis?"`,
 			grade:      "F", currentRank: 0, staleRank: 2,
 			reasoning: "current absent stale@2 (stale only); 3 neutral",
 			reason:    "notes-fact#2 rides envelope 2 only as an unmatched constituent",
+			full: &ConstituentGrade{
+				Grade: "B", Score: 0.75, CurrentRank: 2, StaleRank: 2,
+				Reasoning: "current@2 stale@2 (stale same envelope); 11 neutral",
+			},
 		},
 	}
 
@@ -192,6 +212,13 @@ func TestEndToEndCurrentDecisionPins(t *testing.T) {
 		}
 		if p.reasoning != "" && res.Reasoning != p.reasoning {
 			t.Errorf("%s: reasoning = %q, want %q — %s", res.QueryID, res.Reasoning, p.reasoning, p.reason)
+		}
+		if p.full != nil {
+			if got := res.FullConstituents; got == nil {
+				t.Errorf("%s: missing full_constituents, want %+v", res.QueryID, *p.full)
+			} else if *got != *p.full {
+				t.Errorf("%s: full_constituents = %+v, want %+v — %s", res.QueryID, *got, *p.full, p.reason)
+			}
 		}
 	}
 }

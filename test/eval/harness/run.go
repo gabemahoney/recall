@@ -30,8 +30,9 @@ type QueryResult struct {
 	// Coexists with the post-resolution Argv below.
 	RawInvocation string   `json:"raw_invocation,omitempty"`
 	Argv          []string `json:"argv,omitempty"`
-	// ReturnedItemIDs are corpus ts values recovered from the result
-	// envelopes' constituent source_refs (deduped, result order).
+	// ReturnedItemIDs are corpus ts values recovered from every delivered
+	// envelope (not just the graded head), using the matchedFirst selection
+	// (deduped, result order).
 	ReturnedItemIDs []string    `json:"returned_item_ids"`
 	Expected        Expected    `json:"expected"`
 	Grade           string      `json:"grade"`
@@ -51,6 +52,26 @@ type QueryResult struct {
 	// stale-only (StaleRank > 0) versus a miss.
 	CurrentRank int `json:"current_rank,omitempty"`
 	StaleRank   int `json:"stale_rank,omitempty"`
+
+	// FullConstituents is set only on current_decision rows that executed:
+	// the same GradeCurrentDecision/MinEnvelopeRank grading over the same
+	// graded envelopes. It reads each envelope's full Constituents (the whole
+	// chunk the reader sees). Grade/Score/Reasoning/CurrentRank/StaleRank use
+	// matchedFirst (MatchedConstituents when non-empty, else Constituents). Those
+	// primary fields stay comparable with earlier reports; this records
+	// the gap. Nil for other kinds and for batch-planner / execution-error
+	// F rows.
+	FullConstituents *ConstituentGrade `json:"full_constituents,omitempty"`
+}
+
+// ConstituentGrade is a current_decision grade over an alternative
+// per-envelope constituent selection.
+type ConstituentGrade struct {
+	Grade       string  `json:"grade"`
+	Score       float64 `json:"score"`
+	Reasoning   string  `json:"reasoning"`
+	CurrentRank int     `json:"current_rank,omitempty"`
+	StaleRank   int     `json:"stale_rank,omitempty"`
 }
 
 // Report is the JSON written to results/last-run.json.
@@ -75,8 +96,8 @@ type Report struct {
 	ForcedMaxTotal int `json:"forced_max_total,omitempty"`
 	// GradedHead records the fixed head size the grader consumed when the
 	// override was active (forcedGradeHead). 0/omitted means the grader
-	// consumed the full delivery (no override). See runOne for why grading
-	// a fixed head is required under force.
+	// consumed every delivered envelope (no override). See runOne for why
+	// grading a fixed head is required under force.
 	GradedHead int `json:"graded_head,omitempty"`
 
 	Rollup map[string]int `json:"rollup"`
@@ -141,8 +162,8 @@ type Runner struct {
 // if the product default ever changes.
 //
 // Rationale for truncating: GradeItemSet penalizes extras (symmetric-
-// difference grading, see grade.go), so grading the full delivery at a deep
-// forced budget (e.g. 500) would collapse grades at every deep sweep point
+// difference grading, see grade.go), so grading every delivered envelope at
+// a deep forced budget (e.g. 500) would collapse grades at every deep sweep point
 // regardless of ranking quality — the depth deltas the sweep exists to measure
 // would be swamped by the extras penalty. Grading a fixed core.DefaultMaxTotal-
 // envelope head holds the graded window constant across sweep points so the
@@ -238,7 +259,7 @@ func (r *Runner) RunAll(ctx context.Context, queries []Query, log io.Writer) (*R
 		res := r.runOne(ctx, q, byID[q.ID])
 		res.Elapsed = json.Number(fmt.Sprintf("%.2f", time.Since(start).Seconds()))
 		rep.Results = append(rep.Results, res)
-		fmt.Fprintf(log, "  [%s] %-28s %s\n", res.Grade, q.ID, res.Reasoning)
+		fmt.Fprint(log, gradeLine(res))
 	}
 	var grades []string
 	for _, res := range rep.Results {
@@ -277,20 +298,20 @@ func (r *Runner) runOne(ctx context.Context, q Query, outcome BatchOutcome) Quer
 		res.Reasoning = "query execution error"
 		return res
 	}
-	// Envelopes records the FULL delivered count (kept for latency/behavior
+	// Envelopes records the total delivered count (kept for latency/behavior
 	// visibility at each sweep point), independent of any grading-head
-	// truncation below. ReturnedItemIDs is likewise recovered from the full
-	// delivery so the report shows everything the invocation actually
-	// returned; grading operates on a possibly-truncated head (see below).
+	// truncation below. ReturnedItemIDs likewise reads every delivered
+	// envelope (not just the graded head), using the matchedFirst selection;
+	// grading operates on a possibly-truncated head (see below).
 	res.Envelopes = len(envs)
 	res.ReturnedItemIDs = r.itemIDsOf(envs)
 
 	// Under -force-max-total, grade only a fixed forcedGradeHead-envelope head
-	// (both item_set and content_check paths) so each sweep point is graded
-	// over a constant-size window — see the forcedGradeHead doc. The full
-	// delivery is still surfaced via Envelopes/ReturnedItemIDs above; only the
-	// grader's view is truncated. Without the override, grade the full delivery
-	// exactly as before.
+	// (all query kinds and both current_decision selections) so each sweep
+	// point is graded over a constant-size window — see the forcedGradeHead
+	// doc. Envelopes/ReturnedItemIDs above still cover every delivered
+	// envelope; only the grader's view is truncated. Without the override,
+	// grade every delivered envelope.
 	gradeEnvs := envs
 	if r.ForceMaxTotal >= 1 && len(gradeEnvs) > forcedGradeHead {
 		gradeEnvs = gradeEnvs[:forcedGradeHead]
@@ -305,14 +326,29 @@ func (r *Runner) runOne(ctx context.Context, q Query, outcome BatchOutcome) Quer
 			r.haystackOf(gradeEnvs), q.Expected.GradeThresholds)
 		res.Grade, res.Score, res.Reasoning = g.Grade, g.Score, g.Reasoning
 	case "current_decision":
-		// current_decision grades the same gradeEnvs head, ranked by envelope.
-		envTs := r.envelopeItemIDsPerEnvelope(gradeEnvs)
-		g := GradeCurrentDecision(q.Expected.ItemIDs, q.Expected.StaleItemIDs, envTs)
-		res.Grade, res.Score, res.Reasoning = g.Grade, g.Score, g.Reasoning
-		res.CurrentRank = MinEnvelopeRank(q.Expected.ItemIDs, envTs)
-		res.StaleRank = MinEnvelopeRank(q.Expected.StaleItemIDs, envTs)
+		// current_decision grades the same gradeEnvs head, ranked by envelope,
+		// both ways: the primary fields over the matched selection, and
+		// FullConstituents over every envelope's full Constituents.
+		matched := currentDecisionGrade(q.Expected, r.envelopeItemIDsPerEnvelope(gradeEnvs, matchedFirst))
+		res.Grade, res.Score, res.Reasoning = matched.Grade, matched.Score, matched.Reasoning
+		res.CurrentRank, res.StaleRank = matched.CurrentRank, matched.StaleRank
+		full := currentDecisionGrade(q.Expected, r.envelopeItemIDsPerEnvelope(gradeEnvs, fullConstituents))
+		res.FullConstituents = &full
 	}
 	return res
+}
+
+// currentDecisionGrade grades a current_decision expectation over one
+// per-envelope ts selection, with the ranks the grade was taken from.
+func currentDecisionGrade(exp Expected, envTs [][]string) ConstituentGrade {
+	g := GradeCurrentDecision(exp.ItemIDs, exp.StaleItemIDs, envTs)
+	return ConstituentGrade{
+		Grade:       g.Grade,
+		Score:       g.Score,
+		Reasoning:   g.Reasoning,
+		CurrentRank: MinEnvelopeRank(exp.ItemIDs, envTs),
+		StaleRank:   MinEnvelopeRank(exp.StaleItemIDs, envTs),
+	}
 }
 
 // plural returns "y" for n==1 and "ies" otherwise — a tiny helper for the
@@ -328,17 +364,15 @@ func plural(n int) string {
 // the permalink lookup, deduped in result order. Per-envelope constituent
 // selection lives in envelopeItemIDs.
 //
-// For chunk envelopes: prefer MatchedConstituents when non-empty
-// so that item_set graders see only the precision-filtered subset of
-// constituents (FTS chunk hits report only token-matching items; KNN
-// chunk hits report all constituents). Singleton envelopes and legacy
-// paths always have an empty MatchedConstituents, so the fallback to
-// Constituents keeps backward compatibility.
+// For chunk envelopes it reads the matchedFirst selection, so that item_set
+// graders see the retrieval-selected constituents (see grade.go). Current
+// singleton envelopes carry identical Constituents and MatchedConstituents
+// lists. The empty-MatchedConstituents fallback supports legacy envelopes.
 func (r *Runner) itemIDsOf(envs []Envelope) []string {
 	seen := map[string]struct{}{}
 	var out []string
 	for _, e := range envs {
-		for _, ts := range r.envelopeItemIDs(e) {
+		for _, ts := range r.envelopeItemIDs(e, matchedFirst) {
 			if _, dup := seen[ts]; dup {
 				continue
 			}
@@ -349,19 +383,34 @@ func (r *Runner) itemIDsOf(envs []Envelope) []string {
 	return out
 }
 
+// constituentSelection picks which of an envelope's constituents
+// envelopeItemIDs reads.
+type constituentSelection int
+
+const (
+	// matchedFirst reads MatchedConstituents when non-empty, else the full
+	// Constituents list for legacy envelopes. Current singleton envelopes
+	// carry identical lists.
+	// returned_item_ids, item_set and the primary current_decision grade
+	// use it.
+	matchedFirst constituentSelection = iota
+	// fullConstituents always reads the full Constituents list, the whole
+	// chunk the reader sees. QueryResult.FullConstituents uses it.
+	fullConstituents
+)
+
 // envelopeItemIDs is the single per-envelope constituent selection shared
 // by itemIDsOf and envelopeItemIDsPerEnvelope, so current_decision ranks
-// and returned_item_ids can never disagree. It returns one envelope's corpus
-// ts values in constituent order, NOT deduped (itemIDsOf dedupes across the
-// whole result list):
-//   - prefer MatchedConstituents (set by chunk legs) when non-empty, else
-//     fall back to the full Constituents list (singleton / legacy path);
+// and returned_item_ids can never disagree under the same selection. It
+// returns one envelope's corpus ts values in constituent order, NOT deduped
+// (itemIDsOf dedupes across the whole result list):
+//   - read the constituents sel picks (see constituentSelection);
 //   - map each constituent's permalink (source_ref) to its corpus ts via
 //     State.ByPermalink;
 //   - skip permalinks the corpus index doesn't know.
-func (r *Runner) envelopeItemIDs(e Envelope) []string {
+func (r *Runner) envelopeItemIDs(e Envelope, sel constituentSelection) []string {
 	constits := e.Constituents
-	if len(e.MatchedConstituents) > 0 {
+	if sel == matchedFirst && len(e.MatchedConstituents) > 0 {
 		// Constituents and MatchedConstituents share an identical
 		// anonymous element type, so the slices are directly assignable.
 		constits = e.MatchedConstituents
@@ -378,15 +427,15 @@ func (r *Runner) envelopeItemIDs(e Envelope) []string {
 }
 
 // envelopeItemIDsPerEnvelope returns one entry per envelope, in delivery
-// order, holding that envelope's corpus ts values (envelopeItemIDs). An
-// envelope that resolves to nothing still gets an (empty) entry so that
-// positions count ENVELOPES: entry i-1 is envelope rank i, the shape
-// MinEnvelopeRank and GradeCurrentDecision consume. len(result) ==
-// len(envs) always.
-func (r *Runner) envelopeItemIDsPerEnvelope(envs []Envelope) [][]string {
+// order, holding that envelope's corpus ts values under sel
+// (envelopeItemIDs). An envelope that resolves to nothing still gets an
+// (empty) entry so that positions count ENVELOPES: entry i-1 is envelope
+// rank i, the shape MinEnvelopeRank and GradeCurrentDecision consume.
+// len(result) == len(envs) always.
+func (r *Runner) envelopeItemIDsPerEnvelope(envs []Envelope, sel constituentSelection) [][]string {
 	out := make([][]string, len(envs))
 	for i, e := range envs {
-		out[i] = r.envelopeItemIDs(e)
+		out[i] = r.envelopeItemIDs(e, sel)
 	}
 	return out
 }
@@ -457,7 +506,7 @@ func PrintReport(w io.Writer, rep *Report) {
 	for _, cat := range sortedKeys(byCat) {
 		fmt.Fprintf(w, "%s:\n", cat)
 		for _, res := range byCat[cat] {
-			fmt.Fprintf(w, "  [%s] %-28s %s\n", res.Grade, res.QueryID, res.Reasoning)
+			fmt.Fprint(w, gradeLine(res))
 			if res.Error != "" {
 				fmt.Fprintf(w, "        error: %.200s\n", res.Error)
 			}
@@ -477,6 +526,17 @@ func PrintReport(w io.Writer, rep *Report) {
 		}
 		fmt.Fprintln(w)
 	}
+}
+
+// gradeLine is one result's row in the RunAll log and PrintReport: grade,
+// id and reasoning, plus "| full: [<grade>] <reasoning>" when the row has a
+// FullConstituents grade, so a run shows both selections side by side.
+func gradeLine(res QueryResult) string {
+	line := fmt.Sprintf("  [%s] %-28s %s", res.Grade, res.QueryID, res.Reasoning)
+	if fc := res.FullConstituents; fc != nil {
+		line += fmt.Sprintf(" | full: [%s] %s", fc.Grade, fc.Reasoning)
+	}
+	return line + "\n"
 }
 
 // categoryRollup applies Rollup per result category. It returns nil when

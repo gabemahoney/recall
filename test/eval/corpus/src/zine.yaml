@@ -5,8 +5,9 @@
 # file backs the current-decision query category: each query labels a
 # CURRENT set (the decision now in force: the final statement plus any
 # later restatement) and a STALE set (superseded versions stated as if
-# in force). Questions, acks and chatter are NEUTRAL (unlabeled). A
-# message that mentions the old rule while reversing it is CURRENT.
+# in force). Acknowledgments that restate a rule or confirm its removal
+# carry that label; other questions, acks and chatter are NEUTRAL
+# (unlabeled). A message reversing the old rule is CURRENT.
 # Within every row, every STALE message precedes every CURRENT one.
 #
 # Refs below are index.json keys: zine/<conversation id>#<message index>.
@@ -16,6 +17,7 @@
 #   D1 site pushes: "ask before every push" -> "push whenever".
 #      Explicit reversal, 22 days after the original; high wording overlap.
 #        STALE    zine/site-rule#0       2026-08-05  ask me before every push
+#        STALE    zine/site-rule#1       2026-08-05  ping first and wait for a thumbs up
 #        STALE    zine/site-reminder#0   2026-08-14  reminder: ask before every push
 #        CURRENT  zine/site-whenever#0   2026-08-27  don't need to ask; push whenever
 #
@@ -31,6 +33,7 @@
 #      discount").
 #        STALE    zine/notes-fact#0      2026-08-19  remember: hollis student discount
 #        CURRENT  zine/notes-fact#2      2026-08-19  remove that, hollis dropped it
+#        CURRENT  zine/notes-fact#3      2026-08-19  removed from the notes
 #
 #   D4 issue 3 submission deadline, revised twice (aug 21 -> aug 28 -> aug 31).
 #      v1 -> v2 explicit ("moving the ... deadline to"), v2 -> v3 implicit
@@ -57,9 +60,12 @@
 # style-reaffirm and wrap, both 2026-09-04, ~4.5 hours apart), and each
 # paces its messages < 10 min apart with no 4-message same-author run,
 # so each conversation is exactly one chunk (18 conversations -> 18
-# chunks). Hence D3's two messages share a chunk, and the
+# chunks). D3's stale message and both current messages share a chunk;
 # STALE and CURRENT messages of D1, D2, D4 and D5 are in separate chunks.
 # deadline-v1 carries the Slack reply thread (realism only).
+# The eval grades both matched-first and full constituents; see the
+# current_decision section in test/eval/README.md. D3's full-chunk tie
+# scores B (0.75); its same-chunk pass-threshold question remains open.
 #
 # Vocabulary isolation (keeps every legacy grade comparable): no token
 # here is a keyword of a pre-existing concept, no legacy content_check

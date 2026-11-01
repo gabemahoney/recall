@@ -6,21 +6,24 @@ package harness
 //   - Report.CategoryRollup as produced by RunAll: exactly the expected
 //     per-category counts with every GradeOrder key present; Report.Rollup
 //     exactly the expected all-results rollup; category_rollup /
-//     current_rank / stale_rank serialize as documented (present when set,
-//     omitted otherwise).
+//     current_rank / stale_rank / full_constituents serialize as documented
+//     (present when set, omitted otherwise).
 //   - PrintReport: the `rollup:` line is pinned byte-for-byte in its
 //     legacy format (no other test pins it), followed by exactly one
 //     `rollup[<category>]:` line per category, sorted, bytes pinned; a
-//     nil/empty CategoryRollup prints no per-category lines.
+//     nil/empty CategoryRollup prints no per-category lines. RunAll and
+//     PrintReport append the full grade only on executed decision rows;
+//     the suffix is absent on other kinds and failures.
 //
 // RunAll is driven through the real BatchSeam + stubBatchInvoker and the
 // fake recall binary from force_max_total_test.go (every query receives
 // the same fabricated page), so mixed grades across three categories —
-// including current_decision rows and a batch-planner-failure F — come
+// including current_decision rows and planner/execution failures — come
 // from the production grading path without live Claude or a corpus.
 // What deliberately lives ELSEWHERE: GradeCurrentDecision's rule branches
 // (grade_test.go), runner-level envelope ranking over chunk envelopes and
-// the -force-max-total head (current_decision_run_test.go), and the
+// the -force-max-total head, plus RunAll/PrintReport grade-gap lines
+// (current_decision_run_test.go), and the
 // legacy item_set re-grade and strict decode of tracked legacy reports
 // (golden_regrade_test.go).
 
@@ -28,7 +31,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"reflect"
+	"sort"
 	"strings"
 	"testing"
 )
@@ -48,6 +53,7 @@ type rrTestRow struct {
 	wantGrade   string
 	wantCurrent int // expected CurrentRank (0 = omitted)
 	wantStale   int // expected StaleRank (0 = omitted)
+	wantFull    bool
 }
 
 // rrTestRows builds the fixture: three categories listed in NON-sorted
@@ -62,6 +68,7 @@ func rrTestRows(ts []string) []rrTestRow {
 			wantGrade:   grade,
 			wantCurrent: cur,
 			wantStale:   stale,
+			wantFull:    exp.Kind == "current_decision",
 		}
 	}
 	rows := []rrTestRow{
@@ -83,31 +90,37 @@ func rrTestRows(ts []string) []rrTestRow {
 	// query whose labels WOULD rank if it had run: F with no ranks.
 	fail := row("m-batch-fail", "mid-current", Expected{Kind: "current_decision", ItemIDs: ts[0:1], StaleItemIDs: ts[1:2]}, "F", 0, 0)
 	fail.entry = noDesignationEntry("m-batch-fail")
-	return append(rows, fail)
+	fail.wantFull = false
+	// A valid plan with an unknown scope reaches Executor.Args and fails
+	// execution before grading, despite labels that would otherwise rank.
+	execFail := row("m-exec-fail", "mid-current", fail.q.Expected, "F", 0, 0)
+	execFail.entry = designatedEntry("m-exec-fail", inv+" --scope no-such-channel")
+	execFail.wantFull = false
+	return append(rows, fail, execFail)
 }
 
 // rrTestWantCategoryRollup is the expected CategoryRollup for rrTestRows.
 var rrTestWantCategoryRollup = map[string]map[string]int{
 	"alpha-content": {"A": 1, "B": 0, "C": 0, "D": 0, "F": 1},
-	"mid-current":   {"A": 1, "B": 1, "C": 1, "D": 0, "F": 2},
+	"mid-current":   {"A": 1, "B": 1, "C": 1, "D": 0, "F": 3},
 	"zeta-sets":     {"A": 1, "B": 1, "C": 1, "D": 0, "F": 1},
 }
 
 // rrTestWantRollup is the expected all-results Rollup for rrTestRows.
-var rrTestWantRollup = map[string]int{"A": 3, "B": 2, "C": 2, "D": 0, "F": 4}
+var rrTestWantRollup = map[string]int{"A": 3, "B": 2, "C": 2, "D": 0, "F": 5}
 
 // rrTestWantPrintTail is the exact tail PrintReport must emit for the
 // fixture run. Its first line is the `rollup:` line in the legacy
 // format ("\nrollup:" then "  <G>=<n>" per GradeOrder grade, then "\n");
 // the per-category lines follow, sorted, same two-space spacing.
-const rrTestWantPrintTail = "\nrollup:  A=3  B=2  C=2  D=0  F=4\n" +
+const rrTestWantPrintTail = "\nrollup:  A=3  B=2  C=2  D=0  F=5\n" +
 	"rollup[alpha-content]:  A=1  B=0  C=0  D=0  F=1\n" +
-	"rollup[mid-current]:  A=1  B=1  C=1  D=0  F=2\n" +
+	"rollup[mid-current]:  A=1  B=1  C=1  D=0  F=3\n" +
 	"rollup[zeta-sets]:  A=1  B=1  C=1  D=0  F=1\n"
 
 // rrTestRun drives RunAll over the fixture and returns the report plus the
-// rows it was built from.
-func rrTestRun(t *testing.T) (*Report, []rrTestRow) {
+// rows it was built from and the run log.
+func rrTestRun(t *testing.T) (*Report, []rrTestRow, string) {
 	t.Helper()
 	m := testManifest()
 	bin := buildFakeRecall(t)
@@ -122,20 +135,21 @@ func rrTestRun(t *testing.T) (*Report, []rrTestRow) {
 		entries = append(entries, r.entry)
 	}
 	r := forceRunner(t, m, bin, pagePath, byPermalink, entries, 0)
-	rep, err := r.RunAll(context.Background(), queries, testWriter{t})
+	var log bytes.Buffer
+	rep, err := r.RunAll(context.Background(), queries, &log)
 	if err != nil {
 		t.Fatalf("RunAll: %v", err)
 	}
 	if len(rep.Results) != len(rows) {
 		t.Fatalf("RunAll returned %d results, want %d", len(rep.Results), len(rows))
 	}
-	return rep, rows
+	return rep, rows, log.String()
 }
 
 // TestReportRollup_RunAll drives RunAll over the fixture once and checks
 // the resulting report in subtests.
 func TestReportRollup_RunAll(t *testing.T) {
-	rep, rows := rrTestRun(t)
+	rep, rows, log := rrTestRun(t)
 
 	// CategoryRollup: every fixture row grades as designed (so the counts
 	// are about the rollup, not the graders), and CategoryRollup (all five
@@ -156,6 +170,10 @@ func TestReportRollup_RunAll(t *testing.T) {
 			t.Errorf("m-batch-fail: want a batch-planner failure F with an error; got reasoning %q error %q",
 				fail.Reasoning, fail.Error)
 		}
+		if fail := resultByID(t, rep, "m-exec-fail"); fail.Reasoning != "query execution error" || !strings.Contains(fail.Error, "unknown channel") {
+			t.Errorf("m-exec-fail: want an execution failure F with an unknown-channel error; got reasoning %q error %q",
+				fail.Reasoning, fail.Error)
+		}
 		if !reflect.DeepEqual(rep.CategoryRollup, rrTestWantCategoryRollup) {
 			t.Errorf("CategoryRollup = %v, want %v", rep.CategoryRollup, rrTestWantCategoryRollup)
 		}
@@ -166,7 +184,8 @@ func TestReportRollup_RunAll(t *testing.T) {
 
 	// JSONShape: the marshalled report carries category_rollup equal to the
 	// expected value, and current_rank / stale_rank appear only where set
-	// (omitempty), never on item_set, content_check or batch-failure rows.
+	// (omitempty), never on item_set, content_check or failure rows. The full
+	// grade follows the same rules, with its own nested rank omission.
 	t.Run("JSONShape", func(t *testing.T) {
 		raw, err := json.Marshal(rep)
 		if err != nil {
@@ -196,6 +215,32 @@ func TestReportRollup_RunAll(t *testing.T) {
 			if !ok {
 				t.Fatalf("no JSON result for %s", row.q.ID)
 			}
+			res := resultByID(t, rep, row.q.ID)
+			fullJSON, present := fields["full_constituents"]
+			if !row.wantFull {
+				if res.FullConstituents != nil || present {
+					t.Errorf("%s: FullConstituents = %+v, JSON = %s; want nil and omitted", row.q.ID, res.FullConstituents, fullJSON)
+				}
+			} else {
+				if res.Error != "" {
+					t.Errorf("%s: unexpected error: %s", row.q.ID, res.Error)
+				}
+				// Singleton envelopes give identical selections; compare the
+				// exact nested JSON fields, including rank omission.
+				wantFields := map[string]json.RawMessage{}
+				for _, key := range []string{"grade", "score", "reasoning", "current_rank", "stale_rank"} {
+					if value, ok := fields[key]; ok {
+						wantFields[key] = value
+					}
+				}
+				var fullFields map[string]json.RawMessage
+				if err := json.Unmarshal(fullJSON, &fullFields); err != nil {
+					t.Fatalf("%s: decode full_constituents: %v", row.q.ID, err)
+				}
+				if !reflect.DeepEqual(fullFields, wantFields) {
+					t.Errorf("%s: full_constituents = %s, want fields %v", row.q.ID, fullJSON, wantFields)
+				}
+			}
 			for _, f := range []struct {
 				key  string
 				want int
@@ -210,6 +255,36 @@ func TestReportRollup_RunAll(t *testing.T) {
 				if string(v) != rrTestJSONInt(f.want) {
 					t.Errorf("%s: %s = %s, want %d", row.q.ID, f.key, v, f.want)
 				}
+			}
+		}
+	})
+
+	// Pin row lines on both surfaces, including absence of the suffix on
+	// other kinds and both failures. The chunk-selection gap is covered by
+	// TestCurrentDecisionRun_RanksAndGrades; these singleton grades agree.
+	t.Run("GradeLines", func(t *testing.T) {
+		var printed bytes.Buffer
+		PrintReport(&printed, rep)
+		var want []string
+		for _, row := range rows {
+			res := resultByID(t, rep, row.q.ID)
+			line := fmt.Sprintf("  [%s] %-28s %s", row.wantGrade, row.q.ID, res.Reasoning)
+			if row.wantFull {
+				line += fmt.Sprintf(" | full: [%s] %s", row.wantGrade, res.Reasoning)
+			}
+			want = append(want, line)
+		}
+		sort.Strings(want)
+		for name, output := range map[string]string{"RunAll": log, "PrintReport": printed.String()} {
+			var got []string
+			for _, line := range strings.Split(output, "\n") {
+				if strings.HasPrefix(line, "  [") {
+					got = append(got, line)
+				}
+			}
+			sort.Strings(got)
+			if !reflect.DeepEqual(got, want) {
+				t.Errorf("%s grade lines = %q, want %q", name, got, want)
 			}
 		}
 	})

@@ -323,9 +323,11 @@
       - zine/site-whenever#0
     stale_item_ids:
       - "1785949200.000960"
+      - "1785949262.000961"
       - "1786730400.000974"
     stale_item_refs:
       - zine/site-rule#0
+      - zine/site-rule#1
       - zine/site-reminder#0
 
 # D2: no set print run -> 25 copies (implicit; uncued).
@@ -351,8 +353,10 @@
     kind: current_decision
     item_ids:
       - "1787173450.000982"
+      - "1787173510.000983"
     item_refs:
       - zine/notes-fact#2
+      - zine/notes-fact#3
     stale_item_ids:
       - "1787173200.000980"
     stale_item_refs:

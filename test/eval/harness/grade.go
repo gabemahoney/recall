@@ -28,14 +28,26 @@ package harness
 // item position would always put a same-chunk stale message above
 // its reversal.
 //
-// Caveat: an envelope's ts list is its MatchedConstituents when
-// non-empty, else its Constituents (envelopeItemIDs in run.go). In
-// lexical mode a chunk envelope's Text shows the whole chunk, but
-// MatchedConstituents lists only the messages that matched every
-// query term, so a message the reader sees can go ungraded (e.g. a
-// reversal counted as absent). The cd-notes-fact/
-// matched-only-chunk-omits-current-reversal pin in current_decision_e2e_test.go
-// documents this.
+// The runner grades current_decision both ways over the same envelope
+// head. The primary grade, score, reasoning and ranks keep the historical
+// selection: MatchedConstituents when non-empty, else Constituents.
+// FullConstituents records the alternative grade and ranks using every
+// envelope's full Constituents. Both selections use envelopeItemIDs in
+// run.go, skip unknown permalinks and preserve empty envelope ranks.
+//
+// In lexical mode a chunk's Text shows the whole chunk, while its
+// MatchedConstituents holds the retrieval-selected subset. Direct chunk
+// hits select items containing any query token, falling back to all
+// constituents if none match, before applying active filters. Chunks folded
+// from item hits retain those hits as their matched selection when direct
+// chunk hits merge into them. In the pin below, only the stale item matches
+// all query terms; the visible reversal is absent from the primary grade
+// but present in FullConstituents.
+// See current_decision_e2e_test.go: cd-notes-fact/matched-only-chunk-omits-current-reversal pins both grades.
+// Both grades appear side by side in the RunAll log and PrintReport;
+// rollups use the primary grade. Only current_decision is graded both ways;
+// item_set and content_check are graded once. FullConstituents is omitted
+// for other query kinds and for batch-planner or execution failures.
 
 import (
 	"fmt"

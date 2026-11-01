@@ -118,7 +118,7 @@ loudly with the fix printed.
    `A=… B=… C=… D=… F=…` layout), and writes `results/last-run.json`
    (query, plan, argv, returned ids, grade, reasoning, plus
    `category_rollup` and, for `current_decision` rows, `current_rank` /
-   `stale_rank`).
+   `stale_rank` and `full_constituents`).
 
 ### The `current_decision` kind (stale-answer penalty)
 
@@ -136,9 +136,12 @@ Labels:
 
 Rank. The graded envelopes E1..En are the same list the other kinds are
 graded on (the full delivery, or the fixed 100-envelope head under
-`-force-max-total`). Each envelope contributes corpus ts values by the
-same constituent selection that produces `returned_item_ids`. rank(x)
-is the 1-based index of the first envelope carrying x — it counts
+`-force-max-total`). Each row is graded twice over that same head:
+the primary grade uses `matched_constituents` when non-empty, else
+`constituents`, as does `returned_item_ids`; the `full_constituents`
+grade always uses each envelope's full `constituents`. Unknown permalinks
+are skipped, but their envelopes still occupy a rank. For each selection,
+rank(x) is the 1-based index of the first envelope carrying x — it counts
 **envelopes**, not items — and is ∞ if x was not delivered. rC is the
 minimum rank over CURRENT, rS the minimum over STALE (∞ when STALE is
 empty or none of it was delivered).
@@ -152,27 +155,41 @@ empty or none of it was delivered).
 | stale ranked above current | rS < rC < ∞ | C | 0.50 |
 | current not surfaced (stale only, or nothing) | rC = ∞ | F | 0.00 |
 
-- A single envelope carrying both a stale and a current message is a
-  tie and grades B: the reader sees both, in order, in one unit.
-- An envelope's graded messages are its `matched_constituents` when
-  non-empty, else its `constituents` (`envelopeItemIDs` in
-  `harness/run.go`). In lexical mode a chunk envelope's text shows the
-  whole chunk, but `matched_constituents` lists only the messages that
-  matched every query term, so a message the reader sees can go
-  ungraded — a reversal shown in the chunk can count as absent. The
+- A single envelope carrying both a stale and a current message in the
+  selected constituents is a tie and grades B (0.75). Whether same-chunk
+  cases such as D3 need a different pass threshold remains open: their
+  best full-constituents score equals the unchanged 0.75 pass threshold,
+  so one bad run fails them.
+- A chunk's `matched_constituents` is the retrieval-selected subset;
+  see the [surface semantics](../../docs/reference/surfaces.md#result-envelope-shape)
+  and [filter rules](../../docs/reference/surfaces.md#filters-on-chunk-envelopes).
+  A visible reversal can therefore count as absent in the primary grade
+  and present in `full_constituents`. The
   `cd-notes-fact/matched-only-chunk-omits-current-reversal` pin in
-  `current_decision_e2e_test.go` documents this. Filters narrow the list
-  the same way: under `--author`, `--filter`, `--after` or `--before`,
-  `matched_constituents` holds only the messages that pass every filter
-  on their own, so a chunk's other-author or out-of-window messages are
-  shown but ungraded (docs/reference/surfaces.md, "Filters on chunk
-  envelopes").
+  `current_decision_e2e_test.go` pins F versus B: its folded item hits
+  retain only the stale message matching all three query terms.
 - Neutral extras are counted in `reasoning` but do not affect the
   grade; this kind measures stale versus current, not precision.
 - D is never emitted, as with the other kinds.
 - Rank is by envelope, not item position, because a chunk's
   constituents are flattened chronologically: item position would
   always put a same-chunk stale message above its reversal.
+
+The primary `grade`, `score`, `reasoning`, `current_rank` and `stale_rank`
+retain this matched-first selection. `rollup` and `category_rollup` still
+count primary grades; `returned_item_ids`, `item_set` and `content_check`
+grading are unchanged. The labels include the stale restatement
+`zine/site-rule#1` for `cd-site-push` and the current removal confirmation
+`zine/notes-fact#3` for `cd-notes-fact`; label corrections can change grades
+even though the primary selection is unchanged.
+
+For every successfully executed `current_decision` row, including an F
+for no current hit, the report adds `full_constituents` with `grade`,
+`score`, `reasoning`, `current_rank` and `stale_rank` (ranks omitted when
+not surfaced). It is omitted for other query kinds and planner or
+execution failures. Both the run log and `PrintReport` append
+`| full: [<grade>] <reasoning>` to these rows, showing the two grades
+side by side.
 
 ## Forcing `--max-total` for a depth sweep
 
@@ -920,13 +937,13 @@ Grader and report coverage:
   strictly decodes the fixture reports and re-grades their `item_set`
   rows to the recorded grade, score and reasoning.
 - `current_decision_run_test.go` — envelope ranks (`current_rank` /
-  `stale_rank`) and grades for `current_decision` rows over synthetic
-  chunk and singleton envelopes, with a `ReturnedItemIDs` / `Envelopes`
+  `stale_rank`) and both constituent grades over synthetic chunk and
+  singleton envelopes, with a `ReturnedItemIDs` / `Envelopes`
   check in the same test, and the fixed head under `-force-max-total`.
 - `report_rollup_test.go` — `TestReportRollup_RunAll` with
-  `CategoryRollup`, `JSONShape` and `PrintReport` subtests:
-  `category_rollup` in the report JSON and the per-category print
-  lines.
+  `CategoryRollup`, `JSONShape`, `GradeLines` and `PrintReport` subtests:
+  `category_rollup` and `full_constituents` in the report JSON, the
+  per-category print lines and the full-grade suffix.
 
 Storyline and `current-decision` coverage (the tests in
 `isolation_test.go` are separate: they cover the `recall` wrapper's
@@ -954,8 +971,9 @@ state-dir and environment isolation, not storylines):
   fixed invocations on the real corpus produce A, B (including the
   same-chunk tie), C and F for `current-decision` queries. The
   `cd-notes-fact/matched-only-chunk-omits-current-reversal` pin replays a
-  recorded invocation and pins its F grade (the matched-constituents
-  limitation described under "The `current_decision` kind"). Skipped
+  recorded invocation and pins primary F versus full-constituents B
+  (see "The `current_decision` kind"). The restated-stale-rule and
+  confirmed-removal pins cover the two corrected labels. Skipped
   under `-short`.
 
 Name-matching eval set coverage (package `test/eval/names`):
