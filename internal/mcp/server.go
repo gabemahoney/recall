@@ -1562,8 +1562,6 @@ func reshapeQueryError(err error) string {
 	// must ride adjacent to the bare reason constant, so the seam that
 	// emits it lives where the typed error is still in hand. This
 	// function shapes only the remaining non-refusal query errors.
-	// The codec text already names the parameter ("cursor: <reason>"),
-	// so a cursor failure takes only the tool prefix.
 	var cerr *core.CursorError
 	if errors.As(err, &cerr) {
 		return "recall_query: " + cerr.Error()
@@ -1845,7 +1843,7 @@ type posterLookupArgs struct {
 // shared page. Closure errors are tool errors and record nothing: a name
 // empty after normalization ("name: must not be empty after
 // normalization") and a cursor the core cannot decode — another
-// operation's included, which is the tool name and the codec's message
+// operation's included — as the tool name and the codec's message
 // (already starting "cursor: "), as on recall_query.
 func handlePosterLookup(ctx context.Context, req *sdk.CallToolRequest, fn PosterLookupFunc, rec ...RejectionRecorderFunc) (*sdk.CallToolResult, error) {
 	record := recorderFrom(rec)

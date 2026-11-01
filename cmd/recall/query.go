@@ -429,8 +429,9 @@ func newQueryCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 					return errors.New(refusal.Reason)
 				}
 				// Cursor decode failures surface the codec's re-issue
-				// guidance; the CLI's job is only to attach the flag
-				// name so the operator knows which token failed.
+				// guidance; the CLI swaps the codec's parameter word
+				// for the flag name (cursorFlagError) so the operator
+				// knows which token failed.
 				var cerr *core.CursorError
 				if errors.As(err, &cerr) {
 					return cursorFlagError(cerr)
