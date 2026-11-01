@@ -306,20 +306,23 @@ func TestEmbedGate_ServedUpgrade_ReembedBatchesAreMessageBatches(t *testing.T) {
 	}
 }
 
-// The existing message corpus and a just-over-one-batch Topic population
-// exercise actual served producers together, under all five fairness checks.
+// Hold Topic batch 2 until a real message stretch opens; batch 3 must then
+// follow a message admission, with all five fairness checks over the full run.
 func TestEmbedGate_ServedBackfill_AlternatesWithTopicWork(t *testing.T) {
 	t.Parallel()
 	ct, err := testkit.NewFakeConceptTable()
 	if err != nil {
 		t.Fatal(err)
 	}
-	h := testkit.Load(t, testkit.Options{JSONL: &testkit.JSONLOptions{}, Embedder: &testkit.EmbedderOptions{Kind: testkit.EmbedderFake, ConceptTable: ct}, Drain: &testkit.DrainOptions{Mode: testkit.DrainNone}})
-	if countWork(t, h.Store, coretype.PendingEmbed).Pending == 0 {
-		t.Fatal("message backfill was not queued")
-	}
-	if err := h.Close(); err != nil {
-		t.Fatal(err)
+	h := testkit.Load(t, testkit.Options{
+		JSONL:    &testkit.JSONLOptions{NoFile: true},
+		Embedder: &testkit.EmbedderOptions{Kind: testkit.EmbedderFake, ConceptTable: ct},
+		Drain:    &testkit.DrainOptions{Mode: testkit.DrainNone},
+	})
+	requireNoServeWork(t, h.Store)
+	if err := h.Store.ApplyPosterReport(t.Context(), testkit.JSONLPosterID(testkit.JSONLBotOne), testkit.JSONLBotOneName,
+		testkit.JSONLBool(true), testkit.JSONLBool(false), testkit.ContractEpoch); err != nil {
+		t.Fatalf("seed accepted Topic caller: %v", err)
 	}
 	connectors := testkit.ConnectorsSingleDisabled(filepath.Join(t.TempDir(), "source.jsonl"))
 	connectors.Write(t, h.StateDir)
@@ -329,7 +332,7 @@ func TestEmbedGate_ServedBackfill_AlternatesWithTopicWork(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	values := testkit.TopicWorkerBounds()[1].Values
+	values := testkit.TopicItemStrings(testkit.TopicStoreBulkValues(2*testkit.GateTopicWorkInputs + testkit.TopicEmbedSingle))
 	caller := testkit.CallerLiteral(testkit.JSONLPosterID(testkit.JSONLBotOne))
 	added, err := testkit.RunCLITopic(t.Context(), cli, topicAddReq(testkit.TopicStoreKeys[0].Written, values...), caller)
 	if err != nil || added.Rejected() {
@@ -337,16 +340,60 @@ func TestEmbedGate_ServedBackfill_AlternatesWithTopicWork(t *testing.T) {
 	}
 	llama := testkit.StartFakeLlamaServer(t)
 	logPath := embedGateLogPath(t)
-	srv, err := testkit.StartServe(t, testkit.ServeOptions{StateDir: h.StateDir, Env: []string{config.LLMEndpointEnvVar + "=" + llama.URL, embedgate.EnvLog + "=" + logPath, fake.EnvFakeSlowMs + "=" + fmt.Sprint(testkit.TopicServedEmbedDelay.Milliseconds())}})
+	pause := testkit.NewTopicEmbedPause(t)
+	srv, err := testkit.StartServe(t, testkit.ServeOptions{StateDir: h.StateDir, Env: append([]string{
+		config.LLMEndpointEnvVar + "=" + llama.URL,
+		embedgate.EnvLog + "=" + logPath,
+	}, pause.Env...)})
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer func() {
+		if t.Failed() {
+			raw, err := os.ReadFile(logPath)
+			t.Logf("Topic/message backfill gate record (read error: %v):\n%s", err, raw)
+		}
+	}()
+	pause.Wait(t)
+	_, held := waitEmbedGateLog(t, srv, logPath, "the first Topic batch completed before message ingestion", func(rec testkit.GateRecord) bool {
+		return len(rec.Batches) > 0
+	})
+	if len(held.Batches) != 1 || held.Batches[0].Kind != embedgate.KindTopicWork ||
+		held.Batches[0].Inputs != testkit.GateTopicWorkInputs || len(held.Stretches) != 0 {
+		t.Fatalf("want only the first Topic batch before ingestion: %s", embedGateLogSummary(held))
+	}
+
+	h.JSONL.RewriteFixture(t, testkit.JSONLFixtureMain)
+	h.JSONL.Clock.Advance(time.Minute) // Recover the initial missing-source cycle on the connector clock.
+	if rep := h.JSONL.Cycle(t); rep.InstanceError != nil || rep.Aborted || rep.Gated || len(rep.ConversationErrors) != 0 {
+		t.Fatalf("ingest message backfill: %+v", rep)
+	}
+	queued := countWork(t, h.Store, coretype.PendingEmbed)
+	if queued.Pending+queued.InProgress == 0 {
+		t.Fatal("message backfill was not queued while the Topic batch was held")
+	}
+	var witness testkit.GateStretch
+	_, held = waitEmbedGateLog(t, srv, logPath, "an item embed stretch open while Topic batch 2 is held", func(rec testkit.GateRecord) bool {
+		for _, stretch := range rec.Stretches {
+			if stretch.Producer == embedgate.ProducerItemEmbed && !stretch.Start.IsZero() && stretch.Open() {
+				witness = stretch
+				return true
+			}
+		}
+		return false
+	})
+	if len(held.Batches) != 1 {
+		t.Fatalf("want only the first completed Topic batch before release: %s", embedGateLogSummary(held))
+	}
+	t.Logf("before Topic release: item stretch %d started %s; %s", witness.ID, witness.Start.Format(time.RFC3339Nano), embedGateLogSummary(held))
+	pause.Release(t)
 	testkit.WaitTopicEmbedded(t, h.StateDir)
 	insp := testkit.OpenStateForInspection(t, h.StateDir)
 	_, rec := waitEmbedGateBackfillSettled(t, srv, insp, logPath)
 	testkit.CheckGate(t, rec, testkit.GateTopicChecks...)
 	testkit.CheckGate(t, rec, testkit.GateTopicInputViolations)
-	inputs, topicBatches, messages, alongside := 0, 0, 0, false
+	inputs, messages := 0, 0
+	var topics []embedgate.BatchRecord
 	for _, batch := range rec.Batches {
 		if batch.Kind == embedgate.KindMessage {
 			messages++
@@ -354,17 +401,44 @@ func TestEmbedGate_ServedBackfill_AlternatesWithTopicWork(t *testing.T) {
 		if batch.Kind != embedgate.KindTopicWork {
 			continue
 		}
-		topicBatches++
+		topics = append(topics, batch)
 		inputs += batch.Inputs
-		for _, stretch := range rec.Stretches {
-			if !batch.Admitted.Before(stretch.Start) && batch.Admitted.Before(stretch.End) {
-				alongside = true
-			}
+	}
+	wantInputs := []int{testkit.GateTopicWorkInputs, testkit.GateTopicWorkInputs, testkit.TopicEmbedSingle}
+	if inputs != len(values) || len(topics) != len(wantInputs) || messages == 0 {
+		t.Fatalf("want all Topic inputs in three batches and completed message work: %s", embedGateLogSummary(rec))
+	}
+	for i, batch := range topics {
+		if batch.Inputs != wantInputs[i] {
+			t.Errorf("Topic batch %d holds %d inputs; want %d", batch.Seq, batch.Inputs, wantInputs[i])
 		}
 	}
-	if inputs != len(values) || topicBatches < 2 || messages == 0 || !alongside {
-		t.Fatalf("did not exercise multiple Topic batches alongside waiting message work: %s", embedGateLogSummary(rec))
+	for _, stretch := range rec.Stretches {
+		if stretch.ID == witness.ID {
+			witness.End = stretch.End
+		}
 	}
+	heldTopic, nextTopic := topics[1], topics[2]
+	if !heldTopic.Admitted.Before(witness.Start) || !witness.Start.Before(heldTopic.Completed) || !heldTopic.Completed.Before(witness.End) {
+		t.Fatalf("item stretch %d [%s, %s] must overlap held Topic batch %d [%s, %s]", witness.ID,
+			witness.Start.Format(time.RFC3339Nano), witness.End.Format(time.RFC3339Nano), heldTopic.Seq,
+			heldTopic.Admitted.Format(time.RFC3339Nano), heldTopic.Completed.Format(time.RFC3339Nano))
+	}
+	// An open stretch need not have reached AdmitMessage yet; require the
+	// intervening admission, not a positive recorded wait behind Topic work.
+	var messageSeq uint64
+	for _, batch := range rec.Batches {
+		if batch.Kind == embedgate.KindMessage && heldTopic.Seq < batch.Seq && batch.Seq < nextTopic.Seq {
+			messageSeq = batch.Seq
+			break
+		}
+	}
+	if messageSeq == 0 {
+		t.Fatalf("no message admission between Topic batches %d and %d: %s", heldTopic.Seq, nextTopic.Seq, embedGateLogSummary(rec))
+	}
+	t.Logf("overlap witness: Topic %d admitted %s < item stretch %d started %s < Topic completed %s < stretch ended %s; admission sequence Topic %d < message %d < Topic %d; Topic inputs %v",
+		heldTopic.Seq, heldTopic.Admitted.Format(time.RFC3339Nano), witness.ID, witness.Start.Format(time.RFC3339Nano),
+		heldTopic.Completed.Format(time.RFC3339Nano), witness.End.Format(time.RFC3339Nano), heldTopic.Seq, messageSeq, nextTopic.Seq, wantInputs)
 	t.Logf("Topic/message backfill gate log: %s", embedGateLogSummary(rec))
 }
 
