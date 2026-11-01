@@ -184,10 +184,10 @@ func rawStatusSign(raw []byte) string {
 	return ""
 }
 
-// untilProbesAnswer calls read, and again while sign names a probe
-// timeout in its result, for up to probeAnswerWait or until ctx ends,
+// untilProbesAnswer calls read, and again while sign names a retryable probe
+// result, for up to probeAnswerWait or until ctx ends,
 // pausing probeAnswerPoll between reads. It returns the last read: one
-// that shows no probe timeout, or the one at the deadline, which the
+// that shows no retry sign, or the one at the deadline, which the
 // caller judges as it is. sign gets the read's error too: a read that
 // failed outright shows no sign, so it is returned at once.
 func untilProbesAnswer[T any](t testing.TB, ctx context.Context, read func() (T, error), sign func(T, error) string) (T, error) {
@@ -207,13 +207,13 @@ func untilProbesAnswerWithin[T any](t testing.TB, ctx context.Context, wait time
 			return v, err
 		}
 		if !time.Now().Before(deadline) {
-			t.Logf("a probe still misses serve's %s deadline after %s of reads (%s); judging this read", availability.DefaultProbeTimeout, wait, s)
+			t.Logf("probe retry sign remains after %s of reads (%s); judging this read", wait, s)
 			return v, err
 		}
-		t.Logf("a probe missed serve's %s deadline (%s); reading again", availability.DefaultProbeTimeout, s)
+		t.Logf("probe retry sign (%s); reading again", s)
 		select {
 		case <-ctx.Done():
-			t.Logf("the test's context ended (%v) before a read without a probe timeout; judging the last read", context.Cause(ctx))
+			t.Logf("the test's context ended (%v) before a read without a retry sign; judging the last read", context.Cause(ctx))
 			return v, err
 		case <-time.After(probeAnswerPoll):
 		}

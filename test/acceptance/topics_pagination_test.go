@@ -43,11 +43,13 @@ package acceptance
 
 import (
 	"context"
+	"errors"
 	"math"
 	"slices"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/store"
@@ -244,7 +246,133 @@ func TestTopicPagination_LargestPage(t *testing.T) {
 
 			over := pgFirst(op)
 			over.K = testkit.TopicKArg(core.MaxK + 1)
-			tg.refusal(t, ctx, over, c, core.TopicKTooLargeError(core.MaxK+1).Error())
+			pgKLimitRefusal(t, ctx, probeAnswerWait, func() (map[string]testkit.TopicResult, error) {
+				return tg.run(t, ctx, over, c), nil
+			})
+		})
+	}
+}
+
+// pgKLimitRefusal rereads the earlier database refusal under the shared bound,
+// then requires the exact k-limit refusal and parity. The bare database reason
+// does not identify why the probe was down; persistent unavailability fails.
+func pgKLimitRefusal(t testing.TB, ctx context.Context, wait time.Duration, read func() (map[string]testkit.TopicResult, error)) {
+	t.Helper()
+	want := core.TopicKTooLargeError(core.MaxK + 1).Error()
+	res, err := untilProbesAnswerWithin(t, ctx, wait, read, func(res map[string]testkit.TopicResult, err error) string {
+		if err != nil || len(res) != len(pgSurfaces) {
+			return ""
+		}
+		sign := ""
+		for _, surface := range pgSurfaces {
+			r := res[surface]
+			text, rejected, tier1, err := testkit.TopicCanonical(r)
+			if r.Surface != surface || err != nil || !rejected || tier1 || len(r.Output) != 0 {
+				return ""
+			}
+			switch text {
+			case core.ErrTopicDatabaseUnavailable.Error():
+				sign = surface + ": " + text
+			case want:
+			default:
+				return ""
+			}
+		}
+		return sign
+	})
+	if err != nil {
+		t.Fatalf("k-limit read: %v", err)
+	}
+	if len(res) != len(pgSurfaces) {
+		t.Fatalf("%d surface(s) answered; want %d", len(res), len(pgSurfaces))
+	}
+	if err := testkit.CheckTopicEquivalence(res); err != nil {
+		t.Errorf("k-limit parity: %v", err)
+	}
+	for _, surface := range pgSurfaces {
+		r := res[surface]
+		text, rejected, tier1, err := testkit.TopicCanonical(r)
+		if r.Surface != surface || err != nil || !rejected || tier1 || text != want || len(r.Output) != 0 {
+			t.Errorf("%s: result %+v, text %q, rejected %v, tier1 %v, err %v; want the refusal %q", surface, r, text, rejected, tier1, err, want)
+		}
+	}
+}
+
+// Script the same assertion path LargestPage uses without depending on host
+// load. The existing assertion reporter captures expected negative controls.
+func TestProbeDeadline_TopicKLimit(t *testing.T) {
+	t.Parallel()
+	want := core.TopicKTooLargeError(core.MaxK + 1).Error()
+	down := core.ErrTopicDatabaseUnavailable.Error()
+	pair := func(cli, mcp string) map[string]testkit.TopicResult {
+		return map[string]testkit.TopicResult{
+			testkit.StatusSurfaceCLI: {Surface: testkit.StatusSurfaceCLI, Op: testkit.TopicOpOwners, ExitCode: 1, ErrorText: testkit.CLIRefusalPrefix + cli},
+			testkit.StatusSurfaceMCP: {Surface: testkit.StatusSurfaceMCP, Op: testkit.TopicOpOwners, IsError: true, ErrorText: mcp},
+		}
+	}
+	transportErr := errors.New("Topic transport failed")
+	operation, err := testkit.TopicOperationFor(testkit.TopicOpOwners)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name        string
+		first       map[string]testkit.TopicResult
+		mutate      func(map[string]testkit.TopicResult)
+		readErr     error
+		atDeadline  bool
+		wantReads   int
+		wantFailure bool
+	}{
+		{name: "exact refusal", first: pair(want, want), wantReads: 1},
+		{name: "MCP database unavailable then recovery", first: pair(want, down), wantReads: 2},
+		{name: "CLI database unavailable then recovery", first: pair(down, want), wantReads: 2},
+		{name: "both unavailable then recovery", first: pair(down, down), wantReads: 2},
+		{name: "persistent unavailable at deadline", first: pair(down, down), atDeadline: true, wantReads: 1, wantFailure: true},
+		{name: "persistent divergence at deadline", first: pair(want, down), atDeadline: true, wantReads: 1, wantFailure: true},
+		{name: "unrelated mismatch", first: pair(want, core.ErrTopicDatabaseUnavailable.Error()+": unexpected"), wantReads: 1, wantFailure: true},
+		{name: "schema error beside unavailable", first: pair(down, operation.Tool+": invalid arguments: k"), wantReads: 1, wantFailure: true},
+		{name: "wrong refusal beside unavailable", first: pair(down, core.TopicKTooLargeError(core.MaxK+2).Error()), wantReads: 1, wantFailure: true},
+		{name: "transport error beside unavailable", first: pair(down, down), readErr: transportErr, wantReads: 1, wantFailure: true},
+		{name: "missing surface", first: pair(down, down), mutate: func(r map[string]testkit.TopicResult) { delete(r, testkit.StatusSurfaceCLI) }, wantReads: 1, wantFailure: true},
+		{name: "malformed CLI beside unavailable", first: pair(want, down), mutate: func(r map[string]testkit.TopicResult) {
+			cli := r[testkit.StatusSurfaceCLI]
+			cli.Output = []byte("unexpected stdout")
+			r[testkit.StatusSurfaceCLI] = cli
+		}, wantReads: 1, wantFailure: true},
+		{name: "MCP success beside unavailable", first: pair(down, want), mutate: func(r map[string]testkit.TopicResult) {
+			mcp := r[testkit.StatusSurfaceMCP]
+			mcp.IsError = false
+			r[testkit.StatusSurfaceMCP] = mcp
+		}, wantReads: 1, wantFailure: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if tc.mutate != nil {
+				tc.mutate(tc.first)
+			}
+			wait := probeAnswerWait
+			if tc.atDeadline {
+				wait = 0
+			}
+			reads := 0
+			failures := captureProbeAssertions(t, func(tb testing.TB) {
+				pgKLimitRefusal(tb, t.Context(), wait, func() (map[string]testkit.TopicResult, error) {
+					reads++
+					switch reads {
+					case 1:
+						return tc.first, tc.readErr
+					case 2:
+						return pair(want, want), nil
+					default:
+						t.Fatal("read beyond Topic refusal script")
+						return nil, nil
+					}
+				})
+			})
+			if reads != tc.wantReads || (len(failures) != 0) != tc.wantFailure {
+				t.Errorf("reads=%d, assertion failures=%v; want reads=%d, failure=%v", reads, failures, tc.wantReads, tc.wantFailure)
+			}
 		})
 	}
 }
