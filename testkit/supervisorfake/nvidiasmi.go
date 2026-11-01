@@ -51,6 +51,16 @@ func NvidiaSMIListingPath(dir string) string { return filepath.Join(dir, nvidiaS
 // NvidiaSMICallsPath is the run log: one JSON NvidiaSMICall per line.
 func NvidiaSMICallsPath(dir string) string { return filepath.Join(dir, nvidiaSMICallsFileName) }
 
+// NvidiaSMIStartPath records the process before its potentially blocked listing
+// read, so tests can reap it even when cancellation is broken. Publication is atomic.
+func NvidiaSMIStartPath(dir string) string { return filepath.Join(dir, "started.json") }
+
+// NvidiaSMIStart identifies the last process launched in a control directory.
+type NvidiaSMIStart struct {
+	PID      int    `json:"pid"`
+	Identity string `json:"identity"`
+}
+
 // NvidiaSMICall is one stand-in run.
 type NvidiaSMICall struct {
 	PID     int           `json:"pid"`

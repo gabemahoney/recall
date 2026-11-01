@@ -10,7 +10,8 @@ package supervise_test
 //     each listing's device or fixed reason, a failing run never parsed,
 //     standard error never parsed, the driver's "No devices were found",
 //     an empty listing outranking a set override, a missing program and a
-//     hung run cut off by the timeout; and the cause each failure gives
+//     hung run cut off by the timeout and a ready process killed on
+//     deadline expiry; and the cause each failure gives
 //     the supervisor log (exit status and first output line from stdout,
 //     else stderr, else "no output"; an unreadable line by number), while
 //     the error text stays the fixed reason;
@@ -47,6 +48,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -386,28 +388,158 @@ func TestNvidiaSMIListerRunsStandIn(t *testing.T) {
 	t.Run("hung run cut off by the timeout", func(t *testing.T) {
 		dir := t.TempDir()
 		t.Setenv(sf.NvidiaSMIDirEnvVar, dir)
-		if err := os.WriteFile(sf.NvidiaSMIListingPath(dir), []byte(sf.ListingHang), 0o644); err != nil {
+		// No writer: the stand-in blocks before recording its call. A
+		// deadline must work even when startup has not reached that write.
+		if err := syscall.Mkfifo(sf.NvidiaSMIListingPath(dir), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		began := time.Now()
-		_, err := supervise.ListingDeviceResolver(supervise.NvidiaSMILister(bins.FakeNvidiaSMI, devHungTimeout))(context.Background(), "")
+		run := devStartListing(t, context.Background(), bins.FakeNvidiaSMI, dir, devHungTimeout)
+		select {
+		case <-run.done:
+		case <-time.After(devHungReturnBound):
+			t.Fatal("timed-out listing did not return")
+		}
 		elapsed := time.Since(began)
-		devRequireReason(t, err, supervise.ErrDeviceListingUnavailable)
+		devRequireTimeout(t, run.err, devHungTimeout)
 		if elapsed < devHungTimeout || elapsed > devHungReturnBound {
 			t.Errorf("hung listing returned after %s; want after the %s timeout and within %s", elapsed, devHungTimeout, devHungReturnBound)
 		}
-		calls := devReadCalls(t, dir)
-		if len(calls) != 1 {
-			t.Fatalf("stand-in runs %+v; want one", calls)
+		if calls := devReadCalls(t, dir); len(calls) != 0 {
+			t.Fatalf("stand-in recorded calls before its blocked listing read completed: %+v", calls)
 		}
-		testkit.WaitProcessGone(t, calls[0].PID, devIdentityOrEmpty(calls[0].PID), supExitBound)
+	})
+
+	t.Run("ready hung run is killed on deadline expiry", func(t *testing.T) {
+		dir := t.TempDir()
+		t.Setenv(sf.NvidiaSMIDirEnvVar, dir)
+		if err := os.WriteFile(sf.NvidiaSMIListingPath(dir), []byte(sf.ListingHang), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		// Deliver DeadlineExceeded only after observing a live hang. The
+		// separate FIFO case checks the real short timer before call recording.
+		ctx := &devDeadlineContext{Context: context.Background(), done: make(chan struct{})}
+		expire := sync.OnceFunc(func() { close(ctx.done) })
+		t.Cleanup(expire)
+		timeout := supStartupBound + supExitBound
+		run := devStartListing(t, ctx, bins.FakeNvidiaSMI, dir, timeout)
+		readyBy := time.NewTimer(supStartupBound)
+		defer readyBy.Stop()
+		poll := time.NewTicker(10 * time.Millisecond)
+		defer poll.Stop()
+		calls := devReadCalls(t, dir)
+		for len(calls) == 0 {
+			select {
+			case <-run.done:
+				t.Fatalf("listing returned before deadline expiry: %v", run.err)
+			case <-readyBy.C:
+				t.Fatal("stand-in did not record its run")
+			case <-poll.C:
+				calls = devReadCalls(t, dir)
+			}
+		}
+		if len(calls) != 1 || !reflect.DeepEqual(calls[0].Args, []string{supervise.NvidiaSMIListFlag}) || calls[0].Listing != sf.ListingHang {
+			t.Fatalf("stand-in runs %+v; want one hung listing", calls)
+		}
+		pid := calls[0].PID
+		identity, err := supervise.ProcessIdentity(pid)
+		if err != nil || identity == "" {
+			t.Fatalf("stand-in pid %d must be alive before deadline expiry: identity %q, err %v", pid, identity, err)
+		}
+		expire()
+		select {
+		case <-run.done:
+			devRequireTimeout(t, run.err, timeout)
+		case <-time.After(supExitBound):
+			t.Fatal("deadline-expired listing did not return")
+		}
+		testkit.WaitProcessGone(t, pid, identity, supExitBound)
+		if calls := devReadCalls(t, dir); len(calls) != 1 {
+			t.Fatalf("stand-in runs after deadline expiry %+v; want exactly one", calls)
+		}
 	})
 }
 
-// devIdentityOrEmpty is pid's start identity, "" once it is gone.
-func devIdentityOrEmpty(pid int) string {
-	id, _ := supervise.ProcessIdentity(pid)
-	return id
+// devDeadlineContext injects deadline expiry through the existing context seam.
+// It owns Done/Err rather than wrapping a cancelCtx whose Err is Canceled.
+// The lister still installs its own real timer, used only as a startup backstop.
+type devDeadlineContext struct {
+	context.Context
+	done chan struct{}
+}
+
+func (c *devDeadlineContext) Done() <-chan struct{} { return c.done }
+func (c *devDeadlineContext) Err() error {
+	select {
+	case <-c.done:
+		return context.DeadlineExceeded
+	default:
+		return nil
+	}
+}
+
+func devRequireTimeout(t *testing.T, err error, timeout time.Duration) {
+	t.Helper()
+	devRequireReason(t, err, supervise.ErrDeviceListingUnavailable)
+	if cause := devCause(t, err); !strings.Contains(cause, "no result within "+timeout.String()) {
+		t.Errorf("cause %q; want deadline-specific timeout diagnostic", cause)
+	}
+}
+
+type devListingRun struct {
+	done chan struct{}
+	err  error // read only after done closes
+}
+
+// devStartListing installs independent failure containment. Only t.Cleanup
+// kills: behavioral assertions must observe the lister's own process cleanup.
+func devStartListing(t *testing.T, ctx context.Context, program, dir string, timeout time.Duration) *devListingRun {
+	t.Helper()
+	ctx, cancel := context.WithCancel(ctx)
+	run := &devListingRun{done: make(chan struct{})}
+	t.Cleanup(func() {
+		cancel()
+		bound := time.NewTimer(supExitBound)
+		defer bound.Stop()
+		poll := time.NewTicker(10 * time.Millisecond)
+		defer poll.Stop()
+		for {
+			var started sf.NvidiaSMIStart
+			data, err := os.ReadFile(sf.NvidiaSMIStartPath(dir))
+			if err == nil {
+				if err := json.Unmarshal(data, &started); err != nil {
+					t.Fatalf("read stand-in start during cleanup: %v", err)
+				}
+			} else if !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("read stand-in start during cleanup: %v", err)
+			}
+			alive := testkit.ProcessMatches(started.PID, started.Identity)
+			if alive {
+				if !t.Failed() {
+					t.Errorf("stand-in pid %d survived listing assertions; forcing cleanup", started.PID)
+				}
+				if err := syscall.Kill(started.PID, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
+					t.Errorf("kill stand-in during cleanup: %v", err)
+				}
+			} else {
+				select {
+				case <-run.done:
+					return // joined and the recorded process is gone
+				default:
+				}
+			}
+			select {
+			case <-bound.C:
+				t.Fatal("stand-in did not terminate and listing did not join during cleanup")
+			case <-poll.C:
+			}
+		}
+	})
+	go func() {
+		defer close(run.done)
+		_, run.err = supervise.ListingDeviceResolver(supervise.NvidiaSMILister(program, timeout))(ctx, "")
+	}()
+	return run
 }
 
 func devReadCalls(t *testing.T, dir string) []sf.NvidiaSMICall {

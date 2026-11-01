@@ -19,6 +19,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gabemahoney/recall/internal/supervise"
 	"github.com/gabemahoney/recall/testkit/supervisorfake"
 )
 
@@ -34,6 +35,10 @@ func run() int {
 	}
 	listing := supervisorfake.ListingDefault
 	if dir := os.Getenv(supervisorfake.NvidiaSMIDirEnvVar); dir != "" {
+		if err := recordStart(dir); err != nil {
+			fmt.Fprintf(os.Stderr, "fake nvidia-smi: record start: %v\n", err)
+			return supervisorfake.ExitSetup
+		}
 		data, err := os.ReadFile(supervisorfake.NvidiaSMIListingPath(dir))
 		switch {
 		case err == nil:
@@ -62,6 +67,24 @@ func run() int {
 		return supervisorfake.ExitSetup
 	}
 	return out.ExitCode
+}
+
+func recordStart(dir string) error {
+	pid := os.Getpid()
+	identity, err := supervise.ProcessIdentity(pid)
+	if err != nil {
+		return err
+	}
+	data, err := json.Marshal(supervisorfake.NvidiaSMIStart{PID: pid, Identity: identity})
+	if err != nil {
+		return err
+	}
+	path := supervisorfake.NvidiaSMIStartPath(dir)
+	tmp := fmt.Sprintf("%s.%d", path, pid)
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
 }
 
 // appendCall appends one JSON line to the run log. Lines are short
