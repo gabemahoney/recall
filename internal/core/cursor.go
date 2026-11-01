@@ -102,9 +102,15 @@ const cursorVersionV1 byte = 1
 // JSON API) tells the operator the same recovery action.
 const reIssueSuffix = "; re-issue the query from page 1"
 
+// CursorMsgPrefix starts every CursorError.Msg, naming the parameter.
+// The MCP tools emit Msg after their tool name as is; the CLI swaps
+// this prefix for its flag name.
+const CursorMsgPrefix = "cursor: "
+
 // CursorErrorKind names the class of decode failure. Callers switch on
-// this only when they need to distinguish (e.g. metrics); the CLI just
-// surfaces the Error() string.
+// this only when they need to distinguish (e.g. metrics); the surfaces
+// emit the Error() string (the CLI swapping CursorMsgPrefix for its
+// flag name).
 type CursorErrorKind int
 
 const (
@@ -131,7 +137,8 @@ const (
 // entry point (DecodeCursor, DecodePosterListCursor,
 // DecodePosterLookupCursor, DecodePosterConversationsCursor,
 // DecodeConversationMembersCursor) for every decode-side failure. Msg is the
-// human-facing message (already includes reIssueSuffix); Kind lets
+// human-facing message: it always starts with CursorMsgPrefix and ends
+// with reIssueSuffix, and the surfaces rely on that prefix; Kind lets
 // callers switch on the class. Err, if set, is the underlying cause — a
 // stdlib error (e.g. base64.CorruptInputError, *json.SyntaxError) or,
 // for a token issued by a different operation, ErrCursorOperation —

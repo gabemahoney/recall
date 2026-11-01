@@ -1209,9 +1209,9 @@ func callerFrom(req *sdk.CallToolRequest) core.CallerDeclaration {
 // handleQuery decodes recall_query arguments, mirrors the CLI's
 // surface validation, and calls the injected QueryFunc. Errors from
 // argument parsing or validation surface as tool errors (IsError=
-// true); errors from the core surface the same way, with typed
-// error shapes (core.CursorError) reshaped so the model sees the
-// offending parameter name. An invalid mode never reaches the core:
+// true); errors from the core surface the same way, a
+// core.CursorError taking only the tool prefix because its text
+// already names cursor. An invalid mode never reaches the core:
 // the schema's retrieval-mode enum is enforced at the registration
 // boundary (schemaValidator + reshapeQuerySchemaError), which restates
 // it in the shared "mode %q: not a valid retrieval mode …" wording.
@@ -1550,11 +1550,9 @@ func parseRFC3339(name, raw string) (time.Time, error) {
 	return t, nil
 }
 
-// reshapeQueryError rewrites core's typed query errors so the
-// resulting tool-error message names the offending MCP parameter.
-// Mirrors cmd/recall/query.go's flag-name reshaping — the parameter
-// naming shifts (--cursor → cursor) but the intent is identical: the
-// caller should not have to grep source to learn which input to fix.
+// reshapeQueryError prefixes core's non-refusal query errors with the
+// tool name. A core.CursorError's text already names the parameter
+// ("cursor: <reason>"), so it too takes only the tool prefix.
 // An invalid mode is not reshaped here; the schema enum rejects it at
 // the registration boundary (see reshapeQuerySchemaError) so it never
 // reaches the core.
@@ -1564,9 +1562,11 @@ func reshapeQueryError(err error) string {
 	// must ride adjacent to the bare reason constant, so the seam that
 	// emits it lives where the typed error is still in hand. This
 	// function shapes only the remaining non-refusal query errors.
+	// The codec text already names the parameter ("cursor: <reason>"),
+	// so a cursor failure takes only the tool prefix.
 	var cerr *core.CursorError
 	if errors.As(err, &cerr) {
-		return "recall_query: cursor: " + cerr.Error()
+		return "recall_query: " + cerr.Error()
 	}
 	return "recall_query: " + err.Error()
 }
@@ -1726,8 +1726,9 @@ func posterValidationMessage(tool string, err error) string {
 // closure (recorded mcp_handler), calls the injected PosterListFunc and
 // renders the shared page. Closure errors are tool errors and record
 // nothing: a cursor the core cannot decode — another operation's
-// included — carries the codec's re-issue guidance under
-// recall_query's "cursor: " convention.
+// included — is the tool name and the codec's message, which already
+// starts "cursor: " and carries the re-issue guidance, as on
+// recall_query.
 func handlePosterList(ctx context.Context, req *sdk.CallToolRequest, fn PosterListFunc, rec ...RejectionRecorderFunc) (*sdk.CallToolResult, error) {
 	record := recorderFrom(rec)
 	rawArgs := req.Params.Arguments
@@ -1753,7 +1754,7 @@ func handlePosterList(ctx context.Context, req *sdk.CallToolRequest, fn PosterLi
 	if err != nil {
 		var cerr *core.CursorError
 		if errors.As(err, &cerr) {
-			return toolError(posterListToolName + ": cursor: " + cerr.Error()), nil
+			return toolError(posterListToolName + ": " + cerr.Error()), nil
 		}
 		return toolError(posterValidationMessage(posterListToolName, err)), nil
 	}
@@ -1844,8 +1845,8 @@ type posterLookupArgs struct {
 // shared page. Closure errors are tool errors and record nothing: a name
 // empty after normalization ("name: must not be empty after
 // normalization") and a cursor the core cannot decode — another
-// operation's included, under recall_query's "cursor: "
-// convention.
+// operation's included, which is the tool name and the codec's message
+// (already starting "cursor: "), as on recall_query.
 func handlePosterLookup(ctx context.Context, req *sdk.CallToolRequest, fn PosterLookupFunc, rec ...RejectionRecorderFunc) (*sdk.CallToolResult, error) {
 	record := recorderFrom(rec)
 	rawArgs := req.Params.Arguments
@@ -1870,7 +1871,7 @@ func handlePosterLookup(ctx context.Context, req *sdk.CallToolRequest, fn Poster
 	if err != nil {
 		var cerr *core.CursorError
 		if errors.As(err, &cerr) {
-			return toolError(posterLookupToolName + ": cursor: " + cerr.Error()), nil
+			return toolError(posterLookupToolName + ": " + cerr.Error()), nil
 		}
 		return toolError(posterValidationMessage(posterLookupToolName, err)), nil
 	}
@@ -1964,8 +1965,9 @@ type conversationMembersArgs struct {
 // tool-name prefix, no request_id line, never the declared value —
 // byte-identical to the CLI's text after its "recall: " prefix, as on
 // recall_query. A cursor the core cannot decode, another operation's
-// included, carries the codec's re-issue guidance under
-// recall_query's "cursor: " convention.
+// included, is the tool name and the codec's message, which already
+// starts "cursor: " and carries the re-issue guidance, as on
+// recall_query.
 func membershipClosureError(tool string, err error) *sdk.CallToolResult {
 	var access *core.AccessRefusalError
 	if errors.As(err, &access) {
@@ -1973,7 +1975,7 @@ func membershipClosureError(tool string, err error) *sdk.CallToolResult {
 	}
 	var cerr *core.CursorError
 	if errors.As(err, &cerr) {
-		return toolError(tool + ": cursor: " + cerr.Error())
+		return toolError(tool + ": " + cerr.Error())
 	}
 	return toolError(posterValidationMessage(tool, err))
 }

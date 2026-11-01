@@ -35,11 +35,12 @@ package main
 // MCP spelling); this binding restates it in CLI spelling with
 // `recall query`'s conventions: "<flag>: <reason>" for one parameter
 // ("--k: must be >= 1 (got 0)"), the query's cursor-exclusivity wording
-// naming each offending flag, and "--cursor: <codec text>" for a cursor
-// the core cannot decode. Pre-core rejections are stamped cli_validation
-// at their raise site; core results (cursor decode, not found, lookup's
-// empty-after-normalization name) stay unstamped, as the matching query
-// and annotate cases are.
+// naming each offending flag, and "--cursor: <codec reason>" (the
+// codec's own "cursor: " dropped) for a cursor the core cannot decode.
+// Pre-core rejections are stamped cli_validation at their raise
+// site; core results (cursor decode, not found, lookup's
+// empty-after-normalization name) stay unstamped, as the matching
+// query and annotate cases are.
 //
 // # Cursor offenders
 //
@@ -111,13 +112,14 @@ func posterCLIValidationError(err error) error {
 // posterCLICoreError restates an error returned FROM a core poster call
 // in CLI spelling, unstamped (default-deny, as annotate's
 // reshapeAnnotateError): a cursor the core cannot decode becomes
-// "--cursor: <codec text>", and a core validation failure — lookup's
-// empty-after-normalization name — "<param>: <reason>" in CLI spelling.
-// Any other error is returned unchanged.
+// "--cursor: <codec reason>" (cursorFlagError), and a core validation
+// failure — lookup's empty-after-normalization name —
+// "<param>: <reason>" in CLI spelling. Any other error is returned
+// unchanged.
 func posterCLICoreError(err error) error {
 	var cerr *core.CursorError
 	if errors.As(err, &cerr) {
-		return fmt.Errorf("--cursor: %s", cerr.Error())
+		return cursorFlagError(cerr)
 	}
 	var verr *core.PosterValidationError
 	if errors.As(err, &verr) {

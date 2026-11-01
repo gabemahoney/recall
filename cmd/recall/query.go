@@ -429,12 +429,11 @@ func newQueryCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 					return errors.New(refusal.Reason)
 				}
 				// Cursor decode failures surface the codec's re-issue
-				// guidance verbatim; the CLI's job is only to attach
-				// the flag name so the operator knows which token
-				// failed.
+				// guidance; the CLI's job is only to attach the flag
+				// name so the operator knows which token failed.
 				var cerr *core.CursorError
 				if errors.As(err, &cerr) {
-					return fmt.Errorf("--cursor: %s", cerr.Error())
+					return cursorFlagError(cerr)
 				}
 				// Reshape the core-level "unknown mode" sentinel so the
 				// operator sees the flag name and the valid enumerants
@@ -486,6 +485,15 @@ func newQueryCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 		"the natural-language question behind the query, recorded in the query log "+
 			"for diagnostics only, no ranking effect")
 	return cmd
+}
+
+// cursorFlagError restates a core cursor decode failure as
+// "--cursor: <reason>". The codec text already names its parameter
+// (core.CursorMsgPrefix); the CLI swaps that for the flag name rather
+// than stacking both. Shared by `recall query` and the poster and
+// membership commands so their cursor texts stay identical.
+func cursorFlagError(cerr *core.CursorError) error {
+	return fmt.Errorf("--cursor: %s", strings.TrimPrefix(cerr.Error(), core.CursorMsgPrefix))
 }
 
 // resolveEmbedder picks the semantic embedder from the process
