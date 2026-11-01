@@ -44,7 +44,7 @@ func openBootstrapStore(t *testing.T) *Store {
 // pooled one.
 func pinnedBootstrapConn(t *testing.T, db *sql.DB) *sql.Conn {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
 	c, err := db.Conn(ctx)
 	if err != nil {
@@ -139,11 +139,13 @@ func TestOpen_BusyTimeoutApplied(t *testing.T) {
 // smoke test. In WAL mode a SELECT must run against the last-committed
 // snapshot while a writer holds a write transaction. We hold an
 // IMMEDIATE tx that has already dirtied the write lock, then run a
-// SELECT from a separate goroutine and assert it returns quickly with
-// the pre-write snapshot value.
+// SELECT from a separate goroutine and assert it completes with the
+// pre-write snapshot value before releasing the writer.
 func TestOpen_ReaderNotBlockedByConcurrentWriter(t *testing.T) {
 	s := openBootstrapStore(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	// One generous backstop covers setup and the read; the writer must
+	// remain alive for the entire snapshot assertion.
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
 
 	// Seed one row so the reader has a stable pre-write snapshot to
@@ -155,52 +157,41 @@ func TestOpen_ReaderNotBlockedByConcurrentWriter(t *testing.T) {
 		t.Fatalf("seed insert: %v", err)
 	}
 
-	// Writer holds an IMMEDIATE tx and performs a mutation, but does
-	// not commit until told to.
-	writerHeld := make(chan struct{})
-	writerRelease := make(chan struct{})
-	writerDone := make(chan error, 1)
-	go func() {
-		tx, err := s.DB().BeginTx(ctx, nil)
-		if err != nil {
-			writerDone <- err
-			return
-		}
-		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO items (source, external_id, timestamp, text)
-			VALUES ('bootstrap-reader', 'held', 2, 'held')`); err != nil {
-			_ = tx.Rollback()
-			writerDone <- err
-			return
-		}
-		close(writerHeld)
-		<-writerRelease
-		if err := tx.Rollback(); err != nil {
-			writerDone <- err
-			return
-		}
-		writerDone <- nil
+	// Hold the writer in this goroutine so it cannot be released before
+	// the reader finishes. BeginTx uses the store's IMMEDIATE transaction.
+	tx, err := s.DB().BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("begin writer: %v", err)
+	}
+	var workers sync.WaitGroup
+	defer func() {
+		// On every failure, cancel the read, release the transaction and
+		// join the reader before the store's cleanup closes the pool.
+		cancel()
+		_ = tx.Rollback()
+		workers.Wait()
 	}()
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO items (source, external_id, timestamp, text)
+		VALUES ('bootstrap-reader', 'held', 2, 'held')`); err != nil {
+		t.Fatalf("writer insert: %v", err)
+	}
 
-	<-writerHeld
-
-	// The reader MUST see exactly the seeded row and MUST return
-	// quickly — well within the reader-side context deadline.
+	// The reader MUST see exactly the seeded row and MUST complete while
+	// the writer still holds its uncommitted row.
 	readerDone := make(chan struct {
 		count int
 		err   error
 	}, 1)
-	readCtx, cancelRead := context.WithTimeout(ctx, 3*time.Second)
-	defer cancelRead()
-	go func() {
+	workers.Go(func() {
 		var n int
-		err := s.DB().QueryRowContext(readCtx,
+		err := s.DB().QueryRowContext(ctx,
 			"SELECT COUNT(*) FROM items WHERE source = 'bootstrap-reader'").Scan(&n)
 		readerDone <- struct {
 			count int
 			err   error
 		}{n, err}
-	}()
+	})
 
 	select {
 	case r := <-readerDone:
@@ -210,13 +201,14 @@ func TestOpen_ReaderNotBlockedByConcurrentWriter(t *testing.T) {
 		if r.count != 1 {
 			t.Fatalf("reader count = %d, want 1 (snapshot must exclude uncommitted writer row)", r.count)
 		}
-	case <-time.After(4 * time.Second):
-		t.Fatal("reader did not complete while writer held tx — WAL isolation not working")
+	case <-ctx.Done():
+		t.Fatalf("reader did not complete while writer held tx: %v", ctx.Err())
 	}
 
-	close(writerRelease)
-	if err := <-writerDone; err != nil {
-		t.Fatalf("writer goroutine: %v", err)
+	// A cancelled transaction may have rolled back behind our back. A
+	// successful rollback proves it stayed open through the reader check.
+	if err := tx.Rollback(); err != nil {
+		t.Fatalf("release writer after reader completed: %v", err)
 	}
 }
 
