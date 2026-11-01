@@ -7,8 +7,8 @@ package testkit
 // that the checker accepts exactly the documented per-surface
 // conventions and reports anything beyond them. The executors are
 // exercised by the acceptance tests that use them, apart from a CLI
-// child killed because the caller's context ended, which this file
-// proves is an error and not a rejection.
+// child killed because the caller's context or a per-call bound ended,
+// which this file proves is an error and not a rejection.
 
 import (
 	"context"
@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -398,18 +399,72 @@ func spellingOf(t *testing.T, p core.PosterParam) PosterParamSpelling {
 	return PosterParamSpelling{}
 }
 
-// sleepBinary writes a stand-in for the recall binary that sleeps far
-// past the test's deadline. exec replaces the shell, so killing the
-// child closes its output and the run returns at once.
-func sleepBinary(t *testing.T) string {
+// sleepBinary writes a stand-in that exits successfully after d. exec
+// replaces the shell, so killing the child closes its output at once.
+func sleepBinary(t *testing.T, d time.Duration) string {
 	t.Helper()
 	sleep, err := exec.LookPath("sleep")
 	if err != nil {
 		t.Fatalf("look up sleep: %v", err)
 	}
 	path := filepath.Join(t.TempDir(), "recall-sleep")
-	writeStandIn(t, path, "#!/bin/sh\nexec "+sleep+" 300\n")
+	writeStandIn(t, path, "#!/bin/sh\nexec "+sleep+" "+strconv.FormatFloat(d.Seconds(), 'f', -1, 64)+"\n")
 	return path
+}
+
+// Serial: SetSurfaceCallTimeout changes the process-wide runner bound.
+func TestCLICommandOutcome_PerCallTimeout(t *testing.T) {
+	t.Run("hung_child_without_caller_deadline", func(t *testing.T) {
+		const bound = 100 * time.Millisecond
+		const slack = time.Minute
+		SetSurfaceCallTimeout(t, bound)
+		h := &ServeHarness{StateDir: t.TempDir(), BinPath: sleepBinary(t, 5*time.Minute)}
+		ctx := t.Context()
+		if _, ok := ctx.Deadline(); ok {
+			t.Fatal("caller context must have no deadline")
+		}
+		done := make(chan struct{})
+		var err error
+		start := time.Now()
+		go func() {
+			_, err = RunCLICommandOutcome(ctx, h, SurfaceCaller{}, "poster", "list")
+			close(done)
+		}()
+		// t.Context is cancelled before cleanup, including when the guard fails.
+		t.Cleanup(func() {
+			select {
+			case <-done:
+			case <-time.After(slack):
+				t.Error("CLI child did not exit after test cancellation")
+			}
+		})
+		select {
+		case <-done:
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("hung child: err %v; want an error wrapping context.DeadlineExceeded", err)
+			}
+			t.Logf("hung child returned after %s: %v", time.Since(start), err)
+		case <-time.After(bound + slack):
+			t.Fatalf("hung CLI call did not return within %s bound plus %s slack", bound, slack)
+		}
+		if err := ctx.Err(); err != nil {
+			t.Fatalf("caller context ended after the hung call: %v", err)
+		}
+
+		// An expired call must not spend the next call's bound or cancel its caller.
+		const successBound = time.Minute
+		SetSurfaceCallTimeout(t, successBound)
+		h.BinPath = filepath.Join(t.TempDir(), "recall-success")
+		writeStandIn(t, h.BinPath, "#!/bin/sh\nexit 0\n")
+		start = time.Now()
+		for call := 1; call <= 2; call++ {
+			out, err := RunCLICommandOutcome(ctx, h, SurfaceCaller{}, "poster", "list")
+			if err != nil || out != (CLIOutcome{}) {
+				t.Fatalf("call %d after timeout: outcome %+v, err %v; want a successful empty result", call, out, err)
+			}
+		}
+		t.Logf("two immediate calls with the same caller context succeeded after the earlier deadline expired (elapsed %s, per-call bound %s)", time.Since(start), successBound)
+	})
 }
 
 // TestCLIPosterRunners_ContextEndIsAnError proves both CLI poster
@@ -431,7 +486,7 @@ func TestCLIPosterRunners_ContextEndIsAnError(t *testing.T) {
 			t.Parallel()
 			ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 			defer cancel()
-			r, err := run(ctx, &ServeHarness{StateDir: t.TempDir(), BinPath: sleepBinary(t)}, req)
+			r, err := run(ctx, &ServeHarness{StateDir: t.TempDir(), BinPath: sleepBinary(t, 5*time.Minute)}, req)
 			if !errors.Is(err, context.DeadlineExceeded) {
 				t.Errorf("child killed at the deadline: result %+v, err %v; want an error wrapping %v", r, err, context.DeadlineExceeded)
 			}
