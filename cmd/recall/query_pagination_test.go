@@ -235,16 +235,11 @@ func TestQueryPagination_KOverMaxRejected_P(t *testing.T) {
 }
 
 // TestQueryPagination_MalformedCursorRejected_P pins that a malformed
-// resume token surfaces as a non-zero exit AND that stderr names
-// --cursor so an operator knows which flag to fix. Two shapes:
-//
-//   - Garbage string (not base64-URL): reject in the codec's decode
-//     step.
-//   - Empty string: currently would be treated as "no cursor" — but
-//     an operator passing --cursor=” explicitly asked to resume;
-//     surface validation should distinguish. If not enforced today,
-//     this subtest documents the behavior expected AT MINIMUM: the
-//     garbage case must fail.
+// resume token (a garbage string, not base64-URL, rejected in the
+// codec's decode step) exits non-zero with stderr exactly
+// "recall: --cursor: " plus the codec's reason: the flag names the
+// parameter once, so an operator knows which flag to fix. Only the
+// garbage-string shape is tested here.
 func TestQueryPagination_MalformedCursorRejected_P(t *testing.T) {
 	isolate(t)
 	h := testkit.Load(t)
@@ -257,9 +252,6 @@ func TestQueryPagination_MalformedCursorRejected_P(t *testing.T) {
 	)
 	if code == 0 {
 		t.Fatalf("malformed --cursor must exit non-zero")
-	}
-	if !strings.Contains(stderr, "--cursor") {
-		t.Fatalf("stderr must name --cursor for a codec re-issue error; got %q", stderr)
 	}
 	// The flag names the parameter once, replacing the codec's own
 	// "cursor: " word rather than stacking on it.

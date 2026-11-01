@@ -67,6 +67,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"regexp"
 	"slices"
 	"strconv"
@@ -350,12 +351,9 @@ func TestPosterCLI_QueryCursorRejected(t *testing.T) {
 	}
 
 	stderr := runPosterFailPS(t, stateDir, "poster", "list", "--cursor", tok)
-	if !strings.Contains(stderr, "different operation") || !strings.Contains(stderr, "re-issue") {
-		t.Fatalf("stderr %q: want the --cursor wrong-operation rejection with re-issue guidance", stderr)
-	}
 	_, derr := core.DecodePosterListCursor(tok)
-	if derr == nil {
-		t.Fatalf("premise: the codec accepted the cursor")
+	if !errors.Is(derr, core.ErrCursorOperation) {
+		t.Fatalf("premise: the codec did not reject the cursor as a different operation's: %v", derr)
 	}
 	reason, ok := strings.CutPrefix(derr.Error(), "cursor: ")
 	if !ok {

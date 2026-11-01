@@ -1101,8 +1101,9 @@ func cursorDecoders() []cursorDecoder {
 }
 
 // assertCursorDecodeError checks the shared shape of every decode-side
-// failure: no payload, a *CursorError of the wanted kind, the re-issue
-// guidance, errors.Is(ErrCursor). It returns the *CursorError for
+// failure: no payload, a *CursorError of the wanted kind, the
+// CursorMsgPrefix the surfaces rely on, the re-issue guidance,
+// errors.Is(ErrCursor). It returns the *CursorError for
 // case-specific checks.
 func assertCursorDecodeError(t *testing.T, p any, err error, kind core.CursorErrorKind) *core.CursorError {
 	t.Helper()
@@ -1118,6 +1119,9 @@ func assertCursorDecodeError(t *testing.T, p any, err error, kind core.CursorErr
 	}
 	if cerr.Kind != kind {
 		t.Errorf("Kind: got %d want %d (%v)", cerr.Kind, kind, err)
+	}
+	if !strings.HasPrefix(cerr.Error(), core.CursorMsgPrefix) {
+		t.Errorf("error message missing %q prefix: %q", core.CursorMsgPrefix, cerr.Error())
 	}
 	if !strings.Contains(cerr.Error(), cursorReIssueGuidance) {
 		t.Errorf("error message missing re-issue guidance: %q", cerr.Error())
