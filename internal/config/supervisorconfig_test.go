@@ -38,7 +38,10 @@ package config_test
 //     refusal row), accepted once filled in (a defaults row); documents
 //     every key; holds no user-specific path, device UUID or
 //     secret-shaped key; tells a shared-mode operator to set the
-//     embedder's --max-batch-tokens to 4096.
+//     embedder's --max-batch-tokens to 4096; its args comments give
+//     setup.md's embedder args (8192 meeting the Topic query
+//     deployment rule, shared mode's 4096 not) and chunker caps; log_dir's
+//     comment keeps loop.log in the control directory.
 //
 // Not covered here: that a refused config starts no child (the supervisor
 // tests), the respawn loop's backoff on refusal (the loop tests) and the
@@ -823,13 +826,21 @@ const sharedModeBatchTokens = "4096"
 // `"--max-batch-tokens", "4096"`).
 var maxBatchTokensValue = regexp.MustCompile(`--max-batch-tokens\D{0,16}(\d+)`)
 
+// flagValue matches flag in comment text and captures its value
+// ("--parallel 1", `"--parallel", "1"`, "--parallel=1").
+func flagValue(flag string) *regexp.Regexp {
+	return regexp.MustCompile(regexp.QuoteMeta(flag) + `[\s"',=]*([\w.]+)`)
+}
+
 // TestSupervisorConfigTemplate_Content: the template is YAML, documents
 // every key (live or commented out) in its section, names no
 // secret-shaped key and holds no user-specific path or device UUID. Its
 // chunker section tells a shared-mode operator to set the embedder's
 // --max-batch-tokens to 4096 (at 8192 the embedder's peak and the
-// chunker overflow a 24 GB device). Loading it, verbatim and filled in, is
-// covered by the refusal and defaults tables.
+// chunker overflow a 24 GB device). The embedder and chunker args
+// comments give setup.md's practical args and caps, and log_dir's comment
+// keeps loop.log in the control directory. Loading it, verbatim and
+// filled in, is covered by the refusal and defaults tables.
 func TestSupervisorConfigTemplate_Content(t *testing.T) {
 	tmpl := deploy.SupervisorConfigTemplate()
 
@@ -840,11 +851,16 @@ func TestSupervisorConfigTemplate_Content(t *testing.T) {
 	// Dotted key names: a key at column 0 opens a section; an indented
 	// key belongs to the last one opened. The chunker section's comment
 	// text is joined into one string, so a rewrapped comment still reads
-	// as one sentence.
+	// as one sentence. Each documented key's comments are the comment
+	// lines since the previous documented key and its own line.
 	keys := map[string]bool{}
+	keyComments := map[string]string{}
 	section := ""
-	var chunkerComments []string
+	var chunkerComments, pending []string
 	for _, line := range strings.Split(string(tmpl), "\n") {
+		comment, isComment := strings.CutPrefix(strings.TrimSpace(line), "#")
+		comment = strings.TrimSpace(comment)
+		documented := false
 		if m := templateKeyLine.FindStringSubmatch(line); m != nil {
 			name := m[2]
 			if m[1] == "" {
@@ -853,9 +869,62 @@ func TestSupervisorConfigTemplate_Content(t *testing.T) {
 				name = section + "." + name
 			}
 			keys[name] = true
+			if slices.Contains(documentedTemplateKeys, name) {
+				keyComments[name] = strings.Join(append(pending, comment), " ")
+				pending, documented = nil, true
+			}
 		}
-		if comment, ok := strings.CutPrefix(strings.TrimSpace(line), "#"); ok && section == "chunker" {
-			chunkerComments = append(chunkerComments, strings.TrimSpace(comment))
+		if isComment && !documented {
+			pending = append(pending, comment)
+		}
+		if isComment && section == "chunker" {
+			chunkerComments = append(chunkerComments, comment)
+		}
+	}
+
+	// setup.md's practical args: the flashless GPU build's embedder args
+	// and the chunker's caps (without --ctx-size llama-server can take
+	// tens of GB). Schema-optional, so they stay commented out.
+	for _, tc := range []struct {
+		key, flag string
+		value     *regexp.Regexp
+		want      string
+	}{
+		{"embedder.args", "--dtype", flagValue("--dtype"), "float32"},
+		{"embedder.args", "--max-batch-tokens", maxBatchTokensValue, "8192"},
+		{"embedder.args", "--max-batch-requests", flagValue("--max-batch-requests"), "1"},
+		{"chunker.args", "--ctx-size", flagValue("--ctx-size"), "16384"},
+		{"chunker.args", "--parallel", flagValue("--parallel"), "1"},
+		{"chunker.args", "--threads", flagValue("--threads"), "8"},
+	} {
+		var got []string
+		for _, m := range tc.value.FindAllStringSubmatch(keyComments[tc.key], -1) {
+			got = append(got, m[1])
+		}
+		if !slices.Contains(got, tc.want) {
+			t.Errorf("%s comments give %s values %q, want %s", tc.key, tc.flag, got, tc.want)
+		}
+	}
+	// 8192 meets the Topic query deployment rule; shared mode's 4096 does
+	// not, so the embedder args comment names both and the rule.
+	embedderArgs := keyComments["embedder.args"]
+	if !regexp.MustCompile(`\b` + sharedModeBatchTokens + `\b`).MatchString(embedderArgs) {
+		t.Errorf("embedder.args comments %q do not give the shared-mode value %s", embedderArgs, sharedModeBatchTokens)
+	}
+	if !strings.Contains(embedderArgs, "Topic") || !regexp.MustCompile(`\b8,?064\b`).MatchString(embedderArgs) {
+		t.Errorf("embedder.args comments %q do not say which value meets the Topic query deployment rule (8,064 tokens)", embedderArgs)
+	}
+	// loop.log lives in the control directory, never in log_dir: no
+	// sentence other than the one placing loop.log names the loop among
+	// log_dir's logs.
+	logDir := keyComments["log_dir"]
+	if !strings.Contains(logDir, "loop.log") || !strings.Contains(logDir, "control director") {
+		t.Errorf("log_dir comments %q do not place loop.log in the control directory", logDir)
+	}
+	loopAmongLogs := regexp.MustCompile(`\bloop(,|\s+and\b|\s+logs?\b)`)
+	for _, sentence := range regexp.MustCompile(`[.!?]\s+`).Split(logDir, -1) {
+		if !strings.Contains(sentence, "loop.log") && loopAmongLogs.MatchString(sentence) {
+			t.Errorf("log_dir comment %q names the loop among log_dir's logs", sentence)
 		}
 	}
 
