@@ -39,11 +39,13 @@ package acceptance
 //     loop runs the installed script, which keeps its PID, lock and old
 //     script and still relaunches its supervisor, with nothing started,
 //     stopped or restarted by the install.
-//   - Install paths taken literally: an autostart directory named with
-//     make and shell syntax is installed into as-is, and `make help`
-//     prints the install directory overrides and the helper binary as
-//     given; neither runs a payload in a name (a sentinel file never
-//     appears).
+//   - Values taken literally: an autostart directory named with make and
+//     shell syntax is installed into as-is; `make help` prints the install
+//     directory overrides, the helper binary, HOME/XDG_*/RECALL_STATE_DIR
+//     defaults and the release and eval-live values as given; and
+//     release-validate-probe, release-validate-run and eval-live-run use
+//     their values as given. None runs a payload in a value (a sentinel
+//     file never appears).
 //   - The visibility.yaml step, with the step's helper binary
 //     pointed at the testkit-built recall (InstallFixture.UseRecallHelper):
 //     a fresh state directory gets exactly an empty visibility.yaml, kept
@@ -877,36 +879,148 @@ func TestInstallTakesAutostartDirLiterally(t *testing.T) {
 	}
 }
 
-// TestMakeHelpPrintsInstallDirsLiterally: `make help` shows the install,
-// autostart and state directory overrides and the helper binary exactly
-// as given, payloads included, and runs none of them.
-func TestMakeHelpPrintsInstallDirsLiterally(t *testing.T) {
+// TestMakeTakesValuesLiterally: values holding make and shell syntax,
+// given on make's command line or in its environment, reach the help,
+// release-validate and eval-live recipes exactly as given: help prints
+// them, the probe prints and dials them, the run targets pass them to go,
+// and no payload in them runs (the sentinel file never appears). HOME,
+// XDG_* and RECALL_STATE_DIR are among them, so make must not expand them
+// either when it exports them to a recipe. A stand-in go on PATH prints
+// the arguments and sidecar endpoints it gets instead of running a test.
+func TestMakeTakesValuesLiterally(t *testing.T) {
 	t.Parallel()
-	fx := testkit.NewInstallFixture(t)
-	sentinel := filepath.Join(t.TempDir(), "PWNED")
-	payload := "`touch " + sentinel + "`$(shell touch " + sentinel + ")$(touch " + sentinel + ")\"'%\\"
-	dirs := map[string]string{
-		"RECALL_INSTALL_BIN_DIR":       filepath.Dir(fx.BinDir) + "/bin" + payload,
-		"RECALL_INSTALL_AUTOSTART_DIR": filepath.Dir(fx.AutostartDir) + "/autostart" + payload,
-		"RECALL_INSTALL_STATE_DIR":     filepath.Dir(fx.StateDir) + "/state" + payload,
-		"RECALL_INSTALL_HELPER_BIN":    filepath.Dir(fx.BinDir) + "/helper" + payload,
+	const now = "                               (now: "
+	installDirs := map[string]string{
+		"RECALL_INSTALL_BIN_DIR":       "/install/bin",
+		"RECALL_INSTALL_AUTOSTART_DIR": "/install/autostart",
+		"RECALL_INSTALL_STATE_DIR":     "/install/state",
+		"RECALL_INSTALL_HELPER_BIN":    "/install/helper",
 	}
-	args := []string{"--no-print-directory", "-C", fx.Root, "help"}
-	for name, dir := range dirs {
-		args = append(args, name+"="+dir)
+	helpVars := map[string]string{
+		"RECALL_TEI_ENDPOINT":    "http://127.0.0.1:9080/",
+		"RECALL_LLM_ENDPOINT":    "http://127.0.0.1:9081/",
+		"RELEASE_PROBE_TIMEOUT":  "7",
+		"RELEASE_TEST_TIMEOUT":   "3h",
+		"EVAL_LIVE_TEST_TIMEOUT": "5m",
 	}
-	cmd := exec.Command("make", args...)
-	cmd.Dir = fx.Root
-	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + fx.Home, "TMPDIR=" + fx.TmpDir, "LC_ALL=C"}
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("make help: %v\n%s", err, out)
+	helpWant := func(v map[string]string) []string {
+		return []string{
+			"  RECALL_TEI_ENDPOINT   default " + v["RECALL_TEI_ENDPOINT"],
+			"  RECALL_LLM_ENDPOINT   default " + v["RECALL_LLM_ENDPOINT"],
+			"  RELEASE_PROBE_TIMEOUT default " + v["RELEASE_PROBE_TIMEOUT"] + " (seconds)",
+			"  RELEASE_TEST_TIMEOUT  default " + v["RELEASE_TEST_TIMEOUT"] + " (go test -timeout)",
+			"  EVAL_LIVE_TEST_TIMEOUT default " + v["EVAL_LIVE_TEST_TIMEOUT"] + " (go test -timeout for eval-live)",
+		}
 	}
-	for _, dir := range dirs {
-		installRequireLine(t, string(out), "                               (now: "+dir+")")
+	homeDirs := map[string]string{
+		"HOME":             "/home-dir",
+		"XDG_CONFIG_HOME":  "/config-home",
+		"XDG_DATA_HOME":    "/data-home",
+		"RECALL_STATE_DIR": "/state-dir",
 	}
-	if _, err := os.Lstat(sentinel); !errors.Is(err, fs.ErrNotExist) {
-		t.Errorf("sentinel %s exists (err %v): make help ran an install dir's payload", sentinel, err)
+	homeWant := func(v map[string]string) []string {
+		return []string{
+			now + v["HOME"] + "/.local/bin)",
+			now + v["XDG_CONFIG_HOME"] + "/autostart)",
+			now + v["XDG_CONFIG_HOME"] + "/recall/supervisor.yaml)",
+			now + v["RECALL_STATE_DIR"] + ")",
+		}
+	}
+	cases := []struct {
+		name   string
+		target string
+		// vars are the values given, each before the payload appended to it.
+		vars  map[string]string
+		inEnv bool
+		want  func(v map[string]string) []string
+		// wantFail: the target exits non-zero (the probe finds no sidecar).
+		wantFail bool
+	}{
+		{name: "help, install directories on the command line", target: "help", vars: installDirs,
+			want: func(v map[string]string) []string {
+				return []string{
+					now + v["RECALL_INSTALL_BIN_DIR"] + ")",
+					now + v["RECALL_INSTALL_AUTOSTART_DIR"] + ")",
+					now + v["RECALL_INSTALL_STATE_DIR"] + ")",
+					now + v["RECALL_INSTALL_HELPER_BIN"] + ")",
+				}
+			}},
+		{name: "help, release and eval-live values on the command line", target: "help", vars: helpVars, want: helpWant},
+		{name: "help, release and eval-live values in the environment", target: "help", vars: helpVars, inEnv: true, want: helpWant},
+		{name: "help, HOME, XDG_* and RECALL_STATE_DIR on the command line", target: "help", vars: homeDirs, want: homeWant},
+		{name: "help, HOME, XDG_* and RECALL_STATE_DIR in the environment", target: "help", vars: homeDirs, inEnv: true, want: homeWant},
+		{name: "release-validate-probe against an unreachable endpoint", target: "release-validate-probe",
+			vars: map[string]string{"RECALL_TEI_ENDPOINT": "http://127.0.0.1:1/", "RELEASE_PROBE_TIMEOUT": "5"},
+			want: func(v map[string]string) []string {
+				return []string{
+					"release-validate: probing sidecars (fail-fast, ~" + v["RELEASE_PROBE_TIMEOUT"] + "s per backend)...",
+					"  TEI       " + v["RECALL_TEI_ENDPOINT"] + "/info",
+					"release-validate: TEI backend unreachable at " + v["RECALL_TEI_ENDPOINT"] + " — start the TEI sidecar (or override RECALL_TEI_ENDPOINT) and retry",
+				}
+			}, wantFail: true},
+		{name: "release-validate-run", target: "release-validate-run",
+			vars: map[string]string{
+				"RECALL_TEI_ENDPOINT":          "http://127.0.0.1:9080/",
+				"RECALL_LLM_ENDPOINT":          "http://127.0.0.1:9081/",
+				"RECALL_RELEASE_DRAIN_TIMEOUT": "1h",
+				"RELEASE_TEST_TIMEOUT":         "3h",
+				"RELEASE_TEST_PKG":             "./pkg/",
+			},
+			want: func(v map[string]string) []string {
+				return []string{
+					"release-validate: running release-tagged acceptance suite (timeout " + v["RELEASE_TEST_TIMEOUT"] + ")...",
+					"go args: [test] [-tags] [release] [-timeout] [" + v["RELEASE_TEST_TIMEOUT"] + "] [-v] [" + v["RELEASE_TEST_PKG"] + "]",
+					"go env RECALL_TEI_ENDPOINT=[" + v["RECALL_TEI_ENDPOINT"] + "]",
+					"go env RECALL_LLM_ENDPOINT=[" + v["RECALL_LLM_ENDPOINT"] + "]",
+					"go env RECALL_RELEASE_DRAIN_TIMEOUT=[" + v["RECALL_RELEASE_DRAIN_TIMEOUT"] + "]",
+				}
+			}},
+		{name: "eval-live-run", target: "eval-live-run",
+			vars: map[string]string{"EVAL_LIVE_TEST_TIMEOUT": "5m", "EVAL_LIVE_TEST_PKG": "./pkg/"},
+			want: func(v map[string]string) []string {
+				return []string{
+					"eval-live: running eval_live-tagged smoke (timeout " + v["EVAL_LIVE_TEST_TIMEOUT"] + "; ANTHROPIC_API_KEY/BASE_URL/MODEL unset)...",
+					"go args: [test] [-tags] [eval_live] [-count=1] [-timeout] [" + v["EVAL_LIVE_TEST_TIMEOUT"] + "] [-v] [" + v["EVAL_LIVE_TEST_PKG"] + "]",
+				}
+			}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			fx := testkit.NewInstallFixture(t)
+			sentinel := filepath.Join(t.TempDir(), "PWNED")
+			payload := "`touch " + sentinel + "`$(shell touch " + sentinel + ")$(touch " + sentinel + ")\"'%\\"
+			goStub := t.TempDir()
+			script := "#!/bin/sh\nprintf 'go args:'\nprintf ' [%s]' \"$@\"\nprintf '\\n'\n" +
+				"printf 'go env %s=[%s]\\n' RECALL_TEI_ENDPOINT \"$RECALL_TEI_ENDPOINT\" RECALL_LLM_ENDPOINT \"$RECALL_LLM_ENDPOINT\" RECALL_RELEASE_DRAIN_TIMEOUT \"$RECALL_RELEASE_DRAIN_TIMEOUT\"\n"
+			if err := testkit.WriteExecutable(filepath.Join(goStub, "go"), []byte(script), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			args := []string{"--no-print-directory", "-C", fx.Root, tc.target}
+			env := []string{"PATH=" + goStub + ":" + os.Getenv("PATH"), "HOME=" + fx.Home, "TMPDIR=" + fx.TmpDir, "LC_ALL=C"}
+			values := map[string]string{}
+			for name, v := range tc.vars {
+				values[name] = v + payload
+				if tc.inEnv {
+					env = append(env, name+"="+values[name])
+				} else {
+					args = append(args, name+"="+values[name])
+				}
+			}
+			cmd := exec.Command("make", args...)
+			cmd.Dir = fx.Root
+			cmd.Env = env
+			out, err := cmd.CombinedOutput()
+			if failed := err != nil; failed != tc.wantFail {
+				t.Errorf("make %s failed = %t (%v), want %t", tc.target, failed, err, tc.wantFail)
+			}
+			for _, line := range tc.want(values) {
+				installRequireLine(t, string(out), line)
+			}
+			if _, err := os.Lstat(sentinel); !errors.Is(err, fs.ErrNotExist) {
+				t.Errorf("sentinel %s exists (err %v): make %s ran a value's payload", sentinel, err, tc.target)
+			}
+		})
 	}
 }
 
