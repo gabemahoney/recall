@@ -132,6 +132,10 @@ log_path=""
 sleeper_pid=""
 supervisor_pid=""
 
+# Every post-lock command substitution must exec 9>&- in its own shell.
+# Closing it only on an external command leaves that shell holding the
+# lock; a temporary function redirection can retain a saved copy too.
+
 # --- logging --------------------------------------------------------------
 
 # file_size PATH: print PATH's size in bytes, 0 when it cannot be read.
@@ -165,10 +169,14 @@ log() {
 	if [ -n "$log_path" ]; then
 		# ${#line} counts characters; under LC_ALL=C it counts bytes.
 		bytes=$(
+			exec 9>&-
 			LC_ALL=C
 			echo "${#line}"
 		)
-		size=$(file_size "$log_path")
+		size=$(
+			exec 9>&-
+			file_size "$log_path"
+		)
 		if ((size > 0 && size + bytes + 1 > log_cap)); then
 			rotate_log 2> /dev/null
 		fi
@@ -190,7 +198,10 @@ fail() {
 # (the supervisor's output can push it there between two polls).
 enforce_log_cap() {
 	local size
-	size=$(file_size "$log_path")
+	size=$(
+		exec 9>&-
+		file_size "$log_path"
+	)
 	if ((size > log_cap)); then
 		rotate_log 2> /dev/null
 	fi
@@ -552,7 +563,10 @@ while :; do
 	fmt_ms "$ran_ms"
 	ran_text=$REPLY
 	if ((supervisor_status > 128)); then
-		signal_name=$(kill -l "$((supervisor_status - 128))" 2> /dev/null) || signal_name=""
+		signal_name=$(
+			exec 9>&-
+			kill -l "$((supervisor_status - 128))" 2> /dev/null
+		) || signal_name=""
 		outcome="was killed by signal $((supervisor_status - 128))${signal_name:+ (SIG$signal_name)}"
 	else
 		outcome="exited with status $supervisor_status"

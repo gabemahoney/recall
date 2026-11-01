@@ -202,6 +202,8 @@ type RespawnLoopKit struct {
 	supervisors map[int]string // supervisor pid -> identity
 	settled     map[int]bool   // logged supervisor pids already examined
 	outputs     int
+	// substitutionHold is attached to the next direct loop launch.
+	substitutionHold *RespawnLoopSubstitutionHold
 }
 
 // RespawnLoop is one respawn-loop process the kit knows of.
@@ -344,6 +346,122 @@ func (k *RespawnLoopKit) StartLoop(timing RespawnLoopTiming, extraEnv ...string)
 	return k.StartLoopScript(k.LoopScript, timing, extraEnv...)
 }
 
+// RespawnLoopSubstitutionHold pauses a real command-substitution shell at
+// a selected command, using a DEBUG trap supplied through BASH_ENV. The
+// trap waits for a pipe helper whose FD9 is closed; it never changes the
+// substitution shell's lock descriptors. Cleanup owns both orphanable processes.
+type RespawnLoopSubstitutionHold struct {
+	tb        testing.TB
+	dir       string
+	env       []string
+	reader    *os.File
+	ShellPID  int
+	HelperPID int
+	Processes map[int]string // PID -> start identity, populated by Wait
+}
+
+// HoldSubstitution configures the next direct loop launch to hold a command
+// prefix and, optionally, a function on its call stack. Arm it after startup.
+func (k *RespawnLoopKit) HoldSubstitution(command, caller string) *RespawnLoopSubstitutionHold {
+	k.tb.Helper()
+	h := &RespawnLoopSubstitutionHold{tb: k.tb, dir: k.tb.TempDir(), Processes: map[int]string{}}
+	// Only the read end is inherited, as FD3. os.Pipe makes both ends
+	// close-on-exec, so the test process alone owns the writer. Its death
+	// gives the helper EOF even if the helper has not started reading yet.
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		k.tb.Fatal(err)
+	}
+	h.reader = reader
+	k.tb.Cleanup(func() {
+		_ = reader.Close()
+		_ = writer.Close()
+	})
+	for name, content := range map[string]string{
+		"helper": `#!/bin/sh
+printf '%s %s\n' "$1" "$$" > "$RECALL_TEST_SUBSTITUTION_DIR/ready"
+read -r release <&3
+`,
+		"env": `recall_test_substitution_hold() {
+    if ((BASH_SUBSHELL > 0)) &&
+        [[ $1 == "$RECALL_TEST_SUBSTITUTION_COMMAND "* ]] &&
+        [[ -z $RECALL_TEST_SUBSTITUTION_CALLER || " $2 " == *" $RECALL_TEST_SUBSTITUTION_CALLER "* ]] &&
+        [[ -e $RECALL_TEST_SUBSTITUTION_DIR/armed ]]; then
+        "$RECALL_TEST_SUBSTITUTION_DIR/helper" "$BASHPID" 9>&-
+    fi
+    return 0
+}
+set -T
+trap 'recall_test_substitution_hold "$BASH_COMMAND" "${FUNCNAME[*]}"' DEBUG
+`,
+	} {
+		if err := WriteExecutable(filepath.Join(h.dir, name), []byte(content), 0o700); err != nil {
+			k.tb.Fatal(err)
+		}
+	}
+	h.env = []string{
+		"BASH_ENV=" + filepath.Join(h.dir, "env"),
+		"RECALL_TEST_SUBSTITUTION_DIR=" + h.dir,
+		"RECALL_TEST_SUBSTITUTION_COMMAND=" + command,
+		"RECALL_TEST_SUBSTITUTION_CALLER=" + caller,
+	}
+	k.tb.Cleanup(func() {
+		for pid, id := range h.Processes {
+			if ProcessMatches(pid, id) {
+				_ = syscall.Kill(pid, syscall.SIGKILL)
+			}
+		}
+		for pid, id := range h.Processes {
+			WaitProcessGone(k.tb, pid, id, supervisorReapWait)
+		}
+	})
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.substitutionHold != nil {
+		k.tb.Fatal("respawn loop already has a substitution hold awaiting launch")
+	}
+	k.substitutionHold = h
+	return h
+}
+
+// Arm enables the hold for the next matching command substitution.
+func (h *RespawnLoopSubstitutionHold) Arm() {
+	h.tb.Helper()
+	if err := WriteFileAtomic(filepath.Join(h.dir, "armed"), nil, 0o600); err != nil {
+		h.tb.Fatal(err)
+	}
+}
+
+// Wait records the held substitution and its helper before the loop can
+// be killed, checking their parentage so a hold in the loop itself fails.
+func (h *RespawnLoopSubstitutionHold) Wait(loop *RespawnLoop, timeout time.Duration) {
+	h.tb.Helper()
+	deadline := time.Now().Add(timeout)
+	for {
+		ready := readFileOrEmpty(filepath.Join(h.dir, "ready"))
+		if n, err := fmt.Sscanf(ready, "%d %d\n", &h.ShellPID, &h.HelperPID); n == 2 && err == nil {
+			for _, pid := range []int{h.ShellPID, h.HelperPID} {
+				id, err := supervise.ProcessIdentity(pid)
+				if err != nil {
+					h.tb.Fatalf("held process %d: %v", pid, err)
+				}
+				h.Processes[pid] = id
+			}
+			for pid, parent := range map[int]int{h.ShellPID: loop.PID, h.HelperPID: h.ShellPID} {
+				st, err := ReadProcStat(pid)
+				if err != nil || st.PPID != parent {
+					h.tb.Fatalf("held process %d: stat %+v, err %v; want parent %d", pid, st, err, parent)
+				}
+			}
+			return
+		}
+		if loop.Exited() || !time.Now().Before(deadline) {
+			h.tb.Fatalf("loop %d never reached substitution hold (exited %t, ready %q)\noutput: %s", loop.PID, loop.Exited(), ready, loop.Output())
+		}
+		time.Sleep(respawnLoopWaitPoll)
+	}
+}
+
 // StartLoopScript starts `script <hook binary>` as the test's own child
 // in a new session (setsid), with the harness's environment, timing's
 // overrides and extraEnv, stdin on /dev/null and stdout and stderr in a
@@ -370,13 +488,22 @@ func (k *RespawnLoopKit) startLoop(script, bin string, timing RespawnLoopTiming,
 	k.binaries[bin] = true
 	k.outputs++
 	outPath := filepath.Join(k.h.Root, respawnLoopOutputPrefix+strconv.Itoa(k.outputs))
+	hold := k.substitutionHold
+	k.substitutionHold = nil
 	k.mu.Unlock()
+	if hold != nil {
+		defer hold.reader.Close()
+		extraEnv = append(append([]string(nil), hold.env...), extraEnv...)
+	}
 	out, err := os.OpenFile(outPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	if err != nil {
 		k.tb.Fatalf("create loop output file: %v", err)
 	}
 	defer out.Close()
 	cmd := exec.Command(script, bin)
+	if hold != nil {
+		cmd.ExtraFiles = []*os.File{hold.reader}
+	}
 	cmd.Env = mergeEnv(k.h.Env(), append(timing.Env(), extraEnv...))
 	k.requireSupervisedSidecarEnv(script, cmd.Env)
 	cmd.Dir = k.h.Root
@@ -1004,6 +1131,7 @@ func startRetryingTextBusy(cmd *exec.Cmd) error {
 		fresh := exec.Command(cmd.Path, cmd.Args[1:]...)
 		fresh.Env, fresh.Dir = cmd.Env, cmd.Dir
 		fresh.Stdin, fresh.Stdout, fresh.Stderr = cmd.Stdin, cmd.Stdout, cmd.Stderr
+		fresh.ExtraFiles = cmd.ExtraFiles
 		fresh.SysProcAttr, fresh.WaitDelay = cmd.SysProcAttr, cmd.WaitDelay
 		*cmd = *fresh
 	}

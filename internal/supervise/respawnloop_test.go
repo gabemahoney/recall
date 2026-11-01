@@ -130,9 +130,9 @@ const (
 // loopStartRunning starts a direct loop and waits until its first
 // supervisor runs serve. It returns the loop, the supervisor's PID and
 // serve's record.
-func loopStartRunning(t *testing.T, h *testkit.SupervisorHarness, k *testkit.RespawnLoopKit) (*testkit.RespawnLoop, int, supervise.ChildState) {
+func loopStartRunning(t *testing.T, h *testkit.SupervisorHarness, k *testkit.RespawnLoopKit, extraEnv ...string) (*testkit.RespawnLoop, int, supervise.ChildState) {
 	t.Helper()
-	loop := k.StartLoop(loopTiming)
+	loop := k.StartLoop(loopTiming, extraEnv...)
 	k.WaitStarted(loop, loopEventBound)
 	sup := k.WaitSupervisorLaunch(0, loopEventBound)
 	serve := h.WaitServeRunning(supStartupBound)
@@ -511,53 +511,86 @@ func TestRespawnLoopStartCommandAfterStop(t *testing.T) {
 
 func TestRespawnLoopLockNotInherited(t *testing.T) {
 	t.Parallel()
-	h := testkit.NewSupervisorHarness(t)
-	k := testkit.NewRespawnLoopKit(h)
-	first, sup, serve := loopStartRunning(t, h, k)
+	for _, tc := range []struct {
+		name, command, caller string
+		killSupervisor        bool
+	}{
+		{name: "log_size", command: "stat", caller: "log", killSupervisor: true},
+		{name: "poll_size", command: "stat", caller: "enforce_log_cap"},
+		{name: "log_bytes", command: "echo", caller: "log", killSupervisor: true},
+		{name: "signal_name", command: "kill -l", killSupervisor: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := testkit.NewSupervisorHarness(t)
+			k := testkit.NewRespawnLoopKit(h)
+			hold := k.HoldSubstitution(tc.command, tc.caller)
+			first, sup, serve := loopStartRunning(t, h, k)
+			hold.Arm()
+			if tc.killSupervisor {
+				// Exercise exit logging and signal-name lookup. The poll
+				// case leaves both supervisor and serve alive; these paths
+				// leave serve alive after its supervisor has been killed.
+				k.KillSupervisor(sup)
+			}
+			hold.Wait(first, loopEventBound)
 
-	// The loop holds the lock; none of its descendants does.
-	loopRequireHolds(t, k, first.PID, true)
-	desc := testkit.ProcessDescendants(first.PID)
-	for _, want := range []int{sup, serve.PID} {
-		if _, ok := desc[want]; !ok {
-			t.Errorf("pid %d is not a descendant of loop %d (descendants %v)", want, first.PID, desc)
-		}
-	}
-	for pid, id := range desc {
-		held, err := testkit.ProcessHoldsFile(pid, k.LockPath)
-		if err != nil && !testkit.ProcessMatches(pid, id) {
-			continue // a short-lived poll sleeper that has exited since the scan
-		}
-		if err != nil {
-			t.Fatalf("inspect pid %d descriptors: %v", pid, err)
-		}
-		if held {
-			t.Errorf("descendant pid %d of loop %d holds the loop lock %s", pid, first.PID, k.LockPath)
-		}
-	}
+			// The hold closes FD9 only in its helper. The actual
+			// substitution shell must have closed its own inherited copy.
+			loopRequireHolds(t, k, first.PID, true)
+			if !k.LockHeld() {
+				t.Fatal("live loop lost its singleton lock during a substitution")
+			}
+			loopRequireHolds(t, k, hold.HelperPID, false)
+			desc := testkit.ProcessDescendants(first.PID)
+			wantDescendants := []int{hold.ShellPID, hold.HelperPID}
+			if !tc.killSupervisor {
+				wantDescendants = append(wantDescendants, sup, serve.PID)
+			}
+			for _, want := range wantDescendants {
+				if _, ok := desc[want]; !ok {
+					t.Errorf("pid %d is not a descendant of loop %d (descendants %v)", want, first.PID, desc)
+				}
+			}
+			for pid, id := range desc {
+				held, err := testkit.ProcessHoldsFile(pid, k.LockPath)
+				if err != nil && !testkit.ProcessMatches(pid, id) {
+					continue // a short-lived poll sleeper has exited
+				}
+				if err != nil {
+					t.Fatalf("inspect pid %d descriptors: %v", pid, err)
+				}
+				if held {
+					t.Errorf("descendant pid %d of loop %d holds the loop lock %s", pid, first.PID, k.LockPath)
+				}
+			}
 
-	// Killing the loop orphans the supervisor and serve; neither keeps
-	// the lock, so a new loop takes it.
-	first.Kill(t)
-	if !k.SupervisorAlive(sup) || !testkit.ProcessMatches(serve.PID, serve.StartIdentity) {
-		t.Fatalf("supervisor %d alive %t, serve %d alive %t after the loop was killed; want both left running",
-			sup, k.SupervisorAlive(sup), serve.PID, testkit.ProcessMatches(serve.PID, serve.StartIdentity))
-	}
-	if k.LockHeld() {
-		t.Fatalf("loop lock still held with only the orphaned supervisor %d and serve %d running", sup, serve.PID)
-	}
-	second := k.StartLoop(loopTiming)
-	k.WaitStarted(second, loopEventBound)
-	time.Sleep(loopWatchWindow)
-	if second.Exited() {
-		t.Fatalf("new loop exited (code %d): the lock was not free\noutput: %s", second.Wait(t, loopEventBound), second.Output())
-	}
-	if strings.Contains(second.Output(), testkit.RespawnLoopLockedFragment) {
-		t.Errorf("new loop reported the lock held: %s", second.Output())
-	}
-	loopRequireHolds(t, k, second.PID, true)
-	if !k.LockHeld() {
-		t.Errorf("loop lock not held with the new loop %d running", second.PID)
+			first.Kill(t)
+			// One immediate, nonblocking probe: never release the hold
+			// or retry until a forbidden inherited lock goes away.
+			held := k.LockHeld()
+			for pid, id := range hold.Processes {
+				if !testkit.ProcessMatches(pid, id) {
+					t.Fatalf("held process %d exited before the lock probe", pid)
+				}
+			}
+			supAlive := k.SupervisorAlive(sup)
+			serveAlive := testkit.ProcessMatches(serve.PID, serve.StartIdentity)
+			if supAlive != !tc.killSupervisor || !serveAlive {
+				t.Fatalf("after loop death: supervisor %d alive %t (want %t), serve %d alive %t (want true)",
+					sup, supAlive, !tc.killSupervisor, serve.PID, serveAlive)
+			}
+			t.Logf("loop %d reaped; substitution %d and helper %d held; supervisor %d alive %t; serve %d alive %t; immediate lock held %t",
+				first.PID, hold.ShellPID, hold.HelperPID, sup, supAlive, serve.PID, serveAlive, held)
+			if held {
+				t.Fatal("loop lock still held after loop death while the command-substitution shell and helper remain held")
+			}
+			second := k.StartLoop(loopTiming)
+			k.WaitStarted(second, loopEventBound)
+			loopRequireHolds(t, k, second.PID, true)
+			if !second.Alive() || !k.LockHeld() {
+				t.Fatalf("replacement loop %d alive %t, lock held %t; want both", second.PID, second.Alive(), k.LockHeld())
+			}
+		})
 	}
 }
 

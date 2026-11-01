@@ -353,11 +353,11 @@ other program's scripts or files.
   stays intact when a supervisor runs without the loop. The lock file is
   never removed, so two loops can never lock two different files at the same
   path.
-- **The lock is never inherited.** The lock descriptor is closed for every
-  command the loop runs, the supervisor above all. Rationale: children
-  outlive the supervisor by design (§4); if one held the lock, an orphaned
-  serve would keep a new loop from starting after the old loop died, and
-  nothing would ever relaunch the supervisor.
+- **The lock is never inherited.** The loop closes its lock descriptor
+  for every child command. Each post-lock command-substitution shell
+  closes it before doing other work; closing it only for an external
+  command leaves the shell holding it. Rationale: a surviving descendant
+  must not prevent a new loop from starting after the old loop dies.
 - **Relaunch and backoff.** Every supervisor exit without the stop marker is
   relaunched, whatever the status. The delay starts at 2 s and doubles after
   each run shorter than 5 minutes, capped at 2 minutes; a run of 5 minutes or
