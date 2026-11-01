@@ -71,7 +71,7 @@ RELEASE_PROBE_TIMEOUT ?= 5
 # before establishing the final full-workload budget.
 RELEASE_TEST_TIMEOUT ?= 12h
 
-# The release-tagged acceptance package.
+# The release-tagged acceptance package, passed to go test as one argument.
 RELEASE_TEST_PKG ?= ./test/acceptance/
 
 # ---------------------------------------------------------------------------
@@ -117,7 +117,7 @@ RELEASE_TEST_PKG ?= ./test/acceptance/
 # test the target wiring without paying for a full live run.
 EVAL_LIVE_TEST_TIMEOUT ?= 30m
 
-# The eval_live-tagged smoke package.
+# The eval_live-tagged smoke package, passed to go test as one argument.
 EVAL_LIVE_TEST_PKG ?= ./test/eval/harness/
 
 # install directories (see the install section below). Override on the make
@@ -166,24 +166,47 @@ install_supervisor_template = supervisor.yaml
 install_bin_dir_placeholder = @RECALL_INSTALL_BIN_DIR@
 install_deploy_assets = $(install_loop_script) $(install_start_script) $(install_autostart_entry) $(install_supervisor_template)
 
-# install_literal NAME: NAME's text exactly as the caller gave it. A
-# command-line or environment value is read with $(value ...) (no make
-# expansion); a makefile default is expanded, which is safe because the
-# defaults above only read their inputs with $(value ...).
-install_literal = $(if $(filter file,$(origin $1)),$($1),$(value $1))
+# literal NAME: NAME's text exactly as the caller gave it. A command-line
+# or environment value is read with $(value ...) (no make expansion); a
+# makefile default is expanded, which is safe because the defaults above
+# are plain text or read their inputs only with $(value ...).
+literal = $(if $(filter file,$(origin $1)),$($1),$(value $1))
 
-# The install and help recipes read the install paths from these exported,
-# simply-expanded variables ($recall_install_bin_dir etc.). make exports a
-# simply-expanded value as-is, so the path text is never re-expanded by make
-# nor pasted into shell source. The overrides themselves are not exported:
+# HOME, XDG_CONFIG_HOME, XDG_DATA_HOME and RECALL_STATE_DIR stay in every
+# recipe's environment (go needs HOME, for one), but make would expand a
+# command-line value to export it, running any make function written in
+# it. So each one given on the make CLI is replaced by a simply-expanded
+# copy of its literal text and exported explicitly (an override is not
+# exported by default); make exports a simply-expanded value as-is. A value
+# from the environment is already exported unexpanded and is left alone.
+$(foreach v,HOME XDG_CONFIG_HOME XDG_DATA_HOME RECALL_STATE_DIR,$(if $(filter command line,$(origin $v)),$(eval override $v := $$(value $v))$(eval export $v)))
+
+# The help, install, release-validate and eval-live recipes read every
+# override from these exported, simply-expanded variables
+# ($recall_install_bin_dir, $recall_tei_endpoint etc.). make exports a
+# simply-expanded value as-is, so the text is never re-expanded by make nor
+# pasted into shell source. The overrides themselves are not exported:
 # make would expand a command-line value to put it in a recipe's
 # environment, running any make function written in it.
-unexport RECALL_INSTALL_BIN_DIR RECALL_INSTALL_AUTOSTART_DIR RECALL_INSTALL_STATE_DIR RECALL_INSTALL_HELPER_BIN
-install help: export recall_install_bin_dir := $(call install_literal,RECALL_INSTALL_BIN_DIR)
-install help: export recall_install_autostart_dir := $(call install_literal,RECALL_INSTALL_AUTOSTART_DIR)
-install help: export recall_install_state_dir := $(call install_literal,RECALL_INSTALL_STATE_DIR)
-install help: export recall_install_helper_bin := $(call install_literal,RECALL_INSTALL_HELPER_BIN)
+# release-validate-run hands the endpoints and the drain timeout to go test
+# under their own names.
+unexport RECALL_INSTALL_BIN_DIR RECALL_INSTALL_AUTOSTART_DIR RECALL_INSTALL_STATE_DIR RECALL_INSTALL_HELPER_BIN \
+	RECALL_TEI_ENDPOINT RECALL_LLM_ENDPOINT RECALL_RELEASE_DRAIN_TIMEOUT \
+	RELEASE_PROBE_TIMEOUT RELEASE_TEST_TIMEOUT RELEASE_TEST_PKG \
+	EVAL_LIVE_TEST_TIMEOUT EVAL_LIVE_TEST_PKG
+install help: export recall_install_bin_dir := $(call literal,RECALL_INSTALL_BIN_DIR)
+install help: export recall_install_autostart_dir := $(call literal,RECALL_INSTALL_AUTOSTART_DIR)
+install help: export recall_install_state_dir := $(call literal,RECALL_INSTALL_STATE_DIR)
+install help: export recall_install_helper_bin := $(call literal,RECALL_INSTALL_HELPER_BIN)
 install help: export recall_install_config := $(install_supervisor_config)
+help release-validate-probe release-validate-run: export recall_tei_endpoint := $(call literal,RECALL_TEI_ENDPOINT)
+help release-validate-probe release-validate-run: export recall_llm_endpoint := $(call literal,RECALL_LLM_ENDPOINT)
+help release-validate-probe: export release_probe_timeout := $(call literal,RELEASE_PROBE_TIMEOUT)
+help release-validate-run: export release_test_timeout := $(call literal,RELEASE_TEST_TIMEOUT)
+release-validate-run: export release_test_pkg := $(call literal,RELEASE_TEST_PKG)
+release-validate-run: export recall_release_drain_timeout := $(call literal,RECALL_RELEASE_DRAIN_TIMEOUT)
+help eval-live-run: export eval_live_test_timeout := $(call literal,EVAL_LIVE_TEST_TIMEOUT)
+eval-live-run: export eval_live_test_pkg := $(call literal,EVAL_LIVE_TEST_PKG)
 
 .PHONY: release-validate release-validate-probe release-validate-build \
 	release-validate-run \
@@ -240,13 +263,13 @@ help:
 	@printf '%s\n' "                               (now: $${recall_install_helper_bin:-$$recall_install_bin_dir/recall})"
 	@echo ""
 	@echo "Env vars (override on the make CLI):"
-	@echo "  RECALL_TEI_ENDPOINT   default $(RECALL_TEI_ENDPOINT)"
-	@echo "  RECALL_LLM_ENDPOINT   default $(RECALL_LLM_ENDPOINT)"
-	@echo "  RELEASE_PROBE_TIMEOUT default $(RELEASE_PROBE_TIMEOUT) (seconds)"
-	@echo "  RELEASE_TEST_TIMEOUT  default $(RELEASE_TEST_TIMEOUT) (go test -timeout)"
+	@printf '%s\n' "  RECALL_TEI_ENDPOINT   default $$recall_tei_endpoint"
+	@printf '%s\n' "  RECALL_LLM_ENDPOINT   default $$recall_llm_endpoint"
+	@printf '%s\n' "  RELEASE_PROBE_TIMEOUT default $$release_probe_timeout (seconds)"
+	@printf '%s\n' "  RELEASE_TEST_TIMEOUT  default $$release_test_timeout (go test -timeout)"
 	@echo "  RECALL_RELEASE_DRAIN_TIMEOUT   Go duration string (e.g. \"1h\") — overrides"
 	@echo "                                 the testkit corpus load-and-drain default."
-	@echo "  EVAL_LIVE_TEST_TIMEOUT default $(EVAL_LIVE_TEST_TIMEOUT) (go test -timeout for eval-live)"
+	@printf '%s\n' "  EVAL_LIVE_TEST_TIMEOUT default $$eval_live_test_timeout (go test -timeout for eval-live)"
 
 # release-validate is the ONE documented release-tier entry point.
 # Sequenced: reachability probe (fail-fast) → build recall binary →
@@ -262,19 +285,19 @@ release-validate: release-validate-probe release-validate-build release-validate
 # inline (no scripts/ wrapper) so the target is self-contained; the shell
 # logic is small and the sidecars are only two endpoints.
 release-validate-probe:
-	@echo "release-validate: probing sidecars (fail-fast, ~$(RELEASE_PROBE_TIMEOUT)s per backend)..."
-	@echo "  TEI       $(RECALL_TEI_ENDPOINT)/info"
-	@curl --silent --show-error --fail --max-time $(RELEASE_PROBE_TIMEOUT) \
-		"$(RECALL_TEI_ENDPOINT)/info" > /dev/null \
+	@printf '%s\n' "release-validate: probing sidecars (fail-fast, ~$${release_probe_timeout}s per backend)..."
+	@printf '%s\n' "  TEI       $$recall_tei_endpoint/info"
+	@curl --silent --show-error --fail --max-time "$$release_probe_timeout" \
+		"$$recall_tei_endpoint/info" > /dev/null \
 		|| { \
-			echo "release-validate: TEI backend unreachable at $(RECALL_TEI_ENDPOINT) — start the TEI sidecar (or override RECALL_TEI_ENDPOINT) and retry" >&2; \
+			printf '%s\n' "release-validate: TEI backend unreachable at $$recall_tei_endpoint — start the TEI sidecar (or override RECALL_TEI_ENDPOINT) and retry" >&2; \
 			exit 1; \
 		}
-	@echo "  llama     $(RECALL_LLM_ENDPOINT)/health"
-	@curl --silent --show-error --fail --max-time $(RELEASE_PROBE_TIMEOUT) \
-		"$(RECALL_LLM_ENDPOINT)/health" > /dev/null \
+	@printf '%s\n' "  llama     $$recall_llm_endpoint/health"
+	@curl --silent --show-error --fail --max-time "$$release_probe_timeout" \
+		"$$recall_llm_endpoint/health" > /dev/null \
 		|| { \
-			echo "release-validate: llama-server backend unreachable at $(RECALL_LLM_ENDPOINT) — start the llama-server sidecar (or override RECALL_LLM_ENDPOINT) and retry" >&2; \
+			printf '%s\n' "release-validate: llama-server backend unreachable at $$recall_llm_endpoint — start the llama-server sidecar (or override RECALL_LLM_ENDPOINT) and retry" >&2; \
 			exit 1; \
 		}
 	@echo "release-validate: sidecars reachable"
@@ -292,11 +315,11 @@ release-validate-build:
 # runs skip them entirely. Env vars are propagated so the testkit release
 # harness reads endpoints from process env.
 release-validate-run:
-	@echo "release-validate: running release-tagged acceptance suite (timeout $(RELEASE_TEST_TIMEOUT))..."
-	@RECALL_TEI_ENDPOINT="$(RECALL_TEI_ENDPOINT)" \
-	 RECALL_LLM_ENDPOINT="$(RECALL_LLM_ENDPOINT)" \
-	 RECALL_RELEASE_DRAIN_TIMEOUT="$(RECALL_RELEASE_DRAIN_TIMEOUT)" \
-	 go test -tags release -timeout $(RELEASE_TEST_TIMEOUT) -v $(RELEASE_TEST_PKG)
+	@printf '%s\n' "release-validate: running release-tagged acceptance suite (timeout $$release_test_timeout)..."
+	@RECALL_TEI_ENDPOINT="$$recall_tei_endpoint" \
+	 RECALL_LLM_ENDPOINT="$$recall_llm_endpoint" \
+	 RECALL_RELEASE_DRAIN_TIMEOUT="$$recall_release_drain_timeout" \
+	 go test -tags release -timeout "$$release_test_timeout" -v "$$release_test_pkg"
 
 # eval-live is the ONE documented live-Claude smoke entry point.
 # Sequenced: probe (claude CLI present) → build recall binary →
@@ -340,9 +363,9 @@ eval-live-build:
 # source changes silently replays the previous run's log instead of
 # dialing Claude, which makes variance/baseline reruns meaningless.
 eval-live-run:
-	@echo "eval-live: running eval_live-tagged smoke (timeout $(EVAL_LIVE_TEST_TIMEOUT); ANTHROPIC_API_KEY/BASE_URL/MODEL unset)..."
+	@printf '%s\n' "eval-live: running eval_live-tagged smoke (timeout $$eval_live_test_timeout; ANTHROPIC_API_KEY/BASE_URL/MODEL unset)..."
 	@env -u ANTHROPIC_API_KEY -u ANTHROPIC_BASE_URL -u ANTHROPIC_MODEL \
-	 go test -tags eval_live -count=1 -timeout $(EVAL_LIVE_TEST_TIMEOUT) -v $(EVAL_LIVE_TEST_PKG)
+	 go test -tags eval_live -count=1 -timeout "$$eval_live_test_timeout" -v "$$eval_live_test_pkg"
 
 # ---------------------------------------------------------------------------
 # fmt-check: repo-wide gofmt gate

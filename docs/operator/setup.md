@@ -4887,6 +4887,10 @@ make release-validate \
   RECALL_RELEASE_DRAIN_TIMEOUT=1h
 ```
 
+As with install, pass already-expanded values: each one is taken literally,
+whether given on the make command line or in the environment, so make syntax
+such as `$(...)` is not expanded.
+
 `RECALL_RELEASE_DRAIN_TIMEOUT` is a Go duration string (e.g. `"1h"`,
 `"45m"`) that overrides the testkit corpus load-and-drain default budget
 at process scope. See the Makefile header for authoritative wording.
