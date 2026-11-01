@@ -14,9 +14,11 @@ package supervise_test
 // (supervisor_test.go).
 
 import (
+	"maps"
 	"net"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"syscall"
 	"testing"
 	"time"
@@ -160,6 +162,56 @@ func TestPortOwnership_IPv6Listener(t *testing.T) {
 		// A connection to 127.0.0.1 never reaches::1, so readiness does
 		// not count this process's own listener there.
 		portRequireLoopbackOwned(t, port, false)
+	}
+}
+
+func TestPortOwnership_RepeatedProcRows(t *testing.T) {
+	// Serial: replaces process-wide table paths until cleanup. No real sockets.
+	dir := t.TempDir()
+	var paths []string
+	for _, table := range []struct{ name, rows string }{
+		{"tcp", `0: 00000000:BEEF 00000000:0000 0A 0:0 0:0 0 0 0 101
+1: 00000000:BEEF 00000000:0000 0A 0:0 0:0 0 0 0 101
+`},
+		{"tcp6", `0: 00000000000000000000000000000000:BEEF 00000000000000000000000000000000:0000 0A 0:0 0:0 0 0 0 201
+1: 00000000000000000000000000000000:BEEF 00000000000000000000000000000000:0000 0A 0:0 0:0 0 0 0 202
+2: 00000000000000000000000000000000:BEEF 00000000000000000000000000000000:0000 0A 0:0 0:0 0 0 0 201
+`},
+	} {
+		path := filepath.Join(dir, table.name)
+		if err := os.WriteFile(path, []byte("sl local_address rem_address st tx_queue:rx_queue tr:tm->when retrnsmt uid timeout inode\n"+table.rows), 0600); err != nil {
+			t.Fatal(err)
+		}
+		paths = append(paths, path)
+	}
+	t.Cleanup(supervise.SetProcNetTables(paths))
+
+	// Distinct inodes at the same endpoint must survive deduplication.
+	want := map[supervise.PortListener]int{
+		{Addr: netip.IPv4Unspecified(), Port: 0xBEEF, Inode: 101}: 1,
+		{Addr: netip.IPv6Unspecified(), Port: 0xBEEF, Inode: 201}: 1,
+		{Addr: netip.IPv6Unspecified(), Port: 0xBEEF, Inode: 202}: 1,
+	}
+	for _, api := range []struct {
+		name string
+		read func(int) ([]supervise.PortListener, error)
+	}{
+		{"PortListeners", supervise.PortListeners},
+		{"LoopbackListeners", supervise.LoopbackListeners},
+	} {
+		t.Run(api.name, func(t *testing.T) {
+			ls, err := api.read(0xBEEF)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := make(map[supervise.PortListener]int)
+			for _, l := range ls {
+				got[l]++
+			}
+			if !maps.Equal(got, want) {
+				t.Errorf("%s(48879) = %+v; want each socket exactly once: %v", api.name, ls, want)
+			}
+		})
 	}
 }
 

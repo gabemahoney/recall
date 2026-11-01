@@ -72,6 +72,7 @@ func PortListeners(port int) ([]PortListener, error) {
 		return nil, fmt.Errorf("invalid port %d", port)
 	}
 	var out []PortListener
+	seen := make(map[uint64]bool)
 	read := false
 	var firstErr error
 	for _, path := range procNetTables {
@@ -86,7 +87,14 @@ func PortListeners(port int) ([]PortListener, error) {
 			continue
 		}
 		read = true
-		out = append(out, ls...)
+		for _, l := range ls {
+			// Repeated table rows still describe the same socket inode.
+			if seen[l.Inode] {
+				continue
+			}
+			seen[l.Inode] = true
+			out = append(out, l)
+		}
 	}
 	if !read {
 		if firstErr == nil {
