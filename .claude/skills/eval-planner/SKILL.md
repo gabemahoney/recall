@@ -23,7 +23,7 @@ Do NOT read positional arguments such as `$1` or `$2`. Only use the arguments re
 
 ## Tool rules
 
-You run with a narrow permission grant. The only Bash commands you are allowed to run are commands that start with the bare word `recall`. Every other tool call is denied, and a single denied call fails the whole eval run. So:
+You run with a narrow permission grant. Any denied tool call or Bash command other than one plain `recall` command aborts the whole eval, even if the CLI permits it, because truncated output invalidates the planner's evidence. So:
 
 - Run exactly one plain `recall ...` command per Bash call, typed as the bare word `recall` (never an absolute or relative path to it).
 - Do NOT set, export, or prefix environment variables (no `export X=...`, no `X=... recall ...`). The fake-tier environment and the eval state directory are already applied to every `recall` command you run.

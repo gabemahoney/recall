@@ -47,6 +47,8 @@ const (
 	// guardDeniedCmd is the shape of call the planner made in that run:
 	// `recall` behind an `export`, which Bash(recall:*) does not cover.
 	guardDeniedCmd = "export RECALL_EMBEDDER=fake; recall --help"
+	// guardPipedCmd truncates the evidence even when the CLI permits it.
+	guardPipedCmd = `recall query "release notes" | head -c 100`
 	// guardDeniedReason is the CLI's permission_denied message for it.
 	guardDeniedReason = "This Bash command contains multiple operations. The following part requires approval: export RECALL_EMBEDDER=fake"
 	// guardStdinWarning is a non-JSON line the CLI prints on its own.
@@ -65,9 +67,11 @@ func initEvent(model string) map[string]any {
 	return map[string]any{"type": "system", "subtype": "init", "session_id": guardSession, "model": model}
 }
 
-func assistantEvent(text string) map[string]any {
+func assistantEvent(text string, blocks ...any) map[string]any {
+	content := []any{map[string]any{"type": "text", "text": text}}
+	content = append(content, blocks...)
 	return map[string]any{"type": "assistant", "session_id": guardSession,
-		"message": map[string]any{"content": []any{map[string]any{"type": "text", "text": text}}}}
+		"message": map[string]any{"content": content}}
 }
 
 func deniedEvent(toolUseID, tool, reason string) map[string]any {
@@ -140,9 +144,18 @@ func streamOf(t *testing.T, events ...any) string {
 
 // healthyStream is a clean planner run on the pinned model.
 func healthyStream(t *testing.T) string {
+	return bashStream(t, `recall query 'release notes | head -c 100'`)
+}
+
+// bashStream reports an allowed Bash call and a successful result, so
+// only inspecting the assistant tool_use input can catch a bad command.
+func bashStream(t *testing.T, command string) string {
+	t.Helper()
 	return streamOf(t,
 		initEvent(PlannerModel),
-		assistantEvent("running recall --help"),
+		assistantEvent("checking recall results", map[string]any{
+			"type": "tool_use", "id": "toolu_bash", "name": "Bash", "input": bashInput(command),
+		}),
 		resultEvent("success", false, "wrote the output file"),
 	)
 }
@@ -270,6 +283,122 @@ func TestCheckPlannerTranscript(t *testing.T) {
 				if strings.Contains(err.Error(), sub) {
 					t.Errorf("error mentions %q, want it not to:\n%v", sub, err)
 				}
+			}
+		})
+	}
+}
+
+// TestCheckPlannerTranscript_BashCommands exercises the stream boundary:
+// shell composition degrades a run even without a permission denial.
+func TestCheckPlannerTranscript_BashCommands(t *testing.T) {
+	cases := []struct {
+		name     string
+		command  string
+		degraded bool
+	}{
+		{name: "bare recall", command: `recall --help`},
+		{name: "recall without arguments", command: `recall`},
+		{name: "horizontal whitespace", command: " \trecall\t--help \t"},
+		{name: "single quoted shell characters are literal", command: "recall query 'pipes | and ; redirects > $(date) `date`'"},
+		{name: "double quoted and escaped arguments", command: `recall query "release \"notes\" | a; b > c" --k 5`},
+		{name: "quoted newlines are literal", command: "recall query 'release\nnotes' --scope \"team\nnotes\""},
+		{name: "escaped newline continues command", command: "recall \\\nquery notes"},
+		{name: "escaped newline inside double quotes", command: "recall query \"release\\\nnotes\""},
+		{name: "escaped shell operators are literal", command: `recall query notes\|head\;more\>out\$value`},
+		{name: "quoted hashes are literal", command: `recall query '# notes' --scope "# team"`},
+		{name: "escaped hash is literal", command: `recall query \#notes`},
+		{name: "embedded hash is literal", command: `recall query release#notes`},
+		{name: "empty command", command: "", degraded: true},
+		{name: "whitespace only", command: " \t", degraded: true},
+		{name: "quoted executable is not bare", command: `'recall' --help`, degraded: true},
+		{name: "recall prefix is not recall", command: `recall-other --help`, degraded: true},
+		{name: "unterminated quote", command: `recall query 'notes`, degraded: true},
+		{name: "dangling escape", command: "recall query notes\\", degraded: true},
+		{name: "NUL inside quoted argument", command: "recall query 'release\x00notes'", degraded: true},
+		{name: "pipeline truncates successful output", command: guardPipedCmd, degraded: true},
+		{name: "conditional command", command: `recall query notes && recall --help`, degraded: true},
+		{name: "semicolon command", command: `recall query notes; recall --help`, degraded: true},
+		{name: "newline command", command: "recall query notes\nrecall --help", degraded: true},
+		{name: "comment backslash does not continue command", command: "recall --help # comment \\\nhead -c 100", degraded: true},
+		{name: "comment quote does not hide pipeline", command: "recall --help # '\nrecall --help | head -c 100 # '", degraded: true},
+		{name: "leading newline", command: "\nrecall --help", degraded: true},
+		{name: "trailing newline", command: "recall --help\n", degraded: true},
+		{name: "unquoted carriage return", command: "recall query notes\rrecall --help", degraded: true},
+		{name: "escaped backslash leaves newline unquoted", command: "recall query notes\\\\\nrecall --help", degraded: true},
+		{name: "output redirection", command: `recall query notes > results.json`, degraded: true},
+		{name: "substitution inside double quotes", command: `recall query "$(printf notes)"`, degraded: true},
+		{name: "backtick substitution", command: "recall query `printf notes`", degraded: true},
+		{name: "environment prefix", command: `RECALL_EMBEDDER=fake recall query notes`, degraded: true},
+		{name: "absolute executable bypasses wrapper", command: `/usr/bin/recall query notes`, degraded: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tr := ParsePlannerTranscript([]byte(bashStream(t, tc.command)), nil)
+			err := CheckPlannerTranscript(tr, PlannerModel)
+			if !tc.degraded {
+				if err != nil {
+					t.Fatalf("CheckPlannerTranscript = %v, want nil for %q", err, tc.command)
+				}
+				return
+			}
+			if !errors.Is(err, ErrPlannerDegraded) {
+				t.Fatalf("CheckPlannerTranscript = %v, want ErrPlannerDegraded for %q despite success and no denial", err, tc.command)
+			}
+			for _, sub := range []string{"Bash", guardSession} {
+				if !strings.Contains(err.Error(), sub) {
+					t.Errorf("error does not mention %q:\n%v", sub, err)
+				}
+			}
+		})
+	}
+}
+
+func TestCheckPlannerTranscript_MalformedBashInput(t *testing.T) {
+	for _, raw := range []string{
+		`{"type":"tool_use","name":"Bash"}`,
+		`{"type":"tool_use","name":"Bash","input":null}`,
+		`{"type":"tool_use","name":"Bash","input":"recall --help"}`,
+		`{"type":"tool_use","name":"Bash","input":{}}`,
+		`{"type":"tool_use","name":"Bash","input":{"command":null}}`,
+		`{"type":"tool_use","name":"Bash","input":{"command":42}}`,
+	} {
+		t.Run(raw, func(t *testing.T) {
+			stdout := streamOf(t, initEvent(PlannerModel), assistantEvent("checking", json.RawMessage(raw)),
+				resultEvent("success", false, "done"))
+			tr := ParsePlannerTranscript([]byte(stdout), nil)
+			if len(tr.BashProblems) != 1 {
+				t.Fatalf("BashProblems = %v, want one malformed-input problem", tr.BashProblems)
+			}
+			if err := CheckPlannerTranscript(tr, PlannerModel); !errors.Is(err, ErrPlannerDegraded) {
+				t.Fatalf("CheckPlannerTranscript = %v, want ErrPlannerDegraded", err)
+			}
+		})
+	}
+}
+
+// Unrelated content must neither hide a bad Bash call nor fail a clean one.
+func TestCheckPlannerTranscript_MixedContent(t *testing.T) {
+	for _, command := range []string{`recall --help`, guardPipedCmd} {
+		t.Run(command, func(t *testing.T) {
+			stdout := streamOf(t, initEvent(PlannerModel), assistantEvent("checking",
+				42,
+				map[string]any{"type": "tool_use", "name": "Read", "input": 42},
+				map[string]any{"type": "tool_use", "name": "Bash", "input": bashInput("recall --help")},
+				map[string]any{"type": "tool_use", "name": "Bash", "input": bashInput(command)},
+				map[string]any{"type": "text", "name": "Bash", "input": 42},
+				map[string]any{"type": "tool_use", "name": "Bash", "input": bashInput("recall --help")}),
+				resultEvent("success", false, "done"))
+			tr := ParsePlannerTranscript([]byte(stdout), nil)
+			wantProblems := 0
+			if command == guardPipedCmd {
+				wantProblems = 1
+			}
+			if len(tr.BashProblems) != wantProblems {
+				t.Fatalf("BashProblems = %v, want %d problems", tr.BashProblems, wantProblems)
+			}
+			err := CheckPlannerTranscript(tr, PlannerModel)
+			if (wantProblems == 0 && err != nil) || (wantProblems > 0 && !errors.Is(err, ErrPlannerDegraded)) {
+				t.Fatalf("CheckPlannerTranscript = %v, want degraded=%v", err, wantProblems > 0)
 			}
 		})
 	}
@@ -581,6 +710,22 @@ func TestInvoke_PlannerGuard(t *testing.T) {
 		leftover bool
 		check    func(t *testing.T, err error)
 	}{
+		{
+			name: "piped recall fails despite success and no permission denial",
+			stdout: func(t *testing.T) string {
+				return bashStream(t, guardPipedCmd)
+			},
+			check: func(t *testing.T, err error) {
+				if !errors.Is(err, ErrPlannerDegraded) {
+					t.Fatalf("Invoke = %v, want an error wrapping ErrPlannerDegraded", err)
+				}
+				for _, sub := range []string{"Bash", "head -c 100", guardSession} {
+					if !strings.Contains(err.Error(), sub) {
+						t.Errorf("error does not mention %q:\n%v", sub, err)
+					}
+				}
+			},
+		},
 		{
 			name:   "unrecognized default model and denied exploration fail the run despite exit 0",
 			stdout: bugStream,

@@ -339,16 +339,11 @@ The skill runs headlessly as:
         --output-format stream-json \
         --verbose
 
-- `--allowedTools "Bash(recall:*)"` grants the **bare** `recall` command
-  (never an absolute path — the allow rule matches the literal text the
-  agent typed, before PATH resolution to the wrapper). Unrelated
-  commands (e.g. `ls /`) are denied, and so is a compound command that
-  wraps `recall`, such as an `export X=…;` prefix or a `for` loop: the
-  CLI checks each part, and the parts that are not `recall` fall outside
-  the grant. The skill's "Tool rules" section therefore requires exactly
-  one plain `recall …` command per Bash call, and tells it the fake-tier
-  env is already applied. The grant is deliberately not widened to fit
-  other shapes.
+- `--allowedTools "Bash(recall:*)"` grants `recall` calls but does not
+  enforce the skill's one-plain-command rule: the CLI can permit a
+  pipeline such as `recall --help | head -c 100`. The
+  [planner guard](#planner-guard) checks command shape independently of
+  permission decisions.
 - `--permission-mode acceptEdits` (NOT default mode) lets the skill
   **read the input** and **write the output**: in-cwd Read needs no
   grant, and in-cwd Write is auto-accepted under `acceptEdits`. That is
@@ -407,7 +402,14 @@ any of these holds:
 - the permission model denied any tool call (a `permission_denied`
   event or an entry in the result's `permission_denials`). The skill
   only ever needs granted tools, so any denial means the planner strayed
-  or could not explore.
+  or could not explore;
+- any assistant Bash `tool_use` has malformed input or a command other
+  than exactly one plain command starting with the bare word `recall`.
+  This rejects pipes, redirections, command chaining (including unquoted
+  newlines), comments, substitutions, environment prefixes and executable paths,
+  even when the CLI permits them. Quoted or escaped literal shell
+  characters remain valid arguments. This check runs after execution;
+  it prevents grading a degraded batch, not execution of the command.
 
 The failure is an error wrapping `ErrPlannerDegraded` that names every
 problem found, lists each denied call, and gives the CLI session ID,
@@ -467,12 +469,10 @@ There are two failure tiers:
   file missing, output unparseable, or **zero designated invocations
   across all IDs**. A headless `claude -p` can exit 0 even when the
   permission set denied every meaningful tool call, so a clean exit
-  alone proves nothing. The two kinds of signal are complementary: the
-  planner guard catches a planner that ran on the wrong model, had any
-  tool call denied, or ended in error, even when it still wrote a valid
-  output file; the output-missing and zero-designation aborts catch a
-  planner that produced no usable output (broken skill wiring or
-  wrapper PATH).
+  alone proves nothing. The [planner guard](#planner-guard) checks the
+  run even when it wrote a valid output file; the output-missing and
+  zero-designation aborts catch a planner that produced no usable output
+  (broken skill wiring or wrapper PATH).
 
 ### Designations must be self-contained
 
@@ -916,9 +916,9 @@ command shape is asserted in `invoker_test.go` without launching
 including the `--model` ID and the stream-json flags.
 `invoker_guard_test.go` covers the planner guard on canned stream-json
 transcripts (wrong or unrecognized model, missing or error result,
-denials), how an error result's `errors` field is rendered
-(`TestResultErrors`), how a failed CLI's exit error is annotated
-(`TestPlannerRunError`) and which run errors count as a pipe-drain
+denials, invalid Bash commands or inputs), how an error result's
+`errors` field is rendered (`TestResultErrors`), how a failed CLI's exit
+error is annotated (`TestPlannerRunError`) and which run errors count as a pipe-drain
 overrun (`TestPipeDrainOverrun`). `TestInvoke_PlannerGuard` runs
 `Invoke` end to end against a stand-in shell script in place of the
 CLI: a degraded run, a healthy run, a nonzero exit, a login failure

@@ -222,6 +222,16 @@ func MapArgv(argv []string) CaptureResult {
 // env-assignment prefixes, unbalanced quotes — are rejected as errors;
 // nothing is ever executed or approximated.
 func tokenize(s string) ([]string, error) {
+	return tokenizeWords(s, false)
+}
+
+// tokenizeWords shares quoting rules between captured invocations and the
+// planner guard. A live Bash command must not treat an unquoted newline as
+// argument whitespace: Bash executes another command after it.
+func tokenizeWords(s string, singleCommand bool) ([]string, error) {
+	if singleCommand && strings.ContainsRune(s, '\x00') {
+		return nil, fmt.Errorf("NUL in command")
+	}
 	var (
 		argv  []string
 		cur   strings.Builder
@@ -237,8 +247,16 @@ func tokenize(s string) ([]string, error) {
 
 	for i := 0; i < len(s); i++ {
 		c := s[i]
+		if singleCommand && c == '#' && !inTok {
+			// Bash ignores quotes and escapes inside comments. Reject the
+			// comment before they can hide a subsequent command from the guard.
+			return nil, fmt.Errorf("unsupported shell comment")
+		}
 		switch c {
 		case ' ', '\t', '\n', '\r':
+			if singleCommand && (c == '\n' || c == '\r') {
+				return nil, fmt.Errorf("unsupported command line break")
+			}
 			flush()
 			continue
 		case '|', ';', '&', '<', '>', '`', '(', ')':
@@ -251,6 +269,9 @@ func tokenize(s string) ([]string, error) {
 				return nil, fmt.Errorf("trailing backslash")
 			}
 			i++
+			if singleCommand && s[i] == '\n' {
+				continue // Bash removes escaped newlines before tokenization.
+			}
 			cur.WriteByte(s[i])
 			inTok = true
 		case '\'':
@@ -279,7 +300,9 @@ func tokenize(s string) ([]string, error) {
 						return nil, fmt.Errorf("trailing backslash in double quote")
 					}
 					nxt := s[i+1]
-					if nxt == '"' || nxt == '\\' || nxt == '$' || nxt == '`' {
+					if singleCommand && nxt == '\n' {
+						i += 2
+					} else if nxt == '"' || nxt == '\\' || nxt == '$' || nxt == '`' {
 						cur.WriteByte(nxt)
 						i += 2
 					} else {

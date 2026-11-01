@@ -23,7 +23,8 @@ import (
 
 // ErrPlannerDegraded marks a planner run that exited 0 but must not be
 // graded: wrong or unrecognized model, a run that ended in error or
-// was cut short, or tool calls the permission model denied.
+// was cut short, tool calls the permission model denied, or non-bare
+// recall Bash commands (even when the CLI permits them).
 var ErrPlannerDegraded = errors.New("eval-planner run degraded")
 
 // UnrecognizedModelMarker is the prefix the Claude CLI writes to stderr
@@ -63,6 +64,9 @@ type PlannerTranscript struct {
 	// Denials lists every tool call the permission model denied, in
 	// stream order.
 	Denials []PlannerDenial
+	// BashProblems lists malformed or non-bare recall Bash tool-use inputs
+	// from assistant messages, independently of permission denials.
+	BashProblems []string
 	// UnrecognizedModel holds each UnrecognizedModelMarker line seen on
 	// stderr or on a non-JSON stdout line.
 	UnrecognizedModel []string
@@ -114,6 +118,14 @@ type streamPermissionDenied struct {
 	Message   string `json:"message"`
 }
 
+// Decode content blocks independently so an unrelated block cannot hide a
+// Bash call. Keep input raw: malformed Bash inputs must fail the guard.
+type streamAssistant struct {
+	Message struct {
+		Content []json.RawMessage `json:"content"`
+	} `json:"message"`
+}
+
 // streamResult is the closing result event. Errors stays raw so that
 // an unexpected shape cannot fail the whole event's decode, which the
 // guard would misreport as a missing result event.
@@ -133,7 +145,8 @@ type streamResult struct {
 // JSON event per line) and its stderr. Lines that are not JSON, or
 // events whose shape does not decode, are skipped apart from the
 // unrecognized-model scan; CheckPlannerTranscript then reports a
-// missing init or result event. A denied call reported both by a
+// missing init or result event. Recognized Bash tool calls with malformed
+// inputs are recorded as problems, never skipped. A denied call reported both by a
 // permission_denied event and by the result event is merged into one
 // PlannerDenial by tool_use_id.
 func ParsePlannerTranscript(stdout, stderr []byte) PlannerTranscript {
@@ -169,6 +182,25 @@ func ParsePlannerTranscript(stdout, stderr []byte) PlannerTranscript {
 			tr.SessionID = env.SessionID
 		}
 		switch {
+		case env.Type == "assistant":
+			var ev streamAssistant
+			if json.Unmarshal(line, &ev) != nil {
+				continue
+			}
+			for _, raw := range ev.Message.Content {
+				var block struct {
+					Type  string          `json:"type"`
+					Name  string          `json:"name"`
+					Input json.RawMessage `json:"input"`
+				}
+				if json.Unmarshal(raw, &block) != nil || block.Type != "tool_use" || block.Name != "Bash" {
+					continue
+				}
+				if err := checkPlannerBash(block.Input); err != nil {
+					tr.BashProblems = append(tr.BashProblems, fmt.Sprintf("Bash %q: %s",
+						truncateRunes(denialInput(block.Input), plannerDenialInputMax), err))
+				}
+			}
 		case env.Type == "system" && env.Subtype == "init":
 			var ev streamInit
 			if json.Unmarshal(line, &ev) == nil {
@@ -200,12 +232,31 @@ func ParsePlannerTranscript(stdout, stderr []byte) PlannerTranscript {
 	return tr
 }
 
+// checkPlannerBash accepts one plain recall command using the same quoting
+// subset as captured invocations. This is a transcript guard, not a shell or
+// a pre-execution permission check.
+func checkPlannerBash(raw json.RawMessage) error {
+	var input struct {
+		Command *string `json:"command"`
+	}
+	if json.Unmarshal(raw, &input) != nil || input.Command == nil {
+		return errors.New("input must contain a string command")
+	}
+	command := strings.TrimLeft(*input.Command, " \t")
+	if command != "recall" && !strings.HasPrefix(command, "recall ") && !strings.HasPrefix(command, "recall\t") {
+		return errors.New("command must start with the bare word recall")
+	}
+	_, err := tokenizeWords(command, true)
+	return err
+}
+
 // CheckPlannerTranscript returns nil when the run is trustworthy, else
 // an error wrapping ErrPlannerDegraded that names every problem found:
 // no init event, an init model other than wantModel, an
 // unrecognized-model marker, no result event, a result that is an
 // error (quoting the event's subtype, errors and result text; see
-// resultDetail), or any denied tool call. The eval-planner skill only
+// resultDetail), any denied tool call, or any non-bare recall Bash input.
+// The eval-planner skill only
 // runs tools the permission model grants, so any denial means the
 // planner strayed or could not explore, and its designations are
 // unreliable.
@@ -241,6 +292,9 @@ func CheckPlannerTranscript(tr PlannerTranscript, wantModel string) error {
 		problems = append(problems, fmt.Sprintf(
 			"the permission model denied %d planner tool call(s); the eval-planner skill must run only plain `recall` commands and touch only its input and output files: %s",
 			n, strings.Join(parts, "; ")))
+	}
+	if len(tr.BashProblems) > 0 {
+		problems = append(problems, "the eval-planner must run exactly one plain recall command per Bash call: "+strings.Join(tr.BashProblems, "; "))
 	}
 	if len(problems) == 0 {
 		return nil
