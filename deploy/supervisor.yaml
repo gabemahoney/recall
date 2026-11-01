@@ -23,8 +23,12 @@ embedder:
   # device: <GPU or MIG UUID>
   # Optional: absolute directory of CUDA runtime libraries; must not directly hold a libcuda.so* entry.
   # runtime_lib_dir: <absolute path>
-  # Optional: extra arguments, one list item each.
-  # args: []
+  # Optional in the schema but needed in practice: extra arguments, one list item each. For TEI's flashless GPU build on a
+  # 24 GB device with the chunker in cpu or dedicated mode, use the args below; with none, the embedder died at model warm-up.
+  # Their --max-batch-tokens 8192 meets the Topic query deployment rule (at least 8,064 tokens per input, whole).
+  # Shared mode on a 24 GB device takes --max-batch-tokens 4096 instead (see chunker.device_mode), which is below that rule:
+  # semantic and hybrid Topic queries longer than 4,096 tokens are refused and Topic values whose embedding text is longer fail.
+  # args: ["--dtype", "float32", "--max-batch-tokens", "8192", "--max-batch-requests", "1"]
 
 # Chunking sidecar: llama.cpp's llama-server, its CPU build or a CUDA build (on the CPU by default; device_mode can put it on a GPU).
 chunker:
@@ -42,10 +46,13 @@ chunker:
   # device: <GPU or MIG UUID>
   # Optional: absolute directory of CUDA runtime libraries; must not directly hold a libcuda.so* entry.
   # runtime_lib_dir: <absolute path>
-  # Optional: extra arguments, one list item each. The supervisor owns the chunker's device flags (it adds --n-gpu-layers):
+  # Optional in the schema but needed in practice: extra arguments, one list item each, capping memory and threads.
+  # Without --ctx-size, llama-server sizes its context at tens of GB of memory for the documented chunking model; do not go
+  # below 16384. --parallel 1 keeps the whole context in one slot. Size --threads to your host, well under its CPU count.
+  # The supervisor owns the chunker's device flags (it adds --n-gpu-layers), so args holds none of them:
   # under dedicated and shared no -ngl, --gpu-layers, --n-gpu-layers, -dev, --device, -mg, --main-gpu, -ts, --tensor-split,
   # -sm or --split-mode is accepted; under cpu only -ngl/--gpu-layers/--n-gpu-layers 0 and -dev/--device none.
-  # args: []
+  # args: ["--ctx-size", "16384", "--parallel", "1", "--threads", "8"]
 
 # Readiness time bound (positive duration): how long serve's launch waits for both sidecars to answer their health endpoints before serve starts degraded.
 readiness_bound: 5m
@@ -53,5 +60,6 @@ readiness_bound: 5m
 heartbeat_interval: 10s
 # Heartbeat age after which status reports the supervisor not running; must exceed heartbeat_interval; default: three intervals.
 # heartbeat_staleness: 30s
-# Absolute directory for the loop, supervisor and child logs; default: logs in the state directory.
+# Absolute directory for the supervisor, serve, embedder and chunker logs; default: logs in the state directory.
+# The respawn loop's loop.log is not here: it stays in the control directory.
 # log_dir: <absolute path>
