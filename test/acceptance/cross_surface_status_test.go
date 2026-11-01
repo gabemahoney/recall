@@ -861,13 +861,14 @@ func assertTopicsBlock(t *testing.T, what string, raw []byte, got, want *availab
 }
 
 // assertFixtureRows checks admin's rows hold the fixture's states: fresh
-// and stale snapshot ages on either side of membership_max_age, the
+// and stale snapshot ages on either side of the fixture's default max age, the
 // never-snapshotted conversation's failed attempt and no success, and the
 // empty conversation's zero stored count and null lag; every other row
-// stores items, so its lag is a value.
+// stores items, so its lag is a value. This checks the prepared snapshot
+// shape, not effective visibility policy: scopedStates may replace the config.
 func assertFixtureRows(t *testing.T, what string, rows []availability.ConversationStatus) {
 	t.Helper()
-	maxAge := int64(config.DefaultMembershipMaxAge / time.Second)
+	maxAge := int64(testkit.StatusFixtureMembershipMaxAge / time.Second)
 	never := testkit.JSONLConversationRef(testkit.JSONLNeverSnapshottedConversation)
 	empty := testkit.JSONLConversationRef(testkit.StatusFixtureEmptyConversation)
 	for _, r := range rows {

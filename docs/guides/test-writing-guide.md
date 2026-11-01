@@ -359,7 +359,10 @@ binds or dials port 8080 or 8081.
   core's seam `core.SetTopicsStatusHook` (`internal/core/export_test.go`)
   and adds no hook of its own. Caller-scoped status is asserted per tier through the status
   runners' caller siblings (below), usually over the connector-deployment
-  status fixture (`testkit.StartStatusDeployment`). Admin-only fields
+  status fixture (`testkit.StartStatusDeployment`). Its default
+  `membership_max_age` is `testkit.StatusFixtureMembershipMaxAge` (24h)
+  for slow acceptance runs. Explicit `MatrixOptions.Visibility` replaces
+  that default; use it when testing membership expiry. Admin-only fields
   (row `lag`, upgrade done and total, Topic phase progress) are asserted
   present for admin and absent for every other tier, and the caller-scoped keys
   (`StatusScopedKeys`) absent in open mode. A row's `lag` and snapshot

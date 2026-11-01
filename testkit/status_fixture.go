@@ -42,12 +42,13 @@ package testkit
 // first cycle then re-snapshots the main fixture's conversations at wall
 // time and excludes the two the source does not declare.
 //
-// The fresh snapshots are stamped when the deployment is prepared, so a
-// test reads them well within the default membership_max_age.
+// The fresh snapshots are stamped when the deployment is prepared. The
+// fixture's default StatusFixtureMembershipMaxAge keeps them fresh through
+// slow acceptance runs without refreshing the deliberately stale states.
 //
-// visibility.yaml defaults to VisibilityEnforced: no grants, no human
-// callers, so the human is a non-allowlisted caller. The secrets file
-// holds a run-time admin secret (WriteSecretsFile); declare it only
+// visibility.yaml defaults to enforced with StatusFixtureMembershipMaxAge:
+// no grants, no human callers, so the human is a non-allowlisted caller.
+// The secrets file holds a run-time admin secret (WriteSecretsFile); declare it only
 // through MatrixDeployment.Admin. SeedUpgrade writes a durable
 // upgrade-in-progress row; call it after serve started, as the
 // open-mode upgrade tests do (a row present at serve's start, with the
@@ -88,8 +89,14 @@ var StatusFixtureEmptyMembers = []string{JSONLBotOne, JSONLHuman}
 
 // StatusFixtureFreshAge is how long before the wall clock, at
 // preparation, the fresh snapshots are stamped: positive, so every fresh
-// row has a snapshot age, and far below the default membership_max_age.
+// row has a snapshot age, and far below StatusFixtureMembershipMaxAge.
 const StatusFixtureFreshAge = time.Minute
+
+// StatusFixtureMembershipMaxAge is the default snapshot lifetime for this
+// fixture's disabled connector, which never refreshes its memberships. It
+// outlasts slow acceptance runs while leaving ContractEpoch snapshots stale.
+// Explicit visibility options retain their own expiry settings.
+const StatusFixtureMembershipMaxAge = 24 * time.Hour
 
 // AllStatusFixtureLiterals enumerates the fixture's distinctive literals
 // for the deny-set.
@@ -139,8 +146,9 @@ func sortedRefs(natives ...string) []string {
 // StartStatusDeployment prepares the status fixture (see the file
 // comment) in a new deployment owned by tb and, unless opts.NoStart,
 // starts serve and waits for it to be ready. opts.Visibility replaces
-// the default VisibilityEnforced; opts.QueryLog applies as for
-// StartVisibilityMatrix; opts.TopicsConfig, when set, is written before the
+// the default enforced visibility and StatusFixtureMembershipMaxAge;
+// opts.QueryLog applies as for StartVisibilityMatrix;
+// opts.TopicsConfig, when set, is written before the
 // first start as for StartVisibilityMatrix; opts.Membership must be
 // MatrixMembershipFresh (the fixture fixes its own freshness).
 func StartStatusDeployment(tb testing.TB, opts MatrixOptions) *MatrixDeployment {
@@ -151,7 +159,10 @@ func StartStatusDeployment(tb testing.TB, opts MatrixOptions) *MatrixDeployment 
 	d := newMatrixDeployment(tb, prepareStatusTemplate(tb), opts.QueryLog, false)
 	d.static = true
 	d.Connectors().Write(tb, d.StateDir)
-	vis := VisibilityEnforced()
+	vis := VisibilityPresent("status", VisibilitySpec{
+		Enforce:          JSONLBool(true),
+		MembershipMaxAge: StatusFixtureMembershipMaxAge.String(),
+	})
 	if opts.Visibility != nil {
 		vis = *opts.Visibility
 	}

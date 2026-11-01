@@ -4,7 +4,7 @@ package testkit
 // (status_fixture.go): the prepared state directory holds exactly the
 // included conversations the fixture promises, each in its promised
 // state (fresh, stale, never successfully snapshotted, no stored items),
-// read back through the store's status-row reader. What status shows
+// read back through the store's status-row and membership readers. What status shows
 // for them, per caller, is the acceptance tests' concern
 // (test/acceptance/cross_surface_status_test.go).
 
@@ -14,8 +14,79 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gabemahoney/recall/internal/config"
 	"github.com/gabemahoney/recall/internal/store"
 )
+
+func TestStatusFixture_DelayedMembershipReads(t *testing.T) {
+	explicitDefault := VisibilityEnforced()
+	explicitAge := VisibilityWithMembershipMaxAge(3 * time.Hour)
+	for _, tc := range []struct {
+		name       string
+		visibility *VisibilityFixture
+		delayed    []string
+		expires    time.Duration
+	}{
+		{name: "default", delayed: StatusFixtureBotOneRefs},
+		{name: "explicit_default", visibility: &explicitDefault, expires: 15 * time.Minute},
+		{name: "explicit_max_age", visibility: &explicitAge, delayed: StatusFixtureBotOneRefs, expires: 3 * time.Hour},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Keep the default membership setup, but read its real store in
+			// process so read time can advance without sleeping or refreshing.
+			d := StartStatusDeployment(t, MatrixOptions{NoStart: true, Visibility: tc.visibility})
+			vis, err := config.ReadVisibilityConfig(d.StateDir)
+			if err != nil {
+				t.Fatalf("read deployment visibility: %v", err)
+			}
+			s, err := store.Open(d.StateDir)
+			if err != nil {
+				t.Fatalf("open store: %v", err)
+			}
+			t.Cleanup(func() { _ = s.Close() })
+			check := func(t *testing.T, now time.Time, want []string) {
+				t.Helper()
+				memberships, err := s.FreshCurrentMemberships(t.Context(), JSONLPosterID(JSONLBotOne), now, vis.MembershipMaxAge)
+				if err != nil {
+					t.Fatalf("read bot one memberships: %v", err)
+				}
+				var refs []string
+				for _, m := range memberships {
+					refs = append(refs, m.Instance+":"+m.NativeID)
+				}
+				if !slices.Equal(refs, want) {
+					t.Errorf("bot one memberships at snapshot age %s (max age %s) = %v; want %v", now.Sub(d.preparedAt), vis.MembershipMaxAge, refs, want)
+				}
+				// Reading every member also excludes the deliberate stale and
+				// never-snapshotted conversations, including those without bot one.
+				conversations, err := s.InstanceFreshMembers(t.Context(), JSONLInstance, now, vis.MembershipMaxAge)
+				if err != nil {
+					t.Fatalf("read instance memberships: %v", err)
+				}
+				refs = nil
+				for _, c := range conversations {
+					refs = append(refs, c.Ref)
+				}
+				if !slices.Equal(refs, want) {
+					t.Errorf("conversations with fresh members = %v; want %v", refs, want)
+				}
+			}
+			t.Run("initial", func(t *testing.T) {
+				check(t, d.preparedAt.Add(StatusFixtureFreshAge), StatusFixtureBotOneRefs)
+			})
+			t.Run("delayed", func(t *testing.T) {
+				// Simulate a slow acceptance run, beyond production's 15m expiry.
+				check(t, d.preparedAt.Add(StatusFixtureFreshAge+2*time.Hour), tc.delayed)
+			})
+			if tc.expires != 0 {
+				t.Run("override_expiry", func(t *testing.T) {
+					check(t, d.preparedAt.Add(tc.expires), StatusFixtureBotOneRefs)
+					check(t, d.preparedAt.Add(tc.expires+time.Second), nil)
+				})
+			}
+		})
+	}
+}
 
 func TestStatusFixture_PreparedStates(t *testing.T) {
 	before := time.Now().UTC()

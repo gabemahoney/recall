@@ -746,11 +746,6 @@ const membershipParityK = 2
 // runs out while the last subtests wait, though no read is slow.
 const membershipStepTimeout = 2 * time.Minute
 
-// membershipParityMaxAge is the deployment's membership_max_age in
-// TestPosterSurfaceParity_Membership: far above how long the test can run
-// (see there), far below the age of the fixture's stale snapshots.
-const membershipParityMaxAge = 24 * time.Hour
-
 // membershipStepCtx returns a context bounded by membershipStepTimeout
 // from now and cancelled when t ends. A parallel subtest calls it after
 // t.Parallel, so the wait for a slot spends none of its budget.
@@ -839,19 +834,7 @@ func assertMembershipKeys(t *testing.T, surface string, op testkit.PosterOp, out
 // bounds its reads with its own membershipStepCtx.
 func TestPosterSurfaceParity_Membership(t *testing.T) {
 	t.Parallel()
-	// The fixture stamps its fresh snapshots StatusFixtureFreshAge before
-	// the deployment starts, and a snapshot goes stale at
-	// membership_max_age (15 minutes by default). This test's subtests
-	// wait for -parallel slots behind the package's other tests, so on a
-	// loaded host it outlives that age and the accepted bot, whose scope
-	// is its fresh memberships, would read nothing. A longer age keeps the
-	// fresh snapshots fresh for the whole test; the stale conversations
-	// keep their ContractEpoch snapshot, which is older still.
-	visibility := testkit.VisibilityPresent("membership-parity", testkit.VisibilitySpec{
-		Enforce:          testkit.JSONLBool(true),
-		MembershipMaxAge: membershipParityMaxAge.String(),
-	})
-	d := testkit.StartStatusDeployment(t, testkit.MatrixOptions{QueryLog: true, Visibility: &visibility})
+	d := testkit.StartStatusDeployment(t, testkit.MatrixOptions{QueryLog: true})
 	m := testkit.StatusFixtureMemberships()
 	callers := membershipParityCallers(d)
 	human := testkit.JSONLPosterID(testkit.JSONLHuman)
