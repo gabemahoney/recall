@@ -74,9 +74,18 @@ import (
 	"github.com/gabemahoney/recall/testkit"
 )
 
-// topicStepTimeout bounds one roster row's calls.
+// topicStepTimeout bounds one operation that has no bound of its own, or
+// one wait, from that operation's or wait's own start.
 const topicStepTimeout = 2 * time.Minute
 
+// topicStepCtx bounds one operation that has no bound of its own (a
+// state-directory read, an in-process store or core call, a direct SDK
+// call), passed directly to that operation. A Topic test never holds one
+// across operations: setup, restarts, waits and earlier calls would spend
+// a later operation's allowance. The test holds t.Context() instead, and
+// each operation under it bounds itself: the testkit runners bound every
+// one-shot CLI child (testkit.SurfaceCallTimeout) and every MCP dial and
+// call, and every wait has its own wall-clock deadline.
 func topicStepCtx(t *testing.T) context.Context {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), topicStepTimeout)
@@ -235,7 +244,7 @@ func (tg topicTarget) usage(t *testing.T, ctx context.Context, req testkit.Topic
 // checkTopicRosterEntry runs entry e's rows against tg in state.
 func checkTopicRosterEntry(t *testing.T, tg topicTarget, e testkit.CallerRosterEntry, state testkit.TopicDeploymentState) {
 	t.Helper()
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	c := tg.caller(e)
 	want := e.TopicExpectation(state)
 	bot := testkit.TopicUsageBotOne.Owner
@@ -486,7 +495,7 @@ func startBareConfigErrorTopicDeployment(t *testing.T) *testkit.MatrixDeployment
 
 func TestTopicIdentity_RefusalBytesIdenticalAcrossCauses(t *testing.T) {
 	t.Parallel()
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	owner := topicRuntimeValue(t, "")
 	req := topicOwnerReq(owner)
 
@@ -589,14 +598,14 @@ func TestTopicIdentity_OutcomeIgnoresVisibilityConfig(t *testing.T) {
 			d.Start(t)
 		}
 		got := map[string]string{}
-		// One sequential subtest per caller, each with its own step deadline
+		// One sequential subtest per caller, each call with its own bound
 		// (never one shared across the variant's calls, which grow with every
 		// variant and caller). The subtests are not parallel: each variant's
 		// restart must follow the last caller's answers, and a parallel group
 		// would queue every caller behind the package's parallel slots.
 		for _, e := range callers {
 			t.Run(v.Name+"/"+e.Name, func(t *testing.T) {
-				ctx := topicStepCtx(t)
+				ctx := t.Context()
 				for _, req := range topicVisibilityReqs() {
 					res := d.Topic(t, ctx, req, d.Caller(e))
 					if err := testkit.CheckTopicEquivalence(res); err != nil {
@@ -698,7 +707,7 @@ func topicOwnerKey(req testkit.TopicRequest) string {
 
 func TestTopicIdentity_AdminSecretAsOwnerAndRotation(t *testing.T) {
 	t.Parallel()
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	d := testkit.StartStatusDeployment(t, testkit.MatrixOptions{})
 	seedTopicOwners(t, d.StateDir)
 
@@ -896,7 +905,7 @@ func (tg topicTarget) requireAdded(t *testing.T, ctx context.Context, owner stri
 // checkTopicAddRosterEntry runs entry e's add rows against tg in state.
 func checkTopicAddRosterEntry(t *testing.T, tg topicTarget, e testkit.CallerRosterEntry, state testkit.TopicDeploymentState) {
 	t.Helper()
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	c := tg.caller(e)
 	want := e.TopicExpectation(state)
 	botA, botB := testkit.TopicUsageBotOne.Owner, testkit.TopicUsageBotTwo.Owner
@@ -1052,7 +1061,7 @@ func TestTopicIdentity_AddIgnoresVisibilityConfig(t *testing.T) {
 			for _, e := range callers {
 				t.Run(e.Name, func(t *testing.T) {
 					t.Parallel()
-					ctx := topicStepCtx(t)
+					ctx := t.Context()
 					for _, owner := range []*string{nil, testkit.TopicOwnerArg(named)} {
 						// One add, one remove of a value and one delete per
 						// surface, each on a key of that surface's own (no
@@ -1168,7 +1177,7 @@ func requireAddOutcome(t *testing.T, ctx context.Context, tg topicTarget, surfac
 // call finds the first's Topic, and another bot has none.
 func TestTopicIdentity_AddOneIdentityOneSet(t *testing.T) {
 	t.Parallel()
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	d := testkit.StartStatusDeployment(t, testkit.MatrixOptions{})
 	tg := matrixTopicTarget(d)
 	botA := testkit.CallerLiteral(testkit.TopicUsageBotOne.Owner)
@@ -1187,7 +1196,7 @@ func TestTopicIdentity_AddOneIdentityOneSet(t *testing.T) {
 // Only the JSONL instance is configured, so admin names both.
 func TestTopicIdentity_AddOneBotTwoInstances(t *testing.T) {
 	t.Parallel()
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	d := testkit.StartStatusDeployment(t, testkit.MatrixOptions{})
 	tg := matrixTopicTarget(d)
 	admin := d.Admin()
@@ -1214,7 +1223,7 @@ func TestTopicIdentity_AddOneBotTwoInstances(t *testing.T) {
 // each usage shows only its own.
 func TestTopicIdentity_AddSameKeyTwoBots(t *testing.T) {
 	t.Parallel()
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	d := testkit.StartStatusDeployment(t, testkit.MatrixOptions{})
 	tg := matrixTopicTarget(d)
 	botA := testkit.CallerLiteral(testkit.TopicUsageBotOne.Owner)
@@ -1271,7 +1280,7 @@ func startTopicSearchRoster(t *testing.T, start func(testing.TB, testkit.MatrixO
 // the one it names and an owner with no Topics reads as empty.
 func checkTopicSearchRosterEntry(t *testing.T, tg topicTarget, e testkit.CallerRosterEntry, state testkit.TopicDeploymentState) {
 	t.Helper()
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	c := tg.caller(e)
 	all := testkit.TopicSearchCases[1]
 	req := tsLexical(all.Text)
@@ -1390,7 +1399,7 @@ func TestTopicIdentity_SearchRoster(t *testing.T) {
 // of that key it finds only its own value. Bot A's results do not change.
 func TestTopicIdentity_SearchBotsDoNotShareTopics(t *testing.T) {
 	t.Parallel()
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	d, botA := tsStart(t)
 	tg := matrixTopicTarget(d)
 	botB := testkit.CallerLiteral(testkit.TopicUsageBotTwo.Owner)
@@ -1523,7 +1532,7 @@ func (tg topicTarget) topicWriteCycle(t *testing.T, ctx context.Context, c testk
 // well-formed `owner` and then writes that owner's Topics.
 func checkTopicRemoveDeleteRosterEntry(t *testing.T, tg topicTarget, e testkit.CallerRosterEntry, state testkit.TopicDeploymentState) {
 	t.Helper()
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	c := tg.caller(e)
 	want := e.TopicExpectation(state)
 	botA, botB := testkit.TopicUsageBotOne.Owner, testkit.TopicUsageBotTwo.Owner
@@ -1651,7 +1660,7 @@ func (tg topicTarget) topicAliasCycle(t *testing.T, ctx context.Context, c testk
 // against tg in state.
 func checkTopicAliasRosterEntry(t *testing.T, tg topicTarget, e testkit.CallerRosterEntry, state testkit.TopicDeploymentState) {
 	t.Helper()
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	c := tg.caller(e)
 	want := e.TopicExpectation(state)
 	botA, botB := testkit.TopicUsageBotOne.Owner, testkit.TopicUsageBotTwo.Owner
@@ -1728,7 +1737,7 @@ var topicAliasOps = []testkit.TopicOp{testkit.TopicOpAliasAdd, testkit.TopicOpAl
 // Topic keeps its key set and its usage, and bot A's usage is unchanged.
 func TestTopicIdentity_AliasOfAnotherBotsKeyFindsNothing(t *testing.T) {
 	t.Parallel()
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	d := testkit.StartStatusDeployment(t, testkit.MatrixOptions{})
 	tg := matrixTopicTarget(d)
 	botA := testkit.CallerLiteral(testkit.TopicUsageBotOne.Owner)
@@ -1774,7 +1783,7 @@ func TestTopicIdentity_AliasOfAnotherBotsKeyFindsNothing(t *testing.T) {
 // checkTopicMergeRosterEntry keeps merge in every caller/deployment roster.
 func checkTopicMergeRosterEntry(t *testing.T, tg topicTarget, e testkit.CallerRosterEntry, state testkit.TopicDeploymentState) {
 	t.Helper()
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	c := tg.caller(e)
 	want := e.TopicExpectation(state)
 	keys := testkit.TopicAddKeys(2)
@@ -1800,7 +1809,7 @@ func checkTopicMergeRosterEntry(t *testing.T, tg topicTarget, e testkit.CallerRo
 func TestTopicIdentity_MergeCannotReachAnotherOwner(t *testing.T) {
 	t.Parallel()
 	d := kvStart(t, nil)
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	keys := testkit.TopicAddKeys(2)
 	a, b := kvBot(d), testkit.CallerLiteral(testkit.TopicUsageBotTwo.Owner)
 	for _, k := range keys {

@@ -753,6 +753,8 @@ func RunCLI(ctx context.Context, h *ServeHarness, req SurfaceRequest) (*core.Pag
 		return nil, errors.New("testkit.RunCLI: nil harness")
 	}
 	args := buildCLIArgs(h.StateDir, req)
+	ctx, cancel := context.WithTimeout(ctx, surfaceCallTimeout)
+	defer cancel()
 	cmd, err := cliCommand(ctx, h, args, req.Caller)
 	if err != nil {
 		return nil, req.Caller.redactErr(fmt.Errorf("recall query: %w", err))
@@ -760,7 +762,7 @@ func RunCLI(ctx context.Context, h *ServeHarness, req SurfaceRequest) (*core.Pag
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
+	if err := cliRunErr(ctx, cmd.Run()); err != nil {
 		return nil, req.Caller.redactErr(fmt.Errorf("recall query: %w\n--- stderr ---\n%s", err, stderr.String()))
 	}
 	var page core.Page

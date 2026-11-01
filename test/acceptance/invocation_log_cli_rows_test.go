@@ -961,7 +961,7 @@ func TestInvocationLogCLI_TopicRejectionRows(t *testing.T) {
 // invocation log empty.
 func TestInvocationLogCLI_TopicRefusalsWriteNoRow(t *testing.T) {
 	t.Parallel()
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	d := testkit.StartStatusDeployment(t, testkit.MatrixOptions{QueryLog: true})
 	for _, c := range []struct {
 		name   string
@@ -979,7 +979,7 @@ func TestInvocationLogCLI_TopicRefusalsWriteNoRow(t *testing.T) {
 					t.Errorf("%s: %q, rejected %v, err %v; want the refusal %q", surface, text, rejected, err, c.want)
 				}
 			}
-			rows, err := testkit.ReadInvocationLogStateDir(ctx, d.StateDir)
+			rows, err := testkit.ReadInvocationLogStateDir(topicStepCtx(t), d.StateDir)
 			if err != nil {
 				t.Fatalf("ReadInvocationLogStateDir: %v", err)
 			}
@@ -991,7 +991,7 @@ func TestInvocationLogCLI_TopicRefusalsWriteNoRow(t *testing.T) {
 	// Control: a parse rejection lands a row in this state directory, so the
 	// empty reads above are not a missing table.
 	runRecallCLI(t, d.StateDir, append(testkit.TopicCommand(testkit.TopicOpUsage), "--"+topicRuntimeValue(t, "f")))
-	rows, err := testkit.ReadInvocationLogStateDir(ctx, d.StateDir)
+	rows, err := testkit.ReadInvocationLogStateDir(topicStepCtx(t), d.StateDir)
 	if err != nil {
 		t.Fatalf("ReadInvocationLogStateDir: %v", err)
 	}

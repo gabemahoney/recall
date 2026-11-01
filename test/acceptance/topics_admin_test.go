@@ -93,7 +93,7 @@ func TestTopicAdmin_AddActsOnTheTargetOnly(t *testing.T) {
 	for _, surface := range topicAdminSurfaces {
 		t.Run(surface, func(t *testing.T) {
 			t.Parallel()
-			ctx := topicStepCtx(t)
+			ctx := t.Context()
 			low := testkit.TopicAddLoweredTopicCap()
 			cfg := testkit.TopicsConfigOfCaps(low.Caps)
 			keys := low.Keys
@@ -165,7 +165,7 @@ func TestTopicAdmin_AddToUnknownTarget(t *testing.T) {
 	for _, surface := range topicAdminSurfaces {
 		t.Run(surface, func(t *testing.T) {
 			t.Parallel()
-			ctx := topicStepCtx(t)
+			ctx := t.Context()
 			first, second := testkit.TopicAddValueFirst, testkit.TopicAddValueSecond
 			botA := testkit.CallerLiteral(testkit.TopicUsageBotOne.Owner)
 			d := startTopicAdminDeployment(t, surface, testkit.TopicsConfigAbsent())
@@ -253,7 +253,7 @@ func TestTopicAdmin_Reads(t *testing.T) {
 
 	t.Run("get and list act on the target only", func(t *testing.T) {
 		t.Parallel()
-		ctx := topicStepCtx(t)
+		ctx := t.Context()
 		for _, op := range []testkit.TopicOp{testkit.TopicOpGet, testkit.TopicOpList} {
 			asAdmin := e.tg.results(t, ctx, taNamed(op, e.setA.Owner, 0), e.admin)
 			own := e.tg.results(t, ctx, pgFirst(op), e.botA)
@@ -285,7 +285,7 @@ func TestTopicAdmin_Reads(t *testing.T) {
 
 	t.Run("owners lists every owner of a Topic, sorted, matching usage", func(t *testing.T) {
 		t.Parallel()
-		ctx := topicStepCtx(t)
+		ctx := t.Context()
 		results := e.tg.results(t, ctx, testkit.TopicRequest{Op: testkit.TopicOpOwners}, e.admin)
 		if err := testkit.CheckTopicEquivalence(results); err != nil {
 			t.Error(err)
@@ -319,7 +319,7 @@ func TestTopicAdmin_Reads(t *testing.T) {
 
 	t.Run("a fresh get or list names a valid owner", func(t *testing.T) {
 		t.Parallel()
-		ctx := topicStepCtx(t)
+		ctx := t.Context()
 		for _, op := range []testkit.TopicOp{testkit.TopicOpGet, testkit.TopicOpList} {
 			e.tg.refusal(t, ctx, pgFirst(op), e.admin, core.TopicTextOwnerRequired)
 			e.tg.refusal(t, ctx, taNamed(op, testkit.CallerMalformedPosterID, 0), e.admin, core.TopicTextOwnerMalformed)
@@ -328,7 +328,7 @@ func TestTopicAdmin_Reads(t *testing.T) {
 
 	t.Run("a chain continues from its cursor alone", func(t *testing.T) {
 		t.Parallel()
-		ctx := topicStepCtx(t)
+		ctx := t.Context()
 		for _, op := range []testkit.TopicOp{testkit.TopicOpGet, testkit.TopicOpList} {
 			for _, surface := range pgSurfaces {
 				viaAdmin := e.d.TopicPages(t, ctx, taNamed(op, e.setA.Owner, 0), e.admin, 0, surface)
@@ -350,7 +350,7 @@ func TestTopicAdmin_Reads(t *testing.T) {
 
 	t.Run("owners accepts no owner", func(t *testing.T) {
 		t.Parallel()
-		ctx := topicStepCtx(t)
+		ctx := t.Context()
 		for _, owner := range []string{testkit.CallerMalformedPosterID, e.setA.Owner, target, ""} {
 			e.tg.refusal(t, ctx, testkit.TopicRequest{Op: testkit.TopicOpOwners, Owner: testkit.TopicOwnerArg(owner)}, e.admin, core.TopicTextOwnerNotAccepted)
 		}
@@ -358,7 +358,7 @@ func TestTopicAdmin_Reads(t *testing.T) {
 
 	t.Run("an unknown target is a bot with no Topics", func(t *testing.T) {
 		t.Parallel()
-		ctx := topicStepCtx(t)
+		ctx := t.Context()
 		for surface, r := range e.tg.results(t, ctx, taNamed(testkit.TopicOpGet, target, 0), e.admin) {
 			if r.Rejected() || r.Get == nil || r.Get.Found || len(r.Get.Results) != 0 || r.Get.HasMore {
 				t.Errorf("%s get: rejected %v (%q), result %+v; want not found", surface, r.Rejected(), r.ErrorText, r.Get)
@@ -373,7 +373,7 @@ func TestTopicAdmin_Reads(t *testing.T) {
 
 	t.Run("no call echoes its target", func(t *testing.T) {
 		t.Parallel()
-		ctx := topicStepCtx(t)
+		ctx := t.Context()
 		for _, text := range []string{target, testkit.CallerMalformedPosterID} {
 			for _, op := range []testkit.TopicOp{testkit.TopicOpGet, testkit.TopicOpList, testkit.TopicOpOwners} {
 				taRequireNoEcho(t, text, e.tg.results(t, ctx, testkit.TopicRequest{Op: op, Owner: testkit.TopicOwnerArg(text), Key: pgFirst(op).Key}, e.admin))
@@ -399,7 +399,7 @@ func TestTopicAdmin_RemoveDeleteActOnTheTargetOnly(t *testing.T) {
 	for _, surface := range topicAdminSurfaces {
 		t.Run(surface, func(t *testing.T) {
 			t.Parallel()
-			ctx := topicStepCtx(t)
+			ctx := t.Context()
 			first, second, third := testkit.TopicAddValueFirst, testkit.TopicAddValueSecond, testkit.TopicAddValueThird
 			botA := testkit.CallerLiteral(testkit.TopicUsageBotOne.Owner)
 			botB := testkit.CallerLiteral(testkit.TopicUsageBotTwo.Owner)
@@ -459,7 +459,7 @@ func TestTopicAdmin_DeleteReclaimsAMistypedTarget(t *testing.T) {
 	for _, surface := range topicAdminSurfaces {
 		t.Run(surface, func(t *testing.T) {
 			t.Parallel()
-			ctx := topicStepCtx(t)
+			ctx := t.Context()
 			first, second := testkit.TopicAddValueFirst, testkit.TopicAddValueSecond
 			botA := testkit.CallerLiteral(testkit.TopicUsageBotOne.Owner)
 			// One character off bot A's identity: well-formed, and nobody's.
@@ -503,7 +503,7 @@ func TestTopicAdmin_DeleteReclaimsAMistypedTarget(t *testing.T) {
 
 func TestTopicAdmin_RetiredBotKeepsItsTopics(t *testing.T) {
 	t.Parallel()
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	d := startTopicAdminDeployment(t, testkit.StatusSurfaceMCP, testkit.TopicsConfigAbsent())
 	tg := matrixTopicTarget(d)
 	admin := d.Admin()
@@ -572,13 +572,13 @@ func TestTopicAdmin_RetiredBotKeepsItsTopics(t *testing.T) {
 
 func TestTopicAdmin_NoCallEchoesItsTarget(t *testing.T) {
 	t.Parallel()
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	d := testkit.StartVisibilityMatrix(t, testkit.MatrixOptions{QueryLog: true})
 	tg := matrixTopicTarget(d)
 	admin := d.Admin()
 	bot := d.Caller(testkit.RosterBotFresh)
 	targets := []string{topicFreshOwner(t), testkit.CallerMalformedPosterID}
-	invBefore := invocationRows(t, ctx, d.StateDir)
+	invBefore := invocationRows(t, topicStepCtx(t), d.StateDir)
 
 	// A well-formed target nobody has written under gets a Topic, a remove
 	// and a delete; the malformed one is refused at every operation. Writes
@@ -604,14 +604,14 @@ func TestTopicAdmin_NoCallEchoesItsTarget(t *testing.T) {
 	}
 	// Neither a refusal nor a read wrote an invocation_log row: only tier-1
 	// rejections do, and none of these is one.
-	rows, err := testkit.ReadInvocationLogStateDir(ctx, d.StateDir)
+	rows, err := testkit.ReadInvocationLogStateDir(topicStepCtx(t), d.StateDir)
 	if err != nil {
 		t.Fatalf("read invocation_log: %v", err)
 	}
 	if len(rows) != invBefore {
 		t.Errorf("invocation_log rows %d; want the %d before the calls", len(rows), invBefore)
 	}
-	log, err := testkit.ReadQueryLogStateDir(ctx, d.StateDir)
+	log, err := testkit.ReadQueryLogStateDir(topicStepCtx(t), d.StateDir)
 	if err != nil {
 		t.Fatalf("read query_log: %v", err)
 	}
@@ -705,7 +705,7 @@ func TestTopicAdmin_Search(t *testing.T) {
 
 	t.Run("acts on the target only and gives the target's own page", func(t *testing.T) {
 		t.Parallel()
-		ctx := topicStepCtx(t)
+		ctx := t.Context()
 		for label, req := range map[string]testkit.TopicRequest{"across Topics": acrossReq, "within one Topic": withinReq} {
 			asAdmin := e.tg.results(t, ctx, taSearchNaming(req, e.ownerA), e.admin)
 			own := e.tg.results(t, ctx, req, e.botA)
@@ -738,7 +738,7 @@ func TestTopicAdmin_Search(t *testing.T) {
 
 	t.Run("a fresh search names a valid owner", func(t *testing.T) {
 		t.Parallel()
-		ctx := topicStepCtx(t)
+		ctx := t.Context()
 		for _, req := range []testkit.TopicRequest{acrossReq, withinReq} {
 			e.tg.refusal(t, ctx, req, e.admin, core.TopicTextOwnerRequired)
 			e.tg.refusal(t, ctx, taSearchNaming(req, testkit.CallerMalformedPosterID), e.admin, core.TopicTextOwnerMalformed)
@@ -747,7 +747,7 @@ func TestTopicAdmin_Search(t *testing.T) {
 
 	t.Run("an unknown target is a bot with no Topics", func(t *testing.T) {
 		t.Parallel()
-		ctx := topicStepCtx(t)
+		ctx := t.Context()
 		target := topicFreshOwner(t)
 		tsRequireHits(t, "across", tsSearch(t, ctx, e.tg, taSearchNaming(acrossReq, target), e.admin), false, nil)
 		for surface, r := range e.tg.results(t, ctx, taSearchNaming(withinReq, target), e.admin) {
@@ -759,7 +759,7 @@ func TestTopicAdmin_Search(t *testing.T) {
 
 	t.Run("a chain continues from its cursor alone", func(t *testing.T) {
 		t.Parallel()
-		ctx := topicStepCtx(t)
+		ctx := t.Context()
 		for _, c := range []struct {
 			req  testkit.TopicRequest
 			want []testkit.TopicSearchHit
@@ -786,10 +786,10 @@ func TestTopicAdmin_Search(t *testing.T) {
 
 func TestTopicAdmin_SearchNoCallEchoesItsTarget(t *testing.T) {
 	t.Parallel()
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	e := taStartSearch(t, true)
 	targets := []string{topicFreshOwner(t), testkit.CallerMalformedPosterID}
-	invBefore := invocationRows(t, ctx, e.d.StateDir)
+	invBefore := invocationRows(t, topicStepCtx(t), e.d.StateDir)
 	across := testkit.TopicSearchCases[1]
 	within := testkit.TopicSearchCases[3]
 	semantic := tsInMode(across.Text, testkit.TopicModeArg(core.TopicSearchModeSemantic))
@@ -811,14 +811,14 @@ func TestTopicAdmin_SearchNoCallEchoesItsTarget(t *testing.T) {
 			}
 		}
 	}
-	rows, err := testkit.ReadInvocationLogStateDir(ctx, e.d.StateDir)
+	rows, err := testkit.ReadInvocationLogStateDir(topicStepCtx(t), e.d.StateDir)
 	if err != nil {
 		t.Fatalf("read invocation_log: %v", err)
 	}
 	if len(rows) != invBefore {
 		t.Errorf("invocation_log rows %d; want the %d before the calls", len(rows), invBefore)
 	}
-	log, err := testkit.ReadQueryLogStateDir(ctx, e.d.StateDir)
+	log, err := testkit.ReadQueryLogStateDir(topicStepCtx(t), e.d.StateDir)
 	if err != nil {
 		t.Fatalf("read query_log: %v", err)
 	}
@@ -855,7 +855,7 @@ func TestTopicAdmin_AliasesActOnTheTargetOnly(t *testing.T) {
 	for _, surface := range topicAdminSurfaces {
 		t.Run(surface, func(t *testing.T) {
 			t.Parallel()
-			ctx := topicStepCtx(t)
+			ctx := t.Context()
 			sc := testkit.TopicAliasStorageScenario()
 			kc := testkit.TopicAliasKeyCapScenario()
 			base := int64(len(sc.Key) + len(sc.Value))
@@ -937,7 +937,7 @@ func TestTopicAdmin_AliasesActOnTheTargetOnly(t *testing.T) {
 
 func TestTopicAdmin_AliasesNeedAnOwner(t *testing.T) {
 	t.Parallel()
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	d := testkit.StartVisibilityMatrix(t, testkit.MatrixOptions{})
 	tg := matrixTopicTarget(d)
 	admin := d.Admin()
@@ -967,13 +967,13 @@ func TestTopicAdmin_AliasesNeedAnOwner(t *testing.T) {
 
 func TestTopicAdmin_AliasCallsNeverEchoTheirTarget(t *testing.T) {
 	t.Parallel()
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	d := testkit.StartVisibilityMatrix(t, testkit.MatrixOptions{QueryLog: true})
 	tg := matrixTopicTarget(d)
 	admin := d.Admin()
 	bot := d.Caller(testkit.RosterBotFresh)
 	targets := []string{topicFreshOwner(t), testkit.CallerMalformedPosterID}
-	invBefore := invocationRows(t, ctx, d.StateDir)
+	invBefore := invocationRows(t, topicStepCtx(t), d.StateDir)
 	aliases := []string{testkit.TopicAliasWombat, testkit.TopicAliasPlatypus}
 
 	for _, surface := range tg.names {
@@ -1004,14 +1004,14 @@ func TestTopicAdmin_AliasCallsNeverEchoTheirTarget(t *testing.T) {
 			}
 		}
 	}
-	rows, err := testkit.ReadInvocationLogStateDir(ctx, d.StateDir)
+	rows, err := testkit.ReadInvocationLogStateDir(topicStepCtx(t), d.StateDir)
 	if err != nil {
 		t.Fatalf("read invocation_log: %v", err)
 	}
 	if len(rows) != invBefore {
 		t.Errorf("invocation_log rows %d; want the %d before the calls", len(rows), invBefore)
 	}
-	log, err := testkit.ReadQueryLogStateDir(ctx, d.StateDir)
+	log, err := testkit.ReadQueryLogStateDir(topicStepCtx(t), d.StateDir)
 	if err != nil {
 		t.Fatalf("read query_log: %v", err)
 	}
@@ -1038,7 +1038,7 @@ func TestTopicAdmin_MergeTargetsOnlyNamedOwner(t *testing.T) {
 			for _, surface := range amSurfaces {
 				for _, admin := range []bool{false, true} {
 					t.Run(fmt.Sprint(surface, "/admin-", admin), func(t *testing.T) {
-						ctx := topicStepCtx(t)
+						ctx := t.Context()
 						vis := testkit.VisibilityWithMembershipMaxAge(testkit.PosterFilterMembershipMaxAge)
 						d := testkit.StartStatusDeployment(t, testkit.MatrixOptions{NoStart: true, Visibility: &vis, QueryLog: true})
 						sc := testkit.TopicMergeBoundScenario(!bound)
@@ -1096,7 +1096,7 @@ func TestTopicAdmin_MergeTargetsOnlyNamedOwner(t *testing.T) {
 func TestTopicAdmin_SemanticHybridTargetAndChains(t *testing.T) {
 	t.Parallel()
 	d, bot := tsSemanticStart(t)
-	tg, ctx := matrixTopicTarget(d), topicStepCtx(t)
+	tg, ctx := matrixTopicTarget(d), t.Context()
 	for _, mode := range []string{core.TopicSearchModeSemantic, core.TopicSearchModeHybrid} {
 		for _, key := range []string{"", testkit.TopicSemanticKeyA} {
 			t.Run(mode+"/"+key, func(t *testing.T) {

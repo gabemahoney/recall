@@ -557,9 +557,7 @@ func TestStatus_CrossSurfaceOpenModeIgnoresTopicData(t *testing.T) {
 		{"admin secret", testkit.CallerEnv(callerVarName(t), w.AdminSecret.Reveal())},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(context.Background(), probeAnswerTimeout)
-			defer cancel()
-			outs := captureStatusOutputsUntilProbesAnswer(ctx, t, h, c.caller)
+			outs := captureStatusOutputsUntilProbesAnswer(t.Context(), t, h, c.caller)
 			assertStatusGoldens(t, testkit.StatusScenarioHealthy, outs, false)
 			assertJSONKeys(t, "CLI status --json", outs[testkit.StatusGoldenCLIJSON], "", testkit.StatusTopLevelKeysOpenMode)
 		})

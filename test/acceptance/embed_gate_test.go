@@ -331,7 +331,7 @@ func TestEmbedGate_ServedBackfill_AlternatesWithTopicWork(t *testing.T) {
 	}
 	values := testkit.TopicWorkerBounds()[1].Values
 	caller := testkit.CallerLiteral(testkit.JSONLPosterID(testkit.JSONLBotOne))
-	added, err := testkit.RunCLITopic(topicStepCtx(t), cli, topicAddReq(testkit.TopicStoreKeys[0].Written, values...), caller)
+	added, err := testkit.RunCLITopic(t.Context(), cli, topicAddReq(testkit.TopicStoreKeys[0].Written, values...), caller)
 	if err != nil || added.Rejected() {
 		t.Fatalf("queue Topic work: %v %s", err, added.ErrorText)
 	}

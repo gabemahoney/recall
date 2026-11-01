@@ -283,7 +283,8 @@ type CLIOutcome struct {
 
 // runCLIOutcome runs args and returns the outcome. A non-zero exit is an
 // outcome; the error (redacted) is for a failure to run, including a
-// child killed because ctx ended (cliRunErr).
+// child killed because ctx ended or its per-call bound (SurfaceCallTimeout)
+// passed (cliRunErr).
 func runCLIOutcome(ctx context.Context, h *ServeHarness, what string, args []string, c SurfaceCaller) (CLIOutcome, error) {
 	return runCLIOutcomeStdin(ctx, h, what, args, c, nil)
 }
@@ -291,6 +292,8 @@ func runCLIOutcome(ctx context.Context, h *ServeHarness, what string, args []str
 // runCLIOutcomeStdin is runCLIOutcome with stdin as the child's standard
 // input (the child reads end of file at once when stdin is nil).
 func runCLIOutcomeStdin(ctx context.Context, h *ServeHarness, what string, args []string, c SurfaceCaller, stdin []byte) (CLIOutcome, error) {
+	ctx, cancel := context.WithTimeout(ctx, surfaceCallTimeout)
+	defer cancel()
 	cmd, err := cliCommand(ctx, h, args, c)
 	if err != nil {
 		return CLIOutcome{}, c.redactErr(fmt.Errorf("run recall %s: %w", what, err))

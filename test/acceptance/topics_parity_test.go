@@ -147,7 +147,7 @@ func TestTopicParity_UsageFigures(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
-			ctx := topicStepCtx(t)
+			ctx := t.Context()
 			d := startTopicDeployment(t, c.file)
 			tg := matrixTopicTarget(d)
 			tg.caps = c.caps
@@ -222,7 +222,7 @@ func toolsJSON(t *testing.T, tools []*sdk.Tool) []any {
 
 func TestTopicParity_HelpAndSchema(t *testing.T) {
 	t.Parallel()
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	d := startTopicDeployment(t, nil)
 	httpSession, bridgeSession := dialBothTransports(t, d.Serve)
 
@@ -398,9 +398,12 @@ func TestTopicParity_HelpAndSchema(t *testing.T) {
 }
 
 // callBridgeRaw calls tool on a bridge session with the exact argument
-// bytes raw and returns the result as a TopicResult.
+// bytes raw, under its own topicStepTimeout, and returns the result as a
+// TopicResult.
 func callBridgeRaw(t *testing.T, ctx context.Context, session *sdk.ClientSession, op testkit.TopicOperation, raw json.RawMessage) testkit.TopicResult {
 	t.Helper()
+	ctx, cancel := context.WithTimeout(ctx, topicStepTimeout)
+	defer cancel()
 	res, err := session.CallTool(ctx, &sdk.CallToolParams{Name: op.Tool, Arguments: raw})
 	if err != nil {
 		t.Fatalf("bridge %s: %v", op.Tool, err)
@@ -416,7 +419,7 @@ func callBridgeRaw(t *testing.T, ctx context.Context, session *sdk.ClientSession
 
 func TestTopicParity_RawOwnerDecoding(t *testing.T) {
 	t.Parallel()
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	d := startTopicDeployment(t, nil)
 	op, err := testkit.TopicOperationFor(testkit.TopicOpUsage)
 	if err != nil {
@@ -460,7 +463,7 @@ func TestTopicParity_RawOwnerDecoding(t *testing.T) {
 
 func TestTopicParity_ServedWhileQueriesAreNot(t *testing.T) {
 	t.Parallel()
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	// The chunker endpoint is a closed port, so the chunker is down from
 	// serve's start.
 	d := startTopicDeployment(t, nil, config.LLMEndpointEnvVar+"=http://127.0.0.1:"+strconv.Itoa(testkit.ReserveClosedPort(t)))
@@ -573,7 +576,7 @@ func topicCLIFromArgs(t *testing.T, ctx context.Context, d *testkit.MatrixDeploy
 // TestTopicParity_AddCapRefusals, tier 2 TestTopicParity_AddDatabaseUnavailable.
 func TestTopicParity_AddOutcomesAndRefusals(t *testing.T) {
 	t.Parallel()
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	d := startUnseededTopicDeployment(t, nil)
 	tg := matrixTopicTarget(d)
 	bot := d.Caller(testkit.RosterBotFresh)
@@ -727,7 +730,7 @@ func TestTopicParity_AddCapRefusals(t *testing.T) {
 	for _, c := range testkit.TopicAddCapCases() {
 		t.Run(c.Name, func(t *testing.T) {
 			t.Parallel()
-			ctx := topicStepCtx(t)
+			ctx := t.Context()
 			cfg := testkit.TopicsConfigOfCaps(c.Caps)
 			d := startUnseededTopicDeployment(t, &cfg)
 			tg := matrixTopicTarget(d)
@@ -760,7 +763,7 @@ func TestTopicParity_AddCapRefusals(t *testing.T) {
 // for it.
 func TestTopicParity_AddDatabaseUnavailable(t *testing.T) {
 	t.Parallel()
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	d := testkit.StartStatusDeployment(t, testkit.MatrixOptions{NoStart: true})
 	dbPath := config.DBPath(d.StateDir)
 	for _, suffix := range []string{"", "-wal", "-shm", "-journal"} {
@@ -822,7 +825,7 @@ func TestTopicParity_AddDatabaseUnavailable(t *testing.T) {
 
 func TestTopicParity_ReadRows(t *testing.T) {
 	t.Parallel()
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	n := testkit.TopicReadChainSize()
 	set := testkit.TopicOwnerSeed{Owner: testkit.TopicUsageBotOne.Owner, Seeds: append(testkit.TopicReadTopicSeeds(n), testkit.TopicReadValueSeeds(testkit.TopicKeyPlaceholder, n)...)}
 	d := testkit.StartStatusDeployment(t, testkit.MatrixOptions{NoStart: true})
@@ -859,7 +862,7 @@ func TestTopicParity_ReadRows(t *testing.T) {
 	for _, row := range rows {
 		t.Run(row.name, func(t *testing.T) {
 			t.Parallel()
-			ctx := topicStepCtx(t)
+			ctx := t.Context()
 			plain := tg.results(t, ctx, row.req, row.caller)
 			withIntent := row.req
 			withIntent.Intent = testkit.TopicIntentArg(topicRuntimeValue(t, ""))
@@ -892,7 +895,7 @@ func TestTopicParity_ReadRows(t *testing.T) {
 // refuse alike. The caller-identity and admin refusals come before the text's.
 func TestTopicParity_SearchRows(t *testing.T) {
 	t.Parallel()
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	d := testkit.StartStatusDeployment(t, testkit.MatrixOptions{NoStart: true})
 	longKey := testkit.TopicAddKeys(1)[0]
 	seeds := append(testkit.TopicSearchSeeds(), testkit.TopicSearchOverBudgetSeeds(longKey)...)
@@ -935,7 +938,7 @@ func TestTopicParity_SearchRows(t *testing.T) {
 	for _, row := range rows {
 		t.Run(strings.ReplaceAll(row.name, " ", "_"), func(t *testing.T) {
 			t.Parallel()
-			ctx := topicStepCtx(t)
+			ctx := t.Context()
 			plain := tg.results(t, ctx, row.req, row.caller)
 			for surface, r := range plain {
 				if r.Rejected() || r.Search == nil {
@@ -982,7 +985,7 @@ func TestTopicParity_SearchRows(t *testing.T) {
 	for _, row := range refusals {
 		t.Run("refused: "+strings.ReplaceAll(row.name, " ", "_"), func(t *testing.T) {
 			t.Parallel()
-			tg.refusal(t, topicStepCtx(t), row.req, row.caller, row.want)
+			tg.refusal(t, t.Context(), row.req, row.caller, row.want)
 		})
 	}
 }
@@ -995,7 +998,7 @@ func TestTopicParity_SearchRows(t *testing.T) {
 // down is covered in process by cmd/recall/serve_topic_closure_test.go.
 func TestTopicParity_SearchDatabaseUnavailable(t *testing.T) {
 	t.Parallel()
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	d := testkit.StartStatusDeployment(t, testkit.MatrixOptions{NoStart: true})
 	dbPath := config.DBPath(d.StateDir)
 	for _, suffix := range []string{"", "-wal", "-shm", "-journal"} {
@@ -1043,7 +1046,7 @@ func TestTopicParity_SearchDatabaseUnavailable(t *testing.T) {
 // unavailable`, and lexical search answers all the while.
 func TestTopicParity_SearchEmbedderDown(t *testing.T) {
 	t.Parallel()
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	tei := testkit.StartFakeTEIServer(t)
 	tei.SetHealthy(false)
 	d, bot := tsStart(t, config.EmbedderEnvVar+"=", config.TEIEndpointEnvVar+"="+tei.URL)
@@ -1094,7 +1097,7 @@ func plainLabelled(results map[string]testkit.TopicResult) map[string]testkit.To
 // cmd/recall/serve_topic_closure_test.go.
 func TestTopicParity_ReadDatabaseUnavailable(t *testing.T) {
 	t.Parallel()
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	d := testkit.StartStatusDeployment(t, testkit.MatrixOptions{NoStart: true})
 	dbPath := config.DBPath(d.StateDir)
 	for _, suffix := range []string{"", "-wal", "-shm", "-journal"} {
@@ -1143,7 +1146,7 @@ func topicCanonText(t *testing.T, r testkit.TopicResult) string {
 // nothing and an `intent` changes nothing, on a refusal and on a write.
 func TestTopicParity_RemoveDeleteRefusals(t *testing.T) {
 	t.Parallel()
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	d := startUnseededTopicDeployment(t, nil)
 	tg := matrixTopicTarget(d)
 	bot, admin := d.Caller(testkit.RosterBotFresh), d.Admin()
@@ -1246,7 +1249,7 @@ func TestTopicParity_RemoveDeleteRefusals(t *testing.T) {
 // with the same text, valid escapes reaching a Topic the owner does not have.
 func TestTopicParity_RemoveDeleteRawText(t *testing.T) {
 	t.Parallel()
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	d := startUnseededTopicDeployment(t, nil)
 	bot := d.Caller(testkit.RosterBotFresh)
 	bridge := spawnBridgeDeclaring(t, d.StateDir, d.Serve.MCPPort, declareNamedVar(testkit.RosterBotFresh.Poster))
@@ -1388,7 +1391,7 @@ func TestTopicParity_AliasOutcomesAndRefusals(t *testing.T) {
 	missingOf := func(w world) string { return w.missing }
 
 	t.Run("outcomes", func(t *testing.T) {
-		ctx := topicStepCtx(t)
+		ctx := t.Context()
 		requireStoredValues(t, tg.eachOn(t, ctx, bot, func(s string) testkit.TopicRequest { return topicAddReq(worlds[s].key, first) }), []string{first})
 		requireAliasResults(t, each(t, ctx, add, func(w world) []string { return []string{w.a} }, keyOf), added)
 		requireAliasResults(t, each(t, ctx, add, func(w world) []string { return []string{w.a} }, keyOf), already)
@@ -1460,14 +1463,14 @@ func TestTopicParity_AliasOutcomesAndRefusals(t *testing.T) {
 	)
 
 	t.Run("refusals", func(t *testing.T) {
-		ctx := topicStepCtx(t)
+		ctx := t.Context()
 		requireStoredValues(t, map[string]testkit.TopicResult{"mcp": tg.on(t, ctx, testkit.StatusSurfaceMCP, topicAddReq(key, first), bot)}, []string{first})
 		requireStoredValues(t, map[string]testkit.TopicResult{"cli": tg.on(t, ctx, testkit.StatusSurfaceCLI, topicAddReq(taken, first), bot)}, []string{first})
 		amWant(t, "the held alias", tg.on(t, ctx, testkit.StatusSurfaceCLI, testkit.TopicAliasReq(add, key, held), bot), added)
 		before := tg.snapshot(t, ctx, owner)
 		for _, row := range rows {
 			t.Run(row.name, func(t *testing.T) {
-				ctx := topicStepCtx(t)
+				ctx := t.Context()
 				for surface, r := range tg.results(t, ctx, row.req, row.caller) {
 					text, rejected, _, err := testkit.TopicCanonical(r)
 					if err != nil || !rejected || text != row.want {
@@ -1496,7 +1499,7 @@ func TestTopicParity_AliasOutcomesAndRefusals(t *testing.T) {
 	})
 
 	t.Run("intent changes nothing", func(t *testing.T) {
-		ctx := topicStepCtx(t)
+		ctx := t.Context()
 		intent := testkit.TopicIntentArg(topicRuntimeValue(t, ""))
 		for _, name := range tg.names {
 			plainKey, intentKey := topicAddKey(t), topicAddKey(t)
@@ -1549,7 +1552,7 @@ func TestTopicParity_AliasTierPairs(t *testing.T) {
 	d := kvStart(t, nil)
 	add := testkit.TopicOpAliasAdd
 	value := string(testkit.TopicAddValueOfSize(0, sc.ValueSize))
-	setup := topicStepCtx(t)
+	setup := t.Context()
 
 	// The bound scenario's Topic at the bound with its largest value, and another
 	// Topic keyed with the fixture alias holding the long key.
@@ -1567,20 +1570,20 @@ func TestTopicParity_AliasTierPairs(t *testing.T) {
 	}
 
 	t.Run("the refused alias of the bound scenario", func(t *testing.T) {
-		ctx := topicStepCtx(t)
+		ctx := t.Context()
 		capRefused(t, ctx, d, "the alias one byte over the bound", testkit.TopicAliasReq(add, sc.Key, sc.OverAlias), core.TopicAliasesBoundError(sc.OverSize))
 		unchanged(t, ctx, "after the refusal")
 	})
 	for _, p := range testkit.TopicAliasPairs() {
 		t.Run(p.Name, func(t *testing.T) {
-			ctx := topicStepCtx(t)
+			ctx := t.Context()
 			capRestart(t, d, p.Caps)
 			capRefused(t, ctx, d, p.Name, testkit.TopicAliasReq(add, sc.Key, p.Aliases...), p.Want)
 			unchanged(t, ctx, p.Name)
 		})
 	}
 	t.Run("the alias that fits the bound exactly", func(t *testing.T) {
-		ctx := topicStepCtx(t)
+		ctx := t.Context()
 		capRestart(t, d, sc.Caps)
 		amWant(t, "the fitting alias", amAliasOn(t, ctx, d, testkit.StatusSurfaceCLI, add, sc.Key, sc.FitAlias), core.TopicOutcomeSet)
 		testkit.CheckTopicConsistency(t, d.StateDir)
@@ -1592,7 +1595,7 @@ func TestTopicParity_AliasRefusalsOnTheStagedRoute(t *testing.T) {
 	key := testkit.TopicKeyPlaceholder
 	add := testkit.TopicOpAliasAdd
 	d := kvStart(t, nil)
-	setup := topicStepCtx(t)
+	setup := t.Context()
 	capCreate(t, setup, d, testkit.StatusSurfaceMCP, key, testkit.TopicAliasValue)
 	capCreate(t, setup, d, testkit.StatusSurfaceCLI, testkit.TopicAliasWombat, testkit.TopicAliasValue)
 	used := int64(len(key) + len(testkit.TopicAliasValue) + len(testkit.TopicAliasWombat) + len(testkit.TopicAliasValue))
@@ -1607,7 +1610,7 @@ func TestTopicParity_AliasRefusalsOnTheStagedRoute(t *testing.T) {
 	}
 	for i := range tables[0] {
 		t.Run(tables[0][i].Name, func(t *testing.T) {
-			ctx := topicStepCtx(t)
+			ctx := t.Context()
 			capRestart(t, d, tables[0][i].Caps)
 			for j, n := range counts {
 				r := tables[j][i]
@@ -1619,7 +1622,7 @@ func TestTopicParity_AliasRefusalsOnTheStagedRoute(t *testing.T) {
 		})
 	}
 	t.Run("nothing is held afterwards", func(t *testing.T) {
-		ctx := topicStepCtx(t)
+		ctx := t.Context()
 		capRestart(t, d, testkit.TopicsConfigDefaults())
 		amWant(t, "an alias add once the refusals are over", amAliasOn(t, ctx, d, testkit.StatusSurfaceMCP, add, key, testkit.TopicAliasCapybara), core.TopicOutcomeSet)
 		testkit.CheckTopicConsistency(t, d.StateDir)
@@ -1688,13 +1691,13 @@ func TestTopicParity_MergeValidationRawTextAndIntent(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			tg.refusal(t, topicStepCtx(t), tc.req, tc.c, tc.want.Text())
+			tg.refusal(t, t.Context(), tc.req, tc.c, tc.want.Text())
 		})
 	}
 	for _, tc := range testkit.TopicMergeRawCases() {
 		t.Run(tc.Name, func(t *testing.T) {
 			t.Parallel()
-			ctx := topicStepCtx(t)
+			ctx := t.Context()
 			cli, err := testkit.RunCLITopic(ctx, d.CLI, tc.Request, bot)
 			if err != nil {
 				t.Fatal(err)
@@ -1712,13 +1715,13 @@ func TestTopicParity_MergeValidationRawTextAndIntent(t *testing.T) {
 	t.Run("literal replacement character is a valid key", func(t *testing.T) {
 		t.Parallel()
 		req := testkit.TopicMergeReq(testkit.TopicLiteralReplacementKey, testkit.TopicStoreKeys[1].Written)
-		for surface, result := range d.Topic(t, topicStepCtx(t), req, bot) {
+		for surface, result := range d.Topic(t, t.Context(), req, bot) {
 			requireCanonical(t, surface, result, core.TopicMergeResult{Outcome: core.TopicOutcomeNotFound, Missing: core.TopicMissingBoth})
 		}
 	})
-	baseline := d.Topic(t, topicStepCtx(t), good, bot)
+	baseline := d.Topic(t, t.Context(), good, bot)
 	good.Intent = testkit.TopicIntentArg(topicRuntimeValue(t, ""))
-	withIntent := d.Topic(t, topicStepCtx(t), good, bot)
+	withIntent := d.Topic(t, t.Context(), good, bot)
 	for _, surface := range amSurfaces {
 		a, _, _, _ := testkit.TopicCanonical(baseline[surface])
 		b, _, _, _ := testkit.TopicCanonical(withIntent[surface])
@@ -1736,7 +1739,7 @@ func TestTopicParity_MergeWhileMessageQueriesUnavailable(t *testing.T) {
 		if upgrading {
 			d.SeedUpgrade(t, 1, 2)
 		}
-		results := d.Topic(t, topicStepCtx(t), req, kvBot(d))
+		results := d.Topic(t, t.Context(), req, kvBot(d))
 		if err := testkit.CheckTopicEquivalence(results); err != nil {
 			t.Error(err)
 		}
@@ -1751,10 +1754,10 @@ func TestTopicParity_MergeDatabaseUnavailable(t *testing.T) {
 	d := kvStart(t, nil)
 	keys := testkit.TopicAddKeys(2)
 	for _, k := range keys {
-		kvAddOn(t, topicStepCtx(t), d, testkit.StatusSurfaceCLI, topicAddReq(k, testkit.TopicAddValueFirst))
+		kvAddOn(t, t.Context(), d, testkit.StatusSurfaceCLI, topicAddReq(k, testkit.TopicAddValueFirst))
 	}
 	testkit.HoldStoreWriteLock(t, d.StateDir)
-	results := d.Topic(t, bulkCtx(t), testkit.TopicMergeReq(keys[0], keys[1]), kvBot(d))
+	results := d.Topic(t, t.Context(), testkit.TopicMergeReq(keys[0], keys[1]), kvBot(d))
 	if err := testkit.CheckTopicEquivalence(results); err != nil {
 		t.Error(err)
 	}
@@ -1766,7 +1769,7 @@ func TestTopicParity_MergeDatabaseUnavailable(t *testing.T) {
 func TestTopicParity_SemanticHybridIntentAndValidation(t *testing.T) {
 	t.Parallel()
 	d, bot := tsSemanticStart(t)
-	tg, ctx := matrixTopicTarget(d), topicStepCtx(t)
+	tg, ctx := matrixTopicTarget(d), t.Context()
 	for _, mode := range []string{core.TopicSearchModeSemantic, core.TopicSearchModeHybrid} {
 		req := tsInMode(testkit.TopicSemanticQuery, testkit.TopicModeArg(mode))
 		plain := tsSearch(t, ctx, tg, req, bot)
@@ -1800,7 +1803,7 @@ func TestTopicParity_SemanticHybridIntentAndValidation(t *testing.T) {
 // usage, including missing-target and duplicate/no-op requests.
 func TestTopicParity_SuppliedItemLimits(t *testing.T) {
 	t.Parallel()
-	ctx := bulkCtx(t)
+	ctx := t.Context()
 	d := startUnseededTopicDeployment(t, nil)
 	bot := kvBot(d)
 	bridge := spawnBridgeDeclaring(t, d.StateDir, d.Serve.MCPPort, declareLiteral(testkit.RosterBotFresh.Poster))

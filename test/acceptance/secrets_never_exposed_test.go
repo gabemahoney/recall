@@ -402,10 +402,13 @@ func (s *neverExposedSweep) columns(t *testing.T, where string, row any) {
 }
 
 // logTables sweeps every column of every query_log, query_results and
-// invocation_log row in stateDir and returns the row counts.
+// invocation_log row in stateDir and returns the row counts. Each database
+// read has its own bound.
 func (s *neverExposedSweep) logTables(t *testing.T, ctx context.Context, stateDir string) (queries, refused, results, invocations int) {
 	t.Helper()
-	rows, err := testkit.ReadQueryLogStateDir(ctx, stateDir)
+	readCtx, cancel := context.WithTimeout(ctx, topicStepTimeout)
+	rows, err := testkit.ReadQueryLogStateDir(readCtx, stateDir)
+	cancel()
 	if err != nil {
 		t.Fatalf("read query_log: %v", err)
 	}
@@ -414,7 +417,9 @@ func (s *neverExposedSweep) logTables(t *testing.T, ctx context.Context, stateDi
 		if row.Refused {
 			refused++
 		}
-		res, err := testkit.ReadQueryResultsStateDir(ctx, stateDir, row.ID)
+		readCtx, cancel := context.WithTimeout(ctx, topicStepTimeout)
+		res, err := testkit.ReadQueryResultsStateDir(readCtx, stateDir, row.ID)
+		cancel()
 		if err != nil {
 			t.Fatalf("read query_results of query_log row %d: %v", row.ID, err)
 		}
@@ -423,7 +428,9 @@ func (s *neverExposedSweep) logTables(t *testing.T, ctx context.Context, stateDi
 		}
 		results += len(res)
 	}
-	inv, err := testkit.ReadInvocationLogStateDir(ctx, stateDir)
+	readCtx, cancel = context.WithTimeout(ctx, topicStepTimeout)
+	inv, err := testkit.ReadInvocationLogStateDir(readCtx, stateDir)
+	cancel()
 	if err != nil {
 		t.Fatalf("read invocation_log: %v", err)
 	}
@@ -1077,13 +1084,13 @@ func driveTopic(t *testing.T, sw *neverExposedSweep, v neverExposedValues, d *te
 		callers = append(callers, topicCaller{c.name, c.caller, usage, false}, topicCaller{c.name + " naming the owner", c.caller, named, false})
 	}
 	sw.values = append(sw.values, owner)
-	invBefore := invocationRows(t, membershipStepCtx(t), d.StateDir)
+	invBefore := invocationRows(t, topicStepCtx(t), d.StateDir)
 
 	t.Run("topic usage declarations", func(t *testing.T) {
 		for _, c := range callers {
 			t.Run(c.name, func(t *testing.T) {
 				t.Parallel()
-				ctx := membershipStepCtx(t)
+				ctx := t.Context()
 				for surface, run := range map[string]func(context.Context, *testkit.ServeHarness, testkit.TopicRequest, testkit.SurfaceCaller) (testkit.TopicResult, error){
 					testkit.StatusSurfaceCLI: testkit.RunCLITopic,
 					testkit.StatusSurfaceMCP: testkit.RunMCPTopic,
@@ -1104,7 +1111,7 @@ func driveTopic(t *testing.T, sw *neverExposedSweep, v neverExposedValues, d *te
 		}
 	})
 
-	ctx := membershipStepCtx(t)
+	ctx := t.Context()
 	flagName, propName := topicRuntimeValue(t, "f"), topicRuntimeValue(t, "p")
 	cli := runRecallCLI(t, d.StateDir, append(testkit.TopicCommand(testkit.TopicOpUsage), testkit.TopicFlag(testkit.TopicParamOwner), owner.Reveal(), "--"+flagName))
 	sw.text(t, "topic rejection CLI stdout", cli.stdout)
@@ -1123,7 +1130,7 @@ func driveTopic(t *testing.T, sw *neverExposedSweep, v neverExposedValues, d *te
 	if cli.exitCode == 0 || !res.Rejected() {
 		t.Errorf("the Topic rejections were accepted: CLI exit %d, MCP rejected %v", cli.exitCode, res.Rejected())
 	}
-	if got := invocationRows(t, ctx, d.StateDir) - invBefore; got != 2 {
+	if got := invocationRows(t, topicStepCtx(t), d.StateDir) - invBefore; got != 2 {
 		t.Errorf("the Topic rejections wrote %d invocation_log rows; want 2 (one per surface, the refusals none)", got)
 	}
 }
@@ -1199,9 +1206,9 @@ func driveTopicAdd(t *testing.T, sw *neverExposedSweep, v neverExposedValues, d 
 			addCaller{c.name, c.caller, plain(first.Reveal()), false, ""},
 			addCaller{c.name + " naming the owner", c.caller, named(owner, first.Reveal()), false, ""})
 	}
-	invBefore := invocationRows(t, membershipStepCtx(t), d.StateDir)
+	invBefore := invocationRows(t, topicStepCtx(t), d.StateDir)
 
-	ctx := membershipStepCtx(t)
+	ctx := t.Context()
 	for _, c := range callers {
 		for surface, run := range map[string]func(context.Context, *testkit.ServeHarness, testkit.TopicRequest, testkit.SurfaceCaller) (testkit.TopicResult, error){
 			testkit.StatusSurfaceCLI: testkit.RunCLITopic,
@@ -1262,7 +1269,7 @@ func driveTopicAdd(t *testing.T, sw *neverExposedSweep, v neverExposedValues, d 
 	if cli.exitCode == 0 || !res.Rejected() {
 		t.Errorf("the Topic add rejections were accepted: CLI exit %d, MCP rejected %v", cli.exitCode, res.Rejected())
 	}
-	if got := invocationRows(t, ctx, d.StateDir) - invBefore; got != 2 {
+	if got := invocationRows(t, topicStepCtx(t), d.StateDir) - invBefore; got != 2 {
 		t.Errorf("the Topic add rejections wrote %d invocation_log rows; want 2 (one per surface, the refusals none)", got)
 	}
 	return asw
@@ -1292,8 +1299,8 @@ func driveTopicRemoveDelete(t *testing.T, sw *neverExposedSweep, v neverExposedV
 	owner := testkit.NewWeakSecret(t, testkit.WeakSecretPosterID)
 	rsw := &neverExposedSweep{values: append(slices.Clone(sw.values), first, second, malformed, owner)}
 	bot, admin := d.Caller(testkit.RosterBotFresh), d.Admin()
-	ctx := membershipStepCtx(t)
-	invBefore := invocationRows(t, ctx, d.StateDir)
+	ctx := t.Context()
+	invBefore := invocationRows(t, topicStepCtx(t), d.StateDir)
 
 	runners := map[string]func(context.Context, *testkit.ServeHarness, testkit.TopicRequest, testkit.SurfaceCaller) (testkit.TopicResult, error){
 		testkit.StatusSurfaceCLI: testkit.RunCLITopic,
@@ -1434,7 +1441,7 @@ func driveTopicRemoveDelete(t *testing.T, sw *neverExposedSweep, v neverExposedV
 			t.Errorf("the Topic %s rejections were accepted: CLI exit %d, MCP rejected %v", op, cli.exitCode, res.Rejected())
 		}
 	}
-	if got := invocationRows(t, ctx, d.StateDir) - invBefore; got != 4 {
+	if got := invocationRows(t, topicStepCtx(t), d.StateDir) - invBefore; got != 4 {
 		t.Errorf("the Topic remove and delete rejections wrote %d invocation_log rows; want 4 (one per surface and operation, the refusals none)", got)
 	}
 	return rsw
@@ -1475,8 +1482,8 @@ func driveTopicAlias(t *testing.T, sw *neverExposedSweep, v neverExposedValues, 
 		return out
 	}
 	bot, admin := d.Caller(testkit.RosterBotFresh), d.Admin()
-	ctx := membershipStepCtx(t)
-	invBefore := invocationRows(t, ctx, d.StateDir)
+	ctx := t.Context()
+	invBefore := invocationRows(t, topicStepCtx(t), d.StateDir)
 
 	runners := map[string]func(context.Context, *testkit.ServeHarness, testkit.TopicRequest, testkit.SurfaceCaller) (testkit.TopicResult, error){
 		testkit.StatusSurfaceCLI: testkit.RunCLITopic,
@@ -1664,7 +1671,7 @@ func driveTopicAlias(t *testing.T, sw *neverExposedSweep, v neverExposedValues, 
 			t.Errorf("the Topic %s rejections were accepted: CLI exit %d, MCP rejected %v", op, cli.exitCode, res.Rejected())
 		}
 	}
-	if got := invocationRows(t, ctx, d.StateDir) - invBefore; got != 4 {
+	if got := invocationRows(t, topicStepCtx(t), d.StateDir) - invBefore; got != 4 {
 		t.Errorf("the Topic alias rejections wrote %d invocation_log rows; want 4 (one per surface and operation, the refusals none)", got)
 	}
 	return rsw
@@ -1697,8 +1704,8 @@ func driveTopicSearch(t *testing.T, sw *neverExposedSweep, v neverExposedValues,
 	owner := testkit.NewWeakSecret(t, testkit.WeakSecretPosterID)
 	ssw := &neverExposedSweep{values: append(slices.Clone(sw.values), query, malformed, owner), topicLogAllowedText: []testkit.TestSecret{query}}
 	bot, admin := d.Caller(testkit.RosterBotFresh), d.Admin()
-	ctx := membershipStepCtx(t)
-	invBefore := invocationRows(t, ctx, d.StateDir)
+	ctx := t.Context()
+	invBefore := invocationRows(t, topicStepCtx(t), d.StateDir)
 	lexical := testkit.TopicModeArg(core.TopicSearchModeLexical)
 	named := testkit.TopicOwnerArg(owner.Reveal())
 
@@ -1874,7 +1881,7 @@ func driveTopicSearch(t *testing.T, sw *neverExposedSweep, v neverExposedValues,
 	if cli.exitCode == 0 || !res.Rejected() {
 		t.Errorf("the Topic search rejections were accepted: CLI exit %d, MCP rejected %v", cli.exitCode, res.Rejected())
 	}
-	if got := invocationRows(t, ctx, d.StateDir) - invBefore; got != 2 {
+	if got := invocationRows(t, topicStepCtx(t), d.StateDir) - invBefore; got != 2 {
 		t.Errorf("the Topic search rejections wrote %d invocation_log rows; want 2 (one per surface, the refusals none)", got)
 	}
 	return ssw
@@ -1968,7 +1975,7 @@ func (s *neverExposedSweep) topicCursor(t *testing.T, where string, op testkit.T
 // tables for the run-time values.
 func driveTopicRead(t *testing.T, sw, osw *neverExposedSweep, v neverExposedValues, d *testkit.MatrixDeployment) {
 	t.Helper()
-	ctx := membershipStepCtx(t)
+	ctx := t.Context()
 	bot, admin := d.Caller(testkit.RosterBotFresh), d.Admin()
 	botOwner := testkit.RosterBotFresh.Poster
 	key := testkit.TopicKeyPlaceholder
@@ -2021,7 +2028,7 @@ func driveTopicRead(t *testing.T, sw, osw *neverExposedSweep, v neverExposedValu
 			for _, op := range []testkit.TopicOp{testkit.TopicOpGet, testkit.TopicOpList, testkit.TopicOpOwners, testkit.TopicOpSearch} {
 				t.Run(c.name+" "+string(op), func(t *testing.T) {
 					t.Parallel()
-					ctx := membershipStepCtx(t)
+					ctx := t.Context()
 					accepted := topicReadAccepted(op, c.kind)
 					for surface, run := range map[string]func(context.Context, *testkit.ServeHarness, testkit.TopicRequest, testkit.SurfaceCaller) (testkit.TopicResult, error){
 						testkit.StatusSurfaceCLI: testkit.RunCLITopic,
@@ -2062,7 +2069,6 @@ func driveTopicRead(t *testing.T, sw, osw *neverExposedSweep, v neverExposedValu
 	// `topic get`, each carrying the other owner as its --owner value.
 	// Each writes an invocation_log row; the refusals above write none.
 	osw.values = append(osw.values, other)
-	ctx = membershipStepCtx(t)
 	// Admin follows a cursor chain on the run-time owner, on each surface,
 	// so a continuation that recorded the owner would reach the caller's
 	// sweep of the log tables. Page size one: two pages per chain.
@@ -2078,7 +2084,7 @@ func driveTopicRead(t *testing.T, sw, osw *neverExposedSweep, v neverExposedValu
 			}
 		}
 	}
-	invBefore := invocationRows(t, ctx, d.StateDir)
+	invBefore := invocationRows(t, topicStepCtx(t), d.StateDir)
 	flagName, propName := topicRuntimeValue(t, "f"), topicRuntimeValue(t, "p")
 	cli := runRecallCLI(t, d.StateDir, append(testkit.TopicCommand(testkit.TopicOpGet), key, testkit.TopicFlag(testkit.TopicParamOwner), other.Reveal(), "--"+flagName))
 	osw.text(t, "topic read rejection CLI stdout", cli.stdout)
@@ -2101,7 +2107,7 @@ func driveTopicRead(t *testing.T, sw, osw *neverExposedSweep, v neverExposedValu
 	if cli.exitCode == 0 || !res.Rejected() {
 		t.Errorf("the Topic read rejections were accepted: CLI exit %d, MCP rejected %v", cli.exitCode, res.Rejected())
 	}
-	if got := invocationRows(t, ctx, d.StateDir) - invBefore; got != 2 {
+	if got := invocationRows(t, topicStepCtx(t), d.StateDir) - invBefore; got != 2 {
 		t.Errorf("the Topic read rejections wrote %d invocation_log rows; want 2 (one per surface)", got)
 	}
 }
@@ -2593,22 +2599,22 @@ func TestSecretsNeverExposed_ServeAndSurfaces(t *testing.T) {
 		msw.process(t, "membership reads serve", d.Serve.Cmd.Process.Pid, true)
 		msw.text(t, "membership reads serve output", d.Serve.Output.String())
 		msw.tree(t, "membership reads state directory", d.StateDir)
-		q, _, _, inv := msw.logTables(t, membershipStepCtx(t), d.StateDir)
+		q, _, _, inv := msw.logTables(t, t.Context(), d.StateDir)
 		// The Topic add's values and owners are stored, so the state
 		// directory's files hold them: the printed and logged locations
 		// only.
 		asw.process(t, "membership reads serve (Topic add values)", d.Serve.Cmd.Process.Pid, true)
 		asw.text(t, "membership reads serve output (Topic add values)", d.Serve.Output.String())
-		asw.logTables(t, membershipStepCtx(t), d.StateDir)
+		asw.logTables(t, t.Context(), d.StateDir)
 		rsw.process(t, "membership reads serve (Topic remove and delete values)", d.Serve.Cmd.Process.Pid, true)
 		rsw.text(t, "membership reads serve output (Topic remove and delete values)", d.Serve.Output.String())
-		rsw.logTables(t, membershipStepCtx(t), d.StateDir)
+		rsw.logTables(t, t.Context(), d.StateDir)
 		lsw.process(t, "membership reads serve (Topic alias texts)", d.Serve.Cmd.Process.Pid, true)
 		lsw.text(t, "membership reads serve output (Topic alias texts)", d.Serve.Output.String())
-		lsw.logTables(t, membershipStepCtx(t), d.StateDir)
+		lsw.logTables(t, t.Context(), d.StateDir)
 		ssw.process(t, "membership reads serve (Topic search texts)", d.Serve.Cmd.Process.Pid, true)
 		ssw.text(t, "membership reads serve output (Topic search texts)", d.Serve.Output.String())
-		ssw.logTables(t, membershipStepCtx(t), d.StateDir)
+		ssw.logTables(t, t.Context(), d.StateDir)
 		if inv == 0 {
 			t.Errorf("membership reads: %d invocation_log rows; want non-zero so the table sweep is not vacuous", inv)
 		}
@@ -2740,7 +2746,7 @@ func driveTopicMerge(t *testing.T, sw *neverExposedSweep, d *testkit.MatrixDeplo
 	t.Helper()
 	key := testkit.NewWrongSecret(t, d.Secrets.AdminSecret)
 	msw := &neverExposedSweep{values: append(slices.Clone(sw.values), key), topicLogAllowedParams: []testkit.TestSecret{key}}
-	ctx := membershipStepCtx(t)
+	ctx := t.Context()
 	bot := kvBot(d)
 	for _, surface := range amSurfaces {
 		source := topicAddKey(t)
@@ -2831,7 +2837,7 @@ func TestSecretsNeverExposed_TopicEmbeddingFailures(t *testing.T) {
 		}
 		for _, mode := range []string{core.TopicSearchModeSemantic, core.TopicSearchModeHybrid} {
 			req := tsInMode(query.Reveal(), testkit.TopicModeArg(mode))
-			for surface, r := range matrixTopicTarget(d).results(t, topicStepCtx(t), req, kvBot(d)) {
+			for surface, r := range matrixTopicTarget(d).results(t, t.Context(), req, kvBot(d)) {
 				sw.bytes(t, surface+" embedding refusal", r.Output)
 				sw.text(t, surface+" embedding error", r.ErrorText)
 				text, refused, _, err := testkit.TopicCanonical(r)
@@ -2839,7 +2845,7 @@ func TestSecretsNeverExposed_TopicEmbeddingFailures(t *testing.T) {
 					t.Fatal("embedding failure did not return fixed refusal")
 				}
 			}
-			table, err := testkit.RunCLITopicTable(topicStepCtx(t), d.CLI, req, kvBot(d))
+			table, err := testkit.RunCLITopicTable(t.Context(), d.CLI, req, kvBot(d))
 			if err != nil {
 				sw.runnerErr(t, "embedding refusal table", err)
 			}
@@ -2851,7 +2857,7 @@ func TestSecretsNeverExposed_TopicEmbeddingFailures(t *testing.T) {
 		}
 	}
 	sw.text(t, "embedding diagnostics", d.Serve.Output.String())
-	sw.logTables(t, topicStepCtx(t), d.StateDir)
+	sw.logTables(t, t.Context(), d.StateDir)
 	if n := invocationRows(t, topicStepCtx(t), d.StateDir); n != 0 {
 		t.Fatalf("later-tier failures wrote %d invocation rows", n)
 	}

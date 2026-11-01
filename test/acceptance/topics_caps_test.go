@@ -118,7 +118,7 @@ func capSurface(i int) string {
 
 func TestTopicCaps_DefaultTopicCapRefusesTheNextTopic(t *testing.T) {
 	t.Parallel()
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	d := kvStart(t, nil)
 	caps := testkit.TopicsConfigDefaults()
 	keys := testkit.TopicAddDefaultCapKeys()
@@ -172,7 +172,7 @@ func TestTopicCaps_DefaultTopicCapRefusesTheNextTopic(t *testing.T) {
 
 func TestTopicCaps_LoweredTopicCapDeletesNothing(t *testing.T) {
 	t.Parallel()
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	lowered := testkit.TopicAddLoweredTopicCap()
 	d := kvStart(t, &lowered.Caps)
 	keys, value := lowered.Keys, testkit.TopicAddValueFirst
@@ -230,7 +230,7 @@ func capFixedOf(lowered testkit.TopicAddLowered) capFixed {
 // requires the same calls to work.
 func capHoldsAndRaises(t *testing.T, f capFixed, caps, raised testkit.TopicsCaps, refusal *core.TopicError) {
 	t.Helper()
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	d := kvStart(t, &caps)
 	kvWantAdd(t, "fill to the cap", kvAddOn(t, ctx, d, testkit.StatusSurfaceMCP, topicAddReq(f.key, f.values...)), testkit.TopicOutcomes(core.TopicOutcomeStored, len(f.values)))
 	capWantUsage(t, ctx, d, caps, 1, int64(len(f.values)), f.storedByte)
@@ -272,7 +272,7 @@ func TestTopicCaps_StorageCapAtTheCap(t *testing.T) {
 
 func TestTopicCaps_LoweredSizeCaps(t *testing.T) {
 	t.Parallel()
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	s := testkit.TopicSizeScenarioOf()
 	d := kvStart(t, nil)
 	kvWantAdd(t, "create under the default caps", kvAddOn(t, ctx, d, testkit.StatusSurfaceMCP, topicAddReq(s.Key, s.FirstValue)), testkit.TopicOutcomes(core.TopicOutcomeStored, 1))
@@ -295,7 +295,7 @@ func TestTopicCaps_LoweredSizeCaps(t *testing.T) {
 
 func TestTopicCaps_ConfigIsReadFromTheFileOnly(t *testing.T) {
 	t.Parallel()
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	lowered := testkit.TopicAddLoweredTopicCap()
 	keys := testkit.TopicAddKeys(int(lowered.Limit) + 2)
 	value := testkit.TopicAddValueFirst
@@ -346,7 +346,7 @@ func capInputReq(key string, mode testkit.TopicInputMode, items [][]byte) testki
 
 func TestTopicCaps_PerCallLimitRefusesWithTheTrueTotal(t *testing.T) {
 	t.Parallel()
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	d := kvStart(t, nil)
 	cases := testkit.TopicAddCallLimitCases()
 	key := testkit.TopicAddKeys(1)[0]
@@ -365,7 +365,7 @@ func TestTopicCaps_PerCallLimitRefusesWithTheTrueTotal(t *testing.T) {
 
 func TestTopicCaps_JustUnderThePerCallLimitOnEveryTransport(t *testing.T) {
 	t.Parallel()
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	d := kvStart(t, nil)
 	items := testkit.TopicAddCallLimitCases().EscapeHeavy
 	values := testkit.TopicItemStrings(items)
@@ -398,7 +398,7 @@ func TestTopicCaps_JustUnderThePerCallLimitOnEveryTransport(t *testing.T) {
 
 func TestTopicCaps_EmbeddingBoundAfterTheCapsChange(t *testing.T) {
 	t.Parallel()
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	s := testkit.TopicAddBypassScenario()
 	d := kvStart(t, &s.CreateCaps)
 	val := func(i, size int) string { return string(testkit.TopicAddValueOfSize(i, size)) }
@@ -438,7 +438,7 @@ const capMixedRaceRounds = 10
 // still refused.
 func capRace(t *testing.T, s testkit.TopicRaceScenario) {
 	t.Helper()
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	d := kvStart(t, &s.Caps)
 	bot := kvBot(d)
 	out := make([]capRaceOutcome, len(s.Requests))
@@ -580,7 +580,7 @@ func capRequireSearch(t *testing.T, ctx context.Context, d *testkit.MatrixDeploy
 
 func TestTopicCaps_ReadsDeliverEverythingOverLoweredCaps(t *testing.T) {
 	t.Parallel()
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	d := kvStart(t, nil)
 	keys := testkit.TopicAddKeys(3)
 	first := []string{testkit.TopicAddValueFirst, testkit.TopicAddValueSecond, testkit.TopicAddValueThird}
@@ -636,7 +636,7 @@ func TestTopicCaps_ReadsDeliverEverythingOverLoweredCaps(t *testing.T) {
 
 func TestTopicCaps_ReadsDeliverOverSizeKeysAndValues(t *testing.T) {
 	t.Parallel()
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	s := testkit.TopicSizeScenarioOf()
 	if int64(len(s.Key)) <= s.Caps.MaxKeyBytes || int64(len(s.FirstValue)) <= s.Caps.MaxValueBytes {
 		t.Fatalf("premise: the key (%d bytes) and first value (%d bytes) are not over the lowered caps %d and %d", len(s.Key), len(s.FirstValue), s.Caps.MaxKeyBytes, s.Caps.MaxValueBytes)
@@ -671,7 +671,7 @@ func TestTopicCaps_ReadsDeliverOverSizeKeysAndValues(t *testing.T) {
 
 func TestTopicCaps_RemoveAndDeleteOverLoweredCaps(t *testing.T) {
 	t.Parallel()
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	d := kvStart(t, nil)
 	keys := testkit.TopicAddKeys(3)
 	first := []string{testkit.TopicAddValueFirst, testkit.TopicAddValueSecond, testkit.TopicAddValueThird}
@@ -723,7 +723,7 @@ func TestTopicCaps_RemoveAndDeleteOverLoweredCaps(t *testing.T) {
 
 func TestTopicCaps_RemoveAndDeleteOverSizeCaps(t *testing.T) {
 	t.Parallel()
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	s := testkit.TopicSizeScenarioOf()
 	d := kvStart(t, nil)
 	other := testkit.TopicAddKeys(1)[0]
@@ -773,7 +773,7 @@ func capRemoveInputReq(key string, mode testkit.TopicInputMode, items [][]byte) 
 
 func TestTopicCaps_RemoveOverThePerCallLimitChangesNothing(t *testing.T) {
 	t.Parallel()
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	d := kvStart(t, nil)
 	cases := testkit.TopicAddCallLimitCases()
 	key := testkit.TopicAddKeys(1)[0]
@@ -800,7 +800,7 @@ func TestTopicCaps_RemoveOverThePerCallLimitChangesNothing(t *testing.T) {
 
 func TestTopicCaps_RemoveJustUnderThePerCallLimitOnEveryTransport(t *testing.T) {
 	t.Parallel()
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	d := kvStart(t, nil)
 	items := testkit.TopicAddCallLimitCases().EscapeHeavy
 	values := testkit.TopicItemStrings(items)
@@ -847,7 +847,7 @@ func TestTopicCaps_RemoveJustUnderThePerCallLimitOnEveryTransport(t *testing.T) 
 // requires the stored data and the usage to agree.
 func capMixedRace(t *testing.T) {
 	t.Helper()
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	d := kvStart(t, nil)
 	bot := kvBot(d)
 	const seeded, fresh = 8, 8
@@ -963,7 +963,7 @@ func capCreate(t *testing.T, ctx context.Context, d *testkit.MatrixDeployment, s
 // leaves the usage alone.
 func TestTopicCaps_AliasBytesAreCountedInUsageExactly(t *testing.T) {
 	t.Parallel()
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	sc := testkit.TopicAliasStorageScenario()
 	caps := testkit.TopicsConfigDefaults()
 	d := kvStart(t, nil)
@@ -1000,7 +1000,7 @@ func TestTopicCaps_AliasBytesAreCountedInUsageExactly(t *testing.T) {
 // refused, and one that fits works again once there is room.
 func TestTopicCaps_AliasAddAtTheStorageCap(t *testing.T) {
 	t.Parallel()
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	sc := testkit.TopicAliasStorageScenario()
 	base := int64(len(sc.Key) + len(sc.Value))
 	held, smaller, refused := int64(len(sc.Held)), int64(len(sc.Smaller)), int64(len(sc.Refused))
@@ -1054,7 +1054,7 @@ func capSeededUsage(seeds []testkit.TopicCoreSeed) (bytes, values int64) {
 // all work, since none creates a Topic.
 func TestTopicCaps_AliasesAtTheTopicCap(t *testing.T) {
 	t.Parallel()
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	caps := testkit.TopicsConfigDefaults()
 	keys := testkit.TopicAddDefaultCapKeys()
 	seeds := testkit.TopicCoreSeedsOfKeys(keys[:caps.MaxTopics])
@@ -1077,7 +1077,7 @@ func TestTopicCaps_AliasesAtTheTopicCap(t *testing.T) {
 // remove still work.
 func TestTopicCaps_AliasesBelowALoweredTopicCap(t *testing.T) {
 	t.Parallel()
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	lowered := testkit.TopicAddLoweredTopicCap()
 	d := kvStart(t, &lowered.Caps)
 	keys, value := lowered.Keys, testkit.TopicAddValueFirst
@@ -1107,7 +1107,7 @@ func TestTopicCaps_AliasesBelowALoweredTopicCap(t *testing.T) {
 // AliasOutcomesAndRefusals' rows.)
 func TestTopicCaps_AliasKeyCapRefusalChangesNothing(t *testing.T) {
 	t.Parallel()
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	sc := testkit.TopicAliasKeyCapScenario()
 	value := testkit.TopicAddValueFirst
 	key := testkit.TopicAddKeys(1)[0]
@@ -1146,7 +1146,7 @@ func TestTopicCaps_AliasKeyCapRefusalChangesNothing(t *testing.T) {
 // the CLI reads the aliases from a file and from standard input.
 func TestTopicCaps_AliasPerCallLimitRefusesWithTheTrueTotal(t *testing.T) {
 	t.Parallel()
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	cases := testkit.TopicAliasCallLimitCases()
 	key, value, alias := testkit.TopicAddKeys(1)[0], testkit.TopicAddValueFirst, testkit.TopicAliasKeys(1)[0]
 	d := kvStart(t, nil)
@@ -1170,7 +1170,7 @@ func TestTopicCaps_AliasPerCallLimitRefusesWithTheTrueTotal(t *testing.T) {
 // so is the largest that fits.
 func TestTopicCaps_AliasEmbeddingBoundAfterTheCapsChange(t *testing.T) {
 	t.Parallel()
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	s := testkit.TopicAddBypassScenario()
 	d := kvStart(t, &s.CreateCaps)
 	val := func(i, size int) string { return string(testkit.TopicAddValueOfSize(i, size)) }
@@ -1206,7 +1206,7 @@ func capAliasRaceSet(t *testing.T, ctx context.Context, d *testkit.MatrixDeploym
 // what is stored is exactly what the successes wrote.
 func capAliasStorageRace(t *testing.T, round int) {
 	t.Helper()
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	s := testkit.TopicAliasStorageRaceScenario()
 	d := kvStart(t, &s.Caps)
 	capCreate(t, ctx, d, testkit.StatusSurfaceMCP, s.Key, s.Value)
@@ -1268,7 +1268,7 @@ func TestTopicCapsConcurrent_AliasAddsAndAddsNeverPassTheStorageCap(t *testing.T
 // Topic's keys, stays within the bound.
 func capAliasBoundRace(t *testing.T, round int) {
 	t.Helper()
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	s := testkit.TopicAliasBoundRaceScenario()
 	d := kvStart(t, &s.Bound.Caps)
 	key := s.Bound.Key
@@ -1328,7 +1328,7 @@ func TestTopicsCaps_MergeBoundAndLoweredCaps(t *testing.T) {
 				results := map[string]testkit.TopicResult{}
 				for _, surface := range amSurfaces {
 					t.Run(surface, func(t *testing.T) {
-						ctx := topicStepCtx(t)
+						ctx := t.Context()
 						vis := testkit.VisibilityWithMembershipMaxAge(testkit.PosterFilterMembershipMaxAge)
 						d := testkit.StartStatusDeployment(t, testkit.MatrixOptions{NoStart: true, Visibility: &vis, TopicsConfig: cfg})
 						sc := testkit.TopicMergeBoundScenario(accepted)
@@ -1361,7 +1361,7 @@ func TestTopicsCaps_MergeFreesTopicCapacity(t *testing.T) {
 	for _, lowered := range []bool{false, true} {
 		t.Run(fmt.Sprint(lowered), func(t *testing.T) {
 			t.Parallel()
-			ctx := topicStepCtx(t)
+			ctx := t.Context()
 			caps := testkit.TopicsConfigDefaults()
 			caps.MaxTopics = testkit.TopicMergeCapacity
 			d := kvStart(t, &caps)

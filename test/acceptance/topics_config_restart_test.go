@@ -30,15 +30,11 @@ import (
 	"reflect"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/gabemahoney/recall/internal/availability"
 	"github.com/gabemahoney/recall/internal/config"
 	"github.com/gabemahoney/recall/testkit"
 )
-
-// topicsRestartTimeout bounds one subtest's serves and surface calls.
-const topicsRestartTimeout = 3 * time.Minute
 
 // topicsRefusalLine is the line serve prints when it refuses to start on
 // the invalid fixture f in stateDir: the loader's own formatter, with the
@@ -99,8 +95,7 @@ func TestTopicsConfig_EditReachesServeOnlyAtNextStart(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
-			ctx, cancel := context.WithTimeout(context.Background(), topicsRestartTimeout)
-			defer cancel()
+			ctx := t.Context()
 
 			stateDir := t.TempDir()
 			valid := testkit.TopicsConfigAllPlanted()

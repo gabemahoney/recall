@@ -191,7 +191,7 @@ func TestTopicPagination_DefaultChains(t *testing.T) {
 	for _, op := range pgOps {
 		t.Run(string(op), func(t *testing.T) {
 			t.Parallel()
-			ctx := topicStepCtx(t)
+			ctx := t.Context()
 			c := e.caller(op)
 			want := e.want(op)
 			pgRequireChain(t, "default k", pgChains(t, ctx, e, pgFirst(op), c), want, core.DefaultK, false)
@@ -219,7 +219,7 @@ func TestTopicPagination_LargestPage(t *testing.T) {
 			d.SeedTopics(t, caps, sets...)
 			d.Start(t)
 			tg := matrixTopicTarget(d)
-			ctx := topicStepCtx(t)
+			ctx := t.Context()
 			c := d.Caller(testkit.RosterBotFresh)
 			if op == testkit.TopicOpOwners {
 				c = d.Admin()
@@ -257,7 +257,7 @@ func TestTopicPagination_BudgetEndsTheChain(t *testing.T) {
 	for _, op := range pgOps {
 		t.Run(string(op), func(t *testing.T) {
 			t.Parallel()
-			ctx := topicStepCtx(t)
+			ctx := t.Context()
 			c := e.caller(op)
 			req := pgFirst(op)
 			req.K, req.MaxTotal = testkit.TopicKArg(k), testkit.TopicMaxTotalArg(budget)
@@ -326,7 +326,7 @@ func TestTopicPagination_AddedWhileChaining(t *testing.T) {
 	for _, surface := range pgSurfaces {
 		t.Run(surface, func(t *testing.T) {
 			t.Parallel()
-			ctx := topicStepCtx(t)
+			ctx := t.Context()
 			e := pgStart(t, testkit.TopicsConfigDefaults(), n, 0)
 			bot := e.bot
 			add := func(key string, values ...string) {
@@ -375,7 +375,7 @@ func TestTopicPagination_CursorBinding(t *testing.T) {
 	e.d.SeedTopics(t, testkit.TopicsConfigDefaults(), otherSet)
 	e.d.Start(t)
 	e.tg = matrixTopicTarget(e.d)
-	ctx := topicStepCtx(t) // after the setup and the restart: the deadline covers only the calls
+	ctx := t.Context()
 
 	one := testkit.TopicKArg(1)
 	owner := testkit.TopicOwnerArg(e.botSet.Owner)
@@ -494,7 +494,7 @@ func TestTopicPagination_DeletedAndRemovedWhileChaining(t *testing.T) {
 			other := order[1]
 			t.Run("get chain whose Topic is deleted", func(t *testing.T) {
 				t.Parallel()
-				ctx := topicStepCtx(t)
+				ctx := t.Context()
 				e := pgStart(t, testkit.TopicsConfigDefaults(), n, 0)
 				var deleted bool
 				var pages []testkit.TopicResult
@@ -540,7 +540,7 @@ func TestTopicPagination_DeletedAndRemovedWhileChaining(t *testing.T) {
 
 			t.Run("get chain with values removed", func(t *testing.T) {
 				t.Parallel()
-				ctx := topicStepCtx(t)
+				ctx := t.Context()
 				e := pgStart(t, testkit.TopicsConfigDefaults(), n, 0)
 				all := e.want(testkit.TopicOpGet)
 				k := core.DefaultK
@@ -598,7 +598,7 @@ func TestTopicPagination_DeletedAndRemovedWhileChaining(t *testing.T) {
 
 			t.Run("list chain with a Topic deleted and created again", func(t *testing.T) {
 				t.Parallel()
-				ctx := topicStepCtx(t)
+				ctx := t.Context()
 				e := pgStart(t, testkit.TopicsConfigDefaults(), n, 0)
 				keys := testkit.TopicAddKeys(n)
 				k := core.DefaultK
@@ -718,7 +718,7 @@ func TestTopicPagination_SearchPageSizes(t *testing.T) {
 	for _, sc := range psScopes {
 		t.Run(strings.ReplaceAll(sc.name, " ", "_"), func(t *testing.T) {
 			t.Parallel()
-			ctx := topicStepCtx(t)
+			ctx := t.Context()
 			want := psReference(t, ctx, e, sc.key)
 
 			first := tsSearch(t, ctx, e.tg, psFirst(sc.key), e.bot)
@@ -747,7 +747,7 @@ func TestTopicPagination_SearchDefaultBudget(t *testing.T) {
 	for _, sc := range psScopes {
 		t.Run(strings.ReplaceAll(sc.name, " ", "_"), func(t *testing.T) {
 			t.Parallel()
-			ctx := topicStepCtx(t)
+			ctx := t.Context()
 			want := psReference(t, ctx, e, sc.key)
 			pages := pgChains(t, ctx, e, psFirst(sc.key), e.bot)
 			pgRequireChain(t, "default budget", pages, want[:core.DefaultMaxTotal], core.DefaultK, true)
@@ -781,7 +781,7 @@ func TestTopicPagination_SearchBudgetEndsTheChain(t *testing.T) {
 	for _, sc := range psScopes {
 		t.Run(strings.ReplaceAll(sc.name, " ", "_"), func(t *testing.T) {
 			t.Parallel()
-			ctx := topicStepCtx(t)
+			ctx := t.Context()
 			want := psReference(t, ctx, e, sc.key)
 			req := psFirst(sc.key)
 			req.K, req.MaxTotal = testkit.TopicKArg(k), testkit.TopicMaxTotalArg(budget)
@@ -801,7 +801,7 @@ func TestTopicPagination_SearchAlternatingSurfaces(t *testing.T) {
 		for _, order := range pgOrders {
 			t.Run(strings.ReplaceAll(sc.name, " ", "_")+"_"+order[0]+"_first", func(t *testing.T) {
 				t.Parallel()
-				ctx := topicStepCtx(t)
+				ctx := t.Context()
 				want := psReference(t, ctx, e, sc.key)
 				req := psFirst(sc.key)
 				req.K, req.MaxTotal = testkit.TopicKArg(core.DefaultK), testkit.TopicMaxTotalArg(int64(len(want)))
@@ -827,7 +827,7 @@ func TestTopicPagination_SearchChainFollowsItsTopic(t *testing.T) {
 	for _, order := range pgOrders {
 		t.Run(order[0]+"_first", func(t *testing.T) {
 			t.Parallel()
-			ctx := topicStepCtx(t)
+			ctx := t.Context()
 			e := psStart(t)
 			key := testkit.TopicSearchKeyHarbor
 			req := psFirst(key)
@@ -862,7 +862,7 @@ func TestTopicPagination_SearchChainFollowsItsTopic(t *testing.T) {
 func TestTopicPagination_SearchCursorExclusivity(t *testing.T) {
 	t.Parallel()
 	e := psStart(t)
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	owner := testkit.TopicOwnerArg(testkit.RosterBotFresh.Poster)
 	type fresh struct {
 		name string
@@ -899,14 +899,14 @@ func TestTopicPagination_SearchCursorExclusivity(t *testing.T) {
 			who, c = "admin", e.admin
 		}
 		t.Run(f.name, func(t *testing.T) {
-			ctx := topicStepCtx(t)
+			ctx := t.Context()
 			req := cursors[who]
 			f.set(&req)
 			e.tg.refusal(t, ctx, req, c, core.TopicCursorExclusiveError([]string{f.name}).Error())
 		})
 	}
 	t.Run("every parameter at once", func(t *testing.T) {
-		ctx := topicStepCtx(t)
+		ctx := t.Context()
 		req := cursors["admin"]
 		var names []string
 		for _, f := range freshs {
@@ -916,7 +916,7 @@ func TestTopicPagination_SearchCursorExclusivity(t *testing.T) {
 		e.tg.refusal(t, ctx, req, e.admin, core.TopicCursorExclusiveError(names).Error())
 	})
 	t.Run("a cursor alone continues", func(t *testing.T) {
-		ctx := topicStepCtx(t)
+		ctx := t.Context()
 		for who, c := range map[string]testkit.SurfaceCaller{"bot": e.bot, "admin": e.admin} {
 			if r := tsSearch(t, ctx, e.tg, cursors[who], c); len(r.Search.Results) == 0 {
 				t.Errorf("%s: the cursor alone gave an empty page", who)
@@ -977,7 +977,7 @@ func TestTopicPagination_AliasChangesWhileChaining(t *testing.T) {
 			other := order[1]
 			t.Run("get chain started through an alias that is removed", func(t *testing.T) {
 				t.Parallel()
-				ctx := topicStepCtx(t)
+				ctx := t.Context()
 				e := pgStart(t, testkit.TopicsConfigDefaults(), n, 0)
 				alias := topicAddKey(t)
 				pgAlias(t, ctx, e, order[0], add, testkit.TopicKeyPlaceholder, added, alias)
@@ -1011,7 +1011,7 @@ func TestTopicPagination_AliasChangesWhileChaining(t *testing.T) {
 
 			t.Run("get chain while aliases are added and removed", func(t *testing.T) {
 				t.Parallel()
-				ctx := topicStepCtx(t)
+				ctx := t.Context()
 				e := pgStart(t, testkit.TopicsConfigDefaults(), n, 0)
 				kept, gone := topicAddKey(t), topicAddKey(t)
 				pages := pgChainAcross(t, ctx, e.d, order, pgFirst(testkit.TopicOpGet), e.bot, func(page int) {
@@ -1034,7 +1034,7 @@ func TestTopicPagination_AliasChangesWhileChaining(t *testing.T) {
 
 			t.Run("list chain while aliases are added and removed", func(t *testing.T) {
 				t.Parallel()
-				ctx := topicStepCtx(t)
+				ctx := t.Context()
 				e := pgStart(t, testkit.TopicsConfigDefaults(), n, 0)
 				keys := testkit.TopicAddKeys(n)
 				// A Topic already delivered and one still to come get and lose
@@ -1068,7 +1068,7 @@ func TestTopicPagination_ListChainWhoseTopicChangesDisplayKey(t *testing.T) {
 	for _, order := range pgOrders {
 		t.Run(order[0]+" first", func(t *testing.T) {
 			t.Parallel()
-			ctx := topicStepCtx(t)
+			ctx := t.Context()
 			other := order[1]
 			e := pgStart(t, testkit.TopicsConfigDefaults(), n, 0)
 			keys := testkit.TopicAddKeys(n)
@@ -1147,7 +1147,7 @@ func TestTopicPagination_ChainsAcrossMerges(t *testing.T) {
 		for _, receives := range []bool{false, true} {
 			t.Run(order[0]+"/receives-"+strconv.FormatBool(receives), func(t *testing.T) {
 				t.Parallel()
-				ctx := topicStepCtx(t)
+				ctx := t.Context()
 				n := testkit.TopicReadChainSize()
 				e := pgStart(t, testkit.TopicsConfigDefaults(), n, 0)
 				large := testkit.TopicKeyPlaceholder
@@ -1177,7 +1177,7 @@ func TestTopicPagination_ChainsAcrossMerges(t *testing.T) {
 		}
 		t.Run(order[0]+"/survivor across physical cleanup", func(t *testing.T) {
 			t.Parallel()
-			ctx := topicStepCtx(t)
+			ctx := t.Context()
 			hold := testkit.TopicCleanupHoldFile(t)
 			t.Cleanup(func() { testkit.ReleaseTopicCleanupHold(t, hold) })
 			// The source exceeds the physical row budget. The destination's
@@ -1215,7 +1215,7 @@ func TestTopicPagination_ChainsAcrossMerges(t *testing.T) {
 	for _, order := range pgOrders {
 		t.Run(order[0]+"/list", func(t *testing.T) {
 			t.Parallel()
-			ctx := topicStepCtx(t)
+			ctx := t.Context()
 			n := testkit.TopicReadChainSize()
 			e := pgStart(t, testkit.TopicsConfigDefaults(), n, 0)
 			keys := testkit.TopicAddKeys(n)
@@ -1250,7 +1250,7 @@ func TestTopicPagination_MergedAwaySearchChainEndsNotFound(t *testing.T) {
 	for _, order := range pgOrders {
 		t.Run(order[0], func(t *testing.T) {
 			t.Parallel()
-			ctx := topicStepCtx(t)
+			ctx := t.Context()
 			e := psStart(t)
 			key := testkit.TopicSearchKeyHarbor
 			into := topicAddKey(t)

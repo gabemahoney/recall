@@ -40,7 +40,7 @@ func TestTopicsEmbedding_FirstRunRestartAndOneShotCLI(t *testing.T) {
 		t.Fatalf("fresh state already has Topic model %q", model)
 	}
 	// Exercise a real write and read without serve. Neither may reconcile.
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	bot := kvBot(d)
 	key := testkit.TopicStoreKeys[0].Written
 	result, err := testkit.RunCLITopic(ctx, d.CLI, topicAddReq(key, testkit.TopicAddValueFirst), bot)
@@ -105,9 +105,9 @@ func TestTopicsEmbedding_DrainSearchAndOwnerScoreEquality(t *testing.T) {
 	other := testkit.CallerUnknownPosterID
 	for _, seed := range testkit.TopicSemanticSeeds() {
 		req := topicAddReq(seed.Key, testkit.TopicItemStrings(seed.Values)...)
-		adds := map[string]testkit.TopicResult{testkit.StatusSurfaceCLI: d.TopicOn(t, topicStepCtx(t), testkit.StatusSurfaceCLI, req, bot)}
+		adds := map[string]testkit.TopicResult{testkit.StatusSurfaceCLI: d.TopicOn(t, t.Context(), testkit.StatusSurfaceCLI, req, bot)}
 		req.Owner = testkit.TopicOwnerArg(other)
-		adds[testkit.StatusSurfaceMCP] = d.TopicOn(t, topicStepCtx(t), testkit.StatusSurfaceMCP, req, d.Admin())
+		adds[testkit.StatusSurfaceMCP] = d.TopicOn(t, t.Context(), testkit.StatusSurfaceMCP, req, d.Admin())
 		if err := testkit.CheckTopicEquivalence(adds); err != nil {
 			t.Fatal(err)
 		}
@@ -145,7 +145,7 @@ func TestTopicsEmbedding_AddReturnsWhileEmbeddingPaused(t *testing.T) {
 	d.Start(t)
 	bot := kvBot(d)
 	key := testkit.TopicSemanticKeyA
-	first := d.TopicOn(t, topicStepCtx(t), testkit.StatusSurfaceCLI, topicAddReq(key, testkit.TopicSemanticNeither), bot)
+	first := d.TopicOn(t, t.Context(), testkit.StatusSurfaceCLI, topicAddReq(key, testkit.TopicSemanticNeither), bot)
 	if first.Rejected() {
 		t.Fatal(first.ErrorText)
 	}
@@ -153,7 +153,7 @@ func TestTopicsEmbedding_AddReturnsWhileEmbeddingPaused(t *testing.T) {
 	adds := map[string]testkit.TopicResult{}
 	for i, surface := range pgSurfaces {
 		value := []string{testkit.TopicSemanticMeaning, testkit.TopicSemanticBoth}[i]
-		adds[surface] = d.TopicOn(t, topicStepCtx(t), surface, topicAddReq(key, value), bot)
+		adds[surface] = d.TopicOn(t, t.Context(), surface, topicAddReq(key, value), bot)
 		if i == 0 {
 			pause.Wait(t)
 		}
@@ -178,7 +178,7 @@ func TestTopicsEmbedding_RefusedValueStatusAndSearchability(t *testing.T) {
 	d.Start(t)
 	adds := map[string]testkit.TopicResult{}
 	for i, surface := range pgSurfaces {
-		adds[surface] = d.TopicOn(t, topicStepCtx(t), surface, topicAddReq(testkit.TopicAddKeys(len(pgSurfaces))[i], fake.EnvFakeRefuseMarker), kvBot(d))
+		adds[surface] = d.TopicOn(t, t.Context(), surface, topicAddReq(testkit.TopicAddKeys(len(pgSurfaces))[i], fake.EnvFakeRefuseMarker), kvBot(d))
 	}
 	if err := testkit.CheckTopicEquivalence(adds); err != nil {
 		t.Fatal(err)
@@ -204,7 +204,7 @@ func TestTopicsEmbedding_HTTPOverLimitSplitsBeforeFailure(t *testing.T) {
 	d.SetEnv(t, config.EmbedderEnvVar+"="+config.EmbedderTierTEI, config.TEIEndpointEnvVar+"="+tei.URL)
 	key := testkit.TopicStoreKeys[0].Written
 	values := []string{testkit.TopicAddValueFirst, testkit.TopicWorkerOverLimitLexicalValue, testkit.TopicAddValueSecond}
-	r := d.TopicOn(t, topicStepCtx(t), testkit.StatusSurfaceCLI, topicAddReq(key, values...), kvBot(d))
+	r := d.TopicOn(t, t.Context(), testkit.StatusSurfaceCLI, topicAddReq(key, values...), kvBot(d))
 	if r.Rejected() {
 		t.Fatal(r.ErrorText)
 	}
@@ -252,7 +252,7 @@ func TestTopicsEmbedding_HTTPOverLimitSplitsBeforeFailure(t *testing.T) {
 // not-yet-searchable counts, through the shared two-surface runners.
 func teSearch(t *testing.T, srv *testkit.ServeHarness, req testkit.TopicRequest, caller testkit.SurfaceCaller) testkit.TopicResult {
 	t.Helper()
-	pair, err := testkit.RunTopic(topicStepCtx(t), srv, req, caller)
+	pair, err := testkit.RunTopic(t.Context(), srv, req, caller)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -268,7 +268,7 @@ func teSearch(t *testing.T, srv *testkit.ServeHarness, req testkit.TopicRequest,
 
 func teStatusCounts(t *testing.T, d *testkit.MatrixDeployment, caller testkit.SurfaceCaller, admin bool, pending, failed, notYet int64) {
 	t.Helper()
-	pair, err := statusUntilProbesAnswer(t, topicStepCtx(t), d.Serve, caller, func(st availability.Status) string {
+	pair, err := statusUntilProbesAnswer(t, t.Context(), d.Serve, caller, func(st availability.Status) string {
 		if st.Topics == nil {
 			return "no Topic block"
 		}
@@ -314,7 +314,7 @@ func TestTopicsEmbedding_AllOperationsDuringOutageAndRecovery(t *testing.T) {
 		for _, surface := range pgSurfaces {
 			for i, req := range testkit.TopicLoggingSuccessScript(testkit.TopicSearchWordA, true) {
 				t.Run(fmt.Sprintf("%s/%s/%02d_%s", label, surface, i, req.Op), func(t *testing.T) {
-					r := d.TopicOn(t, topicStepCtx(t), surface, req, d.Admin())
+					r := d.TopicOn(t, t.Context(), surface, req, d.Admin())
 					text, rejected, _, err := testkit.TopicCanonical(r)
 					if err != nil || rejected {
 						t.Fatalf("non-embedding operation refused: %v %s", err, r.ErrorText)
@@ -332,7 +332,7 @@ func TestTopicsEmbedding_AllOperationsDuringOutageAndRecovery(t *testing.T) {
 	run("up", false)
 	run("down", true)
 	// A lexical match exists, proving hybrid cannot silently fall back.
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	key := testkit.TopicSemanticKeyA
 	r := d.TopicOn(t, ctx, testkit.StatusSurfaceMCP, topicAddReq(key, testkit.TopicSemanticQuery), kvBot(d))
 	if r.Rejected() || r.Add == nil {
@@ -361,7 +361,7 @@ func TestTopicsEmbedding_AllOperationsDuringOutageAndRecovery(t *testing.T) {
 func TestTopicsEmbedding_OneShotWithoutModelNeverReconciles(t *testing.T) {
 	t.Parallel()
 	d := testkit.StartStatusDeployment(t, testkit.MatrixOptions{NoStart: true})
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	for i, req := range testkit.TopicLoggingSuccessScript(testkit.TopicSearchWordA, true) {
 		t.Run(fmt.Sprintf("%02d_%s", i, req.Op), func(t *testing.T) {
 			r := d.TopicOn(t, ctx, testkit.StatusSurfaceCLI, req, d.Admin())
@@ -414,7 +414,7 @@ func TestTopicsEmbedding_ServeWithoutResolvedEmbedder(t *testing.T) {
 	for _, surface := range pgSurfaces {
 		for i, req := range script {
 			t.Run(fmt.Sprintf("%s/%02d_%s", surface, i, req.Op), func(t *testing.T) {
-				r := d.TopicOn(t, topicStepCtx(t), surface, req, d.Admin())
+				r := d.TopicOn(t, t.Context(), surface, req, d.Admin())
 				if _, rejected, _, err := testkit.TopicCanonical(r); err != nil || rejected {
 					t.Fatalf("nonembedding operation refused: %v %s", err, r.ErrorText)
 				}
@@ -432,7 +432,7 @@ func TestTopicsEmbedding_ServeWithoutResolvedEmbedder(t *testing.T) {
 	}
 	// Keep a real lexical match through the restart: neither semantic mode
 	// may answer it through a lexical fallback when resolution failed.
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	key := testkit.TopicSemanticKeyA
 	r := d.TopicOn(t, ctx, testkit.StatusSurfaceMCP, topicAddReq(key, testkit.TopicSemanticQuery), kvBot(d))
 	if r.Rejected() || r.Add == nil {
@@ -449,7 +449,7 @@ func TestTopicsEmbedding_ServeWithoutResolvedEmbedder(t *testing.T) {
 			}
 			checkModels()
 			tg := matrixTopicTarget(d)
-			ctx := topicStepCtx(t)
+			ctx := t.Context()
 			for _, mode := range []string{core.TopicSearchModeSemantic, core.TopicSearchModeHybrid} {
 				tg.refusal(t, ctx, tsInMode(testkit.TopicSemanticQuery, testkit.TopicModeArg(mode)), kvBot(d), core.TopicTextEmbedderUnavailable)
 			}
@@ -491,14 +491,14 @@ func TestTopicsEmbedding_UpgradeResumeFlipAndCancel(t *testing.T) {
 			}
 			// Old values are made by A's resident worker; a refusal creates
 			// the failed backlog member without a production backoff wait.
-			old := d.TopicOn(t, topicStepCtx(t), testkit.StatusSurfaceMCP, topicAddReq(testkit.TopicSemanticKeyA, testkit.TopicSemanticBoth, fake.EnvFakeRefuseMarker), kvBot(d))
+			old := d.TopicOn(t, t.Context(), testkit.StatusSurfaceMCP, topicAddReq(testkit.TopicSemanticKeyA, testkit.TopicSemanticBoth, fake.EnvFakeRefuseMarker), kvBot(d))
 			if old.Rejected() {
 				t.Fatal(old.ErrorText)
 			}
 			testkit.WaitTopicEmbeddingCounts(t, d.StateDir, "A embeds ordinary value and fails refused value", func(s store.TopicAdminStatus) bool { return s.Pending == 0 && s.Failed == testkit.TopicEmbedSingle })
 			d.Stop(t)
 			total := testkit.TopicUpgradeMessageCount(t, d.StateDir)
-			pending := d.TopicOn(t, topicStepCtx(t), testkit.StatusSurfaceCLI, topicAddReq(testkit.TopicSemanticKeyA, testkit.TopicSemanticNeither), kvBot(d))
+			pending := d.TopicOn(t, t.Context(), testkit.StatusSurfaceCLI, topicAddReq(testkit.TopicSemanticKeyA, testkit.TopicSemanticNeither), kvBot(d))
 			if pending.Rejected() {
 				t.Fatal(pending.ErrorText)
 			}
@@ -542,7 +542,7 @@ func TestTopicsEmbedding_UpgradeResumeFlipAndCancel(t *testing.T) {
 				t.Fatalf("upgrade start=%+v", held)
 			}
 			pause.Wait(t)
-			added := d.TopicOn(t, topicStepCtx(t), testkit.StatusSurfaceMCP, topicAddReq(testkit.TopicSemanticKeyA, testkit.TopicSemanticMeaning), kvBot(d))
+			added := d.TopicOn(t, t.Context(), testkit.StatusSurfaceMCP, topicAddReq(testkit.TopicSemanticKeyA, testkit.TopicSemanticMeaning), kvBot(d))
 			if added.Rejected() {
 				t.Fatal(added.ErrorText)
 			}
@@ -568,7 +568,7 @@ func TestTopicsEmbedding_UpgradeResumeFlipAndCancel(t *testing.T) {
 			// A real serve's upgrade probe can time out and omit the block
 			// even after the durable row is ready. Await the probe's answer
 			// before judging the exact message-only progress and reasons.
-			statuses, err := statusUntilProbesAnswer(t, topicStepCtx(t), d.Serve, d.Admin(), func(st availability.Status) string {
+			statuses, err := statusUntilProbesAnswer(t, t.Context(), d.Serve, d.Admin(), func(st availability.Status) string {
 				if st.Upgrade == nil {
 					return "no upgrade block"
 				}
@@ -590,7 +590,7 @@ func TestTopicsEmbedding_UpgradeResumeFlipAndCancel(t *testing.T) {
 				pairs := make([]map[string]testkit.TopicResult, len(script))
 				for _, surface := range pgSurfaces {
 					for i, req := range script {
-						result := d.TopicOn(t, topicStepCtx(t), surface, req, d.Admin())
+						result := d.TopicOn(t, t.Context(), surface, req, d.Admin())
 						if result.Rejected() {
 							t.Fatalf("%s %s rejected: %s", surface, req.Op, result.ErrorText)
 						}
@@ -608,7 +608,7 @@ func TestTopicsEmbedding_UpgradeResumeFlipAndCancel(t *testing.T) {
 			}
 			search := func(mode string, want []testkit.TopicSearchHit, notYet int64) testkit.TopicResult {
 				t.Helper()
-				pair, err := testkit.RunTopic(topicStepCtx(t), d.Serve, tsInMode(testkit.TopicSemanticQuery, testkit.TopicModeArg(mode)), d.Caller(testkit.RosterBotFresh))
+				pair, err := testkit.RunTopic(t.Context(), d.Serve, tsInMode(testkit.TopicSemanticQuery, testkit.TopicModeArg(mode)), d.Caller(testkit.RosterBotFresh))
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -664,7 +664,7 @@ func TestTopicsEmbedding_UpgradeResumeFlipAndCancel(t *testing.T) {
 			oldLexical := testkit.TopicSearchHit{DisplayKey: testkit.TopicSemanticKeyA, Value: testkit.TopicSemanticBoth}
 			search(core.TopicSearchModeSemantic, incoming, testkit.TopicUpgradeNotYetSearchable)
 			hybrid := search(core.TopicSearchModeHybrid, append(slices.Clone(incoming), oldLexical), testkit.TopicUpgradeNotYetSearchable)
-			statuses, err = statusUntilProbesAnswer(t, topicStepCtx(t), d.Serve, d.Admin(), func(st availability.Status) string {
+			statuses, err = statusUntilProbesAnswer(t, t.Context(), d.Serve, d.Admin(), func(st availability.Status) string {
 				if st.Upgrade == nil {
 					return "no upgrade block"
 				}
@@ -832,8 +832,7 @@ func TestTopicsEmbedding_CLIReadsDuringVectorReclaim(t *testing.T) {
 		{Op: testkit.TopicOpSearch, Key: testkit.TopicKeyArg(key), Text: testkit.TopicTextArg(strings.Fields(testkit.TopicSemanticMeaning)[0]), Mode: testkit.TopicModeArg(core.TopicSearchModeLexical)},
 	}
 	answers := make(chan answer, len(requests))
-	ctx, cancel := context.WithTimeout(t.Context(), topicStepTimeout)
-	defer cancel()
+	ctx := t.Context()
 	for _, req := range requests {
 		go func() {
 			began := time.Now()
@@ -846,7 +845,6 @@ func TestTopicsEmbedding_CLIReadsDuringVectorReclaim(t *testing.T) {
 	for range requests {
 		replies = append(replies, <-answers)
 	}
-	cancel()
 	records, err := testkit.ReadTopicTxLog(log)
 	if err != nil {
 		t.Fatal(err)
@@ -940,14 +938,14 @@ func TestTopicsEmbedding_KeyChangesCatchUpAndScoreTwins(t *testing.T) {
 			key, from := testkit.TopicStoreKeys[0].Written, testkit.TopicStoreKeys[1].Written
 			values := []string{testkit.TopicSemanticMeaning, testkit.TopicSemanticBoth}
 			for _, req := range []testkit.TopicRequest{topicAddReq(key, values...), topicAddReq(from, testkit.TopicSemanticNeither)} {
-				r := d.TopicOn(t, topicStepCtx(t), surface, req, bot)
+				r := d.TopicOn(t, t.Context(), surface, req, bot)
 				if r.Rejected() {
 					t.Fatal(r.ErrorText)
 				}
 			}
 			testkit.WaitTopicEmbedded(t, d.StateDir)
 			for i, alias := range testkit.TopicKeyChangeAliases {
-				r := d.TopicOn(t, topicStepCtx(t), surface, testkit.TopicAliasReq(testkit.TopicOpAliasAdd, key, alias), bot)
+				r := d.TopicOn(t, t.Context(), surface, testkit.TopicAliasReq(testkit.TopicOpAliasAdd, key, alias), bot)
 				mutations[i][surface] = r
 				if r.Rejected() {
 					t.Fatal(r.ErrorText)
@@ -958,19 +956,19 @@ func TestTopicsEmbedding_KeyChangesCatchUpAndScoreTwins(t *testing.T) {
 					t.Fatalf("alias scores differ: %v / %v", a, b)
 				}
 			}
-			r := d.TopicOn(t, topicStepCtx(t), surface, testkit.TopicAliasReq(testkit.TopicOpAliasRemove, key, testkit.TopicKeyChangeAliases[0]), bot)
+			r := d.TopicOn(t, t.Context(), surface, testkit.TopicAliasReq(testkit.TopicOpAliasRemove, key, testkit.TopicKeyChangeAliases[0]), bot)
 			mutations[len(mutations)-1][surface] = r
 			if r.Rejected() {
 				t.Fatal(r.ErrorText)
 			}
-			results[surface] = d.TopicOn(t, topicStepCtx(t), surface, testkit.TopicMergeReq(key, from), bot)
+			results[surface] = d.TopicOn(t, t.Context(), surface, testkit.TopicMergeReq(key, from), bot)
 			if results[surface].Rejected() {
 				t.Fatal(results[surface].ErrorText)
 			}
 			// Immediate reads retain every original vector, regardless of which
 			// replacement batch has already committed between the two surface reads.
 			req := testkit.TopicRequest{Op: testkit.TopicOpSearch, Key: testkit.TopicKeyArg(from), Text: testkit.TopicTextArg(from), Mode: testkit.TopicModeArg(core.TopicSearchModeSemantic)}
-			pair, err := testkit.RunTopic(topicStepCtx(t), d.Serve, req, bot)
+			pair, err := testkit.RunTopic(t.Context(), d.Serve, req, bot)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1013,14 +1011,14 @@ func TestTopicsEmbedding_RefusedKeyChangeKeepsOldSearch(t *testing.T) {
 			bot := kvBot(d)
 			key := testkit.TopicStoreKeys[0].Written
 			value := testkit.TopicSemanticMeaning
-			r := d.TopicOn(t, topicStepCtx(t), surface, topicAddReq(key, value), bot)
+			r := d.TopicOn(t, t.Context(), surface, topicAddReq(key, value), bot)
 			if r.Rejected() {
 				t.Fatal(r.ErrorText)
 			}
 			testkit.WaitTopicEmbedded(t, d.StateDir)
 			req := testkit.TopicRequest{Op: testkit.TopicOpSearch, Key: testkit.TopicKeyArg(key), Text: testkit.TopicTextArg(value), Mode: testkit.TopicModeArg(core.TopicSearchModeSemantic)}
 			before := teSearch(t, d.Serve, req, bot)
-			r = d.TopicOn(t, topicStepCtx(t), surface, testkit.TopicAliasReq(testkit.TopicOpAliasAdd, key, testkit.TopicKeyChangeRefusedAlias), bot)
+			r = d.TopicOn(t, t.Context(), surface, testkit.TopicAliasReq(testkit.TopicOpAliasAdd, key, testkit.TopicKeyChangeRefusedAlias), bot)
 			if r.Rejected() {
 				t.Fatal(r.ErrorText)
 			}
@@ -1051,7 +1049,7 @@ func TestTopicsEmbedding_KeyChangesDuringOutageRecover(t *testing.T) {
 			keys := testkit.TopicAddKeys(testkit.TopicEmbedSmallPopulation)
 			values := []string{testkit.TopicSemanticMeaning, testkit.TopicSemanticBoth, testkit.TopicSemanticNeither, testkit.TopicAddValueFirst}
 			for i, value := range values {
-				r := d.TopicOn(t, topicStepCtx(t), surface, topicAddReq(keys[i], value), bot)
+				r := d.TopicOn(t, t.Context(), surface, topicAddReq(keys[i], value), bot)
 				if r.Rejected() {
 					t.Fatal(r.ErrorText)
 				}
@@ -1060,14 +1058,14 @@ func TestTopicsEmbedding_KeyChangesDuringOutageRecover(t *testing.T) {
 			tei.SetHealthy(false)
 			tei.SetEmbedOutage(true)
 			for _, req := range []testkit.TopicRequest{testkit.TopicAliasReq(testkit.TopicOpAliasAdd, keys[0], testkit.TopicKeyChangeAliases[0]), testkit.TopicMergeReq(keys[0], keys[1]), testkit.TopicAliasReq(testkit.TopicOpAliasAdd, keys[2], testkit.TopicKeyChangeAliases[1]), testkit.TopicAliasReq(testkit.TopicOpAliasAdd, keys[3], testkit.TopicKeyChangeAliases[2])} {
-				r := d.TopicOn(t, topicStepCtx(t), surface, req, bot)
+				r := d.TopicOn(t, t.Context(), surface, req, bot)
 				if r.Rejected() {
 					t.Fatal(r.ErrorText)
 				}
 			}
 			for _, entry := range []testkit.CallerRosterEntry{testkit.RosterAdmin, testkit.RosterBotFresh, testkit.RosterGrantStale} {
 				caller := d.Caller(entry)
-				pair, err := statusUntilProbesAnswer(t, topicStepCtx(t), d.Serve, caller, func(s availability.Status) string {
+				pair, err := statusUntilProbesAnswer(t, t.Context(), d.Serve, caller, func(s availability.Status) string {
 					if s.Topics == nil {
 						return "missing Topic block"
 					}
@@ -1080,7 +1078,7 @@ func TestTopicsEmbedding_KeyChangesDuringOutageRecover(t *testing.T) {
 					t.Fatal(err)
 				}
 				if own := pair[testkit.StatusSurfaceCLI].Topics.Owner; own != nil {
-					table, err := testkit.RunCLIStatusOutputCaller(topicStepCtx(t), d.Serve, false, caller)
+					table, err := testkit.RunCLIStatusOutputCaller(t.Context(), d.Serve, false, caller)
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -1107,7 +1105,7 @@ func TestTopicsEmbedding_KeyChangesDuringOutageRecover(t *testing.T) {
 			}
 			// Removed and deleted values cannot be resurrected by catch-up.
 			for _, req := range []testkit.TopicRequest{topicRemoveReq(keys[2], values[2]), topicDeleteReq(keys[3])} {
-				r := d.TopicOn(t, topicStepCtx(t), surface, req, bot)
+				r := d.TopicOn(t, t.Context(), surface, req, bot)
 				if r.Rejected() {
 					t.Fatal(r.ErrorText)
 				}
@@ -1124,12 +1122,12 @@ func TestTopicsEmbedding_KeyChangesDuringOutageRecover(t *testing.T) {
 				}
 			}
 			for _, key := range keys[2:4] {
-				r := d.TopicOn(t, topicStepCtx(t), surface, kvGetReq(key), bot)
+				r := d.TopicOn(t, t.Context(), surface, kvGetReq(key), bot)
 				if r.Get == nil || r.Get.Found {
 					t.Fatal("removed/deleted Topic reappeared in get")
 				}
 			}
-			list := d.TopicOn(t, topicStepCtx(t), surface, testkit.TopicRequest{Op: testkit.TopicOpList}, bot)
+			list := d.TopicOn(t, t.Context(), surface, testkit.TopicRequest{Op: testkit.TopicOpList}, bot)
 			if list.List == nil || len(list.List.Results) != 1 {
 				t.Fatalf("deleted Topics in list %+v", list.List)
 			}

@@ -77,7 +77,7 @@ func TestTopicsRelease_NewValueFreshness(t *testing.T) {
 				if len(req.Values) == 0 {
 					continue
 				}
-				out, err := testkit.RunMCPTopic(topicStepCtx(t), h.ServeHarness, req, admin)
+				out, err := testkit.RunMCPTopic(t.Context(), h.ServeHarness, req, admin)
 				if err != nil || out.Rejected() {
 					t.Fatalf("backlog add: %v %s", err, out.ErrorText)
 				}
@@ -85,7 +85,7 @@ func TestTopicsRelease_NewValueFreshness(t *testing.T) {
 			owner, key, value := testkit.TopicReleaseOwners()[0], testkit.TopicReleaseKey(0), testkit.TopicReleaseValue(testkit.TopicReleaseBacklogSize)
 			req := topicAddReq(key, value)
 			req.Owner = testkit.TopicOwnerArg(owner)
-			out, err := testkit.RunCLITopic(topicStepCtx(t), h.ServeHarness, req, admin)
+			out, err := testkit.RunCLITopic(t.Context(), h.ServeHarness, req, admin)
 			added := time.Now()
 			if err != nil || out.Rejected() {
 				t.Fatalf("measured add: %v %s", err, out.ErrorText)
@@ -173,9 +173,9 @@ func TestTopicsRelease_DisplayKeySemanticRanking(t *testing.T) {
 		req := topicAddReq(key, values...)
 		req.Owner = testkit.TopicOwnerArg(owner)
 		if surface == testkit.StatusSurfaceCLI {
-			adds[surface], err = testkit.RunCLITopic(topicStepCtx(t), h.ServeHarness, req, admin)
+			adds[surface], err = testkit.RunCLITopic(t.Context(), h.ServeHarness, req, admin)
 		} else {
-			adds[surface], err = testkit.RunMCPTopic(topicStepCtx(t), h.ServeHarness, req, admin)
+			adds[surface], err = testkit.RunMCPTopic(t.Context(), h.ServeHarness, req, admin)
 		}
 		if err != nil || adds[surface].Rejected() {
 			t.Fatalf("ranking add: %v %s", err, adds[surface].ErrorText)
@@ -185,7 +185,7 @@ func TestTopicsRelease_DisplayKeySemanticRanking(t *testing.T) {
 		t.Fatal(err)
 	}
 	testkit.WaitTopicEmbedded(t, h.StateDir)
-	statuses, err := statusUntilProbesAnswer(t, topicStepCtx(t), h.ServeHarness, admin, func(st availability.Status) string {
+	statuses, err := statusUntilProbesAnswer(t, t.Context(), h.ServeHarness, admin, func(st availability.Status) string {
 		if st.Topics == nil || st.Topics.Admin == nil {
 			return "no Topic admin counts"
 		}
@@ -266,13 +266,15 @@ func TestTopicsRelease_TEINoTruncation(t *testing.T) {
 		t.Fatalf("tei.New(%s): %v", endpoint, err)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), testkit.ReleaseTEICallTimeout)
-	defer cancel()
-	limit, err := testkit.ReleaseTEIMaxInputLength(ctx, endpoint)
+	limitCtx, cancelLimit := context.WithTimeout(t.Context(), testkit.ReleaseTEICallTimeout)
+	limit, err := testkit.ReleaseTEIMaxInputLength(limitCtx, endpoint)
+	cancelLimit()
 	if err != nil {
 		t.Fatalf("%v", err)
 	}
-	served, err := client.Probe(ctx)
+	probeCtx, cancelProbe := context.WithTimeout(t.Context(), testkit.ReleaseTEICallTimeout)
+	served, err := client.Probe(probeCtx)
+	cancelProbe()
 	if err != nil {
 		t.Fatalf("tei.Client.Probe: %v", err)
 	}
@@ -408,7 +410,7 @@ func TestTopicsRelease_ModelUpgradeFreshness(t *testing.T) {
 	pendingValue := testkit.TopicReleaseValue(testkit.TopicReleaseUpgradeBacklog)
 	req := topicAddReq(pendingKey, pendingValue)
 	req.Owner = testkit.TopicOwnerArg(owners[0])
-	result, err := testkit.RunCLITopic(topicStepCtx(t), initial, req, admin)
+	result, err := testkit.RunCLITopic(t.Context(), initial, req, admin)
 	if err != nil || result.Rejected() {
 		t.Fatalf("pending before upgrade: %v %s", err, result.ErrorText)
 	}
@@ -445,7 +447,7 @@ func TestTopicsRelease_ModelUpgradeFreshness(t *testing.T) {
 	messageValue := testkit.TopicReleaseValue(testkit.TopicReleaseUpgradeBacklog + testkit.TopicEmbedSingle)
 	req = topicAddReq(messageKey, messageValue)
 	req.Owner = testkit.TopicOwnerArg(owners[1])
-	result, err = testkit.RunMCPTopic(topicStepCtx(t), h.ServeHarness, req, admin)
+	result, err = testkit.RunMCPTopic(t.Context(), h.ServeHarness, req, admin)
 	added := time.Now()
 	if err != nil || result.Rejected() {
 		t.Fatalf("during-upgrade add: %v %s", err, result.ErrorText)
@@ -507,7 +509,7 @@ func TestTopicsRelease_ModelUpgradeFreshness(t *testing.T) {
 	phaseValue := testkit.TopicReleaseValue(testkit.TopicReleaseUpgradeBacklog + testkit.TopicEmbedSingle + testkit.TopicEmbedSingle)
 	req = topicAddReq(phaseKey, phaseValue)
 	req.Owner = testkit.TopicOwnerArg(owners[2])
-	result, err = testkit.RunCLITopic(topicStepCtx(t), h.ServeHarness, req, admin)
+	result, err = testkit.RunCLITopic(t.Context(), h.ServeHarness, req, admin)
 	phaseAdded := time.Now()
 	if err != nil || result.Rejected() {
 		t.Fatalf("during-phase add: %v %s", err, result.ErrorText)
@@ -558,7 +560,7 @@ func TestTopicsRelease_ModelUpgradeFreshness(t *testing.T) {
 		<-time.After(testkit.TopicReleaseWindowPoll)
 	}
 	testkit.WaitTopicAwaitingDrained(t, h.ServeHarness, admin)
-	if err := trRanking(t, h.ServeHarness, admin, rankingOwner, rankingFixture.Into, rankingFixture.Alias, rankingFixture.IntoValues, rankingFixture.Controls)(topicStepCtx(t)); err != nil {
+	if err := trRanking(t, h.ServeHarness, admin, rankingOwner, rankingFixture.Into, rankingFixture.Alias, rankingFixture.IntoValues, rankingFixture.Controls)(t.Context()); err != nil {
 		t.Fatalf("EA-13 after-phase alias ranking; preserve fixture and escalate: %v", err)
 	}
 	t.Logf("EA-13 after-phase alias ranking: all %d targets before controls", len(rankingFixture.IntoValues))
@@ -587,7 +589,7 @@ func trReleaseLogs(t *testing.T, opts *testkit.ReleaseHarnessOptions) (string, s
 
 func trCall(t *testing.T, h *testkit.ServeHarness, req testkit.TopicRequest, caller testkit.SurfaceCaller) testkit.TopicResult {
 	t.Helper()
-	r, err := testkit.RunCLITopic(topicStepCtx(t), h, req, caller)
+	r, err := testkit.RunCLITopic(t.Context(), h, req, caller)
 	if err != nil || r.Rejected() {
 		t.Fatalf("release Topic %s: err=%v rejected=%s", req.Op, err, r.ErrorText)
 	}
@@ -596,7 +598,7 @@ func trCall(t *testing.T, h *testkit.ServeHarness, req testkit.TopicRequest, cal
 
 func trAdminCounts(t *testing.T, h *testkit.ServeHarness, admin testkit.SurfaceCaller) *availability.TopicsAdminStatus {
 	t.Helper()
-	st, err := testkit.RunMCPStatusCaller(topicStepCtx(t), h, admin)
+	st, err := testkit.RunMCPStatusCaller(t.Context(), h, admin)
 	if err != nil || st.Topics == nil || st.Topics.Admin == nil {
 		t.Fatalf("release admin Topic status: %+v err=%v", st.Topics, err)
 	}

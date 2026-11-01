@@ -220,20 +220,23 @@ func (r *topicPerfRun) closeSessions(t *testing.T) {
 
 func (r *topicPerfRun) call(t *testing.T, owner int, req testkit.TopicRequest, condition string, measured bool) testkit.TopicPerfSample {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(r.d.Context, testkit.TopicPerfCallTimeout)
-	defer cancel()
+	readSnapshot := func() (testkit.TopicPerfWriteSnapshot, error) {
+		ctx, cancel := context.WithTimeout(r.d.Context, testkit.TopicPerfCallTimeout)
+		defer cancel()
+		return testkit.ReadTopicPerfWriteSnapshot(ctx, r.d.StateDir, r.d.Plan.Owners[owner].Owner, req)
+	}
 	write := req.Op == testkit.TopicOpAdd || req.Op == testkit.TopicOpRemove || req.Op == testkit.TopicOpDelete || req.Op == testkit.TopicOpAliasAdd || req.Op == testkit.TopicOpAliasRemove || req.Op == testkit.TopicOpMerge
 	var before testkit.TopicPerfWriteSnapshot
 	if write {
 		var err error
-		before, err = testkit.ReadTopicPerfWriteSnapshot(ctx, r.d.StateDir, r.d.Plan.Owners[owner].Owner, req)
+		before, err = readSnapshot()
 		if err != nil {
 			t.Fatal(err)
 		}
 	}
-	result, timing, err := r.owners[owner].CallTopicTimed(ctx, req)
+	result, timing, err := r.owners[owner].CallTopicTimed(r.d.Context, req)
 	if err == nil && write {
-		after, e := testkit.ReadTopicPerfWriteSnapshot(ctx, r.d.StateDir, r.d.Plan.Owners[owner].Owner, req)
+		after, e := readSnapshot()
 		if e != nil {
 			t.Fatal(e)
 		}
@@ -266,9 +269,12 @@ func (r *topicPerfRun) call(t *testing.T, owner int, req testkit.TopicRequest, c
 
 func (r *topicPerfRun) readRow(t *testing.T, condition string, op testkit.TopicOp, mode, scope string) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(r.d.Context, testkit.TopicPerfCallTimeout)
-	defer cancel()
-	before, err := testkit.CountTopicQueryLogStateDir(ctx, r.d.StateDir)
+	readCount := func() (int, error) {
+		ctx, cancel := context.WithTimeout(r.d.Context, testkit.TopicPerfCallTimeout)
+		defer cancel()
+		return testkit.CountTopicQueryLogStateDir(ctx, r.d.StateDir)
+	}
+	before, err := readCount()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -279,7 +285,7 @@ func (r *topicPerfRun) readRow(t *testing.T, condition string, op testkit.TopicO
 		sample := r.call(t, owner, req, condition, true)
 		durations = append(durations, sample.Timing.Duration)
 	}
-	after, err := testkit.CountTopicQueryLogStateDir(ctx, r.d.StateDir)
+	after, err := readCount()
 	if err != nil || after-before != len(durations) {
 		t.Fatalf("operation=%s condition=%s query log rows=%d calls=%d: %v", op, condition, after-before, len(durations), err)
 	}

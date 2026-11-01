@@ -200,7 +200,7 @@ func kvFirstWritten(set testkit.TopicKeyFoldSet) string { return set.Members[0].
 
 func TestTopicAddKeys_FoldEqualSetsAddressOneTopic(t *testing.T) {
 	t.Parallel()
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	d := kvStart(t, nil)
 	value := testkit.TopicAddValueFirst
 	var topics, bytes int64
@@ -231,7 +231,7 @@ func TestTopicAddKeys_FoldEqualSetsAddressOneTopic(t *testing.T) {
 
 func TestTopicAddKeys_AccentPairIsTwoTopics(t *testing.T) {
 	t.Parallel()
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	d := kvStart(t, nil)
 	value := testkit.TopicAddValueFirst
 	var bytes int64
@@ -248,7 +248,7 @@ func TestTopicAddKeys_AccentPairIsTwoTopics(t *testing.T) {
 
 func TestTopicAddKeys_RefusedWithTheRulesText(t *testing.T) {
 	t.Parallel()
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	d := kvStart(t, nil)
 	for _, group := range [][]testkit.TopicKeyRefusal{
 		testkit.TopicKeyRefusedEmpty, testkit.TopicKeyRefusedInvalidUTF8, testkit.TopicKeyRefusedControlOrFormat,
@@ -268,7 +268,7 @@ func TestTopicAddKeys_RefusedWithTheRulesText(t *testing.T) {
 
 func TestTopicAddValues_RefusedWithTheRulesText(t *testing.T) {
 	t.Parallel()
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	d := kvStart(t, nil)
 	key := testkit.TopicKeyPlaceholder
 	for _, row := range testkit.TopicAddValueRefusals() {
@@ -290,7 +290,7 @@ func TestTopicAddValues_RefusedWithTheRulesText(t *testing.T) {
 
 func TestTopicAddValues_ValidValuesKeptByteForByte(t *testing.T) {
 	t.Parallel()
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	d := kvStart(t, nil)
 	key := testkit.TopicKeyPlaceholder
 	cases := testkit.TopicAddValidValueCases()
@@ -316,13 +316,15 @@ func TestTopicAddValues_ValidValuesKeptByteForByte(t *testing.T) {
 }
 
 // kvBridgeAdd calls recall_topic_add on a bridge session with the exact
-// argument bytes raw.
+// argument bytes raw, under its own topicStepTimeout.
 func kvBridgeAdd(t *testing.T, ctx context.Context, session *sdk.ClientSession, raw json.RawMessage) testkit.TopicResult {
 	t.Helper()
 	op, err := testkit.TopicOperationFor(testkit.TopicOpAdd)
 	if err != nil {
 		t.Fatalf("testkit.TopicOperationFor: %v", err)
 	}
+	ctx, cancel := context.WithTimeout(ctx, topicStepTimeout)
+	defer cancel()
 	res, err := session.CallTool(ctx, &sdk.CallToolParams{Name: op.Tool, Arguments: raw})
 	if err != nil {
 		t.Fatalf("bridge %s: %v", op.Tool, err)
@@ -343,7 +345,7 @@ func kvBridgeAdd(t *testing.T, ctx context.Context, session *sdk.ClientSession, 
 
 func TestTopicAddRaw_InvalidUTF8MatchesTheCLI(t *testing.T) {
 	t.Parallel()
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	d := kvStart(t, nil)
 	poster := testkit.RosterBotFresh.Poster
 	bridge := spawnBridgeDeclaring(t, d.StateDir, d.Serve.MCPPort, declareNamedVar(poster))
@@ -414,7 +416,7 @@ func kvFormKeys() []string { return testkit.TopicAddKeys(4) }
 
 func TestTopicAddInputForms_IdenticalResults(t *testing.T) {
 	t.Parallel()
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	d := kvStart(t, nil)
 	keys := kvFormKeys()
 	first, rest := testkit.TopicAddValueFirst, []string{testkit.TopicAddValueSecond, testkit.TopicAddValueThird}
@@ -468,7 +470,7 @@ func TestTopicAddInputForms_IdenticalResults(t *testing.T) {
 
 func TestTopicAddInputForms_TableAndJSON(t *testing.T) {
 	t.Parallel()
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	d := kvStart(t, nil)
 	keys := testkit.TopicAddKeys(3)
 	vals := []string{testkit.TopicAddValueFirst, testkit.TopicAddValueSecond, testkit.TopicAddValueFirst}
@@ -547,7 +549,7 @@ func kvSurvivalSurface(d *testkit.MatrixDeployment, i int) string {
 // the stopped-serve step: the add is durable once the call returns.
 func TestTopicDurability_ValuesSurviveRestartsKillsAndMessageSidePaths(t *testing.T) {
 	t.Parallel()
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	d := testkit.StartVisibilityMatrix(t, testkit.MatrixOptions{})
 	keys := testkit.TopicAddKeys(3)
 	vals := []string{testkit.TopicAddValueFirst, testkit.TopicAddValueSecond, testkit.TopicAddValueThird}
@@ -715,7 +717,7 @@ func kvLogRow(e testkit.QueryLogEntry) testkit.QueryLogEntry {
 // a series of Topic writes (whose companion rows distinguish them from message queries).
 func TestTopicSeparation_MessageSearchNeverSeesTopics(t *testing.T) {
 	t.Parallel()
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	hold := testkit.TopicCleanupHoldFile(t)
 	t.Cleanup(func() { testkit.ReleaseTopicCleanupHold(t, hold) })
 	d := testkit.StartVisibilityMatrix(t, testkit.MatrixOptions{QueryLog: true, NoStart: true})
@@ -740,12 +742,12 @@ func TestTopicSeparation_MessageSearchNeverSeesTopics(t *testing.T) {
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	logBefore, err := testkit.ReadQueryLogStateDir(ctx, d.StateDir)
+	logBefore, err := testkit.ReadQueryLogStateDir(topicStepCtx(t), d.StateDir)
 	if err != nil {
 		t.Fatalf("ReadQueryLogStateDir: %v", err)
 	}
 	pagesBefore := kvQueryPages(t, ctx, d, queries)
-	rowsBefore, err := testkit.ReadQueryLogStateDir(ctx, d.StateDir)
+	rowsBefore, err := testkit.ReadQueryLogStateDir(topicStepCtx(t), d.StateDir)
 	if err != nil {
 		t.Fatalf("ReadQueryLogStateDir: %v", err)
 	}
@@ -770,7 +772,7 @@ func TestTopicSeparation_MessageSearchNeverSeesTopics(t *testing.T) {
 		t.Fatalf("usage after the adds: %+v; want 3 Topics and 5 values", got)
 	}
 
-	rowsMid, err := testkit.ReadQueryLogStateDir(ctx, d.StateDir)
+	rowsMid, err := testkit.ReadQueryLogStateDir(topicStepCtx(t), d.StateDir)
 	if err != nil {
 		t.Fatalf("ReadQueryLogStateDir: %v", err)
 	}
@@ -790,7 +792,7 @@ func TestTopicSeparation_MessageSearchNeverSeesTopics(t *testing.T) {
 			}
 		}
 	}
-	rowsAfter, err := testkit.ReadQueryLogStateDir(ctx, d.StateDir)
+	rowsAfter, err := testkit.ReadQueryLogStateDir(topicStepCtx(t), d.StateDir)
 	if err != nil {
 		t.Fatalf("ReadQueryLogStateDir: %v", err)
 	}
@@ -802,8 +804,8 @@ func TestTopicSeparation_MessageSearchNeverSeesTopics(t *testing.T) {
 		if kvLogRow(first[i]) != kvLogRow(second[i]) {
 			t.Errorf("query-log row %d differs after the Topic adds:\nbefore %+v\nafter  %+v", i, kvLogRow(first[i]), kvLogRow(second[i]))
 		}
-		a, err1 := testkit.ReadQueryResultsStateDir(ctx, d.StateDir, first[i].ID)
-		b, err2 := testkit.ReadQueryResultsStateDir(ctx, d.StateDir, second[i].ID)
+		a, err1 := testkit.ReadQueryResultsStateDir(topicStepCtx(t), d.StateDir, first[i].ID)
+		b, err2 := testkit.ReadQueryResultsStateDir(topicStepCtx(t), d.StateDir, second[i].ID)
 		if err1 != nil || err2 != nil {
 			t.Fatalf("ReadQueryResultsStateDir: %v, %v", err1, err2)
 		}
@@ -821,12 +823,12 @@ func TestTopicSeparation_MessageSearchNeverSeesTopics(t *testing.T) {
 	// SP-2: inline merge, an outstanding deferred move and its completion
 	// preserve every message result, ranking, score and cursor byte.
 	requireCanonical(t, "message separation inline merge", amMergeOn(t, d, testkit.StatusSurfaceCLI, keys3[0], keys3[1]), core.TopicMergeResult{Outcome: core.TopicOutcomeMerged})
-	requireSnapshot(t, "message pages after inline merge", kvQueryPages(t, topicStepCtx(t), d, queries), pagesBefore)
+	requireSnapshot(t, "message pages after inline merge", kvQueryPages(t, ctx, d, queries), pagesBefore)
 	deferred := topicAddKey(t)
 	for _, batch := range testkit.TopicValueBatches(testkit.TopicStoreBulkValues(testkit.TopicMergeDeferredCount)) {
 		add := topicAddReq(deferred)
 		add.Input = testkit.TopicInput{Mode: testkit.TopicInputFile, Items: testkit.TopicItemStrings(batch)}
-		kvAddOn(t, topicStepCtx(t), d, testkit.StatusSurfaceCLI, add)
+		kvAddOn(t, ctx, d, testkit.StatusSurfaceCLI, add)
 	}
 	merged := amMergeOn(t, d, testkit.StatusSurfaceMCP, keys3[0], deferred)
 	if merged.Rejected() || merged.Merge == nil || merged.Merge.Outcome != core.TopicOutcomeMerged {
@@ -835,10 +837,10 @@ func TestTopicSeparation_MessageSearchNeverSeesTopics(t *testing.T) {
 	if _, outstanding := testkit.TopicCleanupOutstanding(t, d.StateDir); !outstanding {
 		t.Fatal("merge did not leave deferred work while cleanup held")
 	}
-	requireSnapshot(t, "message pages with outstanding move", kvQueryPages(t, topicStepCtx(t), d, queries), pagesBefore)
+	requireSnapshot(t, "message pages with outstanding move", kvQueryPages(t, ctx, d, queries), pagesBefore)
 	testkit.ReleaseTopicCleanupHold(t, hold)
 	testkit.WaitTopicCleanupDone(t, d.StateDir)
-	requireSnapshot(t, "message pages after completion", kvQueryPages(t, topicStepCtx(t), d, queries), pagesBefore)
+	requireSnapshot(t, "message pages after completion", kvQueryPages(t, ctx, d, queries), pagesBefore)
 
 	// SP-1: the distinctive word, searched in every mode and with the
 	// filter, appears in no result.
@@ -946,7 +948,7 @@ func clipStrings(hits []testkit.TopicSearchHit) []testkit.TopicSearchHit {
 // whichever Topic of the owner it joined.
 func TestTopicSearch_AddedValuesAreFoundAtOnce(t *testing.T) {
 	t.Parallel()
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	d := kvStart(t, nil)
 	first, second := topicAddKey(t), topicAddKey(t)
 	steps := []struct {
@@ -977,7 +979,7 @@ func TestTopicSearch_AddedValuesAreFoundAtOnce(t *testing.T) {
 
 func TestTopicReadBack_ValuesByteForByteInCallOrder(t *testing.T) {
 	t.Parallel()
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	d := kvStart(t, nil)
 	bot := kvBot(d)
 	key := testkit.TopicKeyPlaceholder
@@ -1012,7 +1014,7 @@ func TestTopicReadBack_ValuesByteForByteInCallOrder(t *testing.T) {
 
 func TestTopicReadBack_DisplayKeyIsTheCreatingWrittenForm(t *testing.T) {
 	t.Parallel()
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	d := kvStart(t, nil)
 	bot := kvBot(d)
 	values := []string{testkit.TopicAddValueFirst, testkit.TopicAddValueSecond, testkit.TopicAddValueThird}
@@ -1060,7 +1062,7 @@ func TestTopicReadBack_DisplayKeyIsTheCreatingWrittenForm(t *testing.T) {
 
 func TestTopicReadBack_ListIsInFoldedKeyOrder(t *testing.T) {
 	t.Parallel()
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	d := kvStart(t, nil)
 	bot := kvBot(d)
 	written := testkit.TopicReadOrderKeyWritten()
@@ -1081,7 +1083,7 @@ func TestTopicReadBack_ListIsInFoldedKeyOrder(t *testing.T) {
 // after it the old values and then the appended ones in the order sent.
 func TestTopicReadBack_StagedAppendIsInvisibleUntilPublish(t *testing.T) {
 	t.Parallel()
-	ctx := bulkCtx(t)
+	ctx := t.Context()
 	d, pause := startHeldDeployment(t, testkit.TopicBulkLongLeasePeriod)
 	bot := kvBot(d)
 	key := testkit.TopicKeyPlaceholder
@@ -1184,7 +1186,7 @@ func kvValueBytes(values ...string) int64 {
 
 func TestTopicRemove_ExactTextFromEveryInputForm(t *testing.T) {
 	t.Parallel()
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	d := kvStart(t, nil)
 	bot := kvBot(d)
 	keeper := "keeper " + topicRuntimeValue(t, "")
@@ -1296,7 +1298,7 @@ func TestTopicRemove_ExactTextFromEveryInputForm(t *testing.T) {
 
 func TestTopicRemove_TablesReadAsDocumented(t *testing.T) {
 	t.Parallel()
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	d := kvStart(t, nil)
 	key := topicAddKey(t)
 	vals := []string{testkit.TopicAddValueFirst, testkit.TopicAddValueSecond, testkit.TopicAddValueThird}
@@ -1340,7 +1342,7 @@ func TestTopicRemove_TablesReadAsDocumented(t *testing.T) {
 
 func TestTopicRemove_LastValueDeletesTheTopic(t *testing.T) {
 	t.Parallel()
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	d := kvStart(t, nil)
 	set := testkit.TopicKeyFoldSets[0]
 	other := topicAddKey(t)
@@ -1397,7 +1399,7 @@ func TestTopicRemove_LastValueDeletesTheTopic(t *testing.T) {
 
 func TestTopicDelete_ReportsValuesAndFreesUsage(t *testing.T) {
 	t.Parallel()
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	d := kvStart(t, nil)
 	set := testkit.TopicKeyFoldSets[0]
 	keep := topicAddKey(t)
@@ -1500,7 +1502,7 @@ func kvAliasFormReq(op testkit.TopicOp, key string, items []string, mode testkit
 
 func TestTopicAliasInputForms_IdenticalResults(t *testing.T) {
 	t.Parallel()
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	d := kvStart(t, nil)
 	add, remove := testkit.TopicOpAliasAdd, testkit.TopicOpAliasRemove
 	first := testkit.TopicAddValueFirst
@@ -1584,7 +1586,7 @@ func TestTopicAliasInputForms_IdenticalResults(t *testing.T) {
 
 func TestTopicAliasInputForms_TableAndJSON(t *testing.T) {
 	t.Parallel()
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	d := kvStart(t, nil)
 	add, remove := testkit.TopicOpAliasAdd, testkit.TopicOpAliasRemove
 	keys := []string{topicAddKey(t), topicAddKey(t), topicAddKey(t)}
@@ -1657,7 +1659,7 @@ func TestTopicAliasInputForms_TableAndJSON(t *testing.T) {
 
 func TestTopicAliasKeys_TrimmedWrittenForm(t *testing.T) {
 	t.Parallel()
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	d := kvStart(t, nil)
 	add, remove := testkit.TopicOpAliasAdd, testkit.TopicOpAliasRemove
 	key, value := topicAddKey(t), testkit.TopicAddValueFirst
@@ -1710,7 +1712,7 @@ func kvRunAliasRefusalRow(t *testing.T, ctx context.Context, d *testkit.MatrixDe
 
 func TestTopicAliasKeys_RefusedWithTheRulesText(t *testing.T) {
 	t.Parallel()
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	d := kvStart(t, nil)
 	key, value := topicAddKey(t), testkit.TopicAddValueFirst
 	kvAddOn(t, ctx, d, testkit.StatusSurfaceCLI, topicAddReq(key, value))
@@ -1735,13 +1737,16 @@ func TestTopicAliasKeys_RefusedWithTheRulesText(t *testing.T) {
 }
 
 // kvBridgeCall calls op's tool on a bridge session with the exact argument
-// bytes raw and returns the refusal it gets; an alias result is a failure.
+// bytes raw, under its own topicStepTimeout, and returns the refusal it
+// gets; an alias result is a failure.
 func kvBridgeRefusal(t *testing.T, ctx context.Context, session *sdk.ClientSession, op testkit.TopicOp, raw json.RawMessage) testkit.TopicResult {
 	t.Helper()
 	o, err := testkit.TopicOperationFor(op)
 	if err != nil {
 		t.Fatalf("testkit.TopicOperationFor: %v", err)
 	}
+	ctx, cancel := context.WithTimeout(ctx, topicStepTimeout)
+	defer cancel()
 	res, err := session.CallTool(ctx, &sdk.CallToolParams{Name: o.Tool, Arguments: raw})
 	if err != nil {
 		t.Fatalf("bridge %s: %v", o.Tool, err)
@@ -1754,7 +1759,7 @@ func kvBridgeRefusal(t *testing.T, ctx context.Context, session *sdk.ClientSessi
 
 func TestTopicAliasRaw_InvalidUTF8MatchesTheCLI(t *testing.T) {
 	t.Parallel()
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	d := kvStart(t, nil)
 	bridge := spawnBridgeDeclaring(t, d.StateDir, d.Serve.MCPPort, declareNamedVar(testkit.RosterBotFresh.Poster))
 	for _, op := range []testkit.TopicOp{testkit.TopicOpAliasAdd, testkit.TopicOpAliasRemove} {
@@ -1795,7 +1800,7 @@ func TestTopicSearch_SemanticHybridLivenessAfterEachWrite(t *testing.T) {
 		t.Run(surface, func(t *testing.T) {
 			t.Parallel()
 			d, bot := tsSemanticStart(t)
-			ctx, tg := topicStepCtx(t), matrixTopicTarget(d)
+			ctx, tg := t.Context(), matrixTopicTarget(d)
 			for _, step := range []struct {
 				name      string
 				request   testkit.TopicRequest

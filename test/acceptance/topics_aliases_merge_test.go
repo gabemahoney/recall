@@ -28,8 +28,8 @@ package acceptance
 //   - TestTopicAliases_SameAliasForTwoOwners.
 //   - TestTopicAliasesConcurrent_* (the add racing an alias add).
 //
-// Every test starts its own deployment and calls t.Parallel(); each call has
-// its own deadline (topicStepCtx), never a shared parent's.
+// Every test starts its own deployment and calls t.Parallel(). The testkit
+// runners bound each call independently of setup and other calls.
 
 import (
 	"context"
@@ -201,7 +201,7 @@ func TestTopicAliases_AnyKeyAddressesTheTopic(t *testing.T) {
 			{"padded upper case", func(s string) string { return testkit.TopicAliasPaddedAddress(strings.ToUpper(s)) }},
 		} {
 			t.Run(surface+"/"+casing.name, func(t *testing.T) {
-				ctx := topicStepCtx(t)
+				ctx := t.Context()
 				amWalk(t, ctx, d, surface, casing.spell)
 			})
 		}
@@ -220,7 +220,7 @@ func amNoSuchTopic(t *testing.T, ctx context.Context, d *testkit.MatrixDeploymen
 
 func TestTopicAliases_DisplayKeyAndListShapes(t *testing.T) {
 	t.Parallel()
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	d := kvStart(t, nil)
 	key, a, b := topicAddKey(t), amWord(t), amWord(t)
 	other, otherValue := topicAddKey(t), topicRuntimeValue(t, "v")
@@ -308,7 +308,7 @@ func amWantTableRefused(t *testing.T, ctx context.Context, d *testkit.MatrixDepl
 // the display key promotes the alias.
 func TestTopicAliases_DemoItemOne(t *testing.T) {
 	t.Parallel()
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	d := kvStart(t, nil)
 	person, alias := testkit.TopicKeyPlaceholder, testkit.TopicAliasWombat
 	other := testkit.TopicAliasPlatypus
@@ -390,7 +390,7 @@ func amWantHits(t *testing.T, ctx context.Context, d *testkit.MatrixDeployment, 
 // the moment alias remove returns. Another Topic is never matched.
 func TestTopicAliases_LexicalMatchingAtOnce(t *testing.T) {
 	t.Parallel()
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	d := kvStart(t, nil)
 	bot := kvBot(d)
 	key, other := topicAddKey(t), topicAddKey(t)
@@ -423,7 +423,7 @@ func TestTopicAliases_LexicalMatchingAtOnce(t *testing.T) {
 // sees only its own through it, by get and by lexical search.
 func TestTopicAliases_SameAliasForTwoOwners(t *testing.T) {
 	t.Parallel()
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	d := kvStart(t, nil)
 	bots := []testkit.SurfaceCaller{
 		testkit.CallerLiteral(testkit.TopicUsageBotOne.Owner),
@@ -501,7 +501,7 @@ func amConcurrent(t *testing.T, ctx context.Context, d *testkit.MatrixDeployment
 // owner's usage and the key documents are consistent.
 func TestTopicAliasesConcurrent_SameAliasOnThreeTopics(t *testing.T) {
 	t.Parallel()
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	d := kvStart(t, nil)
 	const rounds, topics = 3, 3
 	for round := range rounds {
@@ -550,7 +550,7 @@ func TestTopicAliasesConcurrent_SameAliasOnThreeTopics(t *testing.T) {
 // never neither, and the figures are consistent.
 func TestTopicAliasesConcurrent_AddRacingAliasAdd(t *testing.T) {
 	t.Parallel()
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	d := kvStart(t, nil)
 	const rounds = 6
 	var addFirst, aliasFirst int
@@ -588,7 +588,7 @@ func TestTopicAliasesConcurrent_AddRacingAliasAdd(t *testing.T) {
 // independent deployments and verify survivor state separately from the result.
 func amMergeOn(t *testing.T, d *testkit.MatrixDeployment, surface, into, from string) testkit.TopicResult {
 	t.Helper()
-	return d.TopicOn(t, topicStepCtx(t), surface, testkit.TopicMergeReq(into, from), kvBot(d))
+	return d.TopicOn(t, t.Context(), surface, testkit.TopicMergeReq(into, from), kvBot(d))
 }
 
 func TestTopicMerge_DemoAndFormerKeys(t *testing.T) {
@@ -597,7 +597,7 @@ func TestTopicMerge_DemoAndFormerKeys(t *testing.T) {
 	for _, surface := range amSurfaces {
 		t.Run(surface, func(t *testing.T) {
 			d := kvStart(t, nil)
-			ctx := topicStepCtx(t)
+			ctx := t.Context()
 			into, from := testkit.TopicKeyPlaceholder, testkit.TopicMergeDemoFrom
 			alias, fromAlias := testkit.TopicMergeDemoAlias, testkit.TopicAliasPlatypus
 			a, b := testkit.TopicAddValueFirst, testkit.TopicAddValueSecond
@@ -646,7 +646,7 @@ func TestTopicMerge_DemoAndFormerKeys(t *testing.T) {
 func TestTopicMerge_NoopOutcomesPreserveState(t *testing.T) {
 	t.Parallel()
 	d := kvStart(t, nil)
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	keys := testkit.TopicAddKeys(3)
 	for _, k := range keys[:2] {
 		kvAddOn(t, ctx, d, testkit.StatusSurfaceCLI, topicAddReq(k, testkit.TopicAddValueFirst))
@@ -656,7 +656,7 @@ func TestTopicMerge_NoopOutcomesPreserveState(t *testing.T) {
 	for _, tc := range []struct{ into, from, missing string }{
 		{keys[0], testkit.TopicAliasWombat, ""}, {keys[2], keys[1], core.TopicMissingIntoKey}, {keys[0], keys[2], core.TopicMissingFromKey}, {keys[2], topicAddKey(t), core.TopicMissingBoth},
 	} {
-		results := d.Topic(t, topicStepCtx(t), testkit.TopicMergeReq(tc.into, tc.from), kvBot(d))
+		results := d.Topic(t, ctx, testkit.TopicMergeReq(tc.into, tc.from), kvBot(d))
 		if err := testkit.CheckTopicEquivalence(results); err != nil {
 			t.Error(err)
 		}
@@ -668,7 +668,7 @@ func TestTopicMerge_NoopOutcomesPreserveState(t *testing.T) {
 			requireCanonical(t, "no-op", r, core.TopicMergeResult{Outcome: outcome, Missing: tc.missing})
 		}
 	}
-	requireSnapshot(t, "no-op merges", bulkSnapshot(t, topicStepCtx(t), d, kvBot(d), keys...), before)
+	requireSnapshot(t, "no-op merges", bulkSnapshot(t, ctx, d, kvBot(d), keys...), before)
 }
 
 func TestTopicMergeConcurrent_ResultsAndStateHaveASerialOrder(t *testing.T) {
@@ -686,7 +686,7 @@ func TestTopicMergeConcurrent_ResultsAndStateHaveASerialOrder(t *testing.T) {
 		t.Run(fmt.Sprint(i, "/", mutation.Op), func(t *testing.T) {
 			t.Parallel()
 			run := func(order int, flip bool) string {
-				ctx := topicStepCtx(t)
+				ctx := t.Context()
 				d := kvStart(t, nil)
 				kvAddOn(t, ctx, d, testkit.StatusSurfaceCLI, topicAddReq(keys[0], testkit.TopicAddValueFirst))
 				kvAddOn(t, ctx, d, testkit.StatusSurfaceMCP, topicAddReq(keys[1], testkit.TopicAddValueSecond, testkit.TopicAddValueFirst))

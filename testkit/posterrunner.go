@@ -436,6 +436,8 @@ func RunCLIPoster(ctx context.Context, h *ServeHarness, req PosterRequest) (Post
 	if err != nil {
 		return PosterResult{}, err
 	}
+	ctx, cancel := context.WithTimeout(ctx, surfaceCallTimeout)
+	defer cancel()
 	cmd := exec.CommandContext(ctx, h.BinPath, args...)
 	cmd.Env = append(sanitisedServeEnv(), h.Env...)
 	if err := CheckSidecarEnv(cmd.Env); err != nil {
@@ -830,6 +832,8 @@ func RunCLIPosterHelp(ctx context.Context, h *ServeHarness, op PosterOp) (string
 		return "", err
 	}
 	args := append(append([]string{"--state-dir", h.StateDir}, o.Command...), "--help")
+	ctx, cancel := context.WithTimeout(ctx, surfaceCallTimeout)
+	defer cancel()
 	cmd := exec.CommandContext(ctx, h.BinPath, args...)
 	cmd.Env = append(sanitisedServeEnv(), h.Env...)
 	if err := CheckSidecarEnv(cmd.Env); err != nil {
@@ -838,7 +842,7 @@ func RunCLIPosterHelp(ctx context.Context, h *ServeHarness, op PosterOp) (string
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
+	if err := cliRunErr(ctx, cmd.Run()); err != nil {
 		return "", fmt.Errorf("recall %s --help: %w\n--- stderr ---\n%s", strings.Join(o.Command, " "), err, stderr.String())
 	}
 	return stdout.String(), nil

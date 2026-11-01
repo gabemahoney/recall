@@ -252,7 +252,7 @@ func TestTopicsLogging_SuccessParityAndPrivacy(t *testing.T) {
 					r.Owner = testkit.TopicOwnerArg(owner)
 				}
 				t.Run(fmt.Sprintf("%02d_%s", i, r.Op), func(t *testing.T) {
-					ctx := topicStepCtx(t)
+					ctx := t.Context()
 					if i == 8 {
 						target := testkit.RosterBotFresh.Poster
 						if admin {
@@ -317,7 +317,7 @@ func TestTopicsLogging_SuccessParityAndPrivacy(t *testing.T) {
 					t.Fatalf("Topic wrote results: %d %v", n, err)
 				}
 				refused := testkit.TopicRequest{Op: testkit.TopicOpUsage, Owner: testkit.TopicOwnerArg(owner)}
-				for _, res := range d.Topic(t, topicStepCtx(t), refused, d.Caller(testkit.RosterBotFresh)) {
+				for _, res := range d.Topic(t, t.Context(), refused, d.Caller(testkit.RosterBotFresh)) {
 					if !res.Rejected() {
 						t.Fatal("privacy refusal control accepted")
 					}
@@ -429,7 +429,7 @@ func TestTopicsLogging_RefusalTable(t *testing.T) {
 	for _, key := range []string{testkit.TopicKeyPlaceholder, testkit.TopicAliasWombat} {
 		r := testkit.TopicLoggingBaseRequest(testkit.TopicOpAdd)
 		r.Key = testkit.TopicKeyArg(key)
-		if d.TopicOn(t, topicStepCtx(t), testkit.StatusSurfaceMCP, r, bot).Rejected() {
+		if d.TopicOn(t, t.Context(), testkit.StatusSurfaceMCP, r, bot).Rejected() {
 			t.Fatal("conflict seed refused")
 		}
 	}
@@ -465,7 +465,7 @@ func TestTopicsLogging_Continuations(t *testing.T) {
 							for _, v := range seed.Values {
 								r.Values = append(r.Values, string(v))
 							}
-							if d.TopicOn(t, topicStepCtx(t), testkit.StatusSurfaceMCP, r, d.Admin()).Rejected() {
+							if d.TopicOn(t, t.Context(), testkit.StatusSurfaceMCP, r, d.Admin()).Rejected() {
 								t.Fatal("owner chain seed refused")
 							}
 						}
@@ -476,7 +476,7 @@ func TestTopicsLogging_Continuations(t *testing.T) {
 						for _, v := range seed.Values {
 							r.Values = append(r.Values, string(v))
 						}
-						if d.TopicOn(t, topicStepCtx(t), testkit.StatusSurfaceMCP, r, bot).Rejected() {
+						if d.TopicOn(t, t.Context(), testkit.StatusSurfaceMCP, r, bot).Rejected() {
 							t.Fatal("chain seed refused")
 						}
 					}
@@ -501,7 +501,7 @@ func TestTopicsLogging_Continuations(t *testing.T) {
 				for _, surface := range amSurfaces {
 					before := len(loggingRows(t, d))
 					start := time.Now()
-					pages := d.TopicPages(t, topicStepCtx(t), req, caller, testkit.TopicReadChainSize(), surface)
+					pages := d.TopicPages(t, t.Context(), req, caller, testkit.TopicReadChainSize(), surface)
 					end := time.Now()
 					rows := loggingRows(t, d)
 					if len(rows) != before+len(pages) {
@@ -556,8 +556,8 @@ func TestTopicsLogging_NoRowsAndInvisible(t *testing.T) {
 				a, b = on.Admin(), off.Admin()
 			}
 			for _, surface := range amSurfaces {
-				x := on.TopicOn(t, topicStepCtx(t), surface, r, a)
-				y := off.TopicOn(t, topicStepCtx(t), surface, r, b)
+				x := on.TopicOn(t, t.Context(), surface, r, a)
+				y := off.TopicOn(t, t.Context(), surface, r, b)
 				if !slices.Equal(x.Output, y.Output) || x.ErrorText != y.ErrorText || x.ExitCode != y.ExitCode || x.IsError != y.IsError {
 					t.Fatalf("%s %s logging changed response", r.Op, surface)
 				}
@@ -565,13 +565,13 @@ func TestTopicsLogging_NoRowsAndInvisible(t *testing.T) {
 		}
 	}
 	// The owners operation's owner caller is refused too, with the switch off.
-	off.Topic(t, topicStepCtx(t), testkit.TopicRequest{Op: testkit.TopicOpOwners}, off.Caller(testkit.RosterBotFresh))
+	off.Topic(t, t.Context(), testkit.TopicRequest{Op: testkit.TopicOpOwners}, off.Caller(testkit.RosterBotFresh))
 	if len(loggingRows(t, off)) != 0 {
 		t.Fatal("log-off deployment wrote Topic rows")
 	}
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	before := len(loggingRows(t, on))
-	invBefore := invocationRows(t, ctx, on.StateDir)
+	invBefore := invocationRows(t, topicStepCtx(t), on.StateDir)
 	r := testkit.TopicRequest{Op: testkit.TopicOpUsage, Key: testkit.TopicKeyArg(testkit.TopicKeyPlaceholder)}
 	cli, err := testkit.RunCLITopic(ctx, on.CLI, r, on.Caller(testkit.RosterBotFresh))
 	if err != nil {
@@ -584,7 +584,7 @@ func TestTopicsLogging_NoRowsAndInvisible(t *testing.T) {
 	if !cli.Rejected() || !mcp.Rejected() {
 		t.Fatal("tier1 fixture accepted")
 	}
-	if len(loggingRows(t, on)) != before || invocationRows(t, ctx, on.StateDir) != invBefore+2 {
+	if len(loggingRows(t, on)) != before || invocationRows(t, topicStepCtx(t), on.StateDir) != invBefore+2 {
 		t.Fatal("tier1 wrote query rows or missed invocation rows")
 	}
 }
@@ -592,7 +592,7 @@ func TestTopicsLogging_NoRowsAndInvisible(t *testing.T) {
 func TestTopicsLogging_MessageRowsStayDistinct(t *testing.T) {
 	t.Parallel()
 	d := loggingDeployment(t, true, nil)
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	before := len(loggingRows(t, d))
 	q := testkit.SurfaceRequest{Mode: string(coretype.RetrievalModeBrowse), K: ptr(1), Caller: d.Admin()}
 	fresh := d.Query(t, ctx, q)
@@ -611,7 +611,7 @@ func TestTopicsLogging_MessageRowsStayDistinct(t *testing.T) {
 	}
 	// Topic calls interleaved between the message origin and its continuation.
 	for _, op := range []testkit.TopicOp{testkit.TopicOpUsage, testkit.TopicOpGet, testkit.TopicOpSearch} {
-		d.Topic(t, topicStepCtx(t), testkit.TopicLoggingBaseRequest(op), d.Caller(testkit.RosterBotFresh))
+		d.Topic(t, ctx, testkit.TopicLoggingBaseRequest(op), d.Caller(testkit.RosterBotFresh))
 	}
 	for _, surface := range amSurfaces {
 		o := fresh[surface]
@@ -620,9 +620,9 @@ func TestTopicsLogging_MessageRowsStayDistinct(t *testing.T) {
 		}
 		req := testkit.SurfaceRequest{Cursor: *o.Page.NextCursor, Caller: d.Admin()}
 		if surface == testkit.StatusSurfaceCLI {
-			d.QueryCLI(t, topicStepCtx(t), req)
+			d.QueryCLI(t, ctx, req)
 		} else {
-			d.QueryMCP(t, topicStepCtx(t), req)
+			d.QueryMCP(t, ctx, req)
 		}
 	}
 	rows = loggingRows(t, d)
@@ -646,7 +646,7 @@ func TestTopicsLogging_MessageRowsStayDistinct(t *testing.T) {
 	}
 	// A fresh caller refusal is a message row as well.
 	q.Caller = d.WrongSecret()
-	d.Query(t, topicStepCtx(t), q)
+	d.Query(t, ctx, q)
 	rows = loggingRows(t, d)
 	topics := 0
 	for _, r := range rows {
@@ -670,7 +670,7 @@ func TestTopicsLogging_EncodingAndPresence(t *testing.T) {
 		r := testkit.TopicLoggingBaseRequest(testkit.TopicOpGet)
 		r.Key = testkit.TopicKeyArg(key)
 		before := len(loggingRows(t, d))
-		d.Topic(t, topicStepCtx(t), r, bot)
+		d.Topic(t, t.Context(), r, bot)
 		rows := loggingRows(t, d)
 		for _, e := range rows[before:] {
 			if p := testkit.DecodeTopicLogParams(t, e); p.Key == nil || *p.Key != key {
@@ -686,7 +686,7 @@ func TestTopicsLogging_EncodingAndPresence(t *testing.T) {
 		// CLI positional syntax cannot distinguish an absent list from [];
 		// explicit empty presence is verified through MCP and direct core.
 		before := len(loggingRows(t, d))
-		res, err := testkit.RunMCPTopic(topicStepCtx(t), d.Serve, r, bot)
+		res, err := testkit.RunMCPTopic(t.Context(), d.Serve, r, bot)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -707,11 +707,11 @@ func TestTopicsLogging_EncodingAndPresence(t *testing.T) {
 		for _, c := range testkit.TopicRawAliasCases(op) {
 			t.Run(string(op)+"/"+c.Name, func(t *testing.T) {
 				before := len(loggingRows(t, d))
-				cr, err := testkit.RunCLITopic(topicStepCtx(t), d.CLI, c.CLI, bot)
+				cr, err := testkit.RunCLITopic(t.Context(), d.CLI, c.CLI, bot)
 				if err != nil {
 					t.Fatal(err)
 				}
-				mr, err := testkit.RunMCPTopicRaw(topicStepCtx(t), d.Serve, op, c.Args, bot)
+				mr, err := testkit.RunMCPTopicRaw(t.Context(), d.Serve, op, c.Args, bot)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -743,11 +743,11 @@ func TestTopicsLogging_EncodingAndPresence(t *testing.T) {
 		}
 		t.Run(c.Name, func(t *testing.T) {
 			before := len(loggingRows(t, d))
-			cr, err := testkit.RunCLITopic(topicStepCtx(t), d.CLI, r, bot)
+			cr, err := testkit.RunCLITopic(t.Context(), d.CLI, r, bot)
 			if err != nil {
 				t.Fatal(err)
 			}
-			mr, err := testkit.RunMCPTopicRaw(topicStepCtx(t), d.Serve, testkit.TopicOpDelete, c.Args, bot)
+			mr, err := testkit.RunMCPTopicRaw(t.Context(), d.Serve, testkit.TopicOpDelete, c.Args, bot)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -779,7 +779,7 @@ func TestTopicsLogging_EncodingAndPresence(t *testing.T) {
 
 func loggingRefusalPair(t *testing.T, d *testkit.MatrixDeployment, r testkit.TopicRequest, c testkit.SurfaceCaller, tier core.TopicTier, empty bool, want string) {
 	t.Helper()
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	before := len(loggingRows(t, d))
 	start := time.Now()
 	results := d.Topic(t, ctx, r, c)
@@ -820,7 +820,7 @@ func loggingSeed(t *testing.T, d *testkit.MatrixDeployment, seeds []testkit.Topi
 	t.Helper()
 	for _, seed := range seeds {
 		r := testkit.TopicRequest{Op: testkit.TopicOpAdd, Key: testkit.TopicKeyArg(seed.Key), Values: testkit.TopicItemStrings(seed.Values)}
-		if res := d.TopicOn(t, topicStepCtx(t), testkit.StatusSurfaceMCP, r, d.Caller(testkit.RosterBotFresh)); res.Rejected() {
+		if res := d.TopicOn(t, t.Context(), testkit.StatusSurfaceMCP, r, d.Caller(testkit.RosterBotFresh)); res.Rejected() {
 			t.Fatal("logging scenario seed refused")
 		}
 	}
@@ -889,10 +889,10 @@ func TestTopicsLogging_BoundsAndCaps(t *testing.T) {
 		bot := d.Caller(testkit.RosterBotFresh)
 		for _, keys := range [][]string{sc.IntoKeys, sc.FromKeys} {
 			r := testkit.TopicRequest{Op: testkit.TopicOpAdd, Key: testkit.TopicKeyArg(keys[0]), Values: []string{string(sc.Value)}}
-			if d.TopicOn(t, topicStepCtx(t), testkit.StatusSurfaceMCP, r, bot).Rejected() {
+			if d.TopicOn(t, t.Context(), testkit.StatusSurfaceMCP, r, bot).Rejected() {
 				t.Fatal("merge bound value seed refused")
 			}
-			if d.TopicOn(t, topicStepCtx(t), testkit.StatusSurfaceMCP, testkit.TopicAliasReq(testkit.TopicOpAliasAdd, keys[0], keys[1:]...), bot).Rejected() {
+			if d.TopicOn(t, t.Context(), testkit.StatusSurfaceMCP, testkit.TopicAliasReq(testkit.TopicOpAliasAdd, keys[0], keys[1:]...), bot).Rejected() {
 				t.Fatal("merge bound alias seed refused")
 			}
 		}
@@ -963,7 +963,7 @@ func TestTopicsLogging_EmbeddingModeContinuations(t *testing.T) {
 		req.K = testkit.TopicKArg(1)
 		for _, surface := range pgSurfaces {
 			before, start := len(loggingRows(t, d)), time.Now()
-			pages := d.TopicPages(t, topicStepCtx(t), req, kvBot(d), 0, surface)
+			pages := d.TopicPages(t, t.Context(), req, kvBot(d), 0, surface)
 			end, rows := time.Now(), loggingRows(t, d)
 			if len(pages) < 2 || len(rows) != before+len(pages) {
 				t.Fatal("embedding pages did not each log a pair")

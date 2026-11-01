@@ -143,6 +143,8 @@ func RunCLIStatusOutputCaller(ctx context.Context, h *ServeHarness, asJSON bool,
 	if asJSON {
 		args = append(args, "--json")
 	}
+	ctx, cancel := context.WithTimeout(ctx, surfaceCallTimeout)
+	defer cancel()
 	cmd, err := cliCommand(ctx, h, args, c)
 	if err != nil {
 		return nil, c.redactErr(fmt.Errorf("recall status: %w", err))
@@ -150,7 +152,7 @@ func RunCLIStatusOutputCaller(ctx context.Context, h *ServeHarness, asJSON bool,
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
+	if err := cliRunErr(ctx, cmd.Run()); err != nil {
 		return nil, c.redactErr(fmt.Errorf("recall status: %w\n--- stderr ---\n%s", err, stderr.String()))
 	}
 	return stdout.Bytes(), nil

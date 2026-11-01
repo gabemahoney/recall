@@ -6,7 +6,6 @@ package acceptance
 // it neither replays a request nor manufactures a successful write.
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"reflect"
 	"slices"
@@ -40,8 +39,7 @@ func TestTopicsRetry_InterveningChangesUseCurrentState(t *testing.T) {
 }
 func runTopicRetry(t *testing.T, tc, final testkit.TopicRetryCase, phase string, changes []testkit.TopicRequest) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), topicsBulkTimeout)
-	defer cancel()
+	ctx := t.Context()
 	control := testkit.NewTopicWriteControl(t)
 	d := startUnseededTopicDeployment(t, nil, control.Env())
 	bot := d.Caller(testkit.RosterBotFresh)
@@ -131,8 +129,7 @@ func runTopicRetry(t *testing.T, tc, final testkit.TopicRetryCase, phase string,
 
 func TestTopicsRetry_ExhaustionDoesNotImplyRollback(t *testing.T) {
 	t.Parallel()
-	ctx, cancel := context.WithTimeout(t.Context(), topicsBulkTimeout)
-	defer cancel()
+	ctx := t.Context()
 	tc := testkit.TopicRetryCases()[0]
 	control := testkit.NewTopicWriteControl(t)
 	d := startUnseededTopicDeployment(t, nil, control.Env())

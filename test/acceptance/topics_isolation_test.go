@@ -494,12 +494,7 @@ func TestTopicIsolation_BotAResponsesIgnoreBotB(t *testing.T) {
 						var lines []string
 						var rows []core.TopicSearchRow
 						pending := int64(0)
-						// Bound this complete pagination step independently of prior steps.
-						pages := func() []testkit.TopicResult {
-							ctx, cancel := context.WithTimeout(t.Context(), topicStepTimeout)
-							defer cancel()
-							return d.TopicPages(t, ctx, req, botA, 0, surface)
-						}()
+						pages := d.TopicPages(t, t.Context(), req, botA, 0, surface)
 						for _, page := range pages {
 							if page.Rejected() || page.Search == nil || page.Search.NotYetSearchable == nil {
 								t.Fatal("semantic isolation read did not answer")

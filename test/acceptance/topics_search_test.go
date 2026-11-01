@@ -210,7 +210,7 @@ func TestTopicSearch_LexicalMatches(t *testing.T) {
 	for _, c := range testkit.TopicSearchCases {
 		t.Run(c.Name, func(t *testing.T) {
 			t.Parallel()
-			ctx := topicStepCtx(t)
+			ctx := t.Context()
 			req := tsLexical(c.Text)
 			within := c.Key != ""
 			if within {
@@ -230,7 +230,7 @@ func TestTopicSearch_KeyLimitsTheSearch(t *testing.T) {
 	t.Parallel()
 	d, bot := tsStart(t)
 	tg := matrixTopicTarget(d)
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	text := testkit.TopicSearchWordA
 	across := tsSearch(t, ctx, tg, tsLexical(text), bot)
 	for _, key := range []string{testkit.TopicSearchKeyHarbor, testkit.TopicSearchKeyMeadow, testkit.TopicSearchKeyKestrel} {
@@ -244,7 +244,7 @@ func TestTopicSearch_KeyLimitsTheSearch(t *testing.T) {
 			t.Fatalf("test-setup: no hit of %q across Topics for %q", key, text)
 		}
 		t.Run(key, func(t *testing.T) {
-			ctx := topicStepCtx(t)
+			ctx := t.Context()
 			tsRequireHits(t, "within "+key, tsSearch(t, ctx, tg, tsIn(tsLexical(text), key), bot), true, want)
 			// The key matches in any casing.
 			upper := tsIn(tsLexical(text), strings.ToUpper(key))
@@ -255,7 +255,7 @@ func TestTopicSearch_KeyLimitsTheSearch(t *testing.T) {
 
 func TestTopicSearch_TopicNotFound(t *testing.T) {
 	t.Parallel()
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	d, bot := tsStart(t)
 	tg := matrixTopicTarget(d)
 	req := tsIn(tsLexical(testkit.TopicSearchWordA), testkit.TopicKeyPlaceholder)
@@ -283,7 +283,7 @@ func TestTopicSearch_Ordering(t *testing.T) {
 
 	t.Run("ties by folded display key then position", func(t *testing.T) {
 		t.Parallel()
-		ctx := topicStepCtx(t)
+		ctx := t.Context()
 		r := tsSearch(t, ctx, tg, tsLexical(testkit.TopicSearchWordD), bot)
 		if got := testkit.TopicSearchHits(r); !slices.Equal(got, testkit.TopicSearchTieHits) {
 			t.Errorf("hits %q; want %q", got, testkit.TopicSearchTieHits)
@@ -297,7 +297,7 @@ func TestTopicSearch_Ordering(t *testing.T) {
 
 	t.Run("a value holding the word more often scores higher", func(t *testing.T) {
 		t.Parallel()
-		ctx := topicStepCtx(t)
+		ctx := t.Context()
 		h := testkit.TopicSearchHigherIsBetter
 		r := tsSearch(t, ctx, tg, tsIn(tsLexical(h.Text), h.Key), bot)
 		var better, worse = -1, -1
@@ -316,7 +316,7 @@ func TestTopicSearch_Ordering(t *testing.T) {
 
 	t.Run("a repeated search repeats the result", func(t *testing.T) {
 		t.Parallel()
-		ctx := topicStepCtx(t)
+		ctx := t.Context()
 		for _, req := range []testkit.TopicRequest{tsLexical(testkit.TopicSearchWordA), tsIn(tsLexical(testkit.TopicSearchWordA), testkit.TopicSearchKeyHarbor)} {
 			first := tg.results(t, ctx, req, bot)
 			for range 2 {
@@ -361,7 +361,7 @@ func TestTopicSearch_Tables(t *testing.T) {
 
 	t.Run("across Topics", func(t *testing.T) {
 		t.Parallel()
-		ctx := topicStepCtx(t)
+		ctx := t.Context()
 		req := tsLexical(testkit.TopicSearchWordA)
 		want := []string{"SCORE DISPLAY KEY VALUE"}
 		for _, row := range tsSearch(t, ctx, tg, req, bot).Search.Results {
@@ -374,7 +374,7 @@ func TestTopicSearch_Tables(t *testing.T) {
 
 	t.Run("within one Topic", func(t *testing.T) {
 		t.Parallel()
-		ctx := topicStepCtx(t)
+		ctx := t.Context()
 		req := tsIn(tsLexical(testkit.TopicSearchWordC), testkit.TopicSearchKeyMeadow)
 		want := []string{"SCORE VALUE"}
 		for _, row := range tsSearch(t, ctx, tg, req, bot).Search.Results {
@@ -390,7 +390,7 @@ func TestTopicSearch_Tables(t *testing.T) {
 
 	t.Run("no match", func(t *testing.T) {
 		t.Parallel()
-		ctx := topicStepCtx(t)
+		ctx := t.Context()
 		if got, want := tsTable(t, ctx, d, tsLexical(testkit.TopicSearchWordE), bot), append([]string{"SCORE DISPLAY KEY VALUE"}, complete...); !slices.Equal(got, want) {
 			t.Errorf("table %q; want %q", got, want)
 		}
@@ -398,7 +398,7 @@ func TestTopicSearch_Tables(t *testing.T) {
 
 	t.Run("refusals are one line", func(t *testing.T) {
 		t.Parallel()
-		ctx := topicStepCtx(t)
+		ctx := t.Context()
 		for _, row := range []struct {
 			name string
 			req  testkit.TopicRequest
@@ -483,15 +483,17 @@ func TestTopicSearch_TextAndModeRefusals(t *testing.T) {
 	for _, row := range rows {
 		t.Run(strings.ReplaceAll(row.name, " ", "_"), func(t *testing.T) {
 			t.Parallel()
-			tg.refusal(t, topicStepCtx(t), row.req, bot, row.want)
+			tg.refusal(t, t.Context(), row.req, bot, row.want)
 		})
 	}
 }
 
 // tsSettledEmbeds returns tei's embed request count once two reads a poll
-// apart agree: the deployment's own ingest has stopped embedding.
+// apart agree: the deployment's own ingest has stopped embedding. It fails
+// t if the count has not settled within topicStepTimeout.
 func tsSettledEmbeds(t *testing.T, ctx context.Context, tei *testkit.FakeTEIServer) int64 {
 	t.Helper()
+	deadline := time.Now().Add(topicStepTimeout)
 	prev := tei.EmbedRequests()
 	for {
 		select {
@@ -504,12 +506,15 @@ func tsSettledEmbeds(t *testing.T, ctx context.Context, tei *testkit.FakeTEIServ
 		} else {
 			prev = n
 		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the embed request count did not settle within %s; last %d", topicStepTimeout, prev)
+		}
 	}
 }
 
 func TestTopicSearch_EmbeddingBackendUnavailable(t *testing.T) {
 	t.Parallel()
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	tei := testkit.StartFakeTEIServer(t)
 	d, bot := tsStartModel(t, tei.ModelID(), config.EmbedderEnvVar+"=", config.TEIEndpointEnvVar+"="+tei.URL)
 	tg := matrixTopicTarget(d)
@@ -526,7 +531,7 @@ func TestTopicSearch_EmbeddingBackendUnavailable(t *testing.T) {
 		{"hybrid", testkit.TopicModeArg(core.TopicSearchModeHybrid)},
 	} {
 		t.Run(row.name, func(t *testing.T) {
-			ctx := topicStepCtx(t)
+			ctx := t.Context()
 			tg.refusal(t, ctx, tsInMode(testkit.TopicSearchWordA, row.mode), bot, core.TopicTextEmbedderUnavailable)
 			tg.refusal(t, ctx, tsIn(tsInMode(testkit.TopicSearchWordA, row.mode), testkit.TopicSearchKeyHarbor), bot, core.TopicTextEmbedderUnavailable)
 		})
@@ -572,7 +577,7 @@ func TestTopicSearch_EmbeddingByteLimit(t *testing.T) {
 				over := size.Size > core.TopicEmbeddingBound
 				t.Run(strings.ReplaceAll(size.Name, " ", "_"), func(t *testing.T) {
 					t.Parallel()
-					ctx := topicStepCtx(t)
+					ctx := t.Context()
 					want := core.TopicTextEmbedderUnavailable
 					if over {
 						want = core.TopicSearchTextTooLargeError(int64(size.Size)).Error()
@@ -599,7 +604,7 @@ func TestTopicSearch_EmbeddingByteLimit(t *testing.T) {
 				})
 			}
 			t.Run("lexical search with the embedder in this state", func(t *testing.T) {
-				ctx := topicStepCtx(t)
+				ctx := t.Context()
 				tsRequireHits(t, "lexical", tsSearch(t, ctx, tg, tsLexical(testkit.TopicSearchWordC), bot), false, testkit.TopicSearchCases[2].Want)
 			})
 		})
@@ -613,7 +618,7 @@ func TestTopicSearch_RawText(t *testing.T) {
 	for _, c := range testkit.TopicRawSearchCases() {
 		t.Run(strings.ReplaceAll(c.Name, " ", "_"), func(t *testing.T) {
 			t.Parallel()
-			ctx := topicStepCtx(t)
+			ctx := t.Context()
 			req, ok := cli[c.Name]
 			if !ok {
 				t.Fatalf("test-setup: no CLI request for %q", c.Name)
@@ -657,7 +662,7 @@ func tsMessageQueries(bot testkit.SurfaceCaller) []testkit.SurfaceRequest {
 
 func TestTopicSearch_MessageCorpusSeparation(t *testing.T) {
 	t.Parallel()
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	d := testkit.StartVisibilityMatrix(t, testkit.MatrixOptions{NoStart: true})
 	bot := kvBot(d)
 	d.SeedTopics(t, testkit.TopicsConfigDefaults(), testkit.TopicOwnerSeed{Owner: testkit.RosterBotFresh.Poster, Seeds: testkit.TopicSearchSeeds()})
@@ -747,7 +752,7 @@ func tsSemanticStart(t *testing.T) (*testkit.MatrixDeployment, testkit.SurfaceCa
 func TestTopicSearch_SemanticHybridMatchesCountsAndChains(t *testing.T) {
 	t.Parallel()
 	d, bot := tsSemanticStart(t)
-	tg, ctx := matrixTopicTarget(d), topicStepCtx(t)
+	tg, ctx := matrixTopicTarget(d), t.Context()
 	for _, mode := range []string{core.TopicSearchModeSemantic, core.TopicSearchModeHybrid} {
 		for _, key := range []string{"", testkit.TopicSemanticKeyA} {
 			t.Run(mode+"/"+key, func(t *testing.T) {
@@ -819,7 +824,7 @@ func TestTopicSearch_InterimWithoutVectorsAndNoCurrentModel(t *testing.T) {
 	d := testkit.StartStatusDeployment(t, testkit.MatrixOptions{NoStart: true})
 	d.SeedTopics(t, testkit.TopicsConfigDefaults(), testkit.TopicOwnerSeed{Owner: testkit.RosterBotFresh.Poster, Seeds: testkit.TopicSemanticSeeds()})
 	tsRecordModel(t, d)
-	bot, ctx := kvBot(d), topicStepCtx(t)
+	bot, ctx := kvBot(d), t.Context()
 	// Interim states are stable through one-shot CLI before serve owns work.
 	semantic, err := testkit.RunCLITopic(ctx, d.CLI, tsInMode(testkit.TopicSemanticQuery, nil), bot)
 	if err != nil || semantic.Search == nil || len(semantic.Search.Results) != 0 || semantic.Search.NotYetSearchable == nil || *semantic.Search.NotYetSearchable != 5 {
@@ -852,7 +857,7 @@ func TestTopicSearch_QueryWireAndWholeInputRefusalOutsideGate(t *testing.T) {
 	tei := testkit.StartFakeTEIServer(t)
 	gate := filepath.Join(t.TempDir(), embedgate.EnvLog)
 	d, bot := tsStartModel(t, tei.ModelID(), config.EmbedderEnvVar+"="+config.EmbedderTierTEI, config.TEIEndpointEnvVar+"="+tei.URL, embedgate.EnvLog+"="+gate)
-	tg, ctx := matrixTopicTarget(d), topicStepCtx(t)
+	tg, ctx := matrixTopicTarget(d), t.Context()
 	before := tsSettledEmbeds(t, ctx, tei)
 	readGate := func() []byte {
 		b, err := os.ReadFile(gate)

@@ -775,7 +775,7 @@ func TestCrossSurfaceCursor_TopicHandoff(t *testing.T) {
 			}
 			t.Run(string(op)+" "+from+" to "+to, func(t *testing.T) {
 				t.Parallel()
-				ctx := topicStepCtx(t)
+				ctx := t.Context()
 				c := e.caller(op)
 				native := e.d.TopicPages(t, ctx, csTopicChain(op), c, 0, from)
 				mixed := e.d.TopicPages(t, ctx, csTopicChain(op), c, 0, from, to)
@@ -804,7 +804,7 @@ func TestCrossSurfaceCursor_TopicHandoff(t *testing.T) {
 // requires the cursor to resume to an identical page on both surfaces.
 func TestCrossSurfaceCursor_TopicSurvivesRestart(t *testing.T) {
 	t.Parallel()
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	e := pgStart(t, testkit.TopicsConfigDefaults(), csTopicItems, csTopicItems-1)
 	type issued struct {
 		op     testkit.TopicOp
@@ -859,7 +859,7 @@ func TestCrossSurfaceCursor_TopicSearchHandoff(t *testing.T) {
 			}
 			t.Run(strings.ReplaceAll(sc.name, " ", "_")+"_"+from+"_to_"+to, func(t *testing.T) {
 				t.Parallel()
-				ctx := topicStepCtx(t)
+				ctx := t.Context()
 				native := e.d.TopicPages(t, ctx, csSearchChain(sc.key), e.bot, 0, from)
 				mixed := e.d.TopicPages(t, ctx, csSearchChain(sc.key), e.bot, 0, from, to)
 				if len(native) != csTopicItems || len(mixed) != len(native) {
@@ -887,7 +887,7 @@ func TestCrossSurfaceCursor_TopicSearchHandoff(t *testing.T) {
 // and requires the cursor to resume to an identical page on both surfaces.
 func TestCrossSurfaceCursor_TopicSearchSurvivesRestart(t *testing.T) {
 	t.Parallel()
-	ctx := topicStepCtx(t)
+	ctx := t.Context()
 	e := psStart(t)
 	type issued struct {
 		name   string

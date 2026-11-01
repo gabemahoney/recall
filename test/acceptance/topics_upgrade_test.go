@@ -52,7 +52,7 @@ func tuPrepare(t *testing.T, beforeUpgrade ...func(*testkit.MatrixDeployment)) *
 	u := &topicUpgradeRun{d: d, gate: filepath.Join(t.TempDir(), upgrade.PauseBeforeFlipEnvVar), log: embedGateLogPath(t), calls: filepath.Join(t.TempDir(), fake.EnvFakeCallLogFile), values: testkit.TopicUpgradeServedValues()}
 	tuNewGateLog(t, u)
 	d.Start(t)
-	r := d.TopicOn(t, topicStepCtx(t), testkit.StatusSurfaceMCP, topicAddReq(testkit.TopicSemanticKeyA, u.values...), kvBot(d))
+	r := d.TopicOn(t, t.Context(), testkit.StatusSurfaceMCP, topicAddReq(testkit.TopicSemanticKeyA, u.values...), kvBot(d))
 	if r.Rejected() {
 		t.Fatal(r.ErrorText)
 	}
@@ -123,7 +123,7 @@ func tuStatus(t *testing.T, u *topicUpgradeRun, phase bool) {
 	t.Helper()
 	for _, entry := range []testkit.CallerRosterEntry{testkit.RosterAdmin, testkit.RosterBotFresh, testkit.RosterUnknownPoster} {
 		caller := u.d.Caller(entry)
-		pair, err := statusUntilProbesAnswer(t, topicStepCtx(t), u.d.Serve, caller, func(s availability.Status) string {
+		pair, err := statusUntilProbesAnswer(t, t.Context(), u.d.Serve, caller, func(s availability.Status) string {
 			if entry.TopicExpectation(testkit.TopicStateEnforced).Outcome == testkit.TopicAdmin && s.Topics == nil {
 				return "admin Topic block missing"
 			}
@@ -187,7 +187,7 @@ func tuStatus(t *testing.T, u *topicUpgradeRun, phase bool) {
 			}
 		}
 	}
-	out, err := cliStatusOutputUntilProbesAnswer(t, topicStepCtx(t), u.d.Serve, false, u.d.Admin())
+	out, err := cliStatusOutputUntilProbesAnswer(t, t.Context(), u.d.Serve, false, u.d.Admin())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -234,7 +234,7 @@ func tuOperations(t *testing.T, u *topicUpgradeRun) {
 	pairs := make([]map[string]testkit.TopicResult, len(script))
 	for _, surface := range pgSurfaces {
 		for i, req := range script {
-			r := u.d.TopicOn(t, topicStepCtx(t), surface, req, u.d.Admin())
+			r := u.d.TopicOn(t, t.Context(), surface, req, u.d.Admin())
 			if r.Rejected() {
 				t.Fatalf("%s %s: %s", surface, req.Op, r.ErrorText)
 			}
@@ -401,8 +401,8 @@ func TestTopicsUpgrade_Sharing(t *testing.T) {
 	tuNewGateLog(t, u)
 	u.d.Start(t)
 	for _, script := range []testkit.JSONLScript{testkit.TopicSeparationScriptNew, testkit.TopicSeparationScriptEditDelete} {
-		u.d.AppendScript(t, topicStepCtx(t), script)
-		r := u.d.TopicOn(t, topicStepCtx(t), testkit.StatusSurfaceMCP, topicAddReq(testkit.TopicSemanticKeyB, testkit.TopicAddValueFirst), kvBot(u.d))
+		u.d.AppendScript(t, t.Context(), script)
+		r := u.d.TopicOn(t, t.Context(), testkit.StatusSurfaceMCP, topicAddReq(testkit.TopicSemanticKeyB, testkit.TopicAddValueFirst), kvBot(u.d))
 		if r.Rejected() {
 			t.Fatal(r.ErrorText)
 		}
@@ -437,7 +437,7 @@ func TestTopicsUpgrade_FailedRetrySuccess(t *testing.T) {
 	tuModel(t, d, testkit.UpgradeFakeModelIDAlpha, testkit.UpgradeFakeSeedAlpha)
 	tuNewGateLog(t, u)
 	d.Start(t)
-	r := d.TopicOn(t, topicStepCtx(t), testkit.StatusSurfaceMCP, topicAddReq(testkit.TopicSemanticKeyA, fake.EnvFakeRefuseMarker), kvBot(d))
+	r := d.TopicOn(t, t.Context(), testkit.StatusSurfaceMCP, topicAddReq(testkit.TopicSemanticKeyA, fake.EnvFakeRefuseMarker), kvBot(d))
 	if r.Rejected() {
 		t.Fatal(r.ErrorText)
 	}
@@ -506,12 +506,12 @@ func TestTopicsUpgrade_KeyChangesBeforeAndAfterFlip(t *testing.T) {
 	for _, surface := range pgSurfaces {
 		t.Run(surface, func(t *testing.T) {
 			u := tuPrepare(t, func(d *testkit.MatrixDeployment) {
-				r := d.TopicOn(t, topicStepCtx(t), surface, testkit.TopicAliasReq(testkit.TopicOpAliasAdd, testkit.TopicSemanticKeyA, testkit.TopicKeyChangeAliases[0]), kvBot(d))
+				r := d.TopicOn(t, t.Context(), surface, testkit.TopicAliasReq(testkit.TopicOpAliasAdd, testkit.TopicSemanticKeyA, testkit.TopicKeyChangeAliases[0]), kvBot(d))
 				if r.Rejected() {
 					t.Fatal(r.ErrorText)
 				}
 				testkit.WaitTopicAwaitingDrained(t, d.Serve, kvBot(d))
-				r = d.TopicOn(t, topicStepCtx(t), surface, topicAddReq(testkit.TopicSemanticKeyB, testkit.TopicSemanticNeither), kvBot(d))
+				r = d.TopicOn(t, t.Context(), surface, topicAddReq(testkit.TopicSemanticKeyB, testkit.TopicSemanticNeither), kvBot(d))
 				if r.Rejected() {
 					t.Fatal(r.ErrorText)
 				}
@@ -522,7 +522,7 @@ func TestTopicsUpgrade_KeyChangesBeforeAndAfterFlip(t *testing.T) {
 			incoming, room := testkit.TopicStoreKeys[0].Written, testkit.TopicStoreKeys[1].Written
 			call := func(req testkit.TopicRequest) {
 				t.Helper()
-				r := d.TopicOn(t, topicStepCtx(t), surface, req, bot)
+				r := d.TopicOn(t, t.Context(), surface, req, bot)
 				if r.Rejected() {
 					t.Fatal(r.ErrorText)
 				}
