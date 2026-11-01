@@ -379,7 +379,12 @@ binds or dials port 8080 or 8081.
   In process, a status test scopes `core.Status` with the audience
   `core.Deployment.StatusAudience` builds on a resolved deployment, and
   injects the time `lag` and snapshot age are measured at through
-  `core.Deployment.Clock`.
+  `core.Deployment.Clock`. In-process CLI tests in `cmd/recall` set
+  `statusClock` with `testkit.NewTestClock` after fixture preparation to
+  hold caller freshness, lag and snapshot age constant across invocations.
+  It defaults to nil, preserving the production wall clock. Save its prior
+  value and restore it with `t.Cleanup`; keep the test and its subtests
+  serial, with no parallel ancestor. Deadlines still use real time.
 - **Caller declarations go through the runners.** In capability, parity
   and refusal tests, never hand-build a `--principal` flag, a child
   environment or the MCP principal header. The exception is a test whose

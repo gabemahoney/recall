@@ -29,9 +29,10 @@ package main
 // baseline's (a query's --json without its request_id, which is new on
 // every call). Status runs as --json in open mode and in the connector
 // deployment, as admin and as an accepted caller, and is compared with
-// testkit.CheckStatusEquivalence (exact but for the now-relative values,
-// within StatusAgeTolerance) and checked against the testkit top-level
-// key sets; the open-mode status table is compared byte for byte.
+// testkit.CheckStatusEquivalence and checked against the testkit top-level
+// key sets. Status uses one fixed clock after fixture preparation, so its
+// now-relative values stay constant across states despite scheduling delays;
+// the open-mode status table is compared byte for byte.
 //
 // The rows that must start no process and dial nothing:
 //
@@ -75,6 +76,7 @@ import (
 	"strconv"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/gabemahoney/recall/internal/availability"
 	"github.com/gabemahoney/recall/internal/config"
@@ -382,7 +384,7 @@ func callerStateOC(s availability.Status) string {
 // it was.
 //
 // Serial: it sets the environment with t.Setenv, and the mcp-stdio row
-// swaps os.Stdin and os.Stdout.
+// swaps os.Stdin and os.Stdout; the status rows share a fixed statusClock.
 func TestTopicsConfig_OtherCommandsIgnoreIt(t *testing.T) {
 	isolate(t)
 	w := writeSecretsSR(t, testkit.SecretsFixture{})
@@ -390,6 +392,13 @@ func TestTopicsConfig_OtherCommandsIgnoreIt(t *testing.T) {
 	t.Setenv(callerVarOC, testkit.PosterFilterCallerOneID)
 
 	openTpl, connTpl, st := prepareOC(t, w.AdminSecret)
+	// Hold status ages constant across states, regardless of scheduling delays.
+	// Offset from wall time to catch disconnected clock wiring without a sleep;
+	// one hour stays within the fixture's 24-hour membership freshness window.
+	previousClock := statusClock
+	now := time.Now().Add(time.Hour)
+	statusClock = testkit.NewTestClock(now)
+	t.Cleanup(func() { statusClock = previousClock })
 	base := t.TempDir()
 	openDir, connDir := filepath.Join(base, "open"), filepath.Join(base, "connector")
 	rows := rowsOC(t, st, testkit.ReserveClosedPort(t), filepath.Join(base, "no-secrets-file"))
@@ -454,6 +463,17 @@ func TestTopicsConfig_OtherCommandsIgnoreIt(t *testing.T) {
 				}
 				if got := callerStateOC(s); got != r.caller {
 					t.Fatalf("test-setup: baseline status caller state %q, want %q", got, r.caller)
+				}
+				if r.dep == connectorOC && len(s.Conversations) == 0 {
+					t.Fatal("status has no conversations, want the fixture's fresh memberships")
+				}
+				for _, c := range s.Conversations {
+					if c.Snapshot.LastSuccessfulAt == nil || c.Snapshot.AgeSeconds == nil {
+						t.Fatalf("conversation %s: missing successful snapshot timestamp or age", c.Ref)
+					}
+					if want := int64(now.Sub(*c.Snapshot.LastSuccessfulAt) / time.Second); *c.Snapshot.AgeSeconds != want {
+						t.Errorf("conversation %s: snapshot age %d, want %d at the fixed status clock", c.Ref, *c.Snapshot.AgeSeconds, want)
+					}
 				}
 				switch tb := s.Topics; r.topics {
 				case "owner":

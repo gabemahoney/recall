@@ -49,6 +49,11 @@ import (
 	"github.com/gabemahoney/recall/internal/serve"
 )
 
+// statusClock lets serial in-process tests hold caller freshness and status
+// ages fixed across invocations. Production leaves it nil, which keeps
+// core.Deployment's wall clock. Tests that set it must restore it at cleanup.
+var statusClock core.Clock
+
 // newStatusCmd registers the `status` subcommand.
 //
 // Flag surface:
@@ -132,6 +137,7 @@ func buildStatus(ctx context.Context, stateDir string, readOnly bool, caller cor
 	if err != nil {
 		return availability.Status{}, err
 	}
+	deployment.Clock = statusClock
 	// in a connector deployment or under a config problem,
 	// status reads the admin secret on every invocation and reports its
 	// state; a rejected or insecure secret also writes its fixed message
