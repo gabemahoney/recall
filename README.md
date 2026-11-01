@@ -394,26 +394,7 @@ Never install it user-wide (`~/.claude/skills`, or `skills` in a shared
 bots would declare one ID. In a git repository, add
 `.claude/skills/recall-search/` to `<bot dir>/.git/info/exclude`.
 
-### 14. Troubleshooting
-
-| Symptom | Cause and fix |
-|---------|---------------|
-| Instance `auth`; ingest `not_operational` (`connector instance "work": auth error`) | Slack refused the token, or none was found. Check that `token_key` names the key in the secrets file, the token starts `xoxp-` (a rotating app's `xoxe.xoxp-` fails) and status shows `admin secret: present` (else the file was not loaded). A fixed token is picked up within about 5 minutes, without a restart. |
-| After step 11, `recall status` still shows ingest `not_operational` with `no ingest source configured` | serve found no connector instance: `$STATE/connectors.yaml` is missing or lists no instance (step 10), or a `config problem:` line names a file to fix. Fix it, then `recall supervise restart serve`. |
-| `admin secret: rejected`; stderr `secrets file "<path>" not loaded: group or other permission bits are set` | `chmod 600` the file, then `recall supervise restart serve`. Re-check after every reboot. Other problems are named on the same line; `insecure` means the secret was not made with step 9's command. |
-| Chunking stalls; `chunker.log` has `exceeds the available context size` | Set `--ctx-size 16384` or more in `chunker.args`, then `recall supervise stop` and start again. |
-| `caller identity missing` | No caller was declared. Pass `--principal <instance>:<ID>`, or check the bot's entry with `claude mcp get recall` in its directory and restart the bot. |
-| `caller not recognized` | The ID is not a known bot of a configured instance; take it from `recall poster list --bot`. |
-| A bot's recall tool returns `recall serve unavailable, retrying` | serve is not up yet (after a reboot, say) or is restarting; the bot's entry reconnects by itself, so wait for status to show `serve` `running`. If it persists, check that the entry's `--mcp-port` (`claude mcp get recall` in the bot's directory) is serve's port. |
-| A bot's recall tool fails with `missing required resultType` | The bot's `recall mcp-stdio` bridge predates v0.1.1, and its Claude Code (2.1.291 or later) speaks MCP revision 2026-07-28. [Reinstall](docs/operator/setup.md#reinstall), then restart the bot. |
-| `visibility config missing` | Write an empty `$STATE/visibility.yaml`, then `recall supervise restart serve`. |
-| Embedder log has `Using CPU instead`, `DriverError` or `CUDA_ERROR` | Check `embedder.args` (step 5), with `--max-batch-tokens 4096` in `shared` mode on a 24 GB device, and the CUDA runtime (step 4); a MIG-enabled GPU needs a MIG device ([Step 2](docs/operator/setup.md#step-2-gpu-attempt-and-proof)). |
-| A child shows `port_conflict` | Another process holds the port; find it with `ss -ltnp 'sport = :8080'`. |
-| chunker `not_started`, `nvidia-smi -L lists no GPU or MIG device besides the embedder's` | `dedicated` needs a second GPU or MIG device. On a single GPU use `device_mode: shared` (step 5 gives its `embedder.args`), or remove the key for `cpu`, then `recall supervise stop` and start again. |
-| No child starts | `~/.local/state/recall/supervisor/loop.log` has `supervisor config "<path>" refused: <problem>`; fix that key. |
-
-More: [Health check](docs/operator/setup.md#health-check),
-[Secrets file states](docs/operator/setup.md#secrets-file-states).
+For install problems, see [Install troubleshooting](docs/operator/setup.md#install-troubleshooting).
 
 ## Caller declaration
 

@@ -381,6 +381,26 @@ can leave `.recall.source.*` directories or `.<name>.install.*` files behind.
 
 ---
 
+## Install troubleshooting
+
+Use `recall status` and the [logs](#logs) to match the symptom below.
+
+| Symptom | Remedy |
+|---------|--------|
+| Instance `auth`; ingest `not_operational` (`connector instance "work": auth error`) | Check the token and secrets file as in [Rate limited and `auth`](#rate-limited-and-auth). |
+| After declaring the Slack instance and restarting serve, ingest is still `not_operational` with `no ingest source configured` | Check `connectors.yaml` in the [state directory](#1-state-directory): it is missing or lists no instance. [Declare the instance](#step-3-declare-the-instance), or fix the file named by a `config problem:` line, then run `recall supervise restart serve`. |
+| `admin secret: rejected`; stderr says `secrets file "<path>" not loaded: group or other permission bits are set` | Follow [Secrets file states](#secrets-file-states), then [restart serve](#when-a-change-takes-effect). |
+| Chunking stalls; `chunker.log` has `exceeds the available context size` | Check the [context cap](#keys) (`--ctx-size 16384` or more) and follow [Chunk and summary worker log lines](#chunk-and-summary-worker-log-lines) to apply the fix. |
+| `caller identity missing` | Pass `--principal <instance>:<ID>`. For a bot, check its [entry](#step-2-the-entry) with `claude mcp get recall` in its directory, then [restart the bot](#step-4-restart-the-bot). |
+| A bot gets `caller not recognized` | Its ID is not a known bot of a configured instance. Take the ID from [the bot poster list](#step-1-find-the-bots-poster-id). |
+| A bot's recall tool returns `recall serve unavailable, retrying` | Follow [Bots across serve restarts and reboots](#bots-across-serve-restarts-and-reboots). |
+| A bot's recall tool fails with `missing required resultType` | Its `recall mcp-stdio` bridge predates v0.1.1, and its Claude Code (2.1.291 or later) speaks MCP revision 2026-07-28. [Reinstall](#reinstall), then restart the bot. |
+| `visibility config missing` | [Restore or create `visibility.yaml`](#invalid-or-deleted-file), then restart serve. |
+| Embedder log has `Using CPU instead`, `DriverError` or `CUDA_ERROR` | Follow [GPU attempt and proof](#step-2-gpu-attempt-and-proof): check the [embedder arguments](#config-file), CUDA runtime and MIG device. Use its shared-mode batch limit on a 24 GB device. |
+| A child shows `port_conflict` | [Find the port holder](#port-conflicts). |
+| chunker `not_started`, `nvidia-smi -L lists no GPU or MIG device besides the embedder's` | Follow the [health-check remedy](#health-check) for `dedicated` mode, then [stop and start the supervisor](#start-stop-and-restart). |
+| No child starts | Find the `supervisor config "<path>" refused: <problem>` line in [loop.log](#logs) and fix the key named by the [refusal](#refusal). |
+
 ## Supervisor
 
 The recall supervisor keeps three children running: `recall serve` and its
@@ -651,6 +671,8 @@ or a supervisor stop and start, gets recall once serve is up, with no
 `/mcp` reconnect and no bot restart. Until then its recall tool calls return
 `recall serve unavailable, retrying: …`; they succeed within a few seconds of
 serve's row reading `running`.
+If it persists, run `claude mcp get recall` in the bot's directory and
+check that the entry's `--mcp-port` matches serve's port.
 
 ### Health check
 
@@ -712,7 +734,7 @@ states:
 | chunker `not_started` with one of the four embedder device reasons above | `chunker.device_mode` is `dedicated` or `shared`, and the embedder's device cannot be picked for the same reason; the chunker is not placed without it. Fix the cause as for the embedder |
 | chunker `not_started`, `DETAIL` `chunker.device is not listed by nvidia-smi -L; backoff ...` | `dedicated` mode: `nvidia-smi -L` does not list the device `chunker.device` names. The chunker is not run on another device; fix or remove the key, or restore the device |
 | chunker `not_started`, `DETAIL` `chunker.device overlaps the embedder's device; backoff ...` | `dedicated` mode: `chunker.device` is the embedder's device, a MIG device of it, or the GPU it is a MIG device of. Name another device, remove the key, or use `shared` mode |
-| chunker `not_started`, `DETAIL` `nvidia-smi -L lists no GPU or MIG device besides the embedder's; backoff ...` | `dedicated` mode with no `chunker.device`: every listed device overlaps the embedder's. Use `shared` mode on a host with one GPU, with the `embedder.args` [§5](#5-chunking-sidecar-chunker) gives for it, or `cpu` mode |
+| chunker `not_started`, `DETAIL` `nvidia-smi -L lists no GPU or MIG device besides the embedder's; backoff ...` | `dedicated` mode with no `chunker.device`: every listed device overlaps the embedder's. Use `shared` mode on a host with one GPU, with the `embedder.args` [§5](#5-chunking-sidecar-chunker) gives for it, or remove `chunker.device_mode` for the default `cpu` mode |
 | A child `stopped` | The child was stopped on purpose; it stays down until the next start |
 
 #### Post-provisioning check
@@ -1951,6 +1973,9 @@ An insecure secret:
 recall: admin is disabled: the admin secret in the secrets file is insecure; it must be at least 43 characters, all from the URL-safe base64 alphabet (A-Z, a-z, 0-9, '-', '_')
 ```
 
+Re-check the file's permissions after every reboot. After fixing a rejection
+or replacing an insecure secret, [restart serve](#when-a-change-takes-effect).
+
 ### When a change takes effect
 
 serve reads the admin secret once, at start. A new, rotated or removed admin
@@ -2292,7 +2317,8 @@ config problem: visibility config missing
 A running serve keeps the file it read at start until it restarts; the CLI
 applies the deletion at once. Install never recreates the file in a
 connector deployment. Restore it (or write the content your deployment
-needs), then restart serve.
+needs). For a new install, an empty file selects the [defaults](#keys-and-defaults).
+Then run `recall supervise restart serve`.
 
 ### Applying a change
 
@@ -2875,8 +2901,12 @@ in [Connector deployment status](../reference/surfaces.md#connector-deployment-s
 - **`auth`:** Slack refused the token, or the secrets file has no valid
   token under the instance's `token_key` (the detail names the key, never
   the value). The instance stops polling and the ingest path reads
-  `not_operational`; indexed data stays queryable. Fix the token in the
-  secrets file ([Step 2](#step-2-install-the-app-and-store-the-token)).
+  `not_operational`; indexed data stays queryable. Check that `token_key`
+  names the secrets-file key and the token starts `xoxp-`, not a rotating
+  app's `xoxe.xoxp-`. Status should show `admin secret: present`; otherwise
+  check [Secrets file states](#secrets-file-states) for a loading problem.
+  Fix the token in the secrets file
+  ([Step 2](#step-2-install-the-app-and-store-the-token)).
   Polling resumes on its own at the next retry, within 5 minutes plus one
   `cycle_interval`, with no restart
   ([Connector health and backfilling](upgrade-and-availability.md#connector-health-and-backfilling)).
