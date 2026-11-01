@@ -6,6 +6,7 @@ package harness
 // Channel and Author may hold either roster IDs (passed through
 // verbatim by the executor) or workspace names/keys (resolved to IDs
 // via the manifest by the executor seam).
+// Poster IDs and names are replayed verbatim without manifest resolution.
 type Plan struct {
 	Mode    string `json:"mode"`
 	Text    string `json:"text"`
@@ -14,6 +15,9 @@ type Plan struct {
 	After   string `json:"after,omitempty"`
 	Before  string `json:"before,omitempty"`
 	K       int    `json:"k,omitempty"`
+	// Poster holds the --poster value verbatim; nil means absent.
+	// An explicit empty value is retained so the CLI validates it.
+	Poster *string `json:"poster,omitempty"`
 	// HalfLifeDays holds the --half-life-days value verbatim (a float
 	// as authored); empty means the flag was absent.
 	HalfLifeDays string `json:"half_life_days,omitempty"`

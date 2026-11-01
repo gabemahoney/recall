@@ -95,6 +95,11 @@ func (e *Executor) Args(p Plan) ([]string, error) {
 		}
 		args = append(args, "--author", id)
 	}
+	// Preserve poster IDs and names without roster resolution, including
+	// explicit empty values so they reach the CLI's presence-aware validation.
+	if p.Poster != nil {
+		args = append(args, "--poster", *p.Poster)
+	}
 	if p.After != "" {
 		args = append(args, "--after", p.After)
 	}

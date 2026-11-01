@@ -68,6 +68,8 @@ func ParseInvocation(cmdline string) CaptureResult {
 //   - --mode VAL      -> Plan.Mode verbatim (no enum check)
 //   - --scope VAL     -> Plan.Channel verbatim (IDs or names)
 //   - --author VAL    -> Plan.Author verbatim (IDs or names)
+//   - --poster VAL    -> Plan.Poster verbatim (IDs or names, including
+//     explicit empty values; validation is the CLI's job)
 //   - --after VAL     -> Plan.After verbatim
 //   - --before VAL    -> Plan.Before verbatim
 //   - --k VAL         -> Plan.K (must be integer; no range check)
@@ -141,7 +143,7 @@ func MapArgv(argv []string) CaptureResult {
 
 		// Mapped flags. All require a value.
 		switch flag {
-		case "--mode", "--scope", "--author", "--after", "--before", "--k",
+		case "--mode", "--scope", "--author", "--poster", "--after", "--before", "--k",
 			"--half-life-days", "--intent", "--filter", "--source",
 			"--max-total", "--cursor":
 			if !haveValue {
@@ -161,6 +163,8 @@ func MapArgv(argv []string) CaptureResult {
 				plan.Channel = value
 			case "--author":
 				plan.Author = value
+			case "--poster":
+				plan.Poster = &value
 			case "--after":
 				plan.After = value
 			case "--before":

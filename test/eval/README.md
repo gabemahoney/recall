@@ -477,12 +477,16 @@ There are two failure tiers:
 ### Designations must be self-contained
 
 Every flag `recall query --help` advertises is legitimate in a
-designated invocation — `--filter`, `--source`, `--max-total`, and
+designated invocation — `--poster`, `--filter`, `--source`, `--max-total`, and
 `--cursor` all round-trip through the harness, execute, and are graded
 on their results. (One edge case does not round-trip: an explicit
 `--max-total 0` cannot be represented, because 0 is the absent sentinel
 for that field — the harness omits `--max-total` entirely when the value
-is zero.) The one planner-facing restriction is a methodology
+is zero.) Poster IDs and names are replayed verbatim without roster
+resolution. Plan JSON omits `poster` when absent and retains `"poster":""`
+for an explicit empty value, which is replayed for CLI validation.
+
+The one planner-facing restriction is a methodology
 constraint, not a flag ban: **a designated invocation must be
 self-contained.** In particular, the skill is told not to designate an
 invocation carrying `--cursor`.

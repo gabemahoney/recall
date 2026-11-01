@@ -8,9 +8,13 @@ package harness
 // CaptureParseError.
 
 import (
+	"encoding/json"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/gabemahoney/recall/testkit"
 )
 
 // identityExecutor returns an Executor whose ResolveChannel and
@@ -135,14 +139,65 @@ func TestCaptureMaxTotalNonIntegerIsParseError(t *testing.T) {
 	}
 }
 
-// TestCaptureFourFlagsMissingValueIsParseError — each of the four flags
+// TestCaptureFlagsMissingValueIsParseError — each of these mapped flags
 // requires a value; a trailing occurrence with none is a parse error.
-func TestCaptureFourFlagsMissingValueIsParseError(t *testing.T) {
-	for _, flag := range []string{"--filter", "--source", "--max-total", "--cursor"} {
+func TestCaptureFlagsMissingValueIsParseError(t *testing.T) {
+	for _, flag := range []string{"--filter", "--source", "--max-total", "--cursor", "--poster"} {
 		t.Run(flag, func(t *testing.T) {
 			got := ParseInvocation("recall query hello " + flag)
 			if got.Class != CaptureParseError {
 				t.Fatalf("class = %v, want CaptureParseError; err=%q", got.Class, got.Err)
+			}
+		})
+	}
+}
+
+// Poster filters survive capture, Plan JSON and replay verbatim. Explicit
+// empty values remain present; repeated flags use the last value.
+func TestCapturePosterRoundTripThroughArgs(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		flags   string
+		value   string
+		present bool
+	}{
+		{"space", " --poster " + strconv.Quote(testkit.PosterFilterRenamedBotNameA), testkit.PosterFilterRenamedBotNameA, true},
+		{"equals", " --poster=" + strconv.Quote(testkit.PosterFilterRenamedBotNameA), testkit.PosterFilterRenamedBotNameA, true},
+		{"id", " --poster " + testkit.PosterFilterRenamedBotID, testkit.PosterFilterRenamedBotID, true},
+		{"empty-space", " --poster " + strconv.Quote(testkit.PosterFilterQueryEmpty), testkit.PosterFilterQueryEmpty, true},
+		{"empty-equals", " --poster=" + testkit.PosterFilterQueryEmpty, testkit.PosterFilterQueryEmpty, true},
+		{"repeated-last-empty", " --poster " + testkit.PosterFilterRenamedBotID + " --poster=" + testkit.PosterFilterQueryEmpty, testkit.PosterFilterQueryEmpty, true},
+		{"absent", "", testkit.PosterFilterQueryEmpty, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// A later flag must not overwrite the captured poster value.
+			got := ParseInvocation("recall query hello" + tc.flags + " --k 12")
+			if got.Class != CaptureOK {
+				t.Fatalf("class = %v, want CaptureOK; err=%q", got.Class, got.Err)
+			}
+			encoded, err := json.Marshal(got.Plan)
+			if err != nil {
+				t.Fatalf("Marshal Plan: %v", err)
+			}
+			var fields map[string]any
+			if err := json.Unmarshal(encoded, &fields); err != nil {
+				t.Fatalf("Unmarshal Plan: %v", err)
+			}
+			if value, present := fields["poster"]; present != tc.present || (present && value != tc.value) {
+				t.Errorf("Plan JSON poster = %#v, present=%v; want %q, present=%v", value, present, tc.value, tc.present)
+			}
+			executor := identityExecutor()
+			argv, err := executor.Args(got.Plan)
+			if err != nil {
+				t.Fatalf("Args: %v", err)
+			}
+			want := []string{"--state-dir", executor.StateDir, "query", "hello"}
+			if tc.present {
+				want = append(want, "--poster", tc.value)
+			}
+			want = append(want, "--k", "12", "--json")
+			if !reflect.DeepEqual(argv, want) {
+				t.Fatalf("Args = %q, want %q", argv, want)
 			}
 		})
 	}
