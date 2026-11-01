@@ -213,8 +213,19 @@ func TestUpgrade_StartupRouting_Mismatch(t *testing.T) {
 	// contract is identical to what an operator would see.
 	statusCtx, statusCancel := context.WithTimeout(runCtx, upgradeRoutingStatusPollTimeout)
 	defer statusCancel()
-	s, ok := captureOneshotStatus(t, statusCtx, dir, baseEnv)
-	if !ok {
+	s, captureErr := untilProbesAnswer(t, statusCtx, func() (availability.Status, error) {
+		st, ok := captureOneshotStatus(t, statusCtx, dir, baseEnv)
+		if !ok {
+			return st, fmt.Errorf("one-shot status capture failed")
+		}
+		return st, nil
+	}, func(st availability.Status, err error) string {
+		if err != nil {
+			return ""
+		}
+		return statusesSign(map[string]availability.Status{testkit.StatusSurfaceCLI: st}, upgradeBlockMissing)
+	})
+	if captureErr != nil {
 		t.Fatalf("one-shot CLI status capture failed\n--- subprocess output ---\n%s", buf.String())
 	}
 	if s.Query.State != availability.StateNotOperational {

@@ -77,18 +77,23 @@ func TestConnectorDeploymentDemo(t *testing.T) {
 		// Each surface is read on its own: at a 1s cycle the last
 		// successful cycle moves between two reads, so field parity is
 		// checked at step 3's quiescent point instead.
-		mcpStatus, err := testkit.RunMCPStatus(ctx, srv)
+		statuses, err := untilProbesAnswer(t, ctx, func() (map[string]availability.Status, error) {
+			mcp, err := testkit.RunMCPStatus(ctx, srv)
+			if err != nil {
+				return nil, err
+			}
+			cli, err := testkit.RunCLIStatus(ctx, srv)
+			if err != nil {
+				return nil, err
+			}
+			return map[string]availability.Status{testkit.StatusSurfaceCLI: cli, testkit.StatusSurfaceMCP: mcp}, nil
+		}, func(sts map[string]availability.Status, _ error) string {
+			return statusesSign(sts, connectorBlockMissing)
+		})
 		if err != nil {
-			t.Fatalf("recall_status: %v", err)
+			t.Fatalf("status: %v", err)
 		}
-		cliStatus, err := testkit.RunCLIStatus(ctx, srv)
-		if err != nil {
-			t.Fatalf("recall status: %v", err)
-		}
-		for surface, st := range map[string]availability.Status{
-			testkit.StatusSurfaceCLI: cliStatus,
-			testkit.StatusSurfaceMCP: mcpStatus,
-		} {
+		for surface, st := range statuses {
 			if st.Mode.String() != testkit.StatusModeEnforced {
 				t.Errorf("%s: mode = %q; want %q", surface, st.Mode, testkit.StatusModeEnforced)
 			}
@@ -120,7 +125,7 @@ func TestConnectorDeploymentDemo(t *testing.T) {
 		waitConnectorStates(t, ctx, srv, map[string]string{testkit.ConnectorsInstanceWork: string(ingest.ClassMalformedSource)})
 		// Quiescent: every cycle fails at the same line and keeps the
 		// last successful cycle, so both surfaces must agree exactly.
-		statuses, err := testkit.Status(ctx, srv)
+		statuses, err := statusUntilProbesAnswer(t, ctx, srv, testkit.SurfaceCaller{}, connectorBlockMissing)
 		if err != nil {
 			t.Fatalf("cross-surface status: %v", err)
 		}

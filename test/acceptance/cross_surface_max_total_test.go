@@ -18,8 +18,8 @@ package acceptance
 // internal/core/more_beyond_budget_test.go. The MCP rejection of a
 // max_total past math.MaxInt is pinned in
 // internal/mcp/handler_rejection_recording_test.go, and the CLI's in
-// cmd/recall/query_pagination_test.go. runSurface is shared from
-// cross_surface_equivalence_test.go (same package).
+// cmd/recall/query_pagination_test.go. Each surface explicitly opts into
+// probe-timeout recovery, retaining the first successful page.
 
 import (
 	"context"
@@ -81,7 +81,7 @@ func TestCrossSurfaceMaxTotal_HugeValueDeliversWholePopulation(t *testing.T) {
 				if pages > testkit.BulkNoiseItemCount {
 					t.Fatalf("chain did not terminate after %d pages", pages)
 				}
-				page := runSurface(ctx, t, surfaces[pages%len(surfaces)], h, req)
+				page := servedSurfacePage(t, ctx, h, surfaces[pages%len(surfaces)], req)
 				for _, e := range page.Results {
 					for _, c := range e.Constituents {
 						got = append(got, c.ItemID)

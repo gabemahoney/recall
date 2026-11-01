@@ -136,8 +136,6 @@ func TestRefusalRequestID_Placement_AllSurfaces(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
-	wantReason := availability.ReasonEmbedderDown
-
 	// -----------------------------------------------------------------
 	// Part 1: fresh-query refusal — id present and ADJACENT on every
 	// surface. A fresh query always mints an id.
@@ -147,6 +145,7 @@ func TestRefusalRequestID_Placement_AllSurfaces(t *testing.T) {
 			runCtx, runCancel := context.WithTimeout(ctx, refusalIDPlacementCLITimeout)
 			defer runCancel()
 			stderr := rawCLIQueryStderr(t, runCtx, h, refusalIDPlacementQueryText)
+			wantReason := placementCLIProbeReason(t, stderr)
 			assertCLIRefusalReasonBytes(t, stderr, wantReason)
 			assertCLIRequestIDLinePresent(t, stderr, wantReason)
 		})
@@ -155,6 +154,7 @@ func TestRefusalRequestID_Placement_AllSurfaces(t *testing.T) {
 			runCtx, runCancel := context.WithTimeout(ctx, refusalIDPlacementMCPTimeout)
 			defer runCancel()
 			res := callRefusalMCPQuery(t, runCtx, h, refusalIDPlacementQueryText)
+			wantReason := placementMCPProbeReason(t, res)
 			assertMCPRefusalReasonAndAdjacentID(t, res, wantReason)
 		})
 	})
@@ -173,6 +173,7 @@ func TestRefusalRequestID_Placement_AllSurfaces(t *testing.T) {
 			runCtx, runCancel := context.WithTimeout(ctx, refusalIDPlacementCLITimeout)
 			defer runCancel()
 			stderr := rawCLIQueryCursorStderr(t, runCtx, h, preFeatureCursor)
+			wantReason := placementCLIProbeReason(t, stderr)
 			assertCLIRefusalReasonBytes(t, stderr, wantReason)
 			assertCLINoRequestIDLine(t, stderr)
 		})
@@ -181,9 +182,35 @@ func TestRefusalRequestID_Placement_AllSurfaces(t *testing.T) {
 			runCtx, runCancel := context.WithTimeout(ctx, refusalIDPlacementMCPTimeout)
 			defer runCancel()
 			res := callRefusalMCPQueryCursor(t, runCtx, h, preFeatureCursor)
+			wantReason := placementMCPProbeReason(t, res)
 			assertMCPRefusalBareReasonNoID(t, res, wantReason)
 		})
 	})
+}
+
+// Placement and logging witnesses make exactly one attempt. Either the
+// embedder's bare/timeout refusal or an outranking database timeout is a valid
+// availability refusal; a bare database failure is not. Validate placement
+// against that attempt's actual reason, without replaying or normalizing it.
+func assertPlacementProbeReason(t testing.TB, reason string) string {
+	t.Helper()
+	if !reasonOrItsTimeout(reason, availability.ReasonEmbedderDown) &&
+		reason != availability.FormatTimeoutReason(availability.ReasonDatabaseUnavailable, availability.DefaultProbeTimeout) {
+		t.Errorf("availability refusal %q; want embedder refusal or outranking database timeout", reason)
+	}
+	return reason
+}
+
+func placementCLIProbeReason(t testing.TB, stderr []byte) string {
+	t.Helper()
+	lines := strings.Split(strings.TrimRight(string(stderr), "\n"), "\n")
+	return assertPlacementProbeReason(t, strings.TrimPrefix(lines[len(lines)-1], testkit.CLIRefusalPrefix))
+}
+
+func placementMCPProbeReason(t testing.TB, res *sdk.CallToolResult) string {
+	t.Helper()
+	reason, _, _ := strings.Cut(mcpText(res), mcpRequestIDLineSep)
+	return assertPlacementProbeReason(t, reason)
 }
 
 // -----------------------------------------------------------------------
@@ -285,7 +312,7 @@ func runRefusedCLI(t *testing.T, ctx context.Context, h *testkit.ServeHarness, r
 // assertCLIRefusalReasonBytes pins the reason bytes verbatim on stderr.
 // cobra renders "Error: <reason>"; a substring check on the exact
 // availability constant proves the reason reached stderr byte-identical.
-func assertCLIRefusalReasonBytes(t *testing.T, stderr []byte, wantReason string) {
+func assertCLIRefusalReasonBytes(t testing.TB, stderr []byte, wantReason string) {
 	t.Helper()
 	if !bytes.Contains(stderr, []byte(wantReason)) {
 		t.Errorf("CLI stderr does not carry reason %q byte-identical\n--- stderr ---\n%s", wantReason, stderr)
@@ -295,7 +322,7 @@ func assertCLIRefusalReasonBytes(t *testing.T, stderr []byte, wantReason string)
 // assertCLIRequestIDLinePresent pins the CLI placement: a
 // dedicated `request_id: <uuid>` stderr line whose id is well-formed and
 // is NOT embedded inside the reason line.
-func assertCLIRequestIDLinePresent(t *testing.T, stderr []byte, wantReason string) {
+func assertCLIRequestIDLinePresent(t testing.TB, stderr []byte, wantReason string) {
 	t.Helper()
 	id, ok := cliRequestIDLineValue(stderr)
 	if !ok {
@@ -378,7 +405,7 @@ func callRefusalMCP(t *testing.T, ctx context.Context, h *testkit.ServeHarness, 
 // `<reason>\nrequest_id: <uuid>` — the reason bytes verbatim, then a
 // newline-separated request_id line in the SAME block, with a well-formed
 // id NOT embedded in the reason.
-func assertMCPRefusalReasonAndAdjacentID(t *testing.T, res *sdk.CallToolResult, wantReason string) {
+func assertMCPRefusalReasonAndAdjacentID(t testing.TB, res *sdk.CallToolResult, wantReason string) {
 	t.Helper()
 	if !res.IsError {
 		t.Fatalf("MCP recall_query: IsError=false; want a refusal (text=%q)", mcpText(res))
@@ -765,12 +792,13 @@ func TestRefusalRequestID_CallerCheckBeforeAvailability(t *testing.T) {
 		t.Run("cli", func(t *testing.T) {
 			out := runRefusedCLIOutcome(t, ctx, h, admin, secrets...)
 			stderr := []byte(out.Stderr)
-			assertCLIRefusalReasonBytes(t, stderr, availability.ReasonEmbedderDown)
-			assertCLIRequestIDLinePresent(t, stderr, availability.ReasonEmbedderDown)
+			reason := placementCLIProbeReason(t, stderr)
+			assertCLIRefusalReasonBytes(t, stderr, reason)
+			assertCLIRequestIDLinePresent(t, stderr, reason)
 		})
 		t.Run("mcp", func(t *testing.T) {
 			res := runRefusedMCPResult(t, ctx, h, admin, secrets...)
-			assertMCPRefusalReasonAndAdjacentID(t, res, availability.ReasonEmbedderDown)
+			assertMCPRefusalReasonAndAdjacentID(t, res, placementMCPProbeReason(t, res))
 		})
 	})
 }

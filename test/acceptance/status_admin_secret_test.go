@@ -171,7 +171,7 @@ func adminSecretMessage(tc adminSecretStatusCase, w *testkit.WrittenSecrets) str
 // and stderr, and checks no raw output holds the secret.
 func assertAdminSecretStatus(t *testing.T, ctx context.Context, srv *testkit.ServeHarness, want, msg string) {
 	t.Helper()
-	statuses, err := testkit.Status(ctx, srv)
+	statuses, err := statusUntilProbesAnswer(t, ctx, srv, testkit.SurfaceCaller{}, connectorBlockMissing)
 	if err != nil {
 		t.Fatalf("cross-surface status: %v", err)
 	}

@@ -404,7 +404,7 @@ const matrixMaxPosterPages = 64
 // row for any never-included DM, and a row for each roster
 // conversation, so the absence is not an empty status.
 func runSlackDMNeverIncludedRows(t *testing.T, ctx context.Context, d *slackDMDeployment) {
-	sts, err := testkit.StatusCaller(ctx, d.srv.ServeHarness, d.srv.RosterCaller(t, testkit.SlackDMRosterAdmin))
+	sts, err := statusUntilProbesAnswer(t, ctx, d.srv.ServeHarness, d.srv.RosterCaller(t, testkit.SlackDMRosterAdmin), connectorBlockMissing)
 	if err != nil {
 		t.Fatalf("admin status: %v", err)
 	}
@@ -693,7 +693,7 @@ func runSlackDMMembership(t *testing.T, d *slackDMDeployment, e testkit.SlackDMR
 // block (admin, or accepted as e's poster seeing as many conversations
 // as rows) and rows exactly e's roster set.
 func runSlackDMStatusRows(t *testing.T, ctx context.Context, d *slackDMDeployment, e testkit.SlackDMRosterEntry) {
-	sts, err := testkit.StatusCaller(ctx, d.srv.ServeHarness, d.srv.RosterCaller(t, e))
+	sts, err := statusUntilProbesAnswer(t, ctx, d.srv.ServeHarness, d.srv.RosterCaller(t, e), connectorBlockMissing)
 	if err != nil {
 		t.Fatalf("status: %v", err)
 	}

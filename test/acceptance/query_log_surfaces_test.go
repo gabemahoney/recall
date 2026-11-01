@@ -7,7 +7,7 @@ package acceptance
 // This file proves ONE thing: each live surface's wiring delivers its own
 // surface label into the persisted query_log row, and the row is linked
 // end-to-end to the response the caller received via the echoed request_id
-// For each surface we run ONE fresh browse query, take
+// For each surface we retain the first served browse query, take
 // the request_id the response echoed, locate the SINGLE query_log row that
 // carries that id (never by table index or total-row count — both
 // surfaces write into the same shared table under one resident serve
@@ -70,16 +70,15 @@ import (
 const surfaceLogKPageSize = 4
 
 // surfaceLegCase names a live surface, its expected core.Surface constant,
-// and the executor that drives one fresh query through it. Table-driven so
+// for one fresh query through it. Table-driven so
 // the CLI and MCP legs share one assertion body.
 type surfaceLegCase struct {
 	name string
 	want core.Surface
-	run  func(ctx context.Context, h *testkit.ServeHarness, req testkit.SurfaceRequest) (*core.Page, error)
 }
 
 // TestQueryLogSurfaces_PerSurfaceRowAndRequestIDLinkage is the
-// acceptance witness: one fresh browse query on each live surface produces
+// acceptance witness: every fresh browse attempt on each surface produces
 // exactly one query_log row, located by the echoed request_id, carrying the
 // correct core surface constant and matching query_results rows.
 func TestQueryLogSurfaces_PerSurfaceRowAndRequestIDLinkage(t *testing.T) {
@@ -88,8 +87,8 @@ func TestQueryLogSurfaces_PerSurfaceRowAndRequestIDLinkage(t *testing.T) {
 	ctx := context.Background()
 
 	legs := []surfaceLegCase{
-		{name: "cli", want: core.SurfaceCLI, run: testkit.RunCLI},
-		{name: "mcp", want: core.SurfaceMCP, run: testkit.RunMCP},
+		{name: "cli", want: core.SurfaceCLI},
+		{name: "mcp", want: core.SurfaceMCP},
 	}
 
 	for _, leg := range legs {
@@ -100,8 +99,7 @@ func TestQueryLogSurfaces_PerSurfaceRowAndRequestIDLinkage(t *testing.T) {
 	}
 }
 
-// assertSurfaceLogAttribution runs one fresh browse query through leg.run,
-// then pins the persisted-attribution invariants for that surface: exactly
+// assertSurfaceLogAttribution validates every attempt and pins the persisted-attribution invariants for that surface: exactly
 // one query_log row keyed on the echoed request_id, the right surface
 // constant, and query_results matching the delivered envelopes.
 func assertSurfaceLogAttribution(ctx context.Context, t *testing.T, h *testkit.ServeHarness, leg surfaceLegCase) {
@@ -113,10 +111,7 @@ func assertSurfaceLogAttribution(ctx context.Context, t *testing.T, h *testkit.S
 		Scope:  testkit.ChannelSecTriageRing,
 		K:      &k,
 	}
-	page, err := leg.run(ctx, h, req)
-	if err != nil {
-		t.Fatalf("%s: fresh browse query: %v", leg.name, err)
-	}
+	page := loggedSurfacePage(t, ctx, h, leg.name, req, true, "")
 	// A fresh query mints and echoes a well-formed request_id; it
 	// is the sole key we use to find the persisted row.
 	if page.RequestID == nil {

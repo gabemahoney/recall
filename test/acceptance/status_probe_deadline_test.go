@@ -31,6 +31,8 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"testing"
@@ -71,6 +73,48 @@ func reasonOrItsTimeout(got, want string) bool {
 // statusSign names what in st shows a probe that missed serve's
 // deadline, or returns "" when nothing does.
 type statusSign func(st availability.Status) string
+
+// readStatusForAssertion reads a stable fixture until its probes answer.
+// expectUpgrade is only for a seeded row or an engine held at a pause gate;
+// a missing block during a real transition must not cause a reread.
+func readStatusForAssertion(t testing.TB, ctx context.Context, read func() (map[string]availability.Status, error), expectUpgrade bool) (map[string]availability.Status, error) {
+	t.Helper()
+	var also []statusSign
+	if expectUpgrade {
+		also = append(also, upgradeBlockMissing)
+	}
+	return untilProbesAnswer(t, ctx, read, func(sts map[string]availability.Status, _ error) string {
+		// StatusCaller returns a map on a comparison error, but nil on
+		// transport/decode errors. Only the former can show a timeout.
+		return statusesSign(sts, also...)
+	})
+}
+
+// upgradeBlockMissing detects the upgrade probe's silent timeout fallback.
+// Present but incorrect progress is left to the caller's exact assertions.
+func upgradeBlockMissing(st availability.Status) string {
+	if st.Upgrade == nil {
+		return "no expected upgrade block"
+	}
+	return ""
+}
+
+// rawUpgradeBlockMissing checks the same expectation on JSON or CLI table
+// output. Malformed JSON still goes directly to the caller's decode checks.
+func rawUpgradeBlockMissing(raw []byte) string {
+	if json.Valid(raw) || bytes.HasPrefix(bytes.TrimSpace(raw), []byte("{")) {
+		var st availability.Status
+		if json.Unmarshal(raw, &st) != nil {
+			return ""
+		}
+		return upgradeBlockMissing(st)
+	}
+	prefix, _, _ := bytes.Cut([]byte(testkit.StatusTableUpgradeInProgress), []byte(":"))
+	if !bytes.Contains(raw, append(prefix, ':')) {
+		return "no expected upgrade table line"
+	}
+	return ""
+}
 
 // probeTimeoutSign is the statusSign every read through these helpers
 // checks: a path's reason in a probe's timeout form, or the supervisor
@@ -166,7 +210,7 @@ func untilProbesAnswerWithin[T any](t testing.TB, ctx context.Context, wait time
 			t.Logf("a probe still misses serve's %s deadline after %s of reads (%s); judging this read", availability.DefaultProbeTimeout, wait, s)
 			return v, err
 		}
-		t.Logf("a probe missed serve's %s deadline (%s); reading status again", availability.DefaultProbeTimeout, s)
+		t.Logf("a probe missed serve's %s deadline (%s); reading again", availability.DefaultProbeTimeout, s)
 		select {
 		case <-ctx.Done():
 			t.Logf("the test's context ended (%v) before a read without a probe timeout; judging the last read", context.Cause(ctx))
@@ -208,8 +252,29 @@ func cliStatusUntilProbesAnswer(t testing.TB, ctx context.Context, h *testkit.Se
 // one of also's).
 func cliStatusOutputUntilProbesAnswer(t testing.TB, ctx context.Context, h *testkit.ServeHarness, asJSON bool, c testkit.SurfaceCaller, also ...func(out []byte) string) ([]byte, error) {
 	t.Helper()
-	return untilProbesAnswer(t, ctx, func() ([]byte, error) {
+	return rawStatusUntilProbesAnswer(t, ctx, asJSON, func() ([]byte, error) {
 		return testkit.RunCLIStatusOutputCaller(ctx, h, asJSON, c)
+	}, also...)
+}
+
+// rawStatusUntilProbesAnswer knows the wire format from the caller, never
+// from the sample's contents. Decode JSON before any retry predicate so a
+// malformed response cannot be discarded even if it contains timeout text.
+// Keep the original bytes for redaction, key and rendering assertions.
+func rawStatusUntilProbesAnswer(t testing.TB, ctx context.Context, asJSON bool, read func() ([]byte, error), also ...func([]byte) string) ([]byte, error) {
+	t.Helper()
+	return untilProbesAnswer(t, ctx, func() ([]byte, error) {
+		out, err := read()
+		if err == nil && asJSON {
+			var st *availability.Status
+			if err = json.Unmarshal(out, &st); err != nil {
+				return out, fmt.Errorf("decode status JSON: %w", err)
+			}
+			if st == nil {
+				return out, errors.New("decode status JSON: expected an object")
+			}
+		}
+		return out, err
 	}, func(out []byte, err error) string {
 		if err != nil {
 			return ""
@@ -455,5 +520,270 @@ func TestRawStatusSign(t *testing.T) {
 		if s := rawStatusSign(c.raw); s == "" {
 			t.Errorf("%s: no sign; want one\n%s", c.name, c.raw)
 		}
+	}
+}
+
+func TestProbeDeadline_RawUpgradeStatus(t *testing.T) {
+	t.Parallel()
+	withUpgrade, err := json.Marshal(availability.Status{Upgrade: &availability.UpgradeProgress{InProgress: true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, raw string
+		missing   bool
+	}{
+		{"JSON missing upgrade", "{}", true},
+		{"JSON upgrade present", string(withUpgrade), false},
+		{"table missing upgrade", "query: operational\n", true},
+		{"table redacted upgrade", testkit.StatusTableUpgradeInProgress, false},
+		{"table counted upgrade", fmt.Sprintf(testkit.StatusTableUpgradeCountsFormat, upgradeSeedDone1, upgradeSeedTotal1), false},
+		{"malformed JSON left to decoder", "{", false},
+		{"wrong JSON upgrade type left to decoder", `{"upgrade":"invalid"}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if sign := rawUpgradeBlockMissing([]byte(tc.raw)); (sign != "") != tc.missing {
+				t.Errorf("missing upgrade sign = %q; want missing %v", sign, tc.missing)
+			}
+		})
+	}
+}
+
+// Drive the actual raw CLI wrapper: malformed JSON must stop before the
+// later good sample, even when its bytes contain a recognized timeout sign.
+func TestProbeDeadline_RawStatusOutput(t *testing.T) {
+	t.Parallel()
+	good, err := json.Marshal(availability.Status{Upgrade: &availability.UpgradeProgress{InProgress: true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, first string
+		wantReads   int
+		invalid     bool
+	}{
+		{"upgrade present", string(good), 1, false},
+		{"missing upgrade then recovery", "{}", 2, false},
+		{"non JSON", "not JSON", 1, true},
+		{"empty JSON output", "", 1, true},
+		{"truncated JSON with timeout", fmt.Sprintf(`{"reason":%q`, probeTimeoutReasons[0]), 1, true},
+		{"truncated JSON with unreadable supervisor", fmt.Sprintf(`{"reason":%q`, testkit.SupervisorTableLinePrefix+testkit.SupervisorHeartbeatUnreadable), 1, true},
+		{"wrong JSON field type", `{"upgrade":"invalid"}`, 1, true},
+		{"JSON null", "null", 1, true},
+		{"JSON array", "[]", 1, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			for name, data := range map[string][]byte{"first": []byte(tc.first), "second": good} {
+				if err := os.WriteFile(filepath.Join(dir, name), data, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			bin := filepath.Join(dir, "status-script")
+			if err := testkit.WriteExecutable(bin, []byte(`#!/bin/sh
+set -eu
+sample=first
+if test -f "$PROBE_STATUS_DIR/calls"; then sample=second; fi
+printf x >> "$PROBE_STATUS_DIR/calls"
+cat "$PROBE_STATUS_DIR/$sample"
+`), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			h := &testkit.ServeHarness{StateDir: dir, BinPath: bin, Env: []string{"PROBE_STATUS_DIR=" + dir}}
+			ctx, cancel := context.WithTimeout(t.Context(), probeAnswerTimeout)
+			defer cancel()
+			out, readErr := cliStatusOutputUntilProbesAnswer(t, ctx, h, true, testkit.SurfaceCaller{}, rawUpgradeBlockMissing)
+			calls, err := os.ReadFile(filepath.Join(dir, "calls"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(calls) != tc.wantReads {
+				t.Errorf("raw CLI reads = %d; want %d (malformed output must not consume recovery)", len(calls), tc.wantReads)
+			}
+			if tc.invalid {
+				if readErr == nil || !bytes.Equal(out, []byte(tc.first)) {
+					t.Error("invalid status must return a decode error and its original bytes")
+				}
+			} else if readErr != nil || !bytes.Equal(out, good) {
+				t.Errorf("raw status = %q, error %v; want unchanged successful sample %q", out, readErr, good)
+			}
+		})
+	}
+}
+
+// CLI JSON and MCP status text share this reader. Scan every raw sample,
+// including a discarded timeout and invalid/read-error output, before decoding.
+func TestProbeDeadline_RawStatusSamples(t *testing.T) {
+	t.Parallel()
+	good := `{"upgrade":{"in_progress":true}}`
+	timedOut := fmt.Sprintf(`{"query":{"reason":%q}}`, probeTimeoutReasons[0])
+	readErr := errors.New("status text transport failed")
+	for _, tc := range []struct {
+		name    string
+		samples []string
+		err     error
+		invalid bool
+	}{
+		{"missing and timeout then recovery", []string{"{}", timedOut, good}, nil, false},
+		{"timeout then null", []string{timedOut, "null", good}, nil, true},
+		{"non-object with timeout text", []string{fmt.Sprintf(`[%q]`, probeTimeoutReasons[0]), good}, nil, true},
+		{"truncated timeout JSON", []string{timedOut[:len(timedOut)-1], good}, nil, true},
+		{"read error retains raw text", []string{timedOut, good}, readErr, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			secret := testkit.NewAdminSecret(t)
+			var scanned []string
+			out, err := rawStatusUntilProbesAnswer(t, t.Context(), true, func() ([]byte, error) {
+				if len(scanned) == len(tc.samples) {
+					t.Fatal("read beyond raw status script")
+				}
+				raw := []byte(tc.samples[len(scanned)])
+				assertNoRedactedLeak(t, tc.name, raw, false, []testkit.TestSecret{secret})
+				scanned = append(scanned, string(raw))
+				return raw, tc.err
+			}, rawUpgradeBlockMissing)
+			want := tc.samples
+			if tc.invalid {
+				want = want[:len(want)-1]
+			}
+			if !slices.Equal(scanned, want) || string(out) != want[len(want)-1] {
+				t.Errorf("scanned/returned samples = %q/%q; want %q/%q", scanned, out, want, want[len(want)-1])
+			}
+			if (err != nil) != tc.invalid || (tc.err != nil && !errors.Is(err, tc.err)) {
+				t.Errorf("read error = %v; invalid=%v, original error=%v", err, tc.invalid, tc.err)
+			}
+		})
+	}
+}
+
+// As in recallArgvReporter, intercept only assertion reports, keeping the
+// real test's context and cleanup. This lets negative controls prove that
+// persistent faults still fail the same assertions used by real processes.
+type probeAssertionReporter struct {
+	testing.TB
+	failures []string
+}
+
+type probeAssertionFatal struct{}
+
+func (r *probeAssertionReporter) Errorf(format string, args ...any) {
+	r.failures = append(r.failures, fmt.Sprintf(format, args...))
+}
+
+func (r *probeAssertionReporter) Fatalf(format string, args ...any) {
+	r.Errorf(format, args...)
+	panic(probeAssertionFatal{})
+}
+
+func captureProbeAssertions(t *testing.T, check func(testing.TB)) (failures []string) {
+	t.Helper()
+	r := &probeAssertionReporter{TB: t}
+	defer func() {
+		if p := recover(); p != nil {
+			if _, ok := p.(probeAssertionFatal); !ok {
+				panic(p)
+			}
+		}
+		failures = r.failures
+	}()
+	check(r)
+	return r.failures
+}
+
+// TestProbeDeadline_StatusAssertions reaches the read used by the seeded
+// upgrade and topics-config comparisons, then their unchanged exact oracles.
+// Scripted responses force the permitted fallback without a scheduler race.
+func TestProbeDeadline_StatusAssertions(t *testing.T) {
+	t.Parallel()
+	stable := availability.Status{
+		Query:  availability.PathStatus{State: availability.StateOperational},
+		Ingest: availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonChunkerDown},
+	}
+	timedOut := stable
+	timedOut.Query = availability.PathStatus{State: availability.StateNotOperational, Reason: probeTimeoutReasons[0]}
+	timedOut.Ingest = timedOut.Query
+	down := timedOut
+	down.Query.Reason = availability.ReasonDatabaseUnavailable
+	down.Ingest.Reason = availability.ReasonDatabaseUnavailable
+	progress := availability.UpgradeProgress{InProgress: true, Done: upgradeSeedDone1, Total: upgradeSeedTotal1}
+	wantReason := availability.FormatUpgradeReason(progress)
+	upgrade := stable
+	upgrade.Upgrade = &progress
+	upgrade.Query = availability.PathStatus{State: availability.StateNotOperational, Reason: wantReason}
+	upgrade.Ingest = upgrade.Query
+	wrong := upgrade
+	wrongProgress := progress
+	wrongProgress.Done++
+	wrong.Upgrade = &wrongProgress
+	wrong.Query.Reason = availability.FormatUpgradeReason(wrongProgress)
+	wrong.Ingest = wrong.Query
+	pair := func(cli, mcp availability.Status) map[string]availability.Status {
+		return map[string]availability.Status{testkit.StatusSurfaceCLI: cli, testkit.StatusSurfaceMCP: mcp}
+	}
+	errTransport := errors.New("status transport failed")
+	for _, tc := range []struct {
+		name        string
+		upgrade     bool
+		reads       []map[string]availability.Status
+		readErr     error
+		cancelled   bool
+		wantReads   int
+		wantFailure bool
+	}{
+		{"upgrade transient missing block", true, []map[string]availability.Status{pair(stable, upgrade), pair(upgrade, upgrade)}, nil, false, 2, false},
+		{"upgrade both blocks transiently missing", true, []map[string]availability.Status{pair(stable, stable), pair(upgrade, upgrade)}, nil, false, 2, false},
+		{"upgrade persistent missing block at bound", true, []map[string]availability.Status{pair(stable, stable)}, nil, true, 1, true},
+		{"upgrade wrong counters must not be retried", true, []map[string]availability.Status{pair(wrong, wrong), pair(upgrade, upgrade)}, nil, false, 1, true},
+		{"comparison transient timeout", false, []map[string]availability.Status{pair(timedOut, stable), pair(stable, stable)}, nil, false, 2, false},
+		{"comparison both transient timeouts", false, []map[string]availability.Status{pair(timedOut, timedOut), pair(stable, stable)}, nil, false, 2, false},
+		{"comparison persistent timeout at bound", false, []map[string]availability.Status{pair(timedOut, stable)}, nil, true, 1, true},
+		{"comparison genuine divergence must not be retried", false, []map[string]availability.Status{pair(down, stable), pair(stable, stable)}, nil, false, 1, true},
+		{"comparison matching genuine failure differs from original", false, []map[string]availability.Status{pair(down, down), pair(stable, stable)}, nil, false, 1, true},
+		{"comparison absent upgrade is ordinary", false, []map[string]availability.Status{pair(stable, stable)}, nil, false, 1, false},
+		{"transport failure must not be retried", false, []map[string]availability.Status{nil, pair(stable, stable)}, errTransport, false, 1, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if tc.cancelled {
+				cancel()
+			}
+			reads := 0
+			got, err := readStatusForAssertion(t, ctx, func() (map[string]availability.Status, error) {
+				if reads == len(tc.reads) {
+					t.Fatal("read beyond script: a persistent/genuine failure was retried")
+				}
+				st := tc.reads[reads]
+				reads++
+				if tc.readErr != nil {
+					return st, tc.readErr
+				}
+				return st, testkit.CheckStatusEquivalence(st)
+			}, tc.upgrade)
+			if reads != tc.wantReads {
+				t.Errorf("status reads = %d; want %d", reads, tc.wantReads)
+			}
+			if tc.readErr != nil && !errors.Is(err, tc.readErr) {
+				t.Errorf("read error = %v; want original %v", err, tc.readErr)
+			}
+			failures := captureProbeAssertions(t, func(tb testing.TB) {
+				if err != nil {
+					tb.Errorf("status: %v", err)
+				}
+				if tc.upgrade {
+					for surface, st := range got {
+						assertUpgradeStatus(tb, surface, st, wantReason, progress.Done, progress.Total)
+					}
+				} else if !reflect.DeepEqual(got, pair(stable, stable)) {
+					tb.Errorf("status differs from original stable snapshot: %+v", got)
+				}
+			})
+			if (len(failures) != 0) != tc.wantFailure {
+				t.Errorf("assertion failures = %v; want failure %v", failures, tc.wantFailure)
+			}
+		})
 	}
 }

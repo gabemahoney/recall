@@ -115,7 +115,7 @@ func TestCrossSurfaceChunkParity(t *testing.T) {
 		}
 		pages := make(map[string]*core.Page, len(all))
 		for _, s := range all {
-			p := runSurface(ctx, t, s, h, req)
+			p := servedSurfacePage(t, ctx, h, s, req)
 			pages[s] = p
 		}
 		if err := testkit.CheckEquivalence(pages, chunkParityEpsilon); err != nil {
@@ -164,7 +164,7 @@ func TestCrossSurfaceChunkParity(t *testing.T) {
 			Scope:  testkit.ChannelRecallStandup,
 			K:      &kOne,
 		}
-		p1 := runSurface(ctx, t, "cli", h, req)
+		p1 := servedSurfacePage(t, ctx, h, "cli", req)
 		if p1.NextCursor == nil || *p1.NextCursor == "" {
 			t.Fatalf("CLI page 1 NextCursor missing; cursor resume requires it")
 		}
@@ -173,7 +173,7 @@ func TestCrossSurfaceChunkParity(t *testing.T) {
 		resumeReq := testkit.SurfaceRequest{Cursor: cursor}
 		pages := make(map[string]*core.Page, len(all))
 		for _, s := range all {
-			pages[s] = runSurface(ctx, t, s, h, resumeReq)
+			pages[s] = servedSurfacePage(t, ctx, h, s, resumeReq)
 		}
 		if err := testkit.CheckEquivalence(pages, chunkParityEpsilon); err != nil {
 			t.Errorf("chunk_cursor_page2 cross-surface divergence:\n%v", err)
@@ -187,7 +187,7 @@ func TestCrossSurfaceChunkParity(t *testing.T) {
 		// as a singleton on page 2 (cross-page dedup).
 		// Re-issue page 1 via CLI to get the chunk envelope for the
 		// dedup check (req is the same TokenChunkPeak page-1 request).
-		p1check := runSurface(ctx, t, "cli", h, req)
+		p1check := servedSurfacePage(t, ctx, h, "cli", req)
 		// Build chunk-constituent ID set from page 1.
 		chunkConstituentIDs := map[int64]struct{}{}
 		for _, e := range p1check.Results {
@@ -226,7 +226,7 @@ func TestCrossSurfaceChunkParity(t *testing.T) {
 		}
 		pages := make(map[string]*core.Page, len(all))
 		for _, s := range all {
-			pages[s] = runSurface(ctx, t, s, h, req)
+			pages[s] = servedSurfacePage(t, ctx, h, s, req)
 		}
 		if err := testkit.CheckEquivalence(pages, chunkParityEpsilon); err != nil {
 			t.Errorf("chunk_and_singleton cross-surface divergence:\n%v", err)
@@ -303,12 +303,12 @@ func TestCrossSurfaceChunkParity(t *testing.T) {
 		}
 		walks := make(map[string]surfaceWalk, len(all))
 		for _, s := range all {
-			p1 := runSurface(ctx, t, s, h, req)
+			p1 := servedSurfacePage(t, ctx, h, s, req)
 			if !p1.HasMore || p1.NextCursor == nil || *p1.NextCursor == "" {
 				t.Fatalf("chunk_dedup_across_pages: surface %q page 1: has_more=%v cursor=%v; expected paginated walk", s, p1.HasMore, p1.NextCursor)
 			}
 			resumeReq := testkit.SurfaceRequest{Cursor: *p1.NextCursor}
-			p2 := runSurface(ctx, t, s, h, resumeReq)
+			p2 := servedSurfacePage(t, ctx, h, s, resumeReq)
 			walks[s] = surfaceWalk{page1: p1, page2: p2}
 		}
 
@@ -392,12 +392,12 @@ func TestCrossSurfaceChunkParity(t *testing.T) {
 		}
 		walks := make(map[string]surfaceWalk, len(all))
 		for _, s := range all {
-			p1 := runSurface(ctx, t, s, h, req)
+			p1 := servedSurfacePage(t, ctx, h, s, req)
 			if !p1.HasMore || p1.NextCursor == nil || *p1.NextCursor == "" {
 				t.Fatalf("constituent_first: surface %q page 1: expected paginated walk", s)
 			}
 			resumeReq := testkit.SurfaceRequest{Cursor: *p1.NextCursor}
-			p2 := runSurface(ctx, t, s, h, resumeReq)
+			p2 := servedSurfacePage(t, ctx, h, s, resumeReq)
 			if len(p1.Results) != 1 || len(p2.Results) != 1 || p1.Results[0].TimestampRange != nil || p2.Results[0].TimestampRange == nil {
 				t.Fatalf("constituent_first: surface %q: want singleton on page 1 and chunk on page 2; got %+v then %+v", s, p1.Results, p2.Results)
 			}

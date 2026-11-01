@@ -215,27 +215,57 @@ binds or dials port 8080 or 8081.
   In-process code with no such seam gets one added (an option that sets
   its `Probes.Timeout`, as `serve.WithOneshotProbeTimeout` does); a test
   never re-runs it to get past a probe timeout instead.
-  Only a test of a real serve process meets serve's own deadline, which is
-  product behaviour. Status reports one reason per path, picked by
-  precedence (upgrade, then database, embedder and chunker; `Aggregate`
-  in `internal/availability/aggregator.go`), so a healthy database or
-  embedder probe's timeout form can show in place of the reason under
-  test, and a timeout on one surface makes two surfaces' statuses (or a
-  status and its golden) differ. Such a test reads status again, under a
-  wall-clock deadline, while any probe shows its timeout result, then
-  judges the last read, in which the reason under test may be bare or in
-  its `FormatTimeoutReason` form. A read that still shows a timeout at
-  the deadline is judged as it is. The acceptance helpers in
-  `test/acceptance/status_probe_deadline_test.go` do this:
-  `untilProbesAnswer` and its wrappers (`statusUntilProbesAnswer`,
-  `cliStatusUntilProbesAnswer`, `cliStatusOutputUntilProbesAnswer`) read
-  again while a reason shows a timeout form or the supervisor block reads
-  unreadable (and, given `connectorBlockMissing`, while the connector
-  block is missing), and `reasonOrItsTimeout` checks the reason
-  (`TestStatus_ChunkerDown_Row` in
-  `test/acceptance/status_chunker_down_test.go`). A real-serve query run
-  only for its side effect accepts a probe's refusal when the refusal has
-  that effect too (`probeRefusalReason` in `cmd/recall/secrets_test.go`).
+  Tests of a real serve process retain its 500 ms probe deadline and
+  reason precedence (upgrade, database, embedder, chunker; `Aggregate`
+  in `internal/availability/aggregator.go`). For stable fixtures,
+  `untilProbesAnswer` and its status wrappers in
+  `test/acceptance/status_probe_deadline_test.go` reread timeout forms or
+  an unreadable supervisor under a wall-clock deadline. Judge the final
+  sample as read, including persistent timeouts, with exact state, counter
+  and parity assertions. `reasonOrItsTimeout` accepts the expected bare
+  reason or its default-deadline timeout form. Opt into
+  `connectorBlockMissing` only when the fixture guarantees that block.
+
+  An upgrade timeout can omit the block without a timeout reason.
+  Opt into `upgradeBlockMissing` (or `readStatusForAssertion`'s
+  `expectUpgrade`) only for an independently known seeded or held upgrade
+  row. Never use missing-block recovery across a real transition. For
+  progress assertions, `upgradeProgressHold` in
+  `test/acceptance/upgrade_durable_progress_test.go` holds the second Embed
+  after the first durable batch. Independently verify `0 < Done < Total`
+  and the seeded total, then keep the hold through all status rereads.
+  Release Embed and use the pre-flip hold for `Done == Total`; release
+  that hold only after terminal assertions, then verify row deletion.
+  Persistent absence and incorrect counters or flags must still fail.
+
+  Pass the known wire format to `rawStatusUntilProbesAnswer`: CLI `--json`
+  and MCP status text must decode as JSON objects before retry
+  classification. Read/decode errors and non-object JSON stop immediately,
+  even with timeout text.
+  Redaction checks scan every raw sample in the read callback, including
+  invalid or discarded samples. Retain the original bytes for final
+  key, rendering and parity assertions.
+
+  Query recovery is an explicit opt-in via `queryUntilProbesAnswer` and
+  its functional wrappers in `test/acceptance/status_embedder_down_test.go`.
+  Under the same bound, retry only the default-deadline database timeout,
+  plus the embedder timeout when a page is required. An expected refusal's
+  own timeout form satisfies its reason check. Judge other refusals and
+  errors immediately. Retain each surface's first successful result and
+  request ID without replaying it.
+  For exact log assertions, use `loggedQueryUntilProbesAnswer` or
+  `loggedSurfacePage` in `test/acceptance/query_probe_log_test.go`: validate
+  every attempt's ID placement and exact log/result effects before retry.
+  With capture ON, fresh attempts have unique IDs and one new log row each;
+  continuations keep the original ID, attribution and latency, leave a
+  refused chain unchanged, and append exactly the delivered results on
+  success. Capture OFF keeps both whole tables empty after every attempt.
+  Preserve exact invocation-log assertions; shared runners remain
+  single-attempt.
+  A real-serve query run only for its side effect accepts a probe's refusal
+  when the refusal has that effect too (`probeRefusalReason` in
+  `cmd/recall/secrets_test.go`).
+
   A test of the deadline itself that also needs the healthy probes ranked
   above the hung one to answer reads again only while one of them shows
   its timeout form (`outrankingTimeoutSign` in

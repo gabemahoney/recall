@@ -92,7 +92,7 @@ func TestSlackServe_AdminStatusListsTheAllowlistedChannels(t *testing.T) {
 		time.Sleep(connectorPollInterval)
 	}
 
-	statuses, err := testkit.StatusCaller(ctx, srv.ServeHarness, admin)
+	statuses, err := statusUntilProbesAnswer(t, ctx, srv.ServeHarness, admin, connectorBlockMissing)
 	if err != nil {
 		t.Fatalf("cross-surface admin status: %v\n--- serve output ---\n%s", err, srv.Output.String())
 	}

@@ -1130,7 +1130,18 @@ func TestPosterSurfaceParity_MembershipServedWhileQueriesAreNot(t *testing.T) {
 	}
 	notOperational := func(t *testing.T, upgrade bool) {
 		t.Helper()
-		st, err := testkit.RunMCPStatusCaller(membershipStepCtx(t), d.Serve, d.Admin())
+		ctx := membershipStepCtx(t)
+		st, err := untilProbesAnswer(t, ctx, func() (availability.Status, error) {
+			return testkit.RunMCPStatusCaller(ctx, d.Serve, d.Admin())
+		}, func(st availability.Status, err error) string {
+			if err != nil {
+				return ""
+			}
+			if upgrade {
+				return statusesSign(map[string]availability.Status{testkit.StatusSurfaceMCP: st}, upgradeBlockMissing)
+			}
+			return probeTimeoutSign(st)
+		})
 		if err != nil {
 			t.Fatalf("status: %v", err)
 		}

@@ -43,7 +43,7 @@ func TestCrossSurfaceTotalMatching_BrowseAndRankedParity(t *testing.T) {
 
 		var want *int64
 		for _, s := range all {
-			page := runSurface(ctx, t, s, h, req)
+			page := servedSurfacePage(t, ctx, h, s, req)
 			if page.TotalMatching == nil {
 				t.Fatalf("surface %q: browse response missing total_matching", s)
 			}
@@ -71,7 +71,7 @@ func TestCrossSurfaceTotalMatching_BrowseAndRankedParity(t *testing.T) {
 			K:    &k,
 		}
 		for _, s := range all {
-			page := runSurface(ctx, t, s, h, req)
+			page := servedSurfacePage(t, ctx, h, s, req)
 			if len(page.Results) == 0 {
 				t.Fatalf("surface %q: ranked query returned 0 results (setup)", s)
 			}

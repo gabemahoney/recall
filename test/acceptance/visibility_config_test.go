@@ -380,7 +380,7 @@ func TestVisibilityConfig_DisabledMode(t *testing.T) {
 	admin := testkit.CallerEnv(callerVarName(t), secret.Reveal())
 
 	t.Run("status shows mode disabled and the warning on both surfaces", func(t *testing.T) {
-		statuses, err := testkit.Status(ctx, srv)
+		statuses, err := statusUntilProbesAnswer(t, ctx, srv, testkit.SurfaceCaller{})
 		if err != nil {
 			t.Fatalf("cross-surface status: %v", err)
 		}
@@ -640,7 +640,7 @@ func TestVisibilityConfig_ServeLoadsOnceCLIReadsPerInvocation(t *testing.T) {
 			t.Fatalf("restart serve after %s: %v", e.name, err)
 		}
 		t.Run(e.name+": the restart reports the new state on both surfaces", func(t *testing.T) {
-			statuses, err := testkit.Status(ctx, srv)
+			statuses, err := statusUntilProbesAnswer(t, ctx, srv, testkit.SurfaceCaller{})
 			if err != nil {
 				t.Fatalf("cross-surface status: %v", err)
 			}
@@ -695,7 +695,7 @@ func TestVisibilityConfig_StatusContent(t *testing.T) {
 		callers := visCallers(t, secret)
 		want := visMissingView(srv.StateDir)
 		for _, c := range callers {
-			statuses, err := testkit.StatusCaller(ctx, srv, c.caller)
+			statuses, err := statusUntilProbesAnswer(t, ctx, srv, c.caller)
 			if err != nil {
 				t.Fatalf("cross-surface status (%s): %v", c.name, err)
 			}

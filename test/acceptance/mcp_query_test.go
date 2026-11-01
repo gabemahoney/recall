@@ -41,9 +41,23 @@ import (
 	"strings"
 	"testing"
 
+	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
+
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/testkit"
 )
+
+// callServedRecallQuery is only for the functional result assertions below.
+// The generic MCP runner and the log-count/argument-refusal witnesses keep
+// their one-attempt behavior. Every retry remains a real logged query.
+func callServedRecallQuery(t *testing.T, mt *mcpTest, args map[string]any) *sdk.CallToolResult {
+	t.Helper()
+	out := queryUntilProbesAnswer(t, t.Context(), "", func() testkit.MatrixOutcome {
+		res := callRecallQuery(t, mt, args)
+		return testkit.MatrixOutcome{Surface: testkit.StatusSurfaceMCP, Refused: res.IsError, Text: textOf(res), MCP: res}
+	})
+	return out.MCP
+}
 
 // TestMCPQuery_ValidBrowseReturnsResults pins scenario (a): a valid
 // browse over a scope with a known corpus population returns a
@@ -52,7 +66,7 @@ func TestMCPQuery_ValidBrowseReturnsResults(t *testing.T) {
 	t.Parallel()
 	mt := startMCPServe(t)
 
-	res := callRecallQuery(t, mt, map[string]any{
+	res := callServedRecallQuery(t, mt, map[string]any{
 		"mode":   "browse",
 		"source": testkit.SourceSlackfake,
 		"scope":  testkit.ChannelSecTriageRing,
@@ -152,7 +166,7 @@ func TestMCPQuery_InvalidArgumentsReturnIsError(t *testing.T) {
 	// serving after the three bad calls above. A panic on any invalid
 	// path would have wedged the sdk.Server.Run for this session; a
 	// successful browse here is the proof of life.
-	survivor := callRecallQuery(t, mt, map[string]any{
+	survivor := callServedRecallQuery(t, mt, map[string]any{
 		"mode":   "browse",
 		"source": testkit.SourceSlackfake,
 		"scope":  testkit.ChannelSecTriageRing,
@@ -180,7 +194,7 @@ func TestMCPQuery_KAtNewCapAccepted(t *testing.T) {
 	t.Parallel()
 	mt := startMCPServe(t)
 
-	res := callRecallQuery(t, mt, map[string]any{
+	res := callServedRecallQuery(t, mt, map[string]any{
 		"mode":   "browse",
 		"source": testkit.SourceSlackfake,
 		"scope":  testkit.ChannelSecTriageRing,
@@ -216,7 +230,7 @@ func TestMCPQuery_CursorRoundTrip(t *testing.T) {
 
 	// Page 1: fresh query, non-empty, must carry a cursor and
 	// has_more=true (7 items > k=4).
-	res1 := callRecallQuery(t, mt, baseArgs)
+	res1 := callServedRecallQuery(t, mt, baseArgs)
 	page1 := decodePage(t, res1)
 	if !page1.HasMore {
 		t.Fatalf("page 1: has_more = false; want true (%d items > k=4)", len(page1.Results))
@@ -231,7 +245,7 @@ func TestMCPQuery_CursorRoundTrip(t *testing.T) {
 	// Page 2: cursor-only resume. Any fresh-query parameter co-set
 	// with cursor is rejected by the surface validator, so we pass
 	// exactly cursor.
-	res2 := callRecallQuery(t, mt, map[string]any{
+	res2 := callServedRecallQuery(t, mt, map[string]any{
 		"cursor": *page1.NextCursor,
 	})
 	page2 := decodePage(t, res2)
@@ -380,7 +394,7 @@ func TestMCPQuery_FreshIntentRequired_RejectsWithoutInvokingQuery(t *testing.T) 
 
 	// Proof of life: a defaulted fresh call (intent supplied by the
 	// harness seam) still succeeds after the three refusals.
-	survivor := decodePage(t, callRecallQuery(t, mt, map[string]any{
+	survivor := decodePage(t, callServedRecallQuery(t, mt, map[string]any{
 		"mode":   "browse",
 		"source": testkit.SourceSlackfake,
 		"scope":  testkit.ChannelSecTriageRing,
@@ -462,12 +476,24 @@ func TestMCPQuery_FreshIntent_RoundTripsToQueryLogTrimmed(t *testing.T) {
 		intentPadded  = "  \t" + intentTrimmed + "  \n"
 	)
 
-	res := callRecallQueryRaw(t, mt, map[string]any{
+	args := map[string]any{
 		"mode":   "browse",
 		"source": testkit.SourceSlackfake,
 		"scope":  testkit.ChannelSecTriageRing,
 		"intent": intentPadded,
+	}
+	out := loggedQueryUntilProbesAnswer(t, ctx, mt.StateDir, true, "", func() testkit.MatrixOutcome {
+		// Replay exactly these raw arguments, preserving the padded intent.
+		res := callRecallQueryRaw(t, mt, args)
+		o := testkit.MatrixOutcome{Surface: testkit.StatusSurfaceMCP, Refused: res.IsError, MCP: res}
+		if res.IsError {
+			o.Text = textOf(res)
+		} else {
+			o.Page = decodePage(t, res)
+		}
+		return o
 	})
+	res := out.MCP
 	page := decodePage(t, res)
 	if page.RequestID == nil {
 		t.Fatalf("fresh query response carries no request_id; a fresh query mints one")
@@ -486,6 +512,15 @@ func TestMCPQuery_FreshIntent_RoundTripsToQueryLogTrimmed(t *testing.T) {
 	}
 	if row.Intent.String != intentTrimmed {
 		t.Errorf("row intent = %q; want padded intent stored TRIMMED as %q", row.Intent.String, intentTrimmed)
+	}
+	all, err := testkit.ReadQueryLogStateDir(ctx, mt.StateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, attempt := range all {
+		if !attempt.Intent.Valid || attempt.Intent.String != intentTrimmed {
+			t.Errorf("attempt %s intent = %+v; want exact trimmed %q", attempt.RequestID, attempt.Intent, intentTrimmed)
+		}
 	}
 	// Sanity: the persisted value carries no leading/trailing whitespace.
 	if strings.TrimSpace(row.Intent.String) != row.Intent.String {

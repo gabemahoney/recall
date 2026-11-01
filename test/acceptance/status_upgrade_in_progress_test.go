@@ -68,7 +68,9 @@ func TestStatus_UpgradeInProgress_Row(t *testing.T) {
 
 	// (1) Cross-surface status parity — both paths not_op with the
 	// upgrade reason and progress matching the seeded values.
-	statuses, err := testkit.Status(ctx, h)
+	statuses, err := readStatusForAssertion(t, ctx, func() (map[string]availability.Status, error) {
+		return testkit.Status(ctx, h)
+	}, true)
 	if err != nil {
 		t.Fatalf("cross-surface Status: %v\n--- serve output ---\n%s", err, h.Output.String())
 	}
@@ -134,7 +136,9 @@ func TestStatus_UpgradeInProgress_Row(t *testing.T) {
 		t.Fatalf("test invariant: re-seed produced identical reason %q; distinct pairs required", wantReason1)
 	}
 
-	statuses2, err := testkit.Status(ctx, h)
+	statuses2, err := readStatusForAssertion(t, ctx, func() (map[string]availability.Status, error) {
+		return testkit.Status(ctx, h)
+	}, true)
 	if err != nil {
 		t.Fatalf("cross-surface Status (post re-seed): %v", err)
 	}
@@ -222,7 +226,7 @@ func prepareUpgradeSeededHarness(t *testing.T, done, total int) *testkit.ServeHa
 // contract requires on a single decoded availability.Status. Kept as
 // one helper so a failure on any surface names the surface plus the
 // diverging assertion.
-func assertUpgradeStatus(t *testing.T, surface string, s availability.Status, wantReason string, wantDone, wantTotal int) {
+func assertUpgradeStatus(t testing.TB, surface string, s availability.Status, wantReason string, wantDone, wantTotal int) {
 	t.Helper()
 	if s.Query.State != availability.StateNotOperational {
 		t.Errorf("surface %q: query.state = %q; want %q",
@@ -259,8 +263,7 @@ func assertUpgradeStatus(t *testing.T, surface string, s availability.Status, wa
 	}
 }
 
-// assertRefusedWithUpgradeReason mirrors assertRefusedWithEmbedderReason
-// from status_embedder_down_test.go but pins the upgrade-specific
+// assertRefusedWithUpgradeReason pins the upgrade-specific
 // reason (which includes the "re-embedded X of Y" progress fragment).
 // Substring match — CLI wraps stderr, MCP wraps tool text — and the
 // reason format is fully deterministic given the seeded values.

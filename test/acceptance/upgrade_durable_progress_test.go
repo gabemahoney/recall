@@ -4,52 +4,19 @@ package acceptance
 //
 // # Contract under test
 //
-// While the upgrade engine is re-embedding a seeded corpus under a
-// slowed fake embedder (RECALL_FAKE_SLOW_MS), the durable
-// upgrade_state row visible via WAL to a second opener MUST:
-//
-//   - report Total = items+chunks from the very first snapshot;
-//   - report Done monotonically non-decreasing across snapshots;
-//   - report at least one snapshot in the middle where
-//     0 < Done < Total (progress is observable, not just terminal);
-//   - report Done == Total on the last in-progress snapshot before
-//     the flip transaction deletes the row;
-//   - be gone (row absent) once the flip commits.
-//
-// The one-shot `recall status --json` binding — invoked via
-// testkit.SpawnStandaloneCLI against the same state directory while
-// the resident serve is mid-upgrade — MUST render the upgrade reason
-// on BOTH the query and ingest paths (D5 aggregator precedence on
-// the shared availability.Status). The no-ingest-source reason the
-// open-mode CLI would otherwise emit for the ingest path is
-// pre-empted by the upgrade precedence, so the resident-serve
-// contract's "both paths not_operational with the upgrade reason
-// throughout the window" clause is observable through this
-// standalone CLI even though the resident subprocess's own MCP
-// surface is not up during the engine's inline run (per
-// cmd/recall/serve.go, upgrade.Run executes before Host.Run).
-//
-// # Why 40 seeded items
-//
-// The engine's D1 batch cap is 32 (DefaultBatchSize). A corpus of
-// 40 items + 1 aggregate chunk = 41 entries forces exactly two
-// batches; the intermediate progress commit at (32, 41) is what
-// makes the "monotonic and non-degenerate" clause observable
-// without wall-clock racing.
-//
-// # No wall-clock flakiness
-//
-// Pacing is driven by RECALL_FAKE_SLOW_MS = 1000ms per Embed call.
-// The polling loop runs at 25ms cadence with a 30s deadline — even
-// a heavily loaded CI host observes the intermediate snapshot
-// before the window closes. The assertions compare counters only;
-// nothing here compares timestamps.
+// Hold the second Embed call after the first batch commits, then hold the
+// pre-flip gate after the terminal commit. Observe durable progress and
+// bounded CLI status reads without racing either commit or row deletion.
+// The durable sequence must have a fixed total, monotonically increasing
+// progress including 0 < Done < Total, terminal Done == Total, then no row.
 
 import (
 	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -57,6 +24,7 @@ import (
 	"github.com/gabemahoney/recall/internal/availability"
 	"github.com/gabemahoney/recall/internal/config"
 	"github.com/gabemahoney/recall/internal/embed/fake"
+	"github.com/gabemahoney/recall/internal/upgrade"
 	"github.com/gabemahoney/recall/testkit"
 )
 
@@ -66,27 +34,18 @@ const (
 	// snapshot with 0 < Done < Total is deterministically observable.
 	durableProgressCorpusSize = 40
 
-	// durableProgressSlowMs is the per-Embed pacing (via
-	// RECALL_FAKE_SLOW_MS). Each Embed call blocks for this duration
-	// before returning, giving the poller a wide window to catch the
-	// durable Done=32 commit that lands between batches.
-	durableProgressSlowMs = 1000
-
 	// durableProgressPollInterval is the DB poll cadence.
 	durableProgressPollInterval = 25 * time.Millisecond
 
 	// durableProgressUpgradeBudget bounds the whole lifecycle:
-	// two 1s batches + the flip + the deletion pass.
+	// held status reads + both batches + the flip + the deletion pass.
 	durableProgressUpgradeBudget = 30 * time.Second
 )
 
-// TestUpgrade_DurableProgress_MonotonicWithSlowEmbed drives the
-// durable-progress contract end-to-end against a slowed fake
-// embedder.
-//
-// Serial: the poll must see a snapshot inside a 1s batch window while a
-// blocking CLI status capture runs; parallel load can make it miss it.
+// TestUpgrade_DurableProgress_MonotonicWithSlowEmbed keeps its historical
+// name; progress is now held by gates rather than per-call timing.
 func TestUpgrade_DurableProgress_MonotonicWithSlowEmbed(t *testing.T) {
+	t.Parallel()
 	const oldModel = testkit.UpgradeFakeModelIDAlpha
 	const newModel = testkit.UpgradeFakeModelIDBeta
 	const newSeed = testkit.UpgradeFakeSeedBeta
@@ -110,20 +69,22 @@ func TestUpgrade_DurableProgress_MonotonicWithSlowEmbed(t *testing.T) {
 	// Swap config to the NEW model.
 	testkit.WithConfigModel(t, dir, newModel)
 
-	// Launch serve manually — testkit.StartServe would block on
-	// MCP readiness, which does not open until upgrade
-	// completes (engine runs inline before Host.Run).
+	// Launch manually so the durable observer also detects an unexpected
+	// process exit while the upgrade is held.
 	llmSrv := startFakeLlamaServer(t)
 	seedHex := fmt.Sprintf("0x%016x", newSeed)
 	ctx, cancel := context.WithTimeout(context.Background(), durableProgressUpgradeBudget)
 	defer cancel()
 
-	baseEnv := []string{
+	hold := newUpgradeProgressHold(t, dir)
+	flip := filepath.Join(dir, "durable-progress-flip")
+	t.Cleanup(func() { releaseUpgradeGate(t, flip) })
+	baseEnv := append(hold.env(), []string{
 		fake.EnvFakeModelID + "=" + newModel,
 		fake.EnvFakeBasisSeed + "=" + seedHex,
-		fake.EnvFakeSlowMs + "=" + fmt.Sprintf("%d", durableProgressSlowMs),
+		upgrade.PauseBeforeFlipEnvVar + "=" + flip,
 		config.LLMEndpointEnvVar + "=" + llmSrv.URL,
-	}
+	}...)
 	cmd, buf, _, _ := startServe(t, ctx, dir, baseEnv...)
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
@@ -140,7 +101,7 @@ func TestUpgrade_DurableProgress_MonotonicWithSlowEmbed(t *testing.T) {
 	inspStore := testkit.OpenStateForInspection(t, dir)
 
 	// Poll durable progress + capture one CLI status mid-window.
-	rows, cliStatus, sawCLIStatus := pollDurableUpgrade(t, ctx, inspStore.DB(), wantTotal, done, buf, dir, baseEnv)
+	rows, cliStatus, sawCLIStatus := pollDurableUpgrade(t, ctx, inspStore.DB(), wantTotal, done, buf, dir, baseEnv, hold, flip)
 
 	// Invariants over the collected sequence.
 	assertDurableProgressInvariants(t, rows, wantTotal, buf)
@@ -182,24 +143,8 @@ func buildDurableProgressCorpus(n int) []testkit.UpgradeCorpusItem {
 	return out
 }
 
-// pollDurableUpgrade polls upgrade_state until it disappears (row
-// absent = flip committed) or ctx expires. Also fires one one-shot
-// CLI `recall status --json` invocation the FIRST time a mid-window
-// snapshot with 0 < Done < Total is observed — that snapshot's CLI
-// reading is what the "both paths not_operational with the upgrade
-// reason throughout" assertion consumes.
-//
-// Returns:
-//
-//   - rows: the sequence of observed non-zero-terminal snapshots
-//     (row.InProgress==true), in poll order;
-//   - cliStatus: the CLI status captured mid-window (zero-value if
-//     never observed a mid-window state);
-//   - sawCLIStatus: true when the CLI capture succeeded.
-//
-// The subprocessDone channel is polled defensively — a subprocess
-// exit before the flip is an engine bug the poll loop must surface
-// rather than idle waiting for a row that will never disappear.
+// pollDurableUpgrade records durable commits while the two gates prevent
+// status reads from consuming the intermediate and terminal witnesses.
 func pollDurableUpgrade(
 	t *testing.T,
 	ctx context.Context,
@@ -209,12 +154,20 @@ func pollDurableUpgrade(
 	buf *safeBuffer,
 	stateDir string,
 	baseEnv []string,
+	hold upgradeProgressHold,
+	flip string,
 ) ([]availability.UpgradeStateRow, availability.Status, bool) {
 	t.Helper()
 	var rows []availability.UpgradeStateRow
 	var cliStatus availability.Status
 	sawCLI := false
 	sawInProgress := false
+	releasedFlip := false
+	hold.wait(t, ctx, subprocessDone, buf)
+	mid := testkit.ReadUpgradeStateRow(t, db)
+	if !mid.InProgress || mid.Done <= 0 || mid.Done >= mid.Total || mid.Total != wantTotal {
+		t.Fatalf("held Embed must follow a durable intermediate commit: %+v, want total %d", mid, wantTotal)
+	}
 
 	tick := time.NewTicker(durableProgressPollInterval)
 	defer tick.Stop()
@@ -243,22 +196,32 @@ func pollDurableUpgrade(
 			if len(rows) == 0 || rows[len(rows)-1] != row {
 				rows = append(rows, row)
 			}
-			// Capture one CLI status the first time we see ANY
-			// in-progress snapshot. Waiting for a strict mid-window
-			// state (0 < Done < Total) races the flip on fast
-			// hardware — the (0, Total) initial snapshot is a valid
-			// "in-progress" state per the D3 durable contract, and
-			// its reason still contains ReasonUpgradeInProgress
-			// (formatted with "re-embedded 0 of N"). Capturing at
-			// this earliest observable point maximises the
-			// remaining window for the CLI subprocess's own
-			// startup + probe cost.
 			if !sawCLI {
-				status, ok := captureOneshotStatus(t, ctx, stateDir, baseEnv)
-				if ok {
-					cliStatus = status
-					sawCLI = true
+				cli, err := testkit.NewCLIOnlyHarness(stateDir, baseEnv)
+				if err != nil {
+					t.Fatal(err)
 				}
+				statuses, err := readStatusForAssertion(t, ctx, func() (map[string]availability.Status, error) {
+					st, err := testkit.RunCLIStatus(ctx, cli)
+					if err != nil {
+						return nil, err
+					}
+					return map[string]availability.Status{testkit.StatusSurfaceCLI: st}, nil
+				}, true)
+				if err != nil {
+					t.Fatalf("held CLI status: %v", err)
+				}
+				cliStatus = statuses[testkit.StatusSurfaceCLI]
+				assertUpgradeInProgressWithReason(t, "held CLI", cliStatus)
+				if cliStatus.Upgrade.Done != mid.Done || cliStatus.Upgrade.Total != wantTotal {
+					t.Fatalf("held CLI progress %+v; want durable %+v", cliStatus.Upgrade, mid)
+				}
+				sawCLI = true
+				hold.release(t)
+			}
+			if row.Done == wantTotal && !releasedFlip {
+				releaseUpgradeGate(t, flip)
+				releasedFlip = true
 			}
 			continue
 		}
@@ -269,6 +232,10 @@ func pollDurableUpgrade(
 		// least one in-progress snapshot; otherwise keep polling
 		// and let ctx / subprocessDone handle timeout.
 		if sawInProgress {
+			if !releasedFlip {
+				t.Fatal("upgrade row disappeared before the terminal held snapshot")
+			}
+			assertUpgradeRowDeleted(t, ctx, db)
 			return rows, cliStatus, sawCLI
 		}
 	}
@@ -277,10 +244,8 @@ func pollDurableUpgrade(
 // captureOneshotStatus spawns `recall status --json` against
 // stateDir and decodes the resulting availability.Status. Returns
 // (status, true) on success; (zero, false) if the CLI exec failed
-// (a failure surfaces once as a t.Log — a single missed capture
-// during a fast-completing lifecycle is not a test-hard failure so
-// long as the polling loop keeps trying on the next tick). ctx is
-// respected; a cancellation returns (zero, false) immediately.
+// (the caller treats false as a read error, never a retry signal).
+// ctx is respected; a cancellation returns (zero, false) immediately.
 func captureOneshotStatus(t *testing.T, ctx context.Context, stateDir string, env []string) (availability.Status, bool) {
 	t.Helper()
 	cliCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -331,7 +296,7 @@ func assertDurableProgressInvariants(
 ) {
 	t.Helper()
 	if len(rows) < 2 {
-		t.Fatalf("expected ≥2 in-progress snapshots (start + mid-window); got %d — pacing too fast?\n--- subprocess output ---\n%s",
+		t.Fatalf("expected ≥2 in-progress snapshots (held intermediate + terminal); got %d\n--- subprocess output ---\n%s",
 			len(rows), buf.String())
 	}
 	// (1) Total is constant across every snapshot.
@@ -360,19 +325,10 @@ func assertDurableProgressInvariants(
 		t.Errorf("no snapshot with 0 < Done < Total captured — progress went from 0 to Total without an intermediate durable commit\ncollected: %+v",
 			rows)
 	}
-	// (4) The last in-progress snapshot may or may not be
-	// (Done==Total): the poller races against the flip's DELETE, so
-	// the terminal (Total, Total) state can be observed OR skipped
-	// depending on tick alignment. Both are legal per the durable
-	// contract (durable Done is monotonic; the flip erases the row
-	// idempotently). We assert only that the last snapshot's Done
-	// is ≤ Total and >0.
+	// (4) The pre-flip gate makes the terminal commit mandatory evidence.
 	last := rows[len(rows)-1]
-	if last.Done > last.Total {
-		t.Errorf("last snapshot: Done=%d > Total=%d (overshoot must not happen)", last.Done, last.Total)
-	}
-	if last.Done <= 0 {
-		t.Errorf("last snapshot: Done=%d ≤ 0 (progress regressed to zero at completion)", last.Done)
+	if last.Done != wantTotal || last.Total != wantTotal {
+		t.Errorf("terminal snapshot = %+v; want Done == Total == %d", last, wantTotal)
 	}
 }
 
@@ -402,5 +358,62 @@ func assertUpgradeReasonBothPaths(t *testing.T, s availability.Status) {
 	}
 	if s.Upgrade == nil || !s.Upgrade.InProgress {
 		t.Errorf("mid-window CLI: Upgrade.InProgress = %v; want block present with InProgress=true", s.Upgrade)
+	}
+}
+
+// upgradeProgressHold uses the existing fake Embed gate. Probe remains live;
+// cancellation also releases the held call. The paused file proves entry to
+// the second Embed, after the first batch's durable commit.
+type upgradeProgressHold struct{ paused, unblock string }
+
+func newUpgradeProgressHold(t *testing.T, dir string) upgradeProgressHold {
+	t.Helper()
+	h := upgradeProgressHold{filepath.Join(dir, "progress-embed-paused"), filepath.Join(dir, "progress-embed-unblock")}
+	t.Cleanup(func() { h.release(t) })
+	return h
+}
+
+func (h upgradeProgressHold) env() []string {
+	return []string{fake.EnvFakePauseAfterN + "=1", fake.EnvFakePausedFile + "=" + h.paused, fake.EnvFakeUnblockFile + "=" + h.unblock}
+}
+
+func (h upgradeProgressHold) release(t *testing.T) { t.Helper(); releaseUpgradeGate(t, h.unblock) }
+
+func releaseUpgradeGate(t *testing.T, path string) {
+	t.Helper()
+	if err := os.WriteFile(path, nil, 0o600); err != nil {
+		t.Errorf("release upgrade gate: %v", err)
+	}
+}
+
+func (h upgradeProgressHold) wait(t *testing.T, ctx context.Context, done <-chan error, output interface{ String() string }) {
+	t.Helper()
+	tick := time.NewTicker(durableProgressPollInterval)
+	defer tick.Stop()
+	for {
+		if _, err := os.Stat(h.paused); err == nil {
+			return
+		} else if !os.IsNotExist(err) {
+			t.Fatalf("read Embed pause signal: %v", err)
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("waiting for held Embed: %v\n%s", ctx.Err(), output.String())
+		case err := <-done:
+			t.Fatalf("serve exited before held Embed: %v\n%s", err, output.String())
+		case <-tick.C:
+		}
+	}
+}
+
+// A cleared in-progress flag alone is not deletion evidence.
+func assertUpgradeRowDeleted(t *testing.T, ctx context.Context, db *sql.DB) {
+	t.Helper()
+	var count int
+	if err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+availability.UpgradeStateTableName).Scan(&count); err != nil {
+		t.Fatalf("count upgrade rows after completion: %v", err)
+	}
+	if count != 0 {
+		t.Fatalf("upgrade rows after completion = %d; want row deleted", count)
 	}
 }

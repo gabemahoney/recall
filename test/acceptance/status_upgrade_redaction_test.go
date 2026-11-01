@@ -345,19 +345,29 @@ func assertNoRedactedLeak(t *testing.T, what string, out []byte, admin bool, sec
 // for everyone else.
 func assertRedactedStatus(t *testing.T, ctx context.Context, d *testkit.MatrixDeployment, c redactionCaller, counted string, secrets []testkit.TestSecret) {
 	t.Helper()
-	cliJSON, err := testkit.RunCLIStatusOutputCaller(ctx, d.CLI, true, c.caller)
-	if err != nil {
-		t.Fatalf("recall status --json (%s): %v", c.name, err)
+	// Check every sample for leaks, even a timeout sample that is reread.
+	readRaw := func(what string, asJSON bool, read func() ([]byte, error)) []byte {
+		out, err := rawStatusUntilProbesAnswer(t, ctx, asJSON, func() ([]byte, error) {
+			raw, err := read()
+			assertNoRedactedLeak(t, what+" "+c.name, raw, c.admin, secrets)
+			return raw, err
+		}, rawUpgradeBlockMissing)
+		if err != nil {
+			t.Fatalf("%s (%s): %v", what, c.name, err)
+		}
+		return out
 	}
-	table, err := testkit.RunCLIStatusOutputCaller(ctx, d.CLI, false, c.caller)
-	if err != nil {
-		t.Fatalf("recall status (%s): %v", c.name, err)
-	}
-	mcpText, err := testkit.RunMCPStatusTextCaller(ctx, d.Serve, c.caller)
-	if err != nil {
-		t.Fatalf("recall_status (%s): %v", c.name, err)
-	}
-	raw := map[string][]byte{testkit.StatusSurfaceCLI: cliJSON, testkit.StatusSurfaceMCP: []byte(mcpText)}
+	cliJSON := readRaw("CLI status --json", true, func() ([]byte, error) {
+		return testkit.RunCLIStatusOutputCaller(ctx, d.CLI, true, c.caller)
+	})
+	table := readRaw("CLI status table", false, func() ([]byte, error) {
+		return testkit.RunCLIStatusOutputCaller(ctx, d.CLI, false, c.caller)
+	})
+	mcpText := readRaw("recall_status", true, func() ([]byte, error) {
+		text, err := testkit.RunMCPStatusTextCaller(ctx, d.Serve, c.caller)
+		return []byte(text), err
+	})
+	raw := map[string][]byte{testkit.StatusSurfaceCLI: cliJSON, testkit.StatusSurfaceMCP: mcpText}
 	statuses := map[string]availability.Status{}
 	for surface, b := range raw {
 		assertNoRedactedLeak(t, surface+" status "+c.name, b, c.admin, secrets)
@@ -379,7 +389,7 @@ func assertRedactedStatus(t *testing.T, ctx context.Context, d *testkit.MatrixDe
 		wantLine = fmt.Sprintf(testkit.StatusTableUpgradeCountsFormat, redactionSeedDone, redactionSeedTotal)
 	}
 	assertJSONKeys(t, "CLI status --json ("+c.name+")", cliJSON, testkit.StatusFieldUpgrade, wantUpKeys)
-	assertJSONKeys(t, "MCP status ("+c.name+")", []byte(mcpText), testkit.StatusFieldUpgrade, wantUpKeys)
+	assertJSONKeys(t, "MCP status ("+c.name+")", mcpText, testkit.StatusFieldUpgrade, wantUpKeys)
 	for surface, st := range statuses {
 		u := st.Upgrade
 		if u == nil || !u.InProgress || u.CountsWithheld == c.admin {

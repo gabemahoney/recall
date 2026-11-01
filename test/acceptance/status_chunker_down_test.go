@@ -131,22 +131,24 @@ func TestStatus_ChunkerDown_Row(t *testing.T) {
 		{"semantic", testkit.SurfaceRequest{Text: chunkerDownQueryText, Mode: "semantic"}},
 		{"hybrid", testkit.SurfaceRequest{Text: chunkerDownQueryText, Mode: "hybrid"}},
 	}
+	d := &testkit.MatrixDeployment{StateDir: h.StateDir, CLI: h, Serve: h}
 	for _, m := range modes {
 		m := m
 		t.Run("cli_"+m.name, func(t *testing.T) {
 			runCtx, runCancel := context.WithTimeout(context.Background(), 20*time.Second)
 			defer runCancel()
-			if _, err := testkit.RunCLI(runCtx, h, m.req); err != nil {
-				t.Fatalf("CLI %s failed while chunker down (query path should be operational): %v",
-					m.name, err)
-			}
+			out := queryUntilProbesAnswer(t, runCtx, "", func() testkit.MatrixOutcome {
+				return d.QueryCLI(t, runCtx, m.req)
+			})
+			requirePage(t, "CLI "+m.name+" while chunker down", out)
 		})
 		t.Run("mcp_"+m.name, func(t *testing.T) {
 			runCtx, runCancel := context.WithTimeout(context.Background(), 20*time.Second)
 			defer runCancel()
-			if _, err := testkit.RunMCP(runCtx, h, m.req); err != nil {
-				t.Fatalf("MCP %s failed while chunker down: %v", m.name, err)
-			}
+			out := queryUntilProbesAnswer(t, runCtx, "", func() testkit.MatrixOutcome {
+				return d.QueryMCP(t, runCtx, m.req)
+			})
+			requirePage(t, "MCP "+m.name+" while chunker down", out)
 		})
 	}
 

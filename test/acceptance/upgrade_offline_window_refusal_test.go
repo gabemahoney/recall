@@ -265,7 +265,7 @@ func waitForUpgradeCompletion(t *testing.T, ctx context.Context, db *sql.DB, buf
 // string on Query+Ingest is byte-identical to wantReason.
 func assertMidWindowCLIStatus(t *testing.T, ctx context.Context, h *testkit.ServeHarness, wantReason string, want availability.UpgradeStateRow) {
 	t.Helper()
-	statuses, err := testkit.Status(ctx, h)
+	statuses, err := statusUntilProbesAnswer(t, ctx, h, testkit.SurfaceCaller{}, upgradeBlockMissing)
 	if err != nil {
 		t.Fatalf("testkit.Status (mid-window equivalence): %v\n--- subprocess output ---\n%s",
 			err, h.Output.String())
@@ -426,27 +426,20 @@ func assertPostCompletionCLIStatus(t *testing.T, ctx context.Context, h *testkit
 // IsError=false.
 func assertPostCompletionMCPQueryOK(t *testing.T, ctx context.Context, h *testkit.ServeHarness) {
 	t.Helper()
-	res := callMCPTool(t, ctx, h, "recall_query", withDefaultMCPIntent(map[string]any{"mode": "browse", "k": 3}))
-	if res.IsError {
-		t.Errorf("post-completion MCP recall_query: IsError = true; text=%q", mcpText(res))
-	}
+	k := 3
+	servedSurfacePage(t, ctx, h, testkit.StatusSurfaceMCP, testkit.SurfaceRequest{Mode: "browse", K: &k})
 }
 
 // assertPostCompletionStandaloneCLIQueryOK asserts a standalone
 // `recall query` exits 0 with a JSON page on stdout.
 func assertPostCompletionStandaloneCLIQueryOK(t *testing.T, ctx context.Context, stateDir string, env []string) {
 	t.Helper()
-	subCtx, cancel := context.WithTimeout(ctx, offlineRefusalStandaloneTimeout)
-	defer cancel()
-	code, out, err := testkit.SpawnStandaloneCLI(subCtx, stateDir, env,
-		"query", "--mode", "browse", "--k", "3", "--json",
-	)
+	h, err := testkit.NewCLIOnlyHarness(stateDir, env)
 	if err != nil {
-		t.Fatalf("SpawnStandaloneCLI query (post): %v (out=%q)", err, string(out))
+		t.Fatal(err)
 	}
-	if code != 0 {
-		t.Errorf("post-completion standalone CLI query: exit code = %d; want 0 (out=%q)", code, string(out))
-	}
+	k := 3
+	servedSurfacePage(t, ctx, h, testkit.StatusSurfaceCLI, testkit.SurfaceRequest{Mode: "browse", K: &k})
 }
 
 // -----------------------------------------------------------------------

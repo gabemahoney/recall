@@ -13,7 +13,7 @@ package acceptance
 //   - BOTH paths report not_operational with availability.ReasonEmbedderDown
 //     on every surface (CLI, MCP), byte-identical reason across surfaces.
 //   - EVERY query mode — semantic, hybrid, lexical, browse — refuses with
-//     the exact same embedder reason string on every surface. Lexical and
+//     the embedder reason, bare or in its timeout form on each surface. Lexical and
 //     browse do NOT need the embedder, but the gate sits before mode
 //     dispatch so a partial query surface would silently drop the semantic
 //     half of a hybrid intent. This file pins the identity property with
@@ -49,8 +49,8 @@ package acceptance
 //     applies while degraded. The reads make no embed request
 //     (FakeTEIServer.EmbedRequests unchanged across them).
 //   - AC2: semantic, hybrid and text with no mode are refused on both
-//     surfaces with the embedder reason, byte-identical apart from the
-//     CLI's "recall: " prefix, with no page, and with the request_id
+//     surfaces with the embedder reason, bare or in its timeout form,
+//     with no page, and with the request_id
 //     placement refusal_request_id_placement_test.go pins (its assertions
 //     reused unchanged).
 //   - A small-page lexical chain and a browse chain are walked by cursor
@@ -80,10 +80,13 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/gabemahoney/recall/internal/availability"
 	"github.com/gabemahoney/recall/internal/config"
@@ -206,37 +209,46 @@ func TestStatus_EmbedderDown_Row(t *testing.T) {
 	// the outer function's ctx cancel (fired by t.Cleanup on return);
 	// the acceptance gate's 600s timeout comfortably covers a serial pass
 	// and the failure output stays readable.
+	d := &testkit.MatrixDeployment{StateDir: h.StateDir, CLI: h, Serve: h}
 	for _, m := range modes {
 		m := m
 		t.Run("cli_"+m.name, func(t *testing.T) {
 			runCtx, runCancel := context.WithTimeout(context.Background(), 20*time.Second)
 			defer runCancel()
-			_, err := testkit.RunCLI(runCtx, h, m.req)
-			assertRefusedWithEmbedderReason(t, testkit.StatusSurfaceCLI, m.name, err)
+			out := queryUntilProbesAnswer(t, runCtx, availability.ReasonEmbedderDown, func() testkit.MatrixOutcome {
+				return d.QueryCLI(t, runCtx, m.req)
+			})
+			assertRefusedWithEmbedderReason(t, m.name, out)
 		})
 		t.Run("mcp_"+m.name, func(t *testing.T) {
 			runCtx, runCancel := context.WithTimeout(context.Background(), 20*time.Second)
 			defer runCancel()
-			_, err := testkit.RunMCP(runCtx, h, m.req)
-			assertRefusedWithEmbedderReason(t, testkit.StatusSurfaceMCP, m.name, err)
+			out := queryUntilProbesAnswer(t, runCtx, availability.ReasonEmbedderDown, func() testkit.MatrixOutcome {
+				return d.QueryMCP(t, runCtx, m.req)
+			})
+			assertRefusedWithEmbedderReason(t, m.name, out)
 		})
 	}
 }
 
-// assertRefusedWithEmbedderReason pins the identity property: the caller's
-// surface returned an error and that error mentions the exact
-// availability.ReasonEmbedderDown constant. Substring match is deliberate
-// — CLI wraps stderr, MCP wraps tool text — but every surface's error
-// path MUST carry the reason constant verbatim.
-func assertRefusedWithEmbedderReason(t *testing.T, surface, mode string, err error) {
+// assertRefusedWithEmbedderReason checks the actual surface's reason and ID.
+// An embedder timeout is the same refusal, with its documented suffix.
+func assertRefusedWithEmbedderReason(t *testing.T, mode string, out testkit.MatrixOutcome) {
 	t.Helper()
-	if err == nil {
+	if !out.Refused || out.Page != nil {
 		t.Fatalf("surface %q mode %q: expected refusal, got success (no-partial-degradation)",
-			surface, mode)
+			out.Surface, mode)
 	}
-	if !strings.Contains(err.Error(), availability.ReasonEmbedderDown) {
-		t.Errorf("surface %q mode %q: error %q does not contain reason %q",
-			surface, mode, err.Error(), availability.ReasonEmbedderDown)
+	reason := queryRefusalReason(out)
+	if !reasonOrItsTimeout(reason, availability.ReasonEmbedderDown) {
+		t.Errorf("surface %q mode %q: reason %q; want %q, bare or in its timeout form",
+			out.Surface, mode, reason, availability.ReasonEmbedderDown)
+	}
+	if out.Surface == testkit.StatusSurfaceCLI {
+		assertCLIRefusalReasonBytes(t, []byte(out.CLI.Stderr), reason)
+		assertCLIRequestIDLinePresent(t, []byte(out.CLI.Stderr), reason)
+	} else {
+		assertMCPRefusalReasonAndAdjacentID(t, out.MCP, reason)
 	}
 }
 
@@ -404,8 +416,22 @@ func waitQueryState(t *testing.T, ctx context.Context, d *testkit.DegradedDeploy
 // each, the two equivalent (CheckEquivalence).
 func servedPages(t *testing.T, ctx context.Context, d *testkit.DegradedDeployment, what string, req testkit.SurfaceRequest) map[string]*core.Page {
 	t.Helper()
+	return servedPagesBySurface(t, ctx, what, func(surface string) testkit.MatrixOutcome {
+		return matrixQuery(t, ctx, d.MatrixDeployment, surface, req)
+	})
+}
+
+// servedPagesBySurface retries only a surface whose query gate reports a
+// probe timeout. Successful pages and their IDs are retained. Callers must
+// either have no log-count assertion or account for every callback attempt.
+func servedPagesBySurface(t testing.TB, ctx context.Context, what string, query func(string) testkit.MatrixOutcome) map[string]*core.Page {
+	t.Helper()
+	outs := map[string]testkit.MatrixOutcome{}
+	for _, surface := range matrixSurfaces {
+		outs[surface] = queryUntilProbesAnswer(t, ctx, "", func() testkit.MatrixOutcome { return query(surface) })
+	}
 	pages := map[string]*core.Page{}
-	for s, o := range d.Query(t, ctx, req) {
+	for s, o := range outs {
 		pages[s] = requirePage(t, what, o)
 	}
 	if len(pages) != len(matrixSurfaces) {
@@ -417,11 +443,75 @@ func servedPages(t *testing.T, ctx context.Context, d *testkit.DegradedDeploymen
 	return pages
 }
 
+// queryUntilProbesAnswer is an explicit opt-in for these functional query
+// assertions, never a testkit runner policy. A retry is another real query:
+// its ID and log row remain intact. Transport errors fail in the callback;
+// bare faults, invalid responses and unrecognized timeout texts are returned
+// immediately. When a refusal is wanted, its own timeout form already proves
+// it, so only an outranking database timeout needs another attempt.
+func queryUntilProbesAnswer(t testing.TB, ctx context.Context, wantReason string, query func() testkit.MatrixOutcome) testkit.MatrixOutcome {
+	t.Helper()
+	out, _ := untilProbesAnswer(t, ctx, func() (testkit.MatrixOutcome, error) {
+		return query(), nil
+	}, func(o testkit.MatrixOutcome, _ error) string {
+		if !o.Refused || o.Page != nil || o.CLI.Stdout != "" || (o.MCP != nil && o.MCP.StructuredContent != nil) {
+			return ""
+		}
+		reason := queryRefusalReason(o)
+		if wantReason != "" && reasonOrItsTimeout(reason, wantReason) {
+			return ""
+		}
+		if reason == availability.FormatTimeoutReason(availability.ReasonDatabaseUnavailable, availability.DefaultProbeTimeout) ||
+			(wantReason == "" && reason == availability.FormatTimeoutReason(availability.ReasonEmbedderDown, availability.DefaultProbeTimeout)) {
+			return o.Surface + ": " + reason
+		}
+		return ""
+	})
+	return out
+}
+
+func queryRefusalReason(o testkit.MatrixOutcome) string {
+	if o.Surface == testkit.StatusSurfaceMCP {
+		reason, _, _ := strings.Cut(o.Text, mcpRequestIDLineSep)
+		return reason
+	}
+	return o.Text
+}
+
+// servedSurfacePage explicitly opts a functional page assertion into timeout
+// recovery. It must not replace runners used by exact query-log witnesses.
+func servedSurfacePage(t *testing.T, ctx context.Context, h *testkit.ServeHarness, surface string, req testkit.SurfaceRequest) *core.Page {
+	t.Helper()
+	d := &testkit.MatrixDeployment{StateDir: h.StateDir, CLI: h, Serve: h}
+	out := queryUntilProbesAnswer(t, ctx, "", func() testkit.MatrixOutcome {
+		return matrixQuery(t, ctx, d, surface, req)
+	})
+	return requirePage(t, surface+" query", out)
+}
+
+// degradedQuery makes each attempt visible at the surface call site. These
+// functional scenarios do not assert query-log cardinality.
+func degradedQuery(t *testing.T, ctx context.Context, d *testkit.DegradedDeployment, surface string, req testkit.SurfaceRequest, wantReason string) testkit.MatrixOutcome {
+	t.Helper()
+	return queryUntilProbesAnswer(t, ctx, wantReason, func() testkit.MatrixOutcome {
+		return matrixQuery(t, ctx, d.MatrixDeployment, surface, req)
+	})
+}
+
+func embedderRefusals(t *testing.T, ctx context.Context, d *testkit.DegradedDeployment, req testkit.SurfaceRequest) map[string]testkit.MatrixOutcome {
+	t.Helper()
+	outs := map[string]testkit.MatrixOutcome{}
+	for _, surface := range matrixSurfaces {
+		outs[surface] = degradedQuery(t, ctx, d, surface, req, availability.ReasonEmbedderDown)
+	}
+	return outs
+}
+
 // assertEmbedderRefusal checks that outs (both surfaces) are the
 // availability refusal: refused with no page or payload, the reason
-// byte-identical across surfaces apart from the CLI's prefix, and the
+// bare or in its own timeout form on each surface, and the
 // request_id placed as refusal_request_id_placement_test.go pins.
-func assertEmbedderRefusal(t *testing.T, what string, outs map[string]testkit.MatrixOutcome) {
+func assertEmbedderRefusal(t testing.TB, what string, outs map[string]testkit.MatrixOutcome) {
 	t.Helper()
 	want := availability.ReasonEmbedderDown
 	cli, okCLI := outs[testkit.StatusSurfaceCLI]
@@ -440,16 +530,519 @@ func assertEmbedderRefusal(t *testing.T, what string, outs map[string]testkit.Ma
 	if mcp.MCP.StructuredContent != nil {
 		t.Errorf("%s on mcp: structured content beside the refusal", what)
 	}
-	if cli.Text != want {
-		t.Errorf("%s on cli: refusal %q; want %q after the %q prefix", what, cli.Text, want, testkit.CLIRefusalPrefix)
-	}
-	if reason, _, _ := strings.Cut(mcp.Text, mcpRequestIDLineSep); reason != cli.Text {
-		t.Errorf("%s: mcp reason %q differs from cli %q", what, reason, cli.Text)
+	for _, o := range []testkit.MatrixOutcome{cli, mcp} {
+		if reason := queryRefusalReason(o); !reasonOrItsTimeout(reason, want) {
+			t.Errorf("%s on %s: refusal %q; want %q, bare or in its timeout form", what, o.Surface, reason, want)
+		}
 	}
 	stderr := []byte(cli.CLI.Stderr)
-	assertCLIRefusalReasonBytes(t, stderr, want)
-	assertCLIRequestIDLinePresent(t, stderr, want)
-	assertMCPRefusalReasonAndAdjacentID(t, mcp.MCP, want)
+	assertCLIRefusalReasonBytes(t, stderr, cli.Text)
+	assertCLIRequestIDLinePresent(t, stderr, cli.Text)
+	assertMCPRefusalReasonAndAdjacentID(t, mcp.MCP, queryRefusalReason(mcp))
+}
+
+// TestProbeDeadline_QueryRefusalLogging keeps one actual attempt per surface,
+// whether load produces the expected refusal or an outranking DB timeout.
+// Exact bare/mixed-timeout assertion coverage is scripted below.
+func TestProbeDeadline_QueryRefusalLogging(t *testing.T) {
+	t.Parallel()
+	tei := testkit.StartFakeTEIServer(t)
+	tei.SetHealthy(false)
+	h := startStatusHarness(t, []string{
+		config.EmbedderEnvVar + "=",
+		config.TEIEndpointEnvVar + "=" + tei.URL,
+		config.QueryLogEnvVar + "=" + config.QueryLogOn,
+	})
+	d := &testkit.MatrixDeployment{StateDir: h.StateDir, CLI: h, Serve: h}
+	req := testkit.SurfaceRequest{Text: embedderDownQueryText, Mode: "semantic"}
+	for _, tc := range []struct {
+		name string
+		hang bool
+	}{
+		{"fast failing probe", false},
+		{"hung probe", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), probeAnswerTimeout)
+			defer cancel()
+			defer tei.SetHang(false)
+			tei.SetHang(tc.hang)
+			var outs map[string]testkit.MatrixOutcome
+			rows := addedQueryLogRows(t, ctx, h.StateDir, func() {
+				cli := d.QueryCLI(t, ctx, req)
+				mcp := d.QueryMCP(t, ctx, req)
+				outs = map[string]testkit.MatrixOutcome{testkit.StatusSurfaceCLI: cli, testkit.StatusSurfaceMCP: mcp}
+			})
+			attempts := []testkit.MatrixOutcome{outs[testkit.StatusSurfaceCLI], outs[testkit.StatusSurfaceMCP]}
+			assertProbeQueryRows(t, ctx, h.StateDir, req, rows, attempts)
+			for _, o := range attempts {
+				if !o.Refused || o.Page != nil || o.CLI.Stdout != "" || (o.MCP != nil && o.MCP.StructuredContent != nil) {
+					t.Fatalf("%s: want refusal without a page or payload", o.Surface)
+				}
+				reason := assertPlacementProbeReason(t, queryRefusalReason(o))
+				if tc.hang && reason == availability.ReasonEmbedderDown {
+					t.Errorf("%s: hung probe returned the bare reason", o.Surface)
+				}
+			}
+		})
+	}
+}
+
+// Script the reason combinations so load cannot erase the bare/timeout
+// distinction. Logging/placement accepts a DB timeout without another query;
+// the embedder-specific functional assertion must still reject it.
+func TestProbeDeadline_QueryRefusalControls(t *testing.T) {
+	t.Parallel()
+	bare := availability.ReasonEmbedderDown
+	for _, tc := range []struct {
+		name, cli, mcp              string
+		failEmbedder, failPlacement bool
+	}{
+		{"bare reasons", bare, bare, false, false},
+		{"both timeout reasons", probeTimeoutReasons[1], probeTimeoutReasons[1], false, false},
+		{"CLI timeout MCP bare", probeTimeoutReasons[1], bare, false, false},
+		{"CLI bare MCP timeout", bare, probeTimeoutReasons[1], false, false},
+		{"outranking DB timeout", probeTimeoutReasons[0], probeTimeoutReasons[0], true, false},
+		{"genuine DB failure", availability.ReasonDatabaseUnavailable, availability.ReasonDatabaseUnavailable, true, true},
+		{"unrelated failure", availability.ReasonChunkerDown, availability.ReasonChunkerDown, true, true},
+		{"wrong timeout duration", availability.FormatTimeoutReason(bare, time.Second), bare, true, true},
+		{"malformed reason suffix", bare, bare + ": unexpected", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			outs := map[string]testkit.MatrixOutcome{
+				testkit.StatusSurfaceCLI: scriptedProbeRefusal(t, testkit.StatusSurfaceCLI, tc.cli),
+				testkit.StatusSurfaceMCP: scriptedProbeRefusal(t, testkit.StatusSurfaceMCP, tc.mcp),
+			}
+			failures := captureProbeAssertions(t, func(tb testing.TB) { assertEmbedderRefusal(tb, tc.name, outs) })
+			if (len(failures) != 0) != tc.failEmbedder {
+				t.Errorf("embedder assertion failures = %v; want failure %v", failures, tc.failEmbedder)
+			}
+			failures = captureProbeAssertions(t, func(tb testing.TB) {
+				cli, mcp := outs[testkit.StatusSurfaceCLI], outs[testkit.StatusSurfaceMCP]
+				cliReason := placementCLIProbeReason(tb, []byte(cli.CLI.Stderr))
+				mcpReason := placementMCPProbeReason(tb, mcp.MCP)
+				if cliReason != tc.cli || mcpReason != tc.mcp {
+					t.Error("placement helper changed the actual refusal reason")
+				}
+				assertCLIRequestIDLinePresent(tb, []byte(cli.CLI.Stderr), cliReason)
+				assertMCPRefusalReasonAndAdjacentID(tb, mcp.MCP, mcpReason)
+			})
+			if (len(failures) != 0) != tc.failPlacement {
+				t.Errorf("single-call placement failures = %v; want failure %v", failures, tc.failPlacement)
+			}
+		})
+	}
+}
+
+func scriptedProbeRefusal(t *testing.T, surface, reason string) testkit.MatrixOutcome {
+	t.Helper()
+	id := newPlacementRequestID(t)
+	o := testkit.MatrixOutcome{Surface: surface, Refused: true, Text: reason}
+	if surface == testkit.StatusSurfaceCLI {
+		o.CLI = testkit.CLIOutcome{ExitCode: 1, Stderr: cliRequestIDLinePrefix + id + "\n" + testkit.CLIRefusalPrefix + reason + "\n"}
+	} else {
+		o.Text += mcpRequestIDLineSep + id
+		o.MCP = &sdk.CallToolResult{IsError: true, Content: []sdk.Content{&sdk.TextContent{Text: o.Text}}}
+	}
+	return o
+}
+
+// TestProbeDeadline_ServedPagesRecovery counts actual queries and persisted
+// rows through the same seam servedPages uses. Keep CLI's probe hung until
+// its timeout is observed, even if DB timeouts outrank it first, then recover.
+// Every successful surface must retain its page and request ID without replay.
+func TestProbeDeadline_ServedPagesRecovery(t *testing.T) {
+	t.Parallel()
+	h, tei := startProbeQueryHarness(t, true)
+	d := &testkit.MatrixDeployment{StateDir: h.StateDir, CLI: h, Serve: h}
+	ctx, cancel := context.WithTimeout(t.Context(), probeAnswerTimeout)
+	defer cancel()
+	defer tei.SetHang(false)
+	req := testkit.SurfaceRequest{Text: embedderDownQueryText, Mode: "semantic"}
+	calls := map[string]int{}
+	succeeded := map[string]bool{}
+	sawEmbedderTimeout := false
+	var attempts []testkit.MatrixOutcome
+	var pages map[string]*core.Page
+	var failures []string
+	rows := addedQueryLogRows(t, ctx, h.StateDir, func() {
+		failures = captureProbeAssertions(t, func(tb testing.TB) {
+			pages = servedPagesBySurface(tb, ctx, "recovering semantic query", func(surface string) testkit.MatrixOutcome {
+				calls[surface]++
+				if succeeded[surface] {
+					t.Fatalf("successful %s query was replayed: %v", surface, calls)
+				}
+				hung := surface == testkit.StatusSurfaceCLI && !sawEmbedderTimeout
+				tei.SetHang(hung)
+				o := matrixQuery(t, ctx, d, surface, req)
+				attempts = append(attempts, o)
+				if o.Refused {
+					reason := queryRefusalReason(o)
+					if reason != probeTimeoutReasons[0] && reason != probeTimeoutReasons[1] {
+						t.Errorf("%s: unexpected query refusal %q", surface, reason)
+					}
+					if hung && reason == probeTimeoutReasons[1] {
+						sawEmbedderTimeout = true
+					}
+				} else if o.Page != nil {
+					succeeded[surface] = true
+					if len(o.Page.Results) == 0 {
+						t.Errorf("%s recovered query returned no fixture results", surface)
+					}
+					if hung {
+						t.Error("query succeeded while the embedder probe was hung")
+					}
+				}
+				return o
+			})
+		})
+	})
+	assertProbeQueryRows(t, ctx, h.StateDir, req, rows, attempts)
+	if !sawEmbedderTimeout {
+		t.Error("never observed the induced real embedder probe timeout")
+	}
+	if len(failures) != 0 || len(pages) != 2 {
+		t.Errorf("recovering query failed: %v; pages = %d, want 2", failures, len(pages))
+	}
+	for _, o := range attempts {
+		if o.Page != nil && pages[o.Surface] != o.Page {
+			t.Errorf("%s successful page was discarded/replayed", o.Surface)
+		}
+	}
+	for _, surface := range matrixSurfaces {
+		if !succeeded[surface] {
+			t.Errorf("%s never returned a successful page", surface)
+		}
+	}
+	t.Logf("actual query attempts = %v; exactly %d query_log rows; induced timeout observed = %v", calls, len(rows), sawEmbedderTimeout)
+}
+
+// Force actual timeouts on both legs of a cross-surface cursor chain. Fresh
+// captures count every attempt; refused continuations preserve the whole row
+// and result prefix. Capture OFF checks the entire tables after every request.
+func TestProbeDeadline_LoggedQueryRecovery(t *testing.T) {
+	t.Parallel()
+	for _, capture := range []bool{true, false} {
+		t.Run(fmt.Sprintf("capture=%v", capture), func(t *testing.T) {
+			t.Parallel()
+			h, tei := startProbeQueryHarness(t, capture)
+			defer tei.SetHang(false)
+			ctx, cancel := context.WithTimeout(t.Context(), probeAnswerTimeout)
+			defer cancel()
+			d := &testkit.MatrixDeployment{StateDir: h.StateDir, CLI: h, Serve: h}
+			k := continuationKPageSize
+			req := testkit.SurfaceRequest{Mode: "browse", Source: testkit.SourceSlackfake, Scope: testkit.ChannelSecTriageRing, K: &k}
+			var freshAttempts []testkit.MatrixOutcome
+			recoverQuery := func(surface string, req testkit.SurfaceRequest, chainID string) *core.Page {
+				var success *core.Page
+				sawTimeout, attempts := false, 0
+				out := loggedQueryUntilProbesAnswer(t, ctx, h.StateDir, capture, chainID, func() testkit.MatrixOutcome {
+					if success != nil {
+						t.Fatal("logged helper replayed a successful query")
+					}
+					before := readQueryAttemptLog(t, ctx, h.StateDir)
+					tei.SetHang(!sawTimeout)
+					o := matrixQuery(t, ctx, d, surface, req)
+					attempts++
+					if chainID == "" {
+						freshAttempts = append(freshAttempts, o)
+					} else if queryAttemptID(t, o) != chainID {
+						t.Fatal("continuation changed its original request ID")
+					}
+					after := readQueryAttemptLog(t, ctx, h.StateDir)
+					if !capture && (len(after.rows) != 0 || after.totalResults != 0) {
+						t.Fatal("capture OFF persisted an attempted query")
+					}
+					if o.Refused {
+						if chainID != "" && !reflect.DeepEqual(before, after) {
+							t.Fatal("refused continuation changed its row, latency or result prefix")
+						}
+						reason := queryRefusalReason(o)
+						if reason != probeTimeoutReasons[0] && reason != probeTimeoutReasons[1] {
+							t.Fatalf("unexpected recovery refusal: %q", reason)
+						}
+						sawTimeout = sawTimeout || reason == probeTimeoutReasons[1]
+					} else {
+						if !sawTimeout {
+							t.Fatal("query succeeded before the induced embedder timeout")
+						}
+						success = requirePage(t, "recovered attempt", o)
+					}
+					return o
+				})
+				page := requirePage(t, "logged recovery", out)
+				if !sawTimeout || page != success || len(page.Results) == 0 {
+					t.Fatal("recovery lost its first successful page or never observed the induced timeout")
+				}
+				t.Logf("capture=%v %s chain=%q: retained success %s after %d actual attempts", capture, surface, chainID, *page.RequestID, attempts)
+				return page
+			}
+			p1 := recoverQuery(testkit.StatusSurfaceMCP, req, "")
+			if len(p1.Results) != k || !p1.HasMore || p1.NextCursor == nil || *p1.NextCursor == "" {
+				t.Fatal("fixture must provide the first four results and a continuation")
+			}
+			before := readQueryAttemptLog(t, ctx, h.StateDir)
+			if capture {
+				assertProbeQueryRows(t, ctx, h.StateDir, req, before.rows, freshAttempts)
+			}
+			chainID := *p1.RequestID
+			continuation := testkit.SurfaceRequest{Cursor: *p1.NextCursor}
+
+			// A genuine outage is terminal, even with a good cursor waiting.
+			// Load may first report probe timeouts; every such attempt is kept.
+			tei.SetHang(false)
+			tei.SetHealthy(false)
+			terminal := false
+			var last testkit.MatrixOutcome
+			out := loggedQueryUntilProbesAnswer(t, ctx, h.StateDir, capture, chainID, func() testkit.MatrixOutcome {
+				if terminal {
+					t.Fatal("genuine embedder failure was retried")
+				}
+				last = matrixQuery(t, ctx, d, testkit.StatusSurfaceCLI, continuation)
+				if !last.Refused || queryAttemptID(t, last) != chainID {
+					t.Fatal("outage must refuse with the original chain ID")
+				}
+				reason := queryRefusalReason(last)
+				terminal = reason == availability.ReasonEmbedderDown
+				if !terminal && reason != probeTimeoutReasons[0] && reason != probeTimeoutReasons[1] {
+					t.Fatalf("unexpected outage refusal: %q", reason)
+				}
+				if !reflect.DeepEqual(before, readQueryAttemptLog(t, ctx, h.StateDir)) {
+					t.Fatal("genuine refusal changed the chain log")
+				}
+				return last
+			})
+			if !terminal || !reflect.DeepEqual(out, last) {
+				t.Fatal("genuine fault was not returned unchanged")
+			}
+			if failures := captureProbeAssertions(t, func(tb testing.TB) { requirePage(tb, "genuine outage", out) }); len(failures) == 0 {
+				t.Fatal("result assertion accepted a genuine outage")
+			}
+			tei.SetHealthy(true)
+			p2 := recoverQuery(testkit.StatusSurfaceCLI, continuation, chainID)
+			if p2.HasMore || len(p2.Results) != 3 || *p2.RequestID != chainID {
+				t.Fatal("recovered continuation must retain the chain ID and its terminal three results")
+			}
+			after := readQueryAttemptLog(t, ctx, h.StateDir)
+			if capture {
+				if len(after.rows) != len(freshAttempts) {
+					t.Fatalf("query_log rows=%d; want %d fresh attempts only", len(after.rows), len(freshAttempts))
+				}
+				for _, old := range before.rows {
+					want := old
+					if old.RequestID == chainID {
+						want.ResultCount.Int64 += int64(len(p2.Results))
+						want.HasMore.Bool = false
+						results := after.results[old.ID]
+						delivered := append(slices.Clone(p1.Results), p2.Results...)
+						if len(results) != len(delivered) || !slices.Equal(results[:len(p1.Results)], before.results[old.ID]) {
+							t.Fatal("continuation failed to append to the original result prefix")
+						}
+						for i, env := range delivered {
+							if results[i] != (testkit.QueryResultEntry{QueryLogID: old.ID, Rank: int64(i + 1), ItemID: testkit.SmallestConstituentID(env), Score: env.Score}) {
+								t.Fatalf("chain result %d differs from the delivered envelope", i)
+							}
+						}
+					}
+					if !slices.Contains(after.rows, want) {
+						t.Fatal("continuation changed row identity, original surface, latency or unrelated metadata")
+					}
+				}
+			}
+		})
+	}
+}
+
+// startProbeQueryHarness shares the settled TEI corpus for probe recovery tests.
+func startProbeQueryHarness(t *testing.T, capture bool) (*testkit.ServeHarness, *testkit.FakeTEIServer) {
+	t.Helper()
+	captureSetting := config.QueryLogOn
+	if !capture {
+		captureSetting = config.QueryLogOff
+	}
+	tei := testkit.StartFakeTEIServer(t)
+	stateDir := t.TempDir()
+	testkit.WithConfigModel(t, stateDir, tei.ModelID())
+	loaded := testkit.Load(t, testkit.Options{
+		StateDir: stateDir,
+		Embedder: &testkit.EmbedderOptions{Kind: testkit.EmbedderTEI, TEIBaseURL: tei.URL},
+		Drain:    &testkit.DrainOptions{Mode: testkit.DrainFull},
+		Chunker:  &testkit.ChunkerOptions{Kind: testkit.LLMFake},
+	})
+	testkit.DrainChunkQueue(t, loaded)
+	testkit.DrainSummaryQueue(t, loaded)
+	requireNoServeWork(t, loaded.Store)
+	if err := loaded.Close(); err != nil {
+		t.Fatal(err)
+	}
+	h, err := testkit.StartServe(t, testkit.ServeOptions{StateDir: stateDir, Env: []string{
+		config.EmbedderEnvVar + "=",
+		config.TEIEndpointEnvVar + "=" + tei.URL,
+		config.QueryLogEnvVar + "=" + captureSetting,
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return h, tei
+}
+
+// assertProbeQueryRows matches every actual attempt to exactly one persisted
+// row by the displayed ID, including refused attempts, and checks result and
+// invocation logs independently. It never derives an expected row count from
+// the log itself.
+func assertProbeQueryRows(t *testing.T, ctx context.Context, stateDir string, req testkit.SurfaceRequest, rows []testkit.QueryLogEntry, attempts []testkit.MatrixOutcome) {
+	t.Helper()
+	if len(rows) != len(attempts) {
+		t.Fatalf("query_log rows = %d; want exactly %d actual attempts", len(rows), len(attempts))
+	}
+	seen := map[string]bool{}
+	for _, o := range attempts {
+		var id, reason string
+		if o.Refused {
+			reason, _, _ = strings.Cut(o.Text, mcpRequestIDLineSep)
+			if o.Surface == testkit.StatusSurfaceCLI {
+				assertCLIRequestIDLinePresent(t, []byte(o.CLI.Stderr), reason)
+				id, _ = cliRequestIDLineValue([]byte(o.CLI.Stderr))
+			} else {
+				assertMCPRefusalReasonAndAdjacentID(t, o.MCP, reason)
+				_, id, _ = strings.Cut(o.Text, mcpRequestIDLineSep)
+			}
+		} else if o.Page != nil && o.Page.RequestID != nil {
+			id = *o.Page.RequestID
+		}
+		if !testkit.WellFormedRequestID(id) || seen[id] {
+			t.Fatalf("attempt %s request_id %q is absent, malformed or reused", o.Surface, id)
+		}
+		seen[id] = true
+		matches := 0
+		for _, row := range rows {
+			if row.RequestID != id {
+				continue
+			}
+			matches++
+			if row.Surface != core.Surface(o.Surface) || row.Refused != o.Refused || !row.Text.Valid || row.Text.String != req.Text {
+				t.Errorf("query_log row does not match %s attempt: %+v", o.Surface, row)
+			}
+			if row.RefusalReason.Valid != o.Refused || row.RefusalReason.String != reason {
+				t.Errorf("logged refusal = %+v; want exact wire reason %q", row.RefusalReason, reason)
+			}
+			results, err := testkit.ReadQueryResultsStateDir(ctx, stateDir, row.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantResults := 0
+			if o.Page != nil {
+				wantResults = len(o.Page.Results)
+				if !row.ResultCount.Valid || row.ResultCount.Int64 != int64(wantResults) {
+					t.Errorf("logged result_count = %+v; want %d", row.ResultCount, wantResults)
+				}
+				if !row.HasMore.Valid || row.HasMore.Bool != o.Page.HasMore {
+					t.Errorf("logged has_more = %+v; want %v", row.HasMore, o.Page.HasMore)
+				}
+			} else if !row.ResultCount.Valid || row.ResultCount.Int64 != 0 || !row.HasMore.Valid || row.HasMore.Bool {
+				t.Errorf("refused row result metadata = count:%+v has_more:%+v; want 0/false", row.ResultCount, row.HasMore)
+			}
+			if len(results) != wantResults {
+				t.Fatalf("query_results rows = %d; want %d for %s", len(results), wantResults, id)
+			}
+			for i, result := range results {
+				envelope := o.Page.Results[i]
+				if result.QueryLogID != row.ID || result.Rank != int64(i+1) || result.ItemID != testkit.SmallestConstituentID(envelope) || result.Score != envelope.Score {
+					t.Errorf("query_results[%d] = %+v; does not match delivered envelope for %s", i, result, id)
+				}
+			}
+			t.Logf("%s request_id=%s refused=%v reason=%q: one query_log row, %d exact result rows", o.Surface, id, o.Refused, reason, len(results))
+		}
+		if matches != 1 {
+			t.Errorf("request_id %s matched %d rows; want exactly 1", id, matches)
+		}
+	}
+	invocations, err := testkit.ReadInvocationLogStateDir(ctx, stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(invocations) != 0 {
+		t.Errorf("invocation_log rows = %d; want 0 for core query outcomes", len(invocations))
+	}
+}
+
+// TestProbeDeadline_ServedPagesControls injects the higher-precedence DB
+// timeout that a fake sidecar cannot produce. It also rejects persistent
+// timeout, bare faults, malformed reasons and a missing result page.
+func TestProbeDeadline_ServedPagesControls(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name        string
+		surface     string
+		reasons     []string
+		payload     bool
+		cancelled   bool
+		wantFailure bool
+		wantCalls   int
+	}{
+		{"database timeout then recovery", testkit.StatusSurfaceCLI, []string{probeTimeoutReasons[0]}, false, false, false, 2},
+		{"embedder timeout then recovery", testkit.StatusSurfaceMCP, []string{probeTimeoutReasons[1]}, false, false, false, 2},
+		{"multiple timeouts then recovery", testkit.StatusSurfaceCLI, []string{probeTimeoutReasons[0], probeTimeoutReasons[1]}, false, false, false, 3},
+		{"persistent timeout at bound", testkit.StatusSurfaceCLI, []string{probeTimeoutReasons[0]}, false, true, true, 1},
+		{"genuine database failure", testkit.StatusSurfaceCLI, []string{availability.ReasonDatabaseUnavailable}, false, false, true, 1},
+		{"genuine embedder failure", testkit.StatusSurfaceMCP, []string{availability.ReasonEmbedderDown}, false, false, true, 1},
+		{"wrong timeout duration", testkit.StatusSurfaceCLI, []string{availability.FormatTimeoutReason(availability.ReasonDatabaseUnavailable, time.Second)}, false, false, true, 1},
+		{"missing page is not a timeout", testkit.StatusSurfaceCLI, []string{""}, false, false, true, 1},
+		{"CLI timeout with payload", testkit.StatusSurfaceCLI, []string{probeTimeoutReasons[0]}, true, false, true, 1},
+		{"MCP timeout with payload", testkit.StatusSurfaceMCP, []string{probeTimeoutReasons[0]}, true, false, true, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if tc.cancelled {
+				cancel()
+			}
+			calls := map[string]int{}
+			successes := map[string]*core.Page{}
+			var pages map[string]*core.Page
+			failures := captureProbeAssertions(t, func(tb testing.TB) {
+				pages = servedPagesBySurface(tb, ctx, tc.name, func(surface string) testkit.MatrixOutcome {
+					calls[surface]++
+					if successes[surface] != nil {
+						t.Fatal("successful query was replayed")
+					}
+					if surface == tc.surface && calls[surface] <= len(tc.reasons) {
+						reason := tc.reasons[calls[surface]-1]
+						if reason == "" {
+							return testkit.MatrixOutcome{Surface: surface}
+						}
+						o := scriptedProbeRefusal(t, surface, reason)
+						if tc.payload {
+							if surface == testkit.StatusSurfaceCLI {
+								o.CLI.Stdout = "unexpected payload"
+							} else {
+								o.MCP.StructuredContent = map[string]any{"unexpected": true}
+							}
+						}
+						return o
+					}
+					id := newPlacementRequestID(t)
+					successes[surface] = &core.Page{RequestID: &id}
+					return testkit.MatrixOutcome{Surface: surface, Page: successes[surface]}
+				})
+			})
+			if (len(failures) != 0) != tc.wantFailure {
+				t.Errorf("assertion failures = %v; want failure %v", failures, tc.wantFailure)
+			}
+			if calls[tc.surface] != tc.wantCalls || calls[other(tc.surface)] != 1 {
+				t.Errorf("query calls = %v; want %s %d, other surface 1", calls, tc.surface, tc.wantCalls)
+			}
+			if !tc.wantFailure {
+				for surface, page := range successes {
+					if pages[surface] != page {
+						t.Errorf("%s successful page/ID was replaced", surface)
+					}
+				}
+			}
+		})
+	}
 }
 
 // walkAcross runs req on surface first and replays each page's cursor
@@ -460,7 +1053,7 @@ func walkAcross(t *testing.T, ctx context.Context, d *testkit.DegradedDeployment
 	surface := first
 	var pages []*core.Page
 	for len(pages) < degradedMaxPages {
-		p := requirePage(t, fmt.Sprintf("chain page %d", len(pages)+1), matrixQuery(t, ctx, d.MatrixDeployment, surface, req))
+		p := requirePage(t, fmt.Sprintf("chain page %d", len(pages)+1), degradedQuery(t, ctx, d, surface, req, ""))
 		pages = append(pages, p)
 		if !p.HasMore || p.NextCursor == nil {
 			return pages
@@ -590,7 +1183,7 @@ func TestStatus_EmbedderDown_ConnectorDeployment(t *testing.T) {
 				t.Run(name, func(t *testing.T) {
 					t.Parallel()
 					ctx := stepContext(t)
-					assertEmbedderRefusal(t, name, d.Query(t, ctx, degradedRequest(mode, visibleToken, degradedChainK, bot)))
+					assertEmbedderRefusal(t, name, embedderRefusals(t, ctx, d, degradedRequest(mode, visibleToken, degradedChainK, bot)))
 				})
 			}
 		})
@@ -600,7 +1193,7 @@ func TestStatus_EmbedderDown_ConnectorDeployment(t *testing.T) {
 				t.Run("issued_on_"+first, func(t *testing.T) {
 					t.Parallel()
 					ctx := stepContext(t)
-					whole := requirePage(t, "one-page lexical", matrixQuery(t, ctx, d.MatrixDeployment, first, degradedRequest(coretype.RetrievalModeLexical, degradedChainText(), degradedSinglePageK, bot)))
+					whole := requirePage(t, "one-page lexical", degradedQuery(t, ctx, d, first, degradedRequest(coretype.RetrievalModeLexical, degradedChainText(), degradedSinglePageK, bot), ""))
 					pages := walkAcross(t, ctx, d, first, degradedRequest(coretype.RetrievalModeLexical, degradedChainText(), degradedChainK, bot))
 					assertChain(t, "lexical chain", pages, whole)
 				})
@@ -610,7 +1203,7 @@ func TestStatus_EmbedderDown_ConnectorDeployment(t *testing.T) {
 		t.Run("browse_chain_by_cursor_across_surfaces", func(t *testing.T) {
 			t.Parallel()
 			ctx := stepContext(t)
-			whole := requirePage(t, "one-page browse", matrixQuery(t, ctx, d.MatrixDeployment, testkit.StatusSurfaceMCP, degradedRequest(coretype.RetrievalModeBrowse, "", degradedSinglePageK, bot)))
+			whole := requirePage(t, "one-page browse", degradedQuery(t, ctx, d, testkit.StatusSurfaceMCP, degradedRequest(coretype.RetrievalModeBrowse, "", degradedSinglePageK, bot), ""))
 			pages := walkAcross(t, ctx, d, testkit.StatusSurfaceMCP, degradedRequest(coretype.RetrievalModeBrowse, "", degradedChainK, bot))
 			assertChain(t, "browse chain", pages, whole)
 		})
@@ -669,14 +1262,14 @@ func TestStatus_EmbedderDown_ConnectorDeployment(t *testing.T) {
 		req := degradedRequest(coretype.RetrievalModeLexical, degradedChainText(), degradedChainK, bot)
 		d.TEI.SetHealthy(true)
 		waitQueryState(t, ctx, d, bot, availability.StateOperational)
-		first := requirePage(t, "page 1 with the embedder up", d.QueryMCP(t, ctx, req))
+		first := requirePage(t, "page 1 with the embedder up", degradedQuery(t, ctx, d, testkit.StatusSurfaceMCP, req, ""))
 		if !first.HasMore || first.NextCursor == nil {
 			t.Fatalf("premise: page 1 at k=%d ends the chain", degradedChainK)
 		}
 		d.TEI.SetHealthy(false)
 		waitQueryState(t, ctx, d, bot, availability.StateNotOperational)
 		rest := walkAcross(t, ctx, d, testkit.StatusSurfaceCLI, testkit.SurfaceRequest{Cursor: *first.NextCursor, Caller: bot})
-		whole := requirePage(t, "one-page lexical while down", d.QueryCLI(t, ctx, degradedRequest(coretype.RetrievalModeLexical, degradedChainText(), degradedSinglePageK, bot)))
+		whole := requirePage(t, "one-page lexical while down", degradedQuery(t, ctx, d, testkit.StatusSurfaceCLI, degradedRequest(coretype.RetrievalModeLexical, degradedChainText(), degradedSinglePageK, bot), ""))
 		assertChain(t, "lexical chain spanning the outage", append([]*core.Page{first}, rest...), whole)
 	})
 }
@@ -703,6 +1296,6 @@ func TestStatus_EmbedderDown_ConnectorDeploymentDisabled(t *testing.T) {
 	})
 	t.Run("semantic_is_refused_with_the_embedder_reason", func(t *testing.T) {
 		t.Parallel()
-		assertEmbedderRefusal(t, "semantic", d.Query(t, stepContext(t), degradedRequest(coretype.RetrievalModeSemantic, testkit.JSONLTokenChannelOne, degradedChainK, bot)))
+		assertEmbedderRefusal(t, "semantic", embedderRefusals(t, stepContext(t), d, degradedRequest(coretype.RetrievalModeSemantic, testkit.JSONLTokenChannelOne, degradedChainK, bot)))
 	})
 }

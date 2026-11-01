@@ -67,7 +67,9 @@ func assertServeUnaffected(t *testing.T, ctx context.Context, srv *testkit.Serve
 		t.Fatalf("serve's MCP port %d held by %s (err %v); want serve still holding it\n--- output ---\n%s",
 			srv.MCPPort, holder, err, srv.Output.String())
 	}
-	got, err := testkit.Status(ctx, srv)
+	got, err := readStatusForAssertion(t, ctx, func() (map[string]availability.Status, error) {
+		return testkit.Status(ctx, srv)
+	}, false)
 	if err != nil {
 		t.Fatalf("cross-surface status after the edit: %v", err)
 	}
@@ -103,7 +105,9 @@ func TestTopicsConfig_EditReachesServeOnlyAtNextStart(t *testing.T) {
 			if err != nil {
 				t.Fatalf("testkit.StartServe with a valid topics.yaml: %v", err)
 			}
-			before, err := testkit.Status(ctx, srv)
+			before, err := readStatusForAssertion(t, ctx, func() (map[string]availability.Status, error) {
+				return testkit.Status(ctx, srv)
+			}, false)
 			if err != nil {
 				t.Fatalf("cross-surface status at start: %v", err)
 			}
@@ -136,7 +140,9 @@ func TestTopicsConfig_EditReachesServeOnlyAtNextStart(t *testing.T) {
 			if err != nil {
 				t.Fatalf("restart with topics.yaml deleted: %v", err)
 			}
-			if _, err := testkit.Status(ctx, srv); err != nil {
+			if _, err := readStatusForAssertion(t, ctx, func() (map[string]availability.Status, error) {
+				return testkit.Status(ctx, srv)
+			}, false); err != nil {
 				t.Fatalf("cross-surface status after the restart: %v", err)
 			}
 		})

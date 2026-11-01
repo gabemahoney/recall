@@ -68,10 +68,7 @@ func TestQueryLogContinuation_CrossSurfaceAttribution(t *testing.T) {
 	}
 
 	// --- Page 1 over MCP (the originating surface). ---
-	mcpP1, err := testkit.RunMCP(ctx, h, freshReq)
-	if err != nil {
-		t.Fatalf("MCP page 1: %v", err)
-	}
+	mcpP1 := loggedSurfacePage(t, ctx, h, testkit.StatusSurfaceMCP, freshReq, true, "")
 	if mcpP1.RequestID == nil || !testkit.WellFormedRequestID(*mcpP1.RequestID) {
 		t.Fatalf("MCP page 1 request_id absent or malformed; the contract mints one per fresh query")
 	}
@@ -109,10 +106,7 @@ func TestQueryLogContinuation_CrossSurfaceAttribution(t *testing.T) {
 	}
 
 	// --- Page 2 over the CLI (the OTHER surface). ---
-	cliP2, err := testkit.RunCLI(ctx, h, testkit.SurfaceRequest{Cursor: *mcpP1.NextCursor})
-	if err != nil {
-		t.Fatalf("CLI resume from MCP cursor: %v", err)
-	}
+	cliP2 := loggedSurfacePage(t, ctx, h, testkit.StatusSurfaceCLI, testkit.SurfaceRequest{Cursor: *mcpP1.NextCursor}, true, chainID)
 	// Page 2 is the terminal page (4 + 3 over seven items at k=4).
 	if cliP2.HasMore {
 		t.Errorf("CLI page 2 has_more=true; want false on the terminal page")

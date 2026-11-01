@@ -89,7 +89,6 @@ import (
 
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/gabemahoney/recall/internal/availability"
 	"github.com/gabemahoney/recall/internal/config"
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/testkit"
@@ -324,11 +323,10 @@ func TestInvocationLogMCP_FailingCorePathsWriteZeroRows(t *testing.T) {
 		if !res.IsError {
 			t.Fatalf("semantic query with embedder down: IsError=false; want the availability refusal (payload=%s)", textOf(res))
 		}
-		// Sanity: the refusal names the embedder reason — this is the refusal
-		// gate, not some other rejection shape.
-		if body := textOf(res); !strings.Contains(body, availability.ReasonEmbedderDown) {
-			t.Errorf("refusal text = %q; want it to name reason %q", body, availability.ReasonEmbedderDown)
-		}
+		// Keep one actual attempt: a database timeout can outrank the down
+		// embedder, and still exercises the same post-closure logging path.
+		reason := placementMCPProbeReason(t, res)
+		assertMCPRefusalReasonAndAdjacentID(t, res, reason)
 
 		// invocation_log: ZERO rows — the refusal is a post-closure core path,
 		// not a recorded pre-core rejection.
@@ -356,6 +354,14 @@ func TestInvocationLogMCP_FailingCorePathsWriteZeroRows(t *testing.T) {
 		}
 		if refused != 1 {
 			t.Errorf("query_log has %d refused row(s), want exactly 1; the refusal must still be captured", refused)
+		}
+		if len(qRows) != 1 {
+			t.Fatalf("query_log has %d rows; want the one actual attempt", len(qRows))
+		}
+		row := qRows[0]
+		_, shownID, _ := strings.Cut(textOf(res), mcpRequestIDLineSep)
+		if !row.RefusalReason.Valid || row.RefusalReason.String != reason || row.RequestID != shownID {
+			t.Errorf("query_log reason/ID = %v/%q; want actual refusal %q/%q", row.RefusalReason, row.RequestID, reason, shownID)
 		}
 	})
 

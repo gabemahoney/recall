@@ -23,33 +23,9 @@ package acceptance
 //     completing the whole cross-surface fan-out inside an explicit
 //     deadline at each instant.
 //
-// # SlowEmbed pacing
-//
-// RECALL_FAKE_SLOW_MS (progressParitySlowMs, 2s per Embed call, one
-// call per batch) slows the re-embed loop so that T1, read as soon as
-// the upgrade is in progress, lands before the last batch commits.
-// Done increments per batch commit under the 32-entry cap, so the corpus
-// is progressParityCorpusSize items + 1 chunk = 66 entries: three
-// batches (Done 0 -> 32 -> 64 -> 66).
-//
-// # T2 at the pre-flip gate
-//
-// The flip follows the last batch commit at once, and after it both
-// surfaces agree there is no upgrade at all. So T2 is not read on a
-// race with the flip: serve runs with the pre-flip pause gate
-// (upgrade.PauseBeforeFlipEnvVar), T2 waits for the engine to park
-// there (Done == Total, still in progress) and reads both surfaces
-// with the upgrade held in progress however long the reads take, and
-// only then does the test release the gate and wait for the flip
-// (a CLI status read slowed by host load landed after the
-// flip).
-//
-// # No sleeps
-//
-// The test's "wait for progress to advance" step is a bounded poll
-// on the durable row via testkit.ReadUpgradeStateRow — the poll
-// cadence is short, and the deadline surfaces a wedge rather than
-// masking it with a sleep-and-hope.
+// T1 holds the second Embed after the first durable batch. T2 holds the
+// existing pre-flip gate at Done == Total. Neither status read can straddle
+// a progress commit, even when bounded probe rereads are necessary.
 
 import (
 	"context"
@@ -72,17 +48,9 @@ const (
 	// progressParityCorpusSize = 65 forces three D1 batches (default
 	// cap = 32; 65+1 chunk = 66 entries = 32+32+2). Two intermediate
 	// progress commits (32, 66) and (64, 66) between the entry's
-	// (0, 66) and the terminal (66, 66) —
-	// gives the two-instant progress-advance property enough room
-	// even when the CLI subprocess's ~500ms cold-start eats one of
-	// the intermediate windows.
+	// (0, 66) and the terminal (66, 66). T1 holds (32, 66); T2
+	// holds (66, 66), independent of subprocess startup costs.
 	progressParityCorpusSize = 65
-
-	// progressParitySlowMs paces each Embed call (per-batch, not
-	// per-item — see internal/embed/fake/fake.go). 2000ms × 3
-	// batches ≈ 6s of embed work; the CLI subprocess + MCP
-	// fan-out has ample time to land two distinct polls.
-	progressParitySlowMs = 2000
 
 	// progressParityPoll is the durable-row poll cadence.
 	progressParityPoll = 25 * time.Millisecond
@@ -95,13 +63,10 @@ const (
 	progressParityRunBudget = 60 * time.Second
 )
 
-// TestUpgradeOfflineWindow_LiveProgressParityAcrossSurfaces pins
-// the cross-surface parity contract at two instants during a
-// SlowEmbed-paced upgrade.
-//
-// Serial: T1's CLI-then-MCP read must not straddle a 2s batch commit and
-// must land before the last one; parallel load slows the reads.
+// TestUpgradeOfflineWindow_LiveProgressParityAcrossSurfaces compares two
+// explicitly held durable snapshots, then observes completion.
 func TestUpgradeOfflineWindow_LiveProgressParityAcrossSurfaces(t *testing.T) {
+	t.Parallel()
 	const oldModel = testkit.UpgradeFakeModelIDAlpha
 	const newModel = testkit.UpgradeFakeModelIDBeta
 	const newSeed = testkit.UpgradeFakeSeedBeta
@@ -129,13 +94,14 @@ func TestUpgradeOfflineWindow_LiveProgressParityAcrossSurfaces(t *testing.T) {
 	// The flip waits for this file, so the upgrade stays in progress
 	// until T2 has been read.
 	gatePath := filepath.Join(dir, "progress-parity.gate")
-	baseEnv := []string{
+	hold := newUpgradeProgressHold(t, dir)
+	t.Cleanup(func() { releaseUpgradeGate(t, gatePath) })
+	baseEnv := append(hold.env(), []string{
 		fake.EnvFakeModelID + "=" + newModel,
 		fake.EnvFakeBasisSeed + "=" + seedHex,
-		fake.EnvFakeSlowMs + "=" + fmt.Sprintf("%d", progressParitySlowMs),
 		upgrade.PauseBeforeFlipEnvVar + "=" + gatePath,
 		config.LLMEndpointEnvVar + "=" + llmSrv.URL,
-	}
+	}...)
 
 	h, err := testkit.StartServe(t, testkit.ServeOptions{
 		StateDir:         dir,
@@ -151,20 +117,19 @@ func TestUpgradeOfflineWindow_LiveProgressParityAcrossSurfaces(t *testing.T) {
 
 	insp := testkit.OpenStateForInspection(t, dir)
 
-	// -----------------------------------------------------------------
-	// Wait for the FIRST observable in-progress snapshot. The engine's
-	// entry row (0, Total) is what we're waiting for —
-	// once InProgress=true, T1 can fire.
-	// -----------------------------------------------------------------
-	waitForRow(t, rootCtx, insp.DB(), func(r availability.UpgradeStateRow) bool {
-		return r.InProgress
-	}, "InProgress=true", h.Output)
+	hold.wait(t, rootCtx, nil, h.Output)
+	mid := testkit.ReadUpgradeStateRow(t, insp.DB())
+	if !mid.InProgress || mid.Done <= 0 || mid.Done >= mid.Total || mid.Total != wantTotal {
+		t.Fatalf("T1 held Embed must follow a durable intermediate commit: %+v, want total %d", mid, wantTotal)
+	}
 
 	// -----------------------------------------------------------------
 	// Instant T1 — first cross-surface fan-out. Poll both
 	// surfaces under a bounded deadline.
 	// -----------------------------------------------------------------
-	statuses1, err := runStatusUnderDeadline(rootCtx, h)
+	statuses1, err := readStatusForAssertion(t, rootCtx, func() (map[string]availability.Status, error) {
+		return runStatusUnderDeadline(rootCtx, h)
+	}, true)
 	if err != nil {
 		t.Fatalf("T1 cross-surface Status: %v\n--- subprocess output ---\n%s", err, h.Output.String())
 	}
@@ -173,6 +138,10 @@ func TestUpgradeOfflineWindow_LiveProgressParityAcrossSurfaces(t *testing.T) {
 	// content checks below.
 	t1 := statuses1[testkit.StatusSurfaceCLI]
 	assertUpgradeInProgressWithReason(t, "T1", t1)
+	if t1.Upgrade.Done != mid.Done || t1.Upgrade.Total != wantTotal {
+		t.Fatalf("T1 status progress %+v; want held durable %+v", t1.Upgrade, mid)
+	}
+	hold.release(t)
 
 	// -----------------------------------------------------------------
 	// Wait for the engine to finish the re-embed and park at the
@@ -186,12 +155,17 @@ func TestUpgradeOfflineWindow_LiveProgressParityAcrossSurfaces(t *testing.T) {
 	// Instant T2 — second cross-surface fan-out. Same responsiveness
 	// budget; the surfaces must not stall under the upgrade window.
 	// -----------------------------------------------------------------
-	statuses2, err := runStatusUnderDeadline(rootCtx, h)
+	statuses2, err := readStatusForAssertion(t, rootCtx, func() (map[string]availability.Status, error) {
+		return runStatusUnderDeadline(rootCtx, h)
+	}, true)
 	if err != nil {
 		t.Fatalf("T2 cross-surface Status: %v\n--- subprocess output ---\n%s", err, h.Output.String())
 	}
 	t2 := statuses2[testkit.StatusSurfaceCLI]
 	assertUpgradeInProgressWithReason(t, "T2", t2)
+	if t2.Upgrade.Done != wantTotal || t2.Upgrade.Total != wantTotal {
+		t.Errorf("T2 terminal progress %+v; want Done == Total == %d", t2.Upgrade, wantTotal)
+	}
 
 	// -----------------------------------------------------------------
 	// Progress advances between T1 and T2.
@@ -216,6 +190,7 @@ func TestUpgradeOfflineWindow_LiveProgressParityAcrossSurfaces(t *testing.T) {
 	waitForRow(t, rootCtx, insp.DB(), func(r availability.UpgradeStateRow) bool {
 		return !r.InProgress
 	}, "InProgress=false (post-completion)", h.Output)
+	assertUpgradeRowDeleted(t, rootCtx, insp.DB())
 	// The real serve and CLI keep serve's probe deadline: read again,
 	// each read under its own deadline, while a probe shows its timeout
 	// result, which would make the query path not operational

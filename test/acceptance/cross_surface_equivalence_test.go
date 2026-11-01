@@ -179,31 +179,6 @@ type equivCase struct {
 	surfaces []string
 }
 
-// runSurface dispatches req through the named surface and returns the
-// decoded *core.Page or fatals via t.
-func runSurface(ctx context.Context, t *testing.T, name string, h *testkit.ServeHarness, req testkit.SurfaceRequest) *core.Page {
-	t.Helper()
-	var (
-		page *core.Page
-		err  error
-	)
-	switch name {
-	case "cli":
-		page, err = testkit.RunCLI(ctx, h, req)
-	case "mcp":
-		page, err = testkit.RunMCP(ctx, h, req)
-	default:
-		t.Fatalf("unknown surface %q", name)
-	}
-	if err != nil {
-		t.Fatalf("surface %q: %v", name, err)
-	}
-	if page == nil {
-		t.Fatalf("surface %q returned nil page", name)
-	}
-	return page
-}
-
 // assertPerSurfaceRequestIDs asserts the request-id contract on a
 // map of fresh-query pages: each surface's page carries a present,
 // well-formed canonical lowercase v4 UUID request_id (via the shared
@@ -315,7 +290,7 @@ func TestCrossSurfaceEquivalence_AllModes(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			pages := make(map[string]*core.Page, len(tc.surfaces))
 			for _, s := range tc.surfaces {
-				pages[s] = runSurface(ctx, t, s, h, tc.req)
+				pages[s] = servedSurfacePage(t, ctx, h, s, tc.req)
 			}
 			if err := testkit.CheckEquivalence(pages, equivEpsilon); err != nil {
 				t.Errorf("cross-surface divergence:\n%v", err)
@@ -420,10 +395,7 @@ func TestCrossSurfaceEquivalence_InjectedDivergenceDetected(t *testing.T) {
 		Scope:  testkit.ChannelSecTriageRing,
 		K:      &kFive,
 	}
-	base, err := testkit.RunMCP(ctx, h, req)
-	if err != nil {
-		t.Fatalf("baseline RunMCP: %v", err)
-	}
+	base := servedSurfacePage(t, ctx, h, testkit.StatusSurfaceMCP, req)
 	if len(base.Results) < 2 {
 		t.Fatalf("baseline page needs >=2 results for the swap perturbation; got %d",
 			len(base.Results))
@@ -781,10 +753,7 @@ func TestCrossSurfaceEquivalence_RequestIDSensitivity(t *testing.T) {
 		Scope:  testkit.ChannelSecTriageRing,
 		K:      &kFive,
 	}
-	base, err := testkit.RunMCP(ctx, h, req)
-	if err != nil {
-		t.Fatalf("baseline RunMCP: %v", err)
-	}
+	base := servedSurfacePage(t, ctx, h, testkit.StatusSurfaceMCP, req)
 	if base.RequestID == nil || !testkit.WellFormedRequestID(*base.RequestID) {
 		t.Fatalf("baseline page must carry a well-formed request_id before perturbation; got %v", base.RequestID)
 	}
@@ -884,10 +853,7 @@ func TestCrossSurfaceEquivalence_NoCredentialsSurface(t *testing.T) {
 	// (the surface is credentials-free by construction). A
 	// successful query over it is the whole assertion — absence of
 	// credentials plus success — with no further MCP behavior probed.
-	page, err := testkit.RunMCP(ctx, h, req)
-	if err != nil {
-		t.Fatalf("no-credentials MCP recall_query returned an error; the MCP HTTP surface must be credentials-free: %v", err)
-	}
+	page := servedSurfacePage(t, ctx, h, testkit.StatusSurfaceMCP, req)
 	if page == nil {
 		t.Fatalf("no-credentials MCP recall_query returned a nil page; want a successful response")
 	}

@@ -310,7 +310,7 @@ func matrixQuery(t *testing.T, ctx context.Context, d *testkit.MatrixDeployment,
 }
 
 // requirePage returns o's page, failing t when o was refused.
-func requirePage(t *testing.T, what string, o testkit.MatrixOutcome) *core.Page {
+func requirePage(t testing.TB, what string, o testkit.MatrixOutcome) *core.Page {
 	t.Helper()
 	if o.Refused || o.Page == nil {
 		t.Fatalf("%s on %s: refused %q; want a page", what, o.Surface, o.Text)

@@ -120,11 +120,9 @@ func startBaselineOnHarness(t *testing.T) *testkit.ServeHarness {
 	return harness
 }
 
-// offSwitchLeg names a live surface and the executor that drives a query
-// through it. Table-driven so the CLI and MCP legs share one assertion body.
+// offSwitchLeg names the live surface that executes each query. Table-driven so the CLI and MCP legs share one assertion body.
 type offSwitchLeg struct {
 	name string
-	run  func(ctx context.Context, h *testkit.ServeHarness, req testkit.SurfaceRequest) (*core.Page, error)
 }
 
 // TestQueryLogOffSwitch_ZeroRowsFreshAndContinuation is the OFF-posture
@@ -146,8 +144,8 @@ func TestQueryLogOffSwitch_ZeroRowsFreshAndContinuation(t *testing.T) {
 	ctx := context.Background()
 
 	legs := []offSwitchLeg{
-		{name: "cli", run: testkit.RunCLI},
-		{name: "mcp", run: testkit.RunMCP},
+		{name: "cli"},
+		{name: "mcp"},
 	}
 
 	for _, leg := range legs {
@@ -158,7 +156,7 @@ func TestQueryLogOffSwitch_ZeroRowsFreshAndContinuation(t *testing.T) {
 	}
 }
 
-// assertOffSwitchSurface runs the fresh+continuation chain on leg.run against
+// assertOffSwitchSurface runs the fresh+continuation chain on leg against
 // the OFF harness, proves zero query_log rows on both paths, and compares each
 // OFF page to the enabled baseline's same-surface page for schema identity.
 func assertOffSwitchSurface(ctx context.Context, t *testing.T, offH, baseH *testkit.ServeHarness, leg offSwitchLeg) {
@@ -172,10 +170,7 @@ func assertOffSwitchSurface(ctx context.Context, t *testing.T, offH, baseH *test
 	}
 
 	// --- Fresh page (OFF). ---
-	offP1, err := leg.run(ctx, offH, freshReq)
-	if err != nil {
-		t.Fatalf("%s: fresh browse query (off): %v", leg.name, err)
-	}
+	offP1 := loggedSurfacePage(t, ctx, offH, leg.name, freshReq, false, "")
 	if offP1.RequestID == nil || !testkit.WellFormedRequestID(*offP1.RequestID) {
 		t.Fatalf("%s: fresh page request_id absent or malformed; a fresh query mints one even with capture off", leg.name)
 	}
@@ -193,10 +188,7 @@ func assertOffSwitchSurface(ctx context.Context, t *testing.T, offH, baseH *test
 	assertNoRowForChain(ctx, t, offH, leg.name, chainID, "after fresh page")
 
 	// --- Continuation on the SAME surface (OFF). ---
-	offP2, err := leg.run(ctx, offH, testkit.SurfaceRequest{Cursor: *offP1.NextCursor})
-	if err != nil {
-		t.Fatalf("%s: continuation resume (off): %v", leg.name, err)
-	}
+	offP2 := loggedSurfacePage(t, ctx, offH, leg.name, testkit.SurfaceRequest{Cursor: *offP1.NextCursor}, false, chainID)
 	if offP2.HasMore {
 		t.Errorf("%s: continuation has_more=true; want false on the terminal page", leg.name)
 	}
@@ -220,10 +212,7 @@ func assertOffSwitchSurface(ctx context.Context, t *testing.T, offH, baseH *test
 	// from that, the pages must be structurally identical: same result
 	// count/order/cursor-presence/has_more and a per-page well-formed
 	// request_id (CheckEquivalence asserts the id shape on every page).
-	baseP1, err := leg.run(ctx, baseH, freshReq)
-	if err != nil {
-		t.Fatalf("%s: fresh browse query (baseline on): %v", leg.name, err)
-	}
+	baseP1 := loggedSurfacePage(t, ctx, baseH, leg.name, freshReq, true, "")
 	if err := testkit.CheckEquivalence(map[string]*core.Page{
 		"baseline": baseP1,
 		"off":      offP1,
@@ -231,10 +220,7 @@ func assertOffSwitchSurface(ctx context.Context, t *testing.T, offH, baseH *test
 		t.Errorf("%s: fresh OFF page not schema-identical to enabled baseline: %v", leg.name, err)
 	}
 
-	baseP2, err := leg.run(ctx, baseH, testkit.SurfaceRequest{Cursor: *baseP1.NextCursor})
-	if err != nil {
-		t.Fatalf("%s: continuation resume (baseline on): %v", leg.name, err)
-	}
+	baseP2 := loggedSurfacePage(t, ctx, baseH, leg.name, testkit.SurfaceRequest{Cursor: *baseP1.NextCursor}, true, *baseP1.RequestID)
 	if err := testkit.CheckEquivalence(map[string]*core.Page{
 		"baseline": baseP2,
 		"off":      offP2,
