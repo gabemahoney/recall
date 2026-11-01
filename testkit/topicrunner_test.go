@@ -1,6 +1,6 @@
 package testkit
 
-// Self-checks of the Topic runners' MCP argument mapping and of
+// Checks of functional MCP deadlines, Topic runners' argument mapping and
 // CheckTopicEquivalence (topicrunner.go). The acceptance tests only ever
 // see the checker pass, so this file proves it accepts exactly the
 // documented per-surface conventions (the CLI's one trailing newline, the
@@ -13,6 +13,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"math"
 	"net/http"
@@ -20,6 +21,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
@@ -50,14 +52,15 @@ func topicMCPRefused(text string) TopicResult {
 	return TopicResult{Surface: StatusSurfaceMCP, Op: TopicOpUsage, IsError: true, ErrorText: text}
 }
 
-// Observe the actual tools/call HTTP request rather than just an outer
+// Observe the actual MCP HTTP request rather than just an outer
 // context: a nested harness or transport timeout can silently shorten it.
-type topicDeadlineTransport struct {
-	base     http.RoundTripper
-	observed chan time.Time
+type mcpDeadlineTransport struct {
+	base    http.RoundTripper
+	method  string
+	observe func(context.Context) error
 }
 
-func (rt topicDeadlineTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+func (rt mcpDeadlineTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if req.Method == http.MethodPost && req.Body != nil {
 		body, err := io.ReadAll(req.Body)
 		if err != nil {
@@ -66,16 +69,18 @@ func (rt topicDeadlineTransport) RoundTrip(req *http.Request) (*http.Response, e
 		_ = req.Body.Close()
 		req.Body = io.NopCloser(bytes.NewReader(body))
 		var envelope struct{ Method string }
-		if json.Unmarshal(body, &envelope) == nil && envelope.Method == "tools/call" {
-			deadline, _ := req.Context().Deadline()
-			rt.observed <- deadline
+		if json.Unmarshal(body, &envelope) == nil && envelope.Method == rt.method {
+			if err := rt.observe(req.Context()); err != nil {
+				return nil, err
+			}
 		}
 	}
 	return rt.base.RoundTrip(req)
 }
 
-func TestCallTopicTimed_CallDeadlineReachesHTTP(t *testing.T) {
-	tool, _ := TopicOperationFor(TopicOpMerge)
+func newTopicDeadlineMCP(t *testing.T, op TopicOp) *httptest.Server {
+	t.Helper()
+	tool, _ := TopicOperationFor(op)
 	server := sdk.NewServer(&sdk.Implementation{Name: "topic-deadline", Version: "0"}, nil)
 	server.AddTool(&sdk.Tool{Name: tool.Tool, InputSchema: map[string]any{"type": "object"}},
 		func(context.Context, *sdk.CallToolRequest) (*sdk.CallToolResult, error) {
@@ -83,6 +88,120 @@ func TestCallTopicTimed_CallDeadlineReachesHTTP(t *testing.T) {
 		})
 	srv := httptest.NewServer(sdk.NewStreamableHTTPHandler(func(*http.Request) *sdk.Server { return server }, nil))
 	t.Cleanup(func() { srv.CloseClientConnections(); srv.Close() })
+	return srv
+}
+
+// These are the two paths in the slow-responsive-server reproduction. Check
+// their real outgoing deadlines without waiting six or eleven wall seconds.
+func TestMCPFunctionalDeadlines(t *testing.T) {
+	srv := newTopicDeadlineMCP(t, TopicOpUsage)
+	for _, phase := range []struct {
+		name, method string
+		budget       time.Duration
+		run          func(context.Context) error
+	}{
+		{"initialize", "initialize", mcpDialTimeout, func(ctx context.Context) error {
+			session, err := DialMCPHTTP(ctx, srv.URL)
+			if err == nil {
+				_ = session.Close()
+			}
+			return err
+		}},
+		{"topic_call", "tools/call", httpDefaultTimeout, func(ctx context.Context) error {
+			result, err := RunMCPTopicRaw(ctx, &ServeHarness{MCPURL: srv.URL}, TopicOpUsage, json.RawMessage(`{}`), SurfaceCaller{})
+			if err == nil && (!result.Rejected() || result.ErrorText != core.TopicTextOwnerRequired) {
+				return errors.New("Topic call lost the expected owner-required refusal")
+			}
+			return err
+		}},
+	} {
+		for _, mode := range []string{"fresh_backstop", "earlier_parent_deadline", "parent_cancellation"} {
+			t.Run(phase.name+"/"+mode, func(t *testing.T) {
+				// Serial: the public helpers use http.DefaultTransport. Restore it
+				// before any parallel tests resume.
+				base := http.DefaultTransport
+				t.Cleanup(func() { http.DefaultTransport = base })
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				var parentDeadline time.Time
+				if mode == "earlier_parent_deadline" {
+					parentDeadline = time.Now().Add(30 * time.Second)
+					var stop context.CancelFunc
+					ctx, stop = context.WithDeadline(ctx, parentDeadline)
+					defer stop()
+				}
+				observed := make(chan time.Time, 1)
+				http.DefaultTransport = mcpDeadlineTransport{base: base, method: phase.method, observe: func(requestCtx context.Context) error {
+					deadline, _ := requestCtx.Deadline()
+					observed <- deadline
+					if mode == "parent_cancellation" {
+						cancel()
+						<-requestCtx.Done()
+						return requestCtx.Err()
+					}
+					return nil
+				}}
+				// Reuse the parent: each operation must receive its own full budget.
+				for call := 0; call < 2; call++ {
+					started := time.Now()
+					err := phase.run(ctx)
+					ended := time.Now()
+					if mode == "parent_cancellation" {
+						if !errors.Is(err, context.Canceled) {
+							t.Fatalf("error=%v, want caller cancellation", err)
+						}
+					} else if err != nil {
+						t.Fatal(err)
+					}
+					select {
+					case deadline := <-observed:
+						if mode == "earlier_parent_deadline" {
+							if !deadline.Equal(parentDeadline) {
+								t.Errorf("HTTP deadline=%s want parent=%s", deadline, parentDeadline)
+							}
+						} else if mode == "fresh_backstop" {
+							if deadline.Before(started.Add(time.Minute)) {
+								t.Errorf("HTTP %s budget=%s; want at least a minute for a responsive operation", phase.method, deadline.Sub(started))
+							}
+							if deadline.Before(started.Add(phase.budget)) || deadline.After(ended.Add(phase.budget)) {
+								t.Errorf("HTTP deadline=%s; want a fresh finite %s budget for call %d", deadline, phase.budget, call+1)
+							}
+						}
+					default:
+						t.Fatal("no outgoing request observed")
+					}
+					if mode == "parent_cancellation" {
+						break
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestDialMCP_HungInitializeBounded(t *testing.T) {
+	// No network or wall-clock delay: the transport stalls at initialization
+	// until the helper's own deadline cancels the real SDK request.
+	synctest.Test(t, func(t *testing.T) {
+		base := http.DefaultTransport
+		defer func() { http.DefaultTransport = base }()
+		http.DefaultTransport = mcpDeadlineTransport{base: base, method: "initialize", observe: func(ctx context.Context) error {
+			<-ctx.Done()
+			return ctx.Err()
+		}}
+		parent := t.Context()
+		session, err := DialMCPHTTP(parent, "http://unused.invalid")
+		if session != nil {
+			_ = session.Close()
+		}
+		if !errors.Is(err, context.DeadlineExceeded) || parent.Err() != nil {
+			t.Fatalf("hung initialize: error=%v parent=%v; want helper deadline only", err, parent.Err())
+		}
+	})
+}
+
+func TestCallTopicTimed_CallDeadlineReachesHTTP(t *testing.T) {
+	srv := newTopicDeadlineMCP(t, TopicOpMerge)
 	for _, tc := range []struct {
 		name   string
 		custom bool
@@ -95,7 +214,11 @@ func TestCallTopicTimed_CallDeadlineReachesHTTP(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			observed := make(chan time.Time, 1)
-			rt := &callerRoundTripper{base: topicDeadlineTransport{base: http.DefaultTransport, observed: observed}}
+			rt := &callerRoundTripper{base: mcpDeadlineTransport{base: http.DefaultTransport, method: "tools/call", observe: func(ctx context.Context) error {
+				deadline, _ := ctx.Deadline()
+				observed <- deadline
+				return nil
+			}}}
 			client, err := dialMCP(t.Context(), srv.URL, &http.Client{Transport: rt})
 			if err != nil {
 				t.Fatal(err)

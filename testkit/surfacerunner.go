@@ -99,13 +99,13 @@ const (
 	DefaultShutdownTimeout = 20 * time.Second
 
 	// mcpDialTimeout bounds the MCP Streamable HTTP connect + SDK
-	// initialize handshake. Independent of readiness — readiness
-	// already proved the SDK handler answers at the HTTP level.
-	mcpDialTimeout = 5 * time.Second
+	// initialize handshake. Independent of readiness and each tool call,
+	// with a generous backstop for functional tests under load.
+	mcpDialTimeout = time.Minute
 
-	// httpDefaultTimeout bounds one MCP tool call round-trip. Generous
-	// for -race.
-	httpDefaultTimeout = 10 * time.Second
+	// httpDefaultTimeout bounds one MCP tool call or tools/list round-trip.
+	// Each operation gets a fresh backstop; an earlier parent still wins.
+	httpDefaultTimeout = time.Minute
 )
 
 // SurfaceRequest is the surface-neutral query shape. Fields mirror the
