@@ -156,6 +156,17 @@ binds or dials port 8080 or 8081.
   the `RECALL_FAKE_*` variables in setup.md's
   [test seams](../operator/setup.md#test-seams); the fake's package
   comment gives each failure's class and the order of the checks.
+- **Bound each Topic acceptance operation from its own start.** Hold
+  `t.Context()` across setup, restarts, waits and calls; never share a bounded
+  context across them, because earlier work spends later calls' allowance.
+  Every operation and wait must have its own bound. Testkit's one-shot CLI
+  runners use `testkit.SurfaceCallTimeout` (two minutes per child); MCP runners
+  bound each dial and call. A caller's context can end either sooner.
+  Pass `topicStepCtx(t)` directly to one operation with no bound of its own,
+  such as a state read, in-process call or direct SDK call.
+  `testkit.SetSurfaceCallTimeout` overrides the process-wide CLI bound until
+  cleanup for deadline tests: use it only in serial tests, with no
+  `t.Parallel` in the test or its ancestors and no unrelated calls running.
 - **Wait on an observable condition under a wall-clock deadline.** A test
   that waits for a goroutine, a process or a file blocks on a signal the
   code exposes, or else polls the condition it needs (a flag, a count, a
@@ -2097,12 +2108,12 @@ repeat them.
   step's `WantTopicsStatus`; the key sets, table lines and walker rule for
   that block are in the status-shapes rule under
   [Repo-specific contracts](#repo-specific-contracts).
-  In acceptance isolation, each Topic call and status read owns a promptly
-  cancelled `topicStepTimeout` (120 seconds); each final semantic pagination
-  chain owns that same bounded step budget. Fixture setup, embedding waits
-  and earlier operations do not consume a later operation's budget. Both CLI
-  and MCP leaves run serve: wait for clean-up after writes and before search
-  comparisons so lexical scores come from a settled index.
+  In acceptance isolation, follow the per-operation rule in
+  [Core principles](#core-principles), including for each final semantic
+  pagination page. The script's Topic call and status-read helpers promptly
+  cancel their own contexts. Both CLI and MCP leaves run serve: wait for
+  clean-up after writes and before search comparisons so lexical scores come
+  from a settled index.
 - **Every Topic store test installs the record hook.** Call
   `testkit.RecordTopicTx(t, s)` right after opening the store (the
   `topics_test.go` setup helper does). It records the store's Topic
@@ -2176,12 +2187,16 @@ repeat them.
   retain row-only discovery when that is the assertion's scope. Neither the
   combined verdict nor the row-only read is the KNN awaiting-purge condition,
   which concerns no-longer-live values that still have vectors.
-  `CheckTopicConsistency` is the
-  consistency read: it fails unless
-  each owner's usage equals the totals recomputed from its live values and
-  keys, no row lacks its Topic record and no clean-up is outstanding; call it
-  after the wait, with no writer running. A test that must see the rows before
-  they are reclaimed holds clean-up: `TopicCleanupHoldFile` makes the path,
+  `CheckTopicConsistency` fails unless each owner's usage equals the totals
+  recomputed from its live values and keys, no row lacks its Topic record and
+  no clean-up is outstanding. Call it with no writer running, including
+  serve's Topic embed worker. Unless embedding is held, first use
+  `WaitTopicEmbeddingCounts` to wait for `Pending`, `Failed` and
+  `AwaitingReembed` to reach zero, then `WaitTopicCleanupDone`, then check
+  consistency. A key change or merge can
+  re-embed values: replacing a vector can empty an older chunk after clean-up
+  appeared done. A test that must see rows before they are reclaimed holds
+  clean-up: `TopicCleanupHoldFile` makes the path,
   `ServeOptions.TopicCleanupHold` names it in the launched serve (or
   `TopicCleanupHoldEnv` gives the entry for another launcher), and
   `ReleaseTopicCleanupHold` lets the batches run. The sweep is never held. The
@@ -2499,8 +2514,7 @@ repeat them.
   Full bulk snapshots use `K=core.MaxK` and `MaxTotal=math.MaxInt64` to
   retain every item with fewer CLI launches; compare both surfaces on every
   page. Keep the threshold and collapse cases, clean-up holds and transaction
-  checks, plus dedicated small-page and deferred-cursor tests. Start bounded
-  read contexts in their owning phases, after fixture startup.
+  checks, plus dedicated small-page and deferred-cursor tests.
 - **Concurrent merge tests need a serial-order oracle.**
   [`TestTopicMergeConcurrent_ResultsAndStateHaveASerialOrder`](../../test/acceptance/topics_aliases_merge_test.go)
   runs merge against add, remove, delete, alias add, alias remove and merge.
