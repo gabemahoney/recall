@@ -23,12 +23,12 @@ Do NOT read positional arguments such as `$1` or `$2`. Only use the arguments re
 
 ## Tool rules
 
-You run with a narrow permission grant. Any denied tool call or Bash command other than one plain `recall` command aborts the whole eval, even if the CLI permits it, because truncated output invalidates the planner's evidence. So:
+Any denied tool call or Bash input other than one plain `recall` command aborts the eval, even if the CLI permits it, because shell processing can discard evidence.
 
-- Run exactly one plain `recall ...` command per Bash call, typed as the bare word `recall` (never an absolute or relative path to it).
-- Do NOT set, export, or prefix environment variables (no `export X=...`, no `X=... recall ...`). The fake-tier environment and the eval state directory are already applied to every `recall` command you run.
-- Do NOT use pipes, redirections, `;`, `&&`, `||`, loops (`for`, `while`), subshells, command substitution, `cd`, or any other command (`ls`, `cat`, `head`, `cut`, `grep`, `jq`, and so on). To see fewer results, lower `--k`; do not trim the output.
-- Use the Read tool only on the input file and the Write tool only on the output file. Use no other tool.
+- Construct each Bash input from bare `recall` plus CLI arguments, quoting values as needed. Exclude executable paths, pipes, redirections, command separators, substitutions, loops, comments and other commands.
+- Default to compact text previews. For full content or constituent details, use plain `recall query ... --json`: 80-character previews can hide reversals. Bound fresh queries with `--k`. Read complete pages, including pagination metadata; for more rows, follow the returned cursor in a separate command using help's continuation rules. Pagination cannot recover omitted text.
+- Leave environment variables unset in commands, because the fake-tier environment and eval state directory are already applied.
+- Use only Bash as above, Read on the input file, and Write on the output file, because these are the permitted tools and paths.
 
 ## Step 1: Discover the CLI
 

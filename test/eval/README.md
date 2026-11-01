@@ -335,15 +335,21 @@ The skill runs headlessly as:
         --permission-mode acceptEdits \
         --setting-sources project \
         --allowedTools "Bash(recall:*)" \
+        --disallowedTools "Bash(head:*)" \
+        --append-system-prompt "Use exactly one bare recall command per Bash tool call. Run additional recall commands in separate tool calls. Never pipe, redirect, or use compound shell commands or output processing. Limit fresh query results with --k instead." \
         --model <PlannerModel> \
         --output-format stream-json \
         --verbose
 
-- `--allowedTools "Bash(recall:*)"` grants `recall` calls but does not
-  enforce the skill's one-plain-command rule: the CLI can permit a
-  pipeline such as `recall --help | head -c 100`. The
-  [planner guard](#planner-guard) checks command shape independently of
-  permission decisions.
+- `--allowedTools "Bash(recall:*)"` alone permits pipelines such as
+  `recall --help | head -c 100`; it does not enforce one plain command.
+- `--disallowedTools "Bash(head:*)"` blocks that pipeline (verified on
+  CLI 2.1.309), but does not deny arbitrary compound recall commands.
+- `--append-system-prompt` reinforces bare-recall instructions while
+  preserving the CLI's native system prompt. It steers behavior; the
+  [planner guard](#planner-guard) enforces command shape from the raw
+  transcript after execution, before grading, independently of permission
+  decisions.
 - `--permission-mode acceptEdits` (NOT default mode) lets the skill
   **read the input** and **write the output**: in-cwd Read needs no
   grant, and in-cwd Write is auto-accepted under `acceptEdits`. That is

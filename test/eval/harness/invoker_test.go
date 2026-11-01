@@ -29,12 +29,16 @@ plus the model pin and stream-json guard (CLI 2.1.280):
       --permission-mode acceptEdits \
       --setting-sources project \
       --allowedTools "Bash(recall:*)" \
+      --disallowedTools "Bash(head:*)" \
+      --append-system-prompt "<bare-recall command policy>" \
       --model claude-sonnet-5 \
       --output-format stream-json \
       --verbose
   cwd = repo root; PATH wrapper-dir-first; no ANTHROPIC_* introduced.
   --model is PlannerModel: never the CLI's account default.
+  Append the command policy; preserve the CLI's native system prompt.
   Bash(recall:*) is the BARE command name — NEVER an absolute path.
+  Deny head explicitly (CLI 2.1.309); the guard still rejects compound recall.
   No bare Read/Write grant (in-cwd Read is free; in-cwd Write is
   auto-accepted under acceptEdits).`
 
@@ -83,6 +87,8 @@ func findFlagValue(argv []string, flag string) (string, bool) {
 // guard has nothing to parse. The model is a literal, not PlannerModel,
 // so changing the pinned planner model (which changes live grades) also
 // has to change this test.
+// The literal command policy must be appended at system level; a skill-only
+// instruction or --system-prompt replacement does not satisfy this contract.
 func TestInvoker_ArgvExactShape(t *testing.T) {
 	inv := newTestInvoker(t, "/tmp/wrapper-dir:/usr/bin")
 	in := absUnderRepo(t, inv.repoRoot, "in-abc123.json")
@@ -96,6 +102,8 @@ func TestInvoker_ArgvExactShape(t *testing.T) {
 		"--permission-mode", "acceptEdits",
 		"--setting-sources", "project",
 		"--allowedTools", "Bash(recall:*)",
+		"--disallowedTools", "Bash(head:*)",
+		"--append-system-prompt", "Use exactly one bare recall command per Bash tool call. Run additional recall commands in separate tool calls. Never pipe, redirect, or use compound shell commands or output processing. Limit fresh query results with --k instead.",
 		"--model", "claude-sonnet-5",
 		"--output-format", "stream-json",
 		"--verbose",

@@ -11,6 +11,8 @@ package harness
 //       --permission-mode acceptEdits \
 //       --setting-sources project \
 //       --allowedTools "Bash(recall:*)" \
+//       --disallowedTools "Bash(head:*)" \
+//       --append-system-prompt "<bare-recall command policy>" \
 //       --model claude-sonnet-5 \
 //       --output-format stream-json \
 //       --verbose
@@ -22,7 +24,7 @@ package harness
 //   - the batch INPUT and OUTPUT temp files live UNDER the repo root
 //     (in-cwd) — the harness places them there (see cmd/eval/main.go).
 //
-// Rationale (probed, all under CLI 2.1.187) for the exact flag choice:
+// Rationale for the exact flag choice (permission probes: CLI 2.1.187):
 //
 //   - `--allowedTools "Bash(recall:*)"` uses the BARE command name
 //     `recall`, never an absolute path. The allow rule matches the
@@ -58,6 +60,15 @@ package harness
 //     settings only, so no user- or machine-level `.claude/settings*`
 //     leak in and change the effective permission set.
 //
+//   - `--disallowedTools "Bash(head:*)"` denies the observed truncation
+//     pipeline (probed on CLI 2.1.309), but not arbitrary compound recall
+//     commands. The unchanged raw transcript guard still rejects all invalid
+//     commands and denied tool calls.
+//
+//   - `--append-system-prompt` reinforces the command policy because skill
+//     instructions alone still produced pipelines. Appending preserves the
+//     CLI's native system prompt; the transcript guard remains authoritative.
+//
 //   - `--model` pins the planner model (PlannerModel). Without it the
 //     model is whatever the CLI defaults to for the signed-in account:
 //     `--setting-sources project` drops any user-level `model` setting,
@@ -86,7 +97,8 @@ package harness
 // field; see plannerRunError). After a clean exit the invoker runs the
 // planner guard (CheckPlannerTranscript): a run whose model is not the
 // pinned one, whose model the CLI does not recognize, that ended in
-// error, or that had ANY tool call denied is returned as an error
+// error, had ANY tool call denied, or used invalid Bash input or a
+// non-bare-recall command is returned as an error
 // wrapping ErrPlannerDegraded, which the seam surfaces as
 // ErrBatchInvokerFailed. A degraded planner can still write a valid
 // output file (every exploration call was denied, the
@@ -236,6 +248,8 @@ func (c *ClaudeInvoker) BuildCommand(inputPath, outputPath string) InvokerComman
 		"--permission-mode", "acceptEdits",
 		"--setting-sources", "project",
 		"--allowedTools", "Bash(recall:*)",
+		"--disallowedTools", "Bash(head:*)",
+		"--append-system-prompt", "Use exactly one bare recall command per Bash tool call. Run additional recall commands in separate tool calls. Never pipe, redirect, or use compound shell commands or output processing. Limit fresh query results with --k instead.",
 		"--model", PlannerModel,
 		"--output-format", "stream-json",
 		"--verbose",
