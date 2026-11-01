@@ -17,7 +17,9 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -218,93 +220,126 @@ func TestOpen_ReaderNotBlockedByConcurrentWriter(t *testing.T) {
 	}
 }
 
+// busyWaitingIn reports whether a goroutine running a closure of the
+// test named test (a t.Name(); only its top-level function counts) is
+// inside busy_timeout's wait. go-sqlite3 v0.20.0 runs that wait in its Go
+// host function timeoutCallback, so the frame is on the waiting
+// goroutine's stack.
+func busyWaitingIn(test string) bool {
+	test, _, _ = strings.Cut(test, "/")
+	buf := make([]byte, 1<<20)
+	for {
+		n := runtime.Stack(buf, true)
+		if n < len(buf) {
+			buf = buf[:n]
+			break
+		}
+		buf = make([]byte, 2*len(buf))
+	}
+	for _, g := range strings.Split(string(buf), "\n\n") {
+		if strings.Contains(g, "github.com/ncruces/go-sqlite3.timeoutCallback(") &&
+			strings.Contains(g, "."+test+".") {
+			return true
+		}
+	}
+	return false
+}
+
 // TestOpen_ConcurrentWritersSerialize proves two writers do NOT
 // immediately error with SQLITE_BUSY; the second one waits for the
 // first via busy_timeout and then commits.
 //
-// Ordering is channel-coordinated: writerA acquires an IMMEDIATE tx and
-// signals `heldA`. writerB launches only after that signal, so its
-// BEGIN IMMEDIATE unambiguously contends for the write lock. We yield
-// the scheduler a few times to give writerB a chance to land inside
-// the driver's busy_timeout wait before committing writerA. Even
-// without observing the wait state, the hard assertion — writerB must
-// return nil, not a "database is locked" error — is what proves
-// busy_timeout is doing its job. Without busy_timeout, writerB would
-// fail immediately with SQLITE_BUSY the moment writerA held the lock.
+// writerA takes the write lock and holds it; writerB starts only then,
+// and writerA is released only once writerB is seen inside busy_timeout's
+// wait (busyWaitingIn). It runs in a synctest bubble, so busy_timeout
+// passes on fake time and a loaded host cannot use it up. Without
+// busy_timeout, writerB would fail at once with SQLITE_BUSY.
 func TestOpen_ConcurrentWritersSerialize(t *testing.T) {
-	s := openBootstrapStore(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
+	synctest.Test(t, func(t *testing.T) {
+		s := openBootstrapStore(t)
+		// On failure too: a goroutine left blocked keeps the bubble from
+		// exiting, so writers are cancelled and writerA is released.
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
 
-	heldA := make(chan struct{})
-	releaseA := make(chan struct{})
-	doneA := make(chan error, 1)
-	go func() {
-		tx, err := s.DB().BeginTx(ctx, nil)
-		if err != nil {
-			doneA <- err
-			return
+		heldA := make(chan struct{})
+		releaseA := make(chan struct{})
+		release := sync.OnceFunc(func() { close(releaseA) })
+		defer release()
+		doneA := make(chan error, 1)
+		go func() {
+			tx, err := s.DB().BeginTx(ctx, nil)
+			if err != nil {
+				doneA <- err
+				return
+			}
+			if _, err := tx.ExecContext(ctx, `
+				INSERT INTO items (source, external_id, timestamp, text)
+				VALUES ('bootstrap-writer', 'A', 1, 'writerA')`); err != nil {
+				_ = tx.Rollback()
+				doneA <- err
+				return
+			}
+			close(heldA)
+			<-releaseA
+			doneA <- tx.Commit()
+		}()
+
+		select {
+		case <-heldA:
+		case err := <-doneA:
+			t.Fatalf("writerA could not take the write lock: %v", err)
 		}
-		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO items (source, external_id, timestamp, text)
-			VALUES ('bootstrap-writer', 'A', 1, 'writerA')`); err != nil {
-			_ = tx.Rollback()
-			doneA <- err
-			return
+
+		// Launch writerB while writerA holds the write lock. Its BeginTx
+		// must block on busy_timeout, not return SQLITE_BUSY immediately.
+		doneB := make(chan error, 1)
+		go func() {
+			tx, err := s.DB().BeginTx(ctx, nil)
+			if err != nil {
+				doneB <- err
+				return
+			}
+			if _, err := tx.ExecContext(ctx, `
+				INSERT INTO items (source, external_id, timestamp, text)
+				VALUES ('bootstrap-writer', 'B', 2, 'writerB')`); err != nil {
+				_ = tx.Rollback()
+				doneB <- err
+				return
+			}
+			doneB <- tx.Commit()
+		}()
+
+		// If writerB returns first, it either failed with BUSY or SQLite let
+		// two IMMEDIATE writers overlap — both bad. Between busy_timeout's
+		// waits writerB also sleeps in the VFS's blocking-lock retry
+		// (SQLITE_ENABLE_SETLK_TIMEOUT), so fake time is stepped until it is
+		// seen in timeoutCallback; busy_timeout running out ends the loop.
+		// The deadline catches writerB never reaching SQLite at all.
+		const backstop = time.Minute
+		deadline := time.Now().Add(backstop)
+		for {
+			synctest.Wait()
+			select {
+			case err := <-doneB:
+				t.Fatalf("writerB completed while writerA still held the write lock, before it was seen waiting in busy_timeout: err=%v", err)
+			default:
+			}
+			if busyWaitingIn(t.Name()) {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("writerB not seen waiting in busy_timeout (go-sqlite3 timeoutCallback) within %v of bubble time", backstop)
+			}
+			time.Sleep(time.Millisecond)
 		}
-		close(heldA)
-		<-releaseA
-		doneA <- tx.Commit()
-	}()
 
-	<-heldA
+		release()
 
-	// Launch writerB while writerA holds the write lock. Its BeginTx
-	// must block on busy_timeout, not return SQLITE_BUSY immediately.
-	doneB := make(chan error, 1)
-	bLaunched := make(chan struct{})
-	go func() {
-		close(bLaunched)
-		tx, err := s.DB().BeginTx(ctx, nil)
-		if err != nil {
-			doneB <- err
-			return
+		if err := <-doneA; err != nil {
+			t.Fatalf("writerA commit: %v", err)
 		}
-		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO items (source, external_id, timestamp, text)
-			VALUES ('bootstrap-writer', 'B', 2, 'writerB')`); err != nil {
-			_ = tx.Rollback()
-			doneB <- err
-			return
-		}
-		doneB <- tx.Commit()
-	}()
-
-	<-bLaunched
-	// Cooperative yield so writerB reaches its BeginTx call site
-	// (which blocks on the write lock) before we release writerA.
-	// This is scheduler-yield, not sleep-based synchronization.
-	for i := 0; i < 100; i++ {
-		runtime.Gosched()
-	}
-
-	// Sanity: writerB MUST NOT have returned yet. If it did, either
-	// (a) it immediately failed with BUSY, or (b) SQLite let two
-	// IMMEDIATE writers overlap — both bad.
-	select {
-	case err := <-doneB:
-		t.Fatalf("writerB completed while writerA still held the write lock: err=%v", err)
-	default:
-	}
-
-	close(releaseA)
-
-	if err := <-doneA; err != nil {
-		t.Fatalf("writerA commit: %v", err)
-	}
-	select {
-	case err := <-doneB:
-		if err != nil {
+		if err := <-doneB; err != nil {
 			// The exact error text depends on the driver, but any
 			// "busy"/"locked" failure means busy_timeout did not
 			// serialize. Fail loudly and name the failure mode.
@@ -315,19 +350,17 @@ func TestOpen_ConcurrentWritersSerialize(t *testing.T) {
 			}
 			t.Fatalf("writerB failed: %v", err)
 		}
-	case <-time.After(BusyTimeout + 2*time.Second):
-		t.Fatal("writerB never completed after writerA released the write lock")
-	}
 
-	// Both rows must have landed.
-	var n int
-	if err := s.DB().QueryRowContext(ctx,
-		"SELECT COUNT(*) FROM items WHERE source = 'bootstrap-writer'").Scan(&n); err != nil {
-		t.Fatalf("count writers: %v", err)
-	}
-	if n != 2 {
-		t.Fatalf("post-serialize row count = %d, want 2", n)
-	}
+		// Both rows must have landed.
+		var n int
+		if err := s.DB().QueryRowContext(ctx,
+			"SELECT COUNT(*) FROM items WHERE source = 'bootstrap-writer'").Scan(&n); err != nil {
+			t.Fatalf("count writers: %v", err)
+		}
+		if n != 2 {
+			t.Fatalf("post-serialize row count = %d, want 2", n)
+		}
+	})
 }
 
 // -----------------------------------------------------------------------------
