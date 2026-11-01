@@ -5033,11 +5033,11 @@ MCP it is a tool error (an `isError` result) after the tool-name prefix. The
 | Empty `source` | `recall: --source: must not be empty` | `recall_poster_list: source must not be empty` | `cli_validation` / `mcp_handler` |
 | Malformed poster ID | `recall: <poster-id>: malformed poster ID "bad": missing ':' between instance and native ID` | `recall_poster_get: poster_id: malformed poster ID "bad": missing ':' between instance and native ID` | `cli_validation` / `mcp_handler` |
 | Unknown poster ID | `recall: poster not found: work:U0EXAMPLE01` | `recall_poster_get: poster not found: work:U0EXAMPLE01` | Not a rejection; no row |
-| Cursor that is not a poster-list cursor | `recall: --cursor: cursor: issued by a different operation; re-issue the query from page 1` | `recall_poster_list: cursor: cursor: issued by a different operation; re-issue the query from page 1` | Not a rejection; no row |
+| Cursor that is not a poster-list cursor | `recall: --cursor: issued by a different operation; re-issue the query from page 1` | `recall_poster_list: cursor: issued by a different operation; re-issue the query from page 1` | Not a rejection; no row |
 | Lookup without a name or cursor | `recall: <name>: required on a fresh lookup` | `recall_poster_lookup: name: required on a fresh lookup` | `cli_validation` / `mcp_handler` |
 | Lookup name empty after normalization | `recall: <name>: must not be empty after normalization` | `recall_poster_lookup: name: must not be empty after normalization` | Not a rejection; no row |
 | Lookup cursor with fresh parameters | `recall: --cursor is exclusive with fresh-query parameters; remove: <name>, --exact, --k, --max-total` | `recall_poster_lookup: cursor is exclusive with fresh-query parameters; remove: name, exact, k, max_total` | `cli_validation` / `mcp_handler` |
-| Cursor that is not a poster-lookup cursor | `recall: --cursor: cursor: issued by a different operation; re-issue the query from page 1` | `recall_poster_lookup: cursor: cursor: issued by a different operation; re-issue the query from page 1` | Not a rejection; no row |
+| Cursor that is not a poster-lookup cursor | `recall: --cursor: issued by a different operation; re-issue the query from page 1` | `recall_poster_lookup: cursor: issued by a different operation; re-issue the query from page 1` | Not a rejection; no row |
 | Unknown flag or parameter, wrong value type, extra argument, missing `<poster-id>` | The flag parser's error | `<tool>: invalid arguments: …` | `cli_parse` / `mcp_schema` |
 
 - The `k` and `max_total` rows apply to the lookup in the same words, with
@@ -5054,7 +5054,7 @@ MCP it is a tool error (an `isError` result) after the tool-name prefix. The
   ID.
 - A cursor that cannot be decoded at all gets the other
   [malformed-cursor](#malformed-or-version-mismatched-cursor) texts in the same
-  `--cursor: cursor: …` / `<tool>: cursor: cursor: …` form.
+  `--cursor: …` / `<tool>: cursor: …` form.
 
 ---
 
@@ -5209,7 +5209,7 @@ except where a row says otherwise.
 | Malformed conversation reference | `recall: <conversation-ref>: malformed conversation reference "bad": missing ':' between instance and native ID` | `recall_conversation_members: conversation: malformed conversation reference "bad": missing ':' between instance and native ID` | `cli_validation` / `mcp_handler` |
 | Cursor with fresh parameters | `recall: --cursor is exclusive with fresh-query parameters; remove: <poster-id>, --k, --max-total` | `recall_poster_conversations: cursor is exclusive with fresh-query parameters; remove: poster_id, k, max_total` | `cli_validation` / `mcp_handler` |
 | `k` below 1 or above 1000, `max_total` below 1 | The [poster list](#poster-errors) texts | The poster list texts after this tool's name | `cli_validation` / `mcp_handler` |
-| Cursor another operation issued | `recall: --cursor: cursor: issued by a different operation; re-issue the query from page 1` | `recall_poster_conversations: cursor: cursor: issued by a different operation; re-issue the query from page 1` | Not a rejection; no row |
+| Cursor another operation issued | `recall: --cursor: issued by a different operation; re-issue the query from page 1` | `recall_poster_conversations: cursor: issued by a different operation; re-issue the query from page 1` | Not a rejection; no row |
 | Caller refusal | `recall: caller identity missing`, or another [caller refusal](#caller-refusals) | The same text, bare, with no tool-name prefix | Not a rejection; no row |
 | Unknown flag or parameter, wrong value type, extra argument | The flag parser's error | `<tool>: invalid arguments: …` | `cli_parse` / `mcp_schema` |
 
@@ -5221,7 +5221,7 @@ except where a row says otherwise.
   undeclared caller sending a malformed ID gets the validation error.
 - A cursor that cannot be decoded at all gets the other
   [malformed-cursor](#malformed-or-version-mismatched-cursor) texts in the
-  same `--cursor: cursor: …` / `<tool>: cursor: cursor: …` form.
+  same `--cursor: …` / `<tool>: cursor: …` form.
 
 ---
 
@@ -6119,12 +6119,13 @@ A cursor that cannot be decoded, that carries a version byte the current
 binary does not support, or that another operation issued (see
 [Cursor binding](#cursor-binding)) is rejected with an error instructing the
 caller to re-issue the query from page 1. The cursor is never silently
-ignored. The text is `cursor: <reason>; re-issue the query from page 1`,
-after `--cursor: ` on the CLI and after `<tool>: cursor: ` on MCP:
+ignored. The text is `cursor: <reason>; re-issue the query from page 1`
+after `<tool>: ` on MCP, and `--cursor: <reason>; re-issue the query from
+page 1` on the CLI:
 
 ```
-recall: --cursor: cursor: malformed base64; re-issue the query from page 1
-recall_query: cursor: cursor: malformed base64; re-issue the query from page 1
+recall: --cursor: malformed base64; re-issue the query from page 1
+recall_query: cursor: malformed base64; re-issue the query from page 1
 ```
 
 The reasons are `malformed base64`, `missing version byte`,
@@ -6156,8 +6157,8 @@ A cursor is valid only for the operation that issued it. Any other operation,
 either surface, wherever the cursor was issued:
 
 ```
-recall: --cursor: cursor: issued by a different operation; re-issue the query from page 1
-recall_poster_list: cursor: cursor: issued by a different operation; re-issue the query from page 1
+recall: --cursor: issued by a different operation; re-issue the query from page 1
+recall_poster_list: cursor: issued by a different operation; re-issue the query from page 1
 ```
 
 A Topic cursor presented to any operation but its own is refused the same
