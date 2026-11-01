@@ -886,7 +886,9 @@ func TestInstallTakesAutostartDirLiterally(t *testing.T) {
 // and no payload in them runs (the sentinel file never appears). HOME,
 // XDG_* and RECALL_STATE_DIR are among them, so make must not expand them
 // either when it exports them to a recipe. A stand-in go on PATH prints
-// the arguments and sidecar endpoints it gets instead of running a test.
+// the arguments and sidecar endpoints it gets instead of running a test;
+// a stand-in curl prints its arguments and answers only TEI's /info, so
+// the probe reaches llama-server's /health and fails there.
 func TestMakeTakesValuesLiterally(t *testing.T) {
 	t.Parallel()
 	const now = "                               (now: "
@@ -949,13 +951,21 @@ func TestMakeTakesValuesLiterally(t *testing.T) {
 		{name: "help, release and eval-live values in the environment", target: "help", vars: helpVars, inEnv: true, want: helpWant},
 		{name: "help, HOME, XDG_* and RECALL_STATE_DIR on the command line", target: "help", vars: homeDirs, want: homeWant},
 		{name: "help, HOME, XDG_* and RECALL_STATE_DIR in the environment", target: "help", vars: homeDirs, inEnv: true, want: homeWant},
-		{name: "release-validate-probe against an unreachable endpoint", target: "release-validate-probe",
-			vars: map[string]string{"RECALL_TEI_ENDPOINT": "http://127.0.0.1:1/", "RELEASE_PROBE_TIMEOUT": "5"},
+		{name: "release-validate-probe, TEI reachable and llama-server not", target: "release-validate-probe",
+			vars: map[string]string{
+				"RECALL_TEI_ENDPOINT":   "http://127.0.0.1:9080/",
+				"RECALL_LLM_ENDPOINT":   "http://127.0.0.1:9081/",
+				"RELEASE_PROBE_TIMEOUT": "5",
+			},
 			want: func(v map[string]string) []string {
+				curlArgs := "curl args: [--silent] [--show-error] [--fail] [--max-time] [" + v["RELEASE_PROBE_TIMEOUT"] + "] ["
 				return []string{
 					"release-validate: probing sidecars (fail-fast, ~" + v["RELEASE_PROBE_TIMEOUT"] + "s per backend)...",
 					"  TEI       " + v["RECALL_TEI_ENDPOINT"] + "/info",
-					"release-validate: TEI backend unreachable at " + v["RECALL_TEI_ENDPOINT"] + " — start the TEI sidecar (or override RECALL_TEI_ENDPOINT) and retry",
+					curlArgs + v["RECALL_TEI_ENDPOINT"] + "/info]",
+					"  llama     " + v["RECALL_LLM_ENDPOINT"] + "/health",
+					curlArgs + v["RECALL_LLM_ENDPOINT"] + "/health]",
+					"release-validate: llama-server backend unreachable at " + v["RECALL_LLM_ENDPOINT"] + " — start the llama-server sidecar (or override RECALL_LLM_ENDPOINT) and retry",
 				}
 			}, wantFail: true},
 		{name: "release-validate-run", target: "release-validate-run",
@@ -990,14 +1000,19 @@ func TestMakeTakesValuesLiterally(t *testing.T) {
 			fx := testkit.NewInstallFixture(t)
 			sentinel := filepath.Join(t.TempDir(), "PWNED")
 			payload := "`touch " + sentinel + "`$(shell touch " + sentinel + ")$(touch " + sentinel + ")\"'%\\"
-			goStub := t.TempDir()
-			script := "#!/bin/sh\nprintf 'go args:'\nprintf ' [%s]' \"$@\"\nprintf '\\n'\n" +
+			stubs := t.TempDir()
+			goScript := "#!/bin/sh\nprintf 'go args:'\nprintf ' [%s]' \"$@\"\nprintf '\\n'\n" +
 				"printf 'go env %s=[%s]\\n' RECALL_TEI_ENDPOINT \"$RECALL_TEI_ENDPOINT\" RECALL_LLM_ENDPOINT \"$RECALL_LLM_ENDPOINT\" RECALL_RELEASE_DRAIN_TIMEOUT \"$RECALL_RELEASE_DRAIN_TIMEOUT\"\n"
-			if err := testkit.WriteExecutable(filepath.Join(goStub, "go"), []byte(script), 0o755); err != nil {
-				t.Fatal(err)
+			// The probe sends curl's stdout to /dev/null, so this one prints to stderr.
+			curlScript := "#!/bin/sh\n{ printf 'curl args:'; printf ' [%s]' \"$@\"; printf '\\n'; } >&2\n" +
+				"for a; do last=$a; done\ncase $last in */info) exit 0 ;; esac\nexit 22\n"
+			for name, script := range map[string]string{"go": goScript, "curl": curlScript} {
+				if err := testkit.WriteExecutable(filepath.Join(stubs, name), []byte(script), 0o755); err != nil {
+					t.Fatal(err)
+				}
 			}
 			args := []string{"--no-print-directory", "-C", fx.Root, tc.target}
-			env := []string{"PATH=" + goStub + ":" + os.Getenv("PATH"), "HOME=" + fx.Home, "TMPDIR=" + fx.TmpDir, "LC_ALL=C"}
+			env := []string{"PATH=" + stubs + ":" + os.Getenv("PATH"), "HOME=" + fx.Home, "TMPDIR=" + fx.TmpDir, "LC_ALL=C"}
 			values := map[string]string{}
 			for name, v := range tc.vars {
 				values[name] = v + payload
