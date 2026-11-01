@@ -111,6 +111,8 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"maps"
 	"os"
 	"os/exec"
@@ -118,6 +120,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gabemahoney/recall/internal/config"
 	"github.com/gabemahoney/recall/internal/core"
@@ -164,21 +167,156 @@ func runRecallCLI(t *testing.T, stateDir string, argv []string, extraEnv ...stri
 // builds on it; a case that must place --state-dir itself (or omit it) calls
 // it directly. An env that leaves a sidecar endpoint unset, empty or on a
 // production sidecar port fails the test before the child starts
-// (testkit.RequireSidecarEnv).
+// (testkit.RequireSidecarEnv). Each child has a fresh SurfaceCallTimeout
+// bound, also canceled by t.Context(); expiry is a fatal harness failure.
 func runRecallArgv(t *testing.T, env, args []string) recallCLIResult {
 	t.Helper()
+	return runRecallArgvWithBinary(t, requireRecallBin(t), env, args, testkit.SurfaceCallTimeout)
+}
+
+// runRecallArgvWithBinary permits a controlled child and a shorter bound in
+// the deadline regression without changing the real callers' argv or env.
+func runRecallArgvWithBinary(t testing.TB, bin string, env, args []string, bound time.Duration) recallCLIResult {
+	t.Helper()
 	testkit.RequireSidecarEnv(t, env)
-	cmd := exec.Command(requireRecallBin(t), args...)
+	ctx, cancel := context.WithTimeout(t.Context(), bound)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin, args...)
+	// A descendant can keep stdout/stderr open after the child exits or is
+	// killed. Give pipe draining its own finite allowance as well.
+	cmd.WaitDelay = bound
 	cmd.Env = env
 	var stdout, stderr safeBuffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	err := cmd.Run()
+	// A killed child is a harness failure, never an ordinary CLI refusal.
+	// Only fixed error classes are safe here: argv, env and output can carry
+	// secrets that callers need to inspect in their original, unredacted form.
+	if ctx.Err() != nil {
+		t.Fatalf("runRecallArgv: CLI child did not complete: %v", ctx.Err())
+	}
+	if errors.Is(err, exec.ErrWaitDelay) {
+		t.Fatalf("runRecallArgv: CLI output pipes did not close within their bound")
+	}
 	return recallCLIResult{
 		exitCode: exitCode(err),
 		stdout:   stdout.String(),
 		stderr:   stderr.String(),
 	}
+}
+
+type recallArgvFatal string
+
+// Embedding the real TB retains its context and cleanup; only the expected
+// harness failure is intercepted, so it can be checked without failing t.
+type recallArgvReporter struct{ testing.TB }
+
+func (recallArgvReporter) Fatalf(format string, args ...any) {
+	panic(recallArgvFatal(fmt.Sprintf(format, args...)))
+}
+
+// Serial: exercises a deliberately hung child and intercepts its fatal report.
+// This boundary regression is explicitly required by the deadline bug.
+func TestRunRecallArgv_PerInvocationDeadline(t *testing.T) {
+	bin, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	secret := testkit.NewAdminSecret(t)
+	args := []string{"-test.run=^TestRunRecallArgv_Child$", "--", "", "two words", "--principal-env", "RECALL_ARGV_VALUE", "a=b", "\n"}
+	env := append(serveEnv(), "RECALL_ARGV_CHILD=1", "RECALL_ARGV_VALUE=overridden", "RECALL_ARGV_VALUE="+secret.Reveal())
+	release := filepath.Join(t.TempDir(), "release")
+	ready := filepath.Join(t.TempDir(), "ready")
+	hungEnv := append(slices.Clone(env), "RECALL_ARGV_RELEASE="+release, "RECALL_ARGV_READY="+ready)
+	const bound = 10 * time.Second
+	done := make(chan string, 1)
+	go func() {
+		var diagnostic string
+		defer func() {
+			if p := recover(); p != nil {
+				if fatal, ok := p.(recallArgvFatal); ok {
+					diagnostic = string(fatal)
+				} else {
+					panic(p)
+				}
+			}
+			done <- diagnostic
+		}()
+		runRecallArgvWithBinary(recallArgvReporter{t}, bin, hungEnv, args, bound)
+	}()
+	// The independent guard releases the fixture even before the fix exists;
+	// it joins the call, so a failing-before run leaves no child behind.
+	var diagnostic string
+	select {
+	case diagnostic = <-done:
+	case <-time.After(bound + time.Minute):
+		t.Error("hung CLI call did not return within its per-invocation bound plus watchdog slack")
+		if err := os.WriteFile(release, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case diagnostic = <-done:
+		case <-time.After(time.Minute):
+			t.Fatal("controlled child did not exit after release")
+		}
+	}
+	if _, err := os.Stat(ready); err != nil {
+		t.Fatal("controlled child did not reach its blocking point")
+	}
+	testkit.AssertNoSecrets(t, "CLI timeout diagnostic", []byte(diagnostic), secret)
+	if !strings.Contains(diagnostic, context.DeadlineExceeded.Error()) {
+		t.Error("hung CLI call did not report a deadline harness failure")
+	}
+	if t.Context().Err() != nil {
+		t.Fatal("hung call canceled its caller context")
+	}
+
+	// A successful call after expiry gets a fresh, generous allowance. Its
+	// output includes the exact argv and last-wins environment value, unredacted.
+	want, err := json.Marshal(args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, code := range []int{0, 7} {
+		callEnv := append(slices.Clone(env), fmt.Sprintf("RECALL_ARGV_EXIT=%d", code))
+		got := runRecallArgvWithBinary(t, bin, callEnv, args, time.Minute)
+		if got.exitCode != code || got.stdout != string(want)+"\x00\n" || got.stderr != secret.Reveal()+"\x00\n" {
+			t.Errorf("CLI exit %d: exact argv, last-wins env, raw output or exit code changed (values omitted)", code)
+		}
+	}
+	t.Log("after the hung call, success and ordinary refusal retained fresh allowances and exact raw results")
+}
+
+// Serial: subprocess fixture selected by its private environment switch.
+func TestRunRecallArgv_Child(t *testing.T) {
+	if os.Getenv("RECALL_ARGV_CHILD") != "1" {
+		return
+	}
+	argv, err := json.Marshal(os.Args[1:])
+	if err != nil {
+		os.Exit(90)
+	}
+	fmt.Fprint(os.Stdout, string(argv)+"\x00\n")
+	fmt.Fprint(os.Stderr, os.Getenv("RECALL_ARGV_VALUE")+"\x00\n")
+	if release := os.Getenv("RECALL_ARGV_RELEASE"); release != "" {
+		if err := os.WriteFile(os.Getenv("RECALL_ARGV_READY"), nil, 0o600); err != nil {
+			os.Exit(91)
+		}
+		// No natural exit: only the helper's deadline or the test guard can
+		// end this child. Poll the guard's release signal, never sleep a budget.
+		ticker := time.NewTicker(10 * time.Millisecond)
+		defer ticker.Stop()
+		for range ticker.C {
+			if _, err := os.Stat(release); err == nil {
+				break
+			}
+		}
+	}
+	if os.Getenv("RECALL_ARGV_EXIT") == "7" {
+		os.Exit(7)
+	}
+	os.Exit(0)
 }
 
 // recallErrPrefix is the fixed prefix Execute prints before a rejection's
