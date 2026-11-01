@@ -155,7 +155,7 @@ func unreadableSupervisorStatus() *SupervisorStatus {
 // deadline. A nil Supervisor seam returns nil (no block). A read that
 // times out or panics returns the unreadable verdict; a panic is logged
 // to p.Log like any recovered probe panic.
-func (p Probes) ProbeSupervisor(ctx context.Context) *SupervisorStatus {
+func (p *Probes) ProbeSupervisor(ctx context.Context) *SupervisorStatus {
 	if p.Supervisor == nil {
 		return nil
 	}

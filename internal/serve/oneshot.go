@@ -88,7 +88,7 @@ type OneshotAvailability struct {
 // contract for an absent dependency.
 //
 // logSink receives one-line warnings at construction and, at probe time,
-// one entry per recovered probe panic (Probes.Log); pass io.Discard to
+// initial panic stacks and counted probe summaries (Probes.Log); pass io.Discard to
 // suppress. A nil logSink is treated as io.Discard.
 func OpenOneshotAvailability(stateDir string, logSink io.Writer, opts ...OneshotOption) (*OneshotAvailability, error) {
 	var oc oneshotConfig

@@ -514,11 +514,20 @@ status.
 
 This holds when a dependency probe itself faults. A probe that panics is
 reported down with that dependency's usual reason string (a panicking upgrade
-probe reads as no upgrade in progress), and the panic is written with a stack
-to stderr — `recall serve`'s, or the one-shot command's — as
+probe reads as no upgrade in progress). The first panic per named probe per
+provider is written with a stack to stderr — `recall serve`'s, or the one-shot
+command's — as
 `recall availability: recovered panic in <probe> probe: <value>`, where
 `<probe>` is `database`, `embedder`, `chunker`, `upgrade`,
-`connector health`, or `supervisor`. The `supervisor` probe reads the
+`connector health`, or `supervisor`. Later panics produce
+`recall availability: <probe> probe still panicking: N additional panics since T`
+only when another panic occurs at least one minute after the previous diagnostic.
+Each summary counts panics since the previous diagnostic, including the panic
+triggering it. Successful calls and quiet periods neither renew the stack allowance
+nor discard pending counts; there is no timer or shutdown flush. A new provider,
+including a new one-shot invocation, starts a fresh allowance.
+
+The `supervisor` probe reads the
 [supervisor block](../reference/surfaces.md#supervisor-block); when it panics
 or does not finish within the probe timeout, the block reads
 `"heartbeat": "unreadable"` and the paths are unaffected. A down
@@ -565,13 +574,19 @@ The fields are in
   ([Caller-scoped status](../reference/surfaces.md#caller-scoped-status)).
 - **Rate limited is healthy too.** An instance shows `rate_limited` (and
   `"rate_limited": true`, kept under any state that outranks it) as soon as
-  its source asks it to slow down, until a cycle meets no limit. It waits
-  out the source's retry instruction and skips nothing. The query path is
+  its source asks it to slow down, until a cycle meets no limit or panic
+  recovery clears the flag. It waits out the source's retry instruction and
+  skips nothing. The query path is
   unaffected, and the ingest path stays `operational` unless no cycle
   succeeds within 5 minutes.
 - **One unavailable conversation is healthy too.** `conversation_unavailable`
   means a configured conversation could not be read; the instance's other
   conversations are read and its cycles still succeed.
+- **A recovered connector panic records `internal`**, if the health write
+  succeeds, preserving the last successful cycle. It does not itself make
+  the ingest path `not_operational`; the five-minute staleness rule still
+  applies. See [fault containment](setup.md#6-starting-recall-serve) for logging
+  and retry behavior.
 - **`auth` heals itself.** When the source refuses the instance's
   credentials, the instance stops reading its source and retries at most
   once every 5 minutes, reading the secrets file afresh each time, so a

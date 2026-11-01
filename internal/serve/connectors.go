@@ -12,15 +12,16 @@ package serve
 //     deployment's effective membership_max_age, as its
 //     connector.Settings. Disabled instances never run. connector.RunAll
 //     is not used: it recovers no panic.
-//   - Isolation: each goroutine recovers its own panic, logs it
-//     with a stack, waits one cycle_interval (or until the scheduler
-//     stops), then rebuilds the instance's connector and runner and
-//     restarts its loop. A runner that cannot be built, or whose loop
-//     returns an error, is logged and retried the same way. One
-//     instance's failure or panic never reaches another.
-//   - Health: the runner records each instance's durable health;
-//     the scheduler writes none. Its store-write failures are
-//     logged through the runner's log (connector.WithLog).
+//   - Isolation: each goroutine recovers its own panic, logs the first
+//     stack and then rate-limited counts, and rebuilds its connector and
+//     runner after a cancellable, bounded exponential delay. A runner
+//     that cannot be built, or whose loop returns an error, is logged and
+//     retried after cycle_interval. One instance's failure or panic never
+//     reaches another.
+//   - Health: the runner records each instance's durable cycle health.
+//     The scheduler records internal health after a recovered panic,
+//     preserving successful-cycle and poster-refresh timestamps. Failed
+//     writes are logged; panic-write errors share the panic log cadence.
 //   - Gate: messages are emitted through the runtime's canonical
 //     core.IngestSink, so the ingest gate applies. The scheduler
 //     starts only once that gate is bound (Runtime.SetSinkAvailability),
@@ -56,7 +57,13 @@ import (
 	"github.com/gabemahoney/recall/internal/ingest"
 	"github.com/gabemahoney/recall/internal/ingest/jsonl"
 	"github.com/gabemahoney/recall/internal/ingest/slack/slackconn"
+	"github.com/gabemahoney/recall/internal/paniclog"
 )
+
+// ConnectorPanicBackoffCap bounds repeated panic retries. An instance's
+// effective cap is max(CycleInterval, ConnectorPanicBackoffCap), so even a
+// longer configured cycle keeps its first retry at CycleInterval.
+const ConnectorPanicBackoffCap = 5 * time.Minute
 
 // SecretStore reads the secrets file for a connector that needs a
 // secret. It is an interface, so ConnectorInstanceSettings stays
@@ -79,7 +86,8 @@ type ConnectorInstanceSettings struct {
 	Instance config.ConnectorInstanceConfig
 
 	// CycleInterval is cycle_interval: the loop's start-to-start
-	// interval, and the wait before a failed or panicked loop restarts.
+	// interval, the wait after an ordinary failure, and the initial
+	// wait before a panicked loop restarts.
 	CycleInterval time.Duration
 
 	// Settings carries backfill_budget, poster_refresh_period and the
@@ -139,9 +147,9 @@ func WithConnectorSchedulerClock(c core.Clock) ConnectorSchedulerOption {
 }
 
 // WithConnectorSchedulerLog sets the writer that receives the
-// scheduler's lines (recovered panics with their stack, failed starts
-// and restarts) and the runners' health-write failures. Nil discards
-// them.
+// scheduler's lines (initial panic stacks, counted panic summaries,
+// failed starts and restarts) and health-write failures. The writer must
+// support concurrent instances. Nil discards the entries.
 func WithConnectorSchedulerLog(w io.Writer) ConnectorSchedulerOption {
 	return func(s *ConnectorScheduler) {
 		if w != nil {
@@ -279,26 +287,73 @@ func (s *ConnectorScheduler) Stop(ctx context.Context) error {
 	}
 }
 
-// runInstance runs one instance's loop until ctx ends, restarting it
-// one cycle_interval after a failure or a recovered panic.
+// runInstance owns this instance's panic diagnostics and restart delay.
+// Consecutive panic delays are CycleInterval, 2x, 4x, ... up to the
+// effective cap. A non-panicking attempt, or an attempt lasting at least
+// the cap before it panics, resets the next delay to CycleInterval. Sleep
+// and health-write time do not count toward that stable-attempt window.
+// Ordinary failures retain their fixed delay. Neither kind of reset
+// renews the stack allowance, which lasts for the scheduler's lifetime.
 func (s *ConnectorScheduler) runInstance(ctx context.Context, inst ConnectorInstanceSettings) {
 	defer s.wg.Done()
+	var panics paniclog.Limiter
+	cap := max(inst.CycleInterval, ConnectorPanicBackoffCap)
+	panicDelay := inst.CycleInterval
 	for ctx.Err() == nil {
-		s.runOnce(ctx, inst)
+		result := s.runOnce(ctx, inst, &panics)
 		if ctx.Err() != nil {
 			return
 		}
-		s.logf("connector instance %q: loop stopped; restarting in %s", inst.Instance.Name, inst.CycleInterval)
-		s.clock.Sleep(ctx, inst.CycleInterval)
+		if !result.panicked || result.elapsed >= cap {
+			panicDelay = inst.CycleInterval
+		}
+		delay := inst.CycleInterval
+		if result.panicked {
+			delay = panicDelay
+			// Bound before doubling, including durations close to MaxInt64.
+			if panicDelay >= cap-panicDelay {
+				panicDelay = cap
+			} else {
+				panicDelay *= 2
+			}
+		}
+		// A repeated panic has only its counted summary, not a second
+		// unbounded stream of restart lines. Keep the initial restart line.
+		if !result.panicked || result.firstPanic {
+			s.logf("connector instance %q: loop stopped; restarting in %s", inst.Instance.Name, delay)
+		}
+		s.clock.Sleep(ctx, delay)
 	}
 }
 
+type connectorAttempt struct {
+	panicked   bool
+	firstPanic bool
+	elapsed    time.Duration
+}
+
 // runOnce builds the instance's loop and runs it until it returns or
-// panics. A panic is recovered and logged with its stack.
-func (s *ConnectorScheduler) runOnce(ctx context.Context, inst ConnectorInstanceSettings) {
+// panics. Factory and loop panics share one limiter and health path;
+// nothing outside this existing recovery boundary is recovered.
+func (s *ConnectorScheduler) runOnce(ctx context.Context, inst ConnectorInstanceSettings, panics *paniclog.Limiter) (result connectorAttempt) {
+	started := s.clock.Now()
 	defer func() {
+		result.elapsed = s.clock.Now().Sub(started)
 		if v := recover(); v != nil {
-			s.logf("connector instance %q: recovered panic: %v\n%s", inst.Instance.Name, v, debug.Stack())
+			result.panicked = true
+			entry := panics.Record(s.clock.Now())
+			result.firstPanic = entry.First
+			if entry.First {
+				s.logf("connector instance %q: recovered panic: %v\n%s", inst.Instance.Name, v, debug.Stack())
+			} else if entry.Count > 0 {
+				s.logf("connector instance %q: still panicking: %d additional panics since %s", inst.Instance.Name, entry.Count, entry.Since.Format(time.RFC3339Nano))
+			}
+			// Every recovered panic attempts durable health, even if its
+			// diagnostic was suppressed. A store outage must not create a
+			// separate flood of error lines on this recovery path.
+			if err := s.recordPanicHealth(ctx, inst.Instance.Name); err != nil && (entry.First || entry.Count > 0) {
+				s.logf("connector instance %q: panic health write: %v", inst.Instance.Name, err)
+			}
 		}
 	}()
 	loop, err := s.factory(s.sink, inst, s.clock, s.log)
@@ -309,6 +364,24 @@ func (s *ConnectorScheduler) runOnce(ctx context.Context, inst ConnectorInstance
 	if err := loop.Run(ctx, inst.CycleInterval); err != nil {
 		s.logf("connector instance %q: %v", inst.Instance.Name, err)
 	}
+	return
+}
+
+// recordPanicHealth uses core's existing atomic health update. With no
+// success or refresh stamp it preserves those timestamps and list warnings;
+// internal replaces the state and detail, and clears the rate-limited flag.
+// Panic values and stacks never enter durable health. The scheduler context
+// also cancels this write during shutdown.
+func (s *ConnectorScheduler) recordPanicHealth(ctx context.Context, name string) error {
+	cc, err := core.NewConnectorCore(s.sink, core.WithConnectorClock(s.clock))
+	if err != nil {
+		return err
+	}
+	ci, err := cc.Instance(name)
+	if err != nil {
+		return err
+	}
+	return ci.RecordHealth(ctx, core.HealthReport{State: string(ingest.ClassInternal)})
 }
 
 // logf writes one line to the scheduler's log. One Write per entry, so

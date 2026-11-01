@@ -43,7 +43,7 @@ import (
 )
 
 // StatusProvider is the full status-fan-out interface bindings depend
-// on. availability.Probes satisfies it via its Status method. Kept
+// on. *availability.Probes satisfies it via its Status method. Kept
 // alongside AvailabilityChecker so surface code can hold ONE
 // dependency and get both the full Status object (for /status
 // rendering), the projected query refusal decision (for the gate),
@@ -220,7 +220,7 @@ func withholdUpgradeReason(reason string) string {
 }
 
 // AvailabilityChecker is the narrow interface the query-refusal gate
-// depends on. availability.Probes satisfies it via QueryVerdict. The
+// depends on. *availability.Probes satisfies it via QueryVerdict. The
 // interface takes ctx so a probe fan-out under the gate can be
 // cancelled if the caller's context is already done — a cancelled
 // caller gets a cheap refusal, not a stalled probe.

@@ -280,7 +280,7 @@ func IngestRefusalReason(s Status) (reason string, refuse bool) {
 }
 
 // Provider is the narrow interface every binding — CLI, MCP,
-// and the core query-refusal gate — depends on. Probes satisfies it
+// and the core query-refusal gate — depends on. *Probes satisfies it
 // via Status; tests can substitute a canned status without touching
 // the probe layer at all.
 type Provider interface {
@@ -288,7 +288,7 @@ type Provider interface {
 }
 
 // QueryGate is a narrow (reason, refuse) view of the query path,
-// satisfied by Probes.QueryRefusalReason. The core query gate no longer
+// satisfied by (*Probes).QueryRefusalReason. The core query gate no longer
 // depends on it — it consumes core.AvailabilityChecker (QueryVerdict,
 // projected via QueryVerdictOf) so the served-modes rule also sees the
 // embedder-only outage; QueryGate is kept for existing callers and tests.
@@ -299,7 +299,7 @@ type QueryGate interface {
 // IngestGate is the ingest-side sibling of QueryGate. Ingest
 // entry points depend on this narrow shape rather than the full Status
 // so core stays free of the availability struct while inheriting the
-// SAME shared aggregation the query gate reads. Probes satisfies it
+// SAME shared aggregation the query gate reads. *Probes satisfies it
 // through Probes.IngestRefusalReason below.
 type IngestGate interface {
 	IngestRefusalReason(ctx context.Context) (reason string, refuse bool)
@@ -323,7 +323,7 @@ type IngestGate interface {
 // These fan-out goroutines need no recover of their own: every dependency
 // call runs in the probes' supervised goroutines, which recover a panic
 // into a failed probe result (recoverProbe).
-func (p Probes) Status(ctx context.Context) Status {
+func (p *Probes) Status(ctx context.Context) Status {
 	return p.status(ctx, true)
 }
 
@@ -336,7 +336,7 @@ func (p Probes) Status(ctx context.Context) Status {
 // rules only ever mark the ingest path not operational, which the
 // ingest refusal gate does not act on (IngestRefusalReason refuses only
 // during an upgrade).
-func (p Probes) status(ctx context.Context, full bool) Status {
+func (p *Probes) status(ctx context.Context, full bool) Status {
 	var (
 		wg                      sync.WaitGroup
 		dbRes, embRes, chunkRes ProbeResult
@@ -370,7 +370,7 @@ func (p Probes) status(ctx context.Context, full bool) Status {
 // projects to the (reason, refuse) pair. The core query gate reads
 // QueryVerdict instead; this projection is kept for existing callers
 // and tests.
-func (p Probes) QueryRefusalReason(ctx context.Context) (string, bool) {
+func (p *Probes) QueryRefusalReason(ctx context.Context) (string, bool) {
 	return QueryRefusalReason(p.status(ctx, false))
 }
 
@@ -379,15 +379,15 @@ func (p Probes) QueryRefusalReason(ctx context.Context) (string, bool) {
 // QueryRefusalReason, projected to the QueryVerdict the served-modes
 // rule reads, so the refusal decision, its reason and the embedder-only
 // fact all come from one Status snapshot per call.
-func (p Probes) QueryVerdict(ctx context.Context) QueryVerdict {
+func (p *Probes) QueryVerdict(ctx context.Context) QueryVerdict {
 	return QueryVerdictOf(p.status(ctx, false))
 }
 
 // IngestRefusalReason is Probes' IngestGate implementation. Runs the
 // same fan-out as QueryRefusalReason and projects to the ingest path
 // (SAME shared aggregation, different projection). Bindings
-// pass Probes to BOTH the query and ingest gates so the two decisions
+// pass *Probes to BOTH the query and ingest gates so the two decisions
 // come from a single Status snapshot per call.
-func (p Probes) IngestRefusalReason(ctx context.Context) (string, bool) {
+func (p *Probes) IngestRefusalReason(ctx context.Context) (string, bool) {
 	return IngestRefusalReason(p.status(ctx, false))
 }

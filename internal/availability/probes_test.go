@@ -39,6 +39,8 @@ package availability_test
 //                        read as in progress, and the five concurrent
 //                        entries (connector health included) arrive as
 //                        five whole Writes.
+//   - Repeated panics — one stack per probe, concurrent burst suppression,
+//                        and recurring single-line summaries on the probe clock.
 //
 // Deadline-based hang verification: every timeout case configures a
 // small per-probe deadline and runs the probe under a bounded
@@ -55,6 +57,7 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"sync"
@@ -399,11 +402,11 @@ func TestProbeIngestSource(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
 		name  string
-		probe availability.Probes
+		probe *availability.Probes
 		want  availability.ProbeResult
 	}{
-		{"configured_up", availability.Probes{IngestSourceConfigured: true}, availability.ProbeResult{Up: true}},
-		{"zero_value_down", availability.Probes{}, availability.ProbeResult{Reason: availability.ReasonNoIngestSource}},
+		{"configured_up", &availability.Probes{IngestSourceConfigured: true}, availability.ProbeResult{Up: true}},
+		{"zero_value_down", &availability.Probes{}, availability.ProbeResult{Reason: availability.ReasonNoIngestSource}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -937,6 +940,110 @@ func assertProbePanicEntry(t *testing.T, entry, probe string) {
 	}
 }
 
+// Repeated calls share a per-probe log budget, including concurrent calls.
+// Moving the existing probe clock permits a summary, never another stack.
+func TestProbes_RepeatedPanicsLogOneStackThenSummaries(t *testing.T) {
+	// Each provider owns an independent budget, even for the same probe names.
+	for owner := range 2 {
+		t.Run(fmt.Sprint(owner), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), testkit.ProbeBackstopTimeout)
+			defer cancel()
+			clk := testkit.NewTestClock(time.Time{})
+			log := &probeLog{}
+			var healthy atomic.Bool
+			hc := hcFunc(func(ctx context.Context) error {
+				if healthy.Load() {
+					return nil
+				}
+				return panicHC.Health(ctx)
+			})
+			p := &availability.Probes{
+				Embedder: hc, Chunker: hc, Log: log,
+				Now: clk.Now, Timeout: testkit.ProbeBackstopTimeout,
+			}
+			probes := []struct {
+				name, reason string
+				run          func(context.Context) availability.ProbeResult
+			}{
+				{"embedder", availability.ReasonEmbedderDown, p.ProbeEmbedder},
+				{"chunker", availability.ReasonChunkerDown, p.ProbeChunker},
+			}
+			call := func(i int) {
+				want := availability.ProbeResult{Reason: probes[i].reason}
+				if healthy.Load() {
+					want = availability.ProbeResult{Up: true}
+				}
+				if got := probes[i].run(ctx); got != want {
+					t.Errorf("%s: result = %+v, want %+v", probes[i].name, got, want)
+				}
+			}
+			burst := func() {
+				var wg sync.WaitGroup
+				for range 8 {
+					for i := range probes {
+						wg.Go(func() { call(i) })
+					}
+				}
+				wg.Wait()
+			}
+			burst() // Race first use: exactly one stack and seven pending panics each.
+			entries := log.entries()
+			if len(entries) != len(probes) {
+				t.Fatalf("first burst: log writes = %d, want %d", len(entries), len(probes))
+			}
+			slices.Sort(entries) // chunker before embedder, regardless of goroutine order.
+			assertProbePanicEntry(t, entries[0], "chunker")
+			assertProbePanicEntry(t, entries[1], "embedder")
+			burst()
+			if got := len(log.entries()); got != 2 {
+				t.Fatalf("same-time burst: log writes = %d, want 2", got)
+			}
+			checkSummary := func(count int, since time.Time) {
+				t.Helper()
+				before := len(log.entries())
+				for i := range probes {
+					call(i)
+				}
+				var want []string
+				for _, probe := range probes {
+					want = append(want, fmt.Sprintf("recall availability: %s probe still panicking: %d additional panics since %s\n", probe.name, count, since.Format(time.RFC3339Nano)))
+				}
+				if got := log.entries()[before:]; !slices.Equal(got, want) {
+					t.Errorf("summary entries = %q, want %q", got, want)
+				}
+			}
+			for round, count := range []int{17, 10} {
+				since := clk.Now()
+				before := len(log.entries())
+				clk.Advance(time.Minute - time.Nanosecond)
+				for i := range probes {
+					call(i)
+				}
+				if got := len(log.entries()); got != before {
+					t.Fatalf("round %d: summary before one minute: %q", round, log.entries()[before:])
+				}
+				clk.Advance(time.Nanosecond)
+				checkSummary(count, since) // Count includes the triggering panic.
+				before = len(log.entries())
+				burst()
+				if got := len(log.entries()); got != before {
+					t.Fatalf("round %d: same-time burst produced extra entries", round)
+				}
+			}
+			since := clk.Now()
+			before := len(log.entries())
+			healthy.Store(true)
+			clk.Advance(time.Hour)
+			burst()
+			if got := len(log.entries()); got != before {
+				t.Fatal("quiet/success period emitted diagnostics")
+			}
+			healthy.Store(false)
+			checkSummary(9, since) // Success preserves pending counts and never renews a stack.
+		})
+	}
+}
+
 // TestProbes_PanicReportsDownWithUsualReason pins recovery in the three
 // bool probes. A panicking dependency reports the probe down with the same
 // reason a failed check gives (not a timeout-suffixed one, so the result
@@ -947,37 +1054,37 @@ func TestProbes_PanicReportsDownWithUsualReason(t *testing.T) {
 	cases := []struct {
 		name       string
 		probe      string
-		probes     func(t *testing.T) availability.Probes
-		run        func(availability.Probes, context.Context) availability.ProbeResult
+		probes     func(t *testing.T) *availability.Probes
+		run        func(*availability.Probes, context.Context) availability.ProbeResult
 		wantReason string
 		nilLog     bool
 	}{
 		{
 			name:       "database",
 			probe:      "database",
-			probes:     func(t *testing.T) availability.Probes { return availability.Probes{DB: openPanicDB(t)} },
-			run:        availability.Probes.ProbeDB,
+			probes:     func(t *testing.T) *availability.Probes { return &availability.Probes{DB: openPanicDB(t)} },
+			run:        (*availability.Probes).ProbeDB,
 			wantReason: availability.ReasonDatabaseUnavailable,
 		},
 		{
 			name:       "embedder",
 			probe:      "embedder",
-			probes:     func(*testing.T) availability.Probes { return availability.Probes{Embedder: panicHC} },
-			run:        availability.Probes.ProbeEmbedder,
+			probes:     func(*testing.T) *availability.Probes { return &availability.Probes{Embedder: panicHC} },
+			run:        (*availability.Probes).ProbeEmbedder,
 			wantReason: availability.ReasonEmbedderDown,
 		},
 		{
 			name:       "chunker",
 			probe:      "chunker",
-			probes:     func(*testing.T) availability.Probes { return availability.Probes{Chunker: panicHC} },
-			run:        availability.Probes.ProbeChunker,
+			probes:     func(*testing.T) *availability.Probes { return &availability.Probes{Chunker: panicHC} },
+			run:        (*availability.Probes).ProbeChunker,
 			wantReason: availability.ReasonChunkerDown,
 		},
 		{
 			name:       "embedder with nil Log",
 			probe:      "embedder",
-			probes:     func(*testing.T) availability.Probes { return availability.Probes{Embedder: panicHC} },
-			run:        availability.Probes.ProbeEmbedder,
+			probes:     func(*testing.T) *availability.Probes { return &availability.Probes{Embedder: panicHC} },
+			run:        (*availability.Probes).ProbeEmbedder,
 			wantReason: availability.ReasonEmbedderDown,
 			nilLog:     true,
 		},

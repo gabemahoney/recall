@@ -327,8 +327,13 @@ actionable.
   `ProbeSupervisor` in `internal/availability/supervisor_reader.go`), which
   also run in the one-shot CLI commands. A recovered panic is contained to
   its own request (a tool handler returns an `isError` result, never a Go
-  error; a recorder panic is dropped; a probe reports its dependency down), is
-  logged once with its stack, and never exposes panic detail to the caller.
+  error; a recorder panic is dropped; a probe reports its dependency down),
+  and never exposes panic detail to the caller. Handlers and the recorder log
+  each panic with its stack. Availability probes log one initial stack per
+  named probe per provider, then event-driven counted summaries at most once
+  a minute ([logging policy](../operator/upgrade-and-availability.md#status-is-always-responsive)).
+  Share `*availability.Probes` across gates and status; never copy it after
+  first use or change its fields during use.
   New MCP tools inherit recovery from the registration loop. A handler's
   `recover` does not reach goroutines it spawns, so any goroutine on the
   request path that runs code that can panic must recover for itself. The
@@ -345,10 +350,10 @@ actionable.
   and the call fails with the tier-2 database-unavailable error and abandons
   its stage. A failed renewal does the same.
 - The one exception off the request path is serve's per-instance connector
-  cycle loop (`internal/serve/connectors.go`). A recovered panic is logged
-  once with its stack; the instance's connector and runner are rebuilt after
-  one `cycle_interval`; the scheduler writes no health; other instances are
-  unaffected. See
+  factory and cycle loop (`internal/serve/connectors.go`). Recovered panics
+  share the probe logging policy, per instance for the scheduler's lifetime.
+  Each attempts durable `internal` health and retries with bounded exponential
+  backoff; ordinary errors retain fixed retries. Other instances are unaffected. See
   [Connectors in serve](ingester.md#1j-connectors-in-serve).
 - Everything else crashes by design: startup and model-config checks, runtime
   open, other ingest and background workers, the upgrade engine and orphan

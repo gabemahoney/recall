@@ -11,6 +11,8 @@ package serve_test
 //   - isolation: a panicking, failing or unbuildable instance is
 //     logged (a panic with its stack), rebuilt one cycle_interval
 //     later, and never disturbs another instance's loop;
+//   - repeated panics: record internal health, preserve the last success,
+//     increase restart delays and suppress duplicate stacks;
 //   - stop: the loops end when the start context ends or Stop is
 //     called, a restart wait included, and Stop is bounded by its own
 //     context even when a loop ignores cancellation;
@@ -45,9 +47,9 @@ import (
 	"github.com/gabemahoney/recall/testkit"
 )
 
-// waitBudget bounds every wait on a scheduler goroutine. Tests finish
-// far sooner; it only turns a hang into a failure.
-const waitBudget = 5 * time.Second
+// waitBudget is a generous wall-clock backstop for scheduler goroutines;
+// fake-clock advances and observed signals determine test progress.
+const waitBudget = time.Minute
 
 // testCycle is the non-default cycle_interval the tests configure.
 const testCycle = 3 * time.Second
@@ -258,7 +260,7 @@ func waitFor(t *testing.T, what string, cond func() bool) {
 }
 
 // openRuntime is a Runtime over a fresh store in a temp directory with
-// dep as its resolved deployment, and a 5s per-worker stop budget.
+// dep as its resolved deployment, and waitBudget as its per-worker stop budget.
 // Cleanup closes it.
 func openRuntime(t *testing.T, dep core.Deployment) *serve.Runtime {
 	t.Helper()
@@ -505,6 +507,183 @@ const injectedLoopPanic = "injected connector loop panic"
 // the logged stack can be checked for the panic site.
 func raiseLoopPanic() { panic(injectedLoopPanic) }
 
+// A repeatedly panicking instance must lose its stale healthy state,
+// retry less often and retain just its first stack. Both recovery entry
+// points use the real scheduler and store with the existing fake clock.
+func TestConnectorScheduler_RepeatedPanicsRecordHealthBackOffAndLimitStacks(t *testing.T) {
+	for _, site := range []string{"loop", "factory"} {
+		t.Run(site, func(t *testing.T) {
+			h := testkit.OpenEmptyStore(t)
+			clk := testkit.NewTestClock(time.Time{})
+			started := clk.Now()
+			log := &lockedBuffer{}
+			work, home := testkit.ConnectorsInstanceWork, testkit.ConnectorsInstanceHome
+			lastOK := clk.Now().Add(-time.Minute)
+			for _, name := range []string{work, home} {
+				writeHealth(t, h.Store, name, store.HealthUpdate{State: "ok", LastSuccessfulCycleAt: lastOK})
+			}
+			restarted, other := newParkedLoop(), newParkedLoop()
+			var firstPanicLog string
+			f := &recordingFactory{behave: func(name string, n int) (serve.ConnectorLoop, error) {
+				if name == home {
+					return other, nil
+				}
+				if n == 2 {
+					// Restore health before the suppressed panic at 20s.
+					if err := h.Store.UpdateConnectorHealth(context.Background(), work, store.HealthUpdate{State: "ok"}); err != nil {
+						t.Errorf("restore health before second panic: %v", err)
+						return restarted, nil
+					}
+					firstPanicLog = log.String()
+				}
+				if n == 3 {
+					// Observe the second recovery before the third panic at 60s
+					// can update health or emit the first summary.
+					got, err := h.Store.GetConnectorHealth(context.Background(), work)
+					if err != nil {
+						t.Errorf("health after suppressed panic: %v", err)
+					} else if got.State != string(ingest.ClassInternal) || !got.LastSuccessfulCycleAt.Equal(lastOK) {
+						t.Errorf("health after suppressed panic: state = %q, last success = %v; want %q, %v", got.State, got.LastSuccessfulCycleAt, ingest.ClassInternal, lastOK)
+					}
+					if got := log.String(); got != firstPanicLog {
+						t.Errorf("suppressed second panic changed diagnostics: before = %q, after = %q", firstPanicLog, got)
+					}
+				}
+				if n > 10 {
+					return restarted, nil
+				}
+				if site == "factory" {
+					raiseLoopPanic()
+				}
+				return loopFunc(func(context.Context, time.Duration) error { raiseLoopPanic(); return nil }), nil
+			}}
+			cfg := threeInstances(t)
+			cfg.CycleInterval = 20 * time.Second
+			sched := newScheduler(t, h.Sink, cfg,
+				serve.WithConnectorRunnerFactory(f.factory),
+				serve.WithConnectorSchedulerClock(clk),
+				serve.WithConnectorSchedulerLog(log))
+			if err := sched.Start(context.Background()); err != nil {
+				t.Fatalf("Start: %v", err)
+			}
+			t.Cleanup(func() { stopScheduler(t, sched) })
+			for name, loop := range map[string]*parkedLoop{work: restarted, home: other} {
+				recvInterval(t, loop.running, name)
+			}
+			stopScheduler(t, sched)
+			for _, name := range []string{work, home} {
+				got, err := h.Store.GetConnectorHealth(context.Background(), name)
+				if err != nil {
+					t.Fatalf("GetConnectorHealth(%q): %v", name, err)
+				}
+				want := "ok"
+				if name == work {
+					want = string(ingest.ClassInternal)
+				}
+				if got.State != want || !got.LastSuccessfulCycleAt.Equal(lastOK) {
+					t.Errorf("%s health: state = %q, last success = %v; want %q, %v", name, got.State, got.LastSuccessfulCycleAt, want, lastOK)
+				}
+			}
+			wantWaits := []time.Duration{20, 40, 80, 160, 300, 300, 300, 300, 300, 300}
+			for i := range wantWaits {
+				wantWaits[i] *= time.Second
+			}
+			if got := clk.Sleeps(); !reflect.DeepEqual(got, wantWaits) {
+				t.Errorf("panic restart waits = %v, want %v", got, wantWaits)
+			}
+			out := log.String()
+			if got := strings.Count(out, "serve_test.raiseLoopPanic("); got != 1 {
+				t.Errorf("panic stacks = %d, want 1 for ten consecutive panics", got)
+			}
+			var summaries []string
+			for _, line := range strings.Split(out, "\n") {
+				if strings.Contains(line, "still panicking:") {
+					summaries = append(summaries, line)
+				}
+			}
+			// Panics occur at 0,20,60,140,300,600,900,1200,1500,1800 seconds.
+			// The first summary lands exactly at one minute, including its trigger.
+			var wantSummaries []string
+			for i, sinceSeconds := range []int{0, 60, 140, 300, 600, 900, 1200, 1500} {
+				count := 1
+				if i == 0 {
+					count = 2
+				}
+				wantSummaries = append(wantSummaries, fmt.Sprintf("recall serve: connector instance %q: still panicking: %d additional panics since %s", work, count, started.Add(time.Duration(sinceSeconds)*time.Second).Format(time.RFC3339Nano)))
+			}
+			if !reflect.DeepEqual(summaries, wantSummaries) {
+				t.Errorf("summaries = %q, want %q", summaries, wantSummaries)
+			}
+			if got := strings.Count(out, "loop stopped; restarting"); got != 1 {
+				t.Errorf("restart log lines = %d, want 1", got)
+			}
+			if f.Count(work) != 11 || f.Count(home) != 1 {
+				t.Errorf("factory calls: work = %d, home = %d; want 11 and 1", f.Count(work), f.Count(home))
+			}
+		})
+	}
+}
+
+// A successful attempt or one lasting the cap resets retry delay, while
+// diagnostics retain their lifetime stack budget across either reset.
+func TestConnectorScheduler_PanicBackoffReset(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		cycle, duration time.Duration
+		nonpanic        bool
+		waits           []time.Duration
+	}{
+		{"nonpanic attempt", time.Minute, 0, true, []time.Duration{1, 2, 1, 1, 2}},
+		{"panic at cap", time.Minute, 5 * time.Minute, false, []time.Duration{1, 2, 1, 2, 4}},
+		{"panic before cap", time.Minute, 5*time.Minute - time.Nanosecond, false, []time.Duration{1, 2, 4, 5, 5}},
+		{"cycle above cap", 6 * time.Minute, 0, false, []time.Duration{6, 6, 6, 6, 6}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := testkit.OpenEmptyStore(t)
+			clk := testkit.NewTestClock(time.Time{})
+			log := &lockedBuffer{}
+			cfg := threeInstances(t)
+			cfg.Instances = cfg.Instances[:1]
+			cfg.CycleInterval = tc.cycle
+			parked := newParkedLoop()
+			f := &recordingFactory{behave: func(_ string, n int) (serve.ConnectorLoop, error) {
+				if n > 5 {
+					return parked, nil
+				}
+				return loopFunc(func(context.Context, time.Duration) error {
+					if n == 3 {
+						clk.Advance(tc.duration)
+						if tc.nonpanic {
+							return nil
+						}
+					}
+					raiseLoopPanic()
+					return nil
+				}), nil
+			}}
+			sched := newScheduler(t, h.Sink, cfg,
+				serve.WithConnectorRunnerFactory(f.factory),
+				serve.WithConnectorSchedulerClock(clk),
+				serve.WithConnectorSchedulerLog(log))
+			if err := sched.Start(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { stopScheduler(t, sched) })
+			recvInterval(t, parked.running, "after reset")
+			stopScheduler(t, sched)
+			for i := range tc.waits {
+				tc.waits[i] *= time.Minute
+			}
+			if got := clk.Sleeps(); !reflect.DeepEqual(got, tc.waits) {
+				t.Errorf("restart waits = %v, want %v", got, tc.waits)
+			}
+			if got := strings.Count(log.String(), "serve_test.raiseLoopPanic("); got != 1 {
+				t.Errorf("panic stacks across reset = %d, want 1", got)
+			}
+		})
+	}
+}
+
 func TestConnectorScheduler_FailedInstanceRestartsAndOthersKeepCycling(t *testing.T) {
 	work, home := testkit.ConnectorsInstanceWork, testkit.ConnectorsInstanceHome
 	prefix := fmt.Sprintf("recall serve: connector instance %q: ", work)
@@ -681,33 +860,35 @@ func TestConnectorScheduler_LoopsEndWithTheStartContext(t *testing.T) {
 	stopScheduler(t, sched)
 }
 
-// TestConnectorScheduler_StopEndsARestartWait: an instance waiting a
-// (long) cycle_interval on the wall clock to restart stops at once.
+// Cancellation interrupts ordinary failure and panic retry waits alike.
 func TestConnectorScheduler_StopEndsARestartWait(t *testing.T) {
-	h := testkit.OpenEmptyStore(t)
-	cfg := threeInstances(t)
-	cfg.CycleInterval = time.Hour
-	cfg.Instances = cfg.Instances[:1]
-	log := &lockedBuffer{}
-	f := &recordingFactory{behave: func(string, int) (serve.ConnectorLoop, error) {
-		return nil, errors.New("planted build failure")
-	}}
-	// No clock option: the restart waits on the wall clock.
-	sched := newScheduler(t, h.Sink, cfg,
-		serve.WithConnectorRunnerFactory(f.factory),
-		serve.WithConnectorSchedulerLog(log))
-	if err := sched.Start(context.Background()); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-	waitFor(t, "restart wait", func() bool { return strings.Contains(log.String(), "restarting in 1h0m0s") })
-
-	began := time.Now()
-	stopScheduler(t, sched)
-	if took := time.Since(began); took > time.Second {
-		t.Errorf("Stop took %s during a 1h restart wait, want it to end the wait", took)
-	}
-	if n := f.Count(testkit.ConnectorsInstanceWork); n != 1 {
-		t.Errorf("instance built %d times, want 1 (no restart after Stop)", n)
+	for _, panics := range []bool{false, true} {
+		t.Run(fmt.Sprintf("panic=%v", panics), func(t *testing.T) {
+			h := testkit.OpenEmptyStore(t)
+			cfg := threeInstances(t)
+			cfg.CycleInterval = time.Hour
+			cfg.Instances = cfg.Instances[:1]
+			log := &lockedBuffer{}
+			f := &recordingFactory{behave: func(string, int) (serve.ConnectorLoop, error) {
+				if panics {
+					raiseLoopPanic()
+				}
+				return nil, errors.New("planted build failure")
+			}}
+			// The real cancellable clock starts an hour-long retry timer.
+			sched := newScheduler(t, h.Sink, cfg,
+				serve.WithConnectorRunnerFactory(f.factory),
+				serve.WithConnectorSchedulerLog(log))
+			if err := sched.Start(context.Background()); err != nil {
+				t.Fatalf("Start: %v", err)
+			}
+			t.Cleanup(func() { stopScheduler(t, sched) })
+			waitFor(t, "restart wait", func() bool { return strings.Contains(log.String(), "restarting in 1h0m0s") })
+			stopScheduler(t, sched)
+			if n := f.Count(testkit.ConnectorsInstanceWork); n != 1 {
+				t.Errorf("instance built %d times, want 1 (no restart after Stop)", n)
+			}
+		})
 	}
 }
 

@@ -2892,12 +2892,13 @@ in [Connector deployment status](../reference/surfaces.md#connector-deployment-s
 - **`rate_limited`:** Slack answered HTTP 429. The connector waits out
   Slack's `Retry-After` for that method and retries the call, so nothing is
   skipped and no action is needed. Status shows `rate_limited` (and
-  `"rate_limited": true`) until a cycle meets no limit. The connector
-  already holds each method to its floor, so repeated 429s on a method
-  whose counts are within the budget above mean Slack's real limit is
-  lower than the documented tier, or something else shares the app's
-  limit. Compare the method's counts with the budget; if they are within
-  it, re-check the tiers ([Rate limits](#rate-limits)).
+  `"rate_limited": true`) until a cycle meets no limit or a successful
+  [panic health write](../architecture/ingester.md#isolation-and-restart)
+  clears it. The connector already holds each method to its floor, so
+  repeated 429s on a method whose counts are within the budget above mean
+  Slack's real limit is lower than the documented tier, or something else
+  shares the app's limit. Compare the method's counts with the budget; if
+  they are within it, re-check the tiers ([Rate limits](#rate-limits)).
 - **`auth`:** Slack refused the token, or the secrets file has no valid
   token under the instance's `token_key` (the detail names the key, never
   the value). The instance stops polling and the ingest path reads
@@ -4855,10 +4856,12 @@ recall mcp: recovered panic in rejection recorder (class <class>, tool "<tool>")
 
 A panicking availability probe is contained the same way (see
 [Status is always responsive](upgrade-and-availability.md#status-is-always-responsive)).
-A panic in one connector instance's cycle loop is contained to that instance:
-it is logged with its stack (the entry contains `recovered panic`), and the
-instance starts again after one `cycle_interval` while every other instance
-keeps running. A panic anywhere else — startup and `model_config.yaml` checks,
+A panic while building or running one connector instance is contained to it:
+serve attempts to record `internal` health and retries with bounded exponential
+backoff while other instances keep running. It logs one initial stack per
+instance for the scheduler's lifetime, then counted summaries at most once
+a minute; the [retry and health rules](../architecture/ingester.md#isolation-and-restart)
+describe the cap and resets. A panic anywhere else — startup and `model_config.yaml` checks,
 the ingest and background workers, the upgrade engine — deliberately crashes
 the process with Go's panic trace on stderr and a non-zero exit.
 

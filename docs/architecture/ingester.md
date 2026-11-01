@@ -1026,9 +1026,10 @@ Connectors reach thread state only through the contract
   `connector_rate_limits` row is written only with the instance's
   health, in the same transaction: inserted at the first rate limit a
   cycle meets, kept while cycles keep meeting one, deleted at the end of
-  a cycle that meets none. An existing row is never replaced, so it
-  keeps the start of the current limit. Every object is created
-  `IF NOT EXISTS`, so re-running the migration leaves the same schema
+  a cycle that meets none or by a successful
+  [panic health write](#isolation-and-restart). An existing row is never
+  replaced, so it keeps the start of the current limit. Every object is
+  created `IF NOT EXISTS`, so re-running the migration leaves the same schema
   and rows.
 
 ### The list warning (014)
@@ -1083,8 +1084,8 @@ Connectors reach thread state only through the contract
   is pruned after; deleting an item never removes one.
 - A request-count row lives while its minute is inside the 60-minute
   window and is pruned by the instance's next flush after that; a
-  rate-limit row lives from the first rate limit to the end of the
-  first cycle that meets none.
+  rate-limit row lives from the first rate limit until a cycle meets none
+  or a successful [panic health write](#isolation-and-restart) clears it.
 
 ---
 
@@ -1494,10 +1495,11 @@ and never allowed to skip data.
   through the same mid-cycle write, and also stays that conversation's
   error class: a source limits the instance, and request counts are
   never per conversation.
-- **Kept and cleared by cycles.** A cycle that met a rate limit records
+- **Kept and cleared.** A cycle that met a rate limit records
   the flag with its health, and `rate_limited` as its state when
   nothing outranks it ([Errors and isolation](#errors-and-isolation)).
-  The first cycle that meets none clears the flag.
+  The first cycle that meets none clears the flag, as does a successful
+  [panic health write](#isolation-and-restart) without completing a cycle.
 - **No cursor moves past data not fetched.** A page that fails is not
   recorded, so its cursor and thread marks stay where they were and the
   page is fetched again ([Cursors and catch-up](#cursors-and-catch-up)).
@@ -2235,22 +2237,33 @@ Each instance runs in its own goroutine, so one instance's failure or
 panic never reaches another. The runner's `RunAll` is not used,
 because it recovers no panic.
 
-- **A panic** in an instance's loop is recovered and logged with its
-  stack (the line contains `recovered panic`).
-- **A connector or runner that cannot be built**, and **a loop that
-  returns an error**, are logged.
-- **Restart.** In every case the instance waits one `cycle_interval`,
-  then builds a fresh connector and runner and starts its loop again,
-  so no state from the failed loop is reused. The wait ends early only
-  when serve stops.
-- **The scheduler writes no health.** The runner records it (§1d). A
-  failed health write is logged as
+- **A panic** while building or running an instance is recovered. The first
+  logs a stack (`recovered panic`); later panics produce counted summaries
+  at most once a minute, per instance for the scheduler's lifetime, using
+  the [probe logging policy](../operator/upgrade-and-availability.md#status-is-always-responsive).
+  Rebuilding the connector or resetting its retry delay never renews the
+  stack allowance. Repeated panics emit no separate restart lines.
+- **Panic retries** wait `cycle_interval`, then double on consecutive panics
+  up to `max(cycle_interval, 5m)`. An attempt that returns without panicking
+  (even with an error), or runs for at least that cap before panicking,
+  resets the delay to `cycle_interval`. Retry sleeps and health writes do
+  not count toward that duration.
+- **Ordinary build and loop errors** are logged and retried after one
+  `cycle_interval`. Every retry builds a fresh connector and
+  runner; no failed loop state is reused. Shutdown cancels retry waits.
+- **Every recovered panic attempts durable `internal` health** through core,
+  even when its log is suppressed. The write preserves successful-cycle and
+  poster-refresh timestamps and list warnings, and clears error detail and
+  the rate-limited flag. Panic values and stacks stay out of health.
+  Shutdown cancels the write; write errors are logged only with an allowed
+  panic diagnostic, as `recall serve: connector instance "<name>": panic health write: <error>`.
+  The runner still records cycle health (§1d); its failed writes are logged as
   `recall connector: instance "<name>": <error>`.
 
 ### Health is durable state
 
-Each instance's health is the `connector_health` row its cycle writes
-(§1c, §1d). Status reads those rows on every call; nothing is held in
+Each instance's health is the `connector_health` row its cycle or panic
+recovery writes (§1c, §1d). Status reads those rows on every call; nothing is held in
 serve's memory. So serve's `recall_status` and one-shot
 `recall status` report the same health for the same state directory,
 and one-shot status reports it while serve is down.
@@ -2265,8 +2278,8 @@ For each enabled instance, sorted by name, status shows:
   detail's text is not shown;
 - **last successful cycle**, in UTC;
 - **rate limited**: whether the instance is being rate limited, from
-  the first rate limit until a cycle meets none, whatever the state
-  shows ([Rate limits](#rate-limits));
+  the first rate limit until a cycle meets none or panic recovery clears it,
+  whatever the state shows ([Rate limits](#rate-limits));
 - **thread horizon and re-read window** (D), for an instance whose kind
   tracks thread replies within a horizon. They come from the instance's
   configuration (`config.ConnectorInstanceConfig.ThreadWindows`, the
@@ -3483,7 +3496,7 @@ Connector instances meet the window as follows:
 | D33  | Serve evaluates its deployment once, at start, loading `connectors.yaml` and `visibility.yaml` then; edits, deletions and latches set by other processes take effect at the next start. One-shot CLI commands evaluate on every invocation ([read-path-visibility.md §2a](read-path-visibility.md#2a-deployment-modes-the-latch-and-the-refusal-order)). | Matches the read-at-start config model (D27); a running serve never changes its access rules under itself, so deleting `visibility.yaml` can never widen access while it runs. |
 | D34  | Message reads and annotate pass one gate first (annotate right after its admin-only check, [read-path-visibility.md §8](read-path-visibility.md#8-annotate)): the config error, then the admin secret (constant-time compare), then `visibility config missing`, then `caller identity missing`, then `caller not recognized`; in disabled mode only the config error applies. A wrong secret refuses exactly like an unknown ID. Refusals are fixed text with no items, counts or `request_id`, are not invocation-log rejections, and run before the availability gate, any embedder call and cursor decode; only a step 3, 4 or 5 refusal of a fresh query writes a `query_log` row, and only while the query log is on ([read-path-visibility.md §2a](read-path-visibility.md#2a-deployment-modes-the-latch-and-the-refusal-order)). | A refusal leaks nothing and looks the same on MCP and the CLI; a refused caller learns nothing from availability, a cursor or the refusal itself about whether admin exists. |
 | D35  | Serve runs one loop per enabled instance from the config loaded at start, each in its own goroutine, started only after the ingest gate is bound and stopped, after the Topic embed, vector-pass and clean-up workers, ahead of the runtime's other workers on shutdown; disabled instances never run (§1j). | Every message is gated from the first cycle; instances start and stop in a fixed, safe order. |
-| D36  | A recovered panic, a connector or runner that cannot be built, or a loop error is logged, and the instance restarts after one `cycle_interval` with a freshly built connector and runner; `RunAll` is not used (§1j). | One instance's failure never reaches another, a failed loop's state is never reused, and a persistent fault retries at the cycle's pace instead of spinning. |
+| D36  | Recovered factory and loop panics use bounded diagnostics, attempt durable `internal` health and retry with bounded exponential backoff (§1j). Ordinary errors retain fixed `cycle_interval` retries; every retry rebuilds the connector and runner, and `RunAll` is not used. | One instance's failure never reaches another; failed loop state is discarded and persistent panics have bounded logs and retries. |
 | D37  | Status reads connector health from the durable `connector_health` rows on every call and shows only enabled instances, with no conversation identities; an instance with no row shows its name only, with its configured thread windows and any request counts (§1j). | CLI and MCP status agree for the same state because both read the same durable rows (health from 008, the rate-limited mark and request counts from `connector_rate_limits` and `connector_request_counts` in 013), and every caller may see the block apart from its admin-only request counts (D66). |
 | D38  | The ingest path is not operational when an enabled instance is in `auth` error or has had no successful cycle strictly within the last 5 minutes, none recorded included, with no startup grace; backfill alone never counts; existing reasons keep precedence, then the first instance by name, auth before staleness; a failed health read reports `connector health unavailable` (§1j). | This rule keeps the verdict a pure function of durable state; a fixed reason order makes the same state always give the same reason. |
 | D40  | The query and ingest refusal gates never read connector health (§1j). | A stale or failing instance is reported, never turned into a refusal of queries, annotates or other instances' messages. |
@@ -3509,7 +3522,7 @@ Connector instances meet the window as follows:
 | D60  | Four optional, source-neutral runner hooks (`Reauthenticator`, `RateLimitObserver`, `ConditionReporter`, `RequestCounter`) carry re-authentication, rate limits, non-failing conditions and request counts; `EndCycle` stays instance-wide (§1.1). | Generic code learns about a source's credentials, limits and accounting without naming the source, and a connector without a hook behaves as before. |
 | D61  | After any `auth` failure the runner stops the cycle, calls no cycle method while it waits, and retries at most once every 5 minutes on the core clock (through `Reauthenticate`, else a full cycle), resuming at once from the stored cursors on success; a failed retry of any class keeps the pace and shows its class (§1d). | A revoked or expired token heals itself without a restart, never hammers the source, keeps stored data queryable and loses or duplicates nothing. |
 | D62  | Health state precedence is instance-wide failure, then `backfilling`, then cycle condition, then `rate_limited`, then `ok`; under `backfilling` an outranked condition's detail is still stored as the health detail, and the rate-limited flag is stored beside the state and always shown (§1d). | While any of an instance's conversations is backfilling, the instance reports `backfilling`. The condition is kept and becomes the state once no conversation is backfilling, a transient limit never hides a persistent condition, and the limit stays visible under any state. |
-| D63  | The first rate limit of a cycle is written to health at once, retried by the cycle's later reports until one write succeeds, at most once per cycle; the first cycle with no limit clears it (§1d). | Status shows a limit while a long retry wait is in progress, not only after it, with at most one extra health write per cycle. |
+| D63  | The first rate limit of a cycle is written to health at once, retried by the cycle's later reports until one write succeeds, at most once per cycle; a cycle with no limit or a successful panic health write clears it (§1d, §1j). | Status shows a limit while a long retry wait is in progress, not only after it, with at most one extra health write per cycle. |
 | D64  | An unavailable allowlisted conversation is a cycle condition, not a failure: health shows `conversation_unavailable` and the cycle still succeeds (§1d, §1k). | A failure in one conversation never stops the others or makes the ingest path not operational. |
 | D65  | Requests are accounted per instance, per method and per UTC minute, never per conversation, in durable rows written at the end of every cycle and at shutdown; the 60-minute sum and busiest minute are computed at read; only a failed store write holds counts back (§1c, §1d). | Both status surfaces agree and survive a restart, figures age without writes, invalid counts never block valid ones, and no conversation's activity is exposed. |
 | D66  | Request counts are admin-only in status, removed in core's one admin-only selection; the rate-limited flag, thread horizon and re-read window reach every caller (§1j). | The counts serve the operator's budget measurement; the rest names no conversation and tells every caller how fresh and how complete ingest is. |

@@ -75,7 +75,7 @@ type crossProcGateFixture struct {
 	// independent open of the same file. Its Probes bundle is what the
 	// core gates read.
 	readerStore *store.Store
-	readerProbe availability.Probes
+	readerProbe *availability.Probes
 }
 
 // setupCrossProcGate builds the two-handle fixture on a fresh temp
@@ -102,7 +102,7 @@ func setupCrossProcGate(t *testing.T) *crossProcGateFixture {
 		writerStore: writerStore,
 		writer:      availability.NewUpgradeStateWriter(writerStore.DB()),
 		readerStore: readerStore,
-		readerProbe: availability.Probes{
+		readerProbe: &availability.Probes{
 			DB:      readerStore.DB(),
 			Upgrade: availability.NewUpgradeStateReader(readerStore.DB()),
 			// Embedder / Chunker are intentionally nil and no ingest
@@ -173,7 +173,7 @@ func dummyIngestEvent() ingest.Event {
 // runs entirely off the store, but the refusal short-circuits the
 // dispatcher — passing s=nil is legal because the gate never reaches
 // the store on the refuse path.
-func assertQueryRefusedWithUpgradeReason(t *testing.T, ctx context.Context, prov availability.Probes, wantReason string) {
+func assertQueryRefusedWithUpgradeReason(t *testing.T, ctx context.Context, prov *availability.Probes, wantReason string) {
 	t.Helper()
 	req := core.QueryRequest{K: 3, Mode: coretype.RetrievalModeBrowse}
 	envs, err := core.Query(ctx, nil, req, testkit.OpenVisibility, core.WithAvailability(prov))
@@ -193,7 +193,7 @@ func assertQueryRefusedWithUpgradeReason(t *testing.T, ctx context.Context, prov
 }
 
 // assertAnnotateRefusedWithUpgradeReason drives core.Annotate.
-func assertAnnotateRefusedWithUpgradeReason(t *testing.T, ctx context.Context, prov availability.Probes, wantReason string) {
+func assertAnnotateRefusedWithUpgradeReason(t *testing.T, ctx context.Context, prov *availability.Probes, wantReason string) {
 	t.Helper()
 	res, err := core.Annotate(ctx, nil, dummyAnnotateReq(), testkit.OpenVisibility, core.WithIngestAvailability(prov))
 	if res.ItemID != 0 || len(res.NewTags) != 0 || len(res.NewEntries) != 0 {
@@ -217,7 +217,7 @@ func assertAnnotateRefusedWithUpgradeReason(t *testing.T, ctx context.Context, p
 // handle to prove the gate refuses). The reader store is the shared
 // file — a Emit that reached the store would land a new item; the
 // gate must refuse first.
-func assertIngestEmitRefusedWithUpgradeReason(t *testing.T, ctx context.Context, s *store.Store, prov availability.Probes, wantReason string) {
+func assertIngestEmitRefusedWithUpgradeReason(t *testing.T, ctx context.Context, s *store.Store, prov *availability.Probes, wantReason string) {
 	t.Helper()
 	sink := core.NewIngestSink(s, core.WithSinkIngestAvailability(prov))
 	err := sink.Emit(ctx, dummyIngestEvent())
@@ -427,7 +427,7 @@ func TestCrossProcess_DurableGate_ClearAllowsSecondHandleAgain(t *testing.T) {
 // the bare constant or the "<constant>: re-embedded X of Y" form.
 // Under active writer churn the (X, Y) counters advance between the
 // row read and the gate call, so a byte-identical check would race.
-func assertQueryRefusedWithUpgradeText(t *testing.T, ctx context.Context, prov availability.Probes) {
+func assertQueryRefusedWithUpgradeText(t *testing.T, ctx context.Context, prov *availability.Probes) {
 	t.Helper()
 	req := core.QueryRequest{K: 3, Mode: coretype.RetrievalModeBrowse}
 	envs, err := core.Query(ctx, nil, req, testkit.OpenVisibility, core.WithAvailability(prov))
@@ -447,7 +447,7 @@ func assertQueryRefusedWithUpgradeText(t *testing.T, ctx context.Context, prov a
 	}
 }
 
-func assertAnnotateRefusedWithUpgradeText(t *testing.T, ctx context.Context, prov availability.Probes) {
+func assertAnnotateRefusedWithUpgradeText(t *testing.T, ctx context.Context, prov *availability.Probes) {
 	t.Helper()
 	_, err := core.Annotate(ctx, nil, dummyAnnotateReq(), testkit.OpenVisibility, core.WithIngestAvailability(prov))
 	var refusal *core.IngestRefusalError
@@ -463,7 +463,7 @@ func assertAnnotateRefusedWithUpgradeText(t *testing.T, ctx context.Context, pro
 	}
 }
 
-func assertIngestEmitRefusedWithUpgradeText(t *testing.T, ctx context.Context, s *store.Store, prov availability.Probes) {
+func assertIngestEmitRefusedWithUpgradeText(t *testing.T, ctx context.Context, s *store.Store, prov *availability.Probes) {
 	t.Helper()
 	sink := core.NewIngestSink(s, core.WithSinkIngestAvailability(prov))
 	err := sink.Emit(ctx, dummyIngestEvent())

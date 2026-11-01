@@ -7,7 +7,10 @@ import (
 	"fmt"
 	"io"
 	"runtime/debug"
+	"sync"
 	"time"
+
+	"github.com/gabemahoney/recall/internal/paniclog"
 )
 
 // DefaultProbeTimeout is the per-probe deadline. 500ms is long
@@ -142,7 +145,8 @@ type ConnectorProbeResult struct {
 // constructs it explicitly and passes it to the aggregator's Status
 // fan-out. Any field may be nil — an unwired dependency probes down
 // with the appropriate reason, so an early-boot process can still
-// answer Status().
+// answer Status(). Use a *Probes for providers and gates; a Probes must
+// not be copied after first use. Its fields must not change during use.
 type Probes struct {
 	// DB is the SQLite handle. When nil, ProbeDB reports down with
 	// ReasonDatabaseUnavailable.
@@ -170,8 +174,8 @@ type Probes struct {
 	// enabled set is unknown.
 	Connectors ConnectorHealthSource
 
-	// Now is the clock the connector-health rules are judged on. Nil
-	// uses time.Now. Tests inject a fixed clock.
+	// Now is the clock for connector-health rules and panic summaries.
+	// Nil uses time.Now. Tests inject a fixed clock.
 	Now func() time.Time
 
 	// Upgrade reads the canonical durable upgrade record. When nil,
@@ -188,14 +192,20 @@ type Probes struct {
 	// DefaultProbeTimeout.
 	Timeout time.Duration
 
-	// Log receives one entry, with a stack, per recovered probe panic
-	// (see recoverProbe). Nil discards the entries; recovery itself is
-	// installed either way.
+	// Log receives the first recovered panic's stack per named probe,
+	// then counted summaries at paniclog.SummaryInterval (see recoverProbe).
+	// Nil discards entries; recovery itself is installed either way.
+	// The writer must support concurrent writes from different probes.
 	Log io.Writer
+
+	// Only the fixed probe names are keys; no process-global state survives
+	// this provider. Pointer receivers keep method values and fan-out calls
+	// on the same map instead of copying its synchronization state.
+	panicLogs sync.Map // string -> *paniclog.Limiter
 }
 
 // timeout returns the effective per-probe deadline.
-func (p Probes) timeout() time.Duration {
+func (p *Probes) timeout() time.Duration {
 	if p.Timeout > 0 {
 		return p.Timeout
 	}
@@ -208,8 +218,9 @@ func (p Probes) timeout() time.Duration {
 // every ingest Emit through the ingest availability gate
 // (IngestRefusalReason). A panic in these goroutines would otherwise
 // escape any per-request recovery upstream and kill the resident process.
-// A recovered panic is logged once with its stack to p.Log and
-// reported through fail as that probe's ordinary failed result.
+// The first panic per named probe is logged with its stack to p.Log.
+// Later panics produce counted summaries, at most once a minute, with no
+// reset after success. Every panic reports the ordinary failed result.
 //
 // Probe recovery therefore also covers the ingest gate's Status call.
 // After a recovered probe panic, ingest proceeds: IngestRefusalReason
@@ -217,15 +228,21 @@ func (p Probes) timeout() time.Duration {
 // recovered panic behaves exactly like a probe read error or timeout.
 // Recovery stops at these probe goroutines: the startup, ingest and worker
 // code that calls Status still crashes on its own panics, deliberately.
-func (p Probes) recoverProbe(probe string, fail func()) {
+func (p *Probes) recoverProbe(probe string, fail func()) {
 	v := recover()
 	if v == nil {
 		return
 	}
 	if p.Log != nil {
+		state, _ := p.panicLogs.LoadOrStore(probe, &paniclog.Limiter{})
+		entry := state.(*paniclog.Limiter).Record(p.now())
 		// One Write per entry so concurrent probes cannot interleave; a
 		// failed write is ignored because there is nowhere else to report it.
-		_, _ = fmt.Fprintf(p.Log, "recall availability: recovered panic in %s probe: %v\n%s", probe, v, debug.Stack())
+		if entry.First {
+			_, _ = fmt.Fprintf(p.Log, "recall availability: recovered panic in %s probe: %v\n%s", probe, v, debug.Stack())
+		} else if entry.Count > 0 {
+			_, _ = fmt.Fprintf(p.Log, "recall availability: %s probe still panicking: %d additional panics since %s\n", probe, entry.Count, entry.Since.Format(time.RFC3339Nano))
+		}
 	}
 	fail()
 }
@@ -250,7 +267,7 @@ func (p Probes) recoverProbe(probe string, fail func()) {
 // A panic in op is recovered (recoverProbe) and reported down with
 // downReason, the same shape as an op that returned down. probe names the
 // dependency in the panic log entry.
-func (p Probes) runBool(ctx context.Context, probe, downReason string, op func(context.Context) (bool, string)) ProbeResult {
+func (p *Probes) runBool(ctx context.Context, probe, downReason string, op func(context.Context) (bool, string)) ProbeResult {
 	to := p.timeout()
 	probeCtx, cancel := context.WithTimeout(ctx, to)
 	defer cancel()
@@ -277,7 +294,7 @@ func (p Probes) runBool(ctx context.Context, probe, downReason string, op func(c
 // ProbeDB pings the SQLite handle under the per-probe deadline. A nil
 // handle, ping error, or timeout each report down with
 // ReasonDatabaseUnavailable (with the timeout suffix when applicable).
-func (p Probes) ProbeDB(ctx context.Context) ProbeResult {
+func (p *Probes) ProbeDB(ctx context.Context) ProbeResult {
 	if p.DB == nil {
 		return ProbeResult{Up: false, Reason: ReasonDatabaseUnavailable}
 	}
@@ -292,7 +309,7 @@ func (p Probes) ProbeDB(ctx context.Context) ProbeResult {
 // ProbeEmbedder invokes the TEI health seam under the per-probe
 // deadline. A nil seam, non-nil error, or timeout each report down
 // with ReasonEmbedderDown.
-func (p Probes) ProbeEmbedder(ctx context.Context) ProbeResult {
+func (p *Probes) ProbeEmbedder(ctx context.Context) ProbeResult {
 	if p.Embedder == nil {
 		return ProbeResult{Up: false, Reason: ReasonEmbedderDown}
 	}
@@ -307,7 +324,7 @@ func (p Probes) ProbeEmbedder(ctx context.Context) ProbeResult {
 // ProbeChunker invokes the llama-server health seam under the
 // per-probe deadline. A nil seam, non-nil error, or timeout each
 // report down with ReasonChunkerDown.
-func (p Probes) ProbeChunker(ctx context.Context) ProbeResult {
+func (p *Probes) ProbeChunker(ctx context.Context) ProbeResult {
 	if p.Chunker == nil {
 		return ProbeResult{Up: false, Reason: ReasonChunkerDown}
 	}
@@ -324,7 +341,7 @@ func (p Probes) ProbeChunker(ctx context.Context) ProbeResult {
 // ReasonNoIngestSource when it has none. It reads only that field, set
 // once when the provider is built, so it needs no deadline and no
 // goroutine.
-func (p Probes) ProbeIngestSource() ProbeResult {
+func (p *Probes) ProbeIngestSource() ProbeResult {
 	if !p.IngestSourceConfigured {
 		return ProbeResult{Up: false, Reason: ReasonNoIngestSource}
 	}
@@ -333,7 +350,7 @@ func (p Probes) ProbeIngestSource() ProbeResult {
 
 // ProbeUpgrade reads the canonical upgrade record under the per-probe
 // deadline. See UpgradeProbeResult for the timeout/error semantics.
-func (p Probes) ProbeUpgrade(ctx context.Context) UpgradeProbeResult {
+func (p *Probes) ProbeUpgrade(ctx context.Context) UpgradeProbeResult {
 	if p.Upgrade == nil {
 		return UpgradeProbeResult{}
 	}
@@ -362,8 +379,8 @@ func (p Probes) ProbeUpgrade(ctx context.Context) UpgradeProbeResult {
 	}
 }
 
-// now returns the connector-health clock's time.
-func (p Probes) now() time.Time {
+// now returns the connector-health and panic-summary clock's time.
+func (p *Probes) now() time.Time {
 	if p.Now != nil {
 		return p.Now()
 	}
@@ -375,7 +392,7 @@ func (p Probes) now() time.Time {
 // read error, timeout or recovered panic is reported in Err; the
 // aggregator then leaves the block out and reports the ingest path not
 // operational with ReasonConnectorHealthUnavailable.
-func (p Probes) ProbeConnectors(ctx context.Context) ConnectorProbeResult {
+func (p *Probes) ProbeConnectors(ctx context.Context) ConnectorProbeResult {
 	if p.Connectors == nil {
 		return ConnectorProbeResult{}
 	}

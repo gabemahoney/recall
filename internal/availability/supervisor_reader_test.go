@@ -663,11 +663,11 @@ func TestSupervisorReader_HeartbeatOnlyStateHasNoChildren(t *testing.T) {
 // healthy chunker, an ingest source, and the given embedder. When
 // upgrading is true an upgrade is recorded in progress. Supervisor is
 // left nil.
-func supProbes(t *testing.T, embedderErr error, upgrading bool) availability.Probes {
+func supProbes(t *testing.T, embedderErr error, upgrading bool) *availability.Probes {
 	t.Helper()
 	db := openMemDB(t)
 	db.SetMaxOpenConns(1) // ":memory:" is per connection; keep one
-	p := availability.Probes{
+	p := &availability.Probes{
 		DB:                     db,
 		Embedder:               hcFunc(func(context.Context) error { return embedderErr }),
 		Chunker:                hcFunc(func(context.Context) error { return nil }),
@@ -796,7 +796,7 @@ func TestProbesRefusalGates_UnaffectedBySupervisor(t *testing.T) {
 		t.Run(pc.name, func(t *testing.T) {
 			t.Parallel()
 			// One DB per path config; the supervisor variants run serially
-			// on copies of the same Probes so the baseline and every
+			// with fresh providers so the baseline and every
 			// variant read identical availability dependencies.
 			base := supProbes(t, pc.embedderErr, pc.upgrading)
 			ctx, cancel := context.WithTimeout(context.Background(), testkit.ProbeBackstopTimeout)
@@ -812,7 +812,11 @@ func TestProbesRefusalGates_UnaffectedBySupervisor(t *testing.T) {
 
 			for _, sc := range supervisors {
 				t.Run("supervisor "+sc.name, func(t *testing.T) {
-					withSup := base
+					withSup := &availability.Probes{
+						DB: base.DB, Embedder: base.Embedder, Chunker: base.Chunker,
+						IngestSourceConfigured: base.IngestSourceConfigured,
+						Upgrade:                base.Upgrade, Timeout: base.Timeout,
+					}
 					withSup.Supervisor = sc.reader(t)
 					ctx, cancel := context.WithTimeout(context.Background(), testkit.ProbeBackstopTimeout)
 					defer cancel()
@@ -919,7 +923,7 @@ func TestProbeSupervisor_BlockedReadTimesOutUnreadable(t *testing.T) {
 	})
 
 	const timeout = 50 * time.Millisecond
-	p := availability.Probes{
+	p := &availability.Probes{
 		Supervisor: availability.NewSupervisorStateReader(dir, supervise.NewFakeClock(supBeatAt)),
 		Timeout:    timeout,
 	}
