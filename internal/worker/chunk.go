@@ -86,11 +86,12 @@ package worker
 // What the worker remembers holds only while the items are as they
 // were. An edit rewrites an item's text in place, under the same ID
 // (store.PropagateEdit), so a remembered boundary or carried verdict is
-// keyed by its two items' texts as well as their IDs (runKey): an edited
-// item's boundaries are new ones, asked about again by whichever row
-// meets them first. A piece given up on (below) is forgotten by the
-// first row that finds one of its items edited or deleted
-// (runSet.forgetChanged), so its items are tried again.
+// keyed by its two items' texts and thread signals as well as their IDs
+// (runKey): an edited or re-keyed item's boundaries are new ones, asked
+// about again by whichever row meets them first. A piece given up on
+// (below) is forgotten by the first row that finds one of its items
+// edited, deleted or regrouped (runSet.forgetChanged), so its items are
+// tried again.
 //
 // The decision-returning Resolver replaces the old fire-and-forget
 // UnresolvedHandler seam; the worker rechecks items before writing.
@@ -566,15 +567,16 @@ type ChunkWorker struct {
 	// item on each side, answered split or refused even alone
 	// (rememberSplits), which later rows let stand as splits
 	// (resolveUnresolved); so neither is re-sent. Their keys hold their
-	// items' texts (runKey), so an edited item's boundaries are new ones,
-	// and processRow forgets a piece one of whose items has been edited
-	// or deleted (runSet.forgetChanged). Both are guarded by deriveMu.
+	// items' texts and thread signals (runKey), so changed boundaries
+	// are new ones, and processRow forgets a piece one of whose items
+	// has been edited, deleted or regrouped (runSet.forgetChanged).
+	// Both are guarded by deriveMu.
 	givenUp     *runSet
 	knownSplits *runSet
 
 	// carried holds the verdicts the chunker gave attempts that then
 	// failed (a later call timed out, say), by boundary (runKey, its
-	// items' texts included, so an edit makes a new boundary), so the next
+	// items' texts and thread signals included), so the next
 	// attempt that meets the same boundary uses its verdict without
 	// asking again (resolveUnresolved): a failure partway through a long
 	// backlog does not undo the calls before it. An entry is dropped
@@ -836,10 +838,9 @@ func (w *ChunkWorker) processOne(ctx context.Context) (Stats, bool, error) {
 		// was never one. The chunks the attempt wrote before the skip
 		// stay, as they would had the edit or delete landed after the
 		// row; their items are covered, so the next attempt skips them.
-		// The verdicts it carries over cannot steer an edited item: they
-		// are keyed by their items' texts (runKey), so its boundaries are
-		// asked about again. Nor a re-keyed root: its new key walls it
-		// from every item read beside it before the re-key, and a wall is
+		// The verdicts it carries over cannot steer an edited or re-keyed
+		// item: their keys hold its text and thread signal (runKey), so
+		// changed boundaries are asked about again. Thread walls are
 		// never sent to the Resolver. A root
 		// stored after its replies is a new item, so no carried verdict
 		// names it. And it remembers no split and no given-up
@@ -1016,20 +1017,21 @@ func (ef embedFallback) String() string {
 // span whose chunk text the embedder kept rejecting (writeSpan), or the
 // two items of a boundary (boundaryKey) left as a split (rememberSplits)
 // or given a verdict (resolveUnresolved). It holds the run's source,
-// scope, first and last item ID, and a fingerprint of its items' texts.
-// The texts are what the outcome remembered for the run depends on (its
-// chunk text, or its boundary's prompt, whose timestamps and authors an
-// edit keeps), and an edit rewrites them in place, under the same IDs
-// (store.PropagateEdit): an edited item's runs get new keys, so a
-// remembered boundary is asked about again. The stale key is never met
-// again and goes in time: knownSplits forgets its oldest past
+// scope, first and last item ID, and a fingerprint of its items' texts
+// and thread signals. Text edits change the chunk text or boundary
+// prompt; thread regrouping changes which items may join a span, even
+// when their texts and the conversation's grouping generation stay the
+// same (a late-root re-key). Either change gives the run a new key.
+// Thread signals use the same interpretation as the thread walls
+// (itemThreadSignal), so unrelated metadata changes keep the key.
+// The stale key goes in time: knownSplits forgets its oldest past
 // maxRunSetMembers, and carried drops a conversation's verdicts when a
 // row of it completes. A given-up piece needs more (runSet.forgetChanged),
 // since later rows skip its items by ID.
 type runKey struct {
 	source, scope string
 	first, last   int64
-	texts         uint64 // textsFingerprint of the run's items
+	fingerprint   uint64 // runFingerprint of the run's items
 }
 
 // runKeyOf is the runKey of items, a run of one conversation's items in
@@ -1037,7 +1039,7 @@ type runKey struct {
 func runKeyOf(items ...coretype.Item) runKey {
 	first, last := items[0], items[len(items)-1]
 	return runKey{source: first.Source, scope: first.Scope, first: first.ID, last: last.ID,
-		texts: textsFingerprint(items)}
+		fingerprint: runFingerprint(items)}
 }
 
 // boundaryKey is the runKey of a boundary's two items.
@@ -1045,21 +1047,29 @@ func boundaryKey(b UnresolvedBoundary) runKey {
 	return runKeyOf(b.Left, b.Right)
 }
 
-// runTextSeed seeds textsFingerprint. Runs are remembered in memory
+// runSeed seeds runFingerprint. Runs are remembered in memory
 // only, so a seed drawn per process serves.
-var runTextSeed = maphash.MakeSeed()
+var runSeed = maphash.MakeSeed()
 
-// textsFingerprint hashes the texts of items in order, each after its
-// length, so that two different lists of texts share a fingerprint only
-// by a 64-bit collision.
-func textsFingerprint(items []coretype.Item) uint64 {
+// runFingerprint hashes each item's text and thread signal in order.
+// Strings follow their lengths, and the connector flag is one byte, so
+// different inputs share a fingerprint only by a 64-bit collision.
+func runFingerprint(items []coretype.Item) uint64 {
 	var h maphash.Hash
-	h.SetSeed(runTextSeed)
+	h.SetSeed(runSeed)
 	var n [8]byte
 	for _, it := range items {
-		binary.LittleEndian.PutUint64(n[:], uint64(len(it.Text)))
-		_, _ = h.Write(n[:])
-		_, _ = h.WriteString(it.Text)
+		thread := itemThreadSignal(it)
+		for _, s := range []string{it.Text, thread.key} {
+			binary.LittleEndian.PutUint64(n[:], uint64(len(s)))
+			_, _ = h.Write(n[:])
+			_, _ = h.WriteString(s)
+		}
+		var connector byte
+		if thread.connector {
+			connector = 1
+		}
+		_ = h.WriteByte(connector) // maphash writes never fail.
 	}
 	return h.Sum64()
 }
@@ -1129,11 +1139,11 @@ func (s *runSet) add(k runKey, ids []int64) {
 
 // forgetChanged forgets each member that holds an item of batch, one
 // conversation's items in chronological order, and whose items are no
-// longer all in batch with the texts its key was made from (runKeyOf):
-// one of them has been edited in place (store.PropagateEdit keeps the
-// item's ID) or deleted since it was added. hasItem then no longer
-// reports its items, so they are tried again. The members must have
-// their items' IDs in chronological order, and no item in two members,
+// longer all in batch with the texts and thread signals its key was made
+// from (runKeyOf): one of them has been edited in place (store.PropagateEdit
+// keeps the item's ID), deleted or regrouped since it was added. hasItem
+// then no longer reports its items, so they are tried again. The members
+// must have their items' IDs in chronological order, and no item in two members,
 // as givenUp's do: their items are left out of every later piece. A
 // conversation with no member's item costs one lookup per item.
 func (s *runSet) forgetChanged(batch []coretype.Item) {
@@ -1254,11 +1264,11 @@ func (w *ChunkWorker) processRow(ctx context.Context, row store.PendingRow, mode
 
 	// A piece an earlier row gave up on stands only while its items are
 	// as they were: one of them edited in place since (store.PropagateEdit
-	// keeps the item's ID) or deleted, the piece is forgotten, so its
-	// items are tried again below. Whichever row of the conversation comes
-	// first does it, the edit's own or another. The remembered splits and
+	// keeps the item's ID), deleted or regrouped, the piece is forgotten,
+	// so its items are tried again below. Whichever row of the conversation
+	// comes first does it, the change's own or another. The remembered splits and
 	// carried verdicts need no such step: their keys hold their items'
-	// texts (runKey), so an edited item's boundaries are new ones.
+	// texts and thread signals (runKey), so changed boundaries are new ones.
 	w.givenUp.forgetChanged(batch)
 
 	// Filter the batch to items not already grouped by a prior
@@ -1392,8 +1402,9 @@ func (w *ChunkWorker) rememberSplits(spans []span, unresolved []UnresolvedBounda
 // split without a request: the same request would get the same split
 // or refusal. A boundary the chunker gave a verdict for in an earlier
 // attempt that failed (w.carried) gets that verdict without a request.
-// Both match a boundary by its items' IDs and texts (boundaryKey), so a
-// boundary with an item edited since is asked about again.
+// Both match a boundary by its items' IDs, texts and thread signals
+// (boundaryKey), so a boundary with an item edited or regrouped since
+// is asked about again.
 // resolveBoundaries resolves the rest, in order, each call taking as
 // many as fit boundaryBatchMax and boundaryBatchBytes, and at least one
 // (boundaryBatchLen), so that no request outlasts the llm client's

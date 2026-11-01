@@ -3603,7 +3603,13 @@ both of these events, separated by `; `:
 | `<event>` | Meaning |
 |-----------|---------|
 | `tier-2 resolver rejected a request for <n> boundaries: <error>; bisected into <m> more requests, <k> boundaries left as splits` | The chunker refused or garbled one of the row's boundary requests (`<error>` says how), so recall split it into smaller requests. A request holds at most 4 boundaries and at most 1,800 bytes of their messages as shown to the chunker (fewer boundaries when the messages are long), but always at least one: `<n>` is the size of the first one refused, and `<m>` counts the smaller requests for the whole row. The `<k>` boundaries the chunker refused even one at a time stay as splits, which only makes chunks smaller. When the chunker refused every request of the row but answered recall's check, the event ends with `(it rejected every request for this row, but still answers others)`. |
-| `embedder rejected the chunk text of a span of <n> items: <error>; split it and wrote the pieces it accepted` | The embedder refused one chunk's text, so recall wrote it as smaller chunks where it could. Refused pieces of two or three messages, too small to split, add `; gave up on <k> pieces it still rejected, left unchunked and skipped by later rows until one of their items is edited or deleted, or recall restarts: items <first>-<last>, …` (item IDs; five pieces at most, then `and <j> more`). Those messages get no chunk but stay searchable on their own; editing or deleting one of a piece's messages makes the next row of the conversation try that piece's messages again. |
+| `embedder rejected the chunk text of a span of <n> items: <error>; split it and wrote the pieces it accepted` | The embedder refused one chunk's text, so recall wrote it as smaller chunks where it could. Refused pieces of two or three messages, too small to split, add `; gave up on <k> pieces it still rejected, left unchunked and skipped by later rows until one of their items is edited or deleted, or recall restarts: items <first>-<last>, …` (item IDs; five pieces at most, then `and <j> more`). Those messages get no chunk but stay searchable on their own. |
+
+Here, “edited” includes a stored metadata update to thread grouping,
+such as a late reply giving its root a thread key. After a text or grouping
+change, deletion, or `recall serve` restart, the piece's remaining messages
+are retried when later queued work for that conversation runs. Restart clears
+the memory; it does not recreate completed jobs.
 
 Retries and failures:
 

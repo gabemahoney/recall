@@ -103,10 +103,10 @@ package worker
 // with one item alone on each side, refused even alone or answered
 // split alike, are remembered in memory too (at most maxRunSetMembers
 // of each), so later rows of the conversation skip them instead of
-// re-sending them, until a restart or an edit or deletion of one of
-// their items: a given-up piece's items are left out of every later
-// span, as if covered, and a remembered boundary stands as a split
-// without a request. A split with two or more items
+// re-sending them, until a restart or a change to one of their items'
+// text or thread grouping, or a deletion: a given-up piece's items are
+// left out of every later span, as if covered, and a remembered boundary
+// stands as a split without a request. A split with two or more items
 // on a side needs no memory: that side's chunk covers it, so later
 // rows never derive the boundary again (chunk.go).
 //

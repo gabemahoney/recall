@@ -612,8 +612,8 @@ a truncated response, which is a rejection. A request that fails other
 than by a rejection ends the attempt, but the verdicts the chunker
 already gave are kept in memory and reused by the next attempt that
 meets the same boundaries, between the same items with the same texts
-(an edited item's boundaries are asked again), so a timeout costs one
-request. A
+and effective thread signals (`itemThreadSignal`, described below), so
+a timeout costs one request. A
 completed row drops any verdicts still carried for its conversation, so
 a healthy run leaves none. That memory holds at most 1024 verdicts
 (`maxRememberedRuns`; it is emptied when a failed attempt's verdicts
@@ -645,20 +645,24 @@ a remembered boundary stands as a split without a request, and a
 given-up piece's items are left out of every later span, as if covered.
 A split with two or more items on a side, and a merge verdict, need no
 memory: a written chunk covers a side, so the boundary is never derived
-again. Each remembered boundary and piece is keyed by its items' texts
-as well as their IDs (`runKey`), because an edit rewrites an item's
-text in place under the same ID: an edited item's boundaries are new
-ones, asked about again by whichever row meets them first, and a
-given-up piece is forgotten by the first row that finds one of its
-items edited or deleted, so its items are tried again. The memory is
-in-process and lost on restart, and holds at most
+again. Each remembered boundary and piece is keyed by its items' IDs,
+texts and effective thread signals (`runKey`). The signal combines
+connector/legacy identity with the applicable thread key, as for thread
+walls (`itemThreadSignal`); unrelated metadata and JSON formatting do
+not affect it. Text or grouping changes invalidate old boundary results.
+The next queued row of the conversation also forgets a given-up piece
+if any of its items changed text or thread signal, or was deleted,
+and retries its remaining items. This includes a metadata-only
+[late-root re-key](#thread-keys), even with unchanged text and grouping
+generation. The memory is in-process and lost on restart, and holds at most
 65,536 boundaries and 65,536 pieces (`maxRunSetMembers`, the oldest
 forgotten first; "~20 MB of knownSplits and ~30 MB of givenUp" at
 most). Every row of a conversation meets all of its remembered runs, so
 one holding more than the cap would re-send runs on every row; 65,536
 puts that out of any real conversation's reach. A forgotten one is sent
-once more by the next row of its conversation, which remembers its split
-again, or gives the piece up again if it is still refused.
+once more by the next queued row of its conversation, which remembers
+its split again, or gives the piece up again if it is still refused.
+Restart alone does not recreate completed jobs.
 
 **Summary rejection cap.** The cap is `DefaultMaxRejectedAttempts` (3).
 Once a row's rejection is confirmed by the probe, its later rejections
@@ -719,13 +723,12 @@ and reports a skip, with no error; a constituent that does not exist
 is a skip too. The ChunkWorker then stops the attempt (`errSpanChanged`)
 and sends the row back as it does a held write: in place, with no backoff, no failure counted and no
 log line. Chunks the attempt wrote before the skip stay. Carried verdicts
-are keyed by item text, so an edited item's boundaries are asked again;
-a re-keyed root is walled from every item read beside it, and a root
-stored after its replies is a new item, so no carried verdict steers
-either. Splits and given-up pieces are remembered only when a row
-completes. The next attempt derives the conversation again from its
-stored items. Completing the row instead could leave the span's other
-items unchunked for good: a delete enqueues a re-chunk only for the
+match only unchanged boundaries, as above. A root stored after its
+replies is a new item, so no carried verdict names it; verdicts for
+unchanged replies remain reusable. Splits and given-up pieces are
+remembered only when a row completes. The next attempt derives the
+conversation again from its stored items. Completing the row instead
+could leave the span's other items unchunked for good: a delete enqueues a re-chunk only for the
 chunks it dissolves, and the skipped span had none. A row is sent back only
 when an edit, delete or regroup lands inside its attempt. A regroup
 runs once per thread and a new reply regroups nothing, so the row does

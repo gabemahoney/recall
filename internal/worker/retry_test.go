@@ -87,6 +87,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -1750,6 +1751,93 @@ func TestChunkWorker_GivenUpPiece_RetriedAfterEditOrDelete(t *testing.T) {
 			assertOnlyLine(t, log.String(), "gave up on 1 pieces",
 				givenUpUntil+fmt.Sprintf("%d-%d", items[c.gaveUp[0]].ID, items[c.gaveUp[1]].ID))
 		})
+	}
+}
+
+// A late reply re-keys a given-up root without changing its text or the
+// grouping generation. The same worker must derive the newly valid span.
+func TestChunkWorker_GivenUpPiece_RetriedAfterLateThreadRekey(t *testing.T) {
+	h := newChunkHarness(t)
+	if err := h.store.UpsertConversation(h.ctx, store.ConversationDescriptor{
+		Instance: testkit.ChunkFixtureSource, NativeID: testkit.ChunkFixtureScope, Kind: testkit.ChunkConnectorKind,
+	}); err != nil {
+		t.Fatalf("UpsertConversation: %v", err)
+	}
+	a, b, c := testkit.ChunkTextA, testkit.ChunkTextB, testkit.ChunkTextC
+	specs := []testkit.ChunkMsgSpec{
+		{ID: 1, Author: testkit.ChunkAuthorGamma, Text: a, Connector: true},
+		{ID: 2, Author: testkit.ChunkAuthorGamma, Text: c, Connector: true, OffsetFromBase: 4 * time.Minute},
+		{ID: 3, Author: testkit.ChunkAuthorGamma, Text: testkit.ChunkTextD, Connector: true, OffsetFromBase: 2 * worker.ChunkTimeGapThreshold},
+		{ID: 4, Author: testkit.ChunkAuthorGamma, Text: testkit.ChunkTextE, Connector: true, OffsetFromBase: 2*worker.ChunkTimeGapThreshold + time.Minute},
+	}
+	var items []coretype.Item
+	for _, spec := range specs {
+		items = append(items, storeThreadItem(t, h, spec, nil, "", true))
+	}
+	root := items[0]
+	clk := newFakeClock()
+	emb := &slowEmbedder{Embedder: h.emb, clock: clk, fail: func(text string) error {
+		// Only A/C is rejected; A/B is accepted without changing the backend.
+		if text == a+"\n"+c {
+			return embedRejected(413)
+		}
+		return nil
+	}}
+	var log bytes.Buffer
+	w := newPolicyChunkWorker(t, h, worker.ChunkOptions{Embedder: emb, Clock: clk, Log: &log})
+
+	// The separate D/E span confirms that A/C's rejection is not an outage.
+	drainClaims(t, h.ctx, w, 1)
+	assertScopeChunks(t, h, root.Scope, [][]int64{itemIDs(items[2:])})
+	assertOnlyLine(t, log.String(), "gave up on 1 pieces", fmt.Sprintf("items %d-%d", root.ID, items[1].ID))
+	if got := emb.calls(); got != 2 {
+		t.Fatalf("first row embed calls = %d, want 2 (rejected A/C and accepted D/E)", got)
+	}
+	// Later jobs must still suppress the unchanged rejected piece.
+	drainClaims(t, h.ctx, w, len(items)-1)
+	if got := emb.calls(); got != 2 {
+		t.Fatalf("embed calls before rekey = %d, want 2 (unchanged A/C stays suppressed)", got)
+	}
+	if got := pendingCounts(t, h.ctx, h.store, coretype.PendingChunk); got != (store.PendingCounts{Done: 4}) {
+		t.Fatalf("chunk queue before rekey = %+v, want all four rows done", got)
+	}
+	t.Log("before rekey: A/C given up, D/E written, unchanged later jobs suppressed; four jobs done, two embed calls")
+
+	// B lands between A and C in timestamp order, through the real connector
+	// transaction, which re-keys A and enqueues both A's and B's chunk jobs.
+	reply := storeThreadItem(t, h, testkit.ChunkMsgSpec{
+		ID: 100, Author: testkit.ChunkAuthorGamma, Text: b, Connector: true,
+		OffsetFromBase: 2 * time.Minute, ThreadKey: testkit.ChunkConnectorRootA,
+	}, &store.ThreadRootRekey{ExternalID: root.ExternalID, ThreadKey: testkit.ChunkConnectorRootA}, "", true)
+	batch, err := h.store.ListItemsChronological(h.ctx, root.Source, root.Scope)
+	if err != nil {
+		t.Fatalf("ListItemsChronological: %v", err)
+	}
+	if got, want := itemIDs(batch), []int64{root.ID, reply.ID, items[1].ID, items[2].ID, items[3].ID}; !slices.Equal(got, want) {
+		t.Fatalf("items after rekey = %v, want %v", got, want)
+	}
+	if got := batch[0]; got.Text != root.Text || got.MetadataJSON == root.MetadataJSON || got.MetadataJSON != reply.MetadataJSON {
+		t.Fatalf("rekeyed root = %+v, want unchanged text and the reply's thread metadata %q", got, reply.MetadataJSON)
+	}
+	if gen, err := h.store.ThreadGroupingGeneration(h.ctx, root.Source, root.Scope); err != nil || gen != 0 {
+		t.Fatalf("thread grouping generation = %d, %v; want 0 (metadata-only late rekey)", gen, err)
+	}
+	if got := pendingCounts(t, h.ctx, h.store, coretype.PendingChunk); got != (store.PendingCounts{Pending: 2, Done: 4}) {
+		t.Fatalf("chunk queue after rekey = %+v, want the root and reply pending", got)
+	}
+
+	drainClaims(t, h.ctx, w, 2)
+	counts := pendingCounts(t, h.ctx, h.store, coretype.PendingChunk)
+	t.Logf("after metadata-only rekey: chunks=%d, extra embed calls=%d, queue=%+v", h.countChunks(), emb.calls()-2, counts)
+	if counts != (store.PendingCounts{Done: 6}) {
+		t.Fatalf("chunk queue after drain = %+v, want all six rows done", counts)
+	}
+	assertScopeChunks(t, h, root.Scope, [][]int64{itemIDs(items[2:]), {root.ID, reply.ID}})
+	if got, want := h.listChunks()[1].ChunkText, a+"\n"+b; got != want {
+		t.Errorf("rekeyed chunk text = %q, want %q", got, want)
+	}
+	if got := emb.calls(); got != 3 {
+		t.Errorf("embed calls after rekey = %d, want 3 (only A/B newly embedded)", got)
 	}
 }
 

@@ -10,15 +10,15 @@
 //     ChunkWorker.knownSplits, the boundaries left as splits with one
 //     item alone on each side) forgets its oldest run past
 //     maxRunSetMembers, forgets on forgetChanged each member one of
-//     whose items has been edited or deleted, and remove leaves no trace
-//     of a member, its place in the insertion order included;
+//     whose items has been edited, deleted or regrouped, and remove
+//     leaves no trace of a member, its place in the insertion order included;
 //   - carryVerdicts (the verdicts of failed attempts kept for the next
 //     one) empties ChunkWorker.carried rather than let it grow past
 //     maxRememberedRuns.
 //
 // What the worker does with them is covered through the worker in
 // retry_test.go: the Resolver calls a job's boundaries make, and what
-// an edit or a deletion makes the worker ask or send again.
+// an edit, deletion or thread re-key makes the worker ask or send again.
 package worker
 
 import (
@@ -261,10 +261,11 @@ func TestRunSet_ForgetsOldestPastMax(t *testing.T) {
 // items, given up on as pieces a (items 1-2) and b (items 4-6), with
 // piece c (items 101-102) of another conversation. A piece is forgotten,
 // its items with it, when one of its items has a new text (an edit keeps
-// the item's ID; a text of the same length too) or is missing from the
-// conversation (deleted); every other piece is kept, in its place in the
-// insertion order: unchanged, changed only around it, or with no item in
-// the conversation.
+// the item's ID; a text of the same length too), a new thread signal, or
+// is missing from the conversation (deleted); every other piece keeps
+// its place in the insertion order: unchanged, changed only around it,
+// or with no item in the conversation. Metadata cases change the middle item of piece b;
+// only its effective thread signal matters, not the whole JSON blob.
 func TestRunSet_ForgetChanged(t *testing.T) {
 	conv := func() []coretype.Item {
 		var out []coretype.Item
@@ -291,10 +292,14 @@ func TestRunSet_ForgetChanged(t *testing.T) {
 			return slices.DeleteFunc(batch, func(it coretype.Item) bool { return it.ID == id })
 		}
 	}
+	const connector = `{"` + coretype.MetaConversationKind + `":"public_channel"}`
+	const threaded = `{"` + coretype.MetaConversationKind + `":"public_channel","` + coretype.MetaThreadKey + `":"root"}`
+	const legacy = `{"thread_ts":"root"}`
 	cases := []struct {
-		name   string
-		change []func([]coretype.Item) []coretype.Item
-		kept   string // the pieces kept, in insertion order
+		name                          string
+		change                        []func([]coretype.Item) []coretype.Item
+		metadataBefore, metadataAfter string // item 5, inside piece b
+		kept                          string // the pieces kept, in insertion order
 	}{
 		{name: "unchanged_all_kept", kept: "abc"},
 		{name: "edit_in_piece_forgets_it", change: []func([]coretype.Item) []coretype.Item{edit(2)}, kept: "bc"},
@@ -302,10 +307,22 @@ func TestRunSet_ForgetChanged(t *testing.T) {
 		{name: "delete_in_piece_forgets_it", change: []func([]coretype.Item) []coretype.Item{del(5)}, kept: "ac"},
 		{name: "delete_outside_pieces_keeps_them", change: []func([]coretype.Item) []coretype.Item{del(3)}, kept: "abc"},
 		{name: "edit_and_delete_forget_both", change: []func([]coretype.Item) []coretype.Item{edit(1), del(6)}, kept: "c"},
+		{name: "connector_thread_added_forgets_piece", metadataBefore: connector, metadataAfter: threaded, kept: "ac"},
+		{name: "connector_thread_changed_forgets_piece", metadataBefore: threaded,
+			metadataAfter: strings.Replace(threaded, `"root"`, `"other"`, 1), kept: "ac"},
+		{name: "connector_flag_changed_with_same_key_forgets_piece", metadataBefore: legacy, metadataAfter: threaded, kept: "ac"},
+		{name: "legacy_thread_changed_forgets_piece", metadataBefore: legacy, metadataAfter: `{"thread_ts":"other"}`, kept: "ac"},
+		{name: "equivalent_and_unrelated_connector_metadata_keeps_piece", metadataBefore: threaded,
+			metadataAfter: ` { "author_name": "renamed", "` + coretype.MetaThreadKey + `": "root", "` + coretype.MetaConversationKind + `": "private_channel", "thread_ts": "ignored" } `, kept: "abc"},
+		{name: "connector_without_key_ignores_legacy_thread", metadataBefore: connector,
+			metadataAfter: `{"` + coretype.MetaConversationKind + `":"public_channel","thread_ts":"root"}`, kept: "abc"},
+		{name: "legacy_ignores_connector_thread_key", metadataBefore: legacy,
+			metadataAfter: `{"thread_ts":"root","` + coretype.MetaThreadKey + `":"other"}`, kept: "abc"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			items := conv()
+			items[4].MetadataJSON = c.metadataBefore
 			pieces := map[byte][]coretype.Item{'a': items[0:2], 'b': items[3:6], 'c': other}
 			s := newRunSet()
 			keys := map[byte]runKey{}
@@ -317,7 +334,8 @@ func TestRunSet_ForgetChanged(t *testing.T) {
 				}
 				s.add(keys[p], ids)
 			}
-			batch := conv()
+			batch := slices.Clone(items)
+			batch[4].MetadataJSON = c.metadataAfter
 			for _, ch := range c.change {
 				batch = ch(batch)
 			}
