@@ -28,7 +28,7 @@ Concretely:
   before deduplication; it validates every item even after discarding input
   beyond either bound. Review byte-before-count-before-size/embedding
   precedence, including duplicates, no-ops, missing targets and combined CLI
-  inputs, against [Topic input](../reference/surfaces.md#topic-input).
+  inputs, against [Topic input](../reference/topic-data.md#topic-input).
   The binding reports an unreadable file with one fixed text that
   names only the flag, never the path or any content
   ([topics.md §7](topics.md#7-the-cli-binding)).
@@ -83,7 +83,7 @@ get the 413). The echo matters: a go-sdk client drops an error with a `null`
 matches an echoed one to its call, shows the message and keeps the session.
 Serve and the bridge read the limit and the message from `internal/mcp`, so
 they cannot drift. The caller-facing figure and message are in
-[docs/reference/surfaces.md](../reference/surfaces.md#mcp-tools) (the
+[docs/reference/mcp.md](../reference/mcp.md#transports) (the
 Streamable HTTP **Request size limit**).
 
 Under MCP revision 2026-07-28 the bridge labels each tool result
@@ -93,7 +93,7 @@ issue #1225). Keep the label until an SDK release sets it on forwarded
 results. What the bridge returns under each protocol revision (its
 **Protocol revisions** part) and its availability posture (it never exits
 because serve is unreachable) are in
-[docs/reference/surfaces.md](../reference/surfaces.md#recall-mcp-stdio).
+[docs/reference/mcp.md](../reference/mcp.md#recall-mcp-stdio).
 
 ### Recorded deviation: query `intent` requiredness
 
@@ -111,8 +111,8 @@ friction with no reliable capture guarantee, so `intent` stays optional there.
 
 This is the one sanctioned per-surface signature difference for `intent`; the
 per-surface requiredness, the cursor-exclusivity behavior, and the MCP
-breaking-change callout are documented in
-[docs/reference/surfaces.md](../reference/surfaces.md#recall_query).
+rejection text are documented in
+[docs/reference/query.md](../reference/query.md#recall_query).
 
 ### Recorded deviation: caller declaration
 
@@ -230,8 +230,9 @@ Invariants an engineer must preserve:
   [topics.md §17](topics.md#17-reads-and-topic-cursors).) A secret declaration is supplied only through the
   named-variable form, never on argv.
 
-The caller-facing statement of the flags, the header and their semantics is
-in [docs/reference/surfaces.md](../reference/surfaces.md).
+The caller-facing statement of the flags and their semantics is in
+[docs/reference/surfaces.md](../reference/surfaces.md#caller-declaration), and
+of the header in [docs/reference/mcp.md](../reference/mcp.md#what-every-tool-shares).
 
 ### Guidance parity: query-shape advice lives in FOUR places
 
@@ -242,7 +243,7 @@ locations that must be kept consistent:
 
 1. `.claude/skills/eval-planner/SKILL.md` — the eval planner's skill
    instructions.
-2. [docs/reference/surfaces.md](../reference/surfaces.md) — the CLI
+2. [docs/reference/query.md](../reference/query.md#recall-query) — the CLI
    `recall query` section.
 3. The CLI `--help` long text in `cmd/recall/query.go`.
 4. The MCP tool description (`queryToolDescription`) in
@@ -1054,7 +1055,7 @@ contents [§13](topics.md#13-the-row-budget).
   no effect. The lease and lifecycle are in
   [topics.md §9](topics.md#9-staged-writes-and-the-owner-lease).
 - **Topic writes report atomic current-key state.** Review the exact
-  [six-result contract](../reference/surfaces.md#topic-write-results-and-retries):
+  [six-result contract](../reference/topic-overview.md#topic-write-results-and-retries):
   no historical flags, mutation counts or duplicate-history outcomes leak onto
   either surface. Each attempt rechecks authorization and current owner-scoped
   keys. Unchanged repeats have no extra data, usage or embedding effects;

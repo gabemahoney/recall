@@ -161,8 +161,8 @@ empty or none of it was delivered).
   best full-constituents score equals the unchanged 0.75 pass threshold,
   so one bad run fails them.
 - A chunk's `matched_constituents` is the retrieval-selected subset;
-  see the [surface semantics](../../docs/reference/surfaces.md#result-envelope-shape)
-  and [filter rules](../../docs/reference/surfaces.md#filters-on-chunk-envelopes).
+  see the [surface semantics](../../docs/reference/query-results.md#result-envelope-shape)
+  and [filter rules](../../docs/reference/query.md#filters-on-chunk-envelopes).
   A visible reversal can therefore count as absent in the primary grade
   and present in `full_constituents`. The
   `cd-notes-fact/matched-only-chunk-omits-current-reversal` pin in

@@ -217,7 +217,7 @@ From the upgrade's start, semantic and hybrid Topic search use the new model
 on both surfaces. A value without a recorded vector of that model is counted
 in `not_yet_searchable` and has no semantic rank; hybrid can still return its
 lexical match. Lexical search and every other Topic call remain available.
-The [Topic status block](../reference/surfaces.md#topic-block) reports Topic
+The [Topic status block](../reference/status-callers.md#topic-block) reports Topic
 figures separately: the `upgrade` line and JSON block, its done and total
 counts, and the upgrade reason count messages and their chunks only. Message
 upgrade completion does not wait for Topic work.
@@ -253,7 +253,7 @@ the [freshness targets](setup.md#how-topics-share-the-embedder) apply to new
 values. Key-change re-embedding runs at ordinary Topic-work rank during the
 phase, including for backlog values that already have a new-model vector.
 Their place in `awaiting re-embedding` and phase progress follows the
-[phase counting rule](../reference/surfaces.md#topic-block).
+[phase counting rule](../reference/status-callers.md#topic-block).
 
 Watch the phase with `recall status` as admin
 ([Admin through the CLI](setup.md#admin-through-the-cli)). The line
@@ -262,7 +262,7 @@ phase runs and disappears when it ends. Failed values are counted under
 the `topics:` line's `failed`, never as awaiting. Bots never see phase
 progress. During the message upgrade itself, progress is the message
 `upgrade:` line only. The same admin progress is available through MCP;
-field definitions are in [Caller-scoped status](../reference/surfaces.md#caller-scoped-status).
+field definitions are in [Caller-scoped status](../reference/status-callers.md#caller-scoped-status).
 
 The phase ends automatically after the live backlog values have new-model
 vectors or are failed and the required failed-value attempts below are
@@ -537,7 +537,7 @@ ingest availability gate runs the same probes, except `supervisor` and
 probe panic there does not stop ingest: it proceeds, as it does after a probe
 read error or timeout.
 
-The [Topic block](../reference/surfaces.md#topic-block) of status is read the
+The [Topic block](../reference/status-callers.md#topic-block) of status is read the
 same way: a Topic read that fails, panics or does not finish within the probe
 timeout omits the `topics` block, writes no `recovered panic` line, and leaves
 the paths and every other element unaffected.
@@ -545,7 +545,7 @@ the paths and every other element unaffected.
 Status answers every caller and never refuses; in a connector deployment
 and under a config problem, what it shows depends on the caller. The tiers
 and fields are in
-[Caller-scoped status](../reference/surfaces.md#caller-scoped-status).
+[Caller-scoped status](../reference/status-callers.md#caller-scoped-status).
 
 ### Connector health and backfilling
 
@@ -558,7 +558,7 @@ it has one. Health is per instance and
 names no conversation, so every caller sees the same, except the per-method
 request counts and the bots behind a DM-list warning, which only admin sees.
 The fields are in
-[Connector deployment status](../reference/surfaces.md#connector-deployment-status).
+[Connector deployment status](../reference/status.md#connector-deployment-status).
 
 - **Backfilling is healthy.** An instance reports `backfilling` while any
   of its conversations is still backfilling, unless the instance failed as
@@ -571,7 +571,7 @@ The fields are in
 - **Per-conversation progress is in the rows.** Each conversation a caller
   can see has a row whose `backfill` reads `in_progress` until its backfill
   reaches the present, then `complete`, with its fetched and stored counts
-  ([Caller-scoped status](../reference/surfaces.md#caller-scoped-status)).
+  ([Caller-scoped status](../reference/status-callers.md#caller-scoped-status)).
 - **Rate limited is healthy too.** An instance shows `rate_limited` (and
   `"rate_limited": true`, kept under any state that outranks it) as soon as
   its source asks it to slow down, until a cycle meets no limit or panic
@@ -646,7 +646,7 @@ keep answering throughout an upgrade and while the query path is
 missing while the database holds instance data; `visibility.yaml` invalid;
 or the pair breaking the cross-file rule), `recall serve` does not start, so
 only the CLI commands answer until the problem is fixed. See
-[Poster availability and logging](../reference/surfaces.md#poster-availability-and-logging).
+[Poster availability and logging](../reference/posters.md#poster-availability-and-logging).
 
 The membership reads (`recall poster conversations`,
 `recall conversation members` and their MCP tools) answer on the same terms
@@ -654,7 +654,7 @@ throughout an upgrade and while either path is `not_operational`. They
 differ in one way: they pass the caller check of a connector deployment, so
 a refused caller is refused in any state, and under a config problem every
 caller is refused. See
-[Membership availability and logging](../reference/surfaces.md#membership-availability-and-logging).
+[Membership availability and logging](../reference/membership.md#membership-availability-and-logging).
 In a connector deployment whose embedder alone is down, poster and
 membership reads answer alongside browse and lexical (see
 [Connector deployments: degraded query modes](#connector-deployments-degraded-query-modes)).
@@ -694,7 +694,7 @@ cannot be opened or read gives `database unavailable` at tier 2, before caller
 and argument checks. With the database available, caller and targeting checks
 and all tier-5 argument or cursor validation precede tier 6. The terminal
 whole-query rejection follows every other check; the exact texts and conditions
-are in the [Topic error catalogue](../reference/surfaces.md#errors).
+are in the [Topic error catalogue](../reference/topic-overview.md#errors).
 
 An upgrade, a down chunker or tail, no ingest source and connector health never
 refuse a Topic call. The message query-path state therefore does not determine
@@ -716,7 +716,7 @@ A caller cannot keep lexical retrieval serving while semantic is broken.
 
 #### Connector deployments: degraded query modes
 
-In a [connector deployment](../reference/surfaces.md#connector-deployments),
+In a [connector deployment](../reference/connector-deployments.md),
 enforced or disabled, the query path is degraded rather than fully refused
 while all of these hold: the embedder is down, the database is available and
 no upgrade is in progress. Then:
@@ -728,7 +728,7 @@ no upgrade is in progress. Then:
   (or its probe-timeout form, `embedding backend unavailable: timeout after
   <duration>`), with the same bytes and `request_id` placement as any other
   availability refusal
-  ([Query-refusal request id](../reference/surfaces.md#query-refusal-request-id)).
+  ([Query-refusal request id](../reference/query-results.md#query-refusal-request-id)).
   A query with text and no mode is a semantic query and is refused. A
   semantic or hybrid continuation is refused like a fresh query, carrying
   its cursor's `request_id`. Hybrid never runs as lexical: an unserved mode
@@ -742,7 +742,7 @@ no upgrade is in progress. Then:
   embedder reason until then.
 - **Caller checks still run first.** A refused caller gets its caller
   refusal, not the availability refusal
-  ([Caller refusals](../reference/surfaces.md#caller-refusals)).
+  ([Caller refusals](../reference/connector-deployments.md#caller-refusals)).
 - **Status lists the served modes** in `query_modes_served`
   ([JSON shape](#json-shape)).
 
@@ -810,7 +810,7 @@ configured, enabled or not, never reports it.
 The four connector reasons apply to the ingest path only, in a connector
 deployment. The three per-instance reasons name enabled instances only;
 `<state>` is the instance's recorded state (see
-[Connector deployment status](../reference/surfaces.md#connector-deployment-status)).
+[Connector deployment status](../reference/status.md#connector-deployment-status)).
 `connector health unavailable` names no instance: the read of every enabled
 instance's health failed, timed out or panicked. The ingest path carries one
 reason, chosen in this order:
@@ -909,7 +909,7 @@ queried state directory; its fields are in the
 `mode_warnings`, `config_problem`, `admin_secret`, `connectors`, `caller`,
 `conversations` and `topics` are present only in a connector deployment or
 under a config problem; see
-[Connector deployment status](../reference/surfaces.md#connector-deployment-status)
-and [Caller-scoped status](../reference/surfaces.md#caller-scoped-status).
+[Connector deployment status](../reference/status.md#connector-deployment-status)
+and [Caller-scoped status](../reference/status-callers.md#caller-scoped-status).
 
 `state` serializes as exactly `"operational"` or `"not_operational"`.

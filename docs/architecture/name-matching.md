@@ -7,10 +7,10 @@ accrued and stored, and the lookup form on each stored name, are in
 [ingester.md §1c](ingester.md#posters-names-and-the-observation-sequence-007)
 and [§1e](ingester.md#name-accrual) and are not repeated here. The
 lookup operation and its surfaces are in the
-[surface reference](../reference/surfaces.md#recall-poster-lookup).
+[surface reference](../reference/posters.md#recall-poster-lookup).
 
 The current table values and threshold are in the surface reference's
-[Name matching](../reference/surfaces.md#name-matching) section. This
+[Name matching](../reference/posters.md#name-matching) section. This
 doc gives the rules those values sit in, not the values themselves.
 
 ---

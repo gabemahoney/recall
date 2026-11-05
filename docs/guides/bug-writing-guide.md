@@ -12,6 +12,6 @@ expected and actual results, and logs. One bug per report.
   failure, give the `go test` or `make release-validate` command, the
   failing test's name, and whether the untagged suite also fails.
 - **Expected result:** cite the contract when there is one
-  (docs/reference/surfaces.md, another public contract or an architecture
-  doc). A difference between surfaces is a bug unless
-  docs/reference/surfaces.md lists it as deliberate.
+  (docs/reference/, another public contract or an architecture doc). A
+  difference between surfaces is a bug unless docs/reference/surfaces.md
+  lists it as deliberate.

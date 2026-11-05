@@ -1,0 +1,357 @@
+# Status
+
+[`recall status`](#recall-status) and [`recall_status`](#recall_status). What
+each caller sees in a connector deployment is in
+[Caller-scoped status](status-callers.md#caller-scoped-status) and
+[Topic block](status-callers.md#topic-block); the supervisor's part is in
+[Supervisor block](surfaces.md#supervisor-block).
+
+## `recall status`
+
+```
+recall status [--json] [--state-dir <path>]
+              [--principal <id> | --principal-env <VAR>]
+```
+
+Report availability of the query and ingest paths. It exits 0 whatever the
+paths' states: a down path is data, not an error. Status never refuses: it
+keeps working in a [connector deployment](connector-deployments.md) and under a
+config problem, and reports both
+([Connector deployment status](#connector-deployment-status)). There, what it
+shows also depends on the [declared caller](surfaces.md#caller-declaration);
+in open mode the declaration is ignored.
+
+| Flag | Notes |
+|------|-------|
+| `--json` | Emit the `availability.Status` struct as JSON. |
+| `--principal <id>`, `--principal-env <VAR>` | Global flags: the caller whose view status shows in a connector deployment or under a config problem. Ignored in open mode. |
+
+Table mode, in open mode with no upgrade in progress:
+
+```
+PATH    STATE            REASON
+query   operational      -
+ingest  not_operational  no ingest source configured
+```
+
+During an upgrade both paths read `not_operational` with the upgrade reason,
+and an upgrade line follows the path table:
+
+```
+PATH    STATE            REASON
+query   not_operational  upgrade in progress: re-embedded 42 of 1000
+ingest  not_operational  upgrade in progress: re-embedded 42 of 1000
+upgrade: re-embedded 42 of 1000
+```
+
+The counts reach only admin and open mode; every other caller in a connector
+deployment or under a config problem sees `upgrade: in progress` and the bare
+reason `upgrade in progress`, in status and in query refusals (see
+[Upgrade counts are admin-only](../operator/upgrade-and-availability.md#upgrade-counts-are-admin-only)).
+The line also reads `upgrade: in progress` while the total is still 0.
+
+In a connector deployment whose embedder alone is down (database available,
+no upgrade), the query path reads `not_operational` with
+`embedding backend unavailable`, and every caller gets one more line after the
+path table, before any upgrade line:
+
+```
+query modes served: browse, lexical
+```
+
+It is absent otherwise and never in open mode
+([Connector deployments: degraded query modes](../operator/upgrade-and-availability.md#connector-deployments-degraded-query-modes)).
+
+JSON during an upgrade:
+
+```json
+{
+  "query":  {"state": "not_operational", "reason": "upgrade in progress: re-embedded 42 of 1000"},
+  "ingest": {"state": "not_operational", "reason": "upgrade in progress: re-embedded 42 of 1000"},
+  "upgrade": {"in_progress": true, "done": 42, "total": 1000}
+}
+```
+
+`upgrade` is omitted when no upgrade is in progress, and carries `in_progress`
+alone for a caller the counts are withheld from. `query_modes_served`, after
+`ingest`, is the served-modes line as an array, `["browse", "lexical"]`, under
+the same condition (see
+[JSON shape](../operator/upgrade-and-availability.md#json-shape)).
+
+When no connector instance is configured (open mode, or a `connectors.yaml`
+listing none), or a recall config file is invalid, the ingest path reports
+`not_operational` with `no ingest source configured`. An upgrade, database,
+embedder or chunker reason comes before it; a deployment with at least one
+instance configured, enabled or not, never reports it
+([Reason strings](../operator/upgrade-and-availability.md#reason-strings)).
+
+### Connector deployment status
+
+In a connector deployment, or under a config problem (an invalid
+`connectors.yaml` or `visibility.yaml`, a missing `connectors.yaml` while the
+database holds instance data, or a pair breaking the cross-file rule), status
+adds up to five service-level elements. In open mode none appears. They carry
+no conversation, poster or member identity and no secret, so every caller sees
+the same, apart from the connector request counts and the poster IDs behind a
+DM-list warning, which only admin sees. Status writes no disabled-mode warning
+on stderr; it carries it in its output.
+
+| Element | When | Table line |
+|---------|------|------------|
+| **Mode**: `enforced` or `disabled`; `undetermined` under a config problem | Always, outside open mode | `mode: <mode>`, after the path rows and any upgrade line |
+| **Mode warnings**: the fixed [disabled-mode warning](connector-deployments.md#disabled-mode) | Disabled mode only | `mode warning: <warning>`, after the mode line |
+| **Config problem**: the file, the problem and where it is, never a value from the file | Under a config problem, and without `visibility.yaml` (code `visibility_config_missing`; the mode stays `enforced`) | `config problem: <message>`, after the mode and warning lines |
+| **Admin secret**: `absent`, `rejected`, `insecure` or `present`; admin is enabled only in `present`. Never the secret or anything derived from it. What each state means is in the [operator setup guide](../operator/setup.md#secrets-file-states) | Every connector deployment and, on the CLI, under a config problem | `admin secret: <state>`, after the mode and config-problem lines |
+| **Connector health**: one entry per enabled instance, sorted by name (fields below) | A connector deployment with an enabled instance whose health could be read; omitted under a config problem | A `CONNECTOR` table before the supervisor block (`-` for an absent value), followed for admin by the request table and the DM-list table |
+
+In a connector deployment the ingest path is also `not_operational` when an
+enabled instance is in `auth` error, has had no successful cycle within 5
+minutes, or its health cannot be read. A backfilling instance with a recent
+successful cycle is healthy, and so is one that is rate limited or reports
+`conversation_unavailable` for a conversation. The texts are in
+[Reason strings](../operator/upgrade-and-availability.md#reason-strings).
+
+Instance `work` stopped at a malformed line 8 for more than 5 minutes, for a
+caller that declares nothing:
+
+```
+PATH    STATE            REASON
+query   operational      -
+ingest  not_operational  connector instance "work": no successful cycle within 5 minutes (state malformed_source)
+mode: enforced
+admin secret: present
+CONNECTOR  STATE             LINE  LAST_SUCCESSFUL_CYCLE
+work       malformed_source  8     2026-10-05T20:25:01Z
+caller: missing
+```
+
+```json
+{
+  "query": {
+    "state": "operational"
+  },
+  "ingest": {
+    "state": "not_operational",
+    "reason": "connector instance \"work\": no successful cycle within 5 minutes (state malformed_source)"
+  },
+  "mode": "enforced",
+  "admin_secret": {
+    "state": "present"
+  },
+  "connectors": [
+    {
+      "name": "work",
+      "state": "malformed_source",
+      "line": 8,
+      "last_successful_cycle_at": "2026-10-05T20:25:01Z"
+    }
+  ],
+  "caller": {
+    "state": "missing"
+  }
+}
+```
+
+A `kind: slack` instance with a 30-day horizon, a 7-day re-read window and the
+default rescan settings (7 days every 15 minutes), rate limited after a recent
+successful cycle. `THREAD_HORIZON`, `REREAD_WINDOW` and `RATE_LIMITED` appear
+whenever an instance has thread windows or is rate limited; `RESCAN_WINDOW` and
+`RESCAN_PERIOD` whenever one has a rescan window or period. A table of JSONL
+instances only keeps the first four columns:
+
+```
+CONNECTOR  STATE         LINE  LAST_SUCCESSFUL_CYCLE  THREAD_HORIZON  REREAD_WINDOW  RESCAN_WINDOW  RESCAN_PERIOD  RATE_LIMITED
+work       rate_limited  -     2026-10-05T11:59:30Z   720h0m0s        168h0m0s       168h0m0s       15m0s          true
+```
+
+```json
+{
+  "name": "work",
+  "state": "rate_limited",
+  "last_successful_cycle_at": "2026-10-05T11:59:30Z",
+  "rate_limited": true,
+  "thread_horizon": "720h0m0s",
+  "thread_reread_window": "168h0m0s",
+  "rescan_window": "168h0m0s",
+  "rescan_period": "15m0s"
+}
+```
+
+Admin's view adds, after the connector table and before the caller line, one
+row per instance and method, and in the entry, after `rescan_period`, the
+`request_counts`:
+
+```
+CONNECTOR  METHOD                 REQUESTS_LAST_60_MINUTES  BUSIEST_MINUTE
+work       conversations.history  64                        6
+work       conversations.info     60                        2
+work       conversations.members  60                        2
+work       conversations.replies  18                        7
+work       users.info             9                         4
+```
+
+```json
+"request_counts": [
+  {"method": "conversations.history", "last_60_minutes": 64, "busiest_minute": 6},
+  {"method": "conversations.info", "last_60_minutes": 60, "busiest_minute": 2},
+  {"method": "conversations.members", "last_60_minutes": 60, "busiest_minute": 2},
+  {"method": "conversations.replies", "last_60_minutes": 18, "busiest_minute": 7},
+  {"method": "users.info", "last_60_minutes": 9, "busiest_minute": 4}
+]
+```
+
+When `dm_bots_only` leaves out two bots whose DM with the token owner would
+otherwise be included (`work:U0EXAMPLE04` and `work:U0EXAMPLE05`), every
+caller's table gains a last column with the bot count (`-` for an instance
+without a warning), present only when some instance has a warning, and every
+caller's entry ends with `"dm_list_warning": {"bot_count": 2}`:
+
+```
+CONNECTOR  STATE  LINE  LAST_SUCCESSFUL_CYCLE  THREAD_HORIZON  REREAD_WINDOW  RESCAN_WINDOW  RESCAN_PERIOD  RATE_LIMITED  DM_LIST_WARNING_BOTS
+work       ok     -     2026-10-05T11:59:30Z   720h0m0s        168h0m0s       168h0m0s       15m0s          false         2
+```
+
+Admin's view adds, after the request table, one row per instance and excluded
+bot, and admin's entry carries the IDs:
+
+```
+CONNECTOR  DM_LIST_EXCLUDED_POSTER
+work       work:U0EXAMPLE04
+work       work:U0EXAMPLE05
+```
+
+```json
+"dm_list_warning": {
+  "bot_count": 2,
+  "poster_ids": ["work:U0EXAMPLE04", "work:U0EXAMPLE05"]
+}
+```
+
+In disabled mode, without `visibility.yaml`, and under a config problem (here
+an instance named `slack`, which is reserved), the table adds respectively:
+
+```
+mode: disabled
+mode warning: visibility enforcement is disabled (enforce: false in visibility.yaml): every caller sees everything
+admin secret: present
+```
+
+```
+mode: enforced
+config problem: visibility config missing
+admin secret: present
+```
+
+```
+mode: undetermined
+config problem: connectors config "<state-dir>/connectors.yaml" invalid: reserved instance name (key instances[0].name, line 2)
+admin secret: present
+```
+
+In disabled mode the JSON carries `"mode": "disabled"` and
+`"mode_warnings": ["visibility enforcement is disabled (enforce: false in visibility.yaml): every caller sees everything"]`.
+The config-problem JSON:
+
+```json
+"mode": "undetermined",
+"config_problem": {
+  "file": "<state-dir>/connectors.yaml",
+  "problem": "reserved_name",
+  "key": "instances[0].name",
+  "line": 2,
+  "message": "connectors config \"<state-dir>/connectors.yaml\" invalid: reserved instance name (key instances[0].name, line 2)"
+},
+"admin_secret": {
+  "state": "present"
+}
+```
+
+| Field | Meaning |
+|-------|---------|
+| `mode` | `enforced`, `disabled` or `undetermined`. Absent in open mode. `recall_status` reports the deployment `recall serve` resolved at start, so only the CLI reports `undetermined`, and only the CLI reports a `visibility.yaml` deleted while serve runs. |
+| `mode_warnings` | Disabled mode only: a list holding the fixed disabled-mode warning. |
+| `config_problem` | Under a config problem, and in a connector deployment without `visibility.yaml`. |
+| `config_problem.file` | `connectors.yaml` or `visibility.yaml`; `connectors.yaml` for the cross-file rule. |
+| `config_problem.problem` | The problem's stable code (table below). |
+| `config_problem.key` | The schema key, such as `cycle_interval`, `instances[0].name` (0-based entry index), `instances[0]` for an unknown key inside an entry, or a root key of `visibility.yaml` such as `grants`. Absent when none applies. |
+| `config_problem.line` | 1-based line in the file. Absent when none applies or is known (for the cross-file rule, when `cycle_interval` is unset). |
+| `config_problem.instance` | Name-permanence problems only: the instance that holds data but has no entry, named from the database, not the file. |
+| `config_problem.pair_file`, `pair_key`, `pair_line` | Cross-file rule only: the path of `visibility.yaml`, `membership_max_age`, and its 1-based line (absent when the key is unset). |
+| `config_problem.message` | The one-line problem text: the same text serve's startup refusal and the query and membership-read refusals show (`visibility config missing` for that condition); an annotate shows a config-file problem's text to admin only. |
+| `admin_secret.state` | `absent`, `rejected`, `insecure` or `present`. Present in a connector deployment and under a config problem. The CLI reads the secrets file on every invocation; `recall_status` reports what serve read at start. |
+| `connectors` | Followed only by `caller`, `conversations` and `topics` ([Caller-scoped status](status-callers.md#caller-scoped-status)). |
+| `connectors[].name` | The instance name. |
+| `connectors[].state` | `ok`, `backfilling`, or an error class: `auth`, `rate_limited`, `conversation_unavailable`, `source_unavailable`, `malformed_source` or `internal`. Absent until health is first recorded (a completed cycle, a rate limit, or a recovered factory or loop panic). A recovered panic records `internal` if its health write succeeds, keeps the last successful cycle and clears `line` and `rate_limited`. `auth`: the source refused the credentials; the instance stops reading, retries at most every 5 minutes and recovers once they are fixed ([Connector health and backfilling](../operator/upgrade-and-availability.md#connector-health-and-backfilling)). `conversation_unavailable`: a configured conversation could not be read; the others are read and the cycle succeeds. While any conversation is backfilling, `backfilling` outranks `conversation_unavailable` and `rate_limited`; only a whole-instance failure such as `auth` outranks it. |
+| `connectors[].line` | `malformed_source` only: the 1-based line of the bad record. |
+| `connectors[].last_successful_cycle_at` | End of the last successful cycle, UTC, to the second. Absent when none has succeeded. |
+| `connectors[].rate_limited` | `true` from the first rate limit a cycle meets, shown at once while the instance waits it out, until a cycle meets none or panic recovery clears it, whatever `state` is. Absent otherwise. Table: `RATE_LIMITED`, `true` or `false`. |
+| `connectors[].thread_horizon` | `kind: slack` only: the configured `thread_horizon` as a Go duration (`720h0m0s` for 30 days); [replies to older threads are not tracked](connector-deployments.md#replies-to-old-threads-are-not-tracked). |
+| `connectors[].thread_reread_window` | `kind: slack` only: D, the newest stretch of history each cycle re-reads for thread activity, as a Go duration; equal to the horizon by default (see [Replies to threads older than D](connector-deployments.md#replies-to-threads-older-than-d)). |
+| `connectors[].rescan_window`, `rescan_period` | An instance that runs a trailing rescan (`kind: slack`): how far back and how often it re-reads messages and replies for source edits and deletes, as Go durations (`168h0m0s` and `15m0s` by default); an edit or delete inside the window shows within about the period plus one `cycle_interval` ([Edits and deletes older than the rescan window](connector-deployments.md#edits-and-deletes-older-than-the-rescan-window)). Absent for `kind: jsonl`; `-` in the table. |
+| `connectors[].request_counts` | Admin only: one entry per source method called in the last 60 minutes (the current UTC minute and the 59 before it), ordered by method, never per conversation. Absent when no request was sent in the window. Recorded at the end of each cycle, so they exclude the running cycle. |
+| `connectors[].request_counts[]` | `method` (for `kind: slack` the Web API method), `last_60_minutes` (every request, whatever its answer) and `busiest_minute` (the most in any one minute of the window). |
+| `connectors[].dm_list_warning` | `dm_bots_only` leaves out bots whose DM with the token owner would otherwise be included (each in an allowlisted channel or on `dm_bots_add`, with its bot flag true). Every caller sees it, refused, undeclared and disabled-mode callers included. A bot in no allowlisted channel and on no list never counts. Absent when none is left out, including when `dm_bots_only` is unset or `dm_include` is `false`. It is the last successful DM listing's, so a failed listing keeps it and it survives a restart. |
+| `connectors[].dm_list_warning.bot_count` | The number of bots left out, at least 1. |
+| `connectors[].dm_list_warning.poster_ids` | Admin only: the left-out bots' poster IDs, ascending, because naming them would reveal that those DMs exist. |
+
+| `problem` code | Problem text in `message` |
+|----------------|---------------------------|
+| `file_unreadable` | `file unreadable` |
+| `unparsable` | `not parsable as YAML` |
+| `unknown_key` | `unknown key` |
+| `wrong_type` | `value of the wrong type` |
+| `empty_value` | `empty value` |
+| `required_key_missing` | `required key missing or empty` |
+| `unknown_kind` | `unknown instance kind` |
+| `path_not_absolute` | `path not absolute` |
+| `malformed_name` | `malformed instance name` |
+| `reserved_name` | `reserved instance name` |
+| `duplicate_name` | `duplicate instance name` |
+| `malformed_duration` | `malformed duration` |
+| `non_positive_duration` | `duration not positive` |
+| `cycle_below_minimum` | `cycle_interval below 1s` |
+| `budget_not_below_cycle` | `backfill_budget not less than cycle_interval` |
+| `cycle_not_below_membership_max_age` | `cycle_interval not less than membership_max_age` (the cross-file rule; the full text names both files and both keys) |
+| `missing_with_instance_data` | `file missing while the database holds instance data` |
+| `instance_omitted` | `no entry for an instance that holds instance data` |
+| `malformed_channel_id` | `malformed conversation ID` (a `channels` entry of a `kind: slack` instance) |
+| `malformed_user_id` | `malformed user ID` (a `dm_bots_add` or `dm_bots_only` entry of a `kind: slack` instance) |
+| `malformed_token_key` | `token_key not a valid secrets-file key name` |
+| `token_key_is_admin_key` | `token_key names the admin secret's key` |
+| `reread_window_over_horizon` | `thread_reread_window longer than thread_horizon` |
+| `malformed_poster_id` | `malformed poster ID` (`visibility.yaml`) |
+| `malformed_conversation_ref` | `malformed conversation reference` (`visibility.yaml`) |
+| `visibility_config_missing` | `visibility config missing` (the whole message; not an invalid config, the mode stays `enforced`) |
+
+The codes `visibility.yaml` shares with `connectors.yaml` (`file_unreadable`,
+`unparsable`, `unknown_key`, `wrong_type`, `empty_value`,
+`malformed_duration`, `non_positive_duration`) carry the same texts there, in
+`visibility config "<path>" invalid: <problem>`. The cross-file message, with
+each `, line <n>` left out when that key is unset:
+
+```
+connectors config "<path>" and visibility config "<path>" invalid together: cycle_interval not less than membership_max_age (connectors.yaml key cycle_interval, line <n>; visibility.yaml key membership_max_age, line <n>)
+```
+
+Several problems report one: `connectors.yaml` first, then `visibility.yaml`,
+then the pair. The schemas are in the operator setup guide:
+[`connectors.yaml`](../operator/setup.md#3a-connectorsyaml-and-the-jsonl-format)
+and [`visibility.yaml`](../operator/setup.md#3d-visibilityyaml).
+
+## `recall_status`
+
+Takes no arguments, never refuses, and returns the `availability.Status` struct
+`recall status --json` emits, with the same presence rules for every element:
+the supervisor block, `query_modes_served`, the connector deployment elements,
+the caller block, conversation rows and Topic block, scoped to the caller
+declared in the `X-Recall-Principal` header exactly as the CLI scopes them.
+
+Where the two differ, it is because serve reports its own process: the
+deployment and admin-secret state it resolved at start, and the connector
+entries' `thread_horizon`, `thread_reread_window`, `rescan_window`,
+`rescan_period` and the set of enabled instances from its own
+`connectors.yaml`. After an edit without a serve restart, one-shot
+`recall status` shows the new values while `recall_status` reports the old.
+The supervisor block and connector health are read from durable state, so both
+surfaces return the same for the same state directory; for conversation rows
+see [Caller-scoped status](status-callers.md#caller-scoped-status).

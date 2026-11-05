@@ -407,7 +407,7 @@ The recall supervisor keeps three children running: `recall serve` and its
 two sidecars, the embedder (embedding model) and the chunker (chunking
 model). A respawn loop keeps the supervisor running. The supervisor reads its
 launch parameters from its own config file at every start. It is CLI-only;
-the command reference is [`recall supervise`](../reference/surfaces.md#recall-supervise-cli-only).
+the command reference is [`recall supervise`](../reference/operator-commands.md#recall-supervise-cli-only).
 
 Requirements: bash 5.1 or newer as the first `bash` on
 `/usr/local/bin:/usr/bin:/bin`, and `flock` and `setsid` from util-linux.
@@ -664,7 +664,7 @@ command; passing it is refused (see [State directory](#supervised-state-director
 #### Bots across serve restarts and reboots
 
 A bot's recall MCP entry runs the stdio bridge,
-[`recall mcp-stdio`](../reference/surfaces.md#recall-mcp-stdio), which waits
+[`recall mcp-stdio`](../reference/mcp.md#recall-mcp-stdio), which waits
 for serve and never exits because serve is down. A bot started before serve,
 as at boot, and a bot kept running across `recall supervise restart serve`
 or a supervisor stop and start, gets recall once serve is up, with no
@@ -776,7 +776,7 @@ port (default `8080`).
 #### MCP attach check
 
 A fresh MCP client session reaches serve through the stdio bridge,
-[`recall mcp-stdio`](../reference/surfaces.md#recall-mcp-stdio). Status does
+[`recall mcp-stdio`](../reference/mcp.md#recall-mcp-stdio). Status does
 not report serve's MCP port; confirm that serve listens on
 `serve.mcp_port` (default `7318`) before you attach. The `Process` column
 names `recall`:
@@ -858,7 +858,7 @@ ADMIN_CALLER="$(sed -n 's/^admin_secret=//p' "$f")" \
 Without `--json` the same values are in the conversation table's `BACKFILL`,
 `FETCHED`, `STORED` and `LAG` columns, and the request counts in the
 `CONNECTOR METHOD REQUESTS_LAST_60_MINUTES BUSIEST_MINUTE` table. Every field is described in
-[Caller-scoped status](../reference/surfaces.md#caller-scoped-status). The
+[Caller-scoped status](../reference/status-callers.md#caller-scoped-status). The
 check reads only; it changes nothing.
 
 ### Respawn loop
@@ -1428,7 +1428,7 @@ work       ok     -     2026-10-05T20:25:00Z
 `admin secret: absent` means no admin secret is written yet (see
 [Secrets file states](#secrets-file-states)). Every status
 field is described under
-[`recall status`](../reference/surfaces.md#connector-deployment-status) in the
+[`recall status`](../reference/status.md#connector-deployment-status) in the
 surface reference.
 
 ### Cycle settings
@@ -1565,7 +1565,7 @@ recall: connectors config "<state-dir>/connectors.yaml" invalid: file missing wh
 ```
 
 The surface reference lists the
-[problem codes and status fields](../reference/surfaces.md#connector-deployment-status).
+[problem codes and status fields](../reference/status.md#connector-deployment-status).
 
 ### A connector deployment is permanent
 
@@ -1595,7 +1595,7 @@ covers the mark and the refusal order). In a connector deployment:
 - `recall status` and `recall_status` keep working and report the mode and
   the admin secret's state, and show each caller only the conversations it
   can see (admin: every conversation, with its lag), plus a
-  [Topic block](../reference/surfaces.md#topic-block): an accepted bot's own
+  [Topic block](../reference/status-callers.md#topic-block): an accepted bot's own
   Topic figures, admin's totals;
 - the poster reads (`recall poster list|get|lookup`,
   `recall_poster_list|get|lookup`) keep working and return the same records
@@ -1618,7 +1618,7 @@ without it, reads stay gated exactly as above. Removing `visibility.yaml`
 never opens anything either (see
 [Invalid or deleted file](#invalid-or-deleted-file)). The refusal order and
 texts are in
-[Connector deployments](../reference/surfaces.md#connector-deployments).
+[Connector deployments](../reference/connector-deployments.md).
 
 ### The restart rule
 
@@ -1733,7 +1733,7 @@ answer only within the caller's visible conversations. Before ingesting a
 source, decide whether
 its posters' names and name changes may be visible to every caller. The
 operations are described in the
-[surface reference](../reference/surfaces.md#poster-records).
+[surface reference](../reference/posters.md).
 
 ### What recall knows about names
 
@@ -1763,7 +1763,7 @@ lookup with its cursor, the remaining pages may leave that poster out or list
 it again. Lookups over names that do not change while they are paged are
 complete, with no poster listed twice. Callers that need a consistent answer
 after names may have changed start the lookup again without the cursor. The
-[surface reference](../reference/surfaces.md#poster-lookup-results) describes
+[surface reference](../reference/posters.md#poster-lookup-results) describes
 the lookup results.
 
 ### Replies to old threads are not tracked
@@ -2098,7 +2098,7 @@ per location. It reads the
 secrets file itself, which makes it the one documented exception to the
 [reader list](#who-reads-it). The full matching, location and output contract
 is in the
-[surface reference](../reference/surfaces.md#recall-secrets-check-exposure-cli-only-operator-only).
+[surface reference](../reference/operator-commands.md#recall-secrets-check-exposure-cli-only-operator-only).
 
 Run it with recall running under the supervisor, so every location can be
 searched, with the same environment as your other recall commands:
@@ -2397,7 +2397,7 @@ declaration. Use one of two forms:
 
 The flag semantics are in the surface reference under
 [Caller declaration](../reference/surfaces.md#caller-declaration) and
-[`recall mcp-stdio`](../reference/surfaces.md#recall-mcp-stdio).
+[`recall mcp-stdio`](../reference/mcp.md#recall-mcp-stdio).
 `--mcp-port` must equal serve's port (to confirm it, see the
 [MCP attach check](#mcp-attach-check)).
 
@@ -2680,7 +2680,7 @@ restart serve, or accept the exclusion and leave the warning. A bot in no
 allowlisted channel and on neither list, such as an integration bot the
 owner talks to directly, is left out with no warning: add it to
 `dm_bots_add` to read its DM. The fields are in
-[Connector deployment status](../reference/surfaces.md#connector-deployment-status),
+[Connector deployment status](../reference/status.md#connector-deployment-status),
 and reading the warning in
 [Connector health and backfilling](upgrade-and-availability.md#connector-health-and-backfilling).
 
@@ -2885,7 +2885,7 @@ carries `request_counts`, one element per Web API method called in the last
 `--json` the same counts are the `CONNECTOR METHOD REQUESTS_LAST_60_MINUTES BUSIEST_MINUTE`
 table after the connector table. The counts are written at the end of each
 cycle, so a cycle in progress is not yet included. Every field is described
-in [Connector deployment status](../reference/surfaces.md#connector-deployment-status).
+in [Connector deployment status](../reference/status.md#connector-deployment-status).
 
 ### Rate limited and `auth`
 
@@ -2994,13 +2994,13 @@ to that Topic is stored, but a 4,500-byte value passes `max_value_bytes` and is
 refused with `values[<i>]: 8564 bytes with the Topic's keys exceeds the
 8000-byte embedding bound` (4,500 + 4,000 + 64 = 8,564). The refusal changes
 nothing. The rules and texts are in
-[The embedding bound](../reference/surfaces.md#the-embedding-bound) of the
+[The embedding bound](../reference/topic-data.md#the-embedding-bound) of the
 Topics chapter.
 
 An alias add is checked against the same bound: the Topic's largest value, plus
 the key size it would have after the call, plus 64, must stay within B. The key
 size is the key bytes plus one per key after the first (see
-[Keys and aliases](../reference/surfaces.md#keys-and-aliases)). With the default
+[Keys and aliases](../reference/topic-data.md#keys-and-aliases)). With the default
 caps (`max_value_bytes: 4096`, `max_key_bytes: 256`), a Topic holding a
 4,096-byte value leaves 8,000 - 64 - 4,096 = 3,840 bytes of key size, for example
 15 keys of 255 bytes (3,825 plus 14 separators is 3,839). A sixteenth 255-byte
@@ -3008,11 +3008,11 @@ alias passes `max_key_bytes` and every other cap and is still refused, because t
 sum passes B: this is why an alias add can be refused within every cap. The
 refusal changes nothing, and removing keys never fails the bound. The text and
 the tier order are in
-[The alias-add bound](../reference/surfaces.md#the-alias-add-bound).
+[The alias-add bound](../reference/topic-data.md#the-alias-add-bound).
 
 A merge can also be refused within every cap: the largest value of either
 Topic, both Topics' keys (including separators), and the overhead must fit
-within B. See [The merge bound](../reference/surfaces.md#the-merge-bound).
+within B. See [The merge bound](../reference/topic-data.md#the-merge-bound).
 
 ### Topic query deployment rule
 
@@ -3226,7 +3226,7 @@ alias add confirms `set` and alias remove confirms `not_set`; merge confirms
 result without extra values, keys, usage or embedding work. The stdio bridge
 reconnects and retries each of these six writes once after connection loss,
 keeping the arguments and caller declaration unchanged. The complete
-[current-key result and retry contract](../reference/surfaces.md#topic-write-results-and-retries)
+[current-key result and retry contract](../reference/topic-overview.md#topic-write-results-and-retries)
 covers missing targets and concurrent writes.
 
 ### How Topic writes are bounded
@@ -3244,7 +3244,7 @@ holds SQLite's shared write lock. These bounds need no setting:
   each call within 1 MiB of raw text too. Use explicit bounded calls for
   larger lists; each is independently atomic. Delete and merge are exempt
   from the supplied-item limit. The complete input rules are in
-  [Topic input](../reference/surfaces.md#topic-input).
+  [Topic input](../reference/topic-data.md#topic-input).
 - A permitted add, remove or alias add whose checks exceed the read bounds,
   or a merge whose from-Topic holds more than 1,000 live values, is
   staged under the bot's write lease: it runs in batches,
@@ -3263,12 +3263,12 @@ holds SQLite's shared write lock. These bounds need no setting:
   renewal of the lease, then they proceed.
 
 What a caller sees while a write waits, and how an interrupted add ends, is
-in [Large adds](../reference/surfaces.md#large-adds); a staged remove behaves the
+in [Large adds](../reference/topic-writes.md#large-adds); a staged remove behaves the
 same way, as
-[Removing values and deleting Topics](../reference/surfaces.md#removing-values-and-deleting-topics)
+[Removing values and deleting Topics](../reference/topic-writes.md#removing-values-and-deleting-topics)
 says, and so does a staged alias add, as
-[Staged alias adds](../reference/surfaces.md#staged-alias-adds) says. Merges follow
-[Staged merges](../reference/surfaces.md#staged-merges).
+[Staged alias adds](../reference/topic-writes.md#staged-alias-adds) says. Merges follow
+[Staged merges](../reference/topic-writes.md#staged-merges).
 
 **Space is reclaimed after the call returns.** A remove or delete takes values
 out of every result at once, and a merge collapses duplicate values and removes
@@ -3307,7 +3307,7 @@ it returns no rows. A `list` page holds 25 Topics unless `--k` says otherwise,
 so a bot with more Topics needs the delete-and-list cycle more than once. A
 `delete` reports `state: absent`, including when the Topic is already missing.
 With unchanged relevant state, a repeat returns the same result. The commands are in
-[`recall topic delete`](../reference/surfaces.md#recall-topic-delete).
+[`recall topic delete`](../reference/topic-writes.md#recall-topic-delete).
 
 ---
 
@@ -4842,7 +4842,7 @@ grace to stop before it closes the store.
 
 **Fault containment.** A panic while serving one MCP tool call fails only that
 call — the caller gets the generic
-[internal-error tool result](../reference/surfaces.md#internal-errors) — and
+[internal-error tool result](../reference/mcp.md#internal-errors) — and
 the process keeps running. The panic value and stack go to `recall serve`'s
 stderr as one entry:
 
@@ -4977,8 +4977,8 @@ refused annotates write no row. Poster reads (`recall poster list|get|lookup`,
 (`recall poster conversations`, `recall conversation members` and their MCP
 tools) are not queries and write no `query_log` rows; their
 rejections are still recorded in `invocation_log` (see
-[Poster availability and logging](../reference/surfaces.md#poster-availability-and-logging)
-and [Membership availability and logging](../reference/surfaces.md#membership-availability-and-logging)).
+[Poster availability and logging](../reference/posters.md#poster-availability-and-logging)
+and [Membership availability and logging](../reference/membership.md#membership-availability-and-logging)).
 The log lets feedback and eval
 tooling attribute a result back to the request that produced it, and lets an
 operator audit what was searched.
@@ -4986,7 +4986,7 @@ operator audit what was searched.
 Topic calls also write a `query_log` row and a `topic_query_log` companion
 after the caller-identity check, including refusals at tiers 4 to 9 with their
 error text. Each page gets its own row pair. The no-row cases and refusal
-parameter exceptions are in [Topic query logging](../reference/surfaces.md#topic-query-logging).
+parameter exceptions are in [Topic query logging](../reference/topic-overview.md#topic-query-logging).
 
 Four tables hold the log — the three query tables below, plus `invocation_log`
 for rejected invocations (documented under the evidence contract further down):
@@ -4999,7 +4999,7 @@ for rejected invocations (documented under the evidence contract further down):
   the `intent` (the caller's natural-language question; SQL NULL when absent),
   `mode`, `filters_json`, `k`, `half_life_days`, `refused` / `refusal_reason`,
   `latency_ms`, `result_count`, and `has_more`. `filters_json` records a
-  [poster filter](../reference/surfaces.md#poster-filter) value as supplied,
+  [poster filter](../reference/query.md#poster-filter) value as supplied,
   not the posters it resolved to.
 - `query_results` — one row per delivered result envelope, keyed to its
   `query_log` row: `rank` (1-based delivery order), `item_id` (the envelope's
@@ -5033,7 +5033,7 @@ submitted form, before trimming or folding; alias arrays retain order and
 duplicates. Absent fields are omitted, explicitly empty strings and `[]`
 are preserved. A valid cursor continuation supplies none of these and
 records `{}`. Refusal exceptions are defined in
-[Topic query logging](../reference/surfaces.md#topic-query-logging).
+[Topic query logging](../reference/topic-overview.md#topic-query-logging).
 JSON uses normal string escaping with HTML escaping off. Invalid UTF-8
 bytes become U+FFFD in the log only; validation and returned errors are
 unchanged. Values, `owner` text, cursor text and the declaration are never
@@ -5159,7 +5159,7 @@ value exists and no class is ever derived from error prose:
 - `mcp_handler` — a handler-level validation rejection, after schema validation
   but before the core call.
 
-The [caller refusals](../reference/surfaces.md#caller-refusals)
+The [caller refusals](../reference/connector-deployments.md#caller-refusals)
 (`visibility config missing`, `caller identity missing`,
 `caller not recognized`) and config-problem refusals of a connector
 deployment are not rejections: they write no
@@ -5183,7 +5183,7 @@ empty, whitespace-only or missing value writes no row anywhere. A
 directory, although the row's `raw_input` stops at the name.
 
 **The install step writes no row.** Rejections of the hidden
-[`recall install visibility-config`](../reference/surfaces.md#recall-install-visibility-config-cli-only-install-step)
+[`recall install visibility-config`](../reference/operator-commands.md#recall-install-visibility-config-cli-only-install-step)
 (and of its `recall install` group) are classified `cli_parse` or
 `cli_validation` like any other, but are never recorded: writing a row
 opens the state directory's database, creating and migrating it when
@@ -5196,7 +5196,7 @@ e.g. `no/such/method` — the well-known methods `initialize`, `tools/list`, and
 unmarshal (the SDK screens the request shape before the receiving middleware, and
 the stdio bridge rejects it locally without forwarding), and a request over the
 MCP request size limit (refused by serve, or by the stdio bridge before
-forwarding; see [MCP tools](../reference/surfaces.md#mcp-tools)) are turned
+forwarding; see [MCP tools](../reference/mcp.md)) are turned
 away before the dispatch hook observes them, so none writes an `invocation_log`
 row.
 

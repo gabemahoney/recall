@@ -12,7 +12,8 @@ CLI and MCP are co-equal surfaces (MCP over both stdio and Streamable HTTP), wit
 - **Name matching (how name queries are scored and posters ranked, and the tuning rule)**: docs/architecture/name-matching.md
 - **Model upgrade (serve's startup routing on the embedding model, the upgrade engine's lifecycle, crash safety and invariants)**: docs/architecture/model-upgrade.md
 - **Topics (the Topic caller classification, admin targeting, the error tiers and catalogue, the usage read, the add and staged writes with the owner lease, storage and isolation, liveness, the key pipeline, the row budget and read bounds, batch spacing)**: docs/architecture/topics.md
-- **Customer-facing docs**: README.md, docs/operator/, docs/reference/surfaces.md
+- **Customer-facing docs**: README.md, docs/operator/, docs/reference/surfaces.md (the entry point: surface parity and its exceptions, the CLI's global flags and caller declaration, the supervisor block, and a map of the other reference files)
+- **Surface reference, by topic** (docs/reference/): query.md and query-results.md (query, annotate, the result page), status.md and status-callers.md (status), posters.md, membership.md, topic-overview.md, topic-data.md, topic-writes.md and topic-reads.md (Topics), connector-deployments.md, mcp.md (transports, mcp-stdio, argument validation), operator-commands.md (serve, supervise, secrets, install), pagination.md
 - **recall-search skill (the agent skill operators copy into each bot's directory; README install step 13)**: docs/skills/recall-search/SKILL.md
 - **Release procedure (validate, tag, install, version check)**: docs/release.md
 - **Test writing guide**: docs/guides/test-writing-guide.md

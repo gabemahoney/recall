@@ -1088,7 +1088,7 @@ repeat them.
   (duplicates included), CLI text/JSON and MCP text/structured equality on
   HTTP and stdio. Use the shared key sets and state-only outcome builders;
   never infer a historical effect from a successful state result. The
-  [public contract](../reference/surfaces.md#topic-write-results-and-retries)
+  [public contract](../reference/topic-overview.md#topic-write-results-and-retries)
   is the result oracle.
 - **Retries use the shared six-write cases and observed commit phases.**
   Reuse the cases and owned controls documented in

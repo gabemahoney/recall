@@ -771,7 +771,7 @@ both appearing in the same result set.
 When both retrieval paths find the same chunk, its scores MAX-merge on the
 mode's scale while preserving the existing envelope's matched constituents
 and other metadata. Hybrid fuses the direct chunk legs separately before
-merging; see the [score field convention](../reference/surfaces.md#score-field-convention).
+merging; see the [score field convention](../reference/query-results.md#score-field-convention).
 
 **In short:** without the ChunkWorker draining `pending_chunk` rows, the
 chunks table stays empty and the chunk retrieval legs return nothing. A
@@ -840,7 +840,7 @@ A connector item maps onto the existing `items` columns as follows:
 | `author` | the author's poster ID                   |
 
 Why this mapping: the existing `--source`, `--scope` and `--author`
-filters ([Filter flags](../reference/surfaces.md#filter-flags)) then
+filters ([Filter flags](../reference/query.md#filter-flags)) then
 select by instance, by conversation and by exact poster, with no new
 filter code. `--author work:U0EXAMPLE01` matches exactly that
 poster's messages.
@@ -1937,7 +1937,7 @@ item's metadata once, with a fixed set of source-neutral keys: the
 conversation's name and kind, the thread key, the mentioned poster IDs
 and the author name at ingest. The key names, their values and how
 `--filter` matches them are listed once, in
-[Connector metadata keys](../reference/surfaces.md#connector-metadata-keys).
+[Connector metadata keys](../reference/query.md#connector-metadata-keys).
 The names are defined in
 [`internal/coretype/connector_metadata.go`](../../internal/coretype/connector_metadata.go)
 and never collide with the legacy Slack keys.
@@ -3485,7 +3485,7 @@ Connector instances meet the window as follows:
 | D19  | A connector may report which posters changed (`ingest.PosterChangeReporter`); the runner adds them to every non-full poster refresh, and `Posters` may report one poster once per recorded state, in order (§1.1, §1d). | A source that restates posters gets renames and flag changes recorded every cycle, intermediate names included, without waiting for a full refresh. |
 | D20  | The JSONL connector keeps its view in memory and its position as a byte offset with a fingerprint of the content before it; it rebuilds the view from the whole file on start and on a shrink or replacement, and relies on stored cursors and idempotent re-delivery to emit nothing twice (§1f). | Restarts and rewrites never lose posters or membership and never duplicate items, with no connector state outside the core's cursors. |
 | D21  | A malformed JSONL record is a part-way failure: records before it are applied, nothing at or after it is, snapshots are recorded as errors and health carries the 1-based line; a conversation listed before a re-read from the start that the failed read did not reach is carried (still included, no membership report, `Fetch` fails) until a successful read; header problems fail `StartCycle` and apply nothing (§1f). | Valid history is not held hostage to one bad line, a bad line never by itself drops a conversation the connector already includes, the failure stays visible until the file is fixed, and an unknown format is never half-read. |
-| D22  | Connector items carry a fixed set of source-neutral metadata keys, written at creation with absent values omitted (a late-root re-key later adds only the thread key); the canonical list is in `surfaces.md`, and `mentions` is the only key `--filter` matches element by element (§1g). | Later surfaces filter and display by conversation, thread and mention without knowing the source; legacy items keep their own keys and matching. |
+| D22  | Connector items carry a fixed set of source-neutral metadata keys, written at creation with absent values omitted (a late-root re-key later adds only the thread key); the canonical list is in `docs/reference/query.md`, and `mentions` is the only key `--filter` matches element by element (§1g). | Later surfaces filter and display by conversation, thread and mention without knowing the source; legacy items keep their own keys and matching. |
 | D23  | A thread key is the root's native message ID: a reply gets its root's ID, a root its own, anything else none; a message becomes a root when stored items already carry its ID, whatever the timestamps (§1g). | Keys are the same whatever order a root and its replies arrive in. |
 | D24  | Whichever of a root and its first stored reply arrives second dissolves the other's chunks in its own insert transaction, and `WriteChunk` skips a chunk read before that insert (constituent metadata for a re-key, a per-(source, scope) generation for a root stored after its replies); a late root's key is recorded without touching its text, FTS row, annotations or item embedding, and is not an edit; the re-chunk applies the normal boundary signals, so root and replies share a chunk only when no uncovered item outside the thread sits between them and no time gap separates them (§1a, §1g). | Threads regroup without re-embedding unchanged text or writing a false edit; a re-delivered reply re-keys nothing; a chunk in flight cannot keep the old grouping, and a new reply skips none. |
 | D25  | A chunk already written is never reopened by a later reply (§1a, §1g). | Same covered-items rule as every chunk; a thread's late replies chunk after it rather than rewriting settled chunks. |

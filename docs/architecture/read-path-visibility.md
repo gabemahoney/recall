@@ -874,7 +874,7 @@ Annotate is the one message write, and it is admin only: bots are
 read-only on messages (what a bot wants to remember later belongs in
 Topics, which sit outside the message read gate: no visible set, no
 grants, denies or memberships; see [topics.md](topics.md) and the
-[Topics chapter](../reference/surfaces.md#topics) of the surface
+[Topics chapter](../reference/topic-overview.md) of the surface
 reference). Both entry points (`Annotate`,
 `AnnotateStateDir`) run the admin check,
 `core.Deployment.AuthorizeOperator`
@@ -951,8 +951,8 @@ conversations the caller may see. It is scoped by caller, in core
 caller classification message reads use
 ([`audience.go`](../../internal/core/audience.go)). The caller-facing
 shapes (JSON keys, table lines) are in
-[`recall status`](../reference/surfaces.md#recall-status) and
-[`recall_status`](../reference/surfaces.md#recall_status).
+[`recall status`](../reference/status.md#recall-status) and
+[`recall_status`](../reference/status.md#recall_status).
 
 ### Who sees what
 
@@ -962,7 +962,7 @@ counts stay. Apart from the supervisor block, open-mode status is
 unchanged by everything in this section.
 
 The caller-facing tiers and fields are stated once, in
-[Caller-scoped status](../reference/surfaces.md#caller-scoped-status);
+[Caller-scoped status](../reference/status-callers.md#caller-scoped-status);
 this section records how they are decided in a **connector deployment**
 and under a **config error**:
 
@@ -1087,7 +1087,7 @@ read with an empty set returns no row, never every row.
   cannot carry phase progress. It is read in one bounded recovering probe
   and a failure omits it, so status
   still answers. Fields and tiers are in
-  [Caller-scoped status](../reference/surfaces.md#caller-scoped-status), the
+  [Caller-scoped status](../reference/status-callers.md#caller-scoped-status), the
   read in [topics.md §18](topics.md#18-status-figures).
 - **The provider's status is never mutated.** Scoping works on a copy,
   and every block it changes is replaced.
@@ -1102,7 +1102,7 @@ One core implementation serves both surfaces
 ([`internal/core`](../../internal/core/membership.go)), over the store
 reads in [`internal/store`](../../internal/store/memberships_read.go).
 The caller-facing shapes are in
-[Conversation membership](../reference/surfaces.md#conversation-membership).
+[Conversation membership](../reference/membership.md).
 
 Poster records (list, get, lookup) stay open to every caller (§12).
 Membership is the protected part: who is in which conversation is
@@ -1302,7 +1302,7 @@ they take no decision and read through the unrestricted zero value:
   `recall poster list|get|lookup` and `recall_poster_list|get|lookup`),
   which return no message-derived data and are
   open to every caller by design: they take no caller and no decision (see
-  [Poster records](../reference/surfaces.md#poster-records)). The
+  [Poster records](../reference/posters.md)). The
   membership reads beside them take a decision (§9a);
 - the Topic caller classification (`Deployment.ClassifyTopicCaller` /
   `ClassifyTopicCallerStateDir`, through `store.GetPoster` or

@@ -224,7 +224,7 @@ order:
    embedding bound. Both call limits apply before deduplication, including
    no-ops and missing targets. Every item's tier-5 validation runs first,
    even beyond either limit. The caller contract and exact refusals are in
-   [Topic input](../reference/surfaces.md#topic-input).
+   [Topic input](../reference/topic-data.md#topic-input).
 8. **Conflict.** The key conflict and the last-key refusal.
 9. **Caps.** Topic, then value, then storage.
 
@@ -372,7 +372,7 @@ constant, never retyped. Examples use placeholders only.
 ### Atomic write completion
 
 The six public write shapes and exact vocabulary live in
-[Topic write results and retries](../reference/surfaces.md#topic-write-results-and-retries).
+[Topic write results and retries](../reference/topic-overview.md#topic-write-results-and-retries).
 Public core results describe the state at the attempt's atomic completion,
 including missing and already-satisfied inputs; list positions preserve order
 and duplicates. No surface reconstructs historical effects from store counters.
@@ -503,7 +503,7 @@ computes every value fact, so the CLI and MCP agree on the same bytes.
 pipeline facts (§12) as the bytes arrive; the bindings never trim, repair or
 fold them. All the streaming, splitting and error-order rules below apply,
 with the alias command and its file flag in the unreadable-file text. The
-caller-facing input contract is [Topic input](../reference/surfaces.md#topic-input).
+caller-facing input contract is [Topic input](../reference/topic-data.md#topic-input).
 
 - **Streaming.** The file is read in fixed-size chunks and handed to the
   accumulator as it goes; the binding never holds the whole input, and the
@@ -565,7 +565,7 @@ only). The binding decides nothing about them:
   `owners`: columns `OWNER` (as stored, not quoted), `TOPICS`, `VALUES`,
   `BYTES`. An alias cell is Go-quoted, comma-separated, `-` when empty, as on
   get's `aliases:` line. The exact forms are in
-  [surfaces.md](../reference/surfaces.md#recall-topic-get).
+  [topic-reads.md](../reference/topic-reads.md#recall-topic-get).
 - **`--json`.** The page's `core.EncodeTopicResult` bytes plus one newline,
   as for every other Topic command (below).
 
@@ -582,7 +582,7 @@ same texts. Its tables are `SCORE` and `VALUE` within one Topic (`--key`) and
 decimals as `recall query` does, then the pagination trailer; a `--key` that
 names no Topic prints only `--- Topic not found` and exits 0
 (`renderTopicSearchTable`). The exact forms are in
-[surfaces.md](../reference/surfaces.md#recall-topic-search).
+[topic-reads.md](../reference/topic-reads.md#recall-topic-search).
 
 ### Parse texts and rendering
 
@@ -602,7 +602,7 @@ met a flag error after the name. All of these are `cli_parse` rejections.
 
 Errors print as `recall: <text>` on stderr and exit 1, with nothing on
 stdout. Successful write rendering follows the canonical
-[state result catalogue](../reference/surfaces.md#topic-write-results-and-retries):
+[state result catalogue](../reference/topic-overview.md#topic-write-results-and-retries):
 only `POSITION`/`OUTCOME` rows for add, remove and aliases, `state: absent` for
 delete, and outcome plus applicable missing parameter for merge. Reads retain
 their tables described above. With `--json`, `core.EncodeTopicResult`'s bytes
@@ -2925,8 +2925,9 @@ counters directly.
 ## 17. Reads and Topic cursors
 
 get, list and owners are the Topic reads, and search pages the same way (§21); the caller contract (parameters,
-result shapes, refusal texts) is in [surfaces.md](../reference/surfaces.md)
-and is not restated here. Their code is `internal/core/topics_read.go`, the
+result shapes, refusal texts) is in [topic-reads.md](../reference/topic-reads.md),
+with cursors in [pagination.md](../reference/pagination.md), and is not
+restated here. Their code is `internal/core/topics_read.go`, the
 page reads in `internal/store/topic_read.go` and the cursor codecs in
 `internal/core/cursor.go`; each file's header states its part at code level.
 
@@ -3072,7 +3073,7 @@ consult the embedder; search's explicitly supplied embedding inputs are §25.
 
 `recall status` and `recall_status` carry an optional `topics` block with the
 caller's Topic figures. The shapes and table lines are in
-[Caller-scoped status](../reference/surfaces.md#caller-scoped-status). This
+[Caller-scoped status](../reference/status-callers.md#caller-scoped-status). This
 section records how the block is scoped and read. The code is
 `internal/core/status_topics.go` (scoping and the bounded read) and
 `internal/store/topic_status.go` (the figures); each file's header states its
@@ -3193,8 +3194,8 @@ no key, alias, value or limit. No Topic call's availability rules apply to it
 
 remove and delete take values out of one of the acting owner's live Topics and
 delete a Topic. The caller contract (parameters, results, refusal texts) is in
-[surfaces.md](../reference/surfaces.md) ([`recall topic remove`](../reference/surfaces.md#recall-topic-remove),
-[`recall topic delete`](../reference/surfaces.md#recall-topic-delete)), and the
+[topic-writes.md](../reference/topic-writes.md) ([`recall topic remove`](../reference/topic-writes.md#recall-topic-remove),
+[`recall topic delete`](../reference/topic-writes.md#recall-topic-delete)), and the
 bindings are §7 and §8. The code
 is `internal/core/topics_remove.go` and, in `internal/store`, `topic_remove.go`
 (each write kind's visible commit), `topic_purge.go` (the row count and the one
@@ -3680,7 +3681,8 @@ Topic search finds an owner's values by words. The operation is
 `internal/core/topics_search.go`, the lexical read `internal/store/topic_lexical.go`
 and the cursor `topic_search` in `internal/core/cursor.go`. The caller contract
 (parameters, result shape, refusal texts) is in
-[surfaces.md](../reference/surfaces.md) and the Shared pagination contract there;
+[topic-reads.md](../reference/topic-reads.md#recall-topic-search), with paging
+in the [Shared pagination contract](../reference/pagination.md);
 this section is the matching and scoring design.
 
 ### The lexical document
@@ -4163,7 +4165,7 @@ intent, fresh search text, mode and paging facts. The store logging boundary
 must never receive values, owner text, cursor text or the declaration. Diagnostics must also
 exclude keys, aliases and query text. Failures are swallowed with at most
 one privacy-safe diagnostic. The exact caller contract and no-row cases
-are in [Topic query logging](../reference/surfaces.md#topic-query-logging);
+are in [Topic query logging](../reference/topic-overview.md#topic-query-logging);
 [setup §8](../operator/setup.md#8-query-log-recall_query_log) owns column,
 encoding and inspection details.
 

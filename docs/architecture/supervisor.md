@@ -8,7 +8,7 @@ commands, the config keys, start order, port conflicts, relaunch timing, the
 children's environment allowlists and the log files — is in the
 [operator setup guide's Supervisor section](../operator/setup.md#supervisor);
 the command synopsis and exit behaviour are in
-[the surface reference](../reference/surfaces.md#recall-supervise-cli-only).
+[the surface reference](../reference/operator-commands.md#recall-supervise-cli-only).
 Neither is repeated here.
 
 ---
