@@ -45,8 +45,8 @@ independent fixture and remaining gate work. Scratch is written below `TMPDIR`,
 or the system temporary directory when it is unset. Reserve space on that
 filesystem.
 Measurements must cover the complete workload on the GPU embedder and sidecar setup in
-[Provisioning](operator/setup.md#provisioning), including its
-[shared-GPU limit](operator/setup.md#topic-query-deployment-rule), before
+[Provisioning](operator/provisioning.md), including its
+[shared-GPU limit](operator/topics-config.md#topic-query-deployment-rule), before
 rounded duration, free-disk and timeout sizing can be stated.
 
 Exit code zero is the release gate. A run on any other commit does not count.
@@ -67,7 +67,7 @@ On every host that runs recall, stop the supervisor before installing.
 Migrations are forward-only, and Topics cannot be rebuilt from any source;
 take a backup before the new binary first opens the database.
 
-Use the actual [supervised state directory](operator/setup.md#supervised-state-directory)
+Use the actual [supervised state directory](operator/supervisor-operations.md#supervised-state-directory)
 and follow the [backup rule](operator/setup.md#backup-rule). For the
 stopped-directory copy below, choose a new backup path outside the state
 directory whose parent exists; the backup path itself must not exist.
@@ -107,11 +107,11 @@ git checkout main
 
 `make install` accepts a detached HEAD at the release tag on any host,
 whatever commit local `main` is at, so `main` need not be updated first
-(see [Checkout state](operator/setup.md#checkout-state)).
+(see [Checkout state](operator/install.md#checkout-state)).
 
 The supervisor restart does not reach the bots: a bot gets the new
 `recall mcp-stdio` bridge only when its MCP client relaunches it, in a new
-session or after a bot restart. See [Reinstall](operator/setup.md#reinstall).
+session or after a bot restart. See [Reinstall](operator/install.md#reinstall).
 
 ## 6. Check the installed version
 

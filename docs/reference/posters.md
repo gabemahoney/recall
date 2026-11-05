@@ -380,7 +380,7 @@ matches neither, and `Mike` returns only `work:U0EXAMPLE01` at `1` `exact`.
 On the CLI the text follows `recall: ` on stderr and the exit code is 1; on MCP
 it is a tool error after the tool-name prefix. The last column is the
 `invocation_log` class (see the
-[evidence contract](../operator/setup.md#the-invocation-log--evidence-contract)).
+[evidence contract](../operator/query-log.md#the-invocation-log--evidence-contract)).
 
 | Case | CLI | MCP | `invocation_log` |
 |------|-----|-----|------------------|

@@ -6,7 +6,7 @@ command that keep it running, and the install assets that put them in place
 (`deploy/`, `make install`). Operator usage — the
 commands, the config keys, start order, port conflicts, relaunch timing, the
 children's environment allowlists and the log files — is in the
-[operator setup guide's Supervisor section](../operator/setup.md#supervisor);
+[Supervisor operations](../operator/supervisor-operations.md);
 the command synopsis and exit behaviour are in
 [the surface reference](../reference/operator-commands.md#recall-supervise-cli-only).
 Neither is repeated here.
@@ -400,7 +400,7 @@ other program's scripts or files.
   only by the start command, run by hand or by the autostart entry at login,
   or by the operator before a foreground `run`, with the removal guarded by
   `flock -n` on `loop.lock` (see the operator guide's
-  [Run in the foreground](../operator/setup.md#run-in-the-foreground)). The
+  [Run in the foreground](../operator/supervisor-operations.md#run-in-the-foreground)). The
   guard matters because a loop winding down after a stop may not yet have
   seen the marker; removing it under that loop would let it relaunch a
   supervisor instead of exiting. The start command waits for the same lock
@@ -440,7 +440,7 @@ the config template alongside the binary. The assets are tracked files in
 bytes install copies.
 
 - **Native VCS verification.** For `.git`-file checkouts, install uses the
-  [private source copy](../operator/setup.md#temporary-install-space) with
+  [private source copy](../operator/install.md#temporary-install-space) with
   its `.git` file replaced by a symlink to the real Git directory, because
   Go 1.26's VCS discovery requires a directory. `GIT_WORK_TREE` selects the
   copy and `GIT_OPTIONAL_LOCKS=0` prevents optional index writes. The copy's
@@ -488,9 +488,9 @@ like serve. The supervisor places both: it picks the embedder's GPU and
 owns the chunker's device (see the chunker's device below and the operator
 guide's [§5](../operator/setup.md#5-chunking-sidecar-chunker)). Operator
 steps and the allowlist contents are in the operator guide's
-[Children and start order](../operator/setup.md#children-and-start-order),
-[Port conflicts](../operator/setup.md#port-conflicts) and
-[Child environments](../operator/setup.md#child-environments).
+[Children and start order](../operator/supervisor-operations.md#children-and-start-order),
+[Port conflicts](../operator/supervisor-operations.md#port-conflicts) and
+[Child environments](../operator/supervisor-config.md#child-environments).
 
 - **Start order.** The embedder, then the chunker, then serve; shutdown runs
   in reverse, so serve drains before the sidecars it calls go away. Both
@@ -506,7 +506,7 @@ steps and the allowlist contents are in the operator guide's
   report a sidecar down and pick it back up when it returns, with no serve
   restart. An embedder outage does refuse queries (every mode in open mode,
   semantic and hybrid in a connector deployment, per serve's
-  [availability rules](../operator/upgrade-and-availability.md#query-modes-while-the-query-path-is-down));
+  [availability rules](../operator/availability.md#query-modes-while-the-query-path-is-down));
   holding serve would only add an outage of status on top. A broken model, GPU or port must never take
   status offline or need a serve restart to recover. The
   bound exists only so a normal cold start does not launch serve degraded
@@ -593,7 +593,7 @@ steps and the allowlist contents are in the operator guide's
     Rationale: the CPU embedder build wedged under the chunk-drain load,
     which is worse than a visible outage. The supervisor cannot see an
     embedder falling back to the CPU inside its own process; the
-    operator's [GPU proof](../operator/setup.md#gpu-proof) catches that.
+    operator's [GPU proof](../operator/provisioning-gpu.md#gpu-proof) catches that.
   - **No hard-coded UUID.** Device UUIDs are per host; nothing in recall
     names one. The only source of a device is the listing, optionally
     narrowed by `embedder.device`.

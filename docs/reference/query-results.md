@@ -52,7 +52,7 @@ reason bytes and placement. The
 [caller and config-problem refusals](connector-deployments.md#caller-refusals)
 never carry a `request_id` line. Refusal reasons and the availability failure
 matrix are canonical in
-[docs/operator/upgrade-and-availability.md](../operator/upgrade-and-availability.md).
+[Availability semantics](../operator/availability.md).
 
 ## Result envelope shape
 

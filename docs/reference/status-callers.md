@@ -19,7 +19,7 @@ Status then adds:
 | Declares nothing | `missing` | None | None | Withheld |
 | Declares anything that is not admin or an accepted caller | `not_recognized` | None | None | Withheld |
 | An [accepted caller](connector-deployments.md#the-access-gate) | `accepted`, with its poster ID, current name and visible-conversation count | One per conversation it can see | Its own figures (owner shape), except under a config problem | Withheld |
-| [Admin](connector-deployments.md#admin) | `admin` | Every row, also under a config problem | Totals across every owner (admin shape), also under a config problem | Shown: `lag`, the [upgrade counts](../operator/upgrade-and-availability.md#upgrade-counts-are-admin-only) and each connector instance's `request_counts` and `dm_list_warning.poster_ids` |
+| [Admin](connector-deployments.md#admin) | `admin` | Every row, also under a config problem | Totals across every owner (admin shape), also under a config problem | Shown: `lag`, the [upgrade counts](../operator/availability.md#upgrade-counts-are-admin-only) and each connector instance's `request_counts` and `dm_list_warning.poster_ids` |
 
 - **Refused or undeclared callers see service-level health only**, with no
   Topic block, except an accepted Topic owner in a deployment without
@@ -261,17 +261,17 @@ Admin's block:
   and key-change values; failed values retry after a durable backoff. A failed
   value with a current-model vector stays searchable and is not counted in
   `not_yet_searchable` (see
-  [How Topics share the embedder](../operator/setup.md#how-topics-share-the-embedder)).
+  [How Topics share the embedder](../operator/topics-config.md#how-topics-share-the-embedder)).
 - **Only live values count**: not a staged value before its write publishes,
   a removed value not yet purged, or a collapsed value. Figures move when a
   write publishes.
 - **No limit and no name.** No figure is a key, alias, value or limit, and
   status never reads `topics.yaml`; the limits are in
-  [`topics.yaml`](../operator/setup.md#3g-topicsyaml) and
+  [`topics.yaml`](../operator/topics-config.md) and
   [`recall topic usage`](topic-reads.md#recall-topic-usage).
 - **Omitted, never partial,** when the Topic read fails, panics or misses the
   probe timeout; everything else is unaffected
-  ([Status is always responsive](../operator/upgrade-and-availability.md#status-is-always-responsive)).
+  ([Status is always responsive](../operator/availability.md#status-is-always-responsive)).
 
 Availability and search during an upgrade are in
 [Topics during a model upgrade](../operator/upgrade-and-availability.md#topics-during-a-model-upgrade).

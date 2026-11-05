@@ -15,7 +15,7 @@ recall serve [--state-dir <path>] [--mcp-port <port>] [--log-level <level>]
 
 Starts the resident process: the MCP surface, one cycle loop per enabled
 connector instance in `connectors.yaml` (see the
-[operator setup guide](../operator/setup.md#3a-connectorsyaml-and-the-jsonl-format)),
+[`connectors.yaml`](../operator/connectors.md)),
 and the background chunk and embed workers. It is the only subcommand that runs
 the resident service.
 
@@ -55,7 +55,7 @@ This is not an access-gate text. The `recall topic` commands read
 the file. Serve checks `connectors.yaml`, then `visibility.yaml`, then
 `topics.yaml`, then `model_config.yaml`, and prints only the first problem. The
 caps, problem texts and line rules are in the
-[operator setup guide](../operator/setup.md#3g-topicsyaml).
+[`topics.yaml`](../operator/topics-config.md).
 
 **Disabled-mode warning.** In disabled mode (`enforce: false` in a valid
 `visibility.yaml` of a connector deployment) every start writes one stderr line:
@@ -85,7 +85,7 @@ them stopped until the next start; `restart <child>` stops one child (`serve`,
 `embedder` or `chunker`) and launches it again at once, leaving the others
 running. Launch parameters come from `supervisor.yaml`, not flags. Start order,
 the readiness bound, port conflicts, the children's environments and logs are
-in the [operator setup guide's Supervisor section](../operator/setup.md#supervisor).
+in [Supervisor operations](../operator/supervisor-operations.md).
 What status shows of it is the [supervisor block](surfaces.md#supervisor-block).
 
 **Rationale for CLI-only surface:** the supervisor manages the processes that
@@ -96,9 +96,9 @@ not an agent capability.
 |------------|---------|------|
 | `recall supervise` | Prints the group's help | 0 |
 | `run`, stopped by `stop`, `SIGTERM` or `SIGINT` | Stops every child, serve first; no output | 0 |
-| `run`, `supervisor.yaml` missing or invalid | The config refusal line alone on stderr (see the [setup guide](../operator/setup.md#refusal)); starts nothing | 1 |
+| `run`, `supervisor.yaml` missing or invalid | The config refusal line alone on stderr (see [Refusal](../operator/supervisor-config.md#refusal)); starts nothing | 1 |
 | `run`, another supervisor running | `recall: supervise run: another recall supervisor is already running; nothing started` | 1 |
-| `run`, stop marker set | The stop-marker refusal naming the marker's path (text in the [setup guide](../operator/setup.md#control-directory-and-stop-marker)); starts nothing | 1 |
+| `run`, stop marker set | The stop-marker refusal naming the marker's path (text in [Control directory and stop marker](../operator/supervisor-operations.md#control-directory-and-stop-marker)); starts nothing | 1 |
 | `stop` | stdout: `supervisor (pid <n>) stopped` or `no supervisor was running`; one line per child it stopped itself (children left by a supervisor that died, stopped serve first, then the chunker, then the embedder); then `stop marker set; nothing is relaunched until the next start` | 0 |
 | `stop`, the supervisor or a child could not be stopped | `recall: supervise stop: <reason>`, after any lines for what it did stop | 1 |
 | `restart <child>` (`serve`, `embedder` or `chunker`) | stdout: `<child> restarted: pid <old> -> pid <new>` (`<child> restarted: pid <new>` when the child had no process) | 0 |
@@ -123,7 +123,7 @@ recall secrets check-exposure [--state-dir <path>]
 Counts where the values of recall's secrets file appear, without printing any
 value. It reads the secrets file itself (`RECALL_SECRETS_FILE`, else the
 default location; see the
-[operator setup guide](../operator/setup.md#3c-secrets-file-and-admin)) with the
+[Secrets file and admin](../operator/secrets.md)) with the
 same load checks as every other reader, and searches for every non-empty value
 in it, whatever its key:
 
@@ -169,7 +169,7 @@ empty `-wal` and `-shm` files when serve is not running.
 | `--principal` or `--principal-env` given | 1, `cli_validation` (see [Caller declaration](surfaces.md#caller-declaration)) |
 
 What to do with a non-zero count is in the
-[operator setup guide](../operator/setup.md#secrets-exposure-check).
+[Secrets-exposure check](../operator/secrets.md#secrets-exposure-check).
 `recall secrets` with no subcommand prints the group's help.
 
 **Rationale for CLI-only surface:** the command reads the operator's secrets
@@ -188,7 +188,7 @@ The step `make install` runs, with the binary it has just installed, to write
 the empty `visibility.yaml` before any connector exists. It is not an operator
 command: the `recall install` group and its one subcommand are hidden from
 `--help`. What it decides and prints is in the
-[operator setup guide](../operator/setup.md#empty-visibilityyaml).
+[Empty `visibility.yaml`](../operator/install.md#empty-visibilityyaml).
 
 **Rationale for CLI-only surface:** it is an install step, not an agent
 capability. Its decision needs recall's config loaders and the latch schema,
@@ -200,7 +200,7 @@ which the Makefile cannot read, so install hands it to recall.
   `cli_parse` rejections are classified like every other CLI rejection but
   none is recorded in `invocation_log`, because that write would create the
   database (see the
-  [evidence contract](../operator/setup.md#the-invocation-log--evidence-contract)),
+  [evidence contract](../operator/query-log.md#the-invocation-log--evidence-contract)),
   and no rejection creates the state directory.
 
 | Invocation | Outcome | Exit |
@@ -208,7 +208,7 @@ which the Makefile cannot read, so install hands it to recall.
 | `recall install` | Prints the group's help | 0 |
 | `visibility.yaml` present | stdout: `install: kept the existing <state>/visibility.yaml (never overwritten)`; nothing is touched | 0 |
 | Absent, not a connector deployment | stdout: `install: created <state>/visibility.yaml (empty: visibility defaults)` | 0 |
-| Absent, a connector deployment or cannot be established | stderr: the fixed warning in the [setup guide](../operator/setup.md#empty-visibilityyaml); nothing is written | 0 |
+| Absent, a connector deployment or cannot be established | stderr: the fixed warning in [Empty `visibility.yaml`](../operator/install.md#empty-visibilityyaml); nothing is written | 0 |
 | An I/O failure (for example, the state directory is a regular file or cannot be created) | `recall: install visibility-config: <error>`; nothing is written | 1 |
 | No `--state-dir` | `recall: install visibility-config: --state-dir is required` (`cli_validation`) | 1 |
 | An empty or whitespace-only `--state-dir` | The empty-value refusal of the [global flags](surfaces.md#cli-recall) (`cli_validation`) | 1 |

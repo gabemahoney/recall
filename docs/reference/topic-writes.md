@@ -373,7 +373,7 @@ Removed values and deleted Topics vanish from every `get`, `list` and `owners`
 result and from usage the moment the call returns, and usage drops by the
 values, their bytes and, for a delete, the key bytes. The rows are reclaimed
 later by background clean-up in `recall serve`, which changes nothing a caller
-sees (see [setup.md](../operator/setup.md#how-topic-writes-are-bounded)). A key
+sees (see [Topic writes and space](../operator/topics-config.md#topic-writes-and-space)). A key
 freed by a delete can name a new Topic, whose first add sets its display key.
 
 A remove whose checks fit a transaction's read bounds uses one transaction.
@@ -410,7 +410,7 @@ an interrupted add leaves nothing visible:
   serve notices. Other tools are unaffected.
 
 Waiting is per bot. How it is built and bounded is in
-[setup.md](../operator/setup.md#how-topic-writes-are-bounded).
+[Topic writes and space](../operator/topics-config.md#topic-writes-and-space).
 
 ## Staged alias adds
 

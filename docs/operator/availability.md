@@ -1,0 +1,391 @@
+# Availability semantics
+
+How to read the path states `recall status` reports, and what each failure
+condition means. The model upgrade, which drives the most complex
+availability state, is in the
+[upgrade runbook](upgrade-and-availability.md).
+
+## Two-axis binary model
+
+`recall status` reports two independent path states, each binary:
+
+- `operational`: the path's availability checks pass, allowing requests
+  through its availability gate.
+- `not_operational`: one or more required dependencies are reported
+  unavailable.
+
+When the query path is `not_operational`, every mode it refuses fails with
+the path's reason: every mode in open mode, and in a connector deployment
+whose embedder alone is down, all but browse and lexical
+([Query modes while the query path is down](#query-modes-while-the-query-path-is-down)),
+which status lists in `query_modes_served`, not as a third state. Status and
+request admission use the same rule; passing it does not guarantee that an
+admitted request succeeds.
+
+The embedder check is `GET /info`, so a busy inference queue alone does not
+mark it down, and the query's `POST /embed` can still fail (see the
+[health and inference contract](../architecture/topics.md#query-embedding-and-refusals)).
+
+## Status is always responsive
+
+`recall status` (CLI) and `recall_status` (MCP) always answer, throughout an
+upgrade and with both paths `not_operational`: a down path is data, not an
+error.
+
+A probe that panics is reported down with its usual reason (a panicking
+upgrade probe reads as no upgrade in progress). The first panic per probe
+per process writes a stack to stderr as
+`recall availability: recovered panic in <probe> probe: <value>`, with
+`<probe>` one of `database`, `embedder`, `chunker`, `upgrade`,
+`connector health` or `supervisor`; later ones write
+`recall availability: <probe> probe still panicking: N additional panics since T`
+at most once a minute, and only when another panic occurs. `N` counts the
+panics since the previous line for that probe, including the one that
+triggers it; no timer or shutdown flushes a pending count, and a new process
+starts a fresh allowance. So a down reason whose dependency is healthy is
+worth checking stderr for. A `supervisor`
+probe that panics or times out shows `"heartbeat": "unreadable"` in the
+[supervisor block](../reference/surfaces.md#supervisor-block) and leaves the
+paths alone. The ingest gate runs the same probes, except `supervisor` and
+`connector health`, before every ingest write, and proceeds past a probe
+panic, read error or timeout. A failed, panicking or timed-out Topic read
+omits the [Topic block](../reference/status-callers.md#topic-block) and
+affects nothing else.
+
+Status answers every caller and never refuses; in a connector deployment and
+under a config problem, what it shows depends on the caller. The tiers and
+fields are in
+[Caller-scoped status](../reference/status-callers.md#caller-scoped-status).
+
+## Connector health and backfilling
+
+In a connector deployment, status shows each enabled instance's health: its
+state (`ok`, `backfilling`, or an error class such as `auth` or
+`rate_limited`), the end of its last successful cycle, whether it is being
+rate limited and, for a Slack instance, its thread horizon and re-read
+window, its rescan window and rescan period, and its DM-list warning when it
+has one. Health is per instance and names no conversation, so every caller
+sees the same, except the per-method request counts and the bots behind a
+DM-list warning, which only admin sees. The fields are in
+[Connector deployment status](../reference/status.md#connector-deployment-status).
+
+- **Backfilling is healthy.** An instance reports `backfilling` while any of
+  its conversations is still backfilling, unless the instance failed as a
+  whole (`auth`, for example), which it reports instead. `backfilling`
+  outranks `conversation_unavailable` and `rate_limited`: an unavailable
+  conversation shows as the state only once no conversation is backfilling,
+  and `"rate_limited": true` shows whatever the state. Backfill alone never
+  makes the ingest path `not_operational`: an instance with a recent
+  successful cycle is healthy whatever its backfill state.
+- **Per-conversation progress is in the rows.** Each conversation a caller
+  can see has a row whose `backfill` reads `in_progress` until its backfill
+  reaches the present, then `complete`, with its fetched and stored counts
+  ([Caller-scoped status](../reference/status-callers.md#caller-scoped-status)).
+- **Rate limited is healthy too.** An instance shows `rate_limited` (and
+  `"rate_limited": true`, kept under any state that outranks it) as soon as
+  its source asks it to slow down, until a cycle meets no limit or panic
+  recovery clears the flag. It waits out the source's retry instruction and
+  skips nothing. The query path is unaffected, and the ingest path stays
+  `operational` unless no cycle succeeds within 5 minutes.
+- **One unavailable conversation is healthy too.**
+  `conversation_unavailable` means a configured conversation could not be
+  read; the instance's other conversations are read and its cycles still
+  succeed.
+- **A recovered connector panic records `internal`**, if the health write
+  succeeds, preserving the last successful cycle. It does not itself make
+  the ingest path `not_operational`; the five-minute staleness rule still
+  applies. See
+  [fault containment](serve.md#shutdown-and-fault-containment) for logging
+  and retry behavior.
+- **`auth` heals itself.** When the source refuses the instance's
+  credentials, the instance stops reading its source and retries at most
+  once every 5 minutes, reading the secrets file afresh each time, so a
+  fixed or rotated token (for a Slack instance, written as in
+  [Step 2](setup.md#step-2-install-the-app-and-store-the-token)) is picked
+  up at the next retry (within 5 minutes plus one `cycle_interval`) with no
+  restart, and ingest resumes from where it stopped. Indexed data stays
+  queryable throughout. Membership is not refreshed meanwhile, so once it is
+  older than `membership_max_age` the instance's conversations become
+  admin-only for message reads until recovery
+  ([Admin-only](../architecture/read-path-visibility.md#admin-only)).
+- **A DM-list warning means `dm_bots_only` is hiding bots**, with their
+  count (their poster IDs for admin). It changes neither the instance's
+  state nor the ingest path; see
+  [DMs with bots](slack-connector.md#dms-with-bots).
+- **What does make the ingest path `not_operational`:** an enabled instance
+  in `auth` error, or one with no successful cycle within 5 minutes. The
+  texts are under [Reason strings](#reason-strings).
+
+## Upgrade counts are admin-only
+
+The upgrade's done and total counts reach only admin and open mode. In a
+connector deployment and under a config problem, every other caller sees the
+bare `upgrade in progress`:
+
+| Where | Admin and open mode | Every other caller |
+|-------|---------------------|--------------------|
+| Status table | `upgrade: re-embedded X of Y` | `upgrade: in progress` |
+| Status JSON `upgrade` | `{"in_progress": true, "done": X, "total": Y}` | `{"in_progress": true}` |
+| Path reasons in status | `upgrade in progress: re-embedded X of Y` | `upgrade in progress` |
+| Query refusals (every mode, fresh and continued) | `upgrade in progress: re-embedded X of Y` | `upgrade in progress` |
+
+Annotate's ingest refusal carries the counts too: in a connector deployment
+only admin may annotate, so no other caller reaches it. Before the upgrade
+has counted its work (total 0), everyone sees the bare reason. In a
+connector deployment, monitor the upgrade by running `recall status` as
+admin ([Admin through the CLI](secrets.md#admin-through-the-cli)).
+
+Topic phase progress is admin-only too, including in disabled mode; open
+mode has no Topic block. See
+[During the Topic re-embed phase](upgrade-and-availability.md#during-the-topic-re-embed-phase).
+
+## Poster and membership reads keep answering
+
+`recall poster list|get|lookup` and `recall_poster_list|get|lookup` answer
+whenever the database is readable. Embedder, chunker, connector and upgrade
+state do not affect them (a name lookup never calls the embedder), and the
+query-path state `recall status` reports does not apply to them: they keep
+answering throughout an upgrade and while the query path is
+`not_operational`. Under a config problem (`connectors.yaml` invalid, or
+missing while the database holds instance data; `visibility.yaml` invalid;
+or the pair breaking the cross-file rule), `recall serve` does not start, so
+only the CLI commands answer until the problem is fixed. See
+[Poster availability and logging](../reference/posters.md#poster-availability-and-logging).
+
+The membership reads (`recall poster conversations`,
+`recall conversation members` and their MCP tools) answer on the same terms
+throughout an upgrade and while either path is `not_operational`. They
+differ in one way: they pass the caller check of a connector deployment, so
+a refused caller is refused in any state, and under a config problem every
+caller is refused. See
+[Membership availability and logging](../reference/membership.md#membership-availability-and-logging).
+In a connector deployment whose embedder alone is down, poster and
+membership reads answer alongside browse and lexical (see
+[Connector deployments: degraded query modes](#connector-deployments-degraded-query-modes)).
+
+## Topic availability
+
+Topic operations have their own availability checks, independent of the
+message query and ingest paths. With the embedder down, `add`, `remove`,
+`delete`, `alias-add`, `alias-remove`, `merge`, `get`, `list`, `usage`,
+admin's `owners` and lexical `search` keep working on CLI and MCP. Semantic
+and hybrid searches are refused with exactly `embedding backend unavailable`,
+bare on MCP and after `recall: ` on the CLI. There is no probe-timeout suffix
+and no lexical substitution, even when hybrid's lexical leg would match.
+
+Values added during an outage wait as pending, and values awaiting
+re-embedding keep their vectors; both catch up when the embedder returns,
+provided serve resolved an embedder at startup.
+
+This tier-6 refusal applies when the embedder probe is down, an embed call
+ends as unavailable, no current Topic model has been recorded, serve
+resolved no embedder, or a one-shot CLI search cannot resolve one. Serve
+records the current Topic model at a start that resolves an embedder (the
+incoming model on an upgrade or resume start, which Topic searches then
+use); one-shot calls only read it. A start without a resolved embedder
+leaves it unchanged and still runs clean-up and the expired-lease sweep.
+
+Every Topic call requires an available database. An existing database that
+cannot be opened or read gives `database unavailable` at tier 2, before
+caller and argument checks. With the database available, caller and
+targeting checks and all tier-5 argument or cursor validation precede tier
+6. The terminal whole-query rejection follows every other check; the exact
+texts and conditions are in the
+[Topic error catalogue](../reference/topic-overview.md#errors).
+
+An upgrade, a down chunker or tail, no ingest source and connector health
+never refuse a Topic call. The message query-path state therefore does not
+determine Topic availability; the message-specific rules follow below.
+Recovery from an embedder outage permits semantic and hybrid queries again
+without restarting a serve whose embedder resolved.
+
+## Query modes while the query path is down
+
+Which retrieval modes a `not_operational` query path still serves depends on
+the deployment kind and on why the path is down.
+
+### Open mode: all modes fail together
+
+In open mode (no connector instance configured), every retrieval mode
+(browse, lexical, semantic, hybrid) returns the same refusal reason whenever
+the query path is down, whatever the reason. A caller cannot keep lexical
+retrieval serving while semantic is broken.
+
+### Connector deployments: degraded query modes
+
+In a [connector deployment](../reference/connector-deployments.md), enforced
+or disabled, the query path is degraded rather than fully refused while all
+of these hold: the embedder is down, the database is available and no
+upgrade is in progress. Then:
+
+- **Browse and lexical are served** on both surfaces (CLI, MCP), fresh and
+  continued, chunk legs included. A browse or lexical cursor chain
+  continues, including one started before the outage.
+- **Semantic and hybrid are refused** with `embedding backend unavailable`
+  (or its probe-timeout form, `embedding backend unavailable: timeout after
+  <duration>`), with the same bytes and `request_id` placement as any other
+  availability refusal
+  ([Query-refusal request id](../reference/query-results.md#query-refusal-request-id)).
+  A query with text and no mode is a semantic query and is refused. A
+  semantic or hybrid continuation is refused like a fresh query, carrying
+  its cursor's `request_id`. Hybrid never runs as lexical: an unserved mode
+  is refused, never substituted.
+- **Everything else keeps working**: poster reads, membership reads,
+  annotate, status and ingestion. Connector cycles keep storing messages and
+  refreshing membership and posters. Messages stored during the outage are
+  reachable through browse and lexical at once; their chunking and embedding
+  are queued and catch up after the embedder recovers, with no
+  `recall serve` restart. The ingest path stays `not_operational` with the
+  embedder reason until then.
+- **Caller checks still run first.** A refused caller gets its caller
+  refusal, not the availability refusal
+  ([Caller refusals](../reference/connector-deployments.md#caller-refusals)).
+- **Status lists the served modes** in `query_modes_served`
+  ([JSON shape](#json-shape)).
+
+A connector deployment without `visibility.yaml` is still a connector
+deployment, so the rule applies to it: admin reads get browse and lexical,
+every other read is refused first with `visibility config missing`, and
+status shows `query_modes_served` next to its `config_problem` block.
+
+Outside those preconditions nothing changes: a database outage or an upgrade
+in progress refuses every mode in every deployment, and under a config error
+(an invalid config file, the pair breaking the cross-file rule, or a missing
+`connectors.yaml` over instance data) every query is refused by the caller
+checks. A chunker outage never makes the query path `not_operational`, so it
+never affects queries.
+
+`recall serve` resolves the deployment kind when it starts, so an install
+that becomes a connector deployment gets this rule on the MCP surface at the
+next serve start; a one-shot `recall query` resolves the kind on each
+invocation.
+
+## Failure matrix
+
+| Failure condition | Query path | Ingest path | Notes |
+|-------------------|-----------|-------------|-------|
+| Embedding backend (TEI) down | `not_operational` — reason: `embedding backend unavailable` | `not_operational` — reason: `embedding backend unavailable` | Open mode refuses every query mode; a connector deployment serves browse and lexical ([degraded query modes](#connector-deployments-degraded-query-modes)). Topics refuse only semantic and hybrid search ([Topic availability](#topic-availability)). |
+| Chunking backend (llama-server) down | `operational` | `not_operational` — reason: `chunking backend unavailable` | Query is unaffected. The ingest pipeline is not draining, but events are durably queued, not dropped; the queue drains once the chunker recovers. Connector instances keep storing new messages. |
+| Chunker or embedder up but refusing a chunk or summary row's requests (e.g. a prompt over the chunker's context) | `operational` | `operational` | Not shown in status; other rows keep draining. Chunk rows work around the refusal and complete; a summary row is marked failed after 3 refusals of its own. A sidecar that refuses every request fails no row: the rows wait until it is fixed. See [Chunk and summary worker log lines](sidecars.md#chunk-and-summary-worker-log-lines). |
+| No connector instance configured (open mode, a config error, or a connector deployment whose `connectors.yaml` lists no instance) | `operational` | `not_operational` — reason: `no ingest source configured` | Query is unaffected. Nothing ingests until an instance is declared in [`connectors.yaml`](connectors.md) (or, under a config error, the file is fixed) and serve restarts. A deployment with at least one instance configured, enabled or not, never reports it. |
+| Upgrade in progress | `not_operational` — reason: `upgrade in progress: re-embedded X of Y` | `not_operational` — reason: `upgrade in progress: re-embedded X of Y` | Counts once `total > 0`, for admin and open mode only ([Upgrade counts are admin-only](#upgrade-counts-are-admin-only)). |
+| Connector instance credentials refused (`auth`) | `operational` | `not_operational` — reason: `connector instance "<name>": auth error` | Indexed data stays queryable; the instance heals itself once the token is fixed ([Connector health and backfilling](#connector-health-and-backfilling)). |
+| Connector instance rate limited | `operational` | `operational`, unless no successful cycle within 5 minutes | Status shows `rate_limited` while the instance waits out the source's retry instruction ([Connector health and backfilling](#connector-health-and-backfilling)). |
+| SQLite unavailable | `not_operational` — reason: `database unavailable` | `not_operational` — reason: `database unavailable` | The status endpoint itself still answers even when the database is unreachable. Every Topic call is refused ([Topic availability](#topic-availability)). |
+
+## Reason strings
+
+The exact reason strings emitted are:
+
+| Constant | Value |
+|----------|-------|
+| Embedder down | `embedding backend unavailable` |
+| Chunker down | `chunking backend unavailable` |
+| No connector instance configured | `no ingest source configured` |
+| Database unavailable | `database unavailable` |
+| Upgrade in progress (no count yet, or counts withheld from the caller) | `upgrade in progress` |
+| Upgrade in progress (with count; admin and open mode only) | `upgrade in progress: re-embedded X of Y` |
+| Connector instance in auth error | `connector instance "<name>": auth error` |
+| Connector instance with no successful cycle within 5 minutes, no health recorded | `connector instance "<name>": no successful cycle within 5 minutes` |
+| Connector instance with no successful cycle within 5 minutes, health recorded | `connector instance "<name>": no successful cycle within 5 minutes (state <state>)` |
+| Connector health could not be read | `connector health unavailable` |
+
+`no ingest source configured` applies to the ingest path only, when no
+connector instance is configured: in open mode, under a config error (whose
+instances are unknown), and in a connector deployment whose
+`connectors.yaml` lists no instance. Upgrade, database, embedder and chunker
+reasons each name the ingest path before it. A deployment with at least one
+instance configured, enabled or not, never reports it.
+
+The four connector reasons apply to the ingest path only, in a connector
+deployment. The three per-instance reasons name enabled instances only;
+`<state>` is the instance's recorded state (see
+[Connector deployment status](../reference/status.md#connector-deployment-status)).
+`connector health unavailable` names no instance: the read of every enabled
+instance's health failed, timed out or panicked. The ingest path carries one
+reason, chosen in this order:
+
+1. The reasons above the connector rows (database, embedder, chunker,
+   upgrade, no ingest source) win over every connector reason.
+2. Otherwise `connector health unavailable`, when the read failed.
+3. Otherwise the first enabled instance, by name, that forces a reason. For
+   one instance, `auth error` wins over
+   `no successful cycle within 5 minutes`.
+
+These strings are identical across both surfaces (CLI, MCP). The
+query-refusal gate uses the same constants as the status surface, so
+`recall query` exits with the same reason string that `recall status` shows.
+
+## JSON shape
+
+During an upgrade, as admin or in open mode:
+
+```json
+{
+  "query": {
+    "state": "not_operational",
+    "reason": "upgrade in progress: re-embedded 42 of 1000"
+  },
+  "ingest": {
+    "state": "not_operational",
+    "reason": "upgrade in progress: re-embedded 42 of 1000"
+  },
+  "upgrade": {
+    "in_progress": true,
+    "done": 42,
+    "total": 1000
+  }
+}
+```
+
+Every other caller in a connector deployment, or under a config problem,
+gets the bare reasons and `{"in_progress": true}` (see
+[Upgrade counts are admin-only](#upgrade-counts-are-admin-only)).
+
+In a connector deployment whose embedder alone is down
+([degraded query modes](#connector-deployments-degraded-query-modes)),
+status adds `query_modes_served` after `ingest`, listing the modes still
+served:
+
+```json
+{
+  "query": {
+    "state": "not_operational",
+    "reason": "embedding backend unavailable"
+  },
+  "ingest": {
+    "state": "not_operational",
+    "reason": "embedding backend unavailable"
+  },
+  "query_modes_served": ["browse", "lexical"]
+}
+```
+
+The status table shows it as one line right after the path table, before
+any upgrade line:
+
+```
+PATH    STATE            REASON
+query   not_operational  embedding backend unavailable
+ingest  not_operational  embedding backend unavailable
+query modes served: browse, lexical
+```
+
+`query_modes_served` is present, for every caller, only while that rule
+applies: never in open mode, under a config error, with the database down
+or during an upgrade.
+
+(The connector-deployment fields that follow are left out of these
+examples.) `reason` is omitted from the JSON when the path is `operational`
+(JSON `omitempty`). `upgrade` is omitted when no upgrade is in progress.
+`supervisor` is present only when a supervisor has written its state to the
+queried state directory; its fields are in the
+[surface reference](../reference/surfaces.md#supervisor-block). `mode`,
+`mode_warnings`, `config_problem`, `admin_secret`, `connectors`, `caller`,
+`conversations` and `topics` are present only in a connector deployment or
+under a config problem; see
+[Connector deployment status](../reference/status.md#connector-deployment-status)
+and
+[Caller-scoped status](../reference/status-callers.md#caller-scoped-status).
+
+`state` serializes as exactly `"operational"` or `"not_operational"`.

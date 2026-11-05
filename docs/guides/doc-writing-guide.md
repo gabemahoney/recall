@@ -26,7 +26,8 @@ file only when no existing doc's scope fits.
   exists on (CLI flag, MCP parameter) with consistent naming; deliberate
   surface exceptions are documented in docs/reference/surfaces.md.
 - **The README's Install section is the one exception to its no-links
-  rule:** it is a complete, numbered install guide, and each step links to
-  its section of `docs/operator/setup.md`. Agents find the other docs
+  rule:** it is a complete, numbered install guide, and each step links the
+  operator doc that covers it (`docs/operator/setup.md` or a doc it maps).
+  Agents find the other docs
   through Documentation Locations in CLAUDE.md, so adding or renaming one
   of those docs updates CLAUDE.md, not the README.

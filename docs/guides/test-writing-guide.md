@@ -153,8 +153,8 @@ binds or dials port 8080 or 8081.
   `ArmChargedFailure(marker)` fails it as a malformed embedder answer,
   and `ReleaseInjection()` stops both markers. A test driving `recall` as
   a subprocess with `RECALL_EMBEDDER=fake` sets the same controls through
-  the `RECALL_FAKE_*` variables in setup.md's
-  [test seams](../operator/setup.md#test-seams); the fake's package
+  the `RECALL_FAKE_*` variables
+  ([Test seams](../operator/serve.md#test-seams)); the fake's package
   comment gives each failure's class and the order of the checks.
 - **Bound each Topic acceptance operation from its own start.** Hold
   `t.Context()` across setup, restarts, waits and calls; never share a bounded
@@ -2166,7 +2166,7 @@ repeat them.
   holds or spacing; a test that wants them applies `CheckTopicTxHolds` or
   `CheckTopicTxSpacing` to the records itself. The record's contents and the
   file seam are in the doc comments of `internal/store/topic_txrecord.go`
-  and in [setup.md](../operator/setup.md#test-seams).
+  and listed in [Test seams](../operator/serve.md#test-seams).
 - **Chunk deletion and compaction use the shared transaction checks.**
   `CheckTopicTxChunkRules` requires recorded chunk facts, at most one deleted
   chunk per transaction, no valid slots and a source other than the partition's
@@ -2195,7 +2195,7 @@ repeat them.
   (`testkit.TopicStoreShortLeasePeriod`, written with
   `TopicStoreLeaseTTLValue`) and the test polls for the expiry. The rules
   and the seam are in the doc comment of `internal/store/topic_lease.go` and
-  in [setup.md](../operator/setup.md#test-seams).
+  listed in [Test seams](../operator/serve.md#test-seams).
 - **Staged-add tests hold and observe through `testkit/topic_pause.go`.**
   `SetTopicPause` arms the pause seam for the process (a test that sets it
   cannot run in parallel), `ReleaseTopicPause` lets the call publish, and
@@ -2238,7 +2238,7 @@ repeat them.
   `ServeOptions.TopicCleanupHold` names it in the launched serve (or
   `TopicCleanupHoldEnv` gives the entry for another launcher), and
   `ReleaseTopicCleanupHold` lets the batches run. The sweep is never held. The
-  seam is in the [setup.md seam list](../operator/setup.md#test-seams); the
+  seam is listed in [Test seams](../operator/serve.md#test-seams); the
   design is [topics.md §20](../architecture/topics.md#20-clean-up-and-the-expired-lease-sweep).
 - **Vector-space tests read chunk metadata through `testkit/topic_state.go`.**
   `TopicVectorPartitions(tb, stateDir, owner)` returns partition counts and

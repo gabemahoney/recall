@@ -122,7 +122,7 @@ never the value quota. To remove values by their exact text, read them with
 
 ## Caps
 
-Five caps from [`topics.yaml`](../operator/setup.md#3g-topicsyaml) bound each
+Five caps from [`topics.yaml`](../operator/topics-config.md) bound each
 owner: `max_topics`, `max_values`, `max_storage_bytes`, `max_value_bytes` and
 `max_key_bytes`. A call is checked only against what it newly writes: the key
 cap against the key of a Topic it creates, the value cap against each new
@@ -152,7 +152,7 @@ as `values[<i>]: 8564 bytes with the Topic's keys exceeds the 8000-byte
 embedding bound` (4,500 + 4,000 + 64), while a 3,000-byte value is accepted. A
 refused call changes nothing. For a Topic the add creates, the key size is the
 new key's bytes. Operator context:
-[the embedding bound](../operator/setup.md#the-embedding-bound).
+[the Topic query deployment rule](../operator/topics-config.md#topic-query-deployment-rule).
 
 ## The alias-add bound
 

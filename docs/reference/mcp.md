@@ -297,7 +297,7 @@ recall_query: internal error: unexpected server fault; the request failed and it
 
 The details never reach the caller; serve logs them, with a stack, to its
 stderr (see the
-[operator setup guide](../operator/setup.md#6-starting-recall-serve)) and keeps
+[Starting `recall serve`](../operator/serve.md)) and keeps
 serving every other call. An internal error is not a rejection and writes no
 `invocation_log` row.
 
@@ -305,6 +305,6 @@ The CLI has no counterpart text: each invocation is its own process, so a fault
 already fails only that invocation (Go's panic trace on stderr, non-zero exit).
 The exception is the availability probes of one-shot `recall query`,
 `recall annotate` and `recall status`: a probe panic is recovered and the
-dependency reported down, with one initial stack per named probe per provider
+dependency reported down, with one initial stack per named probe per process
 and later counted summaries on stderr (see
-[Status is always responsive](../operator/upgrade-and-availability.md#status-is-always-responsive)).
+[Status is always responsive](../operator/availability.md#status-is-always-responsive)).

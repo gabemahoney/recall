@@ -6,9 +6,9 @@ corpus from the active model to the configured one, and how the ordinary
 vector writes wait out the window, with the crash safety of each step and the
 invariants that hold it together. Operator steps, the log
 lines an operator sees and the rollback procedure are in the
-[upgrade runbook](../operator/upgrade-and-availability.md#part-1-upgrade-runbook);
-what status, queries and ingest report during the window is in its
-[Part 2](../operator/upgrade-and-availability.md#part-2-availability-semantics);
+[upgrade runbook](../operator/upgrade-and-availability.md);
+what status, queries and ingest report during the window is in
+[Availability semantics](../operator/availability.md);
 what connector ingest does during the window is in
 [ingester.md §2](ingester.md#2-the-upgrade-window). None of that is repeated
 here.

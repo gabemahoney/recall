@@ -74,15 +74,15 @@ otherwise.
   earliest first. They are the same bytes on both surfaces from tier 2 on, are
   not rejections and write no `invocation_log` row; only the parse errors do,
   with names and `[redacted]` only (see the
-  [evidence contract](../operator/setup.md#the-invocation-log--evidence-contract)).
+  [evidence contract](../operator/query-log.md#the-invocation-log--evidence-contract)).
 - **Secrets file.** In a connector deployment or under a config problem the CLI
   reads the secrets file on every call, and a rejected or insecure file writes
   its one line first on stderr, with admin disabled and the outcome otherwise
-  unchanged ([Secrets file states](../operator/setup.md#secrets-file-states)).
+  unchanged ([Secrets file states](../operator/secrets.md#secrets-file-states)).
 - **Availability.** No model upgrade, down chunker, missing ingest source,
   unhealthy connector or down embedder refuses a Topic call, apart from
   semantic and hybrid search (tier 6). See
-  [Topic availability](../operator/upgrade-and-availability.md#topic-availability).
+  [Topic availability](../operator/availability.md#topic-availability).
 - **MCP results and the caller** follow
   [What every tool shares](mcp.md#what-every-tool-shares): no tool takes an
   identity parameter, and each result is byte-identical to the command's
@@ -156,7 +156,7 @@ exception is an invalid search mode, quoted as submitted.
 | Order | Text | When | Commands |
 |-------|------|------|----------|
 | 1 | The CLI parse texts and MCP [schema texts](mcp.md#argument-validation) | Arguments or flags are invalid | All |
-| After 1 (CLI only) | The `topics config "<state-dir>/topics.yaml" invalid: …` line ([`topics.yaml`](../operator/setup.md#3g-topicsyaml)); the [`RECALL_QUERY_LOG`](surfaces.md#cli-recall) message | The configuration is invalid | All |
+| After 1 (CLI only) | The `topics config "<state-dir>/topics.yaml" invalid: …` line ([`topics.yaml`](../operator/topics-config.md)); the [`RECALL_QUERY_LOG`](surfaces.md#cli-recall) message | The configuration is invalid | All |
 | After 1 (CLI only) | `topic <command>: --values-file: cannot read the input` (`--aliases-file` for the alias commands); names the flag only, never the path or content | The file cannot be opened or read (a missing path, a directory, a read error) | The four list writes |
 | 2 | `database unavailable` | An existing database cannot be opened or read | All |
 | 3 | `accepted caller identity required` | The caller is neither an accepted owner nor admin, for every cause: nothing declared, an unknown poster, a wrong secret, open mode, a config problem | All |
@@ -227,7 +227,7 @@ query-log switch stops the CLI call. A CLI call never creates a database only
 for logging: a successful add may log into the database it created for its
 work, and a refused call cannot log into a database that same call created.
 Tier 1 rejections follow the names-only
-[`invocation_log` evidence contract](../operator/setup.md#the-invocation-log--evidence-contract).
+[`invocation_log` evidence contract](../operator/query-log.md#the-invocation-log--evidence-contract).
 A failed log write never changes the response.
 
 A refusal for either per-call limit records `{}` for its key and alias
@@ -240,7 +240,7 @@ unchanged, within-bound aliases are logged as usual, and no extra row is
 written. Embedding-bound refusals keep their parameters.
 
 Columns, parameter encoding, privacy and inspection are in
-[setup §8](../operator/setup.md#8-query-log-recall_query_log).
+[Query log](../operator/query-log.md).
 
 ## Topic write results and retries
 

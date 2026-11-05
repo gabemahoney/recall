@@ -129,7 +129,7 @@ hold) never make a directory a connector deployment.
 
 The operator how-to (an example, when to use each key, disabled mode and
 recovery) is in the
-[setup guide](../operator/setup.md#3d-visibilityyaml).
+[`visibility.yaml` operator doc](../operator/visibility.md).
 
 - **One file, one path helper.** The file sits at the state-directory
   root, beside `connectors.yaml`. `config.VisibilityConfigPath` is the
@@ -166,7 +166,7 @@ recovery) is in the
   deployment, or a state that cannot be established (a config error, a
   database that cannot be read), gets a warning and no file, so a
   deleted file is never silently recreated
-  ([setup guide](../operator/setup.md#empty-visibilityyaml)).
+  ([Empty `visibility.yaml`](../operator/install.md#empty-visibilityyaml)).
 - **Invalid classes.** Decoding is strict. The file is invalid when it
   cannot be read, is not one YAML document or repeats a key (a poster
   listed twice under `grants` included), has an unknown root key, has
@@ -266,7 +266,7 @@ or disabled (an invalid file that says `enforce: false` included), and:
   the file except serve and the Topic commands (which load it on every
   call, [topics.md §7](topics.md#7-the-cli-binding)), and status never
   reports it
-  ([setup.md §3g](../operator/setup.md#3g-topicsyaml)).
+  ([`topics.yaml`](../operator/topics-config.md)).
 - **CLI `query` and the membership reads** refuse with that text, for
   every caller, admin included (step 1 below). CLI `annotate` refuses
   admin with it too; every other caller stops earlier, at annotate's

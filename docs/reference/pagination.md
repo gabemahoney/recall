@@ -251,7 +251,7 @@ The recency-bias parameter is rejected when it is zero, negative, `NaN`,
 `+Inf` or `-Inf`; non-numeric input is caught by the flag parser. Fractional
 values are accepted (`0.5` is a 12-hour half-life). It is silently ignored
 when `after` or `before` is supplied, or when the query has no text (browse).
-Suggested half-lives are advisory only and never applied automatically.
+Suggested half-lives are in [Recency bias](query.md#recency-bias).
 
 ## Chunk-vs-constituent deduplication
 

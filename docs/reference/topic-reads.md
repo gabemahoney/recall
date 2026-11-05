@@ -154,7 +154,7 @@ them. The 8,000-byte limit follows the effective mode, the one given or else
 whole-query refusal follows every other check and never truncates the text.
 Message-side conditions never refuse a Topic search; the database and embedder
 rules are in
-[Topic availability](../operator/upgrade-and-availability.md#topic-availability).
+[Topic availability](../operator/availability.md#topic-availability).
 
 ### `recall_topic_search`
 
@@ -257,7 +257,7 @@ recall topic usage [--owner <id>] [--intent <text>] [--json]
 ```
 
 Show one owner's Topic usage beside the limits in
-[`topics.yaml`](../operator/setup.md#3g-topicsyaml). A bot reads its own
+[`topics.yaml`](../operator/topics-config.md). A bot reads its own
 figures; admin must name the owner, and an owner with no Topics reads as zeros.
 It takes no positional argument and does not page. The table has the columns
 `USAGE`, `USED` and `LIMIT` and the rows `topics`, `values` and `bytes`. With
@@ -377,7 +377,7 @@ after the removal or deletion returns.
 
 After an alias add, alias remove or merge, lexical matching reflects the current
 keys at once. Semantic matching catches up in the background under the
-[key-change freshness target](../operator/setup.md#key-change-freshness-target):
+[key-change freshness target](../operator/topics-config.md#key-change-freshness-target):
 meanwhile each value keeps its existing vector and stays searchable on its
 previous keys, with no gap or duplicate result, and never counts as
 `not_yet_searchable`. Several quick changes settle on the final keys, and a
@@ -394,9 +394,9 @@ values without a vector of it in `not_yet_searchable`
 Each page embeds the query once, with truncation forbidden, outside the
 background embedder gate; a backend that cannot take it whole gets the
 too-long refusal, and the
-[Topic query deployment rule](../operator/setup.md#topic-query-deployment-rule)
+[Topic query deployment rule](../operator/topics-config.md#topic-query-deployment-rule)
 says how to configure its limits. Serve embeds new and pending values in the
-background ([How Topics share the embedder](../operator/setup.md#how-topics-share-the-embedder));
+background ([How Topics share the embedder](../operator/topics-config.md#how-topics-share-the-embedder));
 failed values with a current-model vector stay eligible for ranking.
 
 **What a lexical query matches.** The query is split on whitespace into words.

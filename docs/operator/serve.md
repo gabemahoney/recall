@@ -1,0 +1,154 @@
+# Starting `recall serve`
+
+`recall serve` runs under the supervisor, which passes the state directory
+and port from `supervisor.yaml` (see
+[Supervisor operations](supervisor-operations.md)), or in the foreground:
+
+```
+recall serve [--state-dir <path>] [--mcp-port <port>] [--log-level <level>]
+```
+
+| Flag | Default | Notes |
+|------|---------|-------|
+| `--state-dir` | See [State directory](setup.md#1-state-directory) | Overrides `RECALL_STATE_DIR` |
+| `--mcp-port` | `7318` | MCP Streamable HTTP surface port (loopback only; bind host is hard-coded to `127.0.0.1`) |
+| `--log-level` | `info` | Accepted for interface stability; structured logger wired in a later task |
+
+No flag, config file or environment variable can move the MCP surface off
+`127.0.0.1`.
+
+## Startup order
+
+1. `connectors.yaml` is validated, before anything is written. An invalid
+   file, or a missing one while the database holds instance data, stops
+   serve here (see
+   [Invalid or missing file](connectors.md#invalid-or-missing-file)).
+2. `topics.yaml` is read, before the embedder is contacted and before
+   anything is written. An invalid file stops serve here (see
+   [Invalid `topics.yaml`](topics-config.md#invalid-topicsyaml)); with both
+   this and step 1 failing, serve prints step 1's line.
+3. `model_config.yaml` is read and the embedder is probed (see
+   [Four startup-refusal cases](setup.md#four-startup-refusal-cases)).
+4. The database is opened. When `connectors.yaml` declares an instance, the
+   state directory is marked a
+   [connector deployment](connectors.md#a-connector-deployment-is-permanent),
+   and the [secrets file](secrets.md) is read. A `rejected` or `insecure`
+   admin secret writes one `recall serve:` line to stderr and serve runs on
+   with admin disabled.
+5. The active model ID is initialized on a fresh state directory. Otherwise
+   `model_config.yaml` is compared with it: a changed model starts or
+   resumes an upgrade, and an unfinished upgrade whose `model_config.yaml`
+   names the active model again is cancelled (see the
+   [upgrade runbook](upgrade-and-availability.md#rolling-back-a-model-upgrade)).
+6. One cycle loop starts for each enabled connector instance, and logs
+   `recall serve: connector instance "<name>" (<kind>) started: cycle interval <interval>`.
+7. The MCP surface (`127.0.0.1:7318`) becomes ready.
+
+Serve reads `connectors.yaml`, `topics.yaml` and the admin secret only here;
+see [The restart rule](connectors.md#the-restart-rule),
+[Changing a cap](topics-config.md#changing-a-cap) and
+[When a change takes effect](secrets.md#when-a-change-takes-effect). A Slack
+connector instance reads its token from the secrets file afresh each time it
+authenticates.
+
+`RECALL_CONNECTOR_BASE_URL` is a [test seam](#test-seams): leave it unset.
+Any value other than a loopback `http` URL with an IP host, such as
+`http://127.0.0.1:<port>/api/`, stops serve before step 1 with:
+
+```
+RECALL_CONNECTOR_BASE_URL must be unset or a loopback http URL such as http://127.0.0.1:<port>/api/ (it is a test seam, never set in production); unset it and start again
+```
+
+## Shutdown and fault containment
+
+Shutdown is graceful on `SIGINT` or `SIGTERM`: the process stops accepting,
+drains in-flight requests, stops background workers, and closes the store. A
+second signal or a 30-second drain timeout forces an exit; after a second
+signal, serve still gives any running upgrade the rest of the same 30-second
+grace to stop before it closes the store.
+
+A panic while serving one MCP tool call fails only that call (the caller
+gets the generic
+[internal-error tool result](../reference/mcp.md#internal-errors)) and the
+process keeps running. The panic value and stack go to `recall serve`'s
+stderr as one entry:
+
+```
+recall mcp: recovered panic in tool <tool>: <panic value>
+<goroutine stack>
+```
+
+A panic in the recorder that writes a rejected call's
+[`invocation_log` row](query-log.md#the-invocation-log--evidence-contract)
+drops that row and the request proceeds; the entry reads:
+
+```
+recall mcp: recovered panic in rejection recorder (class <class>, tool "<tool>"): <panic value>
+<goroutine stack>
+```
+
+A panicking availability probe is contained the same way (see
+[Status is always responsive](availability.md#status-is-always-responsive)).
+A panic in one connector instance is contained to it: serve attempts to
+record `internal` health and retries with bounded exponential backoff while
+other instances keep running, logging one stack per instance and then
+counted summaries at most once a minute (see the
+[retry and health rules](../architecture/ingester.md#isolation-and-restart)).
+A panic anywhere else (startup and `model_config.yaml` checks, the ingest and
+background workers, the upgrade engine) crashes the process with Go's panic
+trace on stderr and a non-zero exit.
+
+## Test seams
+
+`RECALL_CONNECTOR_BASE_URL`, the `RECALL_FAKE_*` variables (with
+`RECALL_EMBEDDER=fake`, see
+[Embedder tier selection](sidecars.md#embedder-tier-selection)),
+`RECALL_EMBED_GATE_LOG` and the `RECALL_TOPIC_*` variables exist for tests
+only: operators leave them unset, unset changes nothing, and the supervisor
+never passes them to serve. Each one's rules are in the code that reads it:
+the `internal/embed/fake` and `internal/embedgate` package comments,
+`internal/store/topic_txrecord.go`, `internal/store/topic_lease.go`,
+`internal/core/topics_staged.go`, `internal/worker/topic_cleanup.go` and
+`internal/topicwritecontrol/control.go`; tests use the helpers in `testkit/`.
+These rules are not stated there:
+
+- `RECALL_FAKE_FAIL_AFTER_PROBE` fails calls whether or not a probe ran: no
+  earlier probe is required, whatever the fake's package comment says.
+- A non-positive `RECALL_FAKE_PROBE_DIM` and an empty
+  `RECALL_TOPIC_WRITE_CONTROL_DIR` count as unset.
+- A read-only store open ignores `RECALL_TOPIC_LEASE_TTL_MS`.
+- The `RECALL_FAKE_CALL_LOG_FILE` log contains input text, so use it only
+  with test-owned placeholder data.
+
+## Release validation
+
+After initial deployment and after every upgrade, run:
+
+```
+make release-validate
+```
+
+It probes the embedder (`http://127.0.0.1:8080/info`) and the chunker
+(`http://127.0.0.1:8081/health`) and fails within about 10 s if either is
+unreachable, builds the `recall` binary, then runs the release-tagged
+acceptance suite against the live sidecars the supervisor runs. Override
+the endpoints or the drain budget when `embedder.port` or `chunker.port` is
+not the default, or a slower box needs more time:
+
+```
+make release-validate \
+  RECALL_TEI_ENDPOINT=http://127.0.0.1:<embedder.port> \
+  RECALL_LLM_ENDPOINT=http://127.0.0.1:<chunker.port> \
+  RECALL_RELEASE_DRAIN_TIMEOUT=1h
+```
+
+Each value is taken literally, from the make command line or the
+environment, so make syntax such as `$(...)` is not expanded.
+`RECALL_RELEASE_DRAIN_TIMEOUT` is a Go duration (`"1h"`, `"45m"`) that
+overrides the corpus load-and-drain budget; the Makefile header is
+authoritative.
+
+Exit code 0 is the gate: every release-tagged test passed. For exact-commit
+validation, timeouts, scratch-filesystem guidance and the stopped-state
+backup before installing a release, follow the
+[release procedure](../release.md#2-validate-that-exact-commit).

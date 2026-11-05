@@ -3,7 +3,7 @@
 A state directory is a connector deployment once a connector instance has been
 configured in `connectors.yaml`, enabled or not. It stays one: removing the
 file or its instances never returns it to open mode (see the
-[operator setup guide](../operator/setup.md#a-connector-deployment-is-permanent);
+[A connector deployment is permanent](../operator/connectors.md#a-connector-deployment-is-permanent);
 the [read-path visibility architecture](../architecture/read-path-visibility.md#2a-deployment-modes-the-latch-and-the-refusal-order)
 covers the mark, the refusal order and its rationale). Without connectors
 (open mode) nothing here applies.
@@ -11,7 +11,7 @@ covers the mark, the refusal order and its rationale). Without connectors
 A connector deployment is **enforced** unless a valid `visibility.yaml` says
 `enforce: false`, which makes it **disabled** ([Disabled mode](#disabled-mode)).
 `visibility.yaml`, its keys and how to recover from a missing or invalid one
-are in the [operator setup guide](../operator/setup.md#3d-visibilityyaml).
+are in [`visibility.yaml` and bot onboarding](../operator/visibility.md).
 
 ## The access gate
 
@@ -93,7 +93,7 @@ visibility enforcement is disabled (enforce: false in visibility.yaml): every ca
 
 Admin is the operator's caller, recognised only by the admin secret, a value
 the operator keeps in recall's secrets file (see the
-[operator setup guide](../operator/setup.md#3c-secrets-file-and-admin)); there
+[Secrets file and admin](../operator/secrets.md)); there
 is no reserved admin ID or name. Admin is enabled only while status reports the
 admin secret `present`. The declaration is compared with the secret in constant
 time. On the CLI it is declared with `--principal-env` only, never

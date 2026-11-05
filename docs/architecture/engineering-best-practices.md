@@ -209,7 +209,7 @@ Invariants an engineer must preserve:
     tier 2 down write no row on either surface. See
     [topics.md §8](topics.md#8-the-mcp-binding).
   - The full column contract is the operator guide's
-    [evidence contract](../operator/setup.md#the-invocation-log--evidence-contract).
+    [evidence contract](../operator/query-log.md#the-invocation-log--evidence-contract).
 - Serve never logs or records a request header.
 - Every client that sends the header (the bridge, and check-exposure's
   admin `recall_status` call) is built by `newPrincipalClient`
@@ -331,8 +331,8 @@ actionable.
   error; a recorder panic is dropped; a probe reports its dependency down),
   and never exposes panic detail to the caller. Handlers and the recorder log
   each panic with its stack. Availability probes log one initial stack per
-  named probe per provider, then event-driven counted summaries at most once
-  a minute ([logging policy](../operator/upgrade-and-availability.md#status-is-always-responsive)).
+  named probe per process, then event-driven counted summaries at most once
+  a minute ([logging policy](../operator/availability.md#status-is-always-responsive)).
   Share `*availability.Probes` across gates and status; never copy it after
   first use or change its fields during use.
   New MCP tools inherit recovery from the registration loop. A handler's
@@ -452,7 +452,7 @@ recall reads only these inputs:
 - its own config file, `model_config.yaml`, in the state directory;
 - the Topic caps file, `topics.yaml`, in the state directory;
 - the environment variables documented in
-  [docs/operator/setup.md](../operator/setup.md);
+  the [operator docs](../operator/setup.md);
 - files an operator names in those variables (the fake-tier concept table);
 - the supervisor's config file, `supervisor.yaml`, in
   `$XDG_CONFIG_HOME/recall/` (or `~/.config/recall/`);
@@ -514,7 +514,7 @@ poster ID `work:U0EXAMPLE01` and the conversation ID `C0EXAMPLE01`.
 **Rule:** every secret value lives in one recall-only file and never
 leaves it: not on argv, not in a log, a row, status, an error, an MCP
 config, a doc, an external record or the repo. Code: `internal/config/secrets.go`.
-Operator steps: [setup.md](../operator/setup.md).
+Operator steps: [Secrets file and admin](../operator/secrets.md).
 
 **Location.** `$XDG_CONFIG_HOME/recall/secrets.env` (default
 `~/.config/recall/secrets.env`), or the path in `RECALL_SECRETS_FILE`
@@ -545,7 +545,7 @@ values appear. It only counts (`config.SecretMatcher`) and never renders a
 value; its one use of a value outside the matcher is the admin secret as the
 `X-Recall-Principal` header of its own loopback `recall_status` call. Code:
 `cmd/recall/secrets.go`, `internal/exposure`; operator steps:
-[setup.md — Secrets-exposure check](../operator/setup.md#secrets-exposure-check).
+[Secrets-exposure check](../operator/secrets.md#secrets-exposure-check).
 
 **Acceptance.** A missing file is not an error. Otherwise the checks
 run in this order and the first failure rejects the whole file:
@@ -1079,7 +1079,7 @@ contents [§13](topics.md#13-the-row-budget).
 - **Waits and holds go through seams.** The lease period is
   `RECALL_TOPIC_LEASE_TTL_MS` and the hold before publish is
   `RECALL_TOPIC_PAUSE_BEFORE_PUBLISH`, both test seams (see
-  [setup.md](../operator/setup.md#test-seams)). The flow's design, including
+  [Test seams](../operator/serve.md#test-seams)). The flow's design, including
   who renews, when the lease is released and what a killed process leaves, is
   [topics.md §9](topics.md#9-staged-writes-and-the-owner-lease); the doc
   comments of `internal/core/topics_staged.go`, `internal/store/topic_add.go`,

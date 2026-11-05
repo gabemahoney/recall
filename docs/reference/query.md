@@ -84,7 +84,7 @@ with `embedding backend unavailable`. `hybrid` is never downgraded to
 ([Cursors while the embedder is down](pagination.md#cursors-while-the-embedder-is-down)),
 and status lists the served modes ([`recall status`](status.md#recall-status)).
 The full rule is in
-[Connector deployments: degraded query modes](../operator/upgrade-and-availability.md#connector-deployments-degraded-query-modes).
+[Connector deployments: degraded query modes](../operator/availability.md#connector-deployments-degraded-query-modes).
 
 ### Filter flags
 
@@ -212,7 +212,7 @@ unknown). Without `--poster` it is not printed:
 
 **Query log.** `query_log.filters_json` records the value as supplied, under
 the key `Poster`, not the resolved set (see the
-[operator setup guide](../operator/setup.md#8-query-log-recall_query_log)).
+[Query log](../operator/query-log.md)).
 
 #### Filters on chunk envelopes
 
@@ -263,6 +263,11 @@ When set, each ranked result's score is multiplied by
 reference time (captured in the cursor at page 1). The rejections and silent
 no-ops are in
 [half_life_days validation](pagination.md#half_life_days-validation).
+
+recall never applies decay on its own and reads no per-source value. A
+starting point is 14 days for an active Slack workspace (a month-old message
+weighs a quarter) and 60 days for a quieter one; omit the flag to rank purely
+by similarity.
 
 ### Intent
 
@@ -352,7 +357,7 @@ bot wants to remember belongs in [Topics](topic-overview.md). In a connector
 deployment, enforced or disabled, and under a config problem, only
 [admin](connector-deployments.md#admin) may annotate, declared with
 `--principal-env` as in
-[Admin through the CLI](../operator/setup.md#admin-through-the-cli). Every other
+[Admin through the CLI](../operator/secrets.md#admin-through-the-cli). Every other
 caller (a declared bot or human, no declaration, a wrong admin secret) gets
 one fixed refusal on stderr, exit code 1, nothing on stdout and nothing
 written:

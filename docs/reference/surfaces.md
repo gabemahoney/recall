@@ -127,7 +127,7 @@ CALLER_ID=work:U0EXAMPLE01 recall query "release status" --principal-env CALLER_
   `--principal`: the command line is visible to other processes and is
   recorded in `invocation_log` when the command is rejected. `--principal`
   values are redacted there; values typed any other way are not (see the
-  [evidence contract](../operator/setup.md#the-invocation-log--evidence-contract)).
+  [evidence contract](../operator/query-log.md#the-invocation-log--evidence-contract)).
 - **Refused by operator commands.** `recall serve`, `recall supervise` and
   `recall secrets` (each group and every subcommand) reject both flags as
   `cli_validation`, before doing anything:
@@ -171,7 +171,7 @@ state-dir database, including the query text. `off` suppresses all capture
 writes; the query still runs and returns a schema-identical response (the
 page-level `request_id` is still minted). What is recorded, the privacy
 implication, and how to inspect the log are in the
-[operator setup guide](../operator/setup.md#8-query-log-recall_query_log).
+[Query log](../operator/query-log.md).
 Topic calls are recorded too, with a companion row and never with values
 ([Topic query logging](topic-overview.md#topic-query-logging)). The poster reads and
 the membership reads are not queries and write no `query_log` rows
@@ -198,7 +198,7 @@ rows too. The two surfaces are at parity here:
 
 The row schema, the closed set of rejection classes and the per-surface column
 semantics are the
-[evidence contract in the operator setup guide](../operator/setup.md#the-invocation-log--evidence-contract).
+[invocation log's evidence contract](../operator/query-log.md#the-invocation-log--evidence-contract).
 
 ## Supervisor block
 

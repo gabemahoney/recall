@@ -47,7 +47,7 @@ upgrade: re-embedded 42 of 1000
 The counts reach only admin and open mode; every other caller in a connector
 deployment or under a config problem sees `upgrade: in progress` and the bare
 reason `upgrade in progress`, in status and in query refusals (see
-[Upgrade counts are admin-only](../operator/upgrade-and-availability.md#upgrade-counts-are-admin-only)).
+[Upgrade counts are admin-only](../operator/availability.md#upgrade-counts-are-admin-only)).
 The line also reads `upgrade: in progress` while the total is still 0.
 
 In a connector deployment whose embedder alone is down (database available,
@@ -60,7 +60,7 @@ query modes served: browse, lexical
 ```
 
 It is absent otherwise and never in open mode
-([Connector deployments: degraded query modes](../operator/upgrade-and-availability.md#connector-deployments-degraded-query-modes)).
+([Connector deployments: degraded query modes](../operator/availability.md#connector-deployments-degraded-query-modes)).
 
 JSON during an upgrade:
 
@@ -76,14 +76,14 @@ JSON during an upgrade:
 alone for a caller the counts are withheld from. `query_modes_served`, after
 `ingest`, is the served-modes line as an array, `["browse", "lexical"]`, under
 the same condition (see
-[JSON shape](../operator/upgrade-and-availability.md#json-shape)).
+[JSON shape](../operator/availability.md#json-shape)).
 
 When no connector instance is configured (open mode, or a `connectors.yaml`
 listing none), or a recall config file is invalid, the ingest path reports
 `not_operational` with `no ingest source configured`. An upgrade, database,
 embedder or chunker reason comes before it; a deployment with at least one
 instance configured, enabled or not, never reports it
-([Reason strings](../operator/upgrade-and-availability.md#reason-strings)).
+([Reason strings](../operator/availability.md#reason-strings)).
 
 ### Connector deployment status
 
@@ -101,7 +101,7 @@ on stderr; it carries it in its output.
 | **Mode**: `enforced` or `disabled`; `undetermined` under a config problem | Always, outside open mode | `mode: <mode>`, after the path rows and any upgrade line |
 | **Mode warnings**: the fixed [disabled-mode warning](connector-deployments.md#disabled-mode) | Disabled mode only | `mode warning: <warning>`, after the mode line |
 | **Config problem**: the file, the problem and where it is, never a value from the file | Under a config problem, and without `visibility.yaml` (code `visibility_config_missing`; the mode stays `enforced`) | `config problem: <message>`, after the mode and warning lines |
-| **Admin secret**: `absent`, `rejected`, `insecure` or `present`; admin is enabled only in `present`. Never the secret or anything derived from it. What each state means is in the [operator setup guide](../operator/setup.md#secrets-file-states) | Every connector deployment and, on the CLI, under a config problem | `admin secret: <state>`, after the mode and config-problem lines |
+| **Admin secret**: `absent`, `rejected`, `insecure` or `present`; admin is enabled only in `present`. Never the secret or anything derived from it. What each state means is in [Secrets file states](../operator/secrets.md#secrets-file-states) | Every connector deployment and, on the CLI, under a config problem | `admin secret: <state>`, after the mode and config-problem lines |
 | **Connector health**: one entry per enabled instance, sorted by name (fields below) | A connector deployment with an enabled instance whose health could be read; omitted under a config problem | A `CONNECTOR` table before the supervisor block (`-` for an absent value), followed for admin by the request table and the DM-list table |
 
 In a connector deployment the ingest path is also `not_operational` when an
@@ -109,7 +109,7 @@ enabled instance is in `auth` error, has had no successful cycle within 5
 minutes, or its health cannot be read. A backfilling instance with a recent
 successful cycle is healthy, and so is one that is rate limited or reports
 `conversation_unavailable` for a conversation. The texts are in
-[Reason strings](../operator/upgrade-and-availability.md#reason-strings).
+[Reason strings](../operator/availability.md#reason-strings).
 
 Instance `work` stopped at a malformed line 8 for more than 5 minutes, for a
 caller that declares nothing:
@@ -281,7 +281,7 @@ The config-problem JSON:
 | `admin_secret.state` | `absent`, `rejected`, `insecure` or `present`. Present in a connector deployment and under a config problem. The CLI reads the secrets file on every invocation; `recall_status` reports what serve read at start. |
 | `connectors` | Followed only by `caller`, `conversations` and `topics` ([Caller-scoped status](status-callers.md#caller-scoped-status)). |
 | `connectors[].name` | The instance name. |
-| `connectors[].state` | `ok`, `backfilling`, or an error class: `auth`, `rate_limited`, `conversation_unavailable`, `source_unavailable`, `malformed_source` or `internal`. Absent until health is first recorded (a completed cycle, a rate limit, or a recovered factory or loop panic). A recovered panic records `internal` if its health write succeeds, keeps the last successful cycle and clears `line` and `rate_limited`. `auth`: the source refused the credentials; the instance stops reading, retries at most every 5 minutes and recovers once they are fixed ([Connector health and backfilling](../operator/upgrade-and-availability.md#connector-health-and-backfilling)). `conversation_unavailable`: a configured conversation could not be read; the others are read and the cycle succeeds. While any conversation is backfilling, `backfilling` outranks `conversation_unavailable` and `rate_limited`; only a whole-instance failure such as `auth` outranks it. |
+| `connectors[].state` | `ok`, `backfilling`, or an error class: `auth`, `rate_limited`, `conversation_unavailable`, `source_unavailable`, `malformed_source` or `internal`. Absent until health is first recorded (a completed cycle, a rate limit, or a recovered factory or loop panic). A recovered panic records `internal` if its health write succeeds, keeps the last successful cycle and clears `line` and `rate_limited`. `auth`: the source refused the credentials; the instance stops reading, retries at most every 5 minutes and recovers once they are fixed ([Connector health and backfilling](../operator/availability.md#connector-health-and-backfilling)). `conversation_unavailable`: a configured conversation could not be read; the others are read and the cycle succeeds. While any conversation is backfilling, `backfilling` outranks `conversation_unavailable` and `rate_limited`; only a whole-instance failure such as `auth` outranks it. |
 | `connectors[].line` | `malformed_source` only: the 1-based line of the bad record. |
 | `connectors[].last_successful_cycle_at` | End of the last successful cycle, UTC, to the second. Absent when none has succeeded. |
 | `connectors[].rate_limited` | `true` from the first rate limit a cycle meets, shown at once while the instance waits it out, until a cycle meets none or panic recovery clears it, whatever `state` is. Absent otherwise. Table: `RATE_LIMITED`, `true` or `false`. |
@@ -334,9 +334,9 @@ connectors config "<path>" and visibility config "<path>" invalid together: cycl
 ```
 
 Several problems report one: `connectors.yaml` first, then `visibility.yaml`,
-then the pair. The schemas are in the operator setup guide:
-[`connectors.yaml`](../operator/setup.md#3a-connectorsyaml-and-the-jsonl-format)
-and [`visibility.yaml`](../operator/setup.md#3d-visibilityyaml).
+then the pair. The schemas are in the operator docs:
+[`connectors.yaml`](../operator/connectors.md)
+and [`visibility.yaml`](../operator/visibility.md).
 
 ## `recall_status`
 

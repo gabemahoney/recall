@@ -78,7 +78,7 @@ Operator setup (env vars, tokens, app manifests) is not repeated here.
 The one Slack app is the Slack connector's recall-owned internal app,
 [slack-connector-app-manifest.yml](../../slack-connector-app-manifest.yml),
 set up in
-[Operator setup §3f](../operator/setup.md#3f-the-slack-connector)
+[Operator setup §3](../operator/setup.md#3-the-slack-connector)
 ([The connector app](#the-connector-app)).
 
 ---
@@ -747,7 +747,7 @@ up), and retries. Retry lines, those for a backend that appears to
 refuse every request included, are rate-limited to one per minute per
 worker; the next line of any kind reports how many were left out. The
 line formats and what an operator does about them are in
-[Chunk and summary worker log lines](../operator/setup.md#chunk-and-summary-worker-log-lines).
+[Chunk and summary worker log lines](../operator/sidecars.md#chunk-and-summary-worker-log-lines).
 
 ### Relationship to the query path
 
@@ -1716,7 +1716,7 @@ most records one `Fetch` page holds (500 by default). This section is
 the canonical statement of how the format maps onto the contract and
 of the connector's reading and error semantics. Configuring an
 instance is operator documentation
-([`connectors.yaml` and the JSONL format](../operator/setup.md#3a-connectorsyaml-and-the-jsonl-format))
+([`connectors.yaml` and the JSONL format](../operator/connectors.md))
 and is not repeated here.
 
 Format v1 is not the testingester and seed-corpus format
@@ -2055,7 +2055,7 @@ in the conversation's size.
 
 Connector instances and the settings of their cycle are configured in
 `connectors.yaml`. Its field-by-field schema is written for operators,
-in [`connectors.yaml` and the JSONL format](../operator/setup.md#3a-connectorsyaml-and-the-jsonl-format),
+in [`connectors.yaml` and the JSONL format](../operator/connectors.md),
 and is not repeated here. This section covers the invariants the
 loader in [`internal/config`](../../internal/config/connectors.go)
 enforces, and why.
@@ -2243,7 +2243,7 @@ because it recovers no panic.
 - **A panic** while building or running an instance is recovered. The first
   logs a stack (`recovered panic`); later panics produce counted summaries
   at most once a minute, per instance for the scheduler's lifetime, using
-  the [probe logging policy](../operator/upgrade-and-availability.md#status-is-always-responsive).
+  the [probe logging policy](../operator/availability.md#status-is-always-responsive).
   Rebuilding the connector or resetting its retry delay never renews the
   stack allowance. Repeated panics emit no separate restart lines.
 - **Panic retries** wait `cycle_interval`, then double on consecutive panics
@@ -2430,7 +2430,7 @@ Serve and one-shot status apply the same rule. Three cases report it:
 
 A deployment with an instance configured never reports it: the rules
 above judge its ingest path. The reason strings and their order are in
-[Reason strings](../operator/upgrade-and-availability.md#reason-strings).
+[Reason strings](../operator/availability.md#reason-strings).
 
 ### Malformed-source recovery
 
@@ -2588,7 +2588,7 @@ in the repo root. The manifest's invariants:
   comment justifies each scope.
 
 The operator creates the app from the file and stores its user token
-([Operator setup §3f](../operator/setup.md#3f-the-slack-connector)); the
+([Operator setup §3](../operator/setup.md#3-the-slack-connector)); the
 rate tiers, their re-verification date and the request budget are
 recorded there too.
 
@@ -2648,7 +2648,7 @@ Slack only through it.
   last re-checked (`slackconn.TiersVerified`). The pacer and the
   request accounting read it; no other place states a rate. The
   numbers and the verification date for operators are in the operator
-  guide ([Rate limits](../operator/setup.md#rate-limits)).
+  guide ([Rate limits](../operator/slack-connector.md#rate-limits)).
 - **Every request counts.** Requests are counted per method at the
   transport, whatever the answer: success, a Slack error, a 429, a 5xx
   or a network failure, retries included, `auth.test` included. Nothing
@@ -2659,7 +2659,7 @@ Slack only through it.
   shutdown ([Request accounting](#request-accounting)). Status shows
   them to admin only, as each method's requests in the last 60 minutes
   and its busiest single minute, so the operator can measure the budget
-  below ([The request budget](../operator/setup.md#the-request-budget)); both status surfaces read the same stored counts.
+  below ([The request budget](../operator/slack-connector.md#the-request-budget)); both status surfaces read the same stored counts.
 - **The budget rule.** At steady state each method should use at most
   half its tier floor, judged on its 60-minute count; that is a target
   the operator measures from the counts, not something the client
@@ -2741,7 +2741,7 @@ The connector implements `ingest.ConversationSelector` (§1.1), so each
 cycle it holds the runner's selection view, and `Conversations` lists
 the selected DMs after the allowlisted channels. The keys and their
 use are in the operator guide
-([DMs with bots](../operator/setup.md#dms-with-bots)).
+([DMs with bots](../operator/slack-connector.md#dms-with-bots)).
 
 - **Discovery is one listing per cycle.** `users.conversations` with
   `types=im`, paged to the end through the counted, paced client

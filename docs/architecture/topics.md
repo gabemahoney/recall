@@ -465,7 +465,7 @@ command reads the file, and status never reports it.
   earliest position. Its line is `topics config "<path>" invalid:
   <problem>[ (key <key>, line <n>)]`, built from the schema and never
   from a value in the file. The operator-facing texts are in
-  [setup.md §3g](../operator/setup.md#3g-topicsyaml).
+  [`topics.yaml`](../operator/topics-config.md).
 - **The bound.** `max_key_bytes + max_value_bytes + overhead` must not
   exceed the embedding bound B. B and the overhead are core constants
   (`core.TopicEmbeddingBound`, `core.TopicEmbeddingOverhead`); config
@@ -1117,8 +1117,8 @@ interval, so a test can expire a lease in milliseconds.
 that has finished its staging (an alias add has none) holds before its publish,
 renewing its lease, until the file exists,
 its call ends or the lease is lost, so a test can observe a written, unpublished
-stage. Both are read where the write runs and are documented for operators in
-[setup.md](../operator/setup.md#test-seams).
+stage. Both are read where the write runs and are listed in
+[Test seams](../operator/serve.md#test-seams).
 
 ## 10. Storage and isolation
 
@@ -3633,8 +3633,8 @@ when the engine returns successfully. After an engine failure serve shuts down
 and the hold stays. The hold pauses batches only; the sweep keeps running.
 Topic results and usage are unaffected.
 
-A test seam holds the batches too, named only through the setup.md seam list
-([setup.md](../operator/setup.md#test-seams)): while it is unset nothing pauses.
+A test seam holds the batches too
+([Test seams](../operator/serve.md#test-seams)): while it is unset nothing pauses.
 While it is set and its file is missing, batches hold, and they run once the
 file exists. The sweep ignores it.
 
@@ -4166,7 +4166,7 @@ must never receive values, owner text, cursor text or the declaration. Diagnosti
 exclude keys, aliases and query text. Failures are swallowed with at most
 one privacy-safe diagnostic. The exact caller contract and no-row cases
 are in [Topic query logging](../reference/topic-overview.md#topic-query-logging);
-[setup §8](../operator/setup.md#8-query-log-recall_query_log) owns column,
+[Query log](../operator/query-log.md) owns column,
 encoding and inspection details.
 
 No row is attempted with capture off, before successful classification
