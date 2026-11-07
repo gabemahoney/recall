@@ -225,7 +225,8 @@ defaults. Status shows both settings per instance.
 D (`thread_reread_window`) is the per-cycle thread re-read window: each cycle
 picks up new replies in threads whose parent lies inside the newest D. D is
 never longer than the horizon and equals it by default. Under the
-[older band fallback](../architecture/ingester.md#older-band-fallback) D is
+older band fallback
+([ingester-slack-history.md, Older band fallback](../architecture/ingester-slack-history.md#older-band-fallback)) D is
 shorter, and a reply to a thread older than D is findable within the rescan
 period plus one cycle, about 17 minutes at the defaults, because the rest of
 the horizon is re-read once per `rescan_period`. Status shows D per instance.

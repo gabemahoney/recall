@@ -478,7 +478,7 @@ with or without an embedder, because it needs only the store.
 The worker is a runtime worker started with serve's run context. On shutdown serve
 cancels that context, which ends an in-flight transaction (rolled back), waits
 for the upgrade engine, and closes the runtime, which stops its workers
-before the store closes (ingester.md, Serve posture).
+before the store closes (ingester-serve.md, Serve posture).
 
 The one-shot CLI runs neither the sweep nor clean-up. It completes physical
 merge moves only within a merge call (§23). Other deferred work waits for a

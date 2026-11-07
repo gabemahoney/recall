@@ -1,0 +1,278 @@
+# Ingester: connector configuration and connectors in serve
+
+Part of the ingester architecture ([ingester.md](ingester.md)): how `connectors.yaml` is
+loaded and checked (§1h), and how serve runs instances and status reports
+them (§1j).
+
+---
+
+## 1h. Connector configuration
+
+The field-by-field schema is in
+[connectors.md](../operator/connectors.md). This
+section covers the invariants the loader in
+[`internal/config`](../../internal/config/connectors.go) enforces.
+
+### Where it lives and when it is read
+
+- **One file, one path helper.** It sits at the state-directory root beside
+  `model_config.yaml`; `config.ConnectorsConfigPath` is the only place its
+  path is spelled.
+- **One loader.** `config.LoadConnectorsConfig` reads, validates and applies
+  the name-permanence check; every caller uses it, so serve and the CLI
+  cannot disagree.
+- **Read at start, not watched.** Serve reads it when it starts and a
+  one-shot command on each invocation; an edit reaches serve only after a
+  restart.
+- **An absent file is not an empty one.** No file means no instances and
+  every default, unless the database already holds instance data;
+  `ConnectorsConfig.Present` tells them apart.
+
+### The cycle settings
+
+`cycle_interval` is the runner's interval (start to start);
+`backfill_budget` and `poster_refresh_period` become `connector.Settings`.
+`Settings.MembershipMaxAge` is not a `connectors.yaml` setting: the caller
+passes the effective `membership_max_age` from `visibility.yaml` (serve via
+`serve.WithConnectorMembershipMaxAge`). They constrain each other:
+
+- **The budget is positive and below the cycle**, or backfill could fill
+  every cycle. Unset, it defaults to half the effective interval, so changing
+  only the interval keeps it valid.
+- **The cycle is at least 1s**, so a mistyped interval cannot re-read every
+  source continuously.
+- **The cycle is below the effective membership max age** (15 minutes when
+  unset): [read-path-visibility.md, The cross-file rule](read-path-visibility.md#the-cross-file-rule).
+
+Cross-value checks run only when every value is otherwise valid.
+
+### Instance names are permanent
+
+An instance's name is the `source` of every item it ingests and the prefix of
+every poster ID and conversation reference it creates, so renaming it would
+orphan that data. Once the database holds instance data for a name, the file
+must keep an entry for it: a missing file, or a file with no entry for it, is
+invalid. Retiring means `enabled: false`, and the error says so.
+
+**Instance data** is any connector item (through `connector_items`), poster
+or membership of that instance; legacy Slack items never count. The probe
+(`core.InstanceDataStateDir` over `store.InstanceDataNames`) lists distinct
+item sources, skips any that is not a valid instance name (so `slack` is
+never scanned), and checks each for a connector item; every poster and
+membership instance counts. It opens the database read-only and never
+migrates or creates it, so a caller can decide before anything is written. A
+read-only open can leave empty `-wal`/`-shm` files beside an existing
+database, so "nothing written" means the database file's bytes and
+`user_version` are unchanged. A missing database, or one older than the
+connector tables, holds no instance data.
+
+**`slack` is reserved** because it is the legacy items' `source`
+([ingester-persistence.md §1b](ingester-persistence.md#instance-names)); a `kind: slack` instance
+still takes another name, such as `work`.
+
+### Config errors never echo a value
+
+A config error names the file, the kind of problem and, where it applies,
+the schema key (`instances[1].name`) and 1-based line. It never carries a
+value from the file (configured value, typed key, YAML fragment or parser
+message). The only name it may carry is a name-permanence error's instance,
+which comes from the database.
+
+- **One problem per file**: the highest-precedence kind first, then the
+  earliest position (line, then column; no line sorts last). Name permanence
+  runs last, on an otherwise valid file.
+- **One formatter**, `config.FormatConnectorsConfigError`, so every surface
+  shows the same words.
+
+---
+
+## 1j. Connectors in serve
+
+The scheduler is in [`internal/serve`](../../internal/serve/connectors.go);
+the health read and ingest-path rules are in
+[`internal/availability`](../../internal/availability/aggregator.go).
+
+### What serve runs
+
+- **One loop per enabled instance**, from the configuration loaded at start,
+  each the runner's own loop with the configured `cycle_interval`,
+  `backfill_budget`, `poster_refresh_period` and the effective
+  `membership_max_age`. **Disabled instances** count toward the deployment
+  mode ([read-path-visibility.md §2a](read-path-visibility.md#2a-deployment-modes-the-latch-and-the-refusal-order))
+  but never run and never show in health.
+- **Messages pass the ingest gate**: every loop emits through serve's one
+  sink ([ingester.md §2](ingester.md#2-the-upgrade-window)).
+- **Start and stop order.** Serve resolves the deployment, builds the status
+  probes and binds the ingest gate before the scheduler starts, so no cycle
+  can emit before the gate exists, on the normal and upgrade paths alike.
+  Each started instance logs
+  `recall serve: connector instance "<name>" (<kind>) started: cycle interval <d>`.
+  Topic background work starts after routing and the scheduler
+  ([topics-storage.md, The current Topic model](topics-storage.md#the-current-topic-model)).
+  On shutdown serve first waits for the upgrade engine (below); then the
+  runtime's workers stop in reverse start order within the per-worker stop
+  budget: the Topic embed worker, the vector-pass worker, the Topic clean-up
+  worker ([topics-remove-cleanup.md §20](topics-remove-cleanup.md#20-clean-up-and-the-expired-lease-sweep)),
+  then the scheduler, before the chunk and embed workers.
+- **One embedder gate.** The runtime creates serve's embedder gate when it
+  opens, before any worker starts, whether or not an embedder resolves. The
+  embed worker, the chunk worker, the upgrade engine's re-embed loop and
+  coverage check ([model-upgrade.md §4](model-upgrade.md#4-the-upgrade-engine))
+  and the Topic embed worker share it. The tier-2 Resolver, the summary
+  worker, query embeds and availability probes never pass it (TEI
+  availability uses metadata without inference:
+  [topics-search.md, Query embedding and refusals](topics-search.md#query-embedding-and-refusals)).
+  A batch waiting when its context is cancelled returns at once with the
+  context's error, so the gate never delays shutdown and is never an upgrade
+  halt. Stretches, admission, concurrency and wait bounds are in
+  [topics-embedder-gate.md](topics-embedder-gate.md#the-embedder-gate).
+
+### Isolation and restart
+
+Each instance runs in its own goroutine, so one instance's failure or panic
+never reaches another. `RunAll` is not used, because it recovers no panic.
+
+- **A panic** while building or running an instance is recovered. The first
+  logs a stack (`recovered panic`); later ones produce counted summaries at
+  most once a minute per instance for the scheduler's lifetime, under the
+  probe logging policy
+  ([availability.md, Status is always responsive](../operator/availability.md#status-is-always-responsive)).
+  Rebuilding or resetting the delay never renews the stack allowance.
+- **Panic retries** wait `cycle_interval`, doubling on consecutive panics up
+  to `max(cycle_interval, 5m)`. An attempt that returns without panicking, or
+  runs at least that cap before panicking, resets the delay; retry sleeps and
+  health writes do not count toward that time.
+- **Ordinary build and loop errors** are logged and retried after one
+  `cycle_interval`. Every retry builds a fresh connector and runner; shutdown
+  cancels retry waits.
+- **Every recovered panic attempts durable `internal` health** through core,
+  even when its log is suppressed. The write keeps the successful-cycle and
+  poster-refresh times and the list warning, and clears the detail and the
+  rate-limited flag; panic values and stacks never reach health. Write errors
+  are logged only with an allowed panic diagnostic, as
+  `recall serve: connector instance "<name>": panic health write: <error>`;
+  the runner's own failed health writes as
+  `recall connector: instance "<name>": <error>`.
+
+### Health is durable state
+
+Each instance's health is the `connector_health` row its cycle or panic
+recovery writes. Status reads the rows on every call and serve holds nothing
+in memory, so serve's `recall_status` and one-shot `recall status` report the
+same health for the same directory, even with serve down. The connectors
+block's fields and rendering are in
+[status.md, Connector deployment status](../reference/status.md#connector-deployment-status).
+Its design rules:
+
+- It lists enabled instances, sorted by name; one with no row yet shows its
+  name and whatever configured or counted values it has.
+- The `malformed_source` line is parsed from the stored detail by
+  `ingest.HealthDetailLine`, beside the function that writes it; the detail
+  text itself is not shown.
+- Thread horizon, re-read window, rescan window and period come from the
+  loaded configuration (`ThreadWindows`, `RescanWindows`), not durable state,
+  so after an edit without a restart one-shot status shows the new values
+  while serve still shows, and runs with, the old ones.
+- Request counts are read from `connector_request_counts` on the status
+  call's clock; the DM-list warning from `connector_list_exclusions` in the
+  same statement as the health row, so one read sees one write.
+- It carries no conversation or member identity, and no poster identity but
+  the DM-list warning's poster IDs. Core's caller-scoped status removes the
+  request counts and those poster IDs for every caller but admin
+  ([read-path-visibility.md §9](read-path-visibility.md#9-status)), since
+  naming left-out bots would reveal that their DMs with the token owner
+  exist.
+- It is omitted in open mode, under a config error (mode `undetermined`),
+  with no enabled instance, and when the health read fails.
+
+### Status rows are durable state
+
+In a connector deployment status also shows one row per conversation, read on
+every call from durable state in one statement and one snapshot
+(`store.ConversationStatusRows`), so both surfaces agree, even with serve
+down. A row combines the conversation (reference, name, kind), its ingest
+state (backfill, last sync, last error class, fetched count), its membership
+snapshot state (last attempt's result, time and class; last success, its
+completeness and age) and its stored-item count from
+`item_conversation_counts`
+([read-path-visibility.md §5](read-path-visibility.md#restricted-browse-migration-010)).
+
+- **Only included conversations** have rows, sorted bytewise by reference.
+- **State rows are created lazily**: no ingest state reads as never synced,
+  backfilling, no error, fetched 0; never snapshotted reads as `never`.
+- **Fetched versus stored is the backfill completeness check**: once backfill
+  is complete they agree unless something was lost.
+- **Admin's `lag`** is the time since the newest stored message, null when
+  none.
+
+Which rows and fields a caller sees is decided by caller-scoped status
+([read-path-visibility.md §9](read-path-visibility.md#9-status)); the read
+takes the caller's store restriction, so it never returns a conversation the
+caller's message reads cannot reach.
+
+### The ingest-path rules
+
+In a connector deployment status reports the ingest path not operational
+when an enabled instance:
+
+- **is in `auth` error**: `connector instance "<name>": auth error`; or
+- **has had no successful cycle within 5 minutes** of the status call
+  (strictly older is stale; none recorded counts as none; no startup grace):
+  `connector instance "<name>": no successful cycle within 5 minutes`, with
+  ` (state <state>)` when a row exists.
+
+Backfill, `rate_limited` and a cycle condition never count by themselves.
+Disabled instances are ignored.
+
+- **Choosing the reason.** The existing conditions (upgrade window,
+  database, embedder, chunker, no ingest source) take precedence; then the
+  first instance by name, `auth` before staleness.
+- **A failed health read** (error, timeout or panic) omits the block and,
+  unless another condition holds, reports `connector health unavailable`.
+- **The 5-minute window is fixed**, so with a `cycle_interval` of 5 minutes
+  or more a healthy instance reads not operational between cycles.
+- **Status only.** The query and ingest refusal gates never read connector
+  health, so a failing instance never refuses a query, an annotate or another
+  instance's messages.
+
+### The ingest-source signal
+
+The deployment has an ingest source when at least one instance is
+configured, enabled or not (`availability.Probes.IngestSourceConfigured`).
+Without one, status reports the ingest path not operational with
+`no ingest source configured`: in open mode, in a latch-only connector
+deployment ([read-path-visibility.md, The latch](read-path-visibility.md#the-latch)), and under a
+config error. The signal does no I/O and takes the last slot of the
+aggregator's precedence; the connector rules never replace it. Serve and
+one-shot status apply the same rule; reason strings and order are in
+[availability.md, Reason strings](../operator/availability.md#reason-strings).
+
+### Serve posture: the store closes after its writers stop
+
+On the upgrade path the upgrade engine (`upgrade.Run`) writes into the store
+but is not a runtime worker, so `Runtime.Close` does not stop it. One
+teardown (`runtimeTeardown` in [`serve.go`](../../cmd/recall/serve.go))
+handles every exit (a signal, a failed upgrade, the host returning, a startup
+error):
+
+1. Cancel the run context.
+2. Wait for every tracked writer (on the upgrade path, the upgrade engine).
+3. Close the runtime: workers stop in reverse start order, then the store
+   closes.
+
+The wait is bounded by the shutdown grace (30 s), shared with the drain after
+a signal; a second signal ends the drain but not the wait. A writer still
+running then is left behind, the store closes anyway, and serve names it in
+one stderr line, on every exit that leaves one:
+
+```
+recall serve: <names> still running at shutdown grace; closing store anyway
+```
+
+`<names>` joins writer names with ` and ` (`upgrade engine` is the one
+tracked). Serve then exits non-zero, with
+`graceful shutdown exceeded <grace>; forcing exit` unless something else
+already explains the exit. The cut-short upgrade resumes at the next start
+([upgrade-and-availability.md, Resume after interrupt](../operator/upgrade-and-availability.md#resume-after-interrupt)).
+Rationale: a write racing the close fails with a closed-database error rather
+than ending on cancellation, and a wedged writer cannot hold the process.

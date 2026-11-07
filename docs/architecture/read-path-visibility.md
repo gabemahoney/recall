@@ -177,7 +177,7 @@ recovery) is in the
   malformed conversation reference, or has a `membership_max_age`
   that is not a Go duration or is not positive.
 - **Errors never echo a value.** The error reports one problem, chosen
-  as [`connectors.yaml`'s are](ingester.md#config-errors-never-echo-a-value):
+  as `connectors.yaml`'s are ([ingester-serve.md, Config errors never echo a value](ingester-serve.md#config-errors-never-echo-a-value)):
   the highest-precedence kind (in the order above), then the earliest
   position. Its one line, built by `config.FormatVisibilityConfigError`,
   is `visibility config "<path>" invalid: <problem>`, followed by
@@ -247,7 +247,7 @@ read-only and creates nothing.
 
 A config error is any of: an invalid `connectors.yaml`, a missing one
 while the database holds instance data
-([instance names are permanent](ingester.md#instance-names-are-permanent)),
+([ingester-serve.md, Instance names are permanent](ingester-serve.md#instance-names-are-permanent)),
 an invalid `visibility.yaml`, or a pair that breaks the cross-file
 rule. Several at once report one, checked in that order:
 `connectors.yaml` (its name-permanence check included), then
@@ -259,7 +259,7 @@ or disabled (an invalid file that says `enforce: false` included), and:
   prints one stderr line, `recall: <text>` with the problem's one
   formatter line, and exits 1. No invocation-log row is written and
   the database is unchanged (a read-only probe may leave empty
-  `-wal`/`-shm` files, [ingester.md §1h](ingester.md#instance-names-are-permanent)).
+  `-wal`/`-shm` files, [ingester-serve.md §1h](ingester-serve.md#instance-names-are-permanent)).
   Serve's `topics.yaml` check runs right after this evaluation, also
   before anything is written, but it is not part of the read gate: an
   invalid `topics.yaml` is never a config error here, no command reads
@@ -997,7 +997,7 @@ and under a **config error**:
   includes adds no row, yet reads can still return that conversation's
   stored messages.
 - **Per-instance health carries no conversation identity**
-  ([ingester.md §1j](ingester.md#health-is-durable-state)), so it is
+  ([ingester-serve.md §1j](ingester-serve.md#health-is-durable-state)), so it is
   the same for every caller apart from its per-method request counts
   and the poster IDs behind its DM-list warning, which are admin-only
   (below). The DM-list warning itself and its bot count are
@@ -1007,7 +1007,7 @@ and under a **config error**:
 ### Conversation rows
 
 Each row is read from durable state
-([ingester.md §1j](ingester.md#status-rows-are-durable-state)): one
+([ingester-serve.md §1j](ingester-serve.md#status-rows-are-durable-state)): one
 per conversation the connector currently includes, sorted bytewise by
 reference. The row read (`store.ConversationStatusRows`) takes the
 caller's store restriction, the same one its message reads take

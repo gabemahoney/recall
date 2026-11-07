@@ -275,7 +275,8 @@ in progress is not yet included. Every field is described in
   Slack's `Retry-After` for that method and retries the call, so nothing is
   skipped and no action is needed. Status shows `rate_limited` (and
   `"rate_limited": true`) until a cycle meets no limit or a successful
-  [panic health write](../architecture/ingester.md#isolation-and-restart)
+  panic health write
+  ([ingester-serve.md, Isolation and restart](../architecture/ingester-serve.md#isolation-and-restart))
   clears it. The connector already holds each method to its floor, so
   repeated 429s on a method whose counts are within the budget mean Slack's
   real limit is lower than the documented tier, or something else shares
@@ -295,7 +296,7 @@ in progress is not yet included. Every field is described in
   Some `auth` codes concern one channel, such as `ekm_access_denied` and
   `team_access_not_granted`, yet stop the whole instance: clear them by
   removing that channel from `channels`, not by changing the token
-  ([Which conversations](../architecture/ingester.md#which-conversations)).
+  ([ingester-slack.md, Which conversations](../architecture/ingester-slack.md#which-conversations)).
 
 ## The budget measurement
 

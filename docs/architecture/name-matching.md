@@ -4,8 +4,8 @@ Scope: how a name query is scored against posters' accrued names and
 how the matching posters are ranked. The matcher is
 [`internal/namematch`](../../internal/namematch/doc.go). How names are
 accrued and stored, and the lookup form on each stored name, are in
-[ingester.md §1c](ingester.md#posters-names-and-the-observation-sequence-007)
-and [§1e](ingester.md#name-accrual) and are not repeated here. The
+[ingester-persistence.md §1c](ingester-persistence.md#posters-names-and-the-observation-sequence-007)
+and [ingester-posters-jsonl.md §1e](ingester-posters-jsonl.md#name-accrual) and are not repeated here. The
 lookup operation and its surfaces are in the
 [surface reference](../reference/posters.md#recall-poster-lookup).
 

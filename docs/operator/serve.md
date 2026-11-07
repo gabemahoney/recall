@@ -93,7 +93,7 @@ A panic in one connector instance is contained to it: serve attempts to
 record `internal` health and retries with bounded exponential backoff while
 other instances keep running, logging one stack per instance and then
 counted summaries at most once a minute (see the
-[retry and health rules](../architecture/ingester.md#isolation-and-restart)).
+retry and health rules in [ingester-serve.md, Isolation and restart](../architecture/ingester-serve.md#isolation-and-restart)).
 A panic anywhere else (startup and `model_config.yaml` checks, the ingest and
 background workers, the upgrade engine) crashes the process with Go's panic
 trace on stderr and a non-zero exit.
