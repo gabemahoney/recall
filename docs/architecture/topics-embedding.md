@@ -56,7 +56,7 @@ retries. Each applied attempt records `latest_attempt_phase`
 
 The phase behavior and completion conditions impose no phase-drain deadline.
 The release test's
-[phase-drain budget](../guides/test-writing-guide.md#topics) is independent of
+phase-drain budget ([test-writing-topics.md, Release Topic tests](../guides/test-writing-topics.md#release-topic-tests)) is independent of
 the foreground freshness targets.
 
 A value failed at phase start therefore holds the phase open until attempted

@@ -24,7 +24,7 @@ doc gives the rules those values sit in, not the values themselves.
 - There are **no name embeddings** and **no nickname table**. A
   nickname that shares no spelling or sound with the name is not
   found. Either would be adopted only if it clears the adoption bar in the
-  [name-matching eval](../../test/eval/README.md#the-name-matching-eval),
+  [name-matching eval](../../test/eval/NAME-MATCHING.md),
   whose embedding arm runs against the live embedding sidecar. The
   embedding arm does not clear it, so names are not embedded
   ([§10](#10-embedding-arm-decision)).
@@ -219,7 +219,7 @@ several posters sharing a name come back as a ranked list here too.
 
 The scoring table and the threshold change only together with a
 recorded name-eval run: the
-[name-matching eval](../../test/eval/README.md#the-name-matching-eval)'s
+[name-matching eval](../../test/eval/NAME-MATCHING.md)'s
 phonetic+fuzzy arm, which runs offline, is run before and after the
 change, and both runs' metrics are recorded with the change. The
 table-driven matrix next to the matcher changes in the same change.
@@ -246,7 +246,7 @@ embedding arm's run leaves the table and threshold unchanged
 ## 10. Embedding-arm decision
 
 Embeddings are **not adopted** for name matching. The embedding arm of
-the [name-matching eval](../../test/eval/README.md#the-name-matching-eval)
+the [name-matching eval](../../test/eval/NAME-MATCHING.md)
 was evaluated in the default variant against the live embedding sidecar
 and did not meet the adoption bar. The recorded comparison below came
 from a clean tree (`run.dirty` was `false`). Its raw output is not a test

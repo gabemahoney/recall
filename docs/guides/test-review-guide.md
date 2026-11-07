@@ -45,7 +45,7 @@ recall's checklist for reviewing test changes. Writing conventions live in
       surfaces, for every caller state of the caller roster, through
       the testkit matrix harness
       (`testkit/visibility_matrix_harness.go`) and its runners; see
-      [test-writing-guide.md](test-writing-guide.md).
+      [test-writing-contracts.md](test-writing-contracts.md#visibility).
 - [ ] **Secrets generated, never shown.** Every
       secret comes from a testkit generator at run time (no constant or
       literal), is never printed or put in a failure message, reaches
@@ -73,7 +73,7 @@ recall's checklist for reviewing test changes. Writing conventions live in
       fallback, a `:0` listener or outgoing connection the kernel hands
       it. A port no subprocess binds is no serial reason: it comes from
       `testkit.ReserveClosedPort`; see
-      [test-writing-guide.md](test-writing-guide.md). The `TestMain` cap
+      [test-writing-contracts.md](test-writing-contracts.md#parallelism). The `TestMain` cap
       on the default `-parallel` stays in place.
 - [ ] **Waits are bounded by wall-clock time.** A wait blocks on a
       signal or polls an observable condition under a `time.Now`
@@ -84,12 +84,12 @@ recall's checklist for reviewing test changes. Writing conventions live in
       [startup schema scaling regression](test-writing-guide.md#startup-schema-scaling)
       uses its documented broad comparative performance budget. The explicitly
       user-requested removed-prefix selection regression in
-      [Topics conventions](test-writing-guide.md#topics) has its separate
+      [test-writing-topics.md](test-writing-topics.md#timing-exceptions-and-measurements) has its separate
       generous CI allowance, measured only around production selection with
       real time and reported on the Task;
       untagged transaction hold times remain observational except for the
       explicitly requested served pass restart `worker_write` assertion in
-      [Topics conventions](test-writing-guide.md#topics). A harness or test that
+      [test-writing-topics.md](test-writing-topics.md#store-tests-and-transaction-records). A harness or test that
       builds production code in process, or makes a check of its own,
       replaces the code's own deadline (such as serve's per-probe
       deadline, including the default a zero `Probes.Timeout` selects)
@@ -110,7 +110,7 @@ recall's checklist for reviewing test changes. Writing conventions live in
       result (`untilProbesAnswer` in `test/acceptance/`), then accepts
       the reason under test bare or in its `FormatTimeoutReason` form
       (`reasonOrItsTimeout`); see
-      [test-writing-guide.md](test-writing-guide.md).
+      [test-writing-guide.md, Core principles](test-writing-guide.md#core-principles).
 - [ ] **Parallel subtests create their own deadlines.** A context
       deadline is created where its work runs (right after `t.Parallel()`
       in a parallel subtest), never in a parent and handed to parallel
@@ -118,7 +118,7 @@ recall's checklist for reviewing test changes. Writing conventions live in
       `parallel_deadlines_test.go` scan catches a parallel subtest naming
       an outer context; check by hand a context reached through a closure
       the parent built and one used after a parallel `t.Run`; see
-      [test-writing-guide.md](test-writing-guide.md).
+      [test-writing-contracts.md](test-writing-contracts.md#parallelism).
 - [ ] **A subprocess's port is banded and its readiness checks
       ownership.** Serve starts through `testkit.StartServe` or
       `startReadyServe`; a test that launches serve itself picks its port
@@ -134,7 +134,7 @@ recall's checklist for reviewing test changes. Writing conventions live in
       a failed readiness from serve's output (`testkit.ServePortLost`)
       only after stopping it with `SIGTERM` and a bounded wait, never a
       bare kill; see
-      [test-writing-guide.md](test-writing-guide.md).
+      [test-writing-contracts.md](test-writing-contracts.md#ports).
 - [ ] **Per-attempt effects are counted against attempts that reach
       them.** A supervisor test that asserts a log line, resolver call or
       listing once per launch attempt, or an exact sidecar
@@ -148,11 +148,11 @@ recall's checklist for reviewing test changes. Writing conventions live in
       counted relaunch and keeps its failure, so both are measured from
       the `WaitAllRunning` record (deltas,
       `supRequireFirstRelaunchLogged`); see
-      [test-writing-guide.md](test-writing-guide.md).
+      [test-writing-contracts.md](test-writing-contracts.md#ports).
 - [ ] **Hand-built database DSNs set `busy_timeout` first.** Test code
       that opens recall's database without `store.Open` puts the
       `busy_timeout` `_pragma` before every other pragma; see
-      [test-writing-guide.md](test-writing-guide.md).
+      [test-writing-contracts.md](test-writing-contracts.md#store-connectors-and-slack).
 - [ ] **Files a test runs are written with `testkit.WriteExecutable`.**
       A stand-in binary or script that a test or test helper writes and
       then runs is written with `testkit.WriteExecutable`, never a plain
@@ -162,7 +162,7 @@ recall's checklist for reviewing test changes. Writing conventions live in
       `test/eval/harness/wrapper.go`): non-test code a program links (no
       program may link `testkit`), or in-package tests of a package
       `testkit` imports (an import cycle); see
-      [test-writing-guide.md](test-writing-guide.md).
+      [test-writing-contracts.md](test-writing-contracts.md#processes-files-and-temp-dirs).
 - [ ] **Temp dirs have an owner, and the package links `proctmp`.** Every
       `os.MkdirTemp` has a remover (`t.Cleanup`, `defer`, or `TestMain`
       after `m.Run()`); process-lifetime build artifacts use the testkit
@@ -174,7 +174,7 @@ recall's checklist for reviewing test changes. Writing conventions live in
       non-test helper that only tests import may import `testkit`.
       Anything that must outlive the process lives under
       `proctmp.Base()` or the stable build dir, never `os.TempDir()`; see
-      [test-writing-guide.md](test-writing-guide.md).
+      [test-writing-contracts.md](test-writing-contracts.md#processes-files-and-temp-dirs).
 - [ ] **Cross-surface changes tested cross-surface.** Behavior touching
       CLI/MCP is exercised through the shared surface runners.
 - [ ] **Compared ranked pages come from a settled serve.** A test that
@@ -183,15 +183,19 @@ recall's checklist for reviewing test changes. Writing conventions live in
       in turn) starts serve on `prepareSettledStateDir` or `loadSettled`,
       never `prepareStateDir` or a bare `testkit.Load`: queued work lets
       serve write into `search_fts` between the reads and shift BM25
-      scores; see [test-writing-guide.md](test-writing-guide.md).
-- [ ] **Topic tests follow the Topics section.** A Topic test runs both
+      scores; see
+      [test-writing-guide.md, Core principles](test-writing-guide.md#core-principles).
+- [ ] **Topic tests follow [test-writing-topics.md](test-writing-topics.md).** A Topic test runs both
       surfaces through `testkit.RunTopic` and compares them with
       `testkit.CheckTopicEquivalence`; builds argv and tool names from
-      `TopicOperations` and `TopicParamSpellings`; follows the writing
-      guide's byte-preserving MCP runners, roster sampling and usage
-      observers, and complete bulk snapshots with
-      operation-specific pagination fixtures
-      ([Topics conventions](test-writing-guide.md#topics)); holds no key, alias,
+      `TopicOperations` and `TopicParamSpellings`; follows the
+      byte-preserving MCP runners
+      ([test-writing-topics.md, Surfaces and runners](test-writing-topics.md#surfaces-and-runners)),
+      roster sampling and usage observers
+      ([test-writing-topics.md, Deployments, roster and matrix](test-writing-topics.md#deployments-roster-and-matrix)),
+      and complete bulk snapshots with operation-specific pagination
+      fixtures (the paged-read rule in Surfaces and runners, and
+      [test-writing-topics.md, Staged writes, input limits and merges](test-writing-topics.md#staged-writes-input-limits-and-merges)); holds no key, alias,
       value, owner, size or limit literal and no inline YAML or JSON
       outside `testkit/`; waits on an observable state, never a fixed
       sleep; starts its availability fixture from
@@ -231,8 +235,9 @@ recall's checklist for reviewing test changes. Writing conventions live in
       (both SQL NULL for message rows), `DecodeTopicLogParams` for presence,
       `CountTopicQueryLog` / `CountTopicQueryLogStateDir` for whole-table
       companion counts, and `BreakTopicQueryLog` / `RestoreTopicQueryLog`
-      for real write failures. The [writing guide](test-writing-guide.md#topics)
-      describes expected-JSON, TEXT-storage, foreign-key and marker helpers;
+      for real write failures. `testkit/querylog.go` holds the
+      expected-JSON, TEXT-storage, foreign-key and marker helpers
+      ([test-writing-topics.md](test-writing-topics.md#surfaces-and-runners));
       check atomic row pairs, privacy-safe diagnostics and unchanged outcomes.
       A paged-read test builds paging parameters with
       `TopicKArg`, `TopicMaxTotalArg` and `TopicCursorArg`, follows a chain
@@ -261,7 +266,7 @@ recall's checklist for reviewing test changes. Writing conventions live in
       intact escape the ordinary raw-entry ceiling; run negative record cases
       against both kinds and keep every write check strict. Preserve the
       cap-prefix selection and blocker-at-1,001 phase-check regressions under
-      the [explicit timing allowance](test-writing-guide.md#topics), with
+      the explicit timing allowance ([test-writing-topics.md](test-writing-topics.md#timing-exceptions-and-measurements)), with
       exact counts, both phase blockers and the all-removed case. Measured
       elapsed times belong only in the Task.
       Worker cases use `TopicWorkerBounds`, `TopicWorkerFailureValues` and
@@ -277,7 +282,7 @@ recall's checklist for reviewing test changes. Writing conventions live in
       while key-change completion uses `WaitTopicAwaitingDrained` for the intended
       caller's public `awaiting_reembed`, and `WaitTopicReembedded` uses exact
       public phase counts as described
-      in the [Topics guide](test-writing-guide.md#topics). Check whole served
+      in [test-writing-topics.md](test-writing-topics.md#waits-holds-and-clocks). Check whole served
       phase coverage and its single top-level failed-retry backoff exception
       there; phase status partitions belong in store tests, audience and
       mapping in core. Retry due times use the store clock; outage re-probe
@@ -285,7 +290,7 @@ recall's checklist for reviewing test changes. Writing conventions live in
       seam; hold pending with CLI before serve, fake TEI outage or the fake's
       existing pause seam (`NewTopicEmbedPause` owns its files and release),
       and show failure through the refusal marker. Check the
-      [key-change fixture and score-twin catalogue](test-writing-guide.md#topics):
+      key-change fixture and score-twin catalogue ([test-writing-topics.md](test-writing-topics.md#embedding-models-and-passes)):
       successive aliases, the refusal-marked alias and derived multi-batch
       population are shared, final-key scores match a fresh admin-created
       owner through both search surfaces with the deterministic fake, and
@@ -302,7 +307,7 @@ recall's checklist for reviewing test changes. Writing conventions live in
       `UpgradeFakeInputFailure` and real worker outcomes; cancellation and
       reverted-resume paths never expect a Topic phase.
       Release Topic tests use `ReleaseHarnessOptions` configuration fixtures
-      and the [shared release helpers](test-writing-guide.md#topics), with
+      and the shared release helpers ([test-writing-topics.md](test-writing-topics.md#release-topic-tests)), with
       `BeforeStart` seeding only test-owned state. A retained `StateDir` keeps
       its caller's cleanup owner and existing configuration; restart never
       repeats the hook. Freshness measures the
@@ -311,7 +316,7 @@ recall's checklist for reviewing test changes. Writing conventions live in
       backfill gate windows, the seven-owner population ceiling and display-key
       target-before-control ranking. Review the alias/merge fixture and strict
       ordering, count-and-byte-bounded stopped-serve awaiting seed, same-state restart
-      and key-change timing against the [release Topic conventions](test-writing-guide.md#topics).
+      and key-change timing against the release Topic conventions ([test-writing-topics.md](test-writing-topics.md#release-topic-tests)).
       Check each measured interval for actual message activity, qualified
       semantic/hybrid completions in the freshness and shared windows, and
       unqualified terminal straddlers. Require a separate fresh Topic for
@@ -333,7 +338,7 @@ recall's checklist for reviewing test changes. Writing conventions live in
       foreground transaction spans inside the reused-session RPC interval
       after joined shutdown; assert per-operation p95 holds, give reads no
       hold samples, and log the absolute transaction ceiling only. Follow the
-      [performance dataset conventions](test-writing-guide.md#topics).
+      performance dataset conventions ([test-writing-topics.md](test-writing-topics.md#release-topic-tests)).
       Write-lock timing uses the shared full-scale write-lock fixtures and independent
       probe, asserts layout and work premises, and joins all work before full
       record checks. Check the release hold ceiling separately from the
@@ -348,8 +353,9 @@ recall's checklist for reviewing test changes. Writing conventions live in
       call before closing the session. Fixture cancellation must not become a
       query failure, and genuine query, timeout and close errors must remain
       failures. Require hermetic regressions for that lifecycle.
-      Merge tests use the named counts and collapse builder in the writing
-      guide; cases above the shared source-plus-probe read bound assert the
+      Merge tests use the named counts and collapse builder
+      ([test-writing-topics.md, Staged writes, input limits and merges](test-writing-topics.md#staged-writes-input-limits-and-merges));
+      cases above the shared source-plus-probe read bound assert the
       staging signal, and valid deferred fixtures compare reads before and
       after completion while preserving active marks and stage/lease state.
       Foreground completion moves live marked rows intact; clean-up leaves
@@ -361,8 +367,8 @@ recall's checklist for reviewing test changes. Writing conventions live in
       `WaitTopicCleanupDone`. Concurrent merge results and final state must
       match one serial order against each mutation family; after clean-up,
       `CheckTopicConsistency` proves usage equals stored data and no orphan
-      rows remain. Follow the named cases and helpers in the
-      [writing guide](test-writing-guide.md#topics).
+      rows remain. Follow the named cases and helpers in
+      [test-writing-topics.md, Staged writes, input limits and merges](test-writing-topics.md#staged-writes-input-limits-and-merges).
       Purge regressions use the linked SQLite runtime and production SQL to
       prove live-source growth does not increase scan work, charge protected
       and duplicate candidates within the read bound, and show rechecked seeds
@@ -372,7 +378,8 @@ recall's checklist for reviewing test changes. Writing conventions live in
       materialization or sorting. Their production-SQL tests charge all raw
       candidates and check stale seeds and protected-prefix progress. Checks
       still reject table scans when aliases collide
-      (see the writing guide's purge and plan rules).
+      (see the purge and plan rules in
+      [test-writing-topics.md, Store tests and transaction records](test-writing-topics.md#store-tests-and-transaction-records)).
       A batch-spacing test steps a fake `Clock` and the store's sleep
       seam instead of sleeping. A lease-expiry test steps the fake `Clock`
       in process, or sets `RECALL_TOPIC_LEASE_TTL_MS` in a launched process
@@ -394,7 +401,8 @@ recall's checklist for reviewing test changes. Writing conventions live in
       `DialTopicDroppable` and `WaitTopicStageAbandoned`, never a fixed
       sleep; and a launched Topic process records `RECALL_TOPIC_TX_LOG`
       through `testkit/topic_launch.go` (holds are recorded, with the narrow
-      served pass `worker_write` assertion described in the writing guide).
+      served pass `worker_write` assertion described in
+      [test-writing-topics.md, Store tests and transaction records](test-writing-topics.md#store-tests-and-transaction-records)).
       A search test takes its query words, seeds, tie sets and sizes
       from the search fixtures in `testkit/topics_fixture.go`, and a test that
       compares lexical scores first waits for the owner's staged writes and
@@ -411,7 +419,7 @@ recall's checklist for reviewing test changes. Writing conventions live in
       served kill confirms an unfinished committed prefix and never retries
       with a larger fixture; restart logs show actual deletion counts and rate.
       Model/vector boundary/count helpers and store KNN form assertions follow
-      the [writing guide](test-writing-guide.md#topics). Deferred-purge checks
+      [test-writing-topics.md](test-writing-topics.md#embedding-models-and-passes). Deferred-purge checks
       compare persisted and recomputed counts without repair; outage rows
       extend `topics_embedding_test.go` on both surfaces and retain the real
       no-resolved-embedder startup case. An alias add or remove test takes its keys, bulk
@@ -428,7 +436,7 @@ recall's checklist for reviewing test changes. Writing conventions live in
       resident sweep, killed-CLI or recovery proofs. Full release populations,
       maximum-key bounded setup/removal, the 256 × 4 KiB add and large exempt
       merge/delete remain intact; oversized original release calls are
-      count-limit refusals, with no lease or mutation. See [test-writing-guide.md](test-writing-guide.md#topics).
+      count-limit refusals, with no lease or mutation. See [test-writing-topics.md](test-writing-topics.md#staged-writes-input-limits-and-merges).
 
 ## Red flags
 

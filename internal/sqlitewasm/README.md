@@ -115,5 +115,5 @@ compare exact score bits with native `bm25`, including FTS detail modes,
 multi-byte position varints, repeated and overlapping phrases, Boolean and
 NEAR queries, and default and explicit column weights. Topic lexical
 result and cursor equivalence checks are described in the
-[test writing guide](../../docs/guides/test-writing-guide.md#topics).
+[test-writing-topics.md, Store tests and transaction records](../../docs/guides/test-writing-topics.md#store-tests-and-transaction-records).
 A checksum alone does not establish those behavioral contracts.

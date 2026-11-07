@@ -161,8 +161,8 @@ Separate value rows and shared key documents keep key changes cheap. Scoped
 reads avoid owner-wide candidate expansion, but cost still depends on the
 rowid span and matching population; a single Topic holding the owner's entire
 population remains a broad read. The
-[test writing guide](../guides/test-writing-guide.md#topics) defines the local
-timing regression protocol, workload shapes, paging depths, concurrency
+[test-writing-topics.md, Timing exceptions and measurements](../guides/test-writing-topics.md#timing-exceptions-and-measurements)
+defines the local timing regression, its workload shapes, concurrency
 evidence and headroom thresholds. Compliance with
 [§26](topics-bounds.md#26-performance-targets) requires the real release gate.
 

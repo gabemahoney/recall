@@ -19,7 +19,8 @@ CLI and MCP are co-equal surfaces (MCP over both stdio and Streamable HTTP), wit
 - **Surface reference, by topic** (docs/reference/): query.md and query-results.md (query, annotate, the result page), status.md and status-callers.md (status), posters.md, membership.md, topic-overview.md, topic-data.md, topic-writes.md and topic-reads.md (Topics), connector-deployments.md, mcp.md (transports, mcp-stdio, argument validation), operator-commands.md (serve, supervise, secrets, install), pagination.md
 - **recall-search skill (the agent skill operators copy into each bot's directory; README install step 13)**: docs/skills/recall-search/SKILL.md
 - **Release procedure (validate, tag, install, version check)**: docs/release.md
-- **Test writing guide**: docs/guides/test-writing-guide.md
+- **Test writing guide**: docs/guides/test-writing-guide.md, the entry point; the repo-specific contracts are in test-writing-contracts.md and the Topic test rules in test-writing-topics.md beside it
+- **Evals (the retrieval eval and its batch planner; the name-matching eval)**: test/eval/README.md and test/eval/NAME-MATCHING.md
 - **Test review guide**: docs/guides/test-review-guide.md
 - **Doc writing guide**: docs/guides/doc-writing-guide.md
 - **Bug writing guide**: docs/guides/bug-writing-guide.md

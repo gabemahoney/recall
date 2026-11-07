@@ -181,7 +181,8 @@ Never let `GOTOOLCHAIN` switch versions.
 ## Testing
 
 Test rules live in [docs/guides/test-writing-guide.md](../guides/test-writing-guide.md)
-and the review checklist in [docs/guides/test-review-guide.md](../guides/test-review-guide.md).
+(the entry point to the contracts and Topic test rules beside it) and the
+review checklist in [docs/guides/test-review-guide.md](../guides/test-review-guide.md).
 
 ## Formatting
 
@@ -266,7 +267,7 @@ acceptance checks, states and the strength rule are in
   exposure check's status call, and serve's connector token provider (the
   connector's `Authorization` header).
 - **Tests** generate every secret at run time and never print one
-  ([test-writing-guide.md, Repo-specific contracts](../guides/test-writing-guide.md#repo-specific-contracts)).
+  ([test-writing-contracts.md, Secrets are generated at run time](../guides/test-writing-contracts.md#secrets-are-generated-at-run-time-and-never-shown)).
 
 ## Test artifact & disk hygiene
 
@@ -434,7 +435,7 @@ The write-lock ceiling remains a release measurement target
   visible commit's check function. A test of a new add, remove or alias check
   covers the inline and read-bound staged routes, and bounded setup calls never
   replace the stage lifecycle proofs
-  ([test-writing-guide.md, Topics](../guides/test-writing-guide.md#topics)).
+  ([test-writing-topics.md, Staged writes, input limits and merges](../guides/test-writing-topics.md#staged-writes-input-limits-and-merges)).
 - **Writes report atomic current-key state**
   ([topic-overview.md, Topic write results and retries](../reference/topic-overview.md#topic-write-results-and-retries);
   [topics-bindings.md, Atomic write completion](topics-bindings.md#atomic-write-completion)).

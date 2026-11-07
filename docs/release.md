@@ -31,7 +31,7 @@ make release-validate
 
 The gate runs under `RELEASE_TEST_TIMEOUT`, default `12h` in the Makefile,
 and ends with `release-validate: OK`. The ceiling covers the write-lock test’s independent
-[workload-derived fixture budget](guides/test-writing-guide.md#topics), which
+workload-derived fixture budget ([test-writing-topics.md, Release Topic tests](guides/test-writing-topics.md#release-topic-tests)), which
 includes its own 1.5x margin, plus 1.5 times the observed remaining gate work
 and additional headroom. The combined reservation is about 10h4m within the
 12h ceiling, including the Topic phase-drain wait, message upgrade, other

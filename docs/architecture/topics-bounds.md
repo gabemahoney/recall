@@ -129,7 +129,7 @@ through it. Tests prove the row budget, the vector cap and the spacing from
 the record, never from counts they compute themselves. Untagged tests record
 the hold, with the narrow 250 ms assertion for served pass restart
 `worker_write` records defined in the
-[Topics test conventions](../guides/test-writing-guide.md#topics).
+[test-writing-topics.md, Store tests and transaction records](../guides/test-writing-topics.md#store-tests-and-transaction-records).
 The release check (§26) asserts the absolute hold ceiling under the full
 real-model workload.
 
