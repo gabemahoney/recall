@@ -154,8 +154,9 @@ carries no rejection class, so it writes no invocation-log row.
 
 The secret is loaded on every call, at step 5. A Topic command is a
 secrets-file reader in a connector deployment and under a config error,
-and reads nothing in open mode ([Secrets](engineering-best-practices.md#secrets),
-Readers). A rejected or insecure secret writes its one fixed line first
+and reads nothing in open mode
+([secrets.md, Who reads it](../operator/secrets.md#who-reads-it)). A rejected
+or insecure secret writes its one fixed line first
 on stderr, ahead of any refusal, and admin stays disabled; stdout and the
 exit code are what they would be without it. A Topic call never writes
 the disabled-mode warning.
@@ -291,7 +292,7 @@ object's property names in object order and replaces every value with
 not an object. A Topic tool has no handler-stage raise site before its closure,
 so it writes no `mcp_handler` row, and as a registered name it never writes an
 `mcp_dispatch` row
-([the invocation-log rule](engineering-best-practices.md#recorded-deviation-caller-declaration)).
+([query-log.md, The invocation log — evidence contract](../operator/query-log.md#the-invocation-log--evidence-contract)).
 
 ### Rendering
 

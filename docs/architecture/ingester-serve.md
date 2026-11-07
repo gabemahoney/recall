@@ -42,7 +42,7 @@ passes the effective `membership_max_age` from `visibility.yaml` (serve via
 - **The cycle is at least 1s**, so a mistyped interval cannot re-read every
   source continuously.
 - **The cycle is below the effective membership max age** (15 minutes when
-  unset): [read-path-visibility.md, The cross-file rule](read-path-visibility.md#the-cross-file-rule).
+  unset): [read-path-visibility-modes.md, The cross-file rule](read-path-visibility-modes.md#the-cross-file-rule).
 
 Cross-value checks run only when every value is otherwise valid.
 
@@ -98,7 +98,7 @@ the health read and ingest-path rules are in
   each the runner's own loop with the configured `cycle_interval`,
   `backfill_budget`, `poster_refresh_period` and the effective
   `membership_max_age`. **Disabled instances** count toward the deployment
-  mode ([read-path-visibility.md §2a](read-path-visibility.md#2a-deployment-modes-the-latch-and-the-refusal-order))
+  mode ([read-path-visibility-modes.md, The modes](read-path-visibility-modes.md#the-modes))
   but never run and never show in health.
 - **Messages pass the ingest gate**: every loop emits through serve's one
   sink ([ingester.md §2](ingester.md#2-the-upgrade-window)).
@@ -241,7 +241,7 @@ The deployment has an ingest source when at least one instance is
 configured, enabled or not (`availability.Probes.IngestSourceConfigured`).
 Without one, status reports the ingest path not operational with
 `no ingest source configured`: in open mode, in a latch-only connector
-deployment ([read-path-visibility.md, The latch](read-path-visibility.md#the-latch)), and under a
+deployment ([read-path-visibility-modes.md, The latch](read-path-visibility-modes.md#the-latch)), and under a
 config error. The signal does no I/O and takes the last slot of the
 aggregator's precedence; the connector rules never replace it. Serve and
 one-shot status apply the same rule; reason strings and order are in

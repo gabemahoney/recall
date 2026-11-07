@@ -46,8 +46,10 @@ A file that breaks any of these is not loaded at all
 One entry per line, `KEY=value`. Blank lines and lines starting with `#` are
 ignored. Spaces and tabs around the key and the value are trimmed; the value
 is otherwise taken verbatim (quotes are part of it, and a `#` after the `=`
-is not a comment). A key is an ASCII letter or `_` followed by letters,
-digits and `_`, and may appear only once. The admin secret's key is
+is not a comment), but must be valid UTF-8 with no control character other
+than tab. A key is an ASCII letter or `_` followed by letters, digits and
+`_`, and may appear only once. A line that breaks these rules makes the file
+[`rejected`](#secrets-file-states). The admin secret's key is
 `admin_secret`; a Slack token's key is the one its instance's `token_key`
 names. Well-formed keys recall does not use are ignored, so a mistyped key
 reads as no admin secret, or as a missing token (the instance shows `auth`).
@@ -136,7 +138,7 @@ recall: secrets file "<path>" not loaded: line <n>: <problem>
 | `it lies inside the state directory (move it outside)` | Move it; use the default location. |
 | `it lies inside a git work tree (move it outside every repository)` | Move it outside every repository. |
 | `it cannot be read` | Make it readable by its owner. |
-| `the line is not blank, a comment or KEY=value with a valid key` (with `line <n>`) | Fix that line without printing the file; it is usually a stray or wrapped line. Rewriting the file as in [Writing the file](#writing-the-file) also fixes it. |
+| `the line is not blank, a comment or KEY=value with a valid key` (with `line <n>`); also a value with a control character or invalid UTF-8 | Fix that line without printing the file; it is usually a stray or wrapped line. Rewriting the file as in [Writing the file](#writing-the-file) also fixes it. |
 | `the line repeats a key of an earlier line` (with `line <n>`) | Keep one line per key. |
 
 An insecure secret:

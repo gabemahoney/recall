@@ -19,7 +19,7 @@ It reuses two personas rules unchanged:
 
 - **The admin compare** (`Deployment.isAdmin`): the admin secret's
   state is `present` and the declaration matches it in constant time
-  ([The refusal order](read-path-visibility.md#the-refusal-order),
+  ([read-path-visibility-modes.md, The refusal order](read-path-visibility-modes.md#the-refusal-order),
   admin invariants).
 - **The acceptance rule** (`resolveCaller`): a well-formed poster ID,
   its instance configured in `connectors.yaml`, a known poster, not
@@ -51,7 +51,7 @@ Open mode refuses every caller because it does not tell callers apart,
 so no owner could be named. Under a config error only the admin
 compare runs and no record is read. A deployment of the zero or an
 unknown kind fails closed. Admin exists exactly where personas offers
-admin access ([The admin check](read-path-visibility.md#the-admin-check));
+admin access ([read-path-visibility-modes.md, The admin check](read-path-visibility-modes.md#the-admin-check));
 Topics add no admin channel.
 
 What the classification reads: the deployment kind, the admin compare
@@ -87,7 +87,7 @@ not recognized by status and is an owner to Topic calls.
 - **A one-shot call** resolves the deployment on every invocation with
   `core.ResolveTopicDeploymentStateDir`, which is
   `core.ResolveDeploymentStateDirReadOnly`: it never sets the
-  enforcement latch ([The latch](read-path-visibility.md#the-latch)),
+  enforcement latch ([read-path-visibility-modes.md, The latch](read-path-visibility-modes.md#the-latch)),
   never opens the database for writing, and never creates or migrates
   it. A config problem yields a config-error deployment, in which admin
   alone may proceed. The admin secret is then loaded
@@ -143,7 +143,7 @@ an owner it has not checked or skip tier 4. The outcomes of both steps:
 - A well-formed target need not be known to recall. A read of an owner
   with no Topics answers as all zero.
 - The admin secret's strength rule makes it unparseable as a poster ID
-  ([Secrets](engineering-best-practices.md#secrets)), so a target equal
+  ([engineering-best-practices.md, Secrets](engineering-best-practices.md#secrets)), so a target equal
   to the secret gets the tier-5 error like any malformed value. The
   target is never compared with the secret, and no text echoes it.
 - A refused (zero) caller reaching the step gets the tier-3 refusal:

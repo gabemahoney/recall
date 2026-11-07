@@ -4,7 +4,7 @@ A state directory is a connector deployment once a connector instance has been
 configured in `connectors.yaml`, enabled or not. It stays one: removing the
 file or its instances never returns it to open mode (see the
 [A connector deployment is permanent](../operator/connectors.md#a-connector-deployment-is-permanent);
-the [read-path visibility architecture](../architecture/read-path-visibility.md#2a-deployment-modes-the-latch-and-the-refusal-order)
+[read-path-visibility-modes.md](../architecture/read-path-visibility-modes.md)
 covers the mark, the refusal order and its rationale). Without connectors
 (open mode) nothing here applies.
 

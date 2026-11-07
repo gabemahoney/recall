@@ -8,7 +8,7 @@ CLI and MCP are co-equal surfaces (MCP over both stdio and Streamable HTTP), wit
 
 - **Engineering best practices**: docs/architecture/engineering-best-practices.md
 - **Internal architecture docs**: docs/architecture/
-- **Read-path visibility (the decision every core message read takes, and where it is enforced)**: docs/architecture/read-path-visibility.md
+- **Read-path visibility (the decision every core message read takes, and where it is enforced)**: docs/architecture/read-path-visibility.md; deployment modes, `visibility.yaml`, the latch and the refusal order are in read-path-visibility-modes.md beside it
 - **Name matching (how name queries are scored and posters ranked, and the tuning rule)**: docs/architecture/name-matching.md
 - **Ingester (the connector contract, the generic connector core, posters and membership, connectors in serve, the JSONL and Slack connectors, the upgrade window)**: docs/architecture/ingester.md, the section index; the detail is in ingester-chunk-worker.md, ingester-persistence.md, ingester-core.md, ingester-posters-jsonl.md, ingester-serve.md, ingester-slack.md, ingester-slack-history.md and ingester-decisions.md beside it
 - **Model upgrade (serve's startup routing on the embedding model, the upgrade engine's lifecycle, crash safety and invariants)**: docs/architecture/model-upgrade.md

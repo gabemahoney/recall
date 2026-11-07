@@ -321,7 +321,7 @@ permanent once they hold data; config errors never echo a value. Detail:
 How configured instances, `visibility.yaml` and the enforcement latch
 decide a state directory's deployment mode, and when message reads and
 annotate are refused, is in
-[read-path-visibility.md §2a](read-path-visibility.md#2a-deployment-modes-the-latch-and-the-refusal-order).
+[read-path-visibility-modes.md](read-path-visibility-modes.md).
 
 ---
 

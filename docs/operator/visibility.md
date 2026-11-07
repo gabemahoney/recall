@@ -6,7 +6,7 @@ declares itself through its own MCP entry. Visibility prevents inadvertent
 cross-bot visibility; it is
 [not a defence against a hostile bot](../reference/connector-deployments.md#visibility-is-not-a-defence-against-a-hostile-bot).
 The engineering rules are in the
-[read-path visibility architecture](../architecture/read-path-visibility.md#visibilityyaml).
+[read-path-visibility-modes.md, `visibility.yaml`](../architecture/read-path-visibility-modes.md#visibilityyaml).
 
 ## What a declared bot sees
 
