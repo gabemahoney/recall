@@ -422,7 +422,7 @@ message lexical search. Scores from different modes are not comparable. A repeat
 over unchanged data returns the same results in the same order; scores may
 shift while a large write or a background clean-up of the owner's is in
 progress. The design is in
-[topics.md](../architecture/topics.md#21-lexical-matching-and-scoring).
+[topics-search.md](../architecture/topics-search.md#21-lexical-matching-and-scoring).
 
 ## Topic pagination
 

@@ -2210,13 +2210,13 @@ and the ingest-path rules are in
   stops startup and uses the same teardown as every other startup error.
   Without a resolved embedder it skips reconciliation and starts Topic
   clean-up and vector passes; the routing rules are in
-  [topics.md, The current Topic model](topics.md#the-current-topic-model).
+  [topics-storage.md, The current Topic model](topics-storage.md#the-current-topic-model).
   On shutdown serve first waits for the upgrade engine
   ([The store closes after its writers stop](#serve-posture-the-store-closes-after-its-writers-stop));
   then the runtime's workers stop in reverse start order within the
   per-worker stop budget: the Topic embed worker, then the vector-pass worker,
   then the Topic clean-up worker (started after the scheduler,
-  [topics.md §20](topics.md#20-clean-up-and-the-expired-lease-sweep)),
+  [topics-remove-cleanup.md §20](topics-remove-cleanup.md#20-clean-up-and-the-expired-lease-sweep)),
   then the scheduler, before the chunk and embed workers.
 - **One embedder gate.** The runtime creates serve's embedder gate when
   it opens, before any worker starts and whether or not an embedder
@@ -2226,13 +2226,13 @@ and the ingest-path rules are in
   ([Model upgrade §4](model-upgrade.md#4-the-upgrade-engine)). The
   tier-2 Resolver and the summary worker do not pass it. Query embeds and
   availability probes never pass it; TEI availability uses
-  [metadata without inference](topics.md#query-embedding-and-refusals).
+  [metadata without inference](topics-search.md#query-embedding-and-refusals).
   A batch waiting at the gate when its
   context is cancelled returns at once with the context's error, so the
   gate does not delay shutdown: in the embed and chunk workers it takes
   the same path as a cancelled embed call, and in the upgrade it is
   never a halt. Producer stretches, admission rules, concurrency and wait
-  bounds are defined in [topics.md, The embedder gate](topics.md#the-embedder-gate).
+  bounds are defined in [topics-embedder-gate.md, The embedder gate](topics-embedder-gate.md#the-embedder-gate).
 
 ### Isolation and restart
 
@@ -2454,7 +2454,7 @@ startup error.
 3. Close the runtime: its workers stop in reverse start order (the Topic
    embed worker first, then vector passes, then clean-up and the expired-lease
    sweep, then the connector scheduler; see
-   [topics.md §20](topics.md#20-clean-up-and-the-expired-lease-sweep)),
+   [topics-remove-cleanup.md §20](topics-remove-cleanup.md#20-clean-up-and-the-expired-lease-sweep)),
    then the store closes.
 
 The wait is bounded by the shutdown grace (30 s). After a signal the

@@ -31,7 +31,7 @@ Concretely:
   inputs, against [Topic input](../reference/topic-data.md#topic-input).
   The binding reports an unreadable file with one fixed text that
   names only the flag, never the path or any content
-  ([topics.md §7](topics.md#7-the-cli-binding)).
+  ([topics-bindings.md §7](topics-bindings.md#7-the-cli-binding)).
 - Deliberate exceptions (e.g. `recall secrets check-exposure` being
   CLI-only because it reads the secrets file) must be documented with
   rationale in [docs/reference/surfaces.md](../reference/surfaces.md), not
@@ -180,7 +180,7 @@ Invariants an engineer must preserve:
     subcommand under `topic` records `topic`, one placeholder and nothing
     after it, as the unknown-name rule cuts after an unknown name. The
     error text is the printed fixed tier-1 text, never an argv token
-    (see [topics.md §7](topics.md#7-the-cli-binding)). Only tier-1 Topic
+    (see [topics-bindings.md §7](topics-bindings.md#7-the-cli-binding)). Only tier-1 Topic
     rejections write a row: an invalid `topics.yaml`, an invalid
     `RECALL_QUERY_LOG` and tiers 2 to 9 are unstamped and write none, and
     no command outside `topic` changes its row.
@@ -207,7 +207,7 @@ Invariants an engineer must preserve:
     name no `mcp_dispatch` row. Like the CLI keep-rule above, the row
     holds only recall's own names, never submitted text. Errors from
     tier 2 down write no row on either surface. See
-    [topics.md §8](topics.md#8-the-mcp-binding).
+    [topics-bindings.md §8](topics-bindings.md#8-the-mcp-binding).
   - The full column contract is the operator guide's
     [evidence contract](../operator/query-log.md#the-invocation-log--evidence-contract).
 - Serve never logs or records a request header.
@@ -227,7 +227,7 @@ Invariants an engineer must preserve:
   `query_log` or `topic_query_log` input. (A Topic cursor holds the owner's
   own identity or an
   admin marker flag, never the declaration or the admin secret; see
-  [topics.md §17](topics.md#17-reads-and-topic-cursors).) A secret declaration is supplied only through the
+  [topics-reads.md §17](topics-reads.md#17-reads-and-topic-cursors).) A secret declaration is supplied only through the
   named-variable form, never on argv.
 
 The caller-facing statement of the flags and their semantics is in
@@ -270,7 +270,7 @@ to confirm no stale copy remains.
 
 **Rule:** build and test recall only with Go 1.26.x, the version `go.mod`
 names. Go 1.27 ships Unicode 17 tables and breaks the Unicode 15 freeze
-([topics.md §12](topics.md#12-the-key-pipeline-and-the-unicode-freeze)).
+([topics-bounds.md §12](topics-bounds.md#12-the-key-pipeline-and-the-unicode-freeze)).
 Never let `GOTOOLCHAIN` switch versions.
 
 ---
@@ -321,7 +321,7 @@ actionable.
   which never echoes the value. No Topic error text at any tier carries
   submitted text (owner, key, alias, value, query, cursor or the
   declaration), and store errors are dropped at the core boundary, not
-  wrapped into them. See [topics.md §3](topics.md#3-errors-and-tiers).
+  wrapped into them. See [topics-callers.md §3](topics-callers.md#3-errors-and-tiers).
 - Recover panics only on the resident process's per-request path: the MCP
   tool handlers and rejection recorder (`internal/mcp/recover.go`) and the
   availability probe goroutines (`internal/availability/probes.go`, plus
@@ -344,7 +344,7 @@ actionable.
   goroutine: its classification and store read run in one probe under the
   per-probe deadline and recover for themselves. A recovered panic, a failed
   read and an overrun all omit the block and never fail the status. See
-  [topics.md §18](topics.md#18-status-figures).
+  [topics-reads.md §18](topics-reads.md#18-status-figures).
 - A staged Topic write's lease-renewal routine (`internal/core/topics_staged.go`)
   is such a goroutine and recovers for itself. A recovered panic is not logged
   and its value is dropped; the routine cancels the call's context,
@@ -365,24 +365,24 @@ actionable.
   one of those background workers: its clean-up loop and its expired-lease
   sweep recover nothing. A batch or sweep that returns an error is not a
   panic: it is logged once per streak with fixed text and retried, and stops
-  nothing ([topics.md §20](topics.md#20-clean-up-and-the-expired-lease-sweep)).
+  nothing ([topics-remove-cleanup.md §20](topics-remove-cleanup.md#20-clean-up-and-the-expired-lease-sweep)).
   The Topic embed worker (`internal/worker/topic_embed.go`) also recovers
   nothing, including in its independent phase-check goroutine and joined
   backlog admission monitor: a panic is a process fault. Its deferred gate
   completion still releases admission on unwinding. Returned selection or write errors are
   logged as fixed classes and retried, as are returned phase-check errors;
   backend errors are classified without
-  logging their text ([Topic embed worker](topics.md#the-topic-embed-worker)).
+  logging their text ([Topic embed worker](topics-embedding.md#the-topic-embed-worker)).
   The Topic vector-pass worker (`internal/worker/topic_passes.go`), the Topic
   counterpart of orphan cleanup, also recovers nothing. Returned read or
   batch errors are retried with fixed count-only classes, once per failure
   streak; cancellation logs no failure
-  ([Vector passes](topics.md#vector-pass-store-apis)).
+  ([Vector passes](topics-embedding.md#vector-pass-store-apis)).
   Topic model reconciliation is a synchronous startup check, before Topic
   clean-up, its sweep, vector passes, embedding or the upgrade engine starts:
   a returned error fails startup, and a panic is not recovered. Without a resolved embedder it reads
   and writes nothing
-  ([topics.md, The current Topic model](topics.md#the-current-topic-model)).
+  ([topics-storage.md, The current Topic model](topics-storage.md#the-current-topic-model)).
   The one overlap is the ingest availability gate: every ingest
   `Emit` runs the `Status` probe fan-out (via `IngestRefusalReason`, which
   skips the supervisor read), so probe recovery covers that call too. After a recovered probe panic, ingest proceeds, exactly as
@@ -800,16 +800,16 @@ substitute for the stable-dir pattern above.
 
 Review-time rules for code that reads or writes the Topic tables. The
 store's design for them is in [topics.md](topics.md): storage and isolation
-([§10](topics.md#10-storage-and-isolation)), liveness
-([§11](topics.md#11-liveness)), the key pipeline
-([§12](topics.md#12-the-key-pipeline-and-the-unicode-freeze)), the row budget
-([§13](topics.md#13-the-row-budget)), the read bounds and the hash index
-([§14](topics.md#14-the-read-bounds-and-the-hash-index)), batch spacing
-([§15](topics.md#15-batch-spacing)), the staged writes and owner lease
-([§9](topics.md#9-staged-writes-and-the-owner-lease)) and remove, delete and
+([§10](topics-storage.md#10-storage-and-isolation)), liveness
+([§11](topics-storage.md#11-liveness)), the key pipeline
+([§12](topics-bounds.md#12-the-key-pipeline-and-the-unicode-freeze)), the row budget
+([§13](topics-bounds.md#13-the-row-budget)), the read bounds and the hash index
+([§14](topics-bounds.md#14-the-read-bounds-and-the-hash-index)), batch spacing
+([§15](topics-bounds.md#15-batch-spacing)), the staged writes and owner lease
+([§9](topics-staged-writes.md#9-staged-writes-and-the-owner-lease)) and remove, delete and
 deferred physical work
-([§19](topics.md#19-remove-delete-and-deferred-physical-work)) and keys, aliases
-and key versions ([§22](topics.md#22-keys-aliases-and-key-versions)). The doc
+([§19](topics-remove-cleanup.md#19-remove-delete-and-deferred-physical-work)) and keys, aliases
+and key versions ([§22](topics-keys-merge.md#22-keys-aliases-and-key-versions)). The doc
 comments of `internal/store/topic_*.go` hold the code-level facts.
 
 ### Why Topic transactions are bounded by design
@@ -819,7 +819,7 @@ other writer, including message search's synchronous query-log write, so
 Topic work is split into bounded transactions. Skipping the Topic owner lease
 does not avoid ordinary SQLite writer-lock waits. The write-lock ceiling
 remains a release measurement target pending an authorized real-model check
-on final code, as described in [the row budget](topics.md#13-the-row-budget).
+on final code, as described in [the row budget](topics-bounds.md#13-the-row-budget).
 The bounds are constants in
 `internal/store/topic_txrecord.go` (and `topic_spacing.go` for the batch
 spacing), the only places they are defined: reuse them, never restate a
@@ -837,22 +837,22 @@ figure.
   Status figures count owner-wide sets and selected cross-owner model/state
   ranges for admin from covering indexes, then subtract sparse non-live sets.
   They are bounded by the probe deadline
-  instead ([topics.md §18](topics.md#18-status-figures)). Topic search is the
+  instead ([topics-reads.md §18](topics-reads.md#18-status-figures)). Topic search is the
   other exception: lexical matching and semantic candidate reads cover the
   owner's live scope rather than charging the read bound; each leg returns
   only its top `max_total` + 1
-  ([topics.md §21](topics.md#21-lexical-matching-and-scoring),
-  [§25](topics.md#25-internal-semantic-and-hybrid-search)).
+  ([topics-search.md §21](topics-search.md#21-lexical-matching-and-scoring),
+  [§25](topics-search.md#25-internal-semantic-and-hybrid-search)).
   Indexed owner-scoped background read-only checks have the narrow exception
   [below](#the-row-budget), with its exact scope in
-  [topics.md §14](topics.md#owner-scoped-background-read-only-checks).
+  [topics-bounds.md §14](topics-bounds.md#owner-scoped-background-read-only-checks).
 - **Every pinned `topic_values` access must be a `SEARCH`.** Reject every real
   value-table `SCAN`, including partial or covering index scans, and any added
   `ORDER BY` temporary B-tree relative to the canonical plans. A sought range
   may still cover an owner's stored rows or an admin count's selected ranges;
   the plan rule does not lower those read bounds. The guarded selection and
   sparse-state indexes and the authorized forward-migration deviation are in
-  [topics.md §10](topics.md#10-storage-and-isolation).
+  [topics-storage.md §10](topics-storage.md#10-storage-and-isolation).
 - **By-bytes lookups go through the (stored Topic, hash) index.** The hash is
   `TopicValueHash` (fixed 64-bit FNV-1a), stored with every value. A lookup
   reads the entries of one hash under the owner, compares the bytes in Go
@@ -864,7 +864,7 @@ figure.
   closes each bounded source snapshot before probing in separate bounded
   snapshots, continues even one collision bucket, and shares the staged alias
   add's continued largest-value walk
-  ([topics.md §23](topics.md#23-merge-placement)). Flag any by-bytes read that bypasses
+  ([topics-keys-merge.md §23](topics-keys-merge.md#23-merge-placement)). Flag any by-bytes read that bypasses
   `topic_values_by_hash` or the counter, and any change to the hash function
   (it invalidates every stored hash).
 - **Key reads are bounded by what a Topic can hold, and alias add's lookups by
@@ -872,25 +872,25 @@ figure.
   supplies at most the public call limit, below the store's
   `TopicInlineAliasKeys` probe threshold; its
   largest-live-value lookup counts every entry against the read bound, and alias
-  remove compares in memory ([topics.md §22](topics.md#22-keys-aliases-and-key-versions)).
+  remove compares in memory ([topics-keys-merge.md §22](topics-keys-merge.md#22-keys-aliases-and-key-versions)).
   Flag a key read that scans the owner's keys, and any key write
   outside `internal/store/topic_keys.go` (test-only seeding aside): every key
   row, key document and key version has one writer, the staged add's, the staged
   alias add's (its publish calls the helpers), merge's and lease abandonment's included.
 - **Owner scoping is part of each statement,** never a filter applied after
   the read. Admin's owners read and status totals name no owner
-  ([topics.md §18](topics.md#18-status-figures)). Background selection and
+  ([topics-reads.md §18](topics-reads.md#18-status-figures)). Background selection and
   phase checking compose owner-qualified streams in one snapshot; they do
   not scan unqualified cross-owner value rows. Vector-pass batches instead
   use their sanctioned, bounded cross-owner primary-key ranges under the
   write lock; they keep the ordinary read bound
-  ([topics.md](topics.md#vector-pass-store-apis)).
+  ([topics-embedding.md](topics-embedding.md#vector-pass-store-apis)).
 - **Topic reads page by keyset, never offset,** over an index the schema
   already holds, and a Topic cursor is bound to the caller it was issued to
   and holds only that caller's own data. Flag a Topic page read that uses
   `OFFSET`, one that omits the owner from a get or list statement, or a
   cursor payload that carries an internal ID
-  ([topics.md §17](topics.md#17-reads-and-topic-cursors)).
+  ([topics-reads.md §17](topics-reads.md#17-reads-and-topic-cursors)).
 - **Liveness is decided in one place.** Which Topics and values a read,
   check or count covers is defined once, in `internal/store/topic_live.go`,
   in a set form and a row form that a test pins equal. Flag a Topic read
@@ -898,7 +898,7 @@ figure.
   a live merged-in value belongs to the survivor at stored position plus
   offset; physically completing its move must not change a get/list keyset.
 - **Every transaction that leaves once-live Topic value rows to clean-up, or
-  deletes them, keeps the owner's [awaiting-purge count](topics.md#the-awaiting-purge-count) exact.**
+  deletes them, keeps the owner's [awaiting-purge count](topics-storage.md#the-awaiting-purge-count) exact.**
 
 ### The row budget
 
@@ -916,7 +916,7 @@ figure.
 - **Background read-only checks share one narrow exception.** It covers
   indexed ordinary-work and backlog selection and the phase-end check only.
   Review the owner-qualified traversals and their numeric read-only records
-  against [topics.md §14](topics.md#owner-scoped-background-read-only-checks).
+  against [topics-bounds.md §14](topics-bounds.md#owner-scoped-background-read-only-checks).
   It relaxes no write limit or user-facing read bound and permits no
   unqualified cross-owner value scan. Each owner reads at most its stored
   rows, including exclusions, with bounded retained memory and no write lock
@@ -939,7 +939,7 @@ figure.
   The flip's conditional phase start is the sole message-transaction
   exception: it changes only the embedding singleton and emits no Topic
   record. Its tests prove atomicity alongside the active model and upgrade
-  row ([topics.md §13](topics.md#13-the-row-budget)).
+  row ([topics-bounds.md §13](topics-bounds.md#13-the-row-budget)).
 
 ### Batch spacing
 
@@ -961,12 +961,12 @@ figure.
 - **The `embedding_state` kind is bookkeeping only.** It is neither a batch
   nor a visible commit. A model switch records one UPDATE of the singleton;
   a successful reconciliation that changes nothing emits no record. The
-  record rules are in [topics.md §13](topics.md#13-the-row-budget).
+  record rules are in [topics-bounds.md §13](topics-bounds.md#13-the-row-budget).
 - **Embedding outcomes use the spaced `worker_write` batch kind.** One mixed
   batch applies successes, refusals and charged failures with one set UPDATE
   of value rows. Its vector replacements keep the row budget and vector cap;
   read-only selection consumes no spacing. The conditional-write and retry
-  rules are in [topics.md](topics.md#background-embedding-store-apis).
+  rules are in [topics-embedding.md](topics-embedding.md#background-embedding-store-apis).
 - **Preserve the worker checkpoint boundary and pooled cache policy.** Open
   worker attempts through the transaction runner so their due passive
   checkpoint runs after commit and hold measurement. Restore the connection's
@@ -977,19 +977,19 @@ figure.
   discarded connection needs no restoration or maintenance warning. Keep the
   vector-sized page cache in connection initialization so later pooled
   connections receive it too.
-  The cache rationale is in [storage and isolation](topics.md#10-storage-and-isolation),
+  The cache rationale is in [storage and isolation](topics-storage.md#10-storage-and-isolation),
   and checkpoint and hold-metric semantics are in
-  [the transaction record](topics.md#13-the-row-budget).
+  [the transaction record](topics-bounds.md#13-the-row-budget).
 - **Phase end uses the spaced `phase_end` batch kind.** After the independent
   read-only check, it changes only the embedding singleton's phase under a
   phase-number guard, plus normal spacing bookkeeping. It is not a visible
   commit, takes no owner lease and writes no value or vector row. Its write
   gains no read-bound exemption
-  ([topics.md](topics.md#the-topic-re-embed-phase)).
+  ([topics-embedding.md](topics-embedding.md#the-topic-re-embed-phase)).
 - **Vector-pass batches use the normal spacing and write limits.** Active
   partial and final empty batches commit spacing; inactive guards roll back
   without changing its durable end. Their phase, record-clear and completion
-  rules are in [topics.md](topics.md#vector-pass-store-apis).
+  rules are in [topics-embedding.md](topics-embedding.md#vector-pass-store-apis).
 - **A merge completes earlier moves with the spaced `merge_completion`
   kind.** It finishes moves on both Topics before the visible commit so reads
   follow at most one redirect. Move batches preserve in-flight marks and
@@ -997,7 +997,7 @@ figure.
   waits through the owner's normal retry; a staged merge takes and renews that
   lease, then rechecks and completes moves before its bound checks. Publish
   verifies that none remains. The design and retirement invariants
-  are in [topics.md §23](topics.md#23-merge-placement).
+  are in [topics-keys-merge.md §23](topics-keys-merge.md#23-merge-placement).
 - **Clean-up completes moves through that same batch with `cleanup_batch`.**
   Its protection is stricter than foreground completion: it leaves values
   carrying any staging-stage reference or mark in place, even when live, and
@@ -1005,14 +1005,14 @@ figure.
   clean-up kinds recheck that protection inside the write transaction. Seeded
   candidate streams limit raw reads before filtering, charge protected rows
   and duplicates, and deduplicate only mutation IDs. See
-  [topics.md §20](topics.md#20-clean-up-and-the-expired-lease-sweep).
+  [topics-remove-cleanup.md §20](topics-remove-cleanup.md#20-clean-up-and-the-expired-lease-sweep).
 - **Time and waiting go through the store's seams.** The spacing reads
   `Store.now` and waits through the store's sleep seam, and lease expiry
   reads `Store.now` too, so a test steps the fake `Clock` and never sleeps
   for real.
 
-The design is [topics.md §15](topics.md#15-batch-spacing) and the record's
-contents [§13](topics.md#13-the-row-budget).
+The design is [topics-bounds.md §15](topics-bounds.md#15-batch-spacing) and the record's
+contents [§13](topics-bounds.md#13-the-row-budget).
 
 ### The owner lease and staged writes
 
@@ -1026,7 +1026,7 @@ contents [§13](topics.md#13-the-row-budget).
   before abandoning it. Retry the whole batch with every outcome guard and
   affected lease rechecked. Flag cleanup inside the mixed transaction: several
   expired staged adds could exceed the two-Topic/key-set bound. The canonical
-  flow is in [topics.md](topics.md#background-embedding-store-apis).
+  flow is in [topics-embedding.md](topics-embedding.md#background-embedding-store-apis).
   A write affecting only other owners never waits for this lease. Flag a
   write that does not check each affected owner's lease in its own transaction.
 - **A staged add reserves no cap usage.** The lease serialises the owner's
@@ -1053,7 +1053,7 @@ contents [§13](topics.md#13-the-row-budget).
   the single-transaction merge's visible effects and physical inline decision;
   a read-bound fallback may still move and purge inline. Abandoned marks have
   no effect. The lease and lifecycle are in
-  [topics.md §9](topics.md#9-staged-writes-and-the-owner-lease).
+  [topics-staged-writes.md §9](topics-staged-writes.md#9-staged-writes-and-the-owner-lease).
 - **Topic writes report atomic current-key state.** Review the exact
   [six-result contract](../reference/topic-overview.md#topic-write-results-and-retries):
   no historical flags, mutation counts or duplicate-history outcomes leak onto
@@ -1063,7 +1063,7 @@ contents [§13](topics.md#13-the-row-budget).
   identify one current live survivor through retained relationships, inline
   retirement and deferred cleanup; missing or reassigned keys cannot gain
   stale success. Source rows are physical work, never receipts. The invariants
-  are in [topics.md](topics.md#atomic-write-completion).
+  are in [topics-bindings.md](topics-bindings.md#atomic-write-completion).
 - **All six Topic write tools retain request-end cancellation and one
   reconnection retry.** Each belongs in `topicWriteToolNames`
   (`internal/mcp/requestend.go`, read by `mcp.IsTopicWriteTool`), so serve
@@ -1075,13 +1075,13 @@ contents [§13](topics.md#13-the-row-budget).
   or any read (usage, get, search, list, owners) added to it: reads remain outside
   this set and keep their own one retry. Abandoned stages publish nothing;
   lease release, expiry and recovery remain required. The design is
-  [topics.md §8](topics.md#the-request-end-tie).
+  [topics-bindings.md §8](topics-bindings.md#the-request-end-tie).
 - **Waits and holds go through seams.** The lease period is
   `RECALL_TOPIC_LEASE_TTL_MS` and the hold before publish is
   `RECALL_TOPIC_PAUSE_BEFORE_PUBLISH`, both test seams (see
   [Test seams](../operator/serve.md#test-seams)). The flow's design, including
   who renews, when the lease is released and what a killed process leaves, is
-  [topics.md §9](topics.md#9-staged-writes-and-the-owner-lease); the doc
+  [topics-staged-writes.md §9](topics-staged-writes.md#9-staged-writes-and-the-owner-lease); the doc
   comments of `internal/core/topics_staged.go`, `internal/store/topic_add.go`,
   `internal/store/topic_keys_staged.go`, `internal/store/topic_merge.go` and
   `internal/store/topic_lease.go` hold the code-level facts.
@@ -1101,7 +1101,7 @@ not recorded on its value row, followed by an insert under that derived key.
 Both vector operations and the value row's model/key-version update commit
 atomically in one spaced worker batch, within the row budget and vector cap.
 Failure outcomes never change vectors. Review the three stale-outcome guards
-against [topics.md](topics.md#background-embedding-store-apis).
+against [topics-embedding.md](topics-embedding.md#background-embedding-store-apis).
 
 Row deletion has one function (`deleteTopicValueRows`,
 `internal/store/topic_purge.go`): one set statement per table per batch for the
@@ -1111,7 +1111,7 @@ The approved merge-batch exception permits exactly one set UPDATE plus
 one set DELETE per value/value-index table only for qualified physical merge
 work; it does not exempt cleanup or publish by kind alone. Review its
 `MergeWork` marker and exact-pair check against the canonical rule and rationale
-in [topics.md, The purge primitive](topics.md#the-purge-primitive).
+in [topics-remove-cleanup.md, The purge primitive](topics-remove-cleanup.md#the-purge-primitive).
 
 Two vector limits, both constants in `internal/store/topic_txrecord.go`: a
 transaction deletes at most `TopicVectorCap` (250) vectors, and a visible
@@ -1126,13 +1126,13 @@ values so the row budget and `TopicVectorCap` both hold. Both limits are
 ceilings: a batch may take fewer rows or vectors, never more. For value-row
 purges, flag a deletion that counts only the vectors it finds, or deletes
 part of the admitted rows. The design is
-[topics.md §19](topics.md#19-remove-delete-and-deferred-physical-work).
+[topics-remove-cleanup.md §19](topics-remove-cleanup.md#19-remove-delete-and-deferred-physical-work).
 Vector-only passes preserve value rows and count actual existing vectors
 against the same cap. The approved partial-row obsolete-vector exception
 allows a deletion batch to stop within one value's derived keys, with progress
 at the last completed row and any obsolete record cleared atomically with
 its key's deletion. Review its exact scope and rationale in
-[topics.md](topics.md#vector-pass-store-apis); it adds no model-list bound and
+[topics-embedding.md](topics-embedding.md#vector-pass-store-apis); it adds no model-list bound and
 relaxes no numeric limit or statement rule.
 A plan assertion for each new Topic statement (`internal/store/schema_plan_test.go`)
 catches a form that loses its index or point plan.
@@ -1150,7 +1150,7 @@ Never delete a partition's newest chunk or write the message `embeddings`
 table's shadow tables. Before changing sqlite-vec, rework the vector-space
 code and pass the v0.1.6 layout pins in `internal/store/vec_test.go` on the
 shipped WASM runtime; failures name the dependency and required rework.
-The design and backup invariants are in [topics.md, Vector space](topics.md#vector-space).
+The design and backup invariants are in [topics-remove-cleanup.md, Vector space](topics-remove-cleanup.md#vector-space).
 
 ---
 

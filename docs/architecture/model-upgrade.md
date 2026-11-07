@@ -14,8 +14,8 @@ what connector ingest does during the window is in
 here.
 
 The query and vector-write rules below concern messages; Topic model reads
-and search are in [topics.md §10](topics.md#10-storage-and-isolation) and
-[§25](topics.md#25-internal-semantic-and-hybrid-search). The flip's conditional
+and search are in [topics-storage.md §10](topics-storage.md#10-storage-and-isolation) and
+[topics-search.md §25](topics-search.md#25-internal-semantic-and-hybrid-search). The flip's conditional
 Topic state write is described in §5 below.
 
 | File | Owns |
@@ -153,17 +153,17 @@ starting clean-up and the expired-lease sweep, then vector passes in every
 serve, then the Topic embed worker when an embedder resolved. The passes
 share clean-up's message-upgrade hold and recheck their durable phase guards;
 their eligibility and restart rules are in
-[topics.md, Vector-pass store APIs](topics.md#vector-pass-store-apis).
+[topics-embedding.md, Vector-pass store APIs](topics-embedding.md#vector-pass-store-apis).
 The embed worker embeds new and pending values with
 the recorded incoming model during the message upgrade; key-change work is
 suspended, and backlog-state and failed backlog members wait for its
-[Topic re-embed phase](topics.md#the-topic-re-embed-phase) after the flip. A reconciliation failure is
+[Topic re-embed phase](topics-embedding.md#the-topic-re-embed-phase) after the flip. A reconciliation failure is
 fatal before the host starts; without a resolved embedder it performs no
 reconciliation. On upgrade and resume it records the incoming model before
 `upgrade.Run` is launched; the engine never waits for that write. Other routes
 reconcile against the durable active model, after a cancel's clear commits.
 The record's rules are in
-[topics.md, The current Topic model](topics.md#the-current-topic-model).
+[topics-storage.md, The current Topic model](topics-storage.md#the-current-topic-model).
 
 | `upgrade_state` row | Recorded active model | Route (`startup.Kind…`) | Reason |
 |---------------------|-----------------------|-------------------------|--------|
@@ -424,7 +424,7 @@ returns the context's error, never a `*HaltError`. Entry, the flip, the
 superseded and foreign deletions and orphan cleanup make no embed call and
 never touch the gate
 ([ingester §1j, What serve runs](ingester.md#what-serve-runs),
-[topics.md, The embedder gate](topics.md#the-embedder-gate)).
+[topics-embedder-gate.md, The embedder gate](topics-embedder-gate.md#the-embedder-gate)).
 
 Stage 2 is skipped when `done >= total` (an empty corpus, or a resume of a
 completed pass); the run goes on to the coverage check. When
@@ -612,7 +612,7 @@ row and Topic state unchanged. This is the engine's only Topic-table write.
 It waits for no Topic work, owner lease or batch spacing and changes no Topic
 value, index or vector. The transaction belongs to the message path and emits
 no Topic transaction record; the shared bookkeeping rules are in
-[The current Topic model](topics.md#the-current-topic-model).
+[The current Topic model](topics-storage.md#the-current-topic-model).
 
 The vec0 table is neither read nor written inside it, because vec0 writes are
 not relied on for transactional atomicity. The old model's vectors are

@@ -1073,7 +1073,7 @@ binds or dials port 8080 or 8081.
 ### Topics
 
 Topic tests (`recall topic ...` and the `recall_topic_*` tools; the design
-is in [topics.md](../architecture/topics.md), [section 16](../architecture/topics.md#16-how-it-is-verified) lists the suites)
+is in [topics.md](../architecture/topics.md))
 follow the rules below. The `topics.yaml` fixture family and the Topic
 store query plans are covered by the bullets above; this section does not
 repeat them.
@@ -1197,7 +1197,7 @@ repeat them.
   (last current, earlier models listed), and `InlineValues`, `DeferredValues`
   and `PurgeValues` give the hard-cap fixture boundaries. `PurgeValues` is
   not a promised operational batch size: cleanup uses the smaller
-  [operating allowances](../architecture/topics.md#batches).
+  [operating allowances](../architecture/topics-remove-cleanup.md#batches).
   `Values(deferred bool)`
   builds either the inline population or its first deferred neighbor for
   remove, delete and merge-collapse tests. The underlying counts are
@@ -1216,7 +1216,7 @@ repeat them.
   progress, no later-row processing before completion, exact actual deletes,
   atomic early/late obsolete-record clears and current-vector/live-read
   preservation at every boundary. The approved exception is in
-  [topics.md](../architecture/topics.md#vector-pass-store-apis).
+  [topics-embedding.md](../architecture/topics-embedding.md#vector-pass-store-apis).
   Assert exact total deletions and per-batch bounds across variable prefixes,
   without assuming a fixed batch count or a full allowance. Cover large absent
   and sparse model lists, including a protected current-model key inside the obsolete keys'
@@ -1288,7 +1288,7 @@ repeat them.
   again after the work guard leaves them unfinished or unprocessed. Durable
   progress and exact vector totals prove coverage; raw read totals need not
   equal the distinct population. The operating budgets and monotonic guards
-  are specified once in the [store contract](../architecture/topics.md#vector-pass-store-apis).
+  are specified once in the [store contract](../architecture/topics-embedding.md#vector-pass-store-apis).
   Test homes separate the proofs: `internal/store/topic_passes_test.go`
   owns per-batch effects, partial-row durability and KNN form;
   `internal/worker/topic_passes_test.go` owns scheduling, holds, restart and
@@ -1339,7 +1339,7 @@ repeat them.
   rather than adding a latency assertion. These checks establish cache work and the
   checkpoint boundary; they do not prove the wall-clock hold ceiling under
   arbitrary host scheduling. The metric's scope is in
-  [the transaction record](../architecture/topics.md#13-the-row-budget).
+  [the transaction record](../architecture/topics-bounds.md#13-the-row-budget).
 - **Reach model state through production transitions.** Use normal-start,
   upgrade-start, phase-start and abandonment paths for records they can
   produce. `Store.TestOnlySeedTopicEmbeddingState(ctx, state)` is only for
@@ -1422,8 +1422,9 @@ repeat them.
   `TopicLogMarker`, `TopicLoggingSuccessScript` and
   `TopicLoggingBaseRequest` in `testkit/topics_fixture.go` build runtime
   markers and shared calls. Assert row pairs, NULLs, no `query_results`,
-  unchanged outcomes and privacy-safe diagnostics using these helpers;
-  [topics.md §24](../architecture/topics.md#24-query-logging) lists the suites.
+  unchanged outcomes and privacy-safe diagnostics using these helpers. The
+  logging design is
+  [topics-bindings.md §24](../architecture/topics-bindings.md#24-query-logging).
 - **Paged reads (get, list, owners) go through the paging helpers.**
   `TopicRequest` carries `K`, `MaxTotal` and `Cursor` as pointers (build them
   with `TopicKArg`, `TopicMaxTotalArg` and `TopicCursorArg`), so an absent
@@ -1895,7 +1896,7 @@ repeat them.
   Attribute actual foreground transaction spans within that window after
   joined shutdown; reads have no Topic hold samples. The per-operation p95
   hold target is asserted; the absolute per-transaction ceiling is log-only
-  in this test. See [performance targets](../architecture/topics.md#26-performance-targets)
+  in this test. See [performance targets](../architecture/topics-bounds.md#26-performance-targets)
   for operation classes and the status probe contract.
 
   `NewTopicLockDataset` extends that same base plan with independent
@@ -2080,7 +2081,7 @@ repeat them.
   to the projection, and retain free space for the floor plus the unspent
   reservation. The real-model write-lock disk watchdog remains strict.
 - **Prove the background read-only checks exception from raw work and read-only facts.**
-  Follow [topics.md §14](../architecture/topics.md#owner-scoped-background-read-only-checks):
+  Follow [topics-bounds.md §14](../architecture/topics-bounds.md#owner-scoped-background-read-only-checks):
   assert exact per-owner `ValueRowsRead`, including exclusions, and retain
   coverage of global order across owners, excluded prefixes and model/phase
   groups. Ordinary and backlog selection and the phase-end check share this
@@ -2187,7 +2188,7 @@ repeat them.
   `SetClock` and replace the store's sleep seam beside it (`SetSleep`, in the shim
   `internal/store/export_test.go`), so the test steps time and reads the
   waits the runner asked for. Start the clock from `TopicStoreClockBase`.
-  The design is [topics.md §15](../architecture/topics.md#15-batch-spacing).
+  The design is [topics-bounds.md §15](../architecture/topics-bounds.md#15-batch-spacing).
 - **Lease-expiry tests never sleep for real.** In process, step the store's
   fake `Clock` (`SetClock`, as above) past the lease period, or back more than
   two periods for the clock-stepped-back rule. A launched process takes a
@@ -2239,7 +2240,7 @@ repeat them.
   `TopicCleanupHoldEnv` gives the entry for another launcher), and
   `ReleaseTopicCleanupHold` lets the batches run. The sweep is never held. The
   seam is listed in [Test seams](../operator/serve.md#test-seams); the
-  design is [topics.md §20](../architecture/topics.md#20-clean-up-and-the-expired-lease-sweep).
+  design is [topics-remove-cleanup.md §20](../architecture/topics-remove-cleanup.md#20-clean-up-and-the-expired-lease-sweep).
 - **Vector-space tests read chunk metadata through `testkit/topic_state.go`.**
   `TopicVectorPartitions(tb, stateDir, owner)` returns partition counts and
   chunk facts; `TopicVectorSpaceOutstanding(tb, stateDir, owner)` reports an
@@ -2321,7 +2322,7 @@ repeat them.
   (`testkit/topic_add_fixture.go`) seeds it, so a remove's or delete's
   by-bytes read passes the bound. `CoreTopicRemoveRequest` and
   `CoreTopicDeleteRequest` build the core requests. The design is
-  [topics.md §19](../architecture/topics.md#19-remove-delete-and-deferred-physical-work).
+  [topics-remove-cleanup.md §19](../architecture/topics-remove-cleanup.md#19-remove-delete-and-deferred-physical-work).
   With no current or listed Topic model these counts carry no vectors. For a
   current model and no listed models, use `TopicStoreRemoveVectorInlineValues`
   / `TopicStoreRemoveVectorDeferredValues` and `TopicStoreDeleteVectorInlineValues`
@@ -2339,7 +2340,7 @@ repeat them.
   (the pause seam and `testkit/topic_state.go`), and assert that before the
   publish no read, count or usage shows its marks, from the transaction record
   and the reads, not from counts the test computes. The design is
-  [topics.md §9](../architecture/topics.md#9-staged-writes-and-the-owner-lease),
+  [topics-staged-writes.md §9](../architecture/topics-staged-writes.md#9-staged-writes-and-the-owner-lease),
   The staged remove.
 - **Read stage and lease state through `testkit/topic_state.go`.**
   `TopicStagedWrite`, `TopicLeaseUnexpired` and `TopicStageStates` read a
@@ -2397,7 +2398,7 @@ repeat them.
   (`TopicTxLogPath` finds it). `testkit.StartStatusDeployment` honours
   `MatrixOptions.TopicsConfig` as `StartVisibilityMatrix` does.
 - **Read tests take their order and identities from the read-order
-  fixtures** in `testkit/topics_fixture.go` ([topics.md §17](../architecture/topics.md#17-reads-and-topic-cursors)
+  fixtures** in `testkit/topics_fixture.go` ([topics-reads.md §17](../architecture/topics-reads.md#17-reads-and-topic-cursors)
   gives the design). `TopicReadOrderKeys` (and `TopicReadOrderKeyWritten`
   for a call through core) are keys whose folded order differs from their
   written order, the order list reads them; `TopicOwnerIdentityOf` and
@@ -2409,7 +2410,7 @@ repeat them.
   the encoder's literal-text rule. Their literals are in
   `AllTopicFixtureLiterals`.
 - **Search tests take their words, seeds and sizes from the search fixtures**
-  in `testkit/topics_fixture.go` ([topics.md §21](../architecture/topics.md#21-lexical-matching-and-scoring)
+  in `testkit/topics_fixture.go` ([topics-search.md §21](../architecture/topics-search.md#21-lexical-matching-and-scoring)
   gives the rules they exercise): the tokenless query words (punctuation only,
   emoji, and a digits-only word that the tokenizer keeps, which proves
   tokenlessness comes from FTS5's tokenizer), the search pairs (accent, `Straße`
@@ -2435,14 +2436,14 @@ repeat them.
   owner's data shows.
 - **A test that compares lexical scores waits first.** Staged values and
   purge-pending rows count in the owner's statistics until they are published
-  or purged ([topics.md §21](../architecture/topics.md#21-lexical-matching-and-scoring)),
+  or purged ([topics-search.md §21](../architecture/topics-search.md#21-lexical-matching-and-scoring)),
   so a score comparison, the isolation script's included, first waits for the
   owner's staged writes and clean-up to finish, with
   `WaitTopicCleanupDone` and the stage-state waits above, never a sleep.
 - **Store tests of the lexical read live in
   `internal/store/topic_lexical_test.go`.**
 - **Alias add and remove take their inputs from
-  `testkit/topic_alias_fixture.go`** ([topics.md §22](../architecture/topics.md#22-keys-aliases-and-key-versions)
+  `testkit/topic_alias_fixture.go`** ([topics-keys-merge.md §22](../architecture/topics-keys-merge.md#22-keys-aliases-and-key-versions)
   gives the design). The alias placeholders (`TopicAliasWombat`,
   `TopicAliasPlatypus`, `TopicAliasCapybara`, their `...Upper` spellings that
   fold equal, their `TopicAliasWord...` search words, and `TopicAliasPadded`),
@@ -2506,7 +2507,7 @@ repeat them.
   cancellation and lease loss. Complete earlier moves under the lease before
   checks and verify a waiting second merge completes a published deferred move.
   Record every transaction with `RecordTopicTx`; waits observe state under a
-  deadline. The design is [topics.md §9](../architecture/topics.md#9-staged-writes-and-the-owner-lease),
+  deadline. The design is [topics-staged-writes.md §9](../architecture/topics-staged-writes.md#9-staged-writes-and-the-owner-lease),
   The staged merge.
 - **Outstanding-move tests compare reads before and after completion.**
   `SeedTopicOutstandingMerge` in `testkit/topic_merge_fixture.go` builds a valid
@@ -2576,7 +2577,7 @@ repeat them.
   first safe candidate; assert actual examined counts and eventual exact
   reclamation without assuming every productive batch fills its read or
   vector allowance. The operating and hard limits are in
-  [topics.md](../architecture/topics.md#batches).
+  [topics-remove-cleanup.md](../architecture/topics-remove-cleanup.md#batches).
   Move, abandoned-mark and published-stage-reference batches also charge every
   raw candidate before filtering; verify protected-prefix progress, stale seeds
   and fixed VM work for their bounded production streams.
@@ -2600,12 +2601,10 @@ repeat them.
   (`topics_logging_test.go`) and every loop over `mcp.Tools()`. Search
   has rows in each of them, in the pagination, cross-surface cursor, admin,
   caps, keys-and-values, bulk and isolation tests as well, and its own
-  acceptance file, `topics_search_test.go`; the list is in
-  [topics.md §16](../architecture/topics.md#16-how-it-is-verified).
+  acceptance file, `topics_search_test.go`.
   Alias add and alias remove join these tables and the caps, bulk, admin,
   keys-and-values, pagination and isolation tables; their operation-specific
-  cases live in `topics_aliases_merge_test.go`. The same architecture inventory
-  records their binding tests and the cross-cutting coverage.
+  cases live in `topics_aliases_merge_test.go`.
   Merge joins the same tables; its demo, no-op and concurrent cases live in
   [`topics_aliases_merge_test.go`](../../test/acceptance/topics_aliases_merge_test.go),
   and its threshold, held-stage and outstanding-move cases in

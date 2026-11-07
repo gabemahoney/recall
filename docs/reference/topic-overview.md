@@ -157,7 +157,7 @@ exception is an invalid search mode, quoted as submitted.
 |-------|------|------|----------|
 | 1 | The CLI parse texts and MCP [schema texts](mcp.md#argument-validation) | Arguments or flags are invalid | All |
 | After 1 (CLI only) | The `topics config "<state-dir>/topics.yaml" invalid: …` line ([`topics.yaml`](../operator/topics-config.md)); the [`RECALL_QUERY_LOG`](surfaces.md#cli-recall) message | The configuration is invalid | All |
-| After 1 (CLI only) | `topic <command>: --values-file: cannot read the input` (`--aliases-file` for the alias commands); names the flag only, never the path or content | The file cannot be opened or read (a missing path, a directory, a read error) | The four list writes |
+| After 1 (CLI only) | `topic <command>: --values-file: cannot read the input` (`--aliases-file` for the alias commands); names the flag only, never the path, whether the input was `-`, or any content | The file cannot be opened or read (a missing path, a directory, a read error) | The four list writes |
 | 2 | `database unavailable` | An existing database cannot be opened or read | All |
 | 3 | `accepted caller identity required` | The caller is neither an accepted owner nor admin, for every cause: nothing declared, an unknown poster, a wrong secret, open mode, a config problem | All |
 | 4 | `admin caller required` | A non-admin supplied `owner`; a non-admin called `owners`; a bot presented an [admin's cursor](pagination.md#cursor-binding) | All |

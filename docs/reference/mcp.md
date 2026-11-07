@@ -272,8 +272,9 @@ the MCP boundary, before the handler runs:
   a fraction, an exponent or an out-of-range number is refused at the schema,
   where the CLI refuses it at parse
   ([Defaults and limits](pagination.md#defaults-and-limits)). One violation is
-  reported: a wrong-typed documented property first, in documented order, then
-  an unknown property, in object order, its name quoted as the caller spelled
+  reported: documented properties first, in documented order, each checked for
+  a wrong type and then, for `k` and `max_total`, for a number that is not a
+  signed 64-bit integer; then an unknown property, in object order, its name quoted as the caller spelled
   it and its value never included. Absent, empty and `null` arguments are the
   empty object.
 - **Topic string arguments are decoded raw.** Strings, `values` and `aliases`

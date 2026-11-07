@@ -264,7 +264,7 @@ or disabled (an invalid file that says `enforce: false` included), and:
   before anything is written, but it is not part of the read gate: an
   invalid `topics.yaml` is never a config error here, no command reads
   the file except serve and the Topic commands (which load it on every
-  call, [topics.md §7](topics.md#7-the-cli-binding)), and status never
+  call, [topics-bindings.md §7](topics-bindings.md#7-the-cli-binding)), and status never
   reports it
   ([`topics.yaml`](../operator/topics-config.md)).
 - **CLI `query` and the membership reads** refuse with that text, for
@@ -510,7 +510,7 @@ a non-admin declaration in an enforced connector deployment with
 resolution, and in disabled mode too, where it only reports the
 identity (§9). The Topic caller classification applies the acceptance
 rule below, unchanged, outside this gate and builds no visible set
-([topics.md §1](topics.md#1-caller-identity)).
+([topics-callers.md §1](topics-callers.md#1-caller-identity)).
 
 ### Acceptance
 
@@ -1088,7 +1088,7 @@ read with an empty set returns no row, never every row.
   and a failure omits it, so status
   still answers. Fields and tiers are in
   [Caller-scoped status](../reference/status-callers.md#caller-scoped-status), the
-  read in [topics.md §18](topics.md#18-status-figures).
+  read in [topics-reads.md §18](topics-reads.md#18-status-figures).
 - **The provider's status is never mutated.** Scoping works on a copy,
   and every block it changes is replaced.
 
@@ -1314,9 +1314,9 @@ they take no decision and read through the unrestricted zero value:
   (`TopicGet`, `TopicList`, `TopicOwners` and `TopicSearch`, each with its
   `...StateDir` form), whose own work touches only poster records and Topic
   tables, never messages. Their shared logging step writes `query_log` and
-  `topic_query_log` after the outcome ([topics.md §24](topics.md#24-query-logging)).
+  `topic_query_log` after the outcome ([topics-bindings.md §24](topics-bindings.md#24-query-logging)).
   Topic search has its own lexical indexes and semantic/hybrid path on both surfaces
-  ([topics.md §25](topics.md#25-internal-semantic-and-hybrid-search)); this document's message-leg rules do not apply.
+  ([topics-search.md §25](topics-search.md#25-internal-semantic-and-hybrid-search)); this document's message-leg rules do not apply.
   Topics are scoped by owner, not by message
   visibility, and Topic calls never pass this gate
   ([topics.md](topics.md)).

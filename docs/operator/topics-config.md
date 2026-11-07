@@ -235,7 +235,7 @@ space to the filesystem requires VACUUM.
 SQLite also allows an 8 MiB page cache per pooled database connection,
 allocated as needed; this is per connection, not per Topic owner. Include
 these caches alongside other SQLite and WASM allocations when sizing process
-memory. The [storage design](../architecture/topics.md#10-storage-and-isolation)
+memory. The [storage design](../architecture/topics-storage.md#10-storage-and-isolation)
 explains the vector-work allowance.
 
 ## Topic writes and space

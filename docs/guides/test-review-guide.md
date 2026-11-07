@@ -207,9 +207,8 @@ recall's checklist for reviewing test changes. Writing conventions live in
       `AliasInput`, and decode into `AliasAdd` and `AliasRemove`. Coverage
       for `TopicOpMerge` uses `IntoKey` and `FromKey`, decodes into `Merge`,
       and joins the same shared tables. Its CE-18 bound inputs come from
-      `TopicMergeBoundScenario` and `SeedTopicMergeBoundState`, including each
-      lowered cap. The helper and coverage
-      locations are in [topics.md §16](../architecture/topics.md#16-how-it-is-verified).
+      `TopicMergeBoundScenario` and `SeedTopicMergeBoundState` in
+      `testkit/topic_merge_fixture.go`, including each lowered cap.
       Exact write schemas and ordered duplicate states use shared key sets and
       state-only builders from [testkit](../../testkit/doc.go); no historical
       fields or mutation counts remain. Verify CLI text/JSON, HTTP MCP and stdio
@@ -248,12 +247,12 @@ recall's checklist for reviewing test changes. Writing conventions live in
       violation of the limit checks `topicTxLimitChecks` lists in
       `testkit/topic_txlog.go`). Check that the UPDATE/DELETE pair exception is
       limited to qualified `MergeWork` batches
-      ([topics.md, The purge primitive](../architecture/topics.md#the-purge-primitive)).
+      ([topics-remove-cleanup.md, The purge primitive](../architecture/topics-remove-cleanup.md#the-purge-primitive)).
       Selection/order, conditional outcomes, replacement and durable retry
       tests belong in the store tests; worker-loop tests belong in
       `internal/worker`. Key-version guards use `TestOnlySeedTopicKeyVersion`
       without a real key change. Check the
-      [background read-only checks exception](../architecture/topics.md#owner-scoped-background-read-only-checks)
+      [background read-only checks exception](../architecture/topics-bounds.md#owner-scoped-background-read-only-checks)
       through exact raw-entry counts, owner qualification, snapshot retention
       while a writer commits, held-lease progress and strict read-only records.
       Ordinary/backlog selection and phase-end checking share one exception:

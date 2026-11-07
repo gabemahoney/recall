@@ -42,7 +42,7 @@ multi-column indexes use the position-list iterator and preserve column-weight
 addition order. Native `bm25` retains its own occurrence enumeration and
 remains the score-bit oracle.
 Topic matching, ranking and cursor invariants are in
-[topics.md §21](../../docs/architecture/topics.md#21-lexical-matching-and-scoring).
+[topics-search.md §21](../../docs/architecture/topics-search.md#21-lexical-matching-and-scoring).
 
 Both local patches preserve existing source line numbers because SQLite uses
 `__LINE__` in internal error codes; the scorer helper is appended to the

@@ -24,7 +24,7 @@ admitted request succeeds.
 
 The embedder check is `GET /info`, so a busy inference queue alone does not
 mark it down, and the query's `POST /embed` can still fail (see the
-[health and inference contract](../architecture/topics.md#query-embedding-and-refusals)).
+[health and inference contract](../architecture/topics-search.md#query-embedding-and-refusals)).
 
 ## Status is always responsive
 
