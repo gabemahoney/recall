@@ -61,6 +61,9 @@ git tag -a v0.1.0 -m "recall v0.1.0" <sha>
 git push origin v0.1.0
 ```
 
+- When renumbering or deleting published tags, tell existing hosts to prune
+  deleted tags as in [step 5](#5-install-from-the-tag).
+
 ## 4. Stop and back up
 
 On every host that runs recall, stop the supervisor before installing.
@@ -86,11 +89,13 @@ tag through the upgrade.
 
 ## 5. Install from the tag
 
-On each stopped, backed-up host, fetch the tags, check out the validated tag
-(a detached HEAD) and verify its commit matches the SHA recorded in step 1:
+On each stopped, backed-up host, prune deleted tags and read the latest
+release from origin's tags. Check out the validated tag (a detached HEAD)
+and verify its commit matches the SHA recorded in step 1:
 
 ```
-git fetch --tags
+git fetch --prune --prune-tags origin
+git ls-remote --tags --refs origin
 git checkout v0.1.0
 git rev-parse HEAD
 git rev-parse v0.1.0^{commit}

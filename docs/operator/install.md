@@ -207,6 +207,8 @@ is written. Each of these refuses and changes nothing:
 
 ## Reinstall
 
+For tag pruning and latest-release lookup, see [release step 5](../release.md#5-install-from-the-tag).
+
 Follow the [release procedure](../release.md) to validate and tag the commit,
 stop the supervisor, back up the stopped state directory, install from the
 tag, start and check the installed version. Local `main` need not be updated
