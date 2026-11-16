@@ -245,7 +245,7 @@ func TestVisibilityChunks_PrimitivesHonourRestriction(t *testing.T) {
 			return visChunkObs{ids: mapKeysVis(chunks), chunks: chunks, items: items, annotated: true}
 		}},
 		{"ReadChunkifySnapshot", func(t *testing.T, r ConversationRestriction) visChunkObs {
-			byItem, items, err := fx.S.ReadChunkifySnapshot(fx.Ctx, fx.allIDs(), r)
+			byItem, items, err := fx.S.ReadChunkifySnapshot(fx.Ctx, fx.allIDs(), false, r)
 			if err != nil {
 				t.Fatalf("ReadChunkifySnapshot: %v", err)
 			}
@@ -328,7 +328,7 @@ func TestVisibilityChunks_SnapshotsNeverHydrateInvisibleItems(t *testing.T) {
 			return items, chunks[corrupt] != nil
 		}},
 		{"ReadChunkifySnapshot", func(t *testing.T, r ConversationRestriction) (map[int64]coretype.Item, bool) {
-			byItem, items, err := fx.S.ReadChunkifySnapshot(fx.Ctx, []int64{singleton.ID}, r)
+			byItem, items, err := fx.S.ReadChunkifySnapshot(fx.Ctx, []int64{singleton.ID}, false, r)
 			if err != nil {
 				t.Fatalf("ReadChunkifySnapshot: %v", err)
 			}

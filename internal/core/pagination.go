@@ -67,7 +67,8 @@ const DefaultMaxTotal = 100
 // for setting KHasValue via cobra's Flags().Changed("k") lookup.
 type PageRequest struct {
 	Filter Filter
-	// K is the requested page size. When KHasValue is true, K must be
+	// K is the maximum result count per page; rendered size may stop a
+	// page earlier. When KHasValue is true, K must be
 	// in (0, MaxK] or PageRequest validation returns an error. When
 	// KHasValue is false, K is ignored and DefaultK is applied.
 	K         int
@@ -211,6 +212,8 @@ type NormalizedQuery struct {
 // available under the current cursor chain. NextCursor is a POINTER so
 // the final page can serialize with the cursor field ENTIRELY ABSENT
 // (encoding/json + omitempty on a nil pointer omits the key).
+// A size-limited page advances only past the delivered prefix; it does
+// not exhaust the chain's result-count budget.
 // TotalMatching is the browse-only magnitude hint. On a browse
 // response it is the COUNT of items matching the filter's first-class
 // predicates (and, when pair predicates are present, the pair filter),

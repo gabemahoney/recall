@@ -3,6 +3,10 @@ package core_test
 // Pagination cap-enforcement behavioral tests, end to end
 // through the real QueryPage entry point over a real store:
 //
+//   - Rendered size: pages fit 20,000 Unicode code points, and cursor
+//     continuation preserves the uncapped ranking and result quota.
+//     Query logs count only accepted results; oversized required metadata
+//     is retained under the documented exception.
 //   - Empty result set: one page, zero envelopes, HasMore=false, and the
 //     NextCursor field ABSENT on the wire (design pin: absent, not
 //     present-but-empty). Verified BOTH via the *string == nil pointer
@@ -30,13 +34,293 @@ package core_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"reflect"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/coretype"
 	"github.com/gabemahoney/recall/testkit"
 )
+
+// A size-limited page must advance only past its accepted prefix. Compare
+// its walk with the single-shot ranking, which has no rendered-page cap.
+func TestQueryPage_RenderedSizeCapContinuation(t *testing.T) {
+	const population, k = 15, 12
+	conversations := make([][]string, population)
+	for i := range conversations {
+		// Whole bodies already fit the text limit, isolating page fitting.
+		// Unicode and JSON escapes make byte count and raw body size invalid
+		// substitutes for counting the complete rendered page's code points.
+		conversations[i] = []string{fmt.Sprintf("boundedneedle %02d <>&\" %s", i, strings.Repeat("界 calm ", 260))}
+	}
+	h := testkit.LoadQuerySizeCorpus(t, conversations)
+	filter := emptyFilter(t)
+	for _, mode := range []coretype.RetrievalMode{coretype.RetrievalModeBrowse, coretype.RetrievalModeLexical, coretype.RetrievalModeSemantic, coretype.RetrievalModeHybrid} {
+		t.Run(string(mode), func(t *testing.T) {
+			text := "boundedneedle"
+			if mode == coretype.RetrievalModeBrowse {
+				text = ""
+			}
+			for _, maxTotal := range []int{population, 11} {
+				t.Run(fmt.Sprintf("max_total_%d", maxTotal), func(t *testing.T) {
+					// Freeze the same retrieval depth as the page chain: hybrid
+					// fusion depends on max_total, even without a size stop.
+					ranked, err := core.Query(t.Context(), h.Store, core.QueryRequest{
+						Filter: filter, K: maxTotal + 1, Text: text, Mode: mode,
+					}, testkit.OpenVisibility, core.WithEmbedder(h.Embedder))
+					if err != nil {
+						t.Fatal(err)
+					}
+					if len(ranked) < maxTotal {
+						t.Fatalf("uncapped ranking has %d results, want %d", len(ranked), maxTotal)
+					}
+					want := make([]int64, len(ranked))
+					for i, result := range ranked {
+						want[i] = result.Constituents[0].ItemID
+					}
+					req := core.PageRequest{Filter: filter, K: k, KHasValue: true, MaxTotal: maxTotal,
+						Text: text, Mode: mode}
+					var got []int64
+					var accepted []coretype.Envelope
+					for pageNum := 1; ; pageNum++ {
+						page, err := core.QueryPage(t.Context(), h.Store, req, testkit.OpenVisibility, core.WithEmbedder(h.Embedder), core.WithQueryLogging(true))
+						if err != nil {
+							t.Fatal(err)
+						}
+						raw, err := core.EncodeQueryPage(page)
+						if err != nil {
+							t.Fatal(err)
+						}
+						if n := utf8.RuneCount(raw); n > 20_000 {
+							t.Errorf("page %d rendered size = %d code points, want <= 20000 (including cursor and newline)", pageNum, n)
+						}
+						if len(page.Results) == 0 {
+							t.Fatal("nonterminal population produced an empty page")
+						}
+						if pageNum == 1 {
+							if len(page.Results) >= minInt(k, maxTotal) {
+								t.Errorf("first page returned %d results; rendered size must stop before the %d-result count limit", len(page.Results), minInt(k, maxTotal))
+							}
+							if !page.HasMore || page.MoreBeyondBudget {
+								t.Errorf("size stop: has_more=%v more_beyond_budget=%v, want true/false", page.HasMore, page.MoreBeyondBudget)
+							}
+						}
+						for _, result := range page.Results {
+							got = append(got, result.Constituents[0].ItemID)
+						}
+						accepted = append(accepted, page.Results...)
+						logs := readQueryLog(t, h.Store)
+						var matching []testkit.QueryLogEntry
+						for _, row := range logs {
+							if page.RequestID != nil && row.RequestID == *page.RequestID {
+								matching = append(matching, row)
+							}
+						}
+						if len(matching) != 1 {
+							t.Fatalf("query chain has %d log rows, want 1", len(matching))
+						}
+						row := matching[0]
+						if !row.ResultCount.Valid || row.ResultCount.Int64 != int64(len(accepted)) || !row.HasMore.Valid || row.HasMore.Bool != page.HasMore {
+							t.Errorf("query log count/more = %v/%v, want %d/%v", row.ResultCount, row.HasMore, len(accepted), page.HasMore)
+						}
+						rows := readQueryResults(t, h.Store, row.ID)
+						if len(rows) != len(accepted) {
+							t.Fatalf("logged %d results, want accepted prefix of %d", len(rows), len(accepted))
+						}
+						for i, r := range rows {
+							if r.Rank != int64(i+1) || r.ItemID != testkit.SmallestConstituentID(accepted[i]) || r.Score != accepted[i].Score {
+								t.Errorf("query_results[%d] differs from delivered result", i)
+							}
+						}
+						if !page.HasMore {
+							assertCursorFieldAbsent(t, page)
+							if page.MoreBeyondBudget != (maxTotal < population) {
+								t.Errorf("terminal more_beyond_budget=%v, want %v", page.MoreBeyondBudget, maxTotal < population)
+							}
+							break
+						}
+						if page.NextCursor == nil {
+							t.Fatal("has_more without cursor")
+						}
+						cursor, err := core.DecodeCursor(*page.NextCursor)
+						if err != nil {
+							t.Fatal(err)
+						}
+						if cursor.Delivered != len(got) {
+							t.Errorf("cursor delivered=%d, want accepted result count %d", cursor.Delivered, len(got))
+						}
+						if page.MoreBeyondBudget || len(got) >= maxTotal || pageNum >= population {
+							t.Fatal("continuation exceeded its result budget or failed to advance")
+						}
+						req = core.PageRequest{Cursor: *page.NextCursor}
+					}
+					if !reflect.DeepEqual(got, want[:maxTotal]) {
+						t.Errorf("paged IDs = %v, want uncapped ranking prefix %v (no skips or duplicates)", got, want[:maxTotal])
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestQueryPage_OversizedRequiredMetadata(t *testing.T) {
+	h, poster, wantPosters := testkit.LoadPosterFilterQuerySize(t, 21_000, "")
+	filter, err := core.NewFilter(core.FilterSpec{Poster: &poster})
+	if err != nil {
+		t.Fatal(err)
+	}
+	original, err := core.Query(t.Context(), h.Store, core.QueryRequest{Filter: filter, Mode: coretype.RetrievalModeBrowse, K: 1}, testkit.OpenVisibility)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(original) != 1 {
+		t.Fatalf("fixture returned %d results, want one", len(original))
+	}
+	wantResult := original[0]
+	wantResult.TextFullLength, wantResult.TextTruncated, wantResult.Text = utf8.RuneCountInString(wantResult.Text), true, ""
+	// The ID filter selects existing messages; TokenAbsent selects none.
+	for _, tc := range []struct {
+		name, text     string
+		quotaExhausted bool
+		wantResults    int
+	}{
+		{name: "zero results", text: testkit.TokenAbsent},
+		{name: "one result", wantResults: 1},
+		{name: "quota exhausted", quotaExhausted: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := core.PageRequest{Filter: filter, Text: tc.text, K: 1, KHasValue: true, MaxTotal: 20}
+			if tc.text != "" {
+				req.Mode = coretype.RetrievalModeLexical
+			}
+			if tc.quotaExhausted {
+				cursor, err := core.EncodeCursor(&core.CursorPayload{Query: core.NormalizedQuery{Mode: coretype.RetrievalModeBrowse, K: 1, MaxTotal: 1, Filter: filter.Spec(), MatchedPosters: wantPosters}, Delivered: 1})
+				if err != nil {
+					t.Fatal(err)
+				}
+				req = core.PageRequest{Cursor: cursor}
+			}
+			page, err := core.QueryPage(t.Context(), h.Store, req, testkit.OpenVisibility)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(page.Results) != tc.wantResults {
+				t.Fatalf("results = %d, want %d", len(page.Results), tc.wantResults)
+			}
+			if !reflect.DeepEqual(page.MatchedPosters, wantPosters) {
+				t.Error("matched_posters lost or clipped required metadata")
+			}
+			for _, e := range page.Results {
+				if !reflect.DeepEqual(e, wantResult) {
+					t.Error("oversized metadata result must retain every field and reference, emptying only text with original-length metadata")
+				}
+			}
+			if tc.wantResults == 0 {
+				if page.HasMore {
+					t.Error("empty page has_more = true")
+				}
+				assertCursorFieldAbsent(t, page)
+			} else {
+				if !page.HasMore || page.NextCursor == nil {
+					t.Fatal("metadata exception lost continuation")
+				}
+				cursor, err := core.DecodeCursor(*page.NextCursor)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if cursor.Delivered != 1 || !reflect.DeepEqual(cursor.Query.MatchedPosters, wantPosters) {
+					t.Error("cursor lost complete metadata or accepted-result count")
+				}
+			}
+			raw, err := core.EncodeQueryPage(page)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if utf8.RuneCount(raw) <= 20_000 {
+				t.Error("fixture did not exercise required-metadata exception")
+			}
+			var decoded core.Page
+			if err := json.Unmarshal(raw, &decoded); err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(decoded.MatchedPosters, wantPosters) {
+				t.Error("rendered matched_posters differ from complete list")
+			}
+		})
+	}
+}
+
+func TestQueryPage_FirstResultFitting(t *testing.T) {
+	body := strings.Repeat("界", 3_100)
+	// The name appears in page/result metadata and the continuation cursor,
+	// leaving room for some text, but less than the initial 2,000-rune excerpt.
+	h, poster, wantPosters := testkit.LoadPosterFilterQuerySize(t, 2_800, body)
+	filter, err := core.NewFilter(core.FilterSpec{Poster: &poster})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ranked, err := core.Query(t.Context(), h.Store, core.QueryRequest{Filter: filter, Mode: coretype.RetrievalModeBrowse, K: 2}, testkit.OpenVisibility)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ranked) != 2 || utf8.RuneCountInString(ranked[0].Text) != 2_000 {
+		t.Fatal("fixture must produce two results with an already excerpted first body")
+	}
+	page, err := core.QueryPage(t.Context(), h.Store, core.PageRequest{Filter: filter, Mode: coretype.RetrievalModeBrowse, K: 2, KHasValue: true, MaxTotal: 20}, testkit.OpenVisibility)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Results) != 1 || !page.HasMore || page.NextCursor == nil {
+		t.Fatal("fitted first page must deliver exactly one result and a continuation")
+	}
+	e := page.Results[0]
+	if n := utf8.RuneCountInString(e.Text); n == 0 || n >= 2_000 {
+		t.Errorf("fitted text = %d runes, want nonempty and shorter than initial excerpt", n)
+	}
+	if !e.TextTruncated || e.TextFullLength != utf8.RuneCountInString(body) {
+		t.Errorf("truncation = %v/%d, want true/%d", e.TextTruncated, e.TextFullLength, utf8.RuneCountInString(body))
+	}
+	e.Text = ranked[0].Text
+	if !reflect.DeepEqual(e, ranked[0]) || !reflect.DeepEqual(page.MatchedPosters, wantPosters) {
+		t.Error("fitting changed result references or metadata")
+	}
+	raw, err := core.EncodeQueryPage(page)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if utf8.RuneCount(raw) > 20_000 || raw[len(raw)-1] != '\n' {
+		t.Errorf("encoded fitted page = %d code points, want <= 20000 including cursor and newline", utf8.RuneCount(raw))
+	}
+	// Check the fixture reaches the ordinary fitter, not the metadata
+	// exception: the same page fits only after shortening its first excerpt.
+	unfitted := *page
+	unfitted.Results = []coretype.Envelope{ranked[0]}
+	raw, err = core.EncodeQueryPage(&unfitted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if utf8.RuneCount(raw) <= 20_000 {
+		t.Fatal("unfitted excerpt already fits; fixture missed first-result fitting")
+	}
+	unfitted.Results[0].Text = ""
+	raw, err = core.EncodeQueryPage(&unfitted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if utf8.RuneCount(raw) >= 20_000 {
+		t.Fatal("required metadata must fit without invoking the cap exception")
+	}
+	next, err := core.QueryPage(t.Context(), h.Store, core.PageRequest{Cursor: *page.NextCursor}, testkit.OpenVisibility)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(next.Results) == 0 || !reflect.DeepEqual(next.Results[0], ranked[1]) {
+		t.Fatal("continuation skipped or altered the next result")
+	}
+}
 
 // emptyFilter is the "match everything" filter used across the cap
 // tests. Kept as a helper so a NewFilter error path stops the test
@@ -270,15 +554,23 @@ func minInt(a, b int) int {
 //   - quota exhausts first (clean) → HasMore=false, cursor absent.
 //   - both remain                  → HasMore=true, cursor present.
 //
-// Uses corpus size (h.Items) to compute case-specific k / max_total so
-// the table stays correct if the fixture grows.
+// Uses the small standup population so the rendered-size cap does not
+// obscure these count/quota cases. Size stops are covered above.
 func TestQueryPage_HasMoreLogic(t *testing.T) {
 	h := testkit.Load(t)
-	n := len(h.Items)
+	filter, err := core.NewFilter(core.FilterSpec{Source: testkit.SourceSlackfake, Scope: testkit.ChannelRecallStandup})
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	for _, it := range h.Items {
+		if it.Source == testkit.SourceSlackfake && it.Scope == testkit.ChannelRecallStandup {
+			n++
+		}
+	}
 	if n < 6 {
 		t.Skipf("corpus too small (%d items) to exercise has_more cases", n)
 	}
-	filter := emptyFilter(t)
 	cases := []struct {
 		name        string
 		k           int

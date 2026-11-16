@@ -4,6 +4,7 @@ package main
 // Drives Execute in-process, asserts each dimension
 // of the flag surface maps into the grammar / is rejected with an
 // operator-actionable error naming the flag.
+// Query size guidance must also appear verbatim in the MCP descriptor.
 //
 // Synthetic (non-corpus) keys and values only for pure parse checks.
 // The accumulate-AND observability check uses testkit-derived metadata
@@ -21,8 +22,29 @@ import (
 
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/coretype"
+	"github.com/gabemahoney/recall/internal/mcp"
 	"github.com/gabemahoney/recall/testkit"
 )
+
+func TestQueryFlags_SizeGuidanceMatchesMCP(t *testing.T) {
+	isolate(t)
+	code, stdout, stderr := runFlagsB(t, "query", "--help")
+	if code != 0 {
+		t.Fatalf("query help: exit %d, stderr %q", code, stderr)
+	}
+	if !strings.Contains(stdout, core.QuerySizeDescription) {
+		t.Error("CLI help omits the shared query size paragraph")
+	}
+	for _, tool := range mcp.Tools() {
+		if tool.Name == "recall_query" {
+			if !strings.Contains(tool.Description, core.QuerySizeDescription) {
+				t.Error("MCP description omits the shared query size paragraph")
+			}
+			return
+		}
+	}
+	t.Fatal("recall_query descriptor missing")
+}
 
 // runFlagsB is a thin wrapper around the package-local run helper so a
 // suffix keeps these CLI helpers distinct from other query test helpers.

@@ -4,6 +4,7 @@ package core_test
 // the public query pipeline. Bare stores give the item and chunk legs
 // independent scores, including negative cosine similarity, and keep a
 // nonmatching constituent as context. No backend or corpus dependency.
+// Also checks excerpt selection and metadata on final query envelopes.
 
 import (
 	"context"
@@ -13,6 +14,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/coretype"
@@ -21,6 +23,174 @@ import (
 )
 
 const tokenCS = "mergescoretoken"
+
+func TestQuery_ChunkExcerptPolicy(t *testing.T) {
+	contextPrefix := "before界\n" + tokenCS + " first\nafter\n…\nbefore second\n" + tokenCS + " second\n"
+	emptyTail := append([]string{tokenCS + " " + strings.Repeat("界", 1_999-len(tokenCS))}, make([]string, 2_100)...)
+	for _, tc := range []struct {
+		name, text, author, chunkText, want string
+		mode                                coretype.RetrievalMode
+		bodies                              []string
+		pairs                               []core.KV
+		annotatedIndex                      int
+	}{
+		{
+			name: "neighbours and disjoint runs include separators in budget", mode: coretype.RetrievalModeLexical, text: tokenCS,
+			bodies: []string{strings.Repeat("z", 2_100), "before界", tokenCS + " first", "after", strings.Repeat("z", 2_100), "before second", tokenCS + " second", strings.Repeat("界", 2_100)},
+			want:   contextPrefix + strings.Repeat("界", 1_999-utf8.RuneCountInString(contextPrefix)) + "…",
+		},
+		{
+			name: "line boundary retains first anchor occurrence", mode: coretype.RetrievalModeLexical, text: tokenCS,
+			bodies: []string{"context", tokenCS + " first\nsecond line\n" + strings.Repeat("z", 2_100)},
+			want:   "context\n" + tokenCS + " first\nsecond line…",
+		},
+		{
+			name: "word boundary retains late anchor", mode: coretype.RetrievalModeHybrid, text: tokenCS,
+			bodies: []string{"context", strings.Repeat("界", 2_100) + tokenCS + " trailing " + strings.Repeat("z", 2_100)},
+			want:   "context\n…" + tokenCS + " trailing…",
+		},
+		{
+			name: "filter excludes stronger anchor", mode: coretype.RetrievalModeHybrid, text: tokenCS + " specific", author: "selected",
+			bodies: []string{tokenCS + " selected", "neighbour", strings.Repeat("z", 2_100), tokenCS + " specific excluded"},
+			want:   tokenCS + " selected\nneighbour",
+		},
+		{
+			name: "annotation anchor through item fold", mode: coretype.RetrievalModeLexical, text: tokenCS + " specific",
+			bodies: []string{"head " + strings.Repeat("界", 2_100), strings.Repeat(tokenCS+" specific ", 8) + "excluded", strings.Repeat("filler ", 400), "before annotated", tokenCS + " specific selected", "after annotated"},
+			// The independently derived chunk text has no query terms:
+			// only the annotated item can retrieve this chunk by folding.
+			chunkText: strings.Repeat("unrelated aggregate ", 300),
+			pairs:     []core.KV{{Key: "excerpt", Value: "selected", ValueSet: true}}, annotatedIndex: 4,
+			want: "before annotated\n" + tokenCS + " specific selected\nafter annotated",
+		},
+		{
+			name: "semantic keeps head despite later lexical match", mode: coretype.RetrievalModeSemantic, text: tokenCS,
+			bodies: []string{strings.Repeat("界", 2_100), tokenCS}, want: strings.Repeat("界", 1_999) + "…",
+		},
+		{
+			name: "lexical chunk-only match keeps head", mode: coretype.RetrievalModeLexical, text: tokenCS,
+			bodies:    []string{strings.Repeat("界", 2_100), "no match"},
+			chunkText: strings.Repeat("界", 2_100) + "\nno match " + tokenCS, want: strings.Repeat("界", 1_999) + "…",
+		},
+		{name: "empty neighbour lexical", mode: coretype.RetrievalModeLexical, text: tokenCS, bodies: emptyTail[:2], want: emptyTail[0]},
+		{name: "long empty tail semantic", mode: coretype.RetrievalModeSemantic, text: tokenCS, bodies: emptyTail, want: emptyTail[0]},
+		{name: "long empty tail hybrid", mode: coretype.RetrievalModeHybrid, text: tokenCS, bodies: emptyTail, want: emptyTail[0]},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			specs := make([]itemCS, len(tc.bodies))
+			for i, body := range tc.bodies {
+				specs[i] = itemCS{text: body}
+			}
+			original := tc.chunkText
+			if original == "" {
+				original = strings.Join(tc.bodies, "\n")
+			}
+			s, items := seedCS(t, specs, len(specs), original, .9)
+			filter := filterCS(t, tc.author)
+			if len(tc.pairs) > 0 {
+				for _, pair := range tc.pairs {
+					if _, err := s.AttachAnnotations(t.Context(), items[tc.annotatedIndex].ID, nil, []store.AnnotationEntry{{Key: pair.Key, Value: pair.Value}}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				var err error
+				filter, err = core.NewFilter(core.FilterSpec{Pairs: tc.pairs})
+				if err != nil {
+					t.Fatal(err)
+				}
+				direct, err := s.LexicalSearchChunks(t.Context(), tc.text, store.ListFilter{Conversations: store.Unrestricted()}, nil, 0, true)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(direct) != 0 {
+					t.Fatal("direct chunk hit would mask the folded-item path")
+				}
+			}
+			got, err := core.Query(t.Context(), s, core.QueryRequest{Filter: filter, Text: tc.text, Mode: tc.mode, K: 1}, testkit.OpenVisibility, core.WithEmbedder(&countingEmbedderCA{}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(got) != 1 || !testkit.IsChunkEnvelope(got[0]) {
+				t.Fatalf("got %d envelopes, want one chunk", len(got))
+			}
+			e := got[0]
+			if e.Text != tc.want {
+				t.Errorf("excerpt differs: got %d runes, want %d; got %.120q, want %.120q", utf8.RuneCountInString(e.Text), utf8.RuneCountInString(tc.want), e.Text, tc.want)
+			}
+			if !utf8.ValidString(e.Text) || utf8.RuneCountInString(e.Text) > 2_000 {
+				t.Error("excerpt exceeds 2,000 code points or breaks UTF-8")
+			}
+			if !e.TextTruncated || e.TextFullLength != utf8.RuneCountInString(original) {
+				t.Errorf("truncation metadata = %v/%d, want true/%d", e.TextTruncated, e.TextFullLength, utf8.RuneCountInString(original))
+			}
+			wantRefs := make([]coretype.Constituent, len(items))
+			for i, item := range items {
+				wantRefs[i] = coretype.Constituent{ItemID: item.ID, SourceRef: item.SourceRef}
+			}
+			if !slices.Equal(e.Constituents, wantRefs) {
+				t.Error("constituents must retain every reference in original order")
+			}
+			if len(tc.pairs) > 0 && !slices.Equal(e.MatchedConstituents, wantRefs[tc.annotatedIndex:tc.annotatedIndex+1]) {
+				t.Error("only the annotated anchor may be marked matched")
+			}
+			if tc.author != "" && (len(e.MatchedConstituents) != 1 || e.MatchedConstituents[0].ItemID != items[0].ID) {
+				t.Errorf("matched constituents = %+v, want selected item only", e.MatchedConstituents)
+			}
+		})
+	}
+}
+
+func TestQuery_SingletonExcerpts(t *testing.T) {
+	for _, tc := range []struct{ name, body, want string }{
+		{"short", "boundedneedle 界\nunchanged", "boundedneedle 界\nunchanged"},
+		{"line", "boundedneedle line\nlast line\n" + strings.Repeat("界", 2_100), "boundedneedle line\nlast line…"},
+		{"word", "boundedneedle last word " + strings.Repeat("界", 2_100), "boundedneedle last word…"},
+		{"runes", strings.Repeat("界", 2_100), strings.Repeat("界", 1_999) + "…"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := testkit.LoadQuerySizeCorpus(t, [][]string{{tc.body}})
+			for _, mode := range []coretype.RetrievalMode{coretype.RetrievalModeBrowse, coretype.RetrievalModeLexical, coretype.RetrievalModeSemantic, coretype.RetrievalModeHybrid} {
+				t.Run(string(mode), func(t *testing.T) {
+					text := "boundedneedle"
+					if tc.name == "runes" {
+						text = tc.body
+					}
+					if mode == coretype.RetrievalModeBrowse {
+						text = ""
+					}
+					page, err := core.QueryPage(t.Context(), h.Store, core.PageRequest{Filter: emptyFilter(t), Mode: mode, Text: text}, testkit.OpenVisibility, core.WithEmbedder(h.Embedder))
+					if err != nil {
+						t.Fatal(err)
+					}
+					if len(page.Results) != 1 || testkit.IsChunkEnvelope(page.Results[0]) {
+						t.Fatalf("got %d envelopes, want one singleton", len(page.Results))
+					}
+					e := page.Results[0]
+					if e.Text != tc.want {
+						t.Errorf("singleton excerpt differs: got %d runes, want %d", utf8.RuneCountInString(e.Text), utf8.RuneCountInString(tc.want))
+					}
+					if e.TextTruncated != (tc.body != tc.want) {
+						t.Errorf("text_truncated = %v", e.TextTruncated)
+					}
+					wantLength := 0
+					if tc.body != tc.want {
+						wantLength = utf8.RuneCountInString(tc.body)
+					}
+					if e.TextFullLength != wantLength {
+						t.Errorf("text_full_length = %d, want %d", e.TextFullLength, wantLength)
+					}
+					raw, err := core.EncodeQueryPage(page)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if tc.body == tc.want && (strings.Contains(string(raw), `"text_truncated"`) || strings.Contains(string(raw), `"text_full_length"`)) {
+						t.Error("short singleton must omit truncation fields on wire")
+					}
+				})
+			}
+		})
+	}
+}
 
 type itemCS struct {
 	text string

@@ -62,7 +62,7 @@ func singleton(it coretype.Item, score float64, mode coretype.RetrievalMode) cor
 		ItemID:    it.ID,
 		SourceRef: it.SourceRef,
 	}
-	return coretype.Envelope{
+	env := coretype.Envelope{
 		Source:              it.Source,
 		Scope:               it.Scope,
 		Author:              it.Author,
@@ -73,4 +73,6 @@ func singleton(it coretype.Item, score float64, mode coretype.RetrievalMode) cor
 		Mode:                mode,
 		MatchedConstituents: []coretype.Constituent{c},
 	}
+	setExcerpt(&env, boundedBody(it.Text, queryTextLimit, nil))
+	return env
 }

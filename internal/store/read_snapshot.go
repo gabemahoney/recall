@@ -66,6 +66,8 @@ type queryer interface {
 // hitIDs is the ordered list of ranked-hit item IDs. Duplicates are
 // tolerated; an empty slice returns two empty maps and does not touch
 // the store.
+// withAnnotations loads annotations in the same snapshot when excerpt
+// anchors must pass metadata-or-annotation filters.
 //
 // The caller (core.readChunkifySnapshot, whose snapshot
 // chunkifySnapshot.fold assembles into envelopes) is responsible for the
@@ -80,7 +82,7 @@ type queryer interface {
 // visible if and only if its conversation is; WriteChunk keeps every
 // constituent in its chunk's conversation, so a visible chunk's
 // constituents are all visible. Unrestricted issues the same SQL as before.
-func (s *Store) ReadChunkifySnapshot(ctx context.Context, hitIDs []int64, r ConversationRestriction) (
+func (s *Store) ReadChunkifySnapshot(ctx context.Context, hitIDs []int64, withAnnotations bool, r ConversationRestriction) (
 	map[int64]*coretype.Chunk,
 	map[int64]coretype.Item,
 	error,
@@ -127,6 +129,11 @@ func (s *Store) ReadChunkifySnapshot(ctx context.Context, hitIDs []int64, r Conv
 	items, err := itemsByIDsOn(ctx, tx, hydrateIDs, r)
 	if err != nil {
 		return nil, nil, fmt.Errorf("store.ReadChunkifySnapshot: %w", err)
+	}
+	if withAnnotations {
+		if err := attachItemMapAnnotationsOn(ctx, tx, items); err != nil {
+			return nil, nil, fmt.Errorf("store.ReadChunkifySnapshot: attach annotations: %w", err)
+		}
 	}
 	return chunkForItem, items, nil
 }
@@ -210,18 +217,25 @@ func (s *Store) ReadDirectChunkSnapshot(ctx context.Context, chunkIDs []int64, w
 		return nil, nil, fmt.Errorf("store.ReadDirectChunkSnapshot: %w", err)
 	}
 	if withAnnotations && len(items) > 0 {
-		// attachAnnotationsOn fills a slice by index; round-trip through
-		// one so the map values carry their annotations.
-		list := make([]coretype.Item, 0, len(items))
-		for _, it := range items {
-			list = append(list, it)
-		}
-		if err := attachAnnotationsOn(ctx, tx, list); err != nil {
+		if err := attachItemMapAnnotationsOn(ctx, tx, items); err != nil {
 			return nil, nil, fmt.Errorf("store.ReadDirectChunkSnapshot: attach annotations: %w", err)
-		}
-		for _, it := range list {
-			items[it.ID] = it
 		}
 	}
 	return chunks, items, nil
+}
+
+func attachItemMapAnnotationsOn(ctx context.Context, q queryer, items map[int64]coretype.Item) error {
+	// attachAnnotationsOn fills a slice by index; round-trip through one
+	// so both chunk construction paths see the same annotation snapshot.
+	list := make([]coretype.Item, 0, len(items))
+	for _, it := range items {
+		list = append(list, it)
+	}
+	if err := attachAnnotationsOn(ctx, q, list); err != nil {
+		return err
+	}
+	for _, it := range list {
+		items[it.ID] = it
+	}
+	return nil
 }

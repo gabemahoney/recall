@@ -1000,12 +1000,13 @@ func NewInProcess(ctx context.Context, deps Deps) (*InProcessSession, func(), er
 // call the tool at all; the field-level docs live in the JSON schema.
 const queryToolDescription = "Browse or search items in the recall index (browse / lexical / semantic / hybrid). " +
 	"With no text and no mode, returns the filtered items newest-first (browse). " +
-	"No text = browse = newest-first truncation at k: browse returns only the newest k matches and does NOT rank, " +
-	"so on-topic evidence older than the newest k is silently omitted. The browse result carries total_matching " +
+	"Browse does NOT rank. Each page returns at most k matches, fewer at the 20,000-character size limit; " +
+	"use cursor to continue to older matches. The browse result carries total_matching " +
 	"(the full count of matching items) so you can see the magnitude; when it exceeds the returned count and the question is topical, " +
 	"ADD QUERY TEXT to rank over the filtered population's FULL history. Match mode to question: exact-token lookups -> lexical " +
 	"with the token alone (extra words dilute the match); enumerations (\"every mention of X\") -> lexical, no unrequested filters; " +
-	"topical/persona questions about an author -> hybrid; \"most recent N\" -> bare browse (ranked order is relevance, not recency). " +
+	"topical/persona questions about an author -> hybrid; \"most recent N\" -> bare browse, following any returned cursor if a page returns fewer than N " +
+	"(ranked order is relevance, not recency). " +
 	"With text, dispatches to the named retrieval mode (default: semantic); ranked modes filter-first and rank the ENTIRE filtered population, with no recency window. " +
 	"author matches an exact author ID; when you already hold the exact author ID, use author. " +
 	"poster takes a poster ID or any name the poster has had (matched exactly) and reports the posters it matched in matched_posters; " +
@@ -1013,7 +1014,8 @@ const queryToolDescription = "Browse or search items in the recall index (browse
 	"Results are the shared paginated envelope: {results, has_more, more_beyond_budget, cursor}; browse responses add total_matching. " +
 	"more_beyond_budget is false on every page until a budget-exhausted terminal page flips it true: it means you delivered max_total but more matching items exist — raise max_total to get them. " +
 	"A returned cursor resumes the same query on a subsequent call; the cursor is exclusive with all fresh-query parameters. " +
-	"On a fresh query (no cursor) the intent parameter is REQUIRED: pass the underlying natural-language question verbatim; it is forbidden alongside a cursor."
+	"On a fresh query (no cursor) the intent parameter is REQUIRED: pass the underlying natural-language question verbatim; it is forbidden alongside a cursor.\n\n" +
+	core.QuerySizeDescription
 
 const annotateToolDescription = "Attach tags and key/value entries to an item identified either by item_id (internal ID) or by source + external_id. " +
 	"Admin only in a connector deployment: every other caller gets \"admin caller required\". " +
@@ -1072,8 +1074,8 @@ const queryInputSchema = `{
       }
     },
     "half_life_days": {"type": "number", "description": "recency-bias half-life in days; positive finite. Absent or 0 disables decay."},
-    "k":              {"type": "integer", "description": "page size; absent → core default (25), max 1000"},
-    "max_total":      {"type": "integer", "description": "cumulative delivery cap across the cursor chain; absent → core default"},
+    "k":              {"type": "integer", "description": "at most k results per page; absent → core default (25), max 1000"},
+    "max_total":      {"type": "integer", "description": "cumulative result-count cap across the cursor chain; absent → core default"},
     "cursor":         {"type": "string", "description": "opaque resume token from a prior page; exclusive with every fresh-query parameter"}
   }
 }`

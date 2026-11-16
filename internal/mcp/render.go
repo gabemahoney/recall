@@ -36,11 +36,11 @@ import (
 // renderPage builds a CallToolResult whose StructuredContent is the
 // shared *core.Page and whose Content is a single TextContent
 // carrying the same JSON bytes. The two representations are keyed
-// on the SAME MarshalIndent call so a client reading the text
+// on the shared core.EncodeQueryPage encoding so a client reading the text
 // content sees byte-identical output to a client reading the
 // structured content.
 func renderPage(page *core.Page) (*sdk.CallToolResult, error) {
-	buf, err := json.MarshalIndent(page, "", "  ")
+	buf, err := core.EncodeQueryPage(page)
 	if err != nil {
 		// A marshal failure on a core.Page is a programmer error
 		// (the shape is serialisable) — surface it

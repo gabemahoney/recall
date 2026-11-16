@@ -6,8 +6,9 @@ description: Answer a question about past conversations (Slack messages, threads
 # recall-search
 
 `recall` indexes past conversations. Your goal: answer the user's question with
-**one** well-chosen read-only `recall query`, plus at most one justified
-follow-up. Every extra call costs time and context; pick the shape up front.
+**one** well-chosen read-only `recall query`, cursor pages as needed, and at
+most one justified fresh-query follow-up. Every extra call costs time and
+context; pick the shape up front.
 
 ## Invocation rules
 
@@ -39,8 +40,8 @@ follow-up. Every extra call costs time and context; pick the shape up front.
 
 Key mechanics:
 
-- **No text = browse = newest-first truncation at `--k`.** Nothing older than the
-  newest k is shown, however on-topic. The table ends with
+- **No text = browse = newest-first, at most `--k` per page.** Older matches
+  need paging, however on-topic. The table ends with
   `--- showing newest N of TOTAL matching` (`total_matching` in JSON). If TOTAL
   ≫ N and the question is topical, you used the wrong shape: add query text.
 - **Ranked modes are filter-first.** Every filter narrows the population
@@ -67,14 +68,19 @@ Key mechanics:
 
 ## Step 3: size k
 
-- Default `--k 25`; max 1000. `--max-total` (default 100) caps the whole cursor chain.
+- Default `--k 25`; max 1000. Each page has at most k results.
+  `--max-total` (default 100) caps the result count across the whole cursor chain.
 - Exact token: `--k 5`–`10`. Most recent N: `--k N`. Persona/topical: `--k 30`.
   Enumeration: `--k 50`+ and raise `--max-total` if you need more than 100.
 - A chunk envelope (several adjacent messages) counts as one result.
 
 ## Step 4: read the output
 
+Results are bounded excerpts: text contains at most 2,000 Unicode characters; shortened text carries text_truncated: true and text_full_length (the original character count). Pages contain at most k results and 20,000 rendered Unicode characters, including the cursor; a page whose required metadata alone exceeds the cap is returned whole, with result text emptied as needed. Follow the returned cursor while has_more is true; max_total counts results across the chain. If a client saves an oversized result to a file, it is still a result to read, not a failed search.
+
 - Table rows: `TIMESTAMP SCOPE AUTHOR TEXT ITEM`. Chunks show a time range.
+- Use `--json` to read the excerpt beyond the table's short preview. IDs,
+  references and time spans still describe the whole result.
 - **`--- posters by item:`** maps each row's ITEM to its authors:
   `<poster ID> (at ingest "<name then>"; current "<name now>")`. Chunk rows have
   no single AUTHOR, so this block is how you attribute them. Quote
@@ -92,11 +98,14 @@ Key mechanics:
 
 Continue with `--cursor <token>` **alone** (plus `--principal`, `--json`).
 Adding any fresh flag (`--k`, `--mode`, `--intent`, text, filters) is rejected:
-`--cursor is exclusive with fresh-query parameters; remove: --k`. Page only for
-enumeration questions or when the answer clearly continues; for "top" answers
-the first page is the answer. If `has_more` is false there is no cursor.
+`--cursor is exclusive with fresh-query parameters; remove: --k`. Page for
+enumeration, to reach the requested N newest results, or when the answer
+continues; for "top" answers the first page may suffice. A size-limited page
+can contain fewer than k results; follow any returned cursor as needed.
+Paging returns more results, not more text from an earlier excerpt.
+If `has_more` is false there is no cursor.
 
-## When one follow-up is justified
+## When one fresh-query follow-up is justified
 
 1. Browse returned `showing newest N of TOTAL` with TOTAL ≫ N on a topical
    question → re-run with text and `--mode hybrid`.
@@ -106,44 +115,47 @@ the first page is the answer. If `has_more` is false there is no cursor.
    discover topics, then one hybrid query seeded with those topics.
 5. `embedding backend unavailable` → semantic/hybrid are down; re-run as
    `--mode lexical` (hybrid never auto-downgrades).
+6. A result has `text_truncated: true` and omits evidence needed to answer →
+   narrow one fresh query using its references, scope and time span plus
+   suitable query terms.
 
 Otherwise answer from what you have and say what the query covered (mode,
 filters, window, result count).
 
-## Worked examples (validated read-only; times are wall clock)
+## Worked examples
 
 ```bash
-# 1. Exact token — "Who hit ECONNREFUSED, and when?"  (3 hits, 0.76 s)
+# 1. Exact token — "Who hit ECONNREFUSED, and when?"
 ~/.local/bin/recall query "ECONNREFUSED" --mode lexical --k 10 \
   --intent "Who hit ECONNREFUSED, and when?" --principal work:U0EXAMPLE01
 
-# 2. Enumeration + paging — "Every mention of the embedder"  (20 + 9, 0.68 s + 0.73 s)
+# 2. Enumeration + paging — "Every mention of the embedder"
 ~/.local/bin/recall query "embedder" --mode lexical --k 20 --max-total 200 \
   --intent "Every mention of the embedder" --principal work:U0EXAMPLE01
 ~/.local/bin/recall query --cursor <token> --principal work:U0EXAMPLE01
 
-# 3. Persona — "What does <Name> talk about?"  (30 hits, matched_posters=1, 0.84 s)
+# 3. Persona — "What does <Name> talk about?"
 ~/.local/bin/recall query "<topic seed words>" --poster "<Name>" --mode hybrid \
   --k 30 --intent "What does <Name> talk about?" --principal work:U0EXAMPLE01
 
-# 4. Most recent N — "Last 10 messages in <channel>?"  (10 of 1867, 0.66 s)
+# 4. Most recent N — "Last 10 messages in <channel>?"
 ~/.local/bin/recall query --scope C0EXAMPLE01 --k 10 \
   --intent "What were the last 10 messages in <channel>?" --principal work:U0EXAMPLE01
 
-# 5. When, bounded window — "Which day in mid-September did the embedding sidecar move to the GPU?"  (15 hits, 0.76 s)
+# 5. When, bounded window — "Which day in mid-September did the embedding sidecar move to the GPU?"
 ~/.local/bin/recall query "GPU embedding sidecar" --mode hybrid \
   --after 2026-09-15T00:00:00Z --before 2026-09-25T23:59:59Z --k 15 \
   --intent "Which day in mid-September did the embedding sidecar move to the GPU?" --principal work:U0EXAMPLE01
 #    Answer from the earliest relevant TIMESTAMP, not the top-ranked row.
 
-# 6. Topic + recency — "What are we working on right now?"  (20 hits, 0.77 s)
+# 6. Topic + recency — "What are we working on right now?"
 ~/.local/bin/recall query "current work priorities next steps" --mode hybrid \
   --half-life-days 14 --k 20 --intent "What are we working on right now?" \
   --principal work:U0EXAMPLE01
 ```
 
 Anti-patterns: `"ECONNREFUSED build failure error" --mode hybrid` (diluted, buried);
-`--author <ID> --k 30` with no text for a persona question (newest-30 only);
+`--author <ID> --k 30` with no text for a persona question (newest-first page);
 `"<topic>" --mode hybrid` for "latest" (relevance order); an invented `--scope`
 on an enumeration (silently drops other conversations).
 Answering "Do we have Topics?" from repo docs, then `"topics feature list browse topics" --mode hybrid`

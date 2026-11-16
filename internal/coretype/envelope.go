@@ -70,8 +70,9 @@ type TimestampRange struct {
 //
 //   - Source, Scope — copied from the underlying item (singleton) or
 //     from the chunk's shared source/scope (multi-item chunk envelope).
-//   - Text — for singletons the item body; for chunk envelopes the
-//     derived aggregate produced by the chunker (chunks.chunk_text).
+//   - Text — the item body or derived chunk aggregate, excerpted to at
+//     most 2,000 Unicode code points. TextTruncated and TextFullLength
+//     are present only when text omits part of the original body.
 //   - Constituents — ordered item references contributing to this
 //     envelope. Singletons carry exactly one (the item itself).
 //     Chunk envelopes carry two or more in constituent order.
@@ -116,6 +117,8 @@ type Envelope struct {
 	Author              string          `json:"author,omitempty"`
 	Posters             []HitPoster     `json:"posters,omitempty"`
 	Text                string          `json:"text"`
+	TextTruncated       bool            `json:"text_truncated,omitempty"`
+	TextFullLength      int             `json:"text_full_length,omitempty"`
 	Constituents        []Constituent   `json:"constituents"`
 	Timestamp           time.Time       `json:"timestamp"`
 	TimestampRange      *TimestampRange `json:"timestamp_range,omitempty"`

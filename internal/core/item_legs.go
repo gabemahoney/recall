@@ -139,18 +139,18 @@ func newItemLegs(ctx context.Context, s *store.Store, emb Embedder, req QueryReq
 // chunkify.go), deepening the ranking until the fold holds want
 // envelopes (file header). want is the paginated retrieval limit or
 // single-shot k; zero disables deepening.
-func foldItemHits(ctx context.Context, s *store.Store, legs itemLegs, mode coretype.RetrievalMode, restr store.ConversationRestriction, depth, want int) ([]coretype.Envelope, error) {
+func foldItemHits(ctx context.Context, s *store.Store, legs itemLegs, mode coretype.RetrievalMode, req QueryRequest, restr store.ConversationRestriction, depth, want int) ([]coretype.Envelope, error) {
 	hits, all, err := legs.rank(ctx, s, depth)
 	if err != nil {
 		return nil, err
 	}
-	snap, err := readChunkifySnapshot(ctx, s, hits, restr)
+	snap, err := readChunkifySnapshot(ctx, s, hits, req.Filter.HasPairs(), restr)
 	if err != nil {
 		return nil, err
 	}
 	folded := snap.foldedCount(hits)
 	if all || folded >= want {
-		return snap.fold(hits, mode)
+		return snap.fold(hits, mode, req)
 	}
 
 	// Deepen. short is the deepest depth known to fold into fewer than
@@ -162,7 +162,7 @@ func foldItemHits(ctx context.Context, s *store.Store, legs itemLegs, mode coret
 		if hits, all, err = legs.rank(ctx, s, depth); err != nil {
 			return nil, err
 		}
-		if snap, err = readChunkifySnapshot(ctx, s, hits, restr); err != nil {
+		if snap, err = readChunkifySnapshot(ctx, s, hits, req.Filter.HasPairs(), restr); err != nil {
 			return nil, err
 		}
 		folded = snap.foldedCount(hits)
@@ -195,7 +195,7 @@ func foldItemHits(ctx context.Context, s *store.Store, legs itemLegs, mode coret
 	}
 	// Otherwise the legs ran out first, and hits are their whole
 	// population.
-	return snap.fold(hits, mode)
+	return snap.fold(hits, mode, req)
 }
 
 // doubledDepth is the next deepening depth, saturating at math.MaxInt.

@@ -87,7 +87,7 @@ var cursorConflictFlags = []string{
 //	                  aware: --poster "" reaches validation (an empty-
 //	                  after-normalization value is cli_validation).
 //	--filter <key>[=<value>]  repeatable metadata-or-annotation predicate
-//	--k               page size (absent → core.DefaultK; must be in 1..core.MaxK)
+//	--k               at most k per page (absent → core.DefaultK; must be in 1..core.MaxK)
 //	--max-total       cumulative delivery cap (default 100, must be >= 1)
 //	--cursor          resume token from a prior page; exclusive with
 //	                  every fresh-query flag above (naming the
@@ -124,15 +124,16 @@ func newQueryCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 		Long: "Browse or search items in the recall index with a conjunctive filter.\n" +
 			"\n" +
 			"With no text and no --mode, results are the filtered items newest-first (browse). " +
-			"No text = browse = newest-first truncation at k: browse returns only the newest --k matches and does NOT rank, " +
-			"so on-topic evidence older than the newest k is silently omitted. Browse output reports \"showing newest N of TOTAL\" " +
+			"Browse does NOT rank. Each page returns at most --k matches, fewer at the 20,000-character size limit; " +
+			"use --cursor to continue to older matches. Browse output reports \"showing newest N of TOTAL\" " +
 			"(the JSON envelope carries total_matching) so you can see the magnitude; when TOTAL exceeds N and the question is topical, " +
 			"ADD QUERY TEXT to rank over the full history. Match the mode to the question: exact-token or identifier lookups " +
 			"(error codes, literal strings) want --mode lexical with the token alone — extra query words dilute the match, and " +
 			"hybrid's semantic leg buries the literal hit under near-topic items; enumeration questions (\"every mention of X\") " +
 			"want --mode lexical with the term itself and no scope filter the question didn't name (filters exclude silently); " +
 			"topical or persona questions about an author (\"what does X talk about\", \"describe X\") want query text with " +
-			"--mode hybrid; \"most recent N\" questions want bare browse — ranked order is relevance, not recency. " +
+			"--mode hybrid; \"most recent N\" questions want bare browse, following any returned --cursor if a page returns fewer than N — " +
+			"ranked order is relevance, not recency. " +
 			"With text and no --mode, results are dense-vector semantic KNN over the filtered population (the default). " +
 			"With --mode lexical, results are FTS5/BM25-ranked over the filtered population. " +
 			"With --mode hybrid, results are the reciprocal-rank fusion of the semantic and lexical legs " +
@@ -150,7 +151,8 @@ func newQueryCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			"A bare key (no `=`) matches any item on which the key is present at all — " +
 			"any value, either provenance — so tags are filtered as `--filter <tagname>`. " +
 			"`key=` matches only an exact empty-string value. " +
-			"Results are capped at --k per page and --max-total per cursor chain (service constants).",
+			"Results are capped at --k per page and --max-total per cursor chain (service constants).\n\n" +
+			core.QuerySizeDescription,
 		Args:          cobra.MaximumNArgs(1),
 		SilenceUsage:  true,
 		SilenceErrors: true,
@@ -472,9 +474,9 @@ func newQueryCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 	// --k default 0 is the "absent" sentinel — cobra's Flags().Changed("k")
 	// distinguishes an explicit `--k 0` (rejected) from omission
 	// (defaults to core.DefaultK inside the core).
-	f.IntVar(&k, "k", 0, fmt.Sprintf("page size (default %d, max %d)", core.DefaultK, core.MaxK))
+	f.IntVar(&k, "k", 0, fmt.Sprintf("at most k results per page (default %d, max %d)", core.DefaultK, core.MaxK))
 	f.IntVar(&maxTotal, "max-total", core.DefaultMaxTotal,
-		fmt.Sprintf("cumulative delivery cap across the cursor chain (service constant; default %d)", core.DefaultMaxTotal))
+		fmt.Sprintf("cumulative result-count cap across the cursor chain (default %d)", core.DefaultMaxTotal))
 	f.StringVar(&cursor, "cursor", "", "resume token from a prior page (exclusive with fresh-query flags)")
 	f.BoolVar(&asJSON, "json", false, "emit results as JSON instead of a table")
 	f.StringVar(&mode, "mode", "", "retrieval mode (browse, lexical, semantic, hybrid); ignored when no text is given")

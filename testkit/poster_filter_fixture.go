@@ -110,6 +110,7 @@ import (
 	"github.com/gabemahoney/recall/internal/ident"
 	"github.com/gabemahoney/recall/internal/ingest"
 	"github.com/gabemahoney/recall/internal/ingest/jsonl"
+	"github.com/gabemahoney/recall/internal/store"
 )
 
 // PosterFilterInstance is the fixture's connector instance.
@@ -626,6 +627,27 @@ type PosterFilterOptions struct {
 	// Clock is the observation clock. Nil means a new TestClock at
 	// ContractEpoch.
 	Clock *TestClock
+}
+
+// LoadPosterFilterQuerySize generates poster metadata for page fitting or
+// the metadata-only exception. A nonempty body replaces the newest bot
+// singleton's text so page fitting can shorten an already excerpted body.
+func LoadPosterFilterQuerySize(tb testing.TB, nameRunes int, body string) (*Handle, string, []core.MatchedPoster) {
+	tb.Helper()
+	h := LoadPosterFilter(tb)
+	name := strings.Repeat("界", nameRunes)
+	if err := h.Store.ApplyPosterReport(tb.Context(), PosterFilterRenamedBotID, name, nil, nil, h.JSONL.Clock.Now()); err != nil {
+		tb.Fatal(err)
+	}
+	if body != "" {
+		item := h.Items[pfMsgBotABackConvTwo.ExternalID()]
+		if err := h.Store.PropagateEdit(tb.Context(), store.EditPropagation{ItemID: item.ID, NewText: body, EnqueuedAt: h.JSONL.Clock.Now()}); err != nil {
+			tb.Fatal(err)
+		}
+		item.Text = body
+		h.Items[item.ExternalID] = item
+	}
+	return h, PosterFilterRenamedBotID, []core.MatchedPoster{{PosterID: PosterFilterRenamedBotID, CurrentName: &name}}
 }
 
 // LoadPosterFilter loads the fixture into a test-owned state directory

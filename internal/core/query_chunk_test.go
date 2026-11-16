@@ -18,12 +18,58 @@ package core
 //   - allConstituents: KNN policy (all constituents marked matched)
 //   - Fallback behaviour: when no constituent matches (edge case), the
 //     caller falls back to allConstituents (tested via integration path)
+// Also pins excerpt boundaries and distinct-term anchor priority.
 
 import (
+	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/gabemahoney/recall/internal/coretype"
 )
+
+func TestBoundedBody(t *testing.T) {
+	for _, tc := range []struct {
+		name, text string
+		limit      int
+		terms      []string
+		want       string
+	}{
+		{"unchanged", "a\nb", 3, nil, "a\nb"},
+		{"line", "one\ntwo three", 10, nil, "one…"},
+		{"word", "one two three", 10, nil, "one two…"},
+		{"runes", "界界界界界", 4, nil, "界界界…"},
+		{"empty", "long", 0, nil, ""},
+		{"marker", "long", 1, nil, "…"},
+		{"late anchor", "prefix filler needle tail text", 12, []string{"needle"}, "…needle…"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := boundedBody(tc.text, tc.limit, tc.terms)
+			if got != tc.want || utf8.RuneCountInString(got) > tc.limit || !utf8.ValidString(got) {
+				t.Errorf("bounded body = %q, want %q within %d runes", got, tc.want, tc.limit)
+			}
+		})
+	}
+}
+
+func TestChunkExcerpt_PrioritizesDistinctTerms(t *testing.T) {
+	texts := []string{
+		"common " + strings.Repeat("routine ", 300),
+		"context before",
+		"common specific passage " + strings.Repeat("detail ", 300),
+		"context after",
+	}
+	ch := buildChunkForMatchedTest([]int64{1, 2, 3, 4})
+	ch.ChunkText = strings.Join(texts, "\n")
+	items := make(map[int64]coretype.Item)
+	for i, text := range texts {
+		items[int64(i+1)] = coretype.Item{ID: int64(i + 1), Text: text}
+	}
+	got := chunkExcerpt(ch, items, QueryRequest{Text: "common common specific"}, coretype.RetrievalModeHybrid)
+	if !strings.HasPrefix(got, "common specific passage ") || utf8.RuneCountInString(got) > queryTextLimit {
+		t.Fatal("excerpt did not prioritize the constituent matching two distinct query terms")
+	}
+}
 
 // buildChunkForMatchedTest builds a coretype.Chunk with the supplied
 // constituent IDs and a ConstituentItemIDs list. It intentionally omits

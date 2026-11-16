@@ -110,7 +110,7 @@ type chunkifySnapshot struct {
 // conversation, so under a correct store the restriction removes nothing
 // the fold would otherwise use; it is applied regardless, so visibility
 // never rests on that invariant alone.
-func readChunkifySnapshot(ctx context.Context, s *store.Store, envs []coretype.Envelope, restr store.ConversationRestriction) (chunkifySnapshot, error) {
+func readChunkifySnapshot(ctx context.Context, s *store.Store, envs []coretype.Envelope, withAnnotations bool, restr store.ConversationRestriction) (chunkifySnapshot, error) {
 	if len(envs) == 0 {
 		return chunkifySnapshot{}, nil
 	}
@@ -157,7 +157,7 @@ func readChunkifySnapshot(ctx context.Context, s *store.Store, envs []coretype.E
 	// contention). This is where the "internally consistent
 	// pre- or post-change state, never a mix" guarantee is enforced on
 	// the query path.
-	chunkForItem, items, err := s.ReadChunkifySnapshot(ctx, hitIDs, restr)
+	chunkForItem, items, err := s.ReadChunkifySnapshot(ctx, hitIDs, withAnnotations, restr)
 	if err != nil {
 		return chunkifySnapshot{}, fmt.Errorf("core.readChunkifySnapshot: snapshot read: %w", err)
 	}
@@ -193,7 +193,7 @@ func (snap chunkifySnapshot) foldedCount(envs []coretype.Envelope) int {
 // field; a hybrid input yields hybrid chunk envelopes, a semantic input
 // yields semantic chunk envelopes, and so on. Score aggregation is MAX
 // across scored constituents (see file header).
-func (snap chunkifySnapshot) fold(envs []coretype.Envelope, mode coretype.RetrievalMode) ([]coretype.Envelope, error) {
+func (snap chunkifySnapshot) fold(envs []coretype.Envelope, mode coretype.RetrievalMode, req QueryRequest) ([]coretype.Envelope, error) {
 	chunkForItem, items := snap.chunkForItem, snap.items
 	if len(chunkForItem) == 0 {
 		// No hit belongs to a chunk — the ranked stream is already the
@@ -285,7 +285,7 @@ func (snap chunkifySnapshot) fold(envs []coretype.Envelope, mode coretype.Retrie
 			}
 			continue
 		}
-		env, admitErr := buildChunkEnvelope(ch, items, mode)
+		env, admitErr := buildChunkEnvelope(ch, items, mode, req)
 		if admitErr != nil {
 			return nil, admitErr
 		}
@@ -332,8 +332,8 @@ func (snap chunkifySnapshot) fold(envs []coretype.Envelope, mode coretype.Retrie
 // finalised after all hits are seen).
 //
 // Field values:
-//   - Text: the chunk's derived aggregate (chunks.chunk_text). The
-//     tier-1 chunker writes joined constituent bodies here; the summary
+//   - Text: the chunk's derived aggregate (chunks.chunk_text), excerpted
+//     from constituent bodies when over the query text limit. The summary
 //     worker separately populates TopicSummary.
 //   - Constituents: every item in ch.ConstituentItemIDs in the stored
 //     order. A constituent whose item row is unexpectedly
@@ -349,7 +349,7 @@ func (snap chunkifySnapshot) fold(envs []coretype.Envelope, mode coretype.Retrie
 //   - Author: dropped (empty). A chunk has no canonical single author;
 //     leaving it empty avoids picking an ordering and serializes as absent
 //     under `omitempty`.
-func buildChunkEnvelope(ch *coretype.Chunk, items map[int64]coretype.Item, mode coretype.RetrievalMode) (coretype.Envelope, error) {
+func buildChunkEnvelope(ch *coretype.Chunk, items map[int64]coretype.Item, mode coretype.RetrievalMode, req QueryRequest) (coretype.Envelope, error) {
 	constituents := make([]coretype.Constituent, 0, len(ch.ConstituentItemIDs))
 	for _, cid := range ch.ConstituentItemIDs {
 		it, ok := items[cid]
@@ -368,7 +368,7 @@ func buildChunkEnvelope(ch *coretype.Chunk, items map[int64]coretype.Item, mode 
 		Start: ch.TSStart,
 		End:   ch.TSEnd,
 	}
-	return coretype.Envelope{
+	env := coretype.Envelope{
 		Source:         ch.Source,
 		Scope:          ch.Scope,
 		Text:           ch.ChunkText,
@@ -384,7 +384,9 @@ func buildChunkEnvelope(ch *coretype.Chunk, items map[int64]coretype.Item, mode 
 		TopicSummary:        ch.TopicSummary,
 		Mode:                mode,
 		MatchedConstituents: nil, // filled in by caller after all hits are seen
-	}, nil
+	}
+	setExcerpt(&env, chunkExcerpt(ch, items, req, mode))
+	return env, nil
 }
 
 // containsInt64 reports membership in a small unordered slice. O(n) is

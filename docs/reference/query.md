@@ -25,10 +25,10 @@ invisible conversation returns the same empty page as a nonexistent one, and
 only. In disabled mode every query writes the
 [disabled-mode warning](connector-deployments.md#disabled-mode) on stderr.
 
-**No text = browse = newest-first truncation at `k`.** Browse returns only the
-newest `--k` matches and does not rank, so on-topic evidence older than them is
-silently omitted; its [`total_matching`](pagination.md#browse-total_matching)
-shows how much. Add query text to rank over the full history: ranked modes are
+**No text = browse = newest-first, at most `k` per page.** Browse does not rank,
+so on-topic evidence older than the page is absent from it; its
+[`total_matching`](pagination.md#browse-total_matching) shows the population size.
+Add query text to rank over the full history: ranked modes are
 filter-first, so `--author` and every other filter narrow the candidates
 *before* ranking (with one `--after`/`--before` exception for chunk envelopes,
 see [Filters on chunk envelopes](#filters-on-chunk-envelopes)), and ranking
@@ -225,8 +225,8 @@ on its own:
   `--poster` and every `--filter` pair). One message by `--author X` plus a
   different message carrying `--filter urgent` does not qualify it.
 - `matched_constituents` lists only the passing messages. The others stay in
-  `constituents` and `text` as context, whatever their author, time or
-  metadata.
+  `constituents` and can appear in the [text excerpt](query-results.md#text-excerpts)
+  as context, whatever their author, time or metadata.
 - A chunk whose time span overlaps the window but none of whose messages falls
   inside it is not returned.
 
@@ -287,10 +287,13 @@ NULL. It is a fresh-query flag, named in the
 
 | Flag | Default | Max | Notes |
 |------|---------|-----|-------|
-| `--k <n>` | `25` | `1000` | Page size. Non-positive or > 1000 is rejected. |
-| `--max-total <n>` | `100` | — | Cumulative cap across the cursor chain. Non-positive is rejected. |
+| `--k <n>` | `25` | `1000` | At most this many results per page. Non-positive or > 1000 is rejected. |
+| `--max-total <n>` | `100` | — | Cumulative result-count cap across the cursor chain. Non-positive is rejected. |
 | `--cursor <token>` | — | — | Resume token. Exclusive with every fresh-query flag and positional text. |
 
+Results carry [bounded text excerpts](query-results.md#text-excerpts).
+The [query page size limit](pagination.md#query-page-size) can return fewer
+than `k` results; follow the cursor while `has_more` is true.
 `--json` and the table output are in [Output](query-results.md#output).
 
 ## `recall_query`
@@ -320,11 +323,10 @@ continuations are unaffected.
 The response is the same page as `recall query --json`; on a refused query the
 `request_id` rides in the `TextContent`
 ([Query-refusal request id](query-results.md#query-refusal-request-id)). The
-tool description carries the browse-truncation guidance of `recall query
---help` (no text is a browse, truncated newest-first at `k`; query text ranks
-over the filtered population's full history), advises `hybrid` for topical or
-persona questions about an author, and gives the author-versus-poster rule,
-with `author` and `poster` in place of the flags.
+tool description carries the same mode, author-versus-poster and
+[size guidance](../skills/recall-search/SKILL.md#step-4-read-the-output) as
+`recall query --help`, including how to read a result saved to a file by a
+client. It uses parameter names in place of flags.
 
 ## `recall annotate`
 

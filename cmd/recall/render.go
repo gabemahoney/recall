@@ -30,8 +30,7 @@ import (
 )
 
 // textPreviewLimit caps the per-row text width in the table. 80 chars
-// balances "enough to recognize the item" against terminal-width
-// realities; JSON callers see the full text.
+// balances recognition against terminal width; JSON carries the excerpt.
 const textPreviewLimit = 80
 
 // renderJSON writes the page as a JSON object with the page
@@ -40,9 +39,11 @@ const textPreviewLimit = 80
 // on a nil pointer, never present-but-empty). Results is always a
 // non-nil slice so it serializes as `[]` for empty pages.
 func renderJSON(w io.Writer, page *core.Page) error {
-	enc := json.NewEncoder(w)
-	enc.SetIndent("", "  ")
-	if err := enc.Encode(page); err != nil {
+	buf, err := core.EncodeQueryPage(page)
+	if err != nil {
+		return fmt.Errorf("render json: %w", err)
+	}
+	if _, err := w.Write(buf); err != nil {
 		return fmt.Errorf("render json: %w", err)
 	}
 	return nil

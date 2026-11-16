@@ -16,8 +16,9 @@ byte-identical to the MCP response. `total_matching` is on browse pages only
 ([Browse total_matching](pagination.md#browse-total_matching)) and
 `matched_posters` only with the [poster filter](query.md#poster-filter).
 
-The human table has one row per result envelope, with source, scope, matched
-text and score. Then, in order:
+The human table has one row per result envelope, with source, scope, a
+short text preview and score. Use `--json` to read the excerpt. Then,
+in order:
 
 - a `--- posters by item:` block when any result has
   [`posters`](#posters-on-result-envelopes);
@@ -124,6 +125,36 @@ With any filter active, each list above, fallback included, is narrowed to the
 constituents that pass every filter on their own, and a chunk left with none
 is dropped from that leg (see
 [Filters on chunk envelopes](query.md#filters-on-chunk-envelopes)).
+
+### Text excerpts
+
+In every mode, `text` contains at most 2,000 Unicode code points, including
+omission markers and separators. Whole text within this limit is unchanged;
+the [page size limit](pagination.md#query-page-size) can shorten it further.
+
+| Field | Meaning |
+|-------|---------|
+| `text_truncated` | `true` when `text` omits any of the original text. Omitted when text is whole. |
+| `text_full_length` | Length of the original item body or chunk aggregate in Unicode code points, before any shortening. Omitted when text is whole. |
+
+For a long chunk in lexical or hybrid mode, anchors are messages matching
+query terms that also pass every active filter. Anchors with more distinct
+query terms come first, with time order breaking ties. Each anchor's body is
+added before its previous and next message, as space allows. Semantic mode,
+or a chunk with no qualifying anchor, keeps the head (earliest messages).
+
+Selected pieces are displayed in time order: adjacent bodies are joined by
+`\n`, gaps by `\n…\n`. A body too long to fit is cut at its last fitting line
+break, else whitespace, else a Unicode code-point boundary, with `…` marking
+omitted text. A shortened anchor starts near its first query-term occurrence
+if the head would miss it. Long singletons use the same line, whitespace and
+code-point cuts from the head.
+
+`constituents`, `matched_constituents`, timestamps, source references and
+`topic_summary` still describe the whole result, including messages absent
+from `text`. There is no full-text fetch by ID. Use the references, scope and
+time span to narrow a follow-up query; paging retrieves more results, not the
+omitted text of an earlier result.
 
 ### Posters on result envelopes
 

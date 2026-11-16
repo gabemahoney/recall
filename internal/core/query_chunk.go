@@ -318,7 +318,7 @@ func appendChunkLexicalWindow(
 			continue
 		}
 
-		env, err := buildChunkEnvelope(ch, items, mode)
+		env, err := buildChunkEnvelope(ch, items, mode, req)
 		if err != nil {
 			// Missing constituent — store invariant violation; skip.
 			continue
@@ -474,7 +474,7 @@ func appendChunkSemanticHits(
 		if !ok {
 			continue
 		}
-		env, err := buildChunkEnvelope(ch, items, mode)
+		env, err := buildChunkEnvelope(ch, items, mode, req)
 		if err != nil {
 			continue
 		}

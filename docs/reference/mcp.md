@@ -63,8 +63,11 @@ are unaffected.
   meaning is the CLI's ([Caller declaration](surfaces.md#caller-declaration)),
   and serve never logs or records a request header.
 - **Results.** A tool that mirrors a CLI command returns its result in
-  `structuredContent` and as the text of one `TextContent`, byte-identical to
-  the command's `--json` output without its final newline.
+  `structuredContent` and as the text of one `TextContent`. For `recall_query`,
+  that text is byte-identical to CLI `--json`, including the trailing newline.
+  Its [page size cap](pagination.md#query-page-size) counts this text once;
+  the `structuredContent` duplicate is not counted separately. Other tools'
+  text matches CLI `--json` without its final newline.
 - **Refusals** are tool errors (`isError` results, not protocol errors). The
   caller, admin and Topic refusals are bare text, without a tool-name prefix;
   every other error carries `<tool>: `.

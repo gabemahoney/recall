@@ -444,7 +444,7 @@ func runQueryPipeline(ctx context.Context, s *store.Store, req QueryRequest, res
 	// appendChunkLexicalHits, appendChunkSemanticHits), each of which
 	// applies it in store query construction, as the
 	// item legs above do.
-	envs, cerr := foldItemHits(ctx, s, legs, mode, restr, depth, depth)
+	envs, cerr := foldItemHits(ctx, s, legs, mode, req, restr, depth, depth)
 	if cerr != nil {
 		return nil, cerr
 	}

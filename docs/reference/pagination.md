@@ -7,7 +7,7 @@ These rules hold on both surfaces for every paginated operation:
 [membership reads](membership.md) and the
 [Topic reads](topic-reads.md) (`get`, `list`, `owners`, `search`). "The
 operation" below is the one that issued the page.
-[Browse total_matching](#browse-total_matching),
+[Query page size](#query-page-size), [Browse total_matching](#browse-total_matching),
 [half_life_days validation](#half_life_days-validation) and
 [Chunk-vs-constituent deduplication](#chunk-vs-constituent-deduplication)
 apply to queries only. What a Topic chain guarantees is in
@@ -18,7 +18,7 @@ tool.
 
 ## Pagination unit
 
-`k` is the most results per page and `max_total` the most results across
+`k` means **at most k results per page** and `max_total` the most results across
 all pages of a cursor chain. One result is:
 
 - **Queries:** one result envelope. A chunk envelope with three constituent
@@ -60,6 +60,27 @@ does parse are tier 5 and the same on both surfaces:
 
 No result is silently dropped: a chain ends either with every matching result
 delivered or with `more_beyond_budget: true`.
+
+## Query page size
+
+Query pages are capped at 20,000 Unicode code points of rendered JSON: the
+CLI `--json` output and MCP `TextContent`, including indentation, JSON
+escaping, the cursor and the trailing newline. MCP's `structuredContent`
+duplicate carries the same page and is not counted separately. The CLI
+table uses the same result page.
+
+A page stops before adding a result that would exceed this cap. That size
+stop returns `has_more: true` and `more_beyond_budget: false`; its cursor
+continues at the first result not returned. `max_total` still counts results,
+and query-log ranks and counts use only the delivered prefix. When candidates
+and quota remain, at least one result is always returned, shortening its
+[`text`](query-results.md#text-excerpts) further if needed to fit.
+
+The metadata exception is: a page whose required metadata alone exceeds the
+cap is returned whole, with result text emptied as needed. Metadata is never
+clipped: this includes the complete frozen `matched_posters` list, the cursor
+and the delivered result's IDs and references. The exception also covers
+zero-result and quota-exhausted empty pages.
 
 ## Cursor
 
@@ -233,9 +254,10 @@ is identical on CLI `--json` and MCP. The CLI tables print the trailer
 
 A browse response (no text, or `mode=browse`, which ignores any text) carries
 `total_matching`: the count of items matching the filter, independent of `k`
-and `max_total`. Browse returns only the newest `k` matches, so a reading such
-as "showing newest 30 of 412" tells the caller that query text, which ranks
-over the whole filtered history, would reach evidence beyond that window.
+and `max_total`. A browse page returns at most `k` matches, newest first, so
+a reading such as "showing newest 30 of 412" tells the caller that query text,
+which ranks over the whole filtered history, would reach evidence beyond
+that window.
 
 Ranked modes omit the field: their ranking already spans the filtered
 population. An empty population carries `total_matching: 0`. The CLI table

@@ -43,16 +43,133 @@ package acceptance
 //     with an explicit ordering assertion: the chunk must appear strictly
 //     after at least one singleton in the two-page union. Covers the
 //     constituent-first dedup direction across both surfaces.
+//
+// The bounded-excerpt regression also checks a generated 160-message
+// chunk on CLI JSON and MCP TextContent, including rendered-page parity.
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/gabemahoney/recall/internal/config"
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/coretype"
 	"github.com/gabemahoney/recall/testkit"
 )
+
+// TestCrossSurfaceChunkParity_BoundedExcerpts reproduces a long active
+// conversation whose relevant passage would otherwise overflow a client.
+func TestCrossSurfaceChunkParity_BoundedExcerpts(t *testing.T) {
+	t.Parallel()
+	long := make([]string, 160)
+	for i := range long {
+		long[i] = fmt.Sprintf("message-%03d %s", i, strings.Repeat("背景 calm routine detail ", 28))
+		if i == 40 || i == 120 {
+			long[i] = testkit.QuerySizePhrase + fmt.Sprintf(" passage-%03d ", i) + long[i]
+		}
+	}
+	conversations := [][]string{long}
+	smallTexts := map[string]bool{}
+	for i := range 3 {
+		bodies := []string{fmt.Sprintf("%s small-%d", testkit.QuerySizePhrase, i), "short reply"}
+		conversations = append(conversations, bodies)
+		smallTexts[strings.Join(bodies, "\n")] = true
+	}
+	h := testkit.LoadQuerySizeCorpus(t, conversations)
+	requireNoServeWork(t, h.Store)
+	if err := h.Close(); err != nil {
+		t.Fatal(err)
+	}
+	serve, err := testkit.StartServe(t, testkit.ServeOptions{
+		StateDir: h.StateDir,
+		Secrets:  &testkit.SecretsFixture{},
+		Env:      []string{config.FakeConceptTablePathEnvVar + "=" + testkit.WriteFakeConceptTableJSON(t)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	k := 8
+	req := testkit.SurfaceRequest{Mode: "hybrid", Text: testkit.QuerySizePhrase, K: &k,
+		Caller: testkit.CallerEnv("RECALL_TEST_SIZE_ADMIN", serve.Secrets.AdminSecret.Reveal())}
+	cli, err := testkit.RunCLIQueryOutcome(t.Context(), serve, req)
+	if err != nil || cli.ExitCode != 0 {
+		t.Fatalf("CLI query: exit=%d err=%v stderr=%s", cli.ExitCode, err, cli.Stderr)
+	}
+	mcp, err := testkit.RunMCPQueryResult(t.Context(), serve, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mcp.IsError {
+		t.Fatalf("MCP query: %s", textOf(mcp))
+	}
+	rendered := map[string]string{"cli": cli.Stdout, "mcp": textOf(mcp)}
+	normalized := map[string]string{}
+	for surface, raw := range rendered {
+		t.Run(surface, func(t *testing.T) {
+			var page struct {
+				Results   []map[string]any `json:"results"`
+				RequestID string           `json:"request_id"`
+			}
+			if err := json.Unmarshal([]byte(raw), &page); err != nil {
+				t.Fatal(err)
+			}
+			if len(page.Results) != len(conversations) {
+				t.Fatalf("got %d results, want %d conversations", len(page.Results), len(conversations))
+			}
+			if n := utf8.RuneCountInString(raw); n > 20_000 {
+				t.Errorf("rendered page = %d code points, want <= 20000", n)
+			}
+			foundLong, foundSmall := false, map[string]bool{}
+			for i, result := range page.Results {
+				text, ok := result["text"].(string)
+				if !ok {
+					t.Fatalf("result[%d] text is not a string", i)
+				}
+				if n := utf8.RuneCountInString(text); n > 2_000 {
+					t.Errorf("result[%d] text = %d code points, want <= 2000", i, n)
+				}
+				constituents := result["constituents"].([]any)
+				if len(constituents) == len(long) {
+					foundLong = true
+					if result["text_truncated"] != true {
+						t.Errorf("long chunk text_truncated = %v, want true", result["text_truncated"])
+					}
+					wantLength := utf8.RuneCountInString(strings.Join(long, "\n"))
+					if result["text_full_length"] != float64(wantLength) {
+						t.Errorf("long chunk text_full_length = %v, want %d", result["text_full_length"], wantLength)
+					}
+					if !strings.Contains(text, testkit.QuerySizePhrase+" passage-040") {
+						t.Error("long chunk excerpt lost the matching passage in message 40")
+					}
+				} else {
+					if !smallTexts[text] {
+						t.Errorf("small result[%d] was changed", i)
+					}
+					foundSmall[text] = true
+					for _, field := range []string{"text_truncated", "text_full_length"} {
+						if _, present := result[field]; present {
+							t.Errorf("whole result[%d] must omit %s", i, field)
+						}
+					}
+				}
+			}
+			if !foundLong || len(foundSmall) != len(smallTexts) {
+				t.Errorf("missing conversations: long=%v small=%d want=%d", foundLong, len(foundSmall), len(smallTexts))
+			}
+			if !testkit.WellFormedRequestID(page.RequestID) {
+				t.Fatalf("missing or invalid request_id")
+			}
+			normalized[surface] = strings.ReplaceAll(raw, page.RequestID, "<request-id>")
+		})
+	}
+	if normalized["cli"] != normalized["mcp"] {
+		t.Error("CLI JSON and MCP TextContent differ after normalizing request_id")
+	}
+}
 
 // startChunkParityHarness starts serve on a settled state dir and returns
 // the singleton's full text for the singleton-first ranking fixture.

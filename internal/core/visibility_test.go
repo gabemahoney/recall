@@ -1021,12 +1021,15 @@ func cursorRowsV(fx *visFixtureV) []visRowV {
 					}
 					return nil
 				}
-				// The rest of the open order after page 1's item.
-				all, err := core.QueryPage(ctx, fx.h.Store, reqV(t, mode, testkit.TokenBeacon, core.FilterSpec{}, core.MaxK, visMaxTotalV), testkit.OpenVisibility, emb)
+				// The rest of the open order after page 1's item. Walk the
+				// whole chain: even MaxK is only an upper bound per page.
+				all, err := walkV(t, reqV(t, mode, testkit.TokenBeacon, core.FilterSpec{}, core.MaxK, visMaxTotalV), func(r core.PageRequest) (*core.Page, error) {
+					return core.QueryPage(ctx, fx.h.Store, r, testkit.OpenVisibility, emb)
+				})
 				if err != nil {
 					t.Fatalf("open order: %v", err)
 				}
-				order := visReadV{envs: all.Results}.ids(t)
+				order := all.ids(t)
 				at := slices.Index(order, first)
 				if at < 0 {
 					t.Fatalf("page 1's item %d is not in the open order", first)
@@ -2135,11 +2138,14 @@ func chunkCursorRowsV(fx *visChunkFixtureV) []visRowV {
 				}) {
 					t.Errorf("resumed chain delivered no invisible chunk envelope %v; under open it must reach them", rest.keys())
 				}
-				all, err := core.QueryPage(ctx, fx.h.Store, reqV(t, leg.mode, leg.text, leg.spec, core.MaxK, visMaxTotalV), testkit.OpenVisibility, emb)
+				// Read the whole open order, including size-limited pages.
+				all, err := walkV(t, reqV(t, leg.mode, leg.text, leg.spec, core.MaxK, visMaxTotalV), func(r core.PageRequest) (*core.Page, error) {
+					return core.QueryPage(ctx, fx.h.Store, r, testkit.OpenVisibility, emb)
+				})
 				if err != nil {
 					t.Fatalf("open order: %v", err)
 				}
-				order := visReadV{envs: all.Results}.keys()
+				order := all.keys()
 				if !exact {
 					// RRF scores rise when the population shrinks (see
 					// cursorRowsV): only check the chain stays within the

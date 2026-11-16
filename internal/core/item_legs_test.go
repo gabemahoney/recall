@@ -171,11 +171,11 @@ func TestFoldItemHits_DepthIsTheMinimalSufficientOne(t *testing.T) {
 	foldPrefix := func(t *testing.T, ranking []coretype.Envelope, d int) []coretype.Envelope {
 		t.Helper()
 		hits := slices.Clone(ranking[:min(d, len(ranking))])
-		snap, err := readChunkifySnapshot(ctx, s, hits, restr)
+		snap, err := readChunkifySnapshot(ctx, s, hits, false, restr)
 		if err != nil {
 			t.Fatalf("readChunkifySnapshot(first %d): %v", d, err)
 		}
-		envs, err := snap.fold(hits, mode)
+		envs, err := snap.fold(hits, mode, QueryRequest{})
 		if err != nil {
 			t.Fatalf("fold(first %d): %v", d, err)
 		}
@@ -224,7 +224,7 @@ func TestFoldItemHits_DepthIsTheMinimalSufficientOne(t *testing.T) {
 				wantEnvs = foldPrefix(t, ranking, tc.depth)
 			}
 			legs := &scriptedLegsIL{ranking: ranking}
-			got, err := foldItemHits(ctx, s, legs, mode, restr, tc.want, tc.want)
+			got, err := foldItemHits(ctx, s, legs, mode, QueryRequest{}, restr, tc.want, tc.want)
 			if err != nil {
 				t.Fatalf("foldItemHits: %v", err)
 			}

@@ -336,6 +336,8 @@ func QueryPage(ctx context.Context, s *store.Store, req PageRequest, vis Visibil
 		if logEnabled && requestID != "" {
 			swallowAppendQueryResults(ctx, s, logDiag, requestID, nil, int64(delivered), false)
 		}
+		// The metadata-only cap exception also covers this empty page:
+		// retain all chain metadata even if it alone exceeds the cap.
 		return attachBrowseTotal(stampChain(&Page{Results: make([]coretype.Envelope, 0), HasMore: false}))
 	}
 	pageSize := k
@@ -449,73 +451,71 @@ func QueryPage(ctx context.Context, s *store.Store, req PageRequest, vis Visibil
 		return nil, err
 	}
 
-	// Drop everything at-or-before the stored keyset position, then
-	// take pageSize items; the (pageSize+1)-th item, if present, is
-	// the has-more probe.
+	// The size budget applies to the complete rendered page, after all
+	// metadata (including posters and the actual continuation token) exists.
+	// Retrieval depth stays frozen; only the delivered prefix changes.
 	remaining := dropAtOrBefore(all, mode, pos)
-	pageEnvs := make([]coretype.Envelope, 0, pageSize)
-	moreCandidates := false
-	if len(remaining) > pageSize {
-		pageEnvs = append(pageEnvs, remaining[:pageSize]...)
-		moreCandidates = true
-	} else {
-		pageEnvs = append(pageEnvs, remaining...)
-	}
-
-	// posters on hits: attached once, to the delivered page only,
-	// after visibility filtering and slicing, under this call's decision.
-	if err := attachHitPosters(ctx, s, pageEnvs, restr); err != nil {
+	candidates := append(make([]coretype.Envelope, 0, min(pageSize, len(remaining))), remaining[:min(pageSize, len(remaining))]...)
+	if err := attachHitPosters(ctx, s, candidates, restr); err != nil {
 		return nil, err
 	}
-
-	newDelivered := delivered + len(pageEnvs)
-	// has_more governs cursor emission: a NEXT page in this chain exists
-	// only when there are more candidates AND the delivery quota still
-	// permits another page. When the quota is exhausted mid-corpus we
-	// emit no cursor (the chain stops), but that stop is NOT the same as
-	// genuine completion — see moreBeyondBudget below, which carries the
-	// truthful "delivered N, there are more" signal. The engine
-	// already knows this for free: the retrievalLimit = maxTotal + 1
-	// probe above (saturated at MaxInt, and counted in envelopes on a
-	// chunked store) makes moreCandidates true whenever a surviving probe
-	// envelope exists beyond what this page delivered.
-	hasMore := moreCandidates && newDelivered < maxTotal
-	// moreBeyondBudget is TRUE exactly when the chain stops HERE because
-	// the delivery budget is exhausted (newDelivered >= maxTotal) while
-	// matching candidates remain (moreCandidates). It is the
-	// reversal of the old "quota exhaustion is a legitimate silent stop"
-	// contract: truncation must announce itself. It is mutually exclusive
-	// with hasMore (hasMore implies newDelivered < maxTotal), so it can
-	// only be true on a terminal, cursorless page.
-	moreBeyondBudget := moreCandidates && newDelivered >= maxTotal
-
-	page := stampChain(&Page{Results: pageEnvs, HasMore: hasMore, MoreBeyondBudget: moreBeyondBudget})
-
-	// Browse-only total_matching. Browse silently truncates to
-	// newest-k; attaching the full matching count lets any caller SEE the
-	// magnitude of what the newest-k window omitted and learn that a
-	// text-bearing ranked query would rank over the ENTIRE filtered
-	// history. Ranked modes leave this nil (omitempty). On the pairs path
-	// the count was derived inline from the page fetch (pairsTotal); the
-	// no-pairs path uses a cheap indexed COUNT(*). See attachBrowseTotal.
-	if _, terr := attachBrowseTotal(page); terr != nil {
-		return nil, terr
+	base, err := attachBrowseTotal(stampChain(&Page{}))
+	if err != nil {
+		return nil, err
 	}
-
-	if hasMore {
-		nextPos := positionFrom(pageEnvs[len(pageEnvs)-1], mode)
-		tok, err := EncodeCursor(&CursorPayload{
-			Query:         norm,
-			ReferenceTime: refTime,
-			Position:      nextPos,
-			Delivered:     newDelivered,
-			RequestID:     requestID,
-		})
-		if err != nil {
-			return nil, fmt.Errorf("core.QueryPage: encode cursor: %w", err)
+	assemble := func(envs []coretype.Envelope) (*Page, error) {
+		page := *base
+		page.Results = envs
+		newDelivered := delivered + len(envs)
+		moreCandidates := len(remaining) > len(envs)
+		page.HasMore = moreCandidates && newDelivered < maxTotal
+		page.MoreBeyondBudget = moreCandidates && newDelivered >= maxTotal
+		if page.HasMore && len(envs) > 0 {
+			tok, err := EncodeCursor(&CursorPayload{
+				Query: norm, ReferenceTime: refTime,
+				Position:  positionFrom(envs[len(envs)-1], mode),
+				Delivered: newDelivered, RequestID: requestID,
+			})
+			if err != nil {
+				return nil, fmt.Errorf("core.QueryPage: encode cursor: %w", err)
+			}
+			page.NextCursor = &tok
 		}
-		page.NextCursor = &tok
+		return &page, nil
 	}
+	// An empty page has no result text to shorten. Under the metadata-only
+	// cap exception, its required fields (including matched_posters) remain
+	// whole even when they alone exceed the cap.
+	page, err := assemble(candidates[:0])
+	if err != nil {
+		return nil, err
+	}
+	for n := 1; n <= len(candidates); n++ {
+		tentative, err := assemble(candidates[:n])
+		if err != nil {
+			return nil, err
+		}
+		fits, err := queryPageFits(tentative)
+		if err != nil {
+			return nil, err
+		}
+		if fits {
+			page = tentative
+			continue
+		}
+		if n == 1 {
+			// Always deliver one candidate, shortening its text further
+			// if JSON escaping and metadata leave less room for it.
+			if err := fitFirstQueryResult(tentative); err != nil {
+				return nil, err
+			}
+			page = tentative
+		}
+		break
+	}
+	pageEnvs := page.Results
+	newDelivered := delivered + len(pageEnvs)
+	hasMore := page.HasMore
 
 	// Capture of an executed page. The page is fully assembled
 	// above (Results, HasMore, TotalMatching, NextCursor); latency is
