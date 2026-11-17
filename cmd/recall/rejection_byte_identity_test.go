@@ -51,6 +51,7 @@ const rootUsageBlock = "Usage:\n" +
 	"  annotate     Attach tags and key/value entries to an item (admin only in a connector deployment)\n" +
 	"  completion   Generate the autocompletion script for the specified shell\n" +
 	"  conversation Read conversation membership, within the caller's visible conversations\n" +
+	"  fetch        Read full stored message text by item ID\n" +
 	"  help         Help about any command\n" +
 	"  mcp-stdio    Bridge a stdio MCP client to a recall serve MCP surface\n" +
 	"  poster       List and read poster records\n" +

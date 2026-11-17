@@ -15,8 +15,9 @@ are in [`visibility.yaml` and bot onboarding](../operator/visibility.md).
 
 ## The access gate
 
-Every message read (`recall query` and `recall_query`, every mode, fresh or
-continued) and every [membership read](membership.md) passes one access gate
+Every message read (`recall query` / `recall_query` in every mode, and
+`recall fetch` / `recall_fetch`, fresh or continued) and every
+[membership read](membership.md) passes one access gate
 first. An annotate passes its [admin-only check](query.md#recall-annotate)
 first, so only admin reaches the gate. The gate takes the caller's
 [declaration](surfaces.md#caller-declaration), and the first step that applies
@@ -51,15 +52,16 @@ currently a member of according to a fresh membership report, plus its
 `grants`, minus its `denies`. Conversations with stale or never-reported
 membership, items with no conversation, and items of no connector conversation
 (such as legacy Slack items, source `slack`) are visible to admin only. A
-membership change applies on the next call. On both surfaces:
+membership change applies on the next call, including a fetch continuation
+([fetch visibility and changes](fetch.md#pieces-and-continuation)). On both surfaces:
 
 - **Invisible looks nonexistent.** A query whose `source` and `scope` name an
   invisible conversation returns the same empty page as a nonexistent one.
-- **Counts are visible counts.** `has_more`, `more_beyond_budget` and
-  `total_matching` count visible results only; nothing reveals that invisible
-  results exist.
+- **Query counts are visible counts.** `has_more`, `more_beyond_budget` and
+  `total_matching` describe visible query results only; nothing reveals
+  invisible results.
 - **A member of nothing sees only its grants**, and with no grants gets empty
-  pages.
+  query pages.
 - **Cursors carry no visibility.** A continued page is evaluated for whoever
   presents the cursor, under that caller's visible set at that moment
   ([Cursor binding](pagination.md#cursor-binding)).
@@ -81,7 +83,8 @@ visibility enforcement is disabled (enforce: false in visibility.yaml): every ca
 
 - **`recall serve`** writes it on stderr at every start, after
   `recall serve: `.
-- **CLI reads** (`recall query`, fresh or continued, `recall poster list|get|lookup`,
+- **CLI reads** (`recall query` and `recall fetch`, fresh or continued,
+  `recall poster list|get|lookup`,
   `recall poster conversations` and `recall conversation members`) write it on
   stderr after `recall: `. stdout and `--json` output are unchanged.
 - **`recall annotate` and `recall status`** write no stderr line; status
@@ -130,7 +133,7 @@ otherwise:
 - **The query log.** While the query log is on, a fresh query refused by a
   caller refusal writes one refused `query_log` row with the refusal text as
   its reason and no `query_results` rows; the declaration is not stored. A
-  refused continuation, annotate or membership read, a config-problem refusal,
+  refused continuation, fetch, annotate or membership read, a config-problem refusal,
   and any refusal with the log off write no row.
 - **Not an invocation-log rejection**: no `invocation_log` row.
 - **Open and disabled mode.** Without connectors there is no gate; in disabled

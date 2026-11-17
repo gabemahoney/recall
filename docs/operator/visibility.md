@@ -13,8 +13,9 @@ The engineering rules are in the
 A declared bot sees only the conversations its poster is currently a member
 of, plus its grants, minus its denies. Membership comes from the source:
 each connector cycle reports who is in each conversation, and a join or a
-leave applies on the next query. A conversation whose membership is stale
-(not refreshed within `membership_max_age`) or was never reported, items
+leave applies on the next message read, including a
+[fetch continuation](../reference/fetch.md#pieces-and-continuation). A
+conversation whose membership is stale (not refreshed within `membership_max_age`) or was never reported, items
 with no conversation, and items that belong to no connector conversation
 (such as items with source `slack` that an older database may still hold)
 are admin-only. Admin sees everything. Renaming a poster or a conversation
@@ -106,7 +107,8 @@ its conversations become admin-only once their last report is older than
 `enforce: false` turns enforcement off in a connector deployment: every
 caller sees everything, as admin does, though `recall annotate` still runs
 only as admin. Every `recall serve` start (prefix `recall serve:`) and every
-query, poster read and membership read (prefix `recall:`) warns on stderr:
+query, fetch, poster read and membership read (prefix `recall:`) warns on
+stderr:
 
 ```
 recall: visibility enforcement is disabled (enforce: false in visibility.yaml): every caller sees everything
@@ -138,8 +140,8 @@ the wrong shape) is a config problem, exactly like an
   recall: visibility config "<state-dir>/visibility.yaml" invalid: malformed poster ID (key grants, line 2)
   ```
 
-- `recall query` and the membership reads fail with the same text, for
-  every caller, admin included; `recall annotate` fails with it for admin
+- `recall query`, `recall fetch` and the membership reads fail with the same
+  text, for every caller, admin included; `recall annotate` fails with it for admin
   and with `admin caller required` for every other caller. An invalid file
   that says `enforce: false` is never disabled mode.
 - `recall status` and the poster reads keep working; status shows
@@ -163,7 +165,8 @@ then run `recall supervise restart serve`.
 
 Restart serve after every edit
 ([the restart rule](connectors.md#the-restart-rule)); one-shot CLI commands
-apply it on their next invocation. Memberships apply on the next query.
+apply it on their next invocation. Membership changes apply on the next
+message read, including a fetch continuation, without a restart.
 
 ## Bot onboarding
 

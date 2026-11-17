@@ -1,0 +1,10 @@
+package core
+
+// FetchDescription is shared verbatim by CLI long help and the MCP tool.
+const FetchDescription = `Read full stored message text when a query result has text_truncated: true and the omitted text is needed. Pass the item_id values from its constituents, or matched_constituents for matching messages only: positional <item-id> values on recall fetch, or ids on MCP recall_fetch. A fresh call accepts 1 to 1,000 IDs, repeats included, and answers duplicates once in first-occurrence order.
+
+The response has messages, not_found, changed, has_more and, while has_more is true, cursor. Each message has item_id, source, timestamp (RFC 3339 UTC), text, and source_ref, scope and author when present. A whole message has its full text. A Piece also has text_offset and text_full_length, counted in Unicode code points; join consecutive Pieces in offset order to recover the full text. Never-existing, deleted and invisible IDs all get the same not_found answer. A message edited after a Piece was delivered is marked changed: discard its earlier Pieces and fetch it again with a fresh call.
+
+Responses are bounded at 20,000 rendered Unicode code points, counted like a query page: JSON indentation, escaping, cursor and trailing newline included. Metadata is never clipped. If the first answer cannot fit, it is returned alone; a nonempty message then delivers at least one code point even when metadata leaves no room for it. Follow cursor while has_more is true, using only --cursor on CLI or cursor on MCP, without IDs. A cursor resumes only fetch; presentation, state directory and caller declaration remain allowed. Each continuation checks the current caller's visibility again.
+
+Declare the caller with --principal or --principal-env on CLI, or out of band on MCP, never as a tool argument. In a connector deployment with enforcement on, an undeclared or unrecognized caller is refused, and without visibility.yaml every caller but admin is refused with "visibility config missing". While a recall config file is invalid, every caller is refused, admin included.`

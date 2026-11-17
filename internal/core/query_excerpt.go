@@ -16,7 +16,7 @@ import (
 const queryTextLimit = 2_000
 
 // QuerySizeDescription is shared verbatim by CLI help and the MCP tool.
-const QuerySizeDescription = "Results are bounded excerpts: text contains at most 2,000 Unicode characters; shortened text carries text_truncated: true and text_full_length (the original character count). Pages contain at most k results and 20,000 rendered Unicode characters, including the cursor; a page whose required metadata alone exceeds the cap is returned whole, with result text emptied as needed. Follow the returned cursor while has_more is true; max_total counts results across the chain. If a client saves an oversized result to a file, it is still a result to read, not a failed search."
+const QuerySizeDescription = "Results are bounded excerpts: text contains at most 2,000 Unicode characters; shortened text carries text_truncated: true and text_full_length (the original character count). When text_truncated: true omits needed text, use recall fetch (MCP recall_fetch) with the item_id values from the result's constituents, or matched_constituents for matching messages only. Pages contain at most k results and 20,000 rendered Unicode characters, including the cursor; a page whose required metadata alone exceeds the cap is returned whole, with result text emptied as needed. Follow the returned cursor while has_more is true; max_total counts results across the chain. If a client saves an oversized result to a file, it is still a result to read, not a failed search."
 
 // setExcerpt preserves the original length even when page fitting shortens
 // an already excerpted result a second time.

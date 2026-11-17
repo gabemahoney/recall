@@ -18,8 +18,8 @@ from four inputs: `connectors.yaml` (through the
 and its instance-data probe), `visibility.yaml`, the cross-file rule and the
 enforcement latch. Nothing else, environment variables and Slack
 credentials included, is an input. `recall serve` evaluates once, at start;
-one-shot `query`, `annotate`, `status` and the poster reads evaluate on every
-invocation.
+one-shot `query`, `fetch`, `annotate`, `status`, membership reads and poster
+reads evaluate on every invocation.
 
 ## The modes
 
@@ -122,7 +122,7 @@ go stale between two refreshes.
 
 The latch is its own table (migration 009). Any recall process that
 evaluates a valid configuration whose `connectors.yaml` declares at least one
-instance sets it: serve at start, and one-shot `query`, `annotate`, `status`
+instance sets it: serve at start, and one-shot `query`, `fetch`, `annotate`, `status`
 and the membership reads on every invocation. Setting it again changes
 nothing; its time is the first set. The poster reads' disabled-mode check, the
 CLI admin gate ([below](#the-admin-check)) and the secrets-exposure check
@@ -141,7 +141,7 @@ database holds instance data
 an invalid `visibility.yaml`, or a pair that breaks the cross-file rule.
 Several at once report one, in that order. A config error applies in every
 mode: the mode is undetermined, never open or disabled (an invalid file that
-says `enforce: false` included). Serve refuses to start; CLI `query` and the
+says `enforce: false` included). Serve refuses to start; CLI `query`, `fetch` and the
 membership reads refuse every caller, admin included, at step 1 (annotate
 refuses every non-admin earlier, at its admin-only check); poster reads keep
 working and status reports the problem
@@ -166,10 +166,12 @@ which mode is in
 
 ## The refusal order
 
-Every message read (`query`, every mode, fresh and continued), every
-membership read and every `annotate` passes one gate first, before the
-availability gate. An `annotate` passes its admin-only check just before it,
-so outside open mode only admin reaches the gate. The gate is in
+Every message read (`query` in every mode, and `fetch`, fresh and continued),
+every membership read and every `annotate` passes one gate first. Query and
+annotate then have availability gates; membership and fetch do not
+([fetch sequence](read-path-visibility.md#9b-fetch)). An `annotate` passes its
+admin-only check just before it, so outside open mode only admin reaches the
+gate. The gate is in
 [`internal/core`](../../internal/core/access.go): the entry points take it
 from a gated decision through `accessDecision`, the single enforcement point,
 and `Deployment.CallerVisibilityStateDir` exposes it, over the database
@@ -206,14 +208,17 @@ and the declaration. Steps 5 and 6 read the poster record and its fresh
 current memberships on every run, with nothing cached. The state-directory
 entry points and the CLI's early checks read the database read-only, and only
 when a declaration reaches step 5: a refusal never creates, migrates or writes
-a database, and a missing or pre-connector database reads as empty. A failed
-read is not a refusal: it fails the call closed with an error prefixed
-`core: caller resolution` that never carries the declared value.
+a database through caller resolution, and a missing or pre-connector
+database reads as empty. Deployment evaluation can still set the latch, and
+binding rejections can write `invocation_log`; these are outside the
+fetch-owned path. A failed read is not a refusal: it fails the call closed
+with an error prefixed `core: caller resolution` that never carries the
+declared value.
 
 **A stdio MCP bridge with no declaration** starts normally and sends none, so
 in an enforced deployment with valid config and `visibility.yaml` present
-every message and membership read it forwards stops at step 4, every annotate
-at its admin-only check, and poster reads still work.
+every query, fetch and membership read it forwards stops at step 4, every
+annotate at its admin-only check, and poster reads still work.
 
 **Admin invariants:**
 

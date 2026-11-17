@@ -153,6 +153,15 @@ func TestMCPHandlerRejectionRecording(t *testing.T) {
 		// across Go releases) are not pinned to that prose verbatim.
 		pinExactText bool
 	}{
+		{name: "fetch/id-overflows-int64", tool: fetchToolName, raw: json.RawMessage(`{"ids":[9223372036854775808]}`), wantPrefix: "recall_fetch: invalid arguments: "},
+		{name: "fetch/missing-ids", tool: fetchToolName, raw: json.RawMessage(`{}`), wantMsg: "recall_fetch: ids: required on a fresh request", pinExactText: true},
+		// Non-Topic tools preserve the convention that top-level null means absent arguments.
+		{name: "fetch/null-object", tool: fetchToolName, raw: json.RawMessage(`null`), wantMsg: "recall_fetch: ids: required on a fresh request", pinExactText: true},
+		{name: "fetch/empty-cursor-is-fresh", tool: fetchToolName, raw: json.RawMessage(`{"cursor":""}`), wantMsg: "recall_fetch: ids: required on a fresh request", pinExactText: true},
+		{name: "fetch/empty-ids", tool: fetchToolName, raw: json.RawMessage(`{"ids":[]}`), wantMsg: "recall_fetch: ids: must list 1 to 1000 IDs (got 0)", pinExactText: true},
+		{name: "fetch/cursor-with-empty-ids", tool: fetchToolName, raw: json.RawMessage(`{"cursor":"opaque","ids":[]}`), wantMsg: "recall_fetch: cursor is exclusive with fresh-query parameters; remove: ids", pinExactText: true},
+		{name: "fetch/overlong-ids", tool: fetchToolName, raw: wireBytes(t, map[string]any{"ids": make([]int64, core.MaxFetchIDs+1)}), wantMsg: "recall_fetch: ids: must list 1 to 1000 IDs (got 1001)", pinExactText: true},
+		{name: "fetch/nonpositive-id", tool: fetchToolName, raw: json.RawMessage(`{"ids":[-9223372036854775808]}`), wantMsg: "recall_fetch: ids: must be >= 1 (got -9223372036854775808)", pinExactText: true},
 		{
 			// Fresh query with no cursor and no intent: conditional
 			// requiredness the flat schema cannot express, enforced in-handler.
@@ -588,6 +597,8 @@ func TestMCPHandlerRejectionRecording(t *testing.T) {
 // boundary pin needs BOTH (an error-returning closure whose invocation is
 // proven), so it lives here rather than mutating a sibling helper.
 type boundaryDeps struct {
+	fetch        FetchFunc
+	fetchCalls   int
 	query        QueryFunc
 	annotate     AnnotateFunc
 	posterList   PosterListFunc
@@ -633,6 +644,13 @@ type boundaryDeps struct {
 
 func (d *boundaryDeps) deps() Deps {
 	return Deps{
+		Fetch: func(ctx context.Context, req core.FetchRequest) (*core.FetchResponse, error) {
+			d.fetchCalls++
+			if d.fetch != nil {
+				return d.fetch(ctx, req)
+			}
+			return &core.FetchResponse{Messages: []core.FetchMessage{}, NotFound: []int64{}, Changed: []int64{}}, nil
+		},
 		Query: func(ctx context.Context, req core.PageRequest) (*core.Page, error) {
 			d.queryCalls++
 			return d.query(ctx, req)
@@ -819,6 +837,7 @@ func TestMCPHandlerBoundaryRule_ClosureInvokedNoRow(t *testing.T) {
 		wantMsg string
 		// wantQuery / wantAnnotate / wantPosterList / wantPosterGet /
 		// wantPosterLookup: which closure counter must be 1 afterward.
+		wantFetch        int
 		wantQuery        int
 		wantAnnotate     int
 		wantPosterList   int
@@ -832,6 +851,32 @@ func TestMCPHandlerBoundaryRule_ClosureInvokedNoRow(t *testing.T) {
 		wantTopicRemove         int
 		wantTopicDelete         int
 	}{
+		{name: "fetch/plain-error", tool: fetchToolName, raw: json.RawMessage(`{"cursor":"opaque"}`),
+			deps: func() *boundaryDeps {
+				return &boundaryDeps{
+					fetch: func(context.Context, core.FetchRequest) (*core.FetchResponse, error) {
+						return nil, errors.New("database read failed")
+					},
+				}
+			}, wantFetch: 1, wantMsg: "recall_fetch: database read failed"},
+		{name: "fetch/canceled", tool: fetchToolName, raw: json.RawMessage(`{"cursor":"opaque"}`),
+			deps: func() *boundaryDeps {
+				return &boundaryDeps{
+					fetch: func(context.Context, core.FetchRequest) (*core.FetchResponse, error) { return nil, context.Canceled },
+				}
+			}, wantFetch: 1, wantMsg: "recall_fetch: context canceled"},
+		{name: "fetch/caller-refusal", tool: fetchToolName, raw: json.RawMessage(`{"cursor":"opaque"}`),
+			deps: func() *boundaryDeps {
+				return &boundaryDeps{
+					fetch: func(context.Context, core.FetchRequest) (*core.FetchResponse, error) { return nil, refusal },
+				}
+			}, wantFetch: 1, wantMsg: core.RefusalCallerNotRecognized},
+		{name: "fetch/cursor-refusal", tool: fetchToolName, raw: json.RawMessage(`{"cursor":"opaque"}`),
+			deps: func() *boundaryDeps {
+				return &boundaryDeps{
+					fetch: func(context.Context, core.FetchRequest) (*core.FetchResponse, error) { return nil, cursorErr },
+				}
+			}, wantFetch: 1, wantMsg: fetchToolName + ": " + cursorErr.Error()},
 		{
 			// Query closure returns a plain error → reshapeQueryError wraps it.
 			name: "query/plain-error",
@@ -1287,6 +1332,9 @@ func TestMCPHandlerBoundaryRule_ClosureInvokedNoRow(t *testing.T) {
 			if len(d.rejections) != 0 {
 				t.Fatalf("%s: post-closure failure recorded %d row(s); want 0 (closure invoked => no row): %+v",
 					tc.tool, len(d.rejections), d.rejections)
+			}
+			if d.fetchCalls != tc.wantFetch {
+				t.Fatalf("fetchCalls = %d; want %d", d.fetchCalls, tc.wantFetch)
 			}
 			if d.queryCalls != tc.wantQuery {
 				t.Fatalf("%s: queryCalls = %d, want %d (the closure must be demonstrably invoked)", tc.tool, d.queryCalls, tc.wantQuery)

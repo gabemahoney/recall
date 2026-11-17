@@ -242,7 +242,7 @@ The Topic tools are registered through the canonical tool list (`toolNames`),
 the one source of `tools/list` for serve and the `recall mcp-stdio` bridge,
 appended after the message and poster tools in operation order (usage, add,
 remove, delete, get, list, owners, search, alias add, alias remove, merge),
-which makes nineteen tools in all. Each description is core's, byte for byte
+which makes twenty tools in all. Each description is core's, byte for byte
 (§6). Each input schema is hand-written, types only
 ([Argument validation](../reference/mcp.md#argument-validation)), with
 `additionalProperties: false` and its properties in documented order. Remove

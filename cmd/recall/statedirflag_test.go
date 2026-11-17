@@ -13,7 +13,7 @@ package main
 // synthetic tree whose bodies touch nothing.
 //
 // Covered:
-//   - every runnable command outside `supervise` (query, annotate,
+//   - every runnable command outside `supervise` (query, fetch, annotate,
 //     status, serve, mcp-stdio, the poster and conversation leaves,
 //     secrets check-exposure, topic usage, the hidden install
 //     helper, and the secrets, install and topic groups, whose body
@@ -140,6 +140,7 @@ func commandsSDF(port int) []commandSDF {
 	portArg := strconv.Itoa(port)
 	return []commandSDF{
 		{name: "query", args: []string{"query"}},
+		{name: "fetch", args: []string{"fetch", "1"}},
 		{name: "annotate", args: []string{"annotate", "1", "--tag", "sdf"}},
 		{name: "status", args: []string{"status"}},
 		{name: "serve", args: []string{"serve", "--mcp-port", portArg}, setup: func(t *testing.T) {

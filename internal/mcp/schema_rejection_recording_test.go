@@ -99,6 +99,13 @@ func TestMCPSchemaRecording_OneRowPerRejection(t *testing.T) {
 		// map[string]any, for the decode-failure case a non-object JSON value.
 		args any
 	}{
+		{name: "fetch/non-object", tool: fetchToolName, args: []any{1}},
+		{name: "fetch/unknown-property", tool: fetchToolName, args: map[string]any{"ids": []int64{1}, "principal": mcpTestPosterID}},
+		{name: "fetch/ids-type", tool: fetchToolName, args: map[string]any{"ids": "1"}},
+		{name: "fetch/ids-null", tool: fetchToolName, args: map[string]any{"ids": nil}},
+		{name: "fetch/ids-item-fraction", tool: fetchToolName, args: map[string]any{"ids": []any{1.5}}},
+		{name: "fetch/ids-item-null", tool: fetchToolName, args: map[string]any{"ids": []any{nil}}},
+		{name: "fetch/cursor-null", tool: fetchToolName, args: map[string]any{"cursor": nil}},
 		{
 			// Unknown property: the canonical {"txet":...} typo. Generic
 			// jsonschema violation → generic "invalid arguments" text.

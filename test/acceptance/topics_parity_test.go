@@ -19,7 +19,7 @@ package acceptance
 //   - TestTopicParity_HelpAndSchema: SD-4, each Topic CLI long help is
 //     the MCP tool description, which says Topics are unrelated to
 //     topic_summary and the group help is reachable; tools/list
-//     of serve and of the bridge both equal mcp.Tools(), nineteen tools with
+//     of serve and of the bridge both equal mcp.Tools(), twenty tools with
 //     the Topic tools last, in testkit.TopicOperations order; SD-2, each Topic tool's
 //     advertised schema's properties are exactly its operation's
 //     parameters (testkit.TopicOperations over TopicParamSpellings), an
@@ -103,11 +103,11 @@ import (
 	"github.com/gabemahoney/recall/testkit"
 )
 
-// topicToolCount is how many tools serve and the bridge list: the eight
+// topicToolCount is how many tools serve and the bridge list: the nine
 // earlier tools and the Topic tools, in testkit.TopicOperations order
 // (usage, add, remove, delete, get, list, owners, search, alias add, alias
 // remove and merge), last.
-const topicToolCount = 19
+const topicToolCount = 20
 
 // startTopicDeployment starts a static connector deployment, with caps
 // written first when given, and seeds the owners after serve started. env

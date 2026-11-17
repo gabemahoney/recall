@@ -159,8 +159,16 @@ differ in one way: they pass the caller check of a connector deployment, so
 a refused caller is refused in any state, and under a config problem every
 caller is refused. See
 [Membership availability and logging](../reference/membership.md#membership-availability-and-logging).
-In a connector deployment whose embedder alone is down, poster and
-membership reads answer alongside browse and lexical (see
+
+Fetch (`recall fetch` / `recall_fetch`) also keeps answering through those
+outages and upgrades, fresh and continued, when the database is readable and
+the caller passes the gate. It
+consults no availability provider; an actual database read failure returns
+an error and no response. See
+[Fetch availability and logging](../reference/fetch.md#availability-and-logging).
+
+In a connector deployment whose embedder alone is down, poster, membership
+and fetch reads answer alongside browse and lexical (see
 [Connector deployments: degraded query modes](#connector-deployments-degraded-query-modes)).
 
 ## Topic availability
@@ -230,7 +238,7 @@ upgrade is in progress. Then:
   semantic or hybrid continuation is refused like a fresh query, carrying
   its cursor's `request_id`. Hybrid never runs as lexical: an unserved mode
   is refused, never substituted.
-- **Everything else keeps working**: poster reads, membership reads,
+- **Everything else keeps working**: poster reads, membership reads, fetch,
   annotate, status and ingestion. Connector cycles keep storing messages and
   refreshing membership and posters. Messages stored during the outage are
   reachable through browse and lexical at once; their chunking and embedding
@@ -261,6 +269,10 @@ next serve start; a one-shot `recall query` resolves the kind on each
 invocation.
 
 ## Failure matrix
+
+Poster, membership and fetch reads follow
+[their database/caller rules](#poster-and-membership-reads-keep-answering),
+independently of these path states.
 
 | Failure condition | Query path | Ingest path | Notes |
 |-------------------|-----------|-------------|-------|

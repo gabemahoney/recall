@@ -277,7 +277,7 @@ The config-problem JSON:
 | `config_problem.line` | 1-based line in the file. Absent when none applies or is known (for the cross-file rule, when `cycle_interval` is unset). |
 | `config_problem.instance` | Name-permanence problems only: the instance that holds data but has no entry, named from the database, not the file. |
 | `config_problem.pair_file`, `pair_key`, `pair_line` | Cross-file rule only: the path of `visibility.yaml`, `membership_max_age`, and its 1-based line (absent when the key is unset). |
-| `config_problem.message` | The one-line problem text: the same text serve's startup refusal and the query and membership-read refusals show (`visibility config missing` for that condition); an annotate shows a config-file problem's text to admin only. |
+| `config_problem.message` | The one-line problem text: the same text serve's startup refusal and the query, fetch and membership-read refusals show (`visibility config missing` for that condition); an annotate shows a config-file problem's text to admin only. |
 | `admin_secret.state` | `absent`, `rejected`, `insecure` or `present`. Present in a connector deployment and under a config problem. The CLI reads the secrets file on every invocation; `recall_status` reports what serve read at start. |
 | `connectors` | Followed only by `caller`, `conversations` and `topics` ([Caller-scoped status](status-callers.md#caller-scoped-status)). |
 | `connectors[].name` | The instance name. |

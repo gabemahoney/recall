@@ -152,9 +152,9 @@ code-point cuts from the head.
 
 `constituents`, `matched_constituents`, timestamps, source references and
 `topic_summary` still describe the whole result, including messages absent
-from `text`. There is no full-text fetch by ID. Use the references, scope and
-time span to narrow a follow-up query; paging retrieves more results, not the
-omitted text of an earlier result.
+from `text`. To read needed omitted text, [fetch](fetch.md) the `item_id`
+values from `constituents`, or `matched_constituents` for matching messages
+only. Paging retrieves further results; fetch retrieves omitted message text.
 
 ### Posters on result envelopes
 

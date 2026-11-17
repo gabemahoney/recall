@@ -2,8 +2,8 @@
 
 Scope: the visibility decision every core message read and annotate takes,
 how a caller's decision is derived, where it is enforced, the rules it holds
-on each path, caller-scoped status (§9) and the membership reads (§9a). The
-decision is in [`internal/core`](../../internal/core/visibility.go), its store
+on each path, caller-scoped status (§9), membership reads (§9a) and fetch
+(§9b). The decision is in [`internal/core`](../../internal/core/visibility.go), its store
 restriction in [`internal/store`](../../internal/store/visibility.go), and the
 caller-facing contract in
 [connector-deployments.md](../reference/connector-deployments.md).
@@ -36,9 +36,9 @@ one place an explicit decision and a deployment meet.
 
 ## 2. Fail closed
 
-`core.Query`, `core.QueryPage`, `core.QueryPageStateDir`, `core.Annotate` and
-`core.AnnotateStateDir` take the decision as a required parameter. Given none,
-each returns `*core.MissingVisibilityError` (unwrapping to
+`core.Query`, `core.QueryPage`, `core.QueryPageStateDir`, `core.Annotate`,
+`core.AnnotateStateDir`, `core.Fetch` and `core.FetchStateDir` (§9b) take the
+decision as a required parameter. Given none, each returns `*core.MissingVisibilityError` (unwrapping to
 `core.ErrVisibilityMissing`, not to `core.ErrAccessRefused`) and reads no
 data. Its text is fixed and carries no message-derived data or conversation
 identifier.
@@ -177,8 +177,8 @@ else. Core converts the decision at each entry point through the one
 conversion (`Visibility.StoreRestriction`) and passes the resulting
 `store.ConversationRestriction` to every store call on the read path.
 
-Surface bindings only choose what to pass, at one seam each. Message reads,
-annotate and membership reads (serve's closures behind both MCP transports and
+Surface bindings only choose what to pass, at one seam each. Message reads
+(query and fetch), annotate and membership reads (serve's closures behind both MCP transports and
 the CLI commands) pass `core.GatedVisibility` on serve's start-time deployment
 or the invocation's; status passes the declaration to
 `core.Deployment.StatusAudience` (§9); `score-probe`, an operator tool over a
@@ -416,6 +416,35 @@ implementation ([`internal/core`](../../internal/core/membership.go)) over
 - **No availability gate:** served whenever the database is readable, with no
   `query_log` row and no `request_id`.
 
+## 9b. Fetch
+
+`recall fetch` / `recall_fetch` call `core.FetchStateDir` / `core.Fetch` with
+`core.GatedVisibility`: the CLI uses its invocation's deployment; serve uses
+its Runtime store and start-time deployment. A missing decision fails closed.
+The caller contract is in [fetch.md](../reference/fetch.md).
+
+`store.ReadFetchSnapshot` selects bounded ID batches through `fetchItemsOn`,
+with the `ConversationRestriction` in the selecting statement and no separate
+existence probe. All batches of one call use one read-only snapshot. Hidden,
+deleted and nonexistent IDs produce identical response bytes and continuation
+cursors. Visibility is checked before testing a partial head's text for
+changes; every continuation uses its current presenter's decision.
+
+The binding/core sequence is:
+
+1. Binding parse/schema, then exposed `ValidateFetchRequest` validation.
+2. On CLI, deployment resolution, admin-secret load, then disabled warning.
+3. Core access gate, missing-decision check, revalidation, cursor decode,
+   then fetch-owned store open (state-directory form) and read.
+
+Refused, invalid or undecodable calls perform no fetch read or fetch-owned
+open/write. This leaves the gate's read-only caller resolution intact;
+deployment resolution may set the enforcement latch, and the shared rejection
+recorder may write `invocation_log`. Fetch has no availability gate,
+`query_log` row or `request_id`. Shared fixed texts are in
+[Caller refusals](../reference/connector-deployments.md#caller-refusals);
+fetch's [errors and logging](../reference/fetch.md#errors) describe the split.
+
 ## 10. Error text
 
 No caller-reachable error on a read path or annotate carries message-derived
@@ -451,6 +480,7 @@ a caller instead ([topics-reads.md §17](topics-reads.md#17-reads-and-topic-curs
 | Annotate (`AttachAnnotationsWithin`, `LookupItemByExternalIDWithin`) | The existence probe inside the write transaction; the external-ID lookup in its own statement before it; both behind the admin-only check |
 | Status rows, Topic block and admin-only fields | `store.ConversationStatusRows`' WHERE; the Topic classification; `withholdAdminOnly` |
 | Membership reads (`store.ListPosterConversations`, `store.ListConversationMembers`) | The WHERE, before the keyset `LIMIT` |
+| Fetch / FetchStateDir (`store.ReadFetchSnapshot` → `fetchItemsOn`; inventory item 14) | The ID-batch SELECT's WHERE, within one read-only snapshot per call |
 | Refusal texts' upgrade counts | The gate's audience |
 
 Posters on hits run once per query entry point, on the returned page: an
@@ -485,7 +515,16 @@ through the unrestricted zero value:
 The tests are chiefly `internal/core/*visibility*_test.go`,
 `internal/core/access*_test.go`, `internal/core/membership_test.go`,
 `internal/store/visibility_*_test.go` and
-`test/acceptance/visibility_*_test.go`. A new read path must be mapped in
+`test/acceptance/visibility_*_test.go`. Fetch's item 14 maps to the caller
+roster and `TestCallerVisibility_FetchNotFoundIdentity` in
+`internal/core/caller_visibility_test.go`, validation/refusal order in
+`internal/core/fetch_validation_test.go`, chains/snapshots in
+`internal/core/fetch_test.go` and restricted store reads in
+`internal/store/fetch_read_test.go`. The concrete surface paths are
+`TestVisibilityMatrix_FetchRoster`, `TestVisibilityMatrix_FetchMutations` and
+`TestVisibilityMatrix_FetchModes` in `test/acceptance/visibility_matrix_test.go`;
+`TestSecretsNeverExposed_ServeAndSurfaces/fetch` covers exposure. A new read
+path must be mapped in
 `TestVisibility_CoversEveryReadPath`, and a new production reference to
 `core.OpenVisibility` listed with its reason in
 `TestOpenVisibility_ProductionSites`.

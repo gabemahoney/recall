@@ -139,6 +139,7 @@ import (
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/coretype"
 	"github.com/gabemahoney/recall/internal/ingest"
+	"github.com/gabemahoney/recall/internal/ingest/jsonl"
 	"github.com/gabemahoney/recall/internal/store"
 )
 
@@ -647,6 +648,152 @@ func (d *MatrixDeployment) WrongSecret() SurfaceCaller {
 // WrongSecretValue is the wrong secret, for byte-identity and
 // never-exposed checks. Never log or format its Reveal.
 func (d *MatrixDeployment) WrongSecretValue() TestSecret { return d.wrongSecret }
+
+// PrepareFetch overlays two existing messages only in this stopped deployment.
+// The independent expected Items and source edits follow the same bodies; stale
+// deployments retain their absent source and old membership stamps.
+func (d *MatrixDeployment) PrepareFetch(tb testing.TB) []int64 {
+	tb.Helper()
+	if d.Serve != nil {
+		tb.Fatal("testkit: PrepareFetch requires a stopped deployment")
+	}
+	s, err := store.Open(d.StateDir)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	defer s.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), MatrixWaitTimeout)
+	defer cancel()
+	var ids []int64
+	for _, conv := range []string{JSONLChannelOne, JSONLChannelTwo} {
+		it := d.ConversationItems(conv)[0]
+		if err := s.PropagateEdit(ctx, store.EditPropagation{ItemID: it.ID, NewText: FetchSurfaceLongText()}); err != nil {
+			tb.Fatal(err)
+		}
+		it.Text = FetchSurfaceLongText()
+		d.Items[it.ExternalID] = it
+		ids = append(ids, it.ID)
+		if !d.sourceGone {
+			_, native, ok := strings.Cut(it.ExternalID, ":")
+			if !ok {
+				tb.Fatal("testkit: fetch overlay external ID has no conversation")
+			}
+			d.AppendScript(tb, ctx, JSONLScript{Records: []JSONLRecord{{Kind: jsonl.KindEdit, Conversation: conv, ID: native, Text: it.Text}}})
+		}
+	}
+	return ids
+}
+
+// StartOpenFetchMatrix reuses the ordinary corpus and matrix lifecycle in an
+// open deployment (no connector-origin data or enforcement latch).
+func StartOpenFetchMatrix(tb testing.TB) (*MatrixDeployment, []int64) {
+	tb.Helper()
+	h := Load(tb)
+	it := h.Item(ItemInfraOncallBoot)
+	ctx, cancel := context.WithTimeout(context.Background(), MatrixWaitTimeout)
+	defer cancel()
+	if err := h.Store.PropagateEdit(ctx, store.EditPropagation{ItemID: it.ID, NewText: FetchSurfaceLongText()}); err != nil {
+		tb.Fatal(err)
+	}
+	it.Text = FetchSurfaceLongText()
+	if err := h.Close(); err != nil {
+		tb.Fatal(err)
+	}
+	files, err := readTree(h.StateDir)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	d := newMatrixDeployment(tb, &matrixTemplate{files: files, items: map[string]coretype.Item{it.ExternalID: it}}, true, true)
+	d.static = true
+	d.Start(tb)
+	return d, []int64{it.ID}
+}
+
+// FetchOn uses the existing byte-preserving fetch adapters and caller mapping.
+func (d *MatrixDeployment) FetchOn(tb testing.TB, ctx context.Context, surface string, req FetchRequest) FetchResult {
+	tb.Helper()
+	var r FetchResult
+	var err error
+	switch surface {
+	case StatusSurfaceCLI:
+		r, err = RunCLIFetch(ctx, d.CLI, req)
+	case StatusSurfaceMCP:
+		r, err = RunMCPFetch(ctx, d.running(tb, "fetch"), req)
+	default:
+		tb.Fatalf("testkit: unknown fetch surface %s", surface)
+	}
+	if err != nil {
+		tb.Fatalf("testkit: fetch runner: %v", err)
+	}
+	return r
+}
+
+// MutateFetch appends a real connector edit/delete and waits for its durable
+// propagation, rather than treating completion of the source cycle as a write.
+func (d *MatrixDeployment) MutateFetch(tb testing.TB, ctx context.Context, id int64, text *string) {
+	tb.Helper()
+	var it coretype.Item
+	for _, candidate := range d.Items {
+		if candidate.ID == id {
+			it = candidate
+			break
+		}
+	}
+	if it.ID == 0 {
+		tb.Fatal("testkit: fetch mutation target missing")
+	}
+	conv, native, ok := strings.Cut(it.ExternalID, ":")
+	if !ok {
+		tb.Fatal("testkit: fetch mutation external ID missing")
+	}
+	r := JSONLRecord{Kind: jsonl.KindDelete, Conversation: conv, ID: native}
+	if text != nil {
+		r.Kind, r.Text = jsonl.KindEdit, *text
+	}
+	d.AppendScript(tb, ctx, JSONLScript{Records: []JSONLRecord{r}})
+	s, err := store.Open(d.StateDir)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	defer s.Close()
+	d.waitStatus(tb, ctx, "fetch edit/delete propagation", func(availability.Status) bool {
+		items, err := s.ItemsByIDs(ctx, []int64{id})
+		if err != nil {
+			tb.Fatal(err)
+		}
+		got, exists := items[id]
+		if text == nil {
+			return !exists
+		}
+		return exists && got.Text == *text
+	})
+	if text == nil {
+		delete(d.Items, it.ExternalID)
+	} else {
+		it.Text = *text
+		d.Items[it.ExternalID] = it
+	}
+}
+
+// AddFetchHead inserts a new long message only in this deployment. A separately
+// prepared matrix twin has never held its numeric ID, enabling same-ID privacy
+// comparisons without fabricating a cursor or changing the shared template.
+func (d *MatrixDeployment) AddFetchHead(tb testing.TB, ctx context.Context) int64 {
+	tb.Helper()
+	native := JSONLScratchMessageID(1)
+	d.AppendScript(tb, ctx, JSONLScript{Records: []JSONLRecord{JSONLMessage(JSONLChannelOne, native, JSONLHuman, 90, FetchSurfaceLongText())}})
+	s, err := store.Open(d.StateDir)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	defer s.Close()
+	it, err := s.LookupItemByExternalID(ctx, JSONLInstance, JSONLExternalID(JSONLChannelOne, native))
+	if err != nil {
+		tb.Fatal(err)
+	}
+	d.Items[it.ExternalID] = it
+	return it.ID
+}
 
 // Caller is the declaration of roster entry e on this deployment.
 func (d *MatrixDeployment) Caller(e CallerRosterEntry) SurfaceCaller {

@@ -133,6 +133,9 @@ func moduleRoot(t *testing.T) string {
 func buildDenySet(t *testing.T) []string {
 	t.Helper()
 	set := map[string]struct{}{}
+	for _, s := range []string{fetchSurfaceStem, fetchSurfaceUnicode} {
+		set[s] = struct{}{}
+	}
 
 	for _, id := range AllItemExternalIDs {
 		set[id] = struct{}{}

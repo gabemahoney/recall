@@ -89,6 +89,8 @@ import (
 // (a well-formed empty page / result / operational status / poster record)
 // so a case only has to override the seam it exercises.
 type invariantDeps struct {
+	fetch        FetchFunc
+	fetchCalls   int
 	query        QueryFunc
 	annotate     AnnotateFunc
 	status       StatusFunc
@@ -157,6 +159,13 @@ func (d *invariantDeps) deps() Deps {
 		}
 	}
 	return Deps{
+		Fetch: func(ctx context.Context, req core.FetchRequest) (*core.FetchResponse, error) {
+			d.fetchCalls++
+			if d.fetch != nil {
+				return d.fetch(ctx, req)
+			}
+			return &core.FetchResponse{Messages: []core.FetchMessage{}, NotFound: []int64{}, Changed: []int64{}}, nil
+		},
 		Query:      q,
 		Annotate:   a,
 		Status:     s,
@@ -263,6 +272,8 @@ func (d *invariantDeps) deps() Deps {
 // whose closure invariantDeps counts (counted is false for the others).
 func (d *invariantDeps) countedCalls(tool string) (n int, counted bool) {
 	switch tool {
+	case fetchToolName:
+		return d.fetchCalls, true
 	case posterLookupToolName:
 		return d.posterLookupCalls, true
 	case posterConversationsToolName:
@@ -361,6 +372,7 @@ func TestHandlerInvariants_ValidationRejection(t *testing.T) {
 		tool string
 		args map[string]any
 	}{
+		{name: "recall_fetch/missing-ids", tool: fetchToolName, args: map[string]any{}},
 		{
 			// Fresh lookup with no name: the flat schema cannot require
 			// name only when cursor is absent, so the handler rejects it.
@@ -520,7 +532,7 @@ func TestHandlerInvariants_ValidationRejection(t *testing.T) {
 					tc.tool, got, rec.rejections)
 			}
 			// The rejection is the handler's: no counted closure ran.
-			for _, counted := range []string{posterLookupToolName, posterConversationsToolName, conversationMembersToolName, topicUsageToolName, topicAddToolName, topicRemoveToolName, topicDeleteToolName, topicAliasAddToolName, topicAliasRemoveToolName, topicMergeToolName, topicSearchToolName} {
+			for _, counted := range []string{fetchToolName, posterLookupToolName, posterConversationsToolName, conversationMembersToolName, topicUsageToolName, topicAddToolName, topicRemoveToolName, topicDeleteToolName, topicAliasAddToolName, topicAliasRemoveToolName, topicMergeToolName, topicSearchToolName} {
 				if n, _ := rec.countedCalls(counted); n != 0 {
 					t.Fatalf("%s validation rejection invoked the %s closure %d time(s); want 0", tc.tool, counted, n)
 				}
@@ -548,6 +560,30 @@ func TestHandlerInvariants_ExecutionFailure(t *testing.T) {
 		args map[string]any
 		rec  func() *invariantDeps
 	}{
+		{name: "recall_fetch/plain-error", tool: fetchToolName, args: map[string]any{"cursor": "opaque"},
+			rec: func() *invariantDeps {
+				return &invariantDeps{
+					fetch: func(context.Context, core.FetchRequest) (*core.FetchResponse, error) { return nil, execErr },
+				}
+			}},
+		{name: "recall_fetch/cancellation", tool: fetchToolName, args: map[string]any{"cursor": "opaque"},
+			rec: func() *invariantDeps {
+				return &invariantDeps{
+					fetch: func(context.Context, core.FetchRequest) (*core.FetchResponse, error) { return nil, context.Canceled },
+				}
+			}},
+		{name: "recall_fetch/caller-refusal", tool: fetchToolName, args: map[string]any{"cursor": "opaque"},
+			rec: func() *invariantDeps {
+				return &invariantDeps{
+					fetch: func(context.Context, core.FetchRequest) (*core.FetchResponse, error) { return nil, refusal },
+				}
+			}},
+		{name: "recall_fetch/cursor-refusal", tool: fetchToolName, args: map[string]any{"cursor": "opaque"},
+			rec: func() *invariantDeps {
+				return &invariantDeps{
+					fetch: func(context.Context, core.FetchRequest) (*core.FetchResponse, error) { return nil, cursorErr },
+				}
+			}},
 		{
 			name: "recall_query/query-fails",
 			tool: queryToolName,
@@ -854,6 +890,7 @@ func TestHandlerInvariants_Success(t *testing.T) {
 		tool string
 		args map[string]any
 	}{
+		{name: "recall_fetch/ids", tool: fetchToolName, args: map[string]any{"ids": []int64{1}}},
 		{
 			name: "recall_query/browse",
 			tool: queryToolName,

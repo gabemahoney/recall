@@ -174,7 +174,7 @@ instance data, is a config problem:
   The line names the file, the kind of problem and, where they apply, the
   key and the line. Under the supervisor, serve is relaunched under the
   restart backoff until the file is fixed.
-- `recall query`, `recall poster conversations` and
+- `recall query`, `recall fetch`, `recall poster conversations` and
   `recall conversation members` fail with the same text after `recall: `,
   for every caller, admin included. `recall annotate` fails with it for
   admin and with `admin caller required` for every other caller.
@@ -196,7 +196,7 @@ The surface reference lists the
 
 ## A connector deployment is permanent
 
-The first time `recall serve`, `recall query`, `recall annotate`,
+The first time `recall serve`, `recall query`, `recall fetch`, `recall annotate`,
 `recall status`, `recall poster conversations` or
 `recall conversation members` reads a valid `connectors.yaml` that declares
 an instance, enabled or not, it durably marks the state directory as a
@@ -204,8 +204,8 @@ connector deployment. The mark is never cleared
 ([read-path-visibility-modes.md](../architecture/read-path-visibility-modes.md)
 covers the mark and the refusal order). In a connector deployment:
 
-- message and membership reads run for the declared caller under
-  [`visibility.yaml`](visibility.md): admin
+- message reads (query and fetch) and membership reads run for the declared
+  caller under [`visibility.yaml`](visibility.md): admin
   ([Admin through the CLI](secrets.md#admin-through-the-cli)) sees
   everything, a bot only its own conversations, no declaration gets
   `caller identity missing` and any other `caller not recognized`; with

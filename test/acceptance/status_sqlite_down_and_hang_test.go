@@ -268,6 +268,10 @@ func startInProcessStatusHarness(t *testing.T) *inProcessStatusHarness {
 	// status surface, so any invocation of the other closures is a
 	// wiring bug we want to surface loudly.
 	mcpDeps := mcp.Deps{
+		Fetch: func(context.Context, core.FetchRequest) (*core.FetchResponse, error) {
+			t.Errorf("Deps.Fetch invoked from a status-only test")
+			return nil, errStatusOnlyStubInvoked
+		},
 		Query:    panicMCPQuery(t),
 		Annotate: panicMCPAnnotate(t),
 		Status:   mcp.StatusFunc(statusFn),

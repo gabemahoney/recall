@@ -13,6 +13,10 @@
 // The two formats differ; the README in each testdata directory says
 // which is which.
 //
+// Fetch surface tests use LoadFetchSurfaceCorpus's settled generated thread,
+// Unicode body and empty record. RunFetch/CheckFetchEquivalence preserve raw
+// CLI JSON and MCP text bytes, including the encoder's final newline.
+//
 // # No-literals-outside-testkit contract
 //
 // No test file outside this package may embed a corpus channel name,

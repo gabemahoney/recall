@@ -17,6 +17,7 @@ tool are documented together in one of these files:
 |------|----------|
 | [Query and annotate](query.md) | `recall query` / `recall_query`, `recall annotate` / `recall_annotate` |
 | [Query results](query-results.md) | The query page, the result envelope, scores and the request id |
+| [Fetch](fetch.md) | `recall fetch` / `recall_fetch`, full message text by ID and continuation Pieces |
 | [Status](status.md) | `recall status` / `recall_status`, connector deployment status |
 | [Caller-scoped status](status-callers.md) | What status shows each caller, and the Topic block |
 | [Poster records](posters.md) | `recall poster list`, `get` and `lookup` and their tools, name matching |
@@ -34,7 +35,8 @@ tool are documented together in one of these files:
 
 CLI and MCP are co-equal: every capability has the same parameters, defaults,
 validation and semantics on both, and a tool that mirrors a CLI command returns
-exactly the bytes of the command's `--json` output without its final newline
+exactly the bytes of the command's `--json` output: `recall_query` and
+`recall_fetch` include the final newline; other tools omit it
 ([the rule](../architecture/engineering-best-practices.md#surface-parity)).
 These are the documented exceptions, each with its rationale where it is
 specified:
@@ -101,8 +103,8 @@ with the exceptions noted:
 ### Caller declaration
 
 A caller declares who it is with `--principal <id>` or `--principal-env <VAR>`.
-These commands use the declaration: `recall query`, `recall annotate`,
-`recall status`, the membership reads `recall poster conversations` and
+These commands use the declaration: `recall query`, `recall fetch`,
+`recall annotate`, `recall status`, the membership reads `recall poster conversations` and
 `recall conversation members`, every `recall topic` subcommand, and
 `recall mcp-stdio`, which forwards it. Every other command that accepts the
 flags ignores them.
@@ -173,10 +175,11 @@ page-level `request_id` is still minted). What is recorded, the privacy
 implication, and how to inspect the log are in the
 [Query log](../operator/query-log.md).
 Topic calls are recorded too, with a companion row and never with values
-([Topic query logging](topic-overview.md#topic-query-logging)). The poster reads and
-the membership reads are not queries and write no `query_log` rows
+([Topic query logging](topic-overview.md#topic-query-logging)). Poster reads,
+membership reads and fetch are not queries and write no `query_log` rows
 ([Poster availability and logging](posters.md#poster-availability-and-logging),
-[Membership availability and logging](membership.md#membership-availability-and-logging)).
+[Membership availability and logging](membership.md#membership-availability-and-logging),
+[Fetch availability and logging](fetch.md#availability-and-logging)).
 
 The same gate governs rejection logging: caller-error rejections on both
 surfaces are recorded to the `invocation_log` table, and `off` suppresses those

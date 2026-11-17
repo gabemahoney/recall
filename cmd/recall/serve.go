@@ -955,6 +955,14 @@ func buildConversationMembersClosure(rt *serve.Runtime) func(ctx context.Context
 	}
 }
 
+// buildFetchClosure binds only the Runtime store and deployment. Core checks
+// the current request's caller on every call, without an availability gate.
+func buildFetchClosure(rt *serve.Runtime) mcp.FetchFunc {
+	return func(ctx context.Context, req core.FetchRequest) (*core.FetchResponse, error) {
+		return core.Fetch(ctx, rt.Store, req, core.GatedVisibility(rt.Deployment))
+	}
+}
+
 // buildTopicUsageClosure binds the Runtime into the core.TopicUsage
 // closure recall_topic_usage consumes. Topic closures are built here
 // beside buildQueryClosure and attach only what the operation uses: the
@@ -1111,6 +1119,7 @@ func buildMCPDeps(rt *serve.Runtime, prov core.StatusProvider, diag io.Writer, q
 		PosterLookup:        buildPosterLookupClosure(rt),
 		PosterConversations: buildPosterConversationsClosure(rt),
 		ConversationMembers: buildConversationMembersClosure(rt),
+		Fetch:               buildFetchClosure(rt),
 		TopicUsage:          buildTopicUsageClosure(rt, diag, queryLoggingEnabled),
 		TopicAdd:            buildTopicAddClosure(rt, diag, queryLoggingEnabled),
 		TopicRemove:         buildTopicRemoveClosure(rt, diag, queryLoggingEnabled),

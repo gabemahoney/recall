@@ -92,7 +92,7 @@ and `chmod 600 "$f"` if needed.
 
 - `recall serve`, at start, in a connector deployment, and again each time a
   Slack connector instance authenticates (to read its `token_key`).
-- `recall query`, `recall annotate`, `recall status`,
+- `recall query`, `recall fetch`, `recall annotate`, `recall status`,
   `recall poster conversations`, `recall conversation members` and every
   `recall topic` command, on every invocation, in a connector deployment or
   under a [config problem](connectors.md#invalid-or-missing-file).
@@ -198,8 +198,9 @@ ADMIN_CALLER="$(sed -n 's/^admin_secret=//p' "$f")" \
 ```
 
 `ADMIN_CALLER` is any name you choose, set only in that one process. The
-same form works for `recall annotate`, `recall status`, the membership reads
-and every `recall topic` command, where admin names the bot it acts for with
+same form works for `recall fetch`, `recall annotate`, `recall status`, the
+membership reads and every `recall topic` command, where admin names the bot
+it acts for with
 `--owner` (every command except `owners`):
 
 ```
@@ -218,7 +219,7 @@ not `export` the secret in a shell startup file, and never print it.
 A wrong value is treated exactly like any unknown caller; nothing says
 whether it resembled the admin secret. What it gets depends on the command:
 
-- `recall query`, `recall poster conversations` and
+- `recall query`, `recall fetch`, `recall poster conversations` and
   `recall conversation members` refuse it with `caller not recognized` in an
   enforced connector deployment with `visibility.yaml` present.
 - `recall annotate` refuses it with `admin caller required`.

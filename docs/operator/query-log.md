@@ -11,6 +11,12 @@ no `query_log` row, but their rejections reach `invocation_log`
 ([posters](../reference/posters.md#poster-availability-and-logging),
 [membership](../reference/membership.md#membership-availability-and-logging)).
 
+Fetch never writes `query_log` or returns `request_id`, successful or refused.
+Its parse/schema and exposed-validation rejections (cursor exclusivity
+included) use the existing invocation-log classes; caller refusals and
+cursor decode failures write no row. Successful fetch IDs are not logged.
+See [Fetch errors](../reference/fetch.md#errors) for the precise split.
+
 Topic calls also write a `query_log` row and a `topic_query_log` companion
 after the caller-identity check, including refusals at tiers 4 to 9 with
 their error text. Each page gets its own row pair. The no-row cases and

@@ -566,6 +566,7 @@ func buildRootCmd(stdout, stderr io.Writer) (*cobra.Command, *invocationMarker, 
 	root.AddCommand(newAnnotateCmd(flags, stdout, stderr))
 	root.AddCommand(newPosterCmd(flags, stdout, stderr))
 	root.AddCommand(newConversationCmd(flags, stdout, stderr))
+	root.AddCommand(newFetchCmd(flags, stdout, stderr))
 	// The topic group takes the marker for its own flag-error hook, which
 	// keeps the root hook's duties (topic.go).
 	root.AddCommand(newTopicCmd(flags, marker, stdout, stderr))

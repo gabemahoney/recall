@@ -88,9 +88,10 @@ While the upgrade is running:
   connector deployment the counts are
   [admin-only](availability.md#upgrade-counts-are-admin-only): watch as
   admin ([Admin through the CLI](secrets.md#admin-through-the-cli)).
-- **Topic calls, poster reads and membership reads** keep answering
+- **Topic calls, poster reads, membership reads and fetch** keep answering
   ([Topics during a model upgrade](#topics-during-a-model-upgrade),
-  [poster and membership reads](availability.md#poster-and-membership-reads-keep-answering)).
+  [poster and membership reads](availability.md#poster-and-membership-reads-keep-answering),
+  [fetch](../reference/fetch.md#availability-and-logging)).
 - **Connector instances** keep cycling but store no messages and move no
   cursor; membership snapshots and poster refresh still run, so membership
   never goes stale from the upgrade alone

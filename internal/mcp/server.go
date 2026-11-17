@@ -36,6 +36,9 @@ package mcp
 //                       protected: the closures run core's caller gate
 //                       per request; this package only passes the
 //                       declaration through.
+//   - recall_fetch — thin wrapper around core.Fetch, under the same caller
+//                       gate; the shared *core.FetchResponse and its encoded
+//                       text match `recall fetch --json`, newline included.
 //
 //   - recall_topic_usage — thin wrapper around core.TopicUsage (topics.go
 //                       holds its schema, raw argument decoding, handler
@@ -82,8 +85,8 @@ package mcp
 //
 // # Caller declaration
 //
-// recall_query, recall_annotate, recall_status and the two membership
-// tools (recall_poster_conversations, recall_conversation_members) read
+// recall_query, recall_fetch, recall_annotate, recall_status and the two
+// membership tools (recall_poster_conversations, recall_conversation_members) read
 // the caller's declaration from the PrincipalHeader of the HTTP request
 // carrying each call (callerFrom) and pass it to core (on the request, or
 // to the status closure); core's caller classification is its only
@@ -170,6 +173,10 @@ type PosterConversationsFunc func(ctx context.Context, req core.PosterConversati
 // PosterConversationsFunc.
 type ConversationMembersFunc func(ctx context.Context, req core.ConversationMembersRequest) (*core.ConversationMembersPage, error)
 
+// FetchFunc binds core.Fetch under the same per-request caller-gate rules as
+// PosterConversationsFunc, without availability checks or query-log capture.
+type FetchFunc func(ctx context.Context, req core.FetchRequest) (*core.FetchResponse, error)
+
 // RejectionRecorderFunc is the pre-core rejection-capture closure the
 // resident-process assembler binds at construction. Same seam
 // discipline as QueryFunc: a named function type kept free of
@@ -229,6 +236,9 @@ type Deps struct {
 	// assembled store under the deployment's caller gate. Must not be
 	// nil.
 	ConversationMembers ConversationMembersFunc
+	// Fetch invokes core.Fetch against the assembled store under the
+	// deployment's caller gate. Must not be nil.
+	Fetch FetchFunc
 	// TopicUsage invokes core.TopicUsage against the assembled store with
 	// the start-time deployment and Topics config and only the database
 	// probe: no availability or ingest gate. Must not be nil.
@@ -306,6 +316,7 @@ const (
 	// the membership reads.
 	posterConversationsToolName = "recall_poster_conversations"
 	conversationMembersToolName = "recall_conversation_members"
+	fetchToolName               = "recall_fetch"
 	// topicUsageToolName (topics.go) is the Topic usage read,
 	// topicRemoveToolName and topicDeleteToolName the Topic remove and
 	// delete writes, and topicGetToolName, topicListToolName and topicOwnersToolName the Topic
@@ -335,6 +346,7 @@ var toolNames = []string{
 	posterLookupToolName,
 	posterConversationsToolName,
 	conversationMembersToolName,
+	fetchToolName,
 	topicUsageToolName,
 	topicAddToolName,
 	topicRemoveToolName,
@@ -432,6 +444,11 @@ func toolDescriptors() map[string]*sdk.Tool {
 			Description: conversationMembersToolDescription,
 			InputSchema: json.RawMessage(conversationMembersInputSchema),
 		},
+		fetchToolName: {
+			Name:        fetchToolName,
+			Description: core.FetchDescription,
+			InputSchema: json.RawMessage(fetchInputSchema),
+		},
 		topicUsageToolName: {
 			Name:        topicUsageToolName,
 			Description: core.TopicUsageDescription,
@@ -526,6 +543,9 @@ func newSDKServer(deps Deps) *sdk.Server {
 	if deps.ConversationMembers == nil {
 		panic("mcp.newSDKServer: Deps.ConversationMembers is nil")
 	}
+	if deps.Fetch == nil {
+		panic("mcp.newSDKServer: Deps.Fetch is nil")
+	}
 	if deps.TopicUsage == nil {
 		panic("mcp.newSDKServer: Deps.TopicUsage is nil")
 	}
@@ -576,6 +596,7 @@ func newSDKServer(deps Deps) *sdk.Server {
 	posterLookupValidator := mustResolveSchema(posterLookupToolName, posterLookupInputSchema)
 	posterConversationsValidator := mustResolveSchema(posterConversationsToolName, posterConversationsInputSchema)
 	conversationMembersValidator := mustResolveSchema(conversationMembersToolName, conversationMembersInputSchema)
+	fetchValidator := mustResolveSchema(fetchToolName, fetchInputSchema)
 	topicUsageValidator := mustResolveTopicSchema(topicUsageToolName, topicUsageInputSchema, topicUsageProperties)
 	topicAddValidator := mustResolveTopicSchema(topicAddToolName, topicAddInputSchema, topicAddProperties)
 	topicRemoveValidator := mustResolveTopicSchema(topicRemoveToolName, topicRemoveInputSchema, topicAddProperties)
@@ -614,6 +635,7 @@ func newSDKServer(deps Deps) *sdk.Server {
 	posterLookupValidator.record = record
 	posterConversationsValidator.record = record
 	conversationMembersValidator.record = record
+	fetchValidator.record = record
 	topicUsageValidator.record = record
 	topicAddValidator.record = record
 	topicRemoveValidator.record = record
@@ -687,6 +709,12 @@ func newSDKServer(deps Deps) *sdk.Server {
 				return res, nil
 			}
 			return handleConversationMembers(ctx, req, deps.ConversationMembers, record)
+		},
+		fetchToolName: func(ctx context.Context, req *sdk.CallToolRequest) (*sdk.CallToolResult, error) {
+			if res := fetchValidator.validate(req.Params.Arguments); res != nil {
+				return res, nil
+			}
+			return handleFetch(ctx, req, deps.Fetch, record)
 		},
 		topicUsageToolName: func(ctx context.Context, req *sdk.CallToolRequest) (*sdk.CallToolResult, error) {
 			if res := topicUsageValidator.validate(req.Params.Arguments); res != nil {
@@ -767,7 +795,7 @@ func newSDKServer(deps Deps) *sdk.Server {
 	// execution failures as an IsError CallToolResult with a NIL Go error
 	// (see handleQuery/handleAnnotate/handleStatus/handlePosterList/
 	// handlePosterGet/handlePosterLookup/handlePosterConversations/
-	// handleConversationMembers and schemaValidator.validate — they call
+	// handleConversationMembers/handleFetch and schemaValidator.validate — they call
 	// toolError(...) and return (res, nil), never a non-nil error). Consequently no recall-made failure for a REGISTERED
 	// tool ever surfaces to the dispatch middleware as a Go error; the only
 	// Go errors it can observe for a registered name come from the SDK's own
@@ -1700,7 +1728,7 @@ type posterGetArgs struct {
 // poster filter), as
 // recall_query words "after: not a valid RFC3339 timestamp". The
 // positionals are poster_id, lookup's name and the membership reads'
-// conversation. The CLI restates the same core errors in its own
+// conversation, plus fetch's ids. The CLI restates the same core errors in its own
 // spelling (cmd/recall/poster.go).
 func posterValidationMessage(tool string, err error) string {
 	var conflict *core.PosterCursorConflictError
@@ -1713,7 +1741,7 @@ func posterValidationMessage(tool string, err error) string {
 	}
 	var verr *core.PosterValidationError
 	if errors.As(err, &verr) {
-		if verr.Param == core.PosterParamPosterID || verr.Param == core.PosterParamName || verr.Param == core.PosterParamPoster || verr.Param == core.PosterParamConversation {
+		if verr.Param == core.PosterParamPosterID || verr.Param == core.PosterParamName || verr.Param == core.PosterParamPoster || verr.Param == core.PosterParamConversation || verr.Param == core.PosterParamIDs {
 			return tool + ": " + string(verr.Param) + ": " + verr.Reason
 		}
 		return tool + ": " + string(verr.Param) + " " + verr.Reason
@@ -1959,7 +1987,7 @@ type conversationMembersArgs struct {
 	Cursor       string  `json:"cursor,omitempty"`
 }
 
-// membershipClosureError renders an error returned FROM a membership
+// membershipClosureError renders an error returned FROM a membership or fetch
 // closure as a tool error (recording nothing: closure results are never
 // mcp_handler rejections). A caller refusal is its bare fixed text — no
 // tool-name prefix, no request_id line, never the declared value —
@@ -2042,4 +2070,45 @@ func handleConversationMembers(ctx context.Context, req *sdk.CallToolRequest, fn
 		return membershipClosureError(conversationMembersToolName, err), nil
 	}
 	return renderConversationMembersPage(page)
+}
+
+// fetchInputSchema leaves presence, count and range to shared core validation.
+// Caller declaration is out of band, never a tool argument.
+const fetchInputSchema = `{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "ids": {"type": "array", "items": {"type": "integer"}, "description": "item_id values from query constituents or matched_constituents; 1 to 1000 IDs on a fresh call"},
+    "cursor": {"type": "string", "description": "opaque resume token from a prior recall_fetch response; exclusive with ids"}
+  }
+}`
+
+// fetchArgs preserves omitted versus explicitly empty IDs and decodes directly
+// into int64 values from the raw arguments, without floating-point conversion.
+type fetchArgs struct {
+	IDs    *[]int64 `json:"ids,omitempty"`
+	Cursor string   `json:"cursor,omitempty"`
+}
+
+// handleFetch follows the membership boundary: validate before reading this
+// request's caller and invoking core; closure errors never stamp a rejection.
+func handleFetch(ctx context.Context, req *sdk.CallToolRequest, fn FetchFunc, rec ...RejectionRecorderFunc) (*sdk.CallToolResult, error) {
+	record := recorderFrom(rec)
+	rawArgs := req.Params.Arguments
+	var args fetchArgs
+	if len(rawArgs) > 0 {
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
+			return handlerRejection(record, fetchToolName, rawArgs, fetchToolName+": invalid arguments: "+err.Error())
+		}
+	}
+	coreReq := core.FetchRequest{IDs: args.IDs, Cursor: args.Cursor}
+	if err := core.ValidateFetchRequest(coreReq); err != nil {
+		return handlerRejection(record, fetchToolName, rawArgs, posterValidationMessage(fetchToolName, err))
+	}
+	coreReq.Caller = callerFrom(req)
+	response, err := fn(ctx, coreReq)
+	if err != nil {
+		return membershipClosureError(fetchToolName, err), nil
+	}
+	return renderFetchResponse(response)
 }

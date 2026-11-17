@@ -448,6 +448,7 @@ func TestRequestEnd_IsTopicWriteTool(t *testing.T) {
 		topicOwnersToolName:      false,
 		topicSearchToolName:      false,
 		"recall_query":           false,
+		fetchToolName:            false,
 		"":                       false,
 	} {
 		if got := IsTopicWriteTool(name); got != want {

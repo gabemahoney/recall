@@ -1124,6 +1124,9 @@ func runErrorCaseEntry(ctx context.Context, h *Handle, entry QueryEntry, queryOp
 	// still surfaces its value and stack in the test output instead of only
 	// the generic internal-error text. RunEntry has no *testing.T to log to.
 	deps := mcp.Deps{
+		Fetch: func(context.Context, core.FetchRequest) (*core.FetchResponse, error) {
+			return &core.FetchResponse{Messages: []core.FetchMessage{}, NotFound: []int64{}, Changed: []int64{}}, nil
+		},
 		Diagnostics: os.Stderr,
 		Query: func(qctx context.Context, req core.PageRequest) (*core.Page, error) {
 			return core.QueryPage(qctx, h.Store, req, OpenVisibility, queryOpts...)

@@ -22,6 +22,9 @@ package acceptance
 // two more legs of the same rows, with expectations from testkit's
 // membership expectations (testkit/membership_expectations.go) and the
 // roster.
+// Fetch has opt-in roster, mode/config and mutation rows below: actual partial
+// cursors are replayed by current callers, with same-ID byte equality against a
+// never-present twin and deletion, and no query/invocation logging side effects.
 //
 // Groups, by top-level test:
 //
@@ -141,7 +144,9 @@ package acceptance
 // parent for its parallel subtests (matrixContext).
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"maps"
@@ -151,6 +156,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gabemahoney/recall/internal/availability"
 	"github.com/gabemahoney/recall/internal/config"
@@ -184,6 +190,487 @@ const (
 
 // matrixSurfaces are the two surfaces, in subtest order.
 var matrixSurfaces = []string{testkit.StatusSurfaceCLI, testkit.StatusSurfaceMCP}
+
+// Fetch rows use their own deployments: the long-body overlay never changes
+// the query matrix's inputs or expected values.
+func matrixFetchItems(d *testkit.MatrixDeployment) map[int64]coretype.Item {
+	out := map[int64]coretype.Item{}
+	for _, it := range d.Items {
+		out[it.ID] = it
+	}
+	for _, items := range d.AdminOnly {
+		for _, it := range items {
+			out[it.ID] = it
+		}
+	}
+	return out
+}
+
+func matrixFetchIDs(d *testkit.MatrixDeployment, heads []int64) []int64 {
+	ids := slices.Sorted(maps.Keys(matrixFetchItems(d)))
+	return append(slices.Clone(heads), slices.DeleteFunc(ids, func(id int64) bool { return slices.Contains(heads, id) })...)
+}
+
+func requireMatrixFetch(t *testing.T, r testkit.FetchResult) *core.FetchResponse {
+	t.Helper()
+	if r.Rejected() || r.Page == nil {
+		t.Fatalf("expected accepted fetch: %s", r)
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(r.Output, &fields); err != nil {
+		t.Fatal("fetch JSON does not decode")
+	}
+	if _, ok := fields["request_id"]; ok {
+		t.Error("fetch carries request_id")
+	}
+	if _, ok := fields["results"]; ok {
+		t.Error("fetch carries query results")
+	}
+	return r.Page
+}
+
+func assertMatrixFetchRefusal(t *testing.T, r testkit.FetchResult, text string) {
+	t.Helper()
+	want := text
+	if r.Surface == testkit.StatusSurfaceCLI {
+		want = "recall: " + text + "\n"
+	}
+	wrongShape := r.Surface == testkit.StatusSurfaceCLI && r.ExitCode != 1 || r.Surface == testkit.StatusSurfaceMCP && !r.IsError
+	if !r.Rejected() || wrongShape || r.Page != nil || len(r.Output) != 0 || r.ErrText != want {
+		t.Errorf("%s: caller refusal differs from fixed empty-result contract", r.Surface)
+	}
+}
+
+// The cursor is actually issued by a surface; only its state is inspected here.
+// The exhaustive closed wire-field audit remains in the core tests.
+func matrixFetchCursor(t *testing.T, r testkit.FetchResult, pending []int64) *core.FetchCursor {
+	t.Helper()
+	p := requireMatrixFetch(t, r)
+	c, err := core.DecodeFetchCursor(r.NextCursor())
+	if err != nil || !p.HasMore || c == nil || c.Position <= 0 || !slices.Equal(c.IDs, pending) {
+		t.Fatal("fetch did not issue a positive-position cursor with the pending IDs")
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(r.NextCursor())
+	if err != nil || len(raw) < 2 {
+		t.Fatal("issued cursor has no wire payload")
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw[1:], &fields); err != nil {
+		t.Fatal("issued cursor payload is not JSON")
+	}
+	keys := slices.Sorted(maps.Keys(fields))
+	if !slices.Equal(keys, []string{"Digest", "IDs", "Op", "Position"}) {
+		t.Error("issued fetch cursor has unexpected payload fields")
+	}
+	return c
+}
+
+// Verify every requested answer against stored fixture values and roster access,
+// including the suffix expected when starting from an admin-issued cursor.
+func matrixFetchWalk(t *testing.T, d *testkit.MatrixDeployment, surface string, req testkit.FetchRequest, ids []int64, position int, visible map[int64]bool) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), matrixTimeout)
+	defer cancel()
+	items := matrixFetchItems(d)
+	texts := map[int64]string{}
+	var found, missing []int64
+	for _, id := range ids {
+		if visible[id] {
+			found = append(found, id)
+		} else {
+			missing = append(missing, id)
+		}
+	}
+	var gotFound, gotMissing []int64
+	for {
+		if ctx.Err() != nil {
+			t.Fatal("fetch chain did not finish before its deadline")
+		}
+		r := d.FetchOn(t, ctx, surface, req)
+		p := requireMatrixFetch(t, r)
+		if len(p.Changed) != 0 {
+			t.Fatal("unchanged matrix fixture classified as changed")
+		}
+		gotMissing = append(gotMissing, p.NotFound...)
+		for _, m := range p.Messages {
+			it, ok := items[m.ItemID]
+			if !ok || !visible[m.ItemID] {
+				t.Fatal("fetch returned an invisible or unrequested item")
+			}
+			if !slices.Contains(found, m.ItemID) {
+				t.Fatal("fetch returned an unrequested item")
+			}
+			if _, seen := texts[m.ItemID]; !seen {
+				gotFound = append(gotFound, m.ItemID)
+			}
+			start := 0
+			if len(ids) > 0 && m.ItemID == ids[0] {
+				start = position
+			}
+			if m.TextOffset != nil && (*m.TextOffset != start+utf8.RuneCountInString(texts[m.ItemID]) || m.TextFullLength == nil || *m.TextFullLength != utf8.RuneCountInString(it.Text)) {
+				t.Fatal("fetch Piece offset/full length differs from fixture")
+			}
+			texts[m.ItemID] += m.Text
+		}
+		if !p.HasMore {
+			if r.NextCursor() != "" {
+				t.Fatal("terminal fetch has cursor")
+			}
+			break
+		}
+		if r.NextCursor() == "" || r.NextCursor() == req.Cursor || len(p.Messages)+len(p.NotFound) == 0 {
+			t.Fatal("fetch chain made no progress")
+		}
+		req = testkit.FetchRequest{Cursor: r.NextCursor(), Caller: req.Caller}
+	}
+	if !slices.Equal(gotFound, found) || !slices.Equal(gotMissing, missing) {
+		t.Error("fetch classifications/order differ from the roster")
+	}
+	for _, id := range found {
+		want := []rune(items[id].Text)
+		if id == ids[0] {
+			want = want[position:]
+		}
+		if texts[id] != string(want) {
+			t.Errorf("fetch body for item %d differs from the fixture suffix", id)
+		}
+	}
+}
+
+func assertFetchLogsUnchanged(t *testing.T, d *testkit.MatrixDeployment, before fetchLogState, inv int) {
+	t.Helper()
+	if !reflect.DeepEqual(fetchLogs(t, d.StateDir), before) {
+		t.Error("fetch changed query log tables")
+	}
+	if invocationRows(t, t.Context(), d.StateDir) != inv {
+		t.Error("fetch success/caller/cursor refusal wrote invocation_log")
+	}
+}
+
+// Every roster state reads fresh and presents an admin's actual partial cursor
+// on both surfaces, including stale/admin-only/zero-visible populations.
+func TestVisibilityMatrix_FetchRoster(t *testing.T) {
+	t.Parallel()
+	roster := append(slices.Clone(testkit.CallerRoster), testkit.CallerRosterNotRecognized...)
+	for _, rg := range testkit.MatrixRosterGroups(roster) {
+		t.Run(rg.Name, func(t *testing.T) {
+			t.Parallel()
+			opts := rg.Options()
+			opts.NoStart, opts.QueryLog = true, true
+			d := testkit.StartVisibilityMatrix(t, opts)
+			heads := d.PrepareFetch(t)
+			d.Start(t)
+			ids := matrixFetchIDs(d, heads)
+			before, inv := fetchLogs(t, d.StateDir), invocationRows(t, t.Context(), d.StateDir)
+			issued := d.FetchOn(t, t.Context(), testkit.StatusSurfaceCLI, testkit.FetchRequest{IDs: &ids, Caller: d.Admin()})
+			cursor := matrixFetchCursor(t, issued, ids)
+			entries := slices.Clone(rg.Entries)
+			if !slices.ContainsFunc(entries, func(e testkit.CallerRosterEntry) bool { return e.Admin() }) {
+				entries = append(entries, testkit.RosterAdmin)
+			}
+			for _, e := range entries {
+				t.Run(matrixBullet(e, rg.Membership)+"/"+e.Name, func(t *testing.T) {
+					for _, surface := range matrixSurfaces {
+						t.Run(surface, func(t *testing.T) {
+							for _, continued := range []bool{false, true} {
+								req := testkit.FetchRequest{IDs: &ids, Caller: d.Caller(e)}
+								pos := 0
+								if continued {
+									req.IDs, req.Cursor, pos = nil, issued.NextCursor(), cursor.Position
+								}
+								if e.Refusal != "" {
+									assertMatrixFetchRefusal(t, d.FetchOn(t, t.Context(), surface, req), e.Refusal)
+								} else {
+									matrixFetchWalk(t, d, surface, req, ids, pos, matrixVisibleItems(d, e))
+								}
+							}
+						})
+					}
+				})
+			}
+			assertFetchLogsUnchanged(t, d, before, inv)
+		})
+	}
+}
+
+// Same numeric ID and same positive-position token under hidden, edited-hidden,
+// deleted and physically absent storage, with a visible long successor.
+func TestVisibilityMatrix_FetchMutations(t *testing.T) {
+	t.Parallel()
+	for _, mutation := range []string{"hide", "delete", "edit"} {
+		t.Run(mutation, func(t *testing.T) {
+			t.Parallel()
+			d := testkit.StartVisibilityMatrix(t, testkit.MatrixOptions{NoStart: true, QueryLog: true})
+			heads := d.PrepareFetch(t)
+			d.Start(t)
+			ids := []int64{heads[0], heads[1], d.ConversationItems(testkit.JSONLChannelTwo)[1].ID}
+			var absent *testkit.MatrixDeployment
+			if mutation == "hide" {
+				absent = testkit.StartVisibilityMatrix(t, testkit.MatrixOptions{NoStart: true, QueryLog: true})
+				if twinHeads := absent.PrepareFetch(t); !slices.Equal(twinHeads, heads) {
+					t.Fatal("matrix twin IDs differ")
+				}
+				absent.Start(t)
+				ids[0] = d.AddFetchHead(t, matrixContext(t))
+				s, err := store.Open(absent.StateDir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				exists, err := s.ItemExistsByID(t.Context(), ids[0])
+				s.Close()
+				if err != nil || exists {
+					t.Fatal("absent twin has held the new head ID")
+				}
+			}
+			before, inv := fetchLogs(t, d.StateDir), invocationRows(t, t.Context(), d.StateDir)
+			issuer := d.Admin()
+			if mutation == "hide" {
+				issuer = d.Caller(testkit.RosterBotFresh)
+			}
+			issued := d.FetchOn(t, t.Context(), testkit.StatusSurfaceMCP, testkit.FetchRequest{IDs: &ids, Caller: issuer})
+			matrixFetchCursor(t, issued, ids)
+			if len(issued.Page.Messages) != 1 || issued.Page.Messages[0].Text == "" {
+				t.Fatal("mutation premise lacks a real Piece")
+			}
+			newText := testkit.FetchSurfaceLongText() + testkit.JSONLTextEditedFinal
+			caller := d.Admin()
+			if mutation == "hide" {
+				// The bot initially sees the head, then loses it through a real
+				// membership cycle, while channel two remains a positive control.
+				d.AppendScript(t, matrixContext(t), testkit.JSONLScriptJoin, testkit.JSONLScriptLeave)
+				absent.AppendScript(t, matrixContext(t), testkit.JSONLScriptJoin, testkit.JSONLScriptLeave)
+				caller = d.Caller(testkit.RosterBotFresh)
+			}
+			var hiddenFresh, hiddenContinued map[string]testkit.FetchResult
+			read := func(req testkit.FetchRequest) map[string]testkit.FetchResult {
+				rs := map[string]testkit.FetchResult{}
+				for _, s := range matrixSurfaces {
+					rs[s] = d.FetchOn(t, t.Context(), s, req)
+					requireMatrixFetch(t, rs[s])
+				}
+				if err := testkit.CheckFetchEquivalence(rs); err != nil {
+					t.Fatal(err)
+				}
+				return rs
+			}
+			fresh := testkit.FetchRequest{IDs: &ids, Caller: caller}
+			cont := testkit.FetchRequest{Cursor: issued.NextCursor(), Caller: caller}
+			if mutation == "hide" {
+				// Admin still sees the exact same ID while the bot gets not_found.
+				admin := d.FetchOn(t, t.Context(), testkit.StatusSurfaceCLI, testkit.FetchRequest{IDs: &ids, Caller: d.Admin()})
+				if requireMatrixFetch(t, admin).Messages[0].ItemID != ids[0] {
+					t.Fatal("hidden-present admin control missing")
+				}
+				hiddenFresh, hiddenContinued = read(fresh), read(cont)
+				for _, rs := range []map[string]testkit.FetchResult{hiddenFresh, hiddenContinued} {
+					for _, r := range rs {
+						if !slices.Equal(r.Page.NotFound, ids[:1]) || len(r.Page.Changed) != 0 || len(r.Page.Messages) == 0 || r.Page.Messages[0].ItemID != ids[1] || !r.Page.HasMore || r.NextCursor() == "" {
+							t.Fatal("hidden comparison lacks visible records/live successor cursor")
+						}
+					}
+				}
+				absentBefore, absentInv := fetchLogs(t, absent.StateDir), invocationRows(t, t.Context(), absent.StateDir)
+				for _, pair := range []struct {
+					req  testkit.FetchRequest
+					want map[string]testkit.FetchResult
+				}{{fresh, hiddenFresh}, {cont, hiddenContinued}} {
+					for _, surface := range matrixSurfaces {
+						r := absent.FetchOn(t, t.Context(), surface, pair.req)
+						requireMatrixFetch(t, r)
+						if !bytes.Equal(r.Output, pair.want[surface].Output) {
+							t.Error("hidden/never-present responses differ, including live cursor")
+						}
+					}
+				}
+				assertFetchLogsUnchanged(t, absent, absentBefore, absentInv)
+			}
+			if mutation == "delete" {
+				d.MutateFetch(t, matrixContext(t), ids[0], nil)
+			} else {
+				d.MutateFetch(t, matrixContext(t), ids[0], &newText)
+			}
+			for _, surface := range matrixSurfaces {
+				r := d.FetchOn(t, t.Context(), surface, cont)
+				p := requireMatrixFetch(t, r)
+				if mutation == "edit" {
+					if !slices.Equal(p.Changed, ids[:1]) || len(p.NotFound) != 0 {
+						t.Fatal("visible edited head was not changed")
+					}
+				} else if !slices.Equal(p.NotFound, ids[:1]) || len(p.Changed) != 0 {
+					t.Fatal("hidden/deleted head was not not_found")
+				}
+				for _, m := range p.Messages {
+					if m.ItemID == ids[0] {
+						t.Fatal("old chain returned a new-version Piece")
+					}
+				}
+				// The returned successor prefix and its actual continuation finish
+				// the later pending IDs without returning another head Piece.
+				visible := itemIDs(d.ConversationItems(testkit.JSONLChannelTwo)...)
+				if r.NextCursor() == "" {
+					t.Fatal("mutation response has no live successor")
+				}
+				c := matrixFetchCursor(t, r, ids[1:])
+				want := []rune(matrixFetchItems(d)[ids[1]].Text)
+				if len(p.Messages) != 1 || p.Messages[0].ItemID != ids[1] || p.Messages[0].Text != string(want[:c.Position]) {
+					t.Fatal("mutation successor prefix differs from the fixture")
+				}
+				matrixFetchWalk(t, d, surface, testkit.FetchRequest{Cursor: r.NextCursor(), Caller: caller}, c.IDs, c.Position, visible)
+				if mutation == "hide" && !bytes.Equal(r.Output, hiddenContinued[surface].Output) {
+					t.Error("hidden-plus-edited continuation differs, including cursor")
+				}
+				if mutation == "hide" {
+					if edited := d.FetchOn(t, t.Context(), surface, fresh); !bytes.Equal(edited.Output, hiddenFresh[surface].Output) {
+						t.Error("hidden-plus-edited fresh bytes differ")
+					}
+				}
+				if mutation == "edit" {
+					one := ids[:1]
+					matrixFetchWalk(t, d, surface, testkit.FetchRequest{IDs: &one, Caller: caller}, one, 0, itemIDs(matrixFetchItems(d)[ids[0]]))
+				}
+			}
+			if mutation == "hide" {
+				// Deletion propagates to physical absence. Reuse the exact ID and
+				// issuer's token; both complete response bytes must stay identical.
+				d.MutateFetch(t, matrixContext(t), ids[0], nil)
+				for _, pair := range []struct {
+					req  testkit.FetchRequest
+					want map[string]testkit.FetchResult
+				}{{fresh, hiddenFresh}, {cont, hiddenContinued}} {
+					for s, r := range read(pair.req) {
+						if !bytes.Equal(r.Output, pair.want[s].Output) {
+							t.Error("hidden/deleted/absent fetch bytes differ, including cursor")
+						}
+					}
+				}
+			}
+			assertFetchLogsUnchanged(t, d, before, inv)
+		})
+	}
+}
+
+func TestVisibilityMatrix_FetchModes(t *testing.T) {
+	t.Parallel()
+	for _, mode := range []string{"open", "disabled", "missing_visibility"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			var d *testkit.MatrixDeployment
+			var ids []int64
+			if mode == "open" {
+				d, ids = testkit.StartOpenFetchMatrix(t)
+			} else {
+				d = testkit.StartVisibilityMatrix(t, testkit.MatrixOptions{NoStart: true, QueryLog: true})
+				heads := d.PrepareFetch(t)
+				ids = matrixFetchIDs(d, heads)
+				if mode == "disabled" {
+					d.SetVisibility(t, testkit.VisibilityDisabled())
+				}
+				d.Start(t)
+			}
+			issued := d.FetchOn(t, t.Context(), testkit.StatusSurfaceCLI, testkit.FetchRequest{IDs: &ids, Caller: d.Admin()})
+			c := matrixFetchCursor(t, issued, ids)
+			if mode == "missing_visibility" {
+				restartWithoutVisibility(t, d)
+			}
+			before, inv := fetchLogs(t, d.StateDir), invocationRows(t, t.Context(), d.StateDir)
+			all := itemIDs(slices.Collect(maps.Values(matrixFetchItems(d)))...)
+			var baseline []byte
+			for _, e := range []testkit.CallerRosterEntry{testkit.RosterAdmin, testkit.RosterBotFresh, testkit.RosterNothingDeclared, testkit.RosterUnknownPoster, rosterEntryDeclaring(t, testkit.RosterDeclaresWrongSecret)} {
+				for _, surface := range matrixSurfaces {
+					for _, continued := range []bool{false, true} {
+						req := testkit.FetchRequest{IDs: &ids, Caller: d.Caller(e)}
+						pos := 0
+						if continued {
+							req.IDs, req.Cursor, pos = nil, issued.NextCursor(), c.Position
+						}
+						r := d.FetchOn(t, t.Context(), surface, req)
+						if mode == "missing_visibility" && !e.Admin() {
+							assertMatrixFetchRefusal(t, r, core.RefusalVisibilityConfigMissing)
+							continue
+						}
+						requireMatrixFetch(t, r)
+						warn := ""
+						if mode == "disabled" && surface == testkit.StatusSurfaceCLI {
+							warn = testkit.PosterDisabledModeWarning + "\n"
+						}
+						if r.ErrText != warn {
+							t.Error("fetch mode warning differs from the exact contract")
+						}
+						if !continued {
+							if baseline == nil {
+								baseline = r.Output
+							} else if !bytes.Equal(baseline, r.Output) {
+								t.Error("unrestricted fetch stdout changes with caller/surface")
+							}
+						}
+						matrixFetchWalk(t, d, surface, req, ids, pos, all)
+					}
+				}
+			}
+			assertFetchLogsUnchanged(t, d, before, inv)
+		})
+	}
+}
+
+// These CLI config checks deliberately start no served subprocess. Each cursor
+// is first issued by a real CLI fetch, before the deployment is made invalid.
+func TestVisibilityMatrix_FetchInvalidConfig(t *testing.T) {
+	t.Parallel()
+	for _, variant := range []string{"visibility", "connectors", "pair", "missing_connectors"} {
+		t.Run(variant, func(t *testing.T) {
+			t.Parallel()
+			d := testkit.StartVisibilityMatrix(t, testkit.MatrixOptions{NoStart: true, QueryLog: true})
+			ids := d.PrepareFetch(t)
+			issued := d.FetchOn(t, t.Context(), testkit.StatusSurfaceCLI, testkit.FetchRequest{IDs: &ids, Caller: d.Admin()})
+			matrixFetchCursor(t, issued, ids)
+			var files, planted []string
+			switch variant {
+			case "visibility":
+				f := testkit.VisibilityInvalidUnknownKey()
+				d.SetVisibility(t, f)
+				files, planted = []string{config.VisibilityConfigPath(d.StateDir)}, f.Planted
+			case "connectors":
+				f := testkit.ConnectorsInvalidUnknownKey()
+				d.SetConnectors(t, f)
+				files, planted = []string{config.ConnectorsConfigPath(d.StateDir)}, f.Planted
+			case "pair":
+				f := testkit.ConfigPairCycleOverMaxAge()
+				f.Write(t, d.StateDir)
+				files, planted = []string{config.ConnectorsConfigPath(d.StateDir), config.VisibilityConfigPath(d.StateDir)}, f.Planted
+			case "missing_connectors":
+				d.SetConnectors(t, testkit.ConnectorsAbsent())
+				files = []string{config.ConnectorsConfigPath(d.StateDir)}
+			}
+			before, inv := fetchLogs(t, d.StateDir), invocationRows(t, t.Context(), d.StateDir)
+			var first string
+			for _, e := range []testkit.CallerRosterEntry{testkit.RosterAdmin, testkit.RosterBotFresh, testkit.RosterNothingDeclared, testkit.RosterUnknownPoster, rosterEntryDeclaring(t, testkit.RosterDeclaresWrongSecret)} {
+				for _, req := range []testkit.FetchRequest{{IDs: &ids, Caller: d.Caller(e)}, {Cursor: issued.NextCursor(), Caller: d.Caller(e)}} {
+					r := d.FetchOn(t, t.Context(), testkit.StatusSurfaceCLI, req)
+					if !r.Rejected() || r.ExitCode != 1 || len(r.Output) != 0 || r.Page != nil {
+						t.Error("invalid-config fetch was not an empty-output refusal")
+					}
+					testkit.AssertNoSecrets(t, "fetch config refusal", []byte(r.ErrText), d.Secrets.AdminSecret, d.WrongSecretValue())
+					for _, f := range files {
+						if !strings.Contains(r.ErrText, f) {
+							t.Error("config refusal does not name its file")
+						}
+					}
+					for _, p := range planted {
+						if strings.Contains(r.ErrText, p) {
+							t.Error("config refusal echoes a planted value")
+						}
+					}
+					if first == "" {
+						first = r.ErrText
+					} else if r.ErrText != first {
+						t.Error("config refusal changed with caller/fresh-versus-continued request")
+					}
+				}
+			}
+			assertFetchLogsUnchanged(t, d, before, inv)
+		})
+	}
+}
 
 // matrixReplayModes are the modes whose admin-issued cursor a refused
 // caller presents: a browse cursor, and a hybrid one for the ranked

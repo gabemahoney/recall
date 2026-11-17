@@ -68,6 +68,7 @@ import (
 var posterCLINames = map[core.PosterParam]string{
 	core.PosterParamPosterID:     "<poster-id>",
 	core.PosterParamConversation: "<conversation-ref>",
+	core.PosterParamIDs:          "<item-id>",
 	core.PosterParamName:         "<name>",
 	core.PosterParamExact:        "--exact",
 	core.PosterParamBot:          "--bot",

@@ -18,7 +18,7 @@ package main
 //     these rows pin that the class, the exit code and the bytes printed
 //     stay as they were;
 //   - cli_validation for run-phase, pre-core input-validation rejections
-//     stamped inside query.go, annotate.go, poster.go and membership.go;
+//     stamped inside query.go, annotate.go, poster.go, membership.go and fetch.go;
 //   - NO classification (present==false) for an unstamped run-phase error
 //     (environment resolution failing on a state-dir that is a regular file,
 //     unwrapped), for the poster and membership core results
@@ -73,6 +73,10 @@ const classifyStateDirToken = "<state-dir>"
 // the execute funnel: each error row names its expected class via a core
 // constant, and the no-class rows assert present==false.
 func TestExecute_ClassificationTable(t *testing.T) {
+	tooManyFetchIDs := []string{"fetch"}
+	for range core.MaxFetchIDs + 1 {
+		tooManyFetchIDs = append(tooManyFetchIDs, "1")
+	}
 	tests := []struct {
 		name string
 		args []string
@@ -81,6 +85,48 @@ func TestExecute_ClassificationTable(t *testing.T) {
 		want        core.RejectionClass
 		wantPresent bool
 	}{
+		// Fetch's type checks belong to cli_parse; exposed core validation
+		// belongs to cli_validation, including a negative ID after --.
+		{
+			name: "cli_parse/fetch_noninteger", args: []string{"fetch", "word"},
+			want: core.RejectionCLIParse, wantPresent: true,
+		},
+		{
+			name: "cli_parse/fetch_int64_overflow", args: []string{"fetch", "9223372036854775808"},
+			want: core.RejectionCLIParse, wantPresent: true,
+		},
+		{
+			name: "cli_parse/fetch_bare_negative", args: []string{"fetch", "-1"},
+			want: core.RejectionCLIParse, wantPresent: true,
+		},
+		{
+			name: "cli_parse/fetch_query_flag", args: []string{"fetch", "1", "--k", "1"},
+			want: core.RejectionCLIParse, wantPresent: true,
+		},
+		{
+			name: "cli_parse/fetch_invalid_presentation", args: []string{"fetch", "1", "--json=maybe"},
+			want: core.RejectionCLIParse, wantPresent: true,
+		},
+		{
+			name: "cli_validation/fetch_missing_ids_empty_cursor", args: []string{"fetch", "--cursor="},
+			want: core.RejectionCLIValidation, wantPresent: true,
+		},
+		{
+			name: "cli_validation/fetch_supplied_count", args: tooManyFetchIDs,
+			want: core.RejectionCLIValidation, wantPresent: true,
+		},
+		{
+			name: "cli_validation/fetch_range", args: []string{"fetch", "0"},
+			want: core.RejectionCLIValidation, wantPresent: true,
+		},
+		{
+			name: "cli_validation/fetch_negative_after_separator", args: []string{"fetch", "--", "-1"},
+			want: core.RejectionCLIValidation, wantPresent: true,
+		},
+		{
+			name: "cli_validation/fetch_cursor_with_ids", args: []string{"fetch", "--cursor", "any-token", "1"},
+			want: core.RejectionCLIValidation, wantPresent: true,
+		},
 		// --- cli_parse: unset-marker shapes (unknown command, Args rejection) ---
 		{
 			name:        "cli_parse/unknown_command",
@@ -569,8 +615,9 @@ func TestExecute_PosterCoreResultsNoClass(t *testing.T) {
 		t.Fatalf("encode query cursor: %v", err)
 	}
 	tests := []struct {
-		name string
-		args []string
+		name      string
+		args      []string
+		connector bool
 	}{
 		{name: "poster_get_not_found", args: []string{"poster", "get", testkit.PosterPagingAbsentID}},
 		{name: "poster_list_query_cursor", args: []string{"poster", "list", "--cursor", queryCursor}},
@@ -579,11 +626,22 @@ func TestExecute_PosterCoreResultsNoClass(t *testing.T) {
 		{name: "poster_lookup_query_cursor", args: []string{"poster", "lookup", "--cursor", queryCursor}},
 		{name: "poster_conversations_query_cursor", args: []string{"poster", "conversations", "--cursor", queryCursor}},
 		{name: "conversation_members_query_cursor", args: []string{"conversation", "members", "--cursor", queryCursor}},
+		{name: "fetch_malformed_cursor", args: []string{"fetch", "--cursor", "malformed"}},
+		{name: "fetch_query_cursor", args: []string{"fetch", "--cursor", queryCursor}},
+		{name: "fetch_caller_refusal", args: []string{"fetch", "1"}, connector: true},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			isolate(t)
-			args := append([]string{"--state-dir", filepath.Join(t.TempDir(), "s")}, tc.args...)
+			stateDir := filepath.Join(t.TempDir(), "s")
+			if tc.connector {
+				if err := os.MkdirAll(stateDir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				testkit.ConnectorsSingleDisabled(filepath.Join(t.TempDir(), "absent.jsonl")).Write(t, stateDir)
+				testkit.VisibilityEmpty().Write(t, stateDir)
+			}
+			args := append([]string{"--state-dir", stateDir}, tc.args...)
 			code, _, stderr, cls := runExecute(t, args...)
 			if code != 1 {
 				t.Fatalf("exit %d, want 1. stderr=%q", code, stderr)

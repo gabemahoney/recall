@@ -3,7 +3,8 @@ package mcp
 // Result rendering for the MCP surface.
 // Two shapes:
 //
-//   - renderPage marshals the shared *core.Page as JSON and returns
+//   - renderPage and renderFetchResponse encode the shared *core.Page and
+//     *core.FetchResponse as JSON, including a trailing newline, and return
 //     it as BOTH structured (StructuredContent — the machine
 //     contract, byte-identical to the CLI's --json output) and
 //     unstructured (a single TextContent carrying the same JSON
@@ -53,6 +54,21 @@ func renderPage(page *core.Page) (*sdk.CallToolResult, error) {
 			&sdk.TextContent{Text: string(buf)},
 		},
 		StructuredContent: page,
+	}, nil
+}
+
+// renderFetchResponse attaches the shared encoder's exact bytes, including its
+// trailing newline, and the same response value as structured content.
+func renderFetchResponse(response *core.FetchResponse) (*sdk.CallToolResult, error) {
+	buf, err := core.EncodeFetchResponse(response)
+	if err != nil {
+		return toolError(fmt.Sprintf("%s: encode result: %v", fetchToolName, err)), nil
+	}
+	return &sdk.CallToolResult{
+		Content: []sdk.Content{
+			&sdk.TextContent{Text: string(buf)},
+		},
+		StructuredContent: response,
 	}, nil
 }
 

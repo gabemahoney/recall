@@ -1,13 +1,13 @@
 # MCP tools
 
-The MCP surface carries nineteen tools, through the official
+The MCP surface carries twenty tools, through the official
 `modelcontextprotocol/go-sdk`, identically on both transports:
 `recall_query`, `recall_annotate` ([Query and annotate](query.md)),
 `recall_status` ([Status](status.md#recall_status)), `recall_poster_list`,
 `recall_poster_get`, `recall_poster_lookup` ([Poster records](posters.md)),
 `recall_poster_conversations`, `recall_conversation_members`
-([Conversation membership](membership.md)), and `recall_topic_usage`,
-`recall_topic_add`, `recall_topic_remove`, `recall_topic_delete`,
+([Conversation membership](membership.md)), `recall_fetch` ([Fetch](fetch.md)),
+and `recall_topic_usage`, `recall_topic_add`, `recall_topic_remove`, `recall_topic_delete`,
 `recall_topic_get`, `recall_topic_list`, `recall_topic_owners`,
 `recall_topic_search`, `recall_topic_alias_add`, `recall_topic_alias_remove`
 and `recall_topic_merge` ([Topics](topic-overview.md)). Each tool's section there gives
@@ -63,11 +63,12 @@ are unaffected.
   meaning is the CLI's ([Caller declaration](surfaces.md#caller-declaration)),
   and serve never logs or records a request header.
 - **Results.** A tool that mirrors a CLI command returns its result in
-  `structuredContent` and as the text of one `TextContent`. For `recall_query`,
-  that text is byte-identical to CLI `--json`, including the trailing newline.
-  Its [page size cap](pagination.md#query-page-size) counts this text once;
-  the `structuredContent` duplicate is not counted separately. Other tools'
-  text matches CLI `--json` without its final newline.
+  `structuredContent` and as the text of one `TextContent`. For `recall_query`
+  and `recall_fetch`, that text is byte-identical to CLI `--json`, including
+  the trailing newline. The [query cap](pagination.md#query-page-size) and
+  [fetch bound](fetch.md#response-bound) count this text once; the
+  `structuredContent` duplicate is not counted separately. Other tools' text
+  matches CLI `--json` without its final newline.
 - **Refusals** are tool errors (`isError` results, not protocol errors). The
   caller, admin and Topic refusals are bare text, without a tool-name prefix;
   every other error carries `<tool>: `.
@@ -82,7 +83,7 @@ recall mcp-stdio [--mcp-port <port>] [--state-dir <path>]
 ```
 
 Bridge a stdio MCP client to the `recall serve` MCP surface at
-`127.0.0.1:<--mcp-port>`, so a standard stdio client drives the same nineteen
+`127.0.0.1:<--mcp-port>`, so a standard stdio client drives the same twenty
 tools against live resident state. The bridge carries no tool logic:
 
 - **`initialize`, `server/discover` and `tools/list` are answered by the
@@ -113,8 +114,8 @@ port. The model driving the bridge never sees the header and cannot set it. A
 bridge with no declaration sends no header: the poster record tools and
 `recall_status` work (status shows service-level health only in an enforced
 connector deployment or under a config problem); in an enforced connector deployment
-with valid config and `visibility.yaml`, `recall_query` and the membership
-tools return `caller identity missing`; and in any connector deployment
+with valid config and `visibility.yaml`, `recall_query`, `recall_fetch` and
+the membership tools return `caller identity missing`; and in any connector deployment
 `recall_annotate` returns `admin caller required`. A declaration that cannot be
 sent as a header value is refused at start, before anything is dialled, with
 exit 1 (`cli_validation`):

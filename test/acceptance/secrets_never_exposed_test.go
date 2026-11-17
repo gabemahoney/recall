@@ -5,6 +5,8 @@ package acceptance
 // generated at run time; the sweep looks for each raw value with
 // testkit.AssertNoSecrets, which reports a location and a match count,
 // never a value.
+// Fetch joins with fresh/continued/rejected calls on both surfaces, including
+// complete MCP results, actual cursor wire/decoded payloads and durable rows.
 //
 // TestSecretsNeverExposed_ServeAndSurfaces runs real serves in a
 // connector deployment (the connector fixture, fake sidecars, the
@@ -153,6 +155,7 @@ package acceptance
 import (
 	"context"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -448,6 +451,136 @@ func invocationRows(t *testing.T, ctx context.Context, stateDir string) int {
 		t.Fatalf("read invocation_log: %v", err)
 	}
 	return len(rows)
+}
+
+// Fetch joins the existing sweep with its raw CLI outcome and complete MCP
+// result, including every content block and structured output before decoding.
+func sweepFetch(t *testing.T, sw *neverExposedSweep, d *testkit.MatrixDeployment, surface string, req testkit.FetchRequest) testkit.FetchResult {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), testkit.SurfaceCallTimeout)
+	defer cancel()
+	var r testkit.FetchResult
+	var err error
+	if surface == testkit.StatusSurfaceCLI {
+		r, err = testkit.RunCLIFetch(ctx, d.CLI, req)
+	} else {
+		var session *testkit.MCPCallerSession
+		session, err = testkit.DialMCPHTTPCaller(ctx, d.Serve.MCPURL, req.Caller)
+		if err == nil {
+			defer session.Close()
+			var raw *sdk.CallToolResult
+			raw, err = session.CallTool(ctx, &sdk.CallToolParams{Name: "recall_fetch", Arguments: req.MCPArgs()})
+			if err == nil {
+				sw.json(t, "fetch complete MCP result", raw)
+				r, err = testkit.FetchResultFromMCP(raw)
+			}
+		}
+	}
+	if err != nil {
+		sw.text(t, "fetch runner failure", err.Error())
+		t.Fatal("fetch runner failed (text swept)")
+	}
+	sw.bytes(t, "fetch stdout/text", r.Output)
+	sw.text(t, "fetch stderr/error", r.ErrText)
+	if testkit.CountSecretMatches(append(slices.Clone(r.Output), r.ErrText...), sw.values...) != 0 {
+		t.FailNow()
+	}
+	if token := r.NextCursor(); token != "" {
+		sw.text(t, "fetch cursor token", token)
+		payload, err := base64.RawURLEncoding.DecodeString(token)
+		if err != nil {
+			t.Fatal("fetch cursor base64 failed")
+		}
+		sw.bytes(t, "fetch cursor wire payload", payload)
+		c, err := core.DecodeFetchCursor(token)
+		if err != nil {
+			t.Fatal("fetch cursor decode failed")
+		}
+		sw.json(t, "fetch decoded cursor", c)
+	}
+	return r
+}
+
+func driveFetch(t *testing.T, sw *neverExposedSweep, v neverExposedValues, d *testkit.MatrixDeployment, ids []int64) {
+	t.Helper()
+	before := fetchLogs(t, d.StateDir)
+	inv := invocationRows(t, t.Context(), d.StateDir)
+	callers := []neverExposedCaller{
+		{name: "admin", caller: d.Admin(), accepted: true},
+		{name: "accepted bot", caller: d.Caller(testkit.RosterBotFresh), accepted: true},
+		{name: "no declaration"},
+		{name: "deployment wrong secret", caller: d.WrongSecret()},
+	}
+	callers = append(callers, neverExposedCallers(v, v.admin, false)...)
+	issued := sweepFetch(t, sw, d, testkit.StatusSurfaceMCP, testkit.FetchRequest{IDs: &ids, Caller: d.Admin()})
+	matrixFetchCursor(t, issued, ids)
+	for _, c := range callers {
+		t.Run(c.name, func(t *testing.T) {
+			for _, surface := range matrixSurfaces {
+				for _, req := range []testkit.FetchRequest{{IDs: &ids, Caller: c.caller}, {Cursor: issued.NextCursor(), Caller: c.caller}} {
+					r := sweepFetch(t, sw, d, surface, req)
+					if c.accepted {
+						if requireMatrixFetch(t, r).Messages[0].ItemID != ids[0] {
+							t.Error("accepted fetch has no visible head")
+						}
+						// Both accepted declarations follow a genuinely successful
+						// continuation, and sweep every page until the terminal one.
+						for page := 1; r.NextCursor() != ""; page++ {
+							if page > posterMaxChainPages {
+								t.Fatal("fetch sweep chain did not terminate")
+							}
+							r = sweepFetch(t, sw, d, surface, testkit.FetchRequest{Cursor: r.NextCursor(), Caller: c.caller})
+							requireMatrixFetch(t, r)
+						}
+					} else {
+						want := core.RefusalCallerNotRecognized
+						if c.caller.IsZero() {
+							want = core.RefusalCallerIdentityMissing
+						}
+						assertMatrixFetchRefusal(t, r, want)
+					}
+				}
+			}
+		})
+	}
+	assertFetchLogsUnchanged(t, d, before, inv)
+	// Cursor failures still write no row, while argument validation rejects
+	// before caller gating and gives the durable sweep real raw-input columns.
+	for _, c := range callers {
+		for _, surface := range matrixSurfaces {
+			bad := sweepFetch(t, sw, d, surface, testkit.FetchRequest{Caller: c.caller})
+			if !bad.Rejected() {
+				t.Error("fetch required-IDs rejection accepted")
+			}
+		}
+	}
+	if got := invocationRows(t, t.Context(), d.StateDir); got != inv+2*len(callers) {
+		t.Error("fetch rejection sweep has wrong durable row delta")
+	}
+	for _, surface := range matrixSurfaces {
+		r := sweepFetch(t, sw, d, surface, testkit.FetchRequest{Cursor: "bad*cursor", Caller: d.Admin()})
+		if !r.Rejected() {
+			t.Error("malformed fetch cursor accepted")
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		run := testkit.RunCLIFetch
+		if surface == testkit.StatusSurfaceMCP {
+			run = testkit.RunMCPFetch
+		}
+		h := d.CLI
+		if surface == testkit.StatusSurfaceMCP {
+			h = d.Serve
+		}
+		_, err := run(ctx, h, testkit.FetchRequest{IDs: &ids, Caller: d.Admin()})
+		sw.runnerErr(t, "cancelled fetch runner", err)
+	}
+	if got := invocationRows(t, t.Context(), d.StateDir); got != inv+2*len(callers) {
+		t.Error("fetch cursor/runner failure wrote invocation_log")
+	}
+	if !reflect.DeepEqual(fetchLogs(t, d.StateDir), before) {
+		t.Error("fetch sweep changed query log tables")
+	}
 }
 
 // positiveControl requires path to hold want: proof that the matcher
@@ -2443,6 +2576,23 @@ func TestSecretsNeverExposed_ServeAndSurfaces(t *testing.T) {
 	sw := &neverExposedSweep{values: v.all()}
 	t.Cleanup(func() {
 		t.Logf("swept %d locations for %d run-time values; no value found in any", sw.locations.Load(), len(sw.values))
+	})
+	t.Run("fetch", func(t *testing.T) {
+		t.Parallel()
+		d := testkit.StartVisibilityMatrix(t, testkit.MatrixOptions{NoStart: true, QueryLog: true})
+		ids := d.PrepareFetch(t)
+		d.Start(t)
+		fsw := &neverExposedSweep{values: append(v.all(), d.Secrets.AdminSecret, d.WrongSecretValue())}
+		defer func() { sw.locations.Add(fsw.locations.Load()) }()
+		driveFetch(t, fsw, v, d, ids)
+		positiveControl(t, "fetch secrets file", d.Secrets.Path, d.Secrets.AdminSecret)
+		fsw.process(t, "fetch serve", d.Serve.Cmd.Process.Pid, true)
+		fsw.text(t, "fetch serve output", d.Serve.Output.String())
+		fsw.tree(t, "fetch state directory", d.StateDir)
+		q, _, results, inv := fsw.logTables(t, t.Context(), d.StateDir)
+		if q != 0 || results != 0 || inv == 0 {
+			t.Error("fetch sweep needs zero query rows and nonzero invocation rows")
+		}
 	})
 
 	t.Run("present", func(t *testing.T) {

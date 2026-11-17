@@ -103,7 +103,7 @@ silently turns into an empty file. Install warns instead and goes on:
 install: warning: <state>/visibility.yaml not created: the state directory is a connector deployment, or install cannot establish that it is not one; non-admin reads stay refused (visibility config missing) until the operator writes the file
 ```
 
-Until the file exists, every non-admin query and membership read
+Until the file exists, every non-admin query, fetch and membership read
 (`recall poster conversations`, `recall conversation members`) is refused
 with `visibility config missing`; poster reads keep answering. Write
 `<state>/visibility.yaml` yourself, at the path the warning names, with the

@@ -75,7 +75,7 @@ func TestToolset_CollectionIsExactlyTheToolConstants(t *testing.T) {
 	expected := []string{
 		queryToolName, annotateToolName, statusToolName,
 		posterListToolName, posterGetToolName, posterLookupToolName,
-		posterConversationsToolName, conversationMembersToolName,
+		posterConversationsToolName, conversationMembersToolName, fetchToolName,
 		topicUsageToolName, topicAddToolName, topicRemoveToolName, topicDeleteToolName,
 		topicGetToolName, topicListToolName, topicOwnersToolName, topicSearchToolName,
 		topicAliasAddToolName, topicAliasRemoveToolName, topicMergeToolName,
@@ -84,6 +84,10 @@ func TestToolset_CollectionIsExactlyTheToolConstants(t *testing.T) {
 	if !equalStringSets(toolNames, expected) {
 		t.Fatalf("canonical collection is %v; expected exactly the tool-name constants %v",
 			sorted(toolNames), sorted(expected))
+	}
+
+	if !slices.Equal(toolNames, expected) {
+		t.Errorf("canonical tool order = %q; want %q", toolNames, expected)
 	}
 
 	// Topic tools are appended after every message and poster tool, in

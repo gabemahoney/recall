@@ -1,7 +1,7 @@
 # Shared pagination contract
 
 These rules hold on both surfaces for every paginated operation:
-[queries](query.md#recall-query), the
+[queries](query.md#recall-query), [fetch](fetch.md), the
 [poster list](posters.md#recall-poster-list) and
 [poster lookup](posters.md#recall-poster-lookup), the
 [membership reads](membership.md) and the
@@ -10,7 +10,11 @@ operation" below is the one that issued the page.
 [Query page size](#query-page-size), [Browse total_matching](#browse-total_matching),
 [half_life_days validation](#half_life_days-validation) and
 [Chunk-vs-constituent deduplication](#chunk-vs-constituent-deduplication)
-apply to queries only. What a Topic chain guarantees is in
+apply to queries only. Fetch shares Cursor, Cursor exclusivity, Malformed
+cursor, Cursor binding and has-more below. Pagination unit, `k`, `max_total`,
+their defaults/budgets and `more_beyond_budget` do not apply to fetch. Its
+[response bound](fetch.md#response-bound) uses Query page size's counting rule,
+with its own progress exception. What a Topic chain guarantees is in
 [Topic pagination](topic-reads.md#topic-pagination).
 
 On MCP, pagination is a `cursor` parameter on the tool itself, not a separate
@@ -90,6 +94,7 @@ operation's normalized parameters and its position in the chain:
 | Operation | The cursor carries |
 |-----------|--------------------|
 | Queries | The normalized query (mode, text, filters, k, max_total, half-life), the resolved poster set of a [poster filter](query.md#poster-filter), the frozen reference time for recency scoring, the keyset position of the last delivered result, and the count delivered so far. |
+| Fetch | Pending distinct IDs in request order, the partial head's code-point position and, only while a message is in progress, its full-text digest. No caller identity or visibility. |
 | Poster list | `bot`, `source`, `include_gone`, `k`, `max_total`, the last delivered poster ID and the count delivered so far. |
 | Poster lookup | The name as given, the exact flag, `k`, `max_total`, the last candidate's score and poster ID, and the count delivered so far. |
 | Membership reads | The poster ID or conversation reference, `k`, `max_total`, the last delivered conversation reference or poster ID, and the count delivered so far. |
@@ -117,6 +122,7 @@ flags as `--max-total` and so on):
 | Operation | Fresh parameters |
 |-----------|------------------|
 | Queries | `text`, `mode`, `source`, `scope`, `after`, `before`, `author`, `poster`, `filters`, `k`, `max_total`, `half_life_days`, `intent` |
+| Fetch | `ids` (CLI positional `<item-id>`) |
 | Poster list | `bot`, `source`, `include_gone`, `k`, `max_total` |
 | Poster lookup | `name`, `exact`, `k`, `max_total` |
 | Membership reads | `poster_id` or `conversation`, `k`, `max_total` |
@@ -155,7 +161,7 @@ recall_query: cursor: malformed base64; re-issue the query from page 1
 The reasons are `malformed base64`, `missing version byte`,
 `unsupported wire version <n> (want 1)`, `empty payload`,
 `unparseable payload` and `issued by a different operation`, plus, for the
-poster list, the poster lookup and the membership reads only,
+poster list, the poster lookup, the membership reads and fetch,
 `invalid payload` (a payload no page of that operation could have issued).
 None of these rejections is recorded in `invocation_log`.
 
@@ -231,8 +237,8 @@ matching population remains is carried by
 
 ## more_beyond_budget
 
-Every page also carries a boolean `more_beyond_budget`, never omitted. It is
-`true` only on the terminal page of a chain that stopped because `max_total`
+Every page except fetch also carries a boolean `more_beyond_budget`, never
+omitted. It is `true` only on the terminal page of a chain that stopped because `max_total`
 was exhausted while matching candidates remained: **"you were delivered
 `max_total` results; more matching items exist; raise `--max-total` /
 `max_total` to retrieve them."** No count is given. It is never `true` beside

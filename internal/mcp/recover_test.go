@@ -358,6 +358,17 @@ func TestPosterClosurePanicAnsweredAndSessionKeepsServing(t *testing.T) {
 		arm  func(rec *enforcementDeps, explode func())
 	}{
 		{
+			name: "fetch", tool: fetchToolName, args: map[string]any{"ids": []int64{1}},
+			arm: func(rec *enforcementDeps, explode func()) {
+				rec.fetch = func(context.Context, core.FetchRequest) (*core.FetchResponse, error) {
+					if rec.fetchCalls == 1 {
+						raisePanic(explode)
+					}
+					return &core.FetchResponse{Messages: []core.FetchMessage{}, NotFound: []int64{}, Changed: []int64{}}, nil
+				}
+			},
+		},
+		{
 			name: "poster list",
 			tool: posterListToolName,
 			args: map[string]any{},

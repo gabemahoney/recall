@@ -13,8 +13,8 @@ context; pick the shape up front.
 ## Invocation rules
 
 - Binary: `~/.local/bin/recall` (the live `recall serve` is on `127.0.0.1:7318`).
-- Read-only: use only `recall query` (and `recall poster lookup` if a name is
-  ambiguous). Never run `recall annotate`, `recall supervise` or
+- Read-only: use `recall query`, `recall fetch` for omitted message text,
+  and `recall poster lookup` if a name is ambiguous. Never run `recall annotate`, `recall supervise` or
   `recall secrets`. Never read recall's secrets file. Annotate is
   admin-only: bots are read-only on messages and never annotate.
 - **Declare the caller on every call** with your own poster ID:
@@ -76,7 +76,7 @@ Key mechanics:
 
 ## Step 4: read the output
 
-Results are bounded excerpts: text contains at most 2,000 Unicode characters; shortened text carries text_truncated: true and text_full_length (the original character count). Pages contain at most k results and 20,000 rendered Unicode characters, including the cursor; a page whose required metadata alone exceeds the cap is returned whole, with result text emptied as needed. Follow the returned cursor while has_more is true; max_total counts results across the chain. If a client saves an oversized result to a file, it is still a result to read, not a failed search.
+Results are bounded excerpts: text contains at most 2,000 Unicode characters; shortened text carries text_truncated: true and text_full_length (the original character count). When text_truncated: true omits needed text, use recall fetch (MCP recall_fetch) with the item_id values from the result's constituents, or matched_constituents for matching messages only. Pages contain at most k results and 20,000 rendered Unicode characters, including the cursor; a page whose required metadata alone exceeds the cap is returned whole, with result text emptied as needed. Follow the returned cursor while has_more is true; max_total counts results across the chain. If a client saves an oversized result to a file, it is still a result to read, not a failed search.
 
 - Table rows: `TIMESTAMP SCOPE AUTHOR TEXT ITEM`. Chunks show a time range.
 - Use `--json` to read the excerpt beyond the table's short preview. IDs,
@@ -102,7 +102,11 @@ Adding any fresh flag (`--k`, `--mode`, `--intent`, text, filters) is rejected:
 enumeration, to reach the requested N newest results, or when the answer
 continues; for "top" answers the first page may suffice. A size-limited page
 can contain fewer than k results; follow any returned cursor as needed.
-Paging returns more results, not more text from an earlier excerpt.
+Query paging returns more results. To read omitted text from an earlier
+excerpt, use `recall fetch <item-id>... --json` with its constituent IDs,
+then `recall fetch --cursor <token> --json` while that fetch has more.
+Declare the caller on every fetch call too. Fetch reads a held result;
+it is not a fresh search.
 If `has_more` is false there is no cursor.
 
 ## When one fresh-query follow-up is justified
@@ -116,8 +120,9 @@ If `has_more` is false there is no cursor.
 5. `embedding backend unavailable` → semantic/hybrid are down; re-run as
    `--mode lexical` (hybrid never auto-downgrades).
 6. A result has `text_truncated: true` and omits evidence needed to answer →
-   narrow one fresh query using its references, scope and time span plus
-   suitable query terms.
+   fetch its `constituents` item IDs (or `matched_constituents` for matching
+   messages only), following the fetch cursor as needed. This reads the held
+   result and does not use the fresh-query follow-up.
 
 Otherwise answer from what you have and say what the query covered (mode,
 filters, window, result count).

@@ -99,6 +99,9 @@ type rejectionRecord struct {
 // deps()/newEnforcementSession path leaves RecordRejection nil (the
 // control shape), so rejectionCalls stays 0 there.
 type enforcementDeps struct {
+	fetchCalls        int
+	fetchReqs         []core.FetchRequest
+	fetch             FetchFunc
 	queryCalls        int
 	annotateCalls     int
 	statusCalls       int
@@ -160,7 +163,7 @@ type enforcementDeps struct {
 // coreCalls is the total number of core-closure invocations across every
 // tool: a schema- or handler-boundary rejection must leave it at zero.
 func (d *enforcementDeps) coreCalls() int {
-	return d.queryCalls + d.annotateCalls + d.statusCalls + d.posterListCalls + d.posterGetCalls + d.posterLookupCalls +
+	return d.fetchCalls + d.queryCalls + d.annotateCalls + d.statusCalls + d.posterListCalls + d.posterGetCalls + d.posterLookupCalls +
 		d.posterConversationsCalls + d.conversationMembersCalls + d.topicUsageCalls + d.topicAddCalls +
 		d.topicRemoveCalls + d.topicDeleteCalls + d.topicGetCalls + d.topicListCalls + d.topicOwnersCalls +
 		d.topicSearchCalls + d.topicAliasAddCalls + d.topicAliasRemoveCalls + d.topicMergeCalls
@@ -168,8 +171,8 @@ func (d *enforcementDeps) coreCalls() int {
 
 // describeCoreCalls names every closure counter, for failure messages.
 func (d *enforcementDeps) describeCoreCalls() string {
-	return fmt.Sprintf("query=%d annotate=%d status=%d poster_list=%d poster_get=%d poster_lookup=%d poster_conversations=%d conversation_members=%d topic_usage=%d topic_add=%d topic_remove=%d topic_delete=%d topic_get=%d topic_list=%d topic_owners=%d topic_search=%d topic_alias_add=%d topic_alias_remove=%d",
-		d.queryCalls, d.annotateCalls, d.statusCalls, d.posterListCalls, d.posterGetCalls, d.posterLookupCalls,
+	return fmt.Sprintf("fetch=%d query=%d annotate=%d status=%d poster_list=%d poster_get=%d poster_lookup=%d poster_conversations=%d conversation_members=%d topic_usage=%d topic_add=%d topic_remove=%d topic_delete=%d topic_get=%d topic_list=%d topic_owners=%d topic_search=%d topic_alias_add=%d topic_alias_remove=%d",
+		d.fetchCalls, d.queryCalls, d.annotateCalls, d.statusCalls, d.posterListCalls, d.posterGetCalls, d.posterLookupCalls,
 		d.posterConversationsCalls, d.conversationMembersCalls, d.topicUsageCalls, d.topicAddCalls,
 		d.topicRemoveCalls, d.topicDeleteCalls, d.topicGetCalls, d.topicListCalls, d.topicOwnersCalls, d.topicSearchCalls,
 		d.topicAliasAddCalls, d.topicAliasRemoveCalls)
@@ -180,6 +183,14 @@ func (d *enforcementDeps) describeCoreCalls() string {
 // unset by the caller (deps) or set by depsRecording.
 func (d *enforcementDeps) baseDeps() Deps {
 	return Deps{
+		Fetch: func(ctx context.Context, req core.FetchRequest) (*core.FetchResponse, error) {
+			d.fetchCalls++
+			d.fetchReqs = append(d.fetchReqs, req)
+			if d.fetch != nil {
+				return d.fetch(ctx, req)
+			}
+			return &core.FetchResponse{Messages: []core.FetchMessage{}, NotFound: []int64{}, Changed: []int64{}}, nil
+		},
 		Query: func(context.Context, core.PageRequest) (*core.Page, error) {
 			d.queryCalls++
 			// A minimal well-formed empty page: enough for renderPage to
@@ -425,6 +436,15 @@ func TestMCPEnforcement_SchemaViolationRejected(t *testing.T) {
 		args     map[string]any
 		property string // the offending property that must be named
 	}{
+		{name: "recall_fetch/identity-argument", tool: fetchToolName, args: map[string]any{"ids": []int64{1}, "caller": mcpTestPosterIDOther}, property: "caller"},
+		{name: "recall_fetch/query-argument", tool: fetchToolName, args: map[string]any{"ids": []int64{1}, "k": 1}, property: "k"},
+		{name: "recall_fetch/ids-string", tool: fetchToolName, args: map[string]any{"ids": "1"}, property: "ids"},
+		{name: "recall_fetch/ids-null", tool: fetchToolName, args: map[string]any{"ids": nil}, property: "ids"},
+		{name: "recall_fetch/ids-item-string", tool: fetchToolName, args: map[string]any{"ids": []any{"1"}}, property: "ids"},
+		{name: "recall_fetch/ids-item-fraction", tool: fetchToolName, args: map[string]any{"ids": []any{1.5}}, property: "ids"},
+		{name: "recall_fetch/ids-item-null", tool: fetchToolName, args: map[string]any{"ids": []any{nil}}, property: "ids"},
+		{name: "recall_fetch/cursor-number", tool: fetchToolName, args: map[string]any{"cursor": 1}, property: "cursor"},
+		{name: "recall_fetch/cursor-null", tool: fetchToolName, args: map[string]any{"cursor": nil}, property: "cursor"},
 		{
 			// Canonical reproduction: a misspelled `text`.
 			name:     "recall_query/txet-typo",
@@ -987,6 +1007,12 @@ func TestMCPEnforcement_ValidCallsUntouched(t *testing.T) {
 		args  map[string]any
 		calls func(rec *enforcementDeps) int
 	}{
+		{"recall_fetch/ids-with-empty-cursor", fetchToolName,
+			map[string]any{"ids": []int64{1, 1, 2}, "cursor": ""},
+			func(rec *enforcementDeps) int { return rec.fetchCalls }},
+		{"recall_fetch/cursor-alone", fetchToolName,
+			map[string]any{"cursor": "opaque"},
+			func(rec *enforcementDeps) int { return rec.fetchCalls }},
 		{"recall_poster_conversations/every-fresh-parameter", posterConversationsToolName,
 			map[string]any{"poster_id": mcpTestPosterID, "k": 10, "max_total": 20},
 			func(rec *enforcementDeps) int { return rec.posterConversationsCalls }},
