@@ -1432,6 +1432,9 @@ func invalidCausesTE() []invalidCauseTE {
 			}
 			return tok
 		}},
+		{"a fetch cursor", func(t *testing.T, _ *readEnvTO, _ string, _ bool) string {
+			return fetchCursorToken(t, sampleFetchCursor())
+		}},
 		{"a poster cursor", func(t *testing.T, _ *readEnvTO, _ string, _ bool) string {
 			tok, err := core.EncodePosterListCursor(&core.PosterListCursor{K: 1, MaxTotal: 2, After: distinctTE(t)})
 			if err != nil {

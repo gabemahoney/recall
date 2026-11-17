@@ -29,7 +29,8 @@ package core
 //     DecodePosterListCursor for the poster list,
 //     DecodePosterLookupCursor for poster name lookup,
 //     DecodePosterConversationsCursor and DecodeConversationMembersCursor
-//     for the two membership reads, DecodeTopicGetCursor,
+//     for the two membership reads, DecodeFetchCursor for full-text fetch,
+//     DecodeTopicGetCursor,
 //     DecodeTopicListCursor, DecodeTopicOwnersCursor and
 //     DecodeTopicSearchCursor for the Topic operations); it reads the tag
 //     before anything else and rejects a token whose tag is not its
@@ -70,7 +71,7 @@ package core
 //   - Typed errors carry re-issue guidance. Every decode failure mode —
 //     empty input, malformed base64, empty payload after the version
 //     byte, version mismatch, unparseable payload, wrong operation,
-//     invalid poster-list, poster-lookup or membership-read contents —
+//     invalid poster-list, poster-lookup, membership-read or fetch contents —
 //     returns a
 //     *CursorError with a human-readable message telling the caller to
 //     re-issue the query from page 1. Callers detect the class via
@@ -84,7 +85,9 @@ package core
 // nanosecond precision, which is what the frozen ReferenceTime needs.
 
 import (
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -123,8 +126,8 @@ const (
 	// version byte, the payload JSON was unparseable, the payload's
 	// operation tag was not the decoding operation's ("issued by a
 	// different operation"; Err is ErrCursorOperation), or a poster-list
-	// or poster-lookup payload held values no page of its operation
-	// could have issued ("invalid payload").
+	// or another operation's payload failed its structural checks
+	// ("invalid payload").
 	CursorErrMalformed
 	// CursorErrVersion: base64 decoded fine and the payload had at
 	// least one byte, but the leading version byte was not the codec's
@@ -136,7 +139,8 @@ const (
 // CursorError is the typed error returned by every operation's decode
 // entry point (DecodeCursor, DecodePosterListCursor,
 // DecodePosterLookupCursor, DecodePosterConversationsCursor,
-// DecodeConversationMembersCursor) for every decode-side failure. Msg is the
+// DecodeConversationMembersCursor, DecodeFetchCursor and the Topic decoders)
+// for every decode-side failure. Msg is the
 // human-facing message: it always starts with CursorMsgPrefix and ends
 // with reIssueSuffix, and the surfaces rely on that prefix; Kind lets
 // callers switch on the class. Err, if set, is the underlying cause — a
@@ -181,6 +185,8 @@ const (
 	CursorOpPosterConversations CursorOp = "poster_conversations"
 	// CursorOpConversationMembers tags conversation-members cursors.
 	CursorOpConversationMembers CursorOp = "conversation_members"
+	// CursorOpFetch tags full-text fetch cursors.
+	CursorOpFetch CursorOp = "fetch"
 	// CursorOpTopicGet, CursorOpTopicList and CursorOpTopicOwners tag the
 	// Topic read cursors; CursorOpTopicSearch tags Topic search.
 	CursorOpTopicGet    CursorOp = "topic_get"
@@ -513,6 +519,90 @@ func errMembershipCursorPayload() *CursorError {
 		Kind: CursorErrMalformed,
 		Msg:  "cursor: invalid payload" + reIssueSuffix,
 	}
+}
+
+// FetchCursor is the unanswered queue in request order, with a partial head
+// first. Position counts delivered code points of that head. Digest is the
+// SHA-256 of its full stored UTF-8 text, present only for a positive Position.
+// It carries no caller, visibility, request ID or text.
+type FetchCursor struct {
+	IDs      []int64
+	Position int
+	Digest   []byte
+}
+
+// fetchCursorWire keeps the ordered IDs in one signed-delta varint stream.
+// The logical integer slice is never serialized alongside it.
+type fetchCursorWire struct {
+	Op       CursorOp
+	IDs      []byte
+	Position int
+	Digest   []byte `json:",omitempty"`
+}
+
+// EncodeFetchCursor serializes the pending queue in the shared v1 framing.
+func EncodeFetchCursor(p *FetchCursor) (string, error) {
+	if p == nil {
+		return "", fmt.Errorf("core.EncodeFetchCursor: nil payload")
+	}
+	var packed []byte
+	var previous int64
+	for _, id := range p.IDs {
+		// Differences of positive int64 IDs fit in a signed int64, including
+		// descending order. Fresh validation and decoding enforce that domain.
+		packed = binary.AppendVarint(packed, id-previous)
+		previous = id
+	}
+	token, err := encodeCursorBody(fetchCursorWire{
+		Op: CursorOpFetch, IDs: packed, Position: p.Position, Digest: p.Digest,
+	})
+	if err != nil {
+		return "", fmt.Errorf("core.EncodeFetchCursor: %w", err)
+	}
+	return token, nil
+}
+
+// DecodeFetchCursor is fetch's sole decode entry point. After the shared
+// framing and operation check, it validates the complete packed stream and
+// position/digest coupling without consulting a store or historical state.
+func DecodeFetchCursor(token string) (*FetchCursor, error) {
+	var w fetchCursorWire
+	if err := decodeCursorAs(token, CursorOpFetch, &w); err != nil {
+		return nil, err
+	}
+	if w.Position < 0 || (w.Position > 0 && len(w.Digest) != sha256.Size) ||
+		(w.Position == 0 && w.Digest != nil) {
+		return nil, errFetchCursorPayload()
+	}
+	p := &FetchCursor{Position: w.Position, Digest: w.Digest}
+	seen := make(map[int64]bool)
+	var previous int64
+	for remaining := w.IDs; len(remaining) > 0; {
+		delta, n := binary.Varint(remaining)
+		if n <= 0 || len(p.IDs) == MaxFetchIDs {
+			return nil, errFetchCursorPayload()
+		}
+		if (delta > 0 && previous > math.MaxInt64-delta) ||
+			(delta < 0 && previous < math.MinInt64-delta) {
+			return nil, errFetchCursorPayload()
+		}
+		id := previous + delta
+		if id < 1 || seen[id] {
+			return nil, errFetchCursorPayload()
+		}
+		seen[id] = true
+		p.IDs = append(p.IDs, id)
+		previous = id
+		remaining = remaining[n:]
+	}
+	if len(p.IDs) == 0 {
+		return nil, errFetchCursorPayload()
+	}
+	return p, nil
+}
+
+func errFetchCursorPayload() *CursorError {
+	return &CursorError{Kind: CursorErrMalformed, Msg: "cursor: invalid payload" + reIssueSuffix}
 }
 
 // TopicCursorBinding is the identity a Topic cursor is bound to,

@@ -63,6 +63,9 @@ package core_test
 //     decoder and through core's search (the one invalid-cursor error),
 //     and who may continue a search chain is pinned through core's search
 //     (TestCursorCodec_TopicSearchBinding).
+//   - fetch cursors: ordered signed-delta varints in one byte-string,
+//     int64/count boundaries, exact stream consumption, Position/digest
+//     coupling and the same framing, operation and restart contracts.
 //
 // Not here: how a Topic cursor's binding and causes render through the
 // get, list and owners operations (topics_errors_test.go), which caller
@@ -79,6 +82,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -333,6 +337,75 @@ func sampleConversationMembersCursor() *core.ConversationMembersCursor {
 	return &core.ConversationMembersCursor{
 		Conversation: testkit.MembershipSeedCommonsRef, K: 7, MaxTotal: 40, Delivered: 14, After: testkit.MembershipSeedGoneID,
 	}
+}
+
+func sampleFetchCursor() *core.FetchCursor {
+	return &core.FetchCursor{
+		IDs:      []int64{math.MaxInt64, 1, 129, 128, math.MaxInt64 - 1},
+		Position: 17,
+		Digest:   bytes.Repeat([]byte{0x7f, 0x80}, 16),
+	}
+}
+
+func fetchCursorCases() []struct {
+	name string
+	in   *core.FetchCursor
+} {
+	ids := make([]int64, 1000)
+	for i := range ids {
+		ids[i] = int64(i + 1)
+	}
+	unissued := sampleFetchCursor()
+	unissued.IDs, unissued.Position = []int64{math.MaxInt64}, math.MaxInt
+	return []struct {
+		name string
+		in   *core.FetchCursor
+	}{
+		{"minimum ID, no partial head", &core.FetchCursor{IDs: []int64{1}}},
+		{"non-monotone IDs, signed-delta extremes, partial head", sampleFetchCursor()},
+		{"1000 IDs, no partial head", &core.FetchCursor{IDs: ids}},
+		// Decode validates structure, not a stored body or historic issuance.
+		{"structurally valid without issuance history", unissued},
+	}
+}
+
+func fetchCursorToken(t *testing.T, p *core.FetchCursor) string {
+	t.Helper()
+	tok, err := core.EncodeFetchCursor(p)
+	if err != nil {
+		t.Fatalf("EncodeFetchCursor: %v", err)
+	}
+	return tok
+}
+
+// Identify the private byte-string field names by their roles; only Op and
+// Position have named wire contracts. The wire tests check their contents
+// independently and the closed key table rejects any additional fields.
+func fetchCursorByteKeys(t *testing.T) (packed, digest string) {
+	t.Helper()
+	in := sampleFetchCursor()
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(cursorWireBody(t, fetchCursorToken(t, in)), &obj); err != nil {
+		t.Fatal(err)
+	}
+	for key, raw := range obj {
+		if key == "Op" || key == "Position" {
+			continue
+		}
+		var value []byte
+		if err := json.Unmarshal(raw, &value); err != nil {
+			t.Fatalf("fetch field %q is not bytes: %v", key, err)
+		}
+		if bytes.Equal(value, in.Digest) {
+			digest = key
+		} else {
+			packed = key
+		}
+	}
+	if packed == "" || digest == "" {
+		t.Fatal("fetch wire must contain packed IDs and the partial head's digest")
+	}
+	return packed, digest
 }
 
 // membershipCursorCase is one membership-read payload pair the
@@ -632,6 +705,133 @@ func TestCursorCodec_MembershipRoundTripFieldIdentity(t *testing.T) {
 	}
 }
 
+// Check the actual v1 JSON and signed-varint stream independently of the
+// production decoder, so matching encoder/decoder mistakes cannot pass.
+func TestCursorCodec_FetchRoundTripAndWire(t *testing.T) {
+	packedKey, digestKey := fetchCursorByteKeys(t)
+	for _, tc := range fetchCursorCases() {
+		t.Run(tc.name, func(t *testing.T) {
+			tok := fetchCursorToken(t, tc.in)
+			out, err := core.DecodeFetchCursor(tok)
+			if err != nil {
+				t.Fatalf("DecodeFetchCursor: %v", err)
+			}
+			if !reflect.DeepEqual(out, tc.in) {
+				t.Errorf("round trip drift:\ngot  %+v\nwant %+v", out, tc.in)
+			}
+			var obj map[string]json.RawMessage
+			if err := json.Unmarshal(cursorWireBody(t, tok), &obj); err != nil {
+				t.Fatal(err)
+			}
+			var op string
+			if err := json.Unmarshal(obj["Op"], &op); err != nil || op != "fetch" {
+				t.Fatalf("operation = %q (%v), want fetch", op, err)
+			}
+			var position int
+			if err := json.Unmarshal(obj["Position"], &position); err != nil || position != tc.in.Position {
+				t.Errorf("wire Position = %d (%v), want %d", position, err, tc.in.Position)
+			}
+			// A JSON string containing bytes, never the logical integer array.
+			var encoded string
+			if err := json.Unmarshal(obj[packedKey], &encoded); err != nil {
+				t.Fatalf("IDs are not one packed byte-string: %v", err)
+			}
+			remaining, err := base64.StdEncoding.DecodeString(encoded)
+			if err != nil {
+				t.Fatalf("packed bytes: %v", err)
+			}
+			var previous int64
+			for i, id := range tc.in.IDs {
+				delta, n := binary.Varint(remaining)
+				if n <= 0 || delta != id-previous {
+					t.Fatalf("varint %d = %d (%d bytes), want delta %d", i, delta, n, id-previous)
+				}
+				remaining, previous = remaining[n:], id
+			}
+			if len(remaining) != 0 {
+				t.Errorf("ID stream has %d trailing bytes", len(remaining))
+			}
+			if tc.in.Position == 0 {
+				if _, ok := obj[digestKey]; ok {
+					t.Error("Position zero must omit the digest")
+				}
+			} else {
+				var digest []byte
+				if err := json.Unmarshal(obj[digestKey], &digest); err != nil || !bytes.Equal(digest, tc.in.Digest) {
+					t.Errorf("wire digest = %x (%v), want %x", digest, err, tc.in.Digest)
+				}
+			}
+		})
+	}
+}
+
+// C37a-h: mutate the wire, including malformed tails after valid IDs. These
+// checks concern structural validity, not whether a cursor was ever issued.
+func TestCursorCodec_FetchInvalidPayloadRejected(t *testing.T) {
+	packedKey, digestKey := fetchCursorByteKeys(t)
+	seed := cursorWireBody(t, fetchCursorToken(t, sampleFetchCursor()))
+	deltas := func(values ...int64) []byte {
+		var packed []byte
+		for _, v := range values {
+			packed = binary.AppendVarint(packed, v)
+		}
+		return packed
+	}
+	stream := func(packed []byte) func(map[string]any) {
+		return func(w map[string]any) { w[packedKey] = packed }
+	}
+	cases := []struct {
+		name   string
+		mutate func(map[string]any)
+	}{
+		{"no IDs", stream([]byte{})},
+		{"missing IDs", func(w map[string]any) { delete(w, packedKey) }},
+		{"1001 IDs", stream(bytes.Repeat([]byte{2}, 1001))}, // +1 signed varints
+		{"first ID zero", stream(deltas(0))},
+		{"first ID negative", stream(deltas(-1))},
+		{"later ID zero", stream(deltas(1, -1))},
+		{"later ID negative", stream(deltas(1, -2))},
+		{"repeated adjacent ID", stream(deltas(1, 0))},
+		{"repeated nonadjacent ID", stream(deltas(2, 3, -3))},
+		{"truncated first varint", stream([]byte{0x80})},
+		{"truncated tail after valid prefix", stream(append(deltas(1, 1), 0x80))},
+		{"overlong tail after valid prefix", stream(append(deltas(1), bytes.Repeat([]byte{0x80}, 11)...))},
+		{"signed-varint overflow", stream(append(deltas(1), append(bytes.Repeat([]byte{0xff}, 9), 0x02)...))},
+		{"reconstruction arithmetic overflow", stream(deltas(math.MaxInt64, 1))},
+		{"minimum signed delta reconstructs negative ID", stream(deltas(1, math.MinInt64))},
+		{"negative Position", func(w map[string]any) { w["Position"] = -1 }},
+		{"positive Position, absent digest", func(w map[string]any) { delete(w, digestKey) }},
+		{"positive Position, empty digest", func(w map[string]any) { w[digestKey] = []byte{} }},
+		{"positive Position, short digest", func(w map[string]any) { w[digestKey] = make([]byte, 31) }},
+		{"positive Position, long digest", func(w map[string]any) { w[digestKey] = make([]byte, 33) }},
+		{"zero Position, digest", func(w map[string]any) { w["Position"] = 0 }},
+		{"zero Position, present empty digest", func(w map[string]any) {
+			w["Position"], w[digestKey] = 0, []byte{}
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var wire map[string]any
+			if err := json.Unmarshal(seed, &wire); err != nil {
+				t.Fatal(err)
+			}
+			tc.mutate(wire)
+			p, err := core.DecodeFetchCursor(cursorV1Token(t, wire))
+			var payload any
+			if p != nil {
+				payload = p
+			}
+			cerr := assertCursorDecodeError(t, payload, err, core.CursorErrMalformed)
+			if !strings.Contains(cerr.Error(), "invalid payload") {
+				t.Errorf("wrong rejection reason: %v", cerr)
+			}
+			if errors.Is(err, core.ErrCursorOperation) {
+				t.Errorf("invalid fetch payload reported as an operation mismatch: %v", err)
+			}
+		})
+	}
+}
+
 // TestCursorCodec_URLSafeBase64Alphabet_NoPadding pins the wire-alphabet
 // AC: the token uses ONLY the URL-safe base64 alphabet and NEVER carries
 // `=` padding. A token that includes `+` / `/` (standard alphabet) or
@@ -659,7 +859,8 @@ func TestCursorCodec_URLSafeBase64Alphabet_NoPadding(t *testing.T) {
 		t.Fatalf("EncodeConversationMembersCursor: %v", err)
 	}
 	for name, tok := range map[string]string{"query": queryTok, "poster list": posterTok, "poster lookup": lookupTok,
-		"poster conversations": convsTok, "conversation members": membersTok} {
+		"poster conversations": convsTok, "conversation members": membersTok,
+		"fetch": fetchCursorToken(t, sampleFetchCursor())} {
 		if strings.ContainsAny(tok, "=+/") {
 			t.Errorf("%s token uses non-URL-safe / padded characters: %q", name, tok)
 		}
@@ -728,6 +929,12 @@ func runCursorChild(token, op string) {
 		if p, err = core.DecodeConversationMembersCursor(token); err == nil {
 			decoded = p
 			res.Reencoded, err = core.EncodeConversationMembersCursor(p)
+		}
+	case "fetch":
+		var p *core.FetchCursor
+		if p, err = core.DecodeFetchCursor(token); err == nil {
+			decoded = p
+			res.Reencoded, err = core.EncodeFetchCursor(p)
 		}
 	case "topic_get":
 		var p *core.TopicGetCursor
@@ -906,6 +1113,21 @@ func TestCursorCodec_FreshProcessDecode(t *testing.T) {
 		)
 	}
 
+	for _, fc := range fetchCursorCases() {
+		in := fc.in
+		cases = append(cases, freshCase{
+			name: "fetch/" + fc.name, op: "fetch", token: fetchCursorToken(t, in),
+			check: func(t *testing.T, res cursorChildResult) {
+				var got core.FetchCursor
+				if err := json.Unmarshal(res.Decoded, &got); err != nil {
+					t.Fatalf("unmarshal child payload: %v", err)
+				}
+				if !reflect.DeepEqual(&got, in) {
+					t.Errorf("fresh-process decode drift:\ngot  %+v\nwant %+v", got, *in)
+				}
+			},
+		})
+	}
 	for _, tc := range topicCursorGetCases() {
 		in := tc.in
 		tok, err := core.EncodeTopicGetCursor(in)
@@ -997,6 +1219,7 @@ func TestCursorCodec_NilPayloadEncodeErrs(t *testing.T) {
 			return core.EncodeConversationMembersCursor(nil)
 		},
 		"topic get":    func() (string, error) { return core.EncodeTopicGetCursor(nil) },
+		"fetch":        func() (string, error) { return core.EncodeFetchCursor(nil) },
 		"topic list":   func() (string, error) { return core.EncodeTopicListCursor(nil) },
 		"topic owners": func() (string, error) { return core.EncodeTopicOwnersCursor(nil) },
 		"topic search": func() (string, error) { return core.EncodeTopicSearchCursor(nil) },
@@ -1064,6 +1287,13 @@ func cursorDecoders() []cursorDecoder {
 		}},
 		{"conversation_members", func(tok string) (any, error) {
 			p, err := core.DecodeConversationMembersCursor(tok)
+			if p == nil {
+				return nil, err
+			}
+			return p, err
+		}},
+		{"fetch", func(tok string) (any, error) {
+			p, err := core.DecodeFetchCursor(tok)
 			if p == nil {
 				return nil, err
 			}
@@ -1388,6 +1618,34 @@ func TestCursorCodec_CrossOperationRejected(t *testing.T) {
 		}
 		cases = append(cases, struct{ name, decode, token string }{"237ea59 query token at " + own + " decode", own, golden237ea59Cursors()[0].token})
 	}
+	// Fetch crosses every existing decoder in both directions. Reuse this
+	// table's shared cause/text checks, including untagged and future tags.
+	fetchTok := fetchCursorToken(t, sampleFetchCursor())
+	for _, other := range cursorDecoders() {
+		if other.op == "fetch" {
+			continue
+		}
+		cases = append(cases,
+			struct{ name, decode, token string }{"fetch token at " + other.op + " decode", other.op, fetchTok},
+			struct{ name, decode, token string }{other.op + " token at fetch decode", "fetch", foreign[other.op]},
+		)
+	}
+	var fetchWire map[string]json.RawMessage
+	if err := json.Unmarshal(cursorWireBody(t, fetchTok), &fetchWire); err != nil {
+		t.Fatal(err)
+	}
+	delete(fetchWire, "Op")
+	cases = append(cases,
+		struct{ name, decode, token string }{"untagged fetch payload at fetch decode", "fetch", cursorV1Token(t, fetchWire)},
+		struct{ name, decode, token string }{"237ea59 query token at fetch decode", "fetch", golden237ea59Cursors()[0].token},
+	)
+	fetchWire["Op"], err = json.Marshal(unownedOp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases = append(cases, struct{ name, decode, token string }{
+		"unowned tag on fetch payload at fetch decode", "fetch", cursorV1Token(t, fetchWire),
+	})
 	decoders := map[string]func(string) (any, error){}
 	for _, d := range cursorDecoders() {
 		decoders[d.op] = d.decode
@@ -1831,6 +2089,19 @@ func TestCursorCodec_PayloadKeysCarryNoCallerData(t *testing.T) {
 		{"poster-lookup payload", lookupBody, []string{"AfterID", "AfterScore", "Delivered", "Exact", "K", "MaxTotal", "Op", "Query"}},
 		{"poster-conversations payload", convsBody, []string{"After", "Delivered", "K", "MaxTotal", "Op", "PosterID"}},
 		{"conversation-members payload", membersBody, []string{"After", "Conversation", "Delivered", "K", "MaxTotal", "Op"}},
+	}
+	packedKey, digestKey := fetchCursorByteKeys(t)
+	for _, fc := range fetchCursorCases() {
+		keys := []string{"Op", "Position", packedKey}
+		if fc.in.Position > 0 {
+			keys = append(keys, digestKey)
+		}
+		sort.Strings(keys)
+		cases = append(cases, struct {
+			name string
+			obj  []byte
+			want []string
+		}{"fetch/" + fc.name, cursorWireBody(t, fetchCursorToken(t, fc.in)), keys})
 	}
 	// The Topic payloads: each binding form's closed key set. The binding
 	// is the one caller identity a payload carries: an owner's
@@ -2561,7 +2832,9 @@ func TestCursorCodec_TopicSearchRefusedByCore(t *testing.T) {
 		name string
 		tok  func(t *testing.T, who string) string
 	}
-	var rows []refused
+	rows := []refused{{"fetch cursor", func(t *testing.T, _ string) string {
+		return fetchCursorToken(t, sampleFetchCursor())
+	}}}
 	mutated := func(mutate func(p *core.TopicSearchCursor)) func(t *testing.T, who string) string {
 		return func(t *testing.T, who string) string { return searchCursorTE(t, e, who, mutate) }
 	}

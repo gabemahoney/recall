@@ -20,10 +20,11 @@ package core_test
 //     roster state. Read paths: browse (with total_matching), lexical,
 //     semantic, hybrid, the chunk lexical leg, the chunk semantic leg,
 //     annotate by internal and by external ID, poster conversations and
-//     conversation members, each through both of its entry points
+//     conversation members, and fresh/continued fetch, each through both of its entry points
 //     (QueryPage and QueryPageStateDir; Annotate and AnnotateStateDir;
 //     PosterConversations and PosterConversationsStateDir;
-//     ConversationMembers and ConversationMembersStateDir). A row that
+//     ConversationMembers and ConversationMembersStateDir; Fetch and
+//     FetchStateDir). A row that
 //     proceeds delivers exactly the items of the state's visible tokens
 //     (testkit.CallerRosterEntry.VisibleTokens, computed from fixture
 //     constants), and on the membership reads exactly the memberships of
@@ -39,6 +40,10 @@ package core_test
 //     caller required") on both annotate paths, ahead of the gate, and
 //     writes nothing; admin and every open-mode state annotate as
 //     above.
+//   - TestCallerVisibility_FetchNotFoundIdentity: the same IDs and emitted
+//     partial-head cursor across hidden, never-present and deleted states;
+//     whole chains have identical bytes, including live cursors. Replays and
+//     new presenters use current visibility, before checking a changed head.
 //   - TestCallerVisibility_DeploymentRequired: a call never reaches open
 //     access by omitting the deployment: the zero Deployment, as the
 //     gated decision or through WithDeployment / WithWriteDeployment,
@@ -68,6 +73,7 @@ package core_test
 // are shared from their own files.
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -660,6 +666,65 @@ var membershipEntriesCV = []membershipEntryCV{
 		}},
 }
 
+type fetchEntryCV struct {
+	name string
+	run  func(context.Context, *callerFixtureCV, core.FetchRequest, core.Visibility) (*core.FetchResponse, error)
+}
+
+var fetchEntriesCV = []fetchEntryCV{
+	{"Fetch", func(ctx context.Context, fx *callerFixtureCV, req core.FetchRequest, vis core.Visibility) (*core.FetchResponse, error) {
+		return core.Fetch(ctx, fx.h.Store, req, vis)
+	}},
+	{"FetchStateDir", func(ctx context.Context, fx *callerFixtureCV, req core.FetchRequest, vis core.Visibility) (*core.FetchResponse, error) {
+		return core.FetchStateDir(ctx, fx.h.StateDir, req, vis)
+	}},
+}
+
+// fetchPathCV asks for every fixture item, preserving the same pending IDs on
+// a continuation. Expected membership comes only from the roster's tokens.
+func fetchPathCV(continued bool) readPathCV {
+	name := "fetch fresh"
+	if continued {
+		name = "fetch continued"
+	}
+	return readPathCV{name: name, run: func(t *testing.T, fx *callerFixtureCV, c callCV) {
+		ids := fx.itemsOfCV(testkit.AllRosterTokens()...)
+		req := core.FetchRequest{IDs: &ids, Caller: c.decl}
+		if continued {
+			token, err := core.EncodeFetchCursor(&core.FetchCursor{IDs: ids})
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.IDs, req.Cursor = nil, token
+		}
+		want := fx.itemsOfCV(c.st.tokens...)
+		var notFound []int64
+		for _, id := range ids {
+			if !slices.Contains(want, id) {
+				notFound = append(notFound, id)
+			}
+		}
+		for _, e := range fetchEntriesCV {
+			p, err := e.run(t.Context(), fx, req, core.GatedVisibility(c.st.d))
+			if c.refusedCV(t, e.name, err, p != nil) {
+				continue
+			}
+			var got []int64
+			for _, message := range p.Messages {
+				got = append(got, message.ItemID)
+				if message.Text != fx.items[message.ItemID].Text || message.TextOffset != nil || message.TextFullLength != nil {
+					t.Errorf("%s: item %d did not return its whole stored text", e.name, message.ItemID)
+				}
+			}
+			fx.assertIDsCV(t, e.name, got, want)
+			if !slices.Equal(p.NotFound, notFound) || len(p.Changed) != 0 || p.HasMore || p.NextCursor != nil {
+				t.Errorf("%s: not_found %v, changed %v, has_more %v, cursor present %v; want not_found %v and completion",
+					e.name, p.NotFound, p.Changed, p.HasMore, p.NextCursor != nil, notFound)
+			}
+		}
+	}}
+}
+
 // membershipConvsCV are the fixture's conversations with current members:
 // the main fixture's and the never-snapshotted one.
 func membershipConvsCV() []testkit.JSONLConversationExpectation {
@@ -806,6 +871,8 @@ func readPathsCV() []readPathCV {
 		}),
 		posterConversationsPathCV(),
 		conversationMembersPathCV(),
+		fetchPathCV(false),
+		fetchPathCV(true),
 	}
 }
 
@@ -849,6 +916,154 @@ func TestCallerVisibility_ReadPathTable(t *testing.T) {
 				path.run(t, fx, callCV{st: s, decl: secrets.declareCV(s.entry), secrets: secrets})
 			})
 		}
+	}
+}
+
+// TestCallerVisibility_FetchNotFoundIdentity compares complete chains at the
+// same numeric IDs, including a real positive-Position token and live successor
+// cursors. Config and secrets are test-owned; freshness uses the fixture clock.
+func TestCallerVisibility_FetchNotFoundIdentity(t *testing.T) {
+	w := testkit.WriteSecretsFile(t, testkit.SecretsFixture{})
+	w.Setenv(t)
+	for _, e := range fetchEntriesCV {
+		t.Run(e.name, func(t *testing.T) {
+			present, absent := loadCallerFixtureCV(t, true), loadCallerFixtureCV(t, true)
+			tail := present.targetCV(testkit.JSONLTokenChannelOne)
+			if absent.targetCV(testkit.JSONLTokenChannelOne).ID != tail.ID {
+				t.Fatal("premise: twins assigned different IDs")
+			}
+			// Reuse fixture text/metadata; enlarge only these test-owned rows to
+			// force partial output and keep another ID pending behind the head.
+			longText := strings.Repeat(tail.Text, 1+40000/len(tail.Text))
+			exec := func(fx *callerFixtureCV, query string, args ...any) {
+				t.Helper()
+				r, err := fx.h.Store.DB().ExecContext(t.Context(), query, args...)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if n, err := r.RowsAffected(); err != nil || n != 1 {
+					t.Fatalf("fixture mutation affected %d rows: %v", n, err)
+				}
+			}
+			for _, fx := range []*callerFixtureCV{present, absent} {
+				exec(fx, "UPDATE items SET text = ? WHERE id = ?", longText, tail.ID)
+			}
+			head := tail
+			head.ExternalID += "-fetch-head"
+			head.Text = longText
+			head, err := present.h.Store.InsertItem(t.Context(), head)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if exists, err := absent.h.Store.ItemExistsByID(t.Context(), head.ID); err != nil || exists {
+				t.Fatalf("premise: requested head has never been inserted in absent twin: exists %v, error %v", exists, err)
+			}
+			deploy := func(fx *callerFixtureCV) core.Deployment {
+				return fx.resolveCV(t, testkit.ConnectorsSingle(fx.h.JSONL.Path), testkit.RosterHumanAllowlisted.Visibility(), fx.h.JSONL.Clock)
+			}
+			pd, ad := deploy(present), deploy(absent)
+			bot := core.DeclareCaller(testkit.RosterBotFresh.Poster)
+			ids := []int64{head.ID, tail.ID}
+			fresh := core.FetchRequest{IDs: &ids, Caller: bot}
+			first, err := e.run(t.Context(), present, fresh, core.GatedVisibility(pd))
+			if err != nil || first == nil || !first.HasMore || first.NextCursor == nil || len(first.Messages) != 1 || first.Messages[0].ItemID != head.ID {
+				t.Fatalf("premise: visible head did not issue a partial response: %v", err)
+			}
+			state, err := core.DecodeFetchCursor(*first.NextCursor)
+			if err != nil || state.Position <= 0 || !slices.Equal(state.IDs, ids) {
+				t.Fatalf("premise: token must retain a positive-Position head and later ID: %v", err)
+			}
+			continued := core.FetchRequest{Cursor: *first.NextCursor, Caller: bot}
+			requests := []core.FetchRequest{fresh, continued}
+
+			// Each chain must classify the head only once, deliver the nonempty
+			// tail completely, and retain a real cursor on its first response.
+			chain := func(fx *callerFixtureCV, d core.Deployment, req core.FetchRequest) [][]byte {
+				t.Helper()
+				var out [][]byte
+				var joined strings.Builder
+				seen := map[string]bool{}
+				for {
+					p, err := e.run(t.Context(), fx, req, core.GatedVisibility(d))
+					if err != nil || p == nil {
+						t.Fatalf("fetch chain failed: %v", err)
+					}
+					var wantMissing []int64
+					if len(out) == 0 {
+						wantMissing = []int64{head.ID}
+						if !p.HasMore || p.NextCursor == nil {
+							t.Fatal("premise: identity comparison must include a live successor cursor")
+						}
+					}
+					if !slices.Equal(p.NotFound, wantMissing) || len(p.Changed) != 0 {
+						t.Fatal("hidden/absent head was not classified as not_found exactly once")
+					}
+					for _, m := range p.Messages {
+						if m.ItemID != tail.ID {
+							t.Fatal("hidden/absent chain delivered a record other than its visible tail")
+						}
+						joined.WriteString(m.Text)
+					}
+					wire, err := core.EncodeFetchResponse(p)
+					if err != nil {
+						t.Fatal(err)
+					}
+					out = append(out, wire)
+					if !p.HasMore {
+						if p.NextCursor != nil || joined.String() != longText {
+							t.Fatal("chain did not complete with exactly the visible tail's text")
+						}
+						return out
+					}
+					if p.NextCursor == nil || seen[*p.NextCursor] || len(out) > len(longText)+len(ids) {
+						t.Fatal("fetch chain did not advance")
+					}
+					seen[*p.NextCursor] = true
+					req = core.FetchRequest{Cursor: *p.NextCursor, Caller: req.Caller}
+				}
+			}
+			var want [][][]byte
+			for _, req := range requests {
+				want = append(want, chain(absent, ad, req))
+			}
+			compare := func(label string) {
+				t.Helper()
+				for i, req := range requests {
+					got := chain(present, pd, req)
+					if !slices.EqualFunc(got, want[i], bytes.Equal) {
+						t.Fatalf("%s: request %d differs from never-present twin in response bytes or cursors", label, i)
+					}
+				}
+			}
+
+			// A conversation move removes the original presenter's access. A new
+			// presenter allowed into that conversation can resume the same token.
+			exec(present, "UPDATE items SET scope = ? WHERE id = ?", testkit.JSONLChannelTwo, head.ID)
+			compare("hidden after conversation move")
+			human := continued
+			human.Caller = core.DeclareCaller(testkit.RosterHumanAllowlisted.Poster)
+			p, err := e.run(t.Context(), present, human, core.GatedVisibility(pd))
+			if err != nil || p == nil || len(p.Messages) == 0 || p.Messages[0].ItemID != head.ID || p.Messages[0].Scope != testkit.JSONLChannelTwo || p.Messages[0].TextOffset == nil || *p.Messages[0].TextOffset != state.Position || len(p.NotFound) != 0 || len(p.Changed) != 0 {
+				t.Fatalf("new presenter could not resume the now-visible head: %v", err)
+			}
+			// Shortening also violates the saved offset. Neither change may take
+			// precedence over invisibility for the original presenter.
+			exec(present, "UPDATE items SET text = ? WHERE id = ?", "", head.ID)
+			compare("hidden and edited")
+			admin := continued
+			admin.Caller = core.DeclareCaller(w.AdminSecret.Reveal())
+			p, err = e.run(t.Context(), present, admin, core.GatedVisibility(pd))
+			if err != nil || p == nil || !slices.Equal(p.Changed, []int64{head.ID}) || len(p.NotFound) != 0 {
+				t.Fatalf("admin control did not classify the present edited head as changed: %v", err)
+			}
+			admin = core.FetchRequest{IDs: &[]int64{head.ID}, Caller: admin.Caller}
+			p, err = e.run(t.Context(), present, admin, core.GatedVisibility(pd))
+			if err != nil || p == nil || len(p.Messages) != 1 || p.Messages[0].ItemID != head.ID || p.Messages[0].Text != "" || p.Messages[0].Scope != testkit.JSONLChannelTwo || len(p.NotFound) != 0 {
+				t.Fatalf("admin control could not read the hidden record: %v", err)
+			}
+			exec(present, "DELETE FROM items WHERE id = ?", head.ID)
+			compare("deleted")
+		})
 	}
 }
 

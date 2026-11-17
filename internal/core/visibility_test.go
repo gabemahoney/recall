@@ -107,6 +107,9 @@ package core_test
 //     store's empty-set restriction internal/store/memberships_read_test.go's
 //     and the end-to-end legs the matrix's
 //     (test/acceptance/visibility_matrix_test.go).
+//  14. Fetch and FetchStateDir: caller_visibility_test.go's caller table
+//     and byte-identical chains, fetch_validation_test.go's refusal order,
+//     fetch_test.go's chains and internal/store/fetch_read_test.go's reads.
 //
 // runVisRowsV checks on EVERY row, including rows later Tasks add, that
 // no returned error text contains message text or an identifier of a
@@ -3171,12 +3174,12 @@ func finalStatusZeroAudienceRowsV(fx *visStatusFixtureV) []visRowV {
 // Coverage
 // ---------------------------------------------------------------------------
 
-// visCoverageV is the read-path inventory, items 1 to 13, each with
+// visCoverageV is the read-path inventory, items 1 to 14, each with
 // where its rows live: in this file as "Test" or "Test/group" (a group of
 // that test's package-level list), and elsewhere as repo-relative path
 // globs. Items 1 to 10 are core paths and each has at least one named
-// group here; items 11 to 13 live elsewhere. Item 13 is the new paths:
-// each one that lands adds its files to the entry. A path the code no
+// group here; items 11 to 14 live elsewhere. Each new path adds an entry
+// naming its coverage files. A path the code no
 // longer has is in visRemovedV and has no rows.
 var visCoverageV = []struct {
 	item      int
@@ -3259,6 +3262,12 @@ var visCoverageV = []struct {
 		"internal/store/memberships_read_test.go",
 		"test/acceptance/visibility_matrix_test.go",
 	}},
+	{14, "Fetch and FetchStateDir -> store.ReadFetchSnapshot under the current caller restriction", nil, []string{
+		"internal/core/caller_visibility_test.go",
+		"internal/core/fetch_validation_test.go",
+		"internal/core/fetch_test.go",
+		"internal/store/fetch_read_test.go",
+	}},
 }
 
 // visRemovedV lists paths the code no longer has, with a reason. The
@@ -3276,7 +3285,7 @@ func groupNamesV[F any](gs []visGroupV[F]) []string {
 }
 
 // TestVisibility_CoversEveryReadPath: visCoverageV lists items 1
-// to 13 in order; every core path (1 to 10) names at least one row group
+// to 14 in order; every core path (1 to 10) names at least one row group
 // here; every name it gives resolves to a test in this file and, for a
 // group, to a group of that test; every row group serves some path; and
 // every path elsewhere names files that exist.
@@ -3303,8 +3312,8 @@ func TestVisibility_CoversEveryReadPath(t *testing.T) {
 		}
 	}
 
-	if len(visCoverageV) != 13 {
-		t.Errorf("visCoverageV lists %d path(s), want 13", len(visCoverageV))
+	if len(visCoverageV) != 14 {
+		t.Errorf("visCoverageV lists %d path(s), want 14", len(visCoverageV))
 	}
 	used := map[string]bool{}
 	for i, c := range visCoverageV {
