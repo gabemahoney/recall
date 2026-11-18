@@ -70,9 +70,9 @@ Topic tests also follow [test-writing-topics.md](test-writing-topics.md).
 The rules the tests check are in
 [read-path-visibility.md](../architecture/read-path-visibility.md).
 
-- **Core reads pass `testkit.OpenVisibility`.** An in-process call to
-  `core.Query`, `core.QueryPage`, `core.QueryPageStateDir`,
-  `core.Annotate` or `core.AnnotateStateDir` with the open decision passes
+- **Core reads pass `testkit.OpenVisibility`.** An in-process call to a
+  core API taking a [visibility decision](../architecture/read-path-visibility.md#2-fail-closed),
+  when open access is intended, passes
   `testkit.OpenVisibility`, never its own `core.OpenVisibility()`.
   Restricted and empty decisions are built only through
   `core.RestrictedVisibility`, with conversation keys from testkit

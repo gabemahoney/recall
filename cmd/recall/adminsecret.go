@@ -3,7 +3,7 @@ package main
 // The secrets file's readers on the CLI.
 //
 // The admin secret is read by `recall serve` once at start and by the
-// CLI commands that resolve a caller (query, annotate, status, the
+// CLI commands that resolve a caller (query, fetch, annotate, status, the
 // membership reads `poster conversations` and `conversation members`, the
 // Topic commands under `recall topic` (topic.go), and every command
 // behind the admin gate, admingate.go) on every invocation, in a
@@ -23,7 +23,7 @@ package main
 // ahead of any refusal. Topic commands never write the disabled-mode
 // warning.
 //
-// Under a config error query, annotate and the membership reads still
+// Under a config error query, fetch, annotate and membership reads still
 // read the file before their access gate refuses, so stderr carries the
 // secret's message line (when there is one) and then the refusal: the
 // operator sees every problem with the deployment in one run. A command

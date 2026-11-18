@@ -2,11 +2,10 @@ package core
 
 // The visibility decision.
 //
-// Every core read entry point (Query, QueryPage, QueryPageStateDir) and
-// the admin write (Annotate, AnnotateStateDir) take a Visibility as a
-// required parameter. (Status takes a StatusAudience instead, built by the
-// same caller classification: audience.go.) A decision is one of three
-// things:
+// Message reads, membership reads and annotate require a Visibility; see
+// docs/architecture/read-path-visibility.md for the entry points. Status
+// takes a StatusAudience instead, built by the same caller classification
+// (audience.go). A decision is one of three things:
 //
 //   - open (OpenVisibility): an explicit choice meaning every row is
 //     visible, today's behaviour;

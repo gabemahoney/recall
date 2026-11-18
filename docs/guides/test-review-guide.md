@@ -31,9 +31,9 @@ recall's checklist for reviewing test changes. Writing conventions live in
       copy-pasted setup; new reusable setup was promoted into `testkit/`.
 - [ ] **No corpus literals.** Scope: the testkit acceptance
       corpus. Corpus references go through testkit named constants.
-- [ ] **Core reads pass `testkit.OpenVisibility`.** In-process
-      calls to `core.Query`, `core.QueryPage`, `core.QueryPageStateDir`,
-      `core.Annotate` or `core.AnnotateStateDir` with the open decision pass
+- [ ] **Core reads pass `testkit.OpenVisibility`.** In-process calls to
+      core APIs taking a [visibility decision](../architecture/read-path-visibility.md#2-fail-closed),
+      when open access is intended, pass
       `testkit.OpenVisibility`, not an ad hoc `core.OpenVisibility()`.
       Restricted and empty decisions are built only through
       `core.RestrictedVisibility`, from testkit constants or the test's

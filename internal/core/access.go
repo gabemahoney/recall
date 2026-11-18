@@ -1,10 +1,10 @@
 package core
 
-// The caller gate for message reads and annotate.
+// The caller gate for message reads, membership reads and annotate.
 //
-// Every message read (query in every mode, fresh and continued) consults
-// this gate first, and every annotate right after its admin-only check
-// (annotate.go: annotate is admin only, so in a connector deployment or
+// Every message read (query in every mode, and fetch, fresh and continued)
+// and membership read consults this gate first, and every annotate right
+// after its admin-only check (annotate.go: in a connector deployment or
 // under a config error only admin reaches this gate): before the
 // availability and ingest gates, before any embedder access, before
 // cursor decode, mode resolution and item-reference resolution, and
@@ -106,10 +106,9 @@ package core
 // A surface resolves the deployment (ResolveDeployment or
 // ResolveDeploymentStateDir), loads its admin secret where the secrets
 // file is read (Deployment.LoadAdminSecret), puts the caller's
-// declaration on the request (PageRequest.Caller,
-// AnnotateRequest.Caller) and passes GatedVisibility(deployment) as the
-// required decision. The gate is therefore part of the required
-// parameter: a call cannot omit it and still be served as open. Open
+// declaration on the request's Caller field and passes
+// GatedVisibility(deployment) as the required decision. A call cannot
+// omit the gate and still be served as open. Open
 // access without the gate takes an explicit OpenVisibility, which only
 // the paths that are open by design and test entry points pass. The
 // deployment options (WithDeployment, WithWriteDeployment) remain for

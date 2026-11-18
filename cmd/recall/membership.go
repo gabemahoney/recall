@@ -16,8 +16,8 @@ package main
 // its own flag validation:
 //
 //  1. resolves the deployment (connectors.yaml, visibility.yaml and the
-//     latch) with core.ResolveDeploymentStateDir, as query and annotate
-//     do;
+//     latch) with core.ResolveDeploymentStateDir, as query, fetch and
+//     annotate do;
 //  2. reads the admin secret through the shared loader
 //     (loadAdminSecret) — which reads the secrets file only in a
 //     connector deployment or under a config error, never in open mode —

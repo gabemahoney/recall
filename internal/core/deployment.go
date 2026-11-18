@@ -220,7 +220,7 @@ func (d Deployment) readsSecretsFile() bool {
 // Only the secrets file's readers call it: `recall serve` once at start
 // (always a connector or open deployment: serve refuses to start under
 // a config error), and the CLI commands that resolve a caller (query,
-// annotate, status, poster conversations, conversation members, the
+// fetch, annotate, status, poster conversations, conversation members, the
 // Topic commands under `recall topic`, and every command behind the
 // admin gate, admingate.go) on every invocation. The Topic commands load
 // it after ResolveTopicDeploymentStateDir and before classifying the

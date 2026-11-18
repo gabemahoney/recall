@@ -9,7 +9,7 @@ package testkit
 //
 // This harness covers the message read paths of the matrix:
 // queries in every mode (browse, lexical, semantic, hybrid, both chunk
-// legs), pagination and cursor replay, annotate by internal and by
+// legs), fetch, pagination and cursor replay, annotate by internal and by
 // external ID, poster reads, status, refusal texts, JSONL scripts
 // between queries, stale membership, and restarts after a config file
 // changed. It also covers status rows and membership reads
@@ -238,8 +238,8 @@ type MatrixOptions struct {
 // MatrixDeployment is one prepared state directory, its owned files and
 // its serve. Methods fail tb on harness errors. A deployment is driven
 // from one goroutine at a time (its subtests may run in parallel only
-// for reads while serve is running: Query, QueryPages, Annotate, Posters
-// and Status are safe together; Start, Stop, the setters and the source
+// for reads while serve is running: Query, QueryPages, FetchOn, Annotate,
+// Posters and Status are safe together; Start, Stop, the setters and source
 // changes are not).
 type MatrixDeployment struct {
 	// StateDir is the deployment's state directory (a tb.TempDir()).

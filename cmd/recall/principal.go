@@ -29,9 +29,9 @@ package main
 // Otherwise the declaration is resolved once into rootFlags.declared: the
 // --principal value, or the named variable's value; an empty value, an
 // empty name, or an unset or empty variable is no declaration. The
-// commands that resolve a caller (query, annotate, status, the membership
-// reads, mcp-stdio's header and the admin gate, admingate.go) read it;
-// every other command accepts and ignores it. No
+// commands that resolve a caller (query, fetch, annotate, status, the
+// membership reads, Topic commands and the admin gate, admingate.go) and
+// mcp-stdio's header read it; every other command accepts and ignores it. No
 // rejection text (these two, or the bridge's errPrincipalNotSendable)
 // echoes a value.
 //

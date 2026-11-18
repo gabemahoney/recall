@@ -337,7 +337,7 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			// from the config validated above: a valid file declaring an
 			// instance sets the enforcement latch durably. The result
 			// stays on rt.Deployment, fixed until the next start: the
-			// MCP query and annotate closures gate on it and
+			// MCP message and membership reads and annotate gate on it, and
 			// recall_status reports its mode and admin-secret state.
 			if _, err := rt.ResolveDeployment(runCtx, deploymentConfig); err != nil {
 				return err
@@ -347,9 +347,8 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			// secrets file). A rejected or insecure secret writes its
 			// fixed message here and serve keeps running with admin
 			// disabled. The secret rides on rt.Deployment into the MCP
-			// query and annotate closures (buildMCPDeps), whose access
-			// gate is its one reader, and recall_status reports its
-			// state; its value never renders (config.Secret).
+			// caller-aware closures (buildMCPDeps); recall_status reports its
+			// state, and its value never renders (config.Secret).
 			rt.Deployment = loadAdminSecret(rt.Deployment, stateDir, stderr, "recall serve:")
 			// in disabled mode (enforce: false in a connector
 			// deployment) every start writes the fixed warning line to

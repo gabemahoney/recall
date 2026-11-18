@@ -496,8 +496,8 @@ type rootFlags struct {
 	// by validateCallerFlags before the command runs: the --principal
 	// value, or the value of the variable --principal-env names, and ""
 	// when nothing is declared. Its only readers are callerDeclaration
-	// (query, annotate, status, the membership reads and the admin gate,
-	// admingate.go) and the stdio bridge's header; it is never printed.
+	// (the caller-aware commands) and the stdio bridge's header; it is
+	// never printed.
 	declared string
 }
 

@@ -26,7 +26,7 @@ Do NOT read positional arguments such as `$1` or `$2`. Only use the arguments re
 Any denied tool call or Bash input other than one plain `recall` command aborts the eval, even if the CLI permits it, because shell processing can discard evidence.
 
 - Construct each Bash input from bare `recall` plus CLI arguments, quoting values as needed. Exclude executable paths, pipes, redirections, command separators, substitutions, loops, comments and other commands.
-- Default to compact text previews. For full content or constituent details, use plain `recall query ... --json`: 80-character previews can hide reversals. Bound fresh queries with `--k`. Read complete pages, including pagination metadata; for more rows, follow the returned cursor in a separate command using help's continuation rules. Pagination cannot recover omitted text.
+- Default to compact text previews. For the longer excerpt (at most 2,000 code points) and constituent IDs and details, use plain `recall query ... --json`: 80-character previews can hide reversals. Bound fresh queries with `--k`. Read complete pages, including pagination metadata; for more rows, follow the returned cursor in a separate command using help's continuation rules. Pagination cannot recover omitted text.
 - While exploring shortened results, use `recall fetch <item-id>...` with their constituent IDs to read omitted text, following its cursor as needed. The designated invocation is always a `recall query`.
 - Leave environment variables unset in commands, because the fake-tier environment and eval state directory are already applied.
 - Use only Bash as above, Read on the input file, and Write on the output file, because these are the permitted tools and paths.

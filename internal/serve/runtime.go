@@ -159,8 +159,8 @@ type Runtime struct {
 	// connectors.yaml (Deployment.Config.Connectors, for the connector
 	// scheduler) and the latch. It is fixed for the process lifetime:
 	// neither a later file edit nor a latch set by another process
-	// changes it. The query and annotate closures pass
-	// the core access gate's outcome on it (core.GatedVisibility), and
+	// changes it. Message and membership reads and annotate pass
+	// core.GatedVisibility to run the access gate on it, and
 	// recall_status reports its mode. The zero value (not yet resolved)
 	// is never open to the gate: it refuses every message read and
 	// annotate.

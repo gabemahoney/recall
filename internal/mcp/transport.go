@@ -128,9 +128,9 @@ const LoopbackHost = "127.0.0.1"
 // PrincipalHeader is the HTTP request header that carries the caller's
 // declaration on the Streamable HTTP transport. It is the one
 // spelling shared by serve (which reads it), the stdio bridge (which sets
-// it on every upstream request) and testkit. Serve reads it per request in
-// the recall_query and recall_annotate handlers and never caches it; an
-// absent or empty header is no declaration. No tool takes an identity
+// it on every upstream request) and testkit. Caller-aware tool handlers
+// read it per request and never cache it; an absent or empty header is no
+// declaration. No tool takes an identity
 // argument, so the model can neither see nor set it. Serve never logs
 // request headers.
 const PrincipalHeader = "X-Recall-Principal"

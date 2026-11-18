@@ -23,9 +23,9 @@ package core
 // # Where the declaration travels
 //
 // A surface builds the declaration with DeclareCaller and puts it on the
-// request: PageRequest.Caller for every message read (fresh and
-// continued, every mode) and AnnotateRequest.Caller for annotate. Core
-// never copies it into the normalized query, a cursor payload, the query
+// request's Caller field for message reads (query and fetch, fresh and
+// continued), membership reads and annotate. Core never copies it into
+// the normalized query, a cursor payload, the query
 // log or any other stored structure, so a cursor minted with and without
 // a declaration is byte-identical. Status takes it through
 // Deployment.StatusAudience, which classifies it with the same code the
