@@ -142,5 +142,5 @@ func OpenReadOnly(stateDir string) (*Store, error) {
 		_ = db.Close() // the open already failed; its error is the one returned
 		return nil, fmt.Errorf("store.OpenReadOnly: open %q: %w", dbPath, err)
 	}
-	return &Store{db: db, dbPath: dbPath}, nil
+	return &Store{db: db, dbPath: dbPath, readOnly: true}, nil
 }

@@ -24,6 +24,7 @@ import (
 	"github.com/gabemahoney/recall/internal/coretype"
 	"github.com/gabemahoney/recall/internal/embed/fake"
 	"github.com/gabemahoney/recall/internal/embed/tei"
+	"github.com/gabemahoney/recall/internal/serve"
 )
 
 // validModeSurface is the operator-facing list of --mode values.
@@ -157,7 +158,7 @@ func newQueryCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			stateDir, err := resolveStateDir(flags)
+			stateDir, readOnly, err := resolveReadStateDir(cmd.Context(), flags)
 			if err != nil {
 				return err
 			}
@@ -319,9 +320,10 @@ func newQueryCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			// deployment, resolved on EVERY invocation: connectors.yaml,
 			// visibility.yaml and the latch
 			// are read now, and a valid connectors.yaml declaring an
-			// instance sets the latch. A config error (either file or
+			// instance sets the latch when writable (the read-only fallback
+			// already required it to be set). A config error (either file or
 			// the pair) refuses below for every caller, admin included.
-			deployment, err := core.ResolveDeploymentStateDir(cmd.Context(), stateDir)
+			deployment, err := resolveReadDeployment(cmd.Context(), stateDir, readOnly)
 			if err != nil {
 				return err
 			}
@@ -354,6 +356,7 @@ func newQueryCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 				core.WithSurface(core.SurfaceCLI),
 				core.WithQueryLogDiagnostics(stderr),
 				core.WithQueryLogging(queryLoggingEnabled),
+				core.WithQueryStateDirReadOnly(readOnly),
 			}
 
 			// caller gate, before the availability provider is
@@ -382,7 +385,11 @@ func newQueryCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			// provider's underlying store handle is separate from
 			// the one QueryPageStateDir opens for the query — SQLite
 			// WAL journal mode makes concurrent reads safe.
-			av, err := openOneshotAvailability(stateDir, stderr)
+			var availabilityOpts []serve.OneshotOption
+			if readOnly {
+				availabilityOpts = append(availabilityOpts, serve.WithOneshotReadOnly())
+			}
+			av, err := openOneshotAvailability(stateDir, stderr, availabilityOpts...)
 			if err != nil {
 				return err
 			}

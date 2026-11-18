@@ -195,10 +195,12 @@ per result; `results` is `[]` on an empty page, and neither carries
 
 ## Membership availability and logging
 
-- **Served whenever the database is readable.** Embedder, chunker, connector
+- **Independent of path health.** Embedder, chunker, connector
   and upgrade state do not affect the membership reads; they keep answering
-  through an upgrade. Only the access gate refuses them; under a config
-  problem it refuses every caller, and `recall serve` does not start.
+  through an upgrade. The access gate refuses unauthorized callers; under a
+  config problem it refuses every caller, and `recall serve` does not start.
+- **Read-only CLI state access** requires the
+  [state-directory prerequisites](../operator/setup.md#1-state-directory).
 - **No query log.** No `query_log` rows and no `request_id`. Rejections are
   recorded in `invocation_log` under the classes below; a caller refusal writes
   no row.

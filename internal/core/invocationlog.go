@@ -115,8 +115,13 @@ func RecordRejection(ctx context.Context, s *store.Store, diag io.Writer, in Inv
 // silently unrecorded; this variant never returns an error and never
 // blocks a rejection from being reported to the user. It writes at most
 // one diagnostics line on a store-write failure when diag is non-nil, and
-// zero bytes on ANY stream when diag is nil.
-func RecordRejectionStateDir(ctx context.Context, stateDir string, diag io.Writer, in InvocationLogInputs) {
+// zero bytes on ANY stream when diag is nil. A readOnly selection skips the
+// open entirely and diagnoses the dropped row, even without an existing DB.
+func RecordRejectionStateDir(ctx context.Context, stateDir string, diag io.Writer, in InvocationLogInputs, readOnly ...StateDirReadOnly) {
+	if len(readOnly) > 0 && readOnly[0] {
+		noteRejectionFailure(diag, in.Surface, in.RejectionClass, store.ErrReadOnly)
+		return
+	}
 	s, err := store.Open(stateDir)
 	if err != nil {
 		return // Open failure is swallowed (rejection silently unrecorded).

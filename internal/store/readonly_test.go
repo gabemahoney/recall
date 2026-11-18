@@ -22,22 +22,177 @@ package store
 // (instancedata_test.go, package store_test); the core seam
 // (internal/core/instancedata_test.go); read-only reads waiting out lock
 // contention (contention_test.go).
+// Also covers strict fallback's file-type prerequisites and the WAL VFS retry
+// boundary; successful CLI fallback and missing-state cases live in cmd/recall.
 
 import (
 	"context"
 	"database/sql"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/gabemahoney/recall/internal/config"
+	"github.com/ncruces/go-sqlite3/vfs"
 )
+
+// roOpenVFS injects open failures while leaving other VFS operations intact.
+type roOpenVFS struct {
+	vfs.VFSFilename
+	open func(*vfs.Filename, vfs.OpenFlag) (vfs.File, vfs.OpenFlag, error)
+}
+
+func (v roOpenVFS) OpenFilename(name *vfs.Filename, flags vfs.OpenFlag) (vfs.File, vfs.OpenFlag, error) {
+	return v.open(name, flags)
+}
+
+func TestReadOnlyWALVFS_RetryBoundary(t *testing.T) {
+	denied := &os.PathError{Op: "open", Path: "fixture-wal", Err: fs.ErrPermission}
+	readOnlyFS := fmt.Errorf("open WAL: %w", syscall.EROFS)
+	for _, tc := range []struct {
+		name               string
+		kind               vfs.OpenFlag
+		firstErr, retryErr error
+		retry              bool
+	}{
+		{"WAL permission", vfs.OPEN_WAL, denied, nil, true},
+		{"WAL read-only filesystem", vfs.OPEN_WAL, readOnlyFS, nil, true},
+		{"database permission", vfs.OPEN_MAIN_DB, denied, nil, false},
+		{"journal permission", vfs.OPEN_MAIN_JOURNAL, denied, nil, false},
+		{"WAL I/O failure", vfs.OPEN_WAL, syscall.EIO, nil, false},
+		{"WAL success", vfs.OPEN_WAL, nil, nil, false},
+		{"retry failure returned", vfs.OPEN_WAL, denied, syscall.EIO, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			name := new(vfs.Filename)
+			file := &struct{ vfs.File }{} // Opaque identity; no file method is called.
+			actual := vfs.OPEN_READONLY
+			initial := tc.kind | vfs.OPEN_READWRITE | vfs.OPEN_CREATE | vfs.OPEN_EXCLUSIVE | vfs.OPEN_URI
+			wantCalls := []vfs.OpenFlag{initial}
+			wantErr := tc.firstErr
+			if tc.retry {
+				wantCalls = append(wantCalls, tc.kind|vfs.OPEN_READONLY|vfs.OPEN_URI)
+				wantErr = tc.retryErr
+			}
+			var calls []vfs.OpenFlag
+			underlying := roOpenVFS{open: func(gotName *vfs.Filename, flags vfs.OpenFlag) (vfs.File, vfs.OpenFlag, error) {
+				if gotName != name {
+					t.Fatal("retry changed the filename object")
+				}
+				calls = append(calls, flags)
+				if len(calls) > len(wantCalls) {
+					t.Fatal("unexpected additional open attempt")
+				}
+				err := tc.firstErr
+				if len(calls) == 2 {
+					err = tc.retryErr
+				}
+				if err != nil {
+					return nil, actual, err
+				}
+				return file, actual, nil
+			}}
+			gotFile, gotFlags, err := (readOnlyWALVFS{underlying}).OpenFilename(name, initial)
+			var wantFile vfs.File
+			if wantErr == nil {
+				wantFile = file
+			}
+			if !reflect.DeepEqual(calls, wantCalls) || gotFile != wantFile || gotFlags != actual || err != wantErr {
+				t.Fatalf("opens=%v file preserved=%v actual flags=%v err=%v; want opens=%v flags=%v err=%v", calls, gotFile == wantFile, gotFlags, err, wantCalls, actual, wantErr)
+			}
+		})
+	}
+}
+
+// Serial: restore the temporary VFS registration before parallel tests run.
+func TestReadOnlyWALVFS_OnlyReadOnlyConnectionsSelectIt(t *testing.T) {
+	original := vfs.Find(readOnlyVFSName)
+	calls := 0
+	vfs.Register(readOnlyVFSName, roOpenVFS{
+		VFSFilename: original.(vfs.VFSFilename),
+		open: func(*vfs.Filename, vfs.OpenFlag) (vfs.File, vfs.OpenFlag, error) {
+			calls++
+			return nil, 0, syscall.EIO
+		},
+	})
+	t.Cleanup(func() { vfs.Register(readOnlyVFSName, original) })
+	dir := t.TempDir()
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatalf("writable Open selected the failing read-only VFS: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	if _, err := s.InsertItem(t.Context(), makeSchemaItem("ext-vfs-writer", "writable VFS control")); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 0 {
+		t.Fatalf("writable connection reached the read-only VFS %d times", calls)
+	}
+	ro, err := OpenReadOnly(dir)
+	if ro != nil {
+		_ = ro.Close()
+	}
+	if err == nil || calls == 0 {
+		t.Fatalf("read-only connection did not reach the failing VFS: calls=%d err=%v", calls, err)
+	}
+}
+
+func TestOpenExistingReadOnly_FileTypePrerequisites(t *testing.T) {
+	for _, target := range []string{"recall.db", "recall.db-wal", "recall.db-shm"} {
+		t.Run(target, func(t *testing.T) {
+			dir := t.TempDir()
+			var before []byte
+			var version int
+			wantReason := "not a regular file"
+			if target != "recall.db" {
+				// Invalid companions win over a real old schema's refusal,
+				// before SQLite has a chance to open anything.
+				if err := rawOpenMigratedTo(t, dir, 6).Close(); err != nil {
+					t.Fatal(err)
+				}
+				before, version = roDBFile(t, dir)
+				for _, companion := range []string{"recall.db-wal", "recall.db-shm"} {
+					if companion != target {
+						if err := os.WriteFile(filepath.Join(dir, companion), nil, 0o600); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+				wantReason = "recall.db-wal and recall.db-shm must already exist"
+			}
+			if err := os.Mkdir(filepath.Join(dir, target), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			entries, err := os.ReadDir(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s, err := OpenExistingReadOnly(t.Context(), dir)
+			if s != nil {
+				_ = s.Close()
+			}
+			var refusal *ReadOnlyStateDirError
+			if s != nil || !errors.As(err, &refusal) || refusal.StateDir != dir || !strings.Contains(refusal.Reason, wantReason) {
+				t.Errorf("OpenExistingReadOnly: store=%v err=%v; want typed refusal naming %q with reason containing %q", s != nil, err, dir, wantReason)
+			}
+			if before != nil {
+				roAssertFileUnchanged(t, dir, before, version)
+			}
+			after, err := os.ReadDir(dir)
+			if err != nil || !reflect.DeepEqual(after, entries) {
+				t.Errorf("strict open changed directory entries: before=%v after=%v err=%v", entries, after, err)
+			}
+		})
+	}
+}
 
 const (
 	roMessageExternalID = csConvNative + ":M0SCHEMA01"

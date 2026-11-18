@@ -14,12 +14,16 @@ recall status [--json] [--state-dir <path>]
 ```
 
 Report availability of the query and ingest paths. It exits 0 whatever the
-paths' states: a down path is data, not an error. Status never refuses: it
-keeps working in a [connector deployment](connector-deployments.md) and under a
+paths' states: a down path is data, not an error. Status never refuses on caller
+identity or configuration: it keeps working in a
+[connector deployment](connector-deployments.md) and under a
 config problem, and reports both
 ([Connector deployment status](#connector-deployment-status)). There, what it
 shows also depends on the [declared caller](surfaces.md#caller-declaration);
 in open mode the declaration is ignored.
+
+Local state-access errors can still fail the command; read-only access requires
+the [state-directory prerequisites](../operator/setup.md#1-state-directory).
 
 | Flag | Notes |
 |------|-------|

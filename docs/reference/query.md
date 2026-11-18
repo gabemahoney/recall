@@ -25,6 +25,9 @@ invisible conversation returns the same empty page as a nonexistent one, and
 only. In disabled mode every query writes the
 [disabled-mode warning](connector-deployments.md#disabled-mode) on stderr.
 
+Fresh and cursor queries support read-only CLI state access under the
+[state-directory prerequisites](../operator/setup.md#1-state-directory).
+
 **No text = browse = newest-first, at most `k` per page.** Browse does not rank,
 so on-topic evidence older than the page is absent from it; its
 [`total_matching`](pagination.md#browse-total_matching) shows the population size.

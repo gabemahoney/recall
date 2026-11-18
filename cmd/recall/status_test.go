@@ -1,6 +1,7 @@
 package main
 
 // CLI `recall status` binding tests.
+// Also exercises the real CLI's read-only WAL and initialization-refusal paths.
 //
 // The `recall status` subcommand is pure render-over-a-shared-struct
 // Its RunE resolves the state dir, opens the
@@ -130,6 +131,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"reflect"
 	"regexp"
 	"slices"
@@ -145,6 +147,82 @@ import (
 	"github.com/gabemahoney/recall/internal/supervise"
 	"github.com/gabemahoney/recall/testkit"
 )
+
+// The real CLI must preserve status on an existing, current read-only WAL DB.
+func TestStatusCLI_ReadOnlyWAL(t *testing.T) {
+	testkit.SkipIfRoot(t)
+	isolate(t)
+	h := testkit.Load(t, testkit.Options{Channels: []string{}})
+	var want availability.Status
+	testkit.PrepareReadOnlyWAL(t, h, false, func() {
+		code, out, diag := run(t, "--state-dir", h.StateDir, "status", "--json")
+		if code != 0 || diag != "" {
+			t.Fatalf("writable status: exit=%d stderr=%q", code, diag)
+		}
+		if err := json.Unmarshal([]byte(out), &want); err != nil {
+			t.Fatal(err)
+		}
+	})
+	before := testkit.SnapshotDir(t, h.StateDir)
+	code, out, diag := run(t, "--state-dir", h.StateDir, "status", "--json")
+	if code != 0 || diag != "" {
+		t.Errorf("read-only status: exit=%d stderr=%q; want exit=0 stderr empty", code, diag)
+	} else {
+		var got availability.Status
+		if err := json.Unmarshal([]byte(out), &got); err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("read-only status=%+v; want writable status=%+v", got, want)
+		}
+	}
+	if diff := before.Diff(testkit.SnapshotDir(t, h.StateDir)); len(diff) != 0 {
+		t.Errorf("status changed read-only state: %v", diff)
+	}
+}
+
+func TestStatusCLI_ReadOnlyRefusesInitialization(t *testing.T) {
+	for _, kind := range []string{"missing directory", "missing database", "unmigrated database"} {
+		t.Run(kind, func(t *testing.T) {
+			testkit.SkipIfRoot(t)
+			isolate(t)
+			root := t.TempDir()
+			dir := root
+			var reason string
+			switch kind {
+			case "missing directory":
+				dir = filepath.Join(root, "missing")
+				reason = "directory does not exist"
+				testkit.DenyStateWrites(t, root)
+			case "missing database":
+				reason = "recall.db does not exist"
+				testkit.DenyStateWrites(t, root)
+			case "unmigrated database":
+				h := testkit.Load(t, testkit.Options{StateDir: root, Channels: []string{}})
+				var required int
+				testkit.PrepareReadOnlyWAL(t, h, false, func() {
+					if err := h.Store.DB().QueryRowContext(t.Context(), "PRAGMA user_version").Scan(&required); err != nil {
+						t.Fatal(err)
+					}
+					// Mark the existing schema as needing initialization; a read
+					// must reject this version without running any migrations.
+					if _, err := h.Store.DB().ExecContext(t.Context(), "PRAGMA user_version=0"); err != nil {
+						t.Fatal(err)
+					}
+				})
+				reason = fmt.Sprintf("schema 0 requires migration to %d", required)
+			}
+			before := testkit.SnapshotDir(t, root)
+			code, out, diag := run(t, "--state-dir", dir, "status", "--json")
+			if code != 1 || out != "" || !strings.Contains(diag, "read-only state directory") || !strings.Contains(diag, fmt.Sprintf("%q", dir)) || !strings.Contains(diag, reason) {
+				t.Errorf("read-only status: exit=%d stdout=%q stderr=%q; want exit=1 stdout empty and read-only refusal naming %q with %q", code, out, diag, dir, reason)
+			}
+			if diff := before.Diff(testkit.SnapshotDir(t, root)); len(diff) != 0 {
+				t.Errorf("refused status changed state: %v", diff)
+			}
+		})
+	}
+}
 
 // wordRE returns a compiled regexp that matches s only as a
 // whole word (\b boundaries). Used by the human-table forbid check

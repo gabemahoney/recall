@@ -58,8 +58,12 @@ import (
 // membershipDeployment resolves the deployment a membership read runs
 // under, on every invocation: steps 1 to 3 of the file comment. The
 // returned deployment carries the admin secret where it is read.
-func membershipDeployment(ctx context.Context, stateDir string, stderr io.Writer) (core.Deployment, error) {
-	deployment, err := core.ResolveDeploymentStateDir(ctx, stateDir)
+func membershipDeployment(ctx context.Context, stateDir string, stderr io.Writer, readOnly ...core.StateDirReadOnly) (core.Deployment, error) {
+	var mode core.StateDirReadOnly
+	if len(readOnly) > 0 {
+		mode = readOnly[0]
+	}
+	deployment, err := resolveReadDeployment(ctx, stateDir, mode)
 	if err != nil {
 		return core.Deployment{}, err
 	}
@@ -131,7 +135,7 @@ func newPosterConversationsCmd(flags *rootFlags, stdout, stderr io.Writer) *cobr
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			stateDir, err := resolveStateDir(flags)
+			stateDir, readOnly, err := resolveReadStateDir(cmd.Context(), flags)
 			if err != nil {
 				return err
 			}
@@ -161,11 +165,11 @@ func newPosterConversationsCmd(flags *rootFlags, stdout, stderr io.Writer) *cobr
 			}
 			req.Caller = flags.callerDeclaration()
 
-			deployment, err := membershipDeployment(cmd.Context(), stateDir, stderr)
+			deployment, err := membershipDeployment(cmd.Context(), stateDir, stderr, readOnly)
 			if err != nil {
 				return err
 			}
-			page, err := core.PosterConversationsStateDir(cmd.Context(), stateDir, req, core.GatedVisibility(deployment))
+			page, err := core.PosterConversationsStateDir(cmd.Context(), stateDir, req, core.GatedVisibility(deployment), readOnly)
 			if err != nil {
 				// BOUNDARY: everything below arrives FROM the core call
 				// and stays unstamped: a caller refusal (its fixed text,
@@ -247,7 +251,7 @@ func newConversationMembersCmd(flags *rootFlags, stdout, stderr io.Writer) *cobr
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			stateDir, err := resolveStateDir(flags)
+			stateDir, readOnly, err := resolveReadStateDir(cmd.Context(), flags)
 			if err != nil {
 				return err
 			}
@@ -270,11 +274,11 @@ func newConversationMembersCmd(flags *rootFlags, stdout, stderr io.Writer) *cobr
 			}
 			req.Caller = flags.callerDeclaration()
 
-			deployment, err := membershipDeployment(cmd.Context(), stateDir, stderr)
+			deployment, err := membershipDeployment(cmd.Context(), stateDir, stderr, readOnly)
 			if err != nil {
 				return err
 			}
-			page, err := core.ConversationMembersStateDir(cmd.Context(), stateDir, req, core.GatedVisibility(deployment))
+			page, err := core.ConversationMembersStateDir(cmd.Context(), stateDir, req, core.GatedVisibility(deployment), readOnly)
 			if err != nil {
 				return posterCLICoreError(err)
 			}

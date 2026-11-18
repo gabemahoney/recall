@@ -586,7 +586,11 @@ func QueryPageStateDir(ctx context.Context, stateDir string, req PageRequest, vi
 	if _, err := vis.StoreRestriction(); err != nil {
 		return nil, err
 	}
-	s, err := store.Open(stateDir)
+	var cfg queryConfig
+	for _, o := range opts {
+		o(&cfg)
+	}
+	s, err := openStateDirRead(ctx, stateDir, cfg.stateDirReadOnly)
 	if err != nil {
 		return nil, err
 	}

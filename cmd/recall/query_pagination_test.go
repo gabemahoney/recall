@@ -2,6 +2,7 @@ package main
 
 // CLI-surface pagination validation tests. Drives
 // `recall query` in-process via Execute, asserting:
+// Read-only WAL cases also cover ordered paging and dropped log diagnostics.
 //
 //   - --cursor exclusivity: every fresh-query parameter that
 //     exists today (positional text, --mode, --source, --scope,
@@ -26,13 +27,193 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
 
+	"github.com/gabemahoney/recall/internal/config"
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/testkit"
 )
+
+// Read-only pagination covers both WAL replay and best-effort log capture.
+func TestQueryPagination_ReadOnlyWAL(t *testing.T) {
+	for _, capture := range []string{"on", "off"} {
+		t.Run(capture, func(t *testing.T) {
+			testkit.SkipIfRoot(t)
+			isolate(t)
+			if capture == "off" {
+				t.Setenv(config.QueryLogEnvVar, "off")
+			}
+			h := testkit.Load(t, testkit.Options{Channels: []string{}})
+			fresh := []string{"--state-dir", h.StateDir, "query", "--mode", "browse", "--scope", testkit.ReadOnlyWALScope, "--k", "2", "--json"}
+			var originCursor, originID string
+			wantIDs := testkit.PrepareReadOnlyWAL(t, h, false, func() {
+				code, out, diag := run(t, fresh...)
+				if code != 0 || diag != "" {
+					t.Fatalf("writable origin: exit=%d stderr=%q", code, diag)
+				}
+				originCursor = readOnlyPage(t, out).Cursor
+				originID, _ = queryPageRequestID(t, out)
+				if originCursor == "" || !testkit.WellFormedRequestID(originID) {
+					t.Fatal("writable origin did not produce a cursor and request ID")
+				}
+			})
+			before := testkit.SnapshotDir(t, h.StateDir)
+			t.Cleanup(func() {
+				if diff := before.Diff(testkit.SnapshotDir(t, h.StateDir)); len(diff) != 0 {
+					t.Errorf("read-only query changed state: %v", diff)
+				}
+			})
+			lastPage := func(t *testing.T, cursor, id, wantDiag string) {
+				t.Helper()
+				code, out, diag := run(t, "--state-dir", h.StateDir, "query", "--cursor", cursor, "--json")
+				if code != 0 {
+					t.Fatalf("read-only continuation: exit=%d stderr=%q", code, diag)
+				}
+				last := readOnlyPage(t, out)
+				if last.HasMore || last.Cursor != "" || !slices.Equal(last.IDs, wantIDs[2:]) {
+					t.Errorf("continuation=%+v; want IDs=%v and no cursor", last, wantIDs[2:])
+				}
+				if got, _ := queryPageRequestID(t, out); got != id {
+					t.Errorf("continuation request_id=%q; want %q", got, id)
+				}
+				if diag != wantDiag {
+					t.Errorf("continuation stderr=%q; want %q", diag, wantDiag)
+				}
+			}
+			t.Run("fresh chain", func(t *testing.T) {
+				code, out, diag := run(t, fresh...)
+				if code != 0 {
+					t.Fatalf("read-only fresh query: exit=%d stderr=%q", code, diag)
+				}
+				page := readOnlyPage(t, out)
+				id, present := queryPageRequestID(t, out)
+				if !present || !testkit.WellFormedRequestID(id) {
+					t.Fatalf("fresh request_id invalid: %q", id)
+				}
+				wantDiag := ""
+				if capture == "on" {
+					wantDiag = fmt.Sprintf("recall query-log: insert failed for request_id %s: state directory is read-only\n", id)
+				}
+				if diag != wantDiag {
+					t.Errorf("fresh stderr=%q; want %q", diag, wantDiag)
+				}
+				if !page.HasMore || page.Cursor == "" || !slices.Equal(page.IDs, wantIDs[:2]) {
+					t.Fatalf("fresh page=%+v; want IDs=%v and cursor", page, wantIDs[:2])
+				}
+				// The missing origin row retains the existing silent rule.
+				lastPage(t, page.Cursor, id, "")
+			})
+			t.Run("persisted origin", func(t *testing.T) {
+				wantDiag := ""
+				if capture == "on" {
+					wantDiag = fmt.Sprintf("recall query-log: append failed for request_id %s: state directory is read-only\n", originID)
+				}
+				lastPage(t, originCursor, originID, wantDiag)
+			})
+		})
+	}
+}
+
+func readOnlyPage(t *testing.T, out string) (page struct {
+	IDs     []int64
+	HasMore bool
+	Cursor  string
+}) {
+	t.Helper()
+	var wire struct {
+		HasMore bool   `json:"has_more"`
+		Cursor  string `json:"cursor"`
+	}
+	if err := json.Unmarshal([]byte(out), &wire); err != nil {
+		t.Fatal(err)
+	}
+	page.HasMore, page.Cursor = wire.HasMore, wire.Cursor
+	for _, env := range unmarshalQueryPage(t, out) {
+		page.IDs = append(page.IDs, itemIDFromEnvelopeP(env))
+	}
+	return page
+}
+
+func TestQueryPagination_ReadOnlyMissingSHM(t *testing.T) {
+	testkit.SkipIfRoot(t)
+	isolate(t)
+	h := testkit.Load(t, testkit.Options{Channels: []string{}})
+	testkit.PrepareReadOnlyWAL(t, h, true, nil)
+	before := testkit.SnapshotDir(t, h.StateDir)
+	code, out, diag := run(t, "--state-dir", h.StateDir, "query", "--mode", "browse", "--json")
+	wantReason := "recall.db-wal and recall.db-shm must already exist"
+	if code != 1 || out != "" || !strings.Contains(diag, "read-only state directory") || !strings.Contains(diag, fmt.Sprintf("%q", h.StateDir)) || !strings.Contains(diag, wantReason) {
+		t.Errorf("missing-shm query: exit=%d stdout=%q stderr=%q; want exit=1 stdout empty and read-only refusal naming %q with %q", code, out, diag, h.StateDir, wantReason)
+	}
+	if diff := before.Diff(testkit.SnapshotDir(t, h.StateDir)); len(diff) != 0 {
+		t.Errorf("missing-shm query changed state: %v", diff)
+	}
+}
+
+// A writable directory must not hide a database that cannot accept writes.
+func TestQueryPagination_ReadOnlyDatabase(t *testing.T) {
+	testkit.SkipIfRoot(t)
+	isolate(t)
+	h := testkit.Load(t, testkit.Options{Channels: []string{}})
+	wantIDs := testkit.PrepareReadOnlyWAL(t, h, false, nil,
+		testkit.ReadOnlyStateOptions{WritableDirectory: true})
+	before := testkit.SnapshotDir(t, h.StateDir)
+	code, out, diag := run(t, "--state-dir", h.StateDir, "query", "--mode", "browse", "--scope", testkit.ReadOnlyWALScope, "--json")
+	if code != 0 {
+		t.Errorf("read-only database query: exit=%d stderr=%q; want exit=0", code, diag)
+	} else {
+		page := readOnlyPage(t, out)
+		if !slices.Equal(page.IDs, wantIDs) || page.HasMore || page.Cursor != "" {
+			t.Errorf("read-only database page=%+v; want IDs=%v and no cursor", page, wantIDs)
+		}
+		id, present := queryPageRequestID(t, out)
+		if !present || !testkit.WellFormedRequestID(id) {
+			t.Errorf("read-only database request_id invalid: %q", id)
+		}
+		if want := fmt.Sprintf("recall query-log: insert failed for request_id %s: state directory is read-only\n", id); diag != want {
+			t.Errorf("read-only database stderr=%q; want %q", diag, want)
+		}
+	}
+	if diff := before.Diff(testkit.SnapshotDir(t, h.StateDir)); len(diff) != 0 {
+		t.Errorf("database-only read changed state: %v", diff)
+	}
+}
+
+func TestQueryPagination_ReadOnlySemantic(t *testing.T) {
+	testkit.SkipIfRoot(t)
+	isolate(t)
+	h := loadFakeDrainedForCLI(t)
+	args := []string{"--state-dir", h.StateDir, "query", testkit.ConceptQueryCostSurprise, "--json"}
+	var wantIDs []int64
+	testkit.PrepareReadOnlyWAL(t, h, false, func() {
+		code, out, diag := run(t, args...)
+		if code != 0 || diag != "" {
+			t.Fatalf("writable semantic query: exit=%d stderr=%q", code, diag)
+		}
+		wantIDs = readOnlyPage(t, out).IDs
+		if len(wantIDs) == 0 {
+			t.Fatal("writable semantic query returned no results")
+		}
+	})
+	before := testkit.SnapshotDir(t, h.StateDir)
+	code, out, diag := run(t, args...)
+	if code != 0 {
+		t.Fatalf("read-only semantic query: exit=%d stderr=%q", code, diag)
+	}
+	if got := readOnlyPage(t, out).IDs; !slices.Equal(got, wantIDs) {
+		t.Errorf("semantic IDs=%v; want %v", got, wantIDs)
+	}
+	id, _ := queryPageRequestID(t, out)
+	if want := fmt.Sprintf("recall query-log: insert failed for request_id %s: state directory is read-only\n", id); diag != want {
+		t.Errorf("semantic stderr=%q; want %q", diag, want)
+	}
+	if diff := before.Diff(testkit.SnapshotDir(t, h.StateDir)); len(diff) != 0 {
+		t.Errorf("semantic query changed state: %v", diff)
+	}
+}
 
 // runP drives Execute in-process. Wrapper exists only to keep the
 // helper names in this file suffixed P per package convention.

@@ -27,13 +27,53 @@ package main
 // unknown subcommand plus a flag error under a non-runnable group prints
 // pflag's own line, never the fixed `unknown command` form the row records
 // (rejection_unknown_name_test.go pins the row).
+// Read-only capture adds only the newly required invocation-log diagnostic.
 
 import (
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/gabemahoney/recall/internal/config"
+	"github.com/gabemahoney/recall/testkit"
 )
+
+// An unwritable invocation log adds one diagnostic without changing refusal bytes.
+func TestRejectionByteIdentity_ReadOnlyCapture(t *testing.T) {
+	for _, capture := range []string{"on", "off"} {
+		t.Run(capture, func(t *testing.T) {
+			testkit.SkipIfRoot(t)
+			isolate(t)
+			if capture == "off" {
+				t.Setenv(config.QueryLogEnvVar, "off")
+			}
+			dir := t.TempDir() // A usable DB is unnecessary to diagnose the drop.
+			testkit.DenyStateWrites(t, dir)
+			before := testkit.SnapshotDir(t, dir)
+			code, out, diag := run(t, "--state-dir", dir, "query", "--nope")
+			refusal := "recall: unknown flag: --nope\n"
+			dropped := "recall invocation-log: insert failed for surface cli class cli_parse: state directory is read-only\n"
+			if code != 1 || out != "" {
+				t.Errorf("rejected call: exit=%d stdout=%q; want exit=1 stdout empty", code, out)
+			}
+			// The diagnostic is a side channel; the refusal itself retains
+			// its bytes. Its position relative to the refusal is unspecified.
+			if capture == "on" {
+				if strings.Count(diag, dropped) != 1 {
+					t.Errorf("dropped-row diagnostics=%d; want exactly one; stderr=%q", strings.Count(diag, dropped), diag)
+				}
+				diag = strings.Replace(diag, dropped, "", 1)
+			}
+			if diag != refusal {
+				t.Errorf("refusal stderr=%q; want %q", diag, refusal)
+			}
+			if diff := before.Diff(testkit.SnapshotDir(t, dir)); len(diff) != 0 {
+				t.Errorf("rejected call changed state: %v", diff)
+			}
+		})
+	}
+}
 
 // rootUsageBlock is the exact usage text cobra renders for the root command,
 // appended to stderr after the "recall: <err>" line ONLY for unknown-command

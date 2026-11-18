@@ -388,7 +388,7 @@ func checkQueryAccessStateDir(ctx context.Context, stateDir string, req PageRequ
 		return Visibility{}, CallerAudience{}, err
 	}
 	requestID := newRequestID()
-	s, oerr := store.Open(stateDir)
+	s, oerr := openStateDirRead(ctx, stateDir, cfg.stateDirReadOnly)
 	if oerr != nil {
 		noteLogFailure(cfg.queryLogDiag, "insert", requestID, oerr)
 		return Visibility{}, CallerAudience{}, err

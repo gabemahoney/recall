@@ -723,6 +723,77 @@ func TestPosterCLI_ServedWithoutValidConnectorsConfig(t *testing.T) {
 
 func ptrPS[T any](v T) *T { return &v }
 
+// Read-only fallback preserves the complete writable records and diagnostics,
+// including the public poster reads' tolerance of invalid visibility config.
+func TestPosterCLI_ReadOnlyWAL(t *testing.T) {
+	testkit.SkipIfRoot(t)
+	for _, tc := range []struct {
+		name              string
+		args              []string
+		lookup            bool
+		invalidVisibility bool
+	}{
+		{name: "list", args: []string{"poster", "list"}},
+		{name: "get", args: []string{"poster", "get", testkit.JSONLPosterID(testkit.JSONLHuman)}},
+		{name: "lookup", args: []string{"poster", "lookup", testkit.NameLookupLadderExactName, "--exact"}, lookup: true},
+		{name: "poster_conversations", args: []string{"poster", "conversations", testkit.JSONLPosterID(testkit.JSONLHuman)}},
+		{name: "conversation_members", args: []string{"conversation", "members", testkit.JSONLConversationRef(testkit.JSONLChannelOne)}},
+		{name: "public_get_invalid_visibility", args: []string{"poster", "get", testkit.JSONLPosterID(testkit.JSONLHuman)}, invalidVisibility: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			isolateConnectorCLI(t)
+			var h *testkit.Handle
+			if tc.lookup {
+				h = testkit.LoadNameLookupSet(t, testkit.NameLookupMainSet)
+			} else {
+				h = testkit.Load(t, testkit.Options{JSONL: &testkit.JSONLOptions{}})
+			}
+			testkit.ConnectorsSingleDisabled(h.JSONL.Path).Write(t, h.StateDir)
+			testkit.VisibilityDisabled().Write(t, h.StateDir)
+			if _, err := h.Store.SetEnforcementLatch(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			wantDiag := testkit.PosterDisabledModeWarning + "\n"
+			if tc.invalidVisibility {
+				testkit.VisibilityInvalidUnknownKey().Write(t, h.StateDir)
+				wantDiag = ""
+			}
+			args := append([]string{"--state-dir", h.StateDir}, tc.args...)
+			args = append(args, "--json")
+			var want string
+			testkit.PrepareReadOnlyWAL(t, h, false, func() {
+				code, out, diag := run(t, args...)
+				if code != 0 || diag != wantDiag {
+					t.Fatalf("writable baseline: exit=%d stderr=%q; want exit=0 stderr=%q", code, diag, wantDiag)
+				}
+				want = out
+				if tc.args[1] == "get" {
+					var rec core.PosterRecord
+					if err := json.Unmarshal([]byte(out), &rec); err != nil || rec.ID != tc.args[2] {
+						t.Fatalf("writable get: record=%+v err=%v", rec, err)
+					}
+				} else {
+					var page struct{ Results []json.RawMessage }
+					if err := json.Unmarshal([]byte(out), &page); err != nil || len(page.Results) == 0 {
+						t.Fatalf("writable page must contain records: %q err=%v", out, err)
+					}
+					if tc.lookup && !slices.Equal(lookupIDsPS(decodeLookupPagePS(t, out)), []string{testkit.NameLookupLadderExactID}) {
+						t.Fatalf("lookup did not find the fixture's exact name: %s", out)
+					}
+				}
+			})
+			before := testkit.SnapshotDir(t, h.StateDir)
+			code, out, diag := run(t, args...)
+			if code != 0 || out != want || diag != wantDiag {
+				t.Errorf("read-only %s: exit=%d stdout=%q stderr=%q; want exit=0 stdout=%q stderr=%q", tc.name, code, out, diag, want, wantDiag)
+			}
+			if diff := before.Diff(testkit.SnapshotDir(t, h.StateDir)); len(diff) != 0 {
+				t.Errorf("poster read changed read-only state: %v", diff)
+			}
+		})
+	}
+}
+
 // ---------------------------------------------------------------------
 // recall poster lookup
 // ---------------------------------------------------------------------

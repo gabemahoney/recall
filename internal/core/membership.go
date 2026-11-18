@@ -323,7 +323,7 @@ func PosterConversations(ctx context.Context, s *store.Store, req PosterConversa
 // when it must resolve a declaration (accessDecisionStateDir); a refusal,
 // a missing decision and an invalid request are all returned before the
 // store is opened, so they create, migrate and write nothing.
-func PosterConversationsStateDir(ctx context.Context, stateDir string, req PosterConversationsRequest, vis Visibility) (*PosterConversationsPage, error) {
+func PosterConversationsStateDir(ctx context.Context, stateDir string, req PosterConversationsRequest, vis Visibility, readOnly ...StateDirReadOnly) (*PosterConversationsPage, error) {
 	vis, _, err := accessDecisionStateDir(ctx, stateDir, req.Caller, vis, nil)
 	if err != nil {
 		return nil, err
@@ -336,7 +336,7 @@ func PosterConversationsStateDir(ctx context.Context, stateDir string, req Poste
 	if err != nil {
 		return nil, err
 	}
-	s, err := store.Open(stateDir)
+	s, err := openStateDirRead(ctx, stateDir, readOnly...)
 	if err != nil {
 		return nil, err
 	}
@@ -367,7 +367,7 @@ func ConversationMembers(ctx context.Context, s *store.Store, req ConversationMe
 // ConversationMembersStateDir is ConversationMembers over the database of
 // stateDir, with the same before-open guarantees as
 // PosterConversationsStateDir.
-func ConversationMembersStateDir(ctx context.Context, stateDir string, req ConversationMembersRequest, vis Visibility) (*ConversationMembersPage, error) {
+func ConversationMembersStateDir(ctx context.Context, stateDir string, req ConversationMembersRequest, vis Visibility, readOnly ...StateDirReadOnly) (*ConversationMembersPage, error) {
 	vis, _, err := accessDecisionStateDir(ctx, stateDir, req.Caller, vis, nil)
 	if err != nil {
 		return nil, err
@@ -380,7 +380,7 @@ func ConversationMembersStateDir(ctx context.Context, stateDir string, req Conve
 	if err != nil {
 		return nil, err
 	}
-	s, err := store.Open(stateDir)
+	s, err := openStateDirRead(ctx, stateDir, readOnly...)
 	if err != nil {
 		return nil, err
 	}

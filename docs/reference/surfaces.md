@@ -41,6 +41,11 @@ exactly the bytes of the command's `--json` output: `recall_query` and
 These are the documented exceptions, each with its rationale where it is
 specified:
 
+- **CLI state access.** Supported one-shot reads can use an existing read-only
+  state directory under the [state-directory prerequisites](../operator/setup.md#1-state-directory).
+  Topic reads take an owner lease, so Topic reads/writes and `annotate`
+  still require write access. MCP clients use the resident service's state
+  access; client filesystem permissions do not restrict those reads.
 - **CLI-only commands.** [`recall serve`](operator-commands.md#recall-serve)
   hosts the MCP surface itself.
   [`recall supervise`](operator-commands.md#recall-supervise-cli-only) manages
@@ -187,7 +192,9 @@ rows too. The two surfaces are at parity here:
 
 - **Non-fatality is identical.** A failed or suppressed log write never changes
   the caller-visible outcome: the same error text, exit code and response
-  bytes are returned whether or not the row was written.
+  bytes are returned whether or not the row was written. A read-only CLI
+  destination adds the [dropped-row diagnostic](../operator/query-log.md);
+  it does not change the rejection.
 - **Row content is identical in shape.** Each row carries a timestamp, the
   surface, the rejection class, the raw input and the error text. Tool name is
   present on MCP rows only.

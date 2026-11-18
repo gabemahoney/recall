@@ -102,10 +102,12 @@ func withReadOnlyDB(ctx context.Context, stateDir string, fn func(ctx context.Co
 }
 
 // readOnlyDSN is the read-only open's data source name for dbPath.
-// busy_timeout is the first pragma, so it applies to everything after.
+// busy_timeout is the first pragma, so it applies to everything after. The
+// VFS supplies a read-only WAL-open fallback (readonly_vfs.go).
 func readOnlyDSN(dbPath string) string {
 	q := url.Values{}
 	q.Set("mode", "ro")
+	q.Set("vfs", readOnlyVFSName)
 	q.Add("_pragma", fmt.Sprintf("busy_timeout(%d)", BusyTimeout.Milliseconds()))
 	q.Add("_pragma", "query_only(1)")
 	return "file:" + dbPath + "?" + q.Encode()

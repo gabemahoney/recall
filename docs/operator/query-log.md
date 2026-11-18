@@ -98,7 +98,11 @@ RECALL_QUERY_LOG="maybe": unknown value (want "on" or "off")
 
 A log-write failure never changes a query or Topic response; it writes at
 most one diagnostic line per failed write to serve's log or the one-shot
-command's stderr, with no submitted text for a Topic call.
+command's stderr, with no submitted text for a Topic call. In a supported
+[read-only CLI state directory](setup.md#1-state-directory), unwritable rows
+are dropped. Fresh queries still return request IDs; a continuation whose
+originating row was dropped remains silent. Logging off suppresses capture
+and these diagnostics.
 
 ## Inspecting the log
 
@@ -247,7 +251,12 @@ malformed value (non-integer, zero or negative) is handled per surface:
 | `recall` one-shot CLI rejection path | Skips the invocation-log write silently. The command's output and exit code are byte-identical to a run with the write disabled; the bad cap never disturbs the rejection already being reported. |
 
 **Non-fatality.** A failed invocation-log write never changes a command's
-outcome and, unlike the query log, writes **zero** bytes to any stream.
+outcome. In a read-only CLI state directory, a dropped row writes one stderr
+diagnostic (`recall invocation-log: insert failed for surface cli class
+<class>: state directory is read-only`). Other one-shot CLI invocation-log
+write failures write **zero** bytes to any stream. Served MCP failures can
+write one diagnostic to serve's stderr; the tool response is unchanged.
+Logging off remains silent.
 
 Read it as in [Inspecting the log](#inspecting-the-log); the 20 most recent
 rejections:

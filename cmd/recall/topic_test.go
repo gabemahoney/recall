@@ -58,6 +58,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gabemahoney/recall/internal/config"
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/mcp"
 	"github.com/gabemahoney/recall/testkit"
@@ -167,6 +168,28 @@ func wantJSONTT(t *testing.T, res core.TopicUsageResult) string {
 }
 
 var cellTT = regexp.MustCompile(`\S+`)
+
+// Topic reads still require a writable state directory for the owner lease.
+// Serial because topicSecretsTT and logging configuration use t.Setenv.
+func TestTopicCLI_ReadOnlyStillRefuses(t *testing.T) {
+	testkit.SkipIfRoot(t)
+	topicSecretsTT(t)
+	t.Setenv(config.QueryLogEnvVar, "off")
+	dir := prepareTopicStateTT(t, deployEnforcedTT)
+	args := topicArgvTT(dir, declBotTT, testkit.TopicJSONFlag)
+	if code, _, diag := run(t, args...); code != 0 || diag != "" {
+		t.Fatalf("writable usage: exit=%d stderr=%q", code, diag)
+	}
+	testkit.DenyStateWrites(t, dir)
+	before := testkit.SnapshotDir(t, dir)
+	code, out, diag := run(t, args...)
+	if code != 1 || out != "" || !strings.Contains(diag, strconv.Quote(dir)+" (from --state-dir flag) is not writable:") {
+		t.Errorf("read-only Topic usage: exit=%d stdout=%q stderr=%q; want write-access refusal", code, out, diag)
+	}
+	if diff := before.Diff(testkit.SnapshotDir(t, dir)); len(diff) != 0 {
+		t.Errorf("refused Topic read changed state: %v", diff)
+	}
+}
 
 // assertUsageTableTT checks stdout is the usage table of want: a header
 // and the topics, values and bytes rows, cells separated by padding and

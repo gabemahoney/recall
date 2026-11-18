@@ -118,7 +118,8 @@ func (req QueryRequest) resolveMode() (coretype.RetrievalMode, error) {
 type QueryOption func(*queryConfig)
 
 type queryConfig struct {
-	embedder Embedder
+	stateDirReadOnly StateDirReadOnly
+	embedder         Embedder
 	// retrievalLimit, when > 0, overrides req.K for the retrieval-limit
 	// application inside each mode (browse cap, FTS LIMIT, KNN k,
 	// hybrid legs). Set by the pagination orchestrator (QueryPage) so
@@ -248,6 +249,12 @@ func WithQueryLogDiagnostics(w io.Writer) QueryOption {
 // or the propagated error.
 func WithQueryLogging(enabled bool) QueryOption {
 	return func(c *queryConfig) { c.loggingDisabled = !enabled }
+}
+
+// WithQueryStateDirReadOnly selects the strict read-only CLI store opener,
+// including for a fresh access-refusal log. Capture remains best-effort.
+func WithQueryStateDirReadOnly(readOnly StateDirReadOnly) QueryOption {
+	return func(c *queryConfig) { c.stateDirReadOnly = readOnly }
 }
 
 // withRetrievalLimit is the package-internal seam the pagination

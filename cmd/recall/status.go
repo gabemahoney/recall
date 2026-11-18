@@ -87,7 +87,7 @@ func newStatusCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			stateDir, err := resolveStateDir(flags)
+			stateDir, readOnly, err := resolveReadStateDir(cmd.Context(), flags)
 			if err != nil {
 				return err
 			}
@@ -95,7 +95,7 @@ func newStatusCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			// resolved once before RunE; core's caller classification is
 			// its only reader. It scopes what status shows, never whether
 			// status answers.
-			status, err := buildStatus(cmd.Context(), stateDir, false, flags.callerDeclaration(), stderr)
+			status, err := buildStatus(cmd.Context(), stateDir, bool(readOnly), flags.callerDeclaration(), stderr)
 			if err != nil {
 				return err
 			}
@@ -116,7 +116,7 @@ func newStatusCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 // check's CLI status. Its stderr lines (the admin secret's fixed message,
 // probe warnings) go to stderr.
 //
-// readOnly is the exposure check's mode, which must write nothing: the
+// readOnly serves the exposure check and the CLI's read-only fallback: the
 // deployment is resolved without setting the latch
 // (core.ResolveDeploymentStateDirReadOnly) and the database is opened
 // read-only (serve.WithOneshotReadOnly), so a state directory with no

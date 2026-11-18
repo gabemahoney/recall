@@ -1,12 +1,35 @@
 package config
 
+// State-directory resolution, precedence and filesystem error boundaries.
+
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 )
+
+func TestResolveReadStateDir_UnexpectedDatabaseErrorIsNotFallback(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix directory-open error")
+	}
+	clearStateEnv(t)
+	dir := t.TempDir()
+	if err := os.Mkdir(DBPath(dir), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	got, readOnly, err := ResolveReadStateDir(dir)
+	if got != "" || readOnly || !errors.Is(err, syscall.EISDIR) {
+		t.Fatalf("ResolveReadStateDir=(%q, %v, %v); want no path, no fallback, wrapped EISDIR", got, readOnly, err)
+	}
+	entries, readErr := os.ReadDir(dir)
+	if readErr != nil || len(entries) != 1 || entries[0].Name() != DBFileName || !entries[0].IsDir() {
+		t.Fatalf("unexpected state-directory changes: entries=%v err=%v", entries, readErr)
+	}
+}
 
 // clearStateEnv scrubs env vars that influence ResolveStateDir so each test
 // starts from a known base regardless of the caller's environment.

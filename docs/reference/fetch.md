@@ -162,9 +162,10 @@ retry as a fresh fetch. Fixed caller refusals have no MCP tool-name prefix.
 
 ## Availability and logging
 
-Gate-passing fresh and continued calls answer whenever the database is
-readable, without consulting model-service, connector or upgrade availability.
-A failed database open/read returns an error and no response.
+Gate-passing fresh and continued calls do not consult model-service, connector
+or upgrade availability. CLI fetch still requires writable state
+([State directory](../operator/setup.md#1-state-directory)). A failed database
+open/read returns an error and no response.
 
 Fetch never writes `query_log` or returns a `request_id`, successful or
 refused. Only the argument/validation classes above write `invocation_log`;

@@ -250,11 +250,11 @@ func PosterLookup(ctx context.Context, s *store.Store, req PosterLookupRequest) 
 // PosterListStateDir. A request failing validation — an
 // empty-after-normalization name and an undecodable cursor included —
 // is rejected before the store is opened.
-func PosterLookupStateDir(ctx context.Context, stateDir string, req PosterLookupRequest) (*PosterLookupPage, error) {
+func PosterLookupStateDir(ctx context.Context, stateDir string, req PosterLookupRequest, readOnly ...StateDirReadOnly) (*PosterLookupPage, error) {
 	if _, _, err := resolvePosterLookup(req); err != nil {
 		return nil, err
 	}
-	s, err := store.Open(stateDir)
+	s, err := openStateDirRead(ctx, stateDir, readOnly...)
 	if err != nil {
 		return nil, err
 	}

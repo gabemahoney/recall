@@ -365,12 +365,14 @@ matches neither, and `Mike` returns only `work:U0EXAMPLE01` at `1` `exact`.
 
 ## Poster availability and logging
 
-- **Served whenever the database is readable.** Embedder, chunker, connector
+- **Independent of path health.** Embedder, chunker, connector
   and upgrade state do not affect the poster operations, and they never refuse
   on caller identity or configuration. The CLI commands answer even under a
   config problem; `recall serve` does not start then
   ([`recall serve`](operator-commands.md#recall-serve)), so the MCP tools are
   unavailable until it is fixed.
+- **Read-only CLI state access** requires the
+  [state-directory prerequisites](../operator/setup.md#1-state-directory).
 - **No query log.** No `query_log` rows and no `request_id`. Rejections are
   recorded in `invocation_log` under the classes below.
 - **The stdio bridge** lists and forwards the poster tools like every other.

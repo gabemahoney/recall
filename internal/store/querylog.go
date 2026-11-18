@@ -84,8 +84,11 @@ type QueryResultRow struct {
 // A UNIQUE violation on request_id and any other driver error surface as
 // wrapped errors ("store.InsertQueryLog: step: %w") — nothing is
 // swallowed, so the caller decides whether a logging failure aborts the
-// surrounding query.
+// surrounding query. A read-only store returns ErrReadOnly without a write.
 func (s *Store) InsertQueryLog(ctx context.Context, rec QueryLogRecord, results []QueryResultRow) error {
+	if s.readOnly {
+		return ErrReadOnly
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("store.InsertQueryLog: begin: %w", err)
@@ -140,7 +143,8 @@ func (s *Store) InsertQueryLog(ctx context.Context, rec QueryLogRecord, results 
 // not incremented, so replaying a cursor cannot inflate them.
 // Each row's Rank is used verbatim (no offset computation). latency_ms is
 // never touched — it belongs to the originating fresh query. A caller may
-// pass zero result rows; the count/has_more update still applies.
+// pass zero result rows; the count/has_more update still applies. A read-only
+// store still distinguishes a missing origin from ErrReadOnly without writing.
 //
 // Rows are appended, never deduplicated: there is no UNIQUE(query_log_id,
 // rank) on query_results, so replaying a cursor re-appends duplicate rank
@@ -161,6 +165,9 @@ func (s *Store) AppendQueryResults(ctx context.Context, requestID string, result
 	}
 	if err != nil {
 		return fmt.Errorf("store.AppendQueryResults: locate log: %w", err)
+	}
+	if s.readOnly {
+		return ErrReadOnly
 	}
 
 	if err := insertQueryResultsTx(ctx, tx, logID, results, "store.AppendQueryResults"); err != nil {

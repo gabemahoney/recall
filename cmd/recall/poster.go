@@ -212,7 +212,7 @@ func newPosterListCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			stateDir, err := resolveStateDir(flags)
+			stateDir, readOnly, err := resolveReadStateDir(cmd.Context(), flags)
 			if err != nil {
 				return err
 			}
@@ -248,7 +248,7 @@ func newPosterListCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command
 			}
 
 			warnDisabledModeStateDir(cmd.Context(), stateDir, stderr)
-			page, err := core.PosterListStateDir(cmd.Context(), stateDir, req)
+			page, err := core.PosterListStateDir(cmd.Context(), stateDir, req, readOnly)
 			if err != nil {
 				// BOUNDARY: everything below arrives FROM the core call
 				// and stays unstamped (default-deny), as on
@@ -304,7 +304,7 @@ func newPosterGetCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command 
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			stateDir, err := resolveStateDir(flags)
+			stateDir, readOnly, err := resolveReadStateDir(cmd.Context(), flags)
 			if err != nil {
 				return err
 			}
@@ -314,7 +314,7 @@ func newPosterGetCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command 
 			}
 
 			warnDisabledModeStateDir(cmd.Context(), stateDir, stderr)
-			rec, err := core.PosterGetStateDir(cmd.Context(), stateDir, posterID)
+			rec, err := core.PosterGetStateDir(cmd.Context(), stateDir, posterID, readOnly)
 			if err != nil {
 				// A core result, unstamped: an unknown ID surfaces the
 				// core's "poster not found: <id>" verbatim under the
@@ -387,7 +387,7 @@ func newPosterLookupCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Comma
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			stateDir, err := resolveStateDir(flags)
+			stateDir, readOnly, err := resolveReadStateDir(cmd.Context(), flags)
 			if err != nil {
 				return err
 			}
@@ -422,7 +422,7 @@ func newPosterLookupCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Comma
 			}
 
 			warnDisabledModeStateDir(cmd.Context(), stateDir, stderr)
-			page, err := core.PosterLookupStateDir(cmd.Context(), stateDir, req)
+			page, err := core.PosterLookupStateDir(cmd.Context(), stateDir, req, readOnly)
 			if err != nil {
 				// BOUNDARY: everything below arrives FROM the core call
 				// and stays unstamped (default-deny): the

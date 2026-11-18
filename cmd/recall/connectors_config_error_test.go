@@ -48,6 +48,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"path/filepath"
 	"reflect"
 	"sort"
@@ -372,5 +373,79 @@ func TestStatus_LatchedDeploymentUnderHeldWriteLock(t *testing.T) {
 	after, err := core.EnforcementLatchStateDir(context.Background(), stateDir)
 	if err != nil || after != before {
 		t.Fatalf("latch after status = %+v (err %v), want the first-set latch %+v", after, err, before)
+	}
+}
+
+// Fallback reads require an already-set connector latch, without setting it
+// or changing any database, companion or config file themselves.
+func TestConnectorCLI_ReadOnlyLatch(t *testing.T) {
+	testkit.SkipIfRoot(t)
+	for _, latched := range []bool{true, false} {
+		t.Run(fmt.Sprintf("latched=%t", latched), func(t *testing.T) {
+			isolateConnectorCLI(t)
+			h := testkit.Load(t, testkit.Options{JSONL: &testkit.JSONLOptions{}})
+			testkit.ConnectorsSingle(h.JSONL.Path).Write(t, h.StateDir)
+			testkit.VisibilityEmpty().Write(t, h.StateDir)
+			if latched {
+				if _, err := h.Store.SetEnforcementLatch(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if latch, err := h.Store.EnforcementLatch(t.Context()); err != nil || latch.Set != latched {
+				t.Fatalf("latch precondition: %+v err=%v; want set=%t", latch, err, latched)
+			}
+			oldClock := statusClock
+			statusClock = testkit.NewTestClock(testkit.ContractEpoch)
+			t.Cleanup(func() { statusClock = oldClock })
+			commands := []struct {
+				name string
+				args []string
+				want string
+			}{
+				{name: "status", args: []string{"status", "--json"}},
+				{name: "public_poster", args: []string{"poster", "get", testkit.JSONLPosterID(testkit.JSONLHuman), "--json"}},
+			}
+			testkit.PrepareReadOnlyWAL(t, h, false, func() {
+				if !latched {
+					return // A writable status would set the latch under test.
+				}
+				for i := range commands {
+					args := append([]string{"--state-dir", h.StateDir}, commands[i].args...)
+					code, out, diag := run(t, args...)
+					if code != 0 || diag != "" {
+						t.Fatalf("writable %s: exit=%d stderr=%q", commands[i].name, code, diag)
+					}
+					commands[i].want = out
+				}
+			})
+			for _, cmd := range commands {
+				t.Run(cmd.name, func(t *testing.T) {
+					before := testkit.SnapshotDir(t, h.StateDir)
+					args := append([]string{"--state-dir", h.StateDir}, cmd.args...)
+					code, out, diag := run(t, args...)
+					wantCode := 0
+					if !latched {
+						wantCode = 1
+					}
+					if code != wantCode || out != cmd.want {
+						t.Errorf("read-only %s: exit=%d stdout=%q; want exit=%d stdout=%q", cmd.name, code, out, wantCode, cmd.want)
+					}
+					if latched {
+						if diag != "" {
+							t.Errorf("read-only %s: stderr=%q; want empty", cmd.name, diag)
+						}
+					} else {
+						for _, fragment := range []string{"read-only state directory", fmt.Sprintf("%q", h.StateDir), "connector enforcement latch is unset"} {
+							if !strings.Contains(diag, fragment) {
+								t.Errorf("read-only %s: stderr=%q; want refusal containing %q", cmd.name, diag, fragment)
+							}
+						}
+					}
+					if diff := before.Diff(testkit.SnapshotDir(t, h.StateDir)); len(diff) != 0 {
+						t.Errorf("connector read changed read-only state: %v", diff)
+					}
+				})
+			}
+		})
 	}
 }

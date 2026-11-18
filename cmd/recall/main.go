@@ -136,7 +136,8 @@ type rejectionRow struct {
 // funnel and the SOLE CLI invocation-log write site: after the
 // package-internal seam has run and printed, and INDEPENDENTLY of that print,
 // it records a classified rejection through the core state-dir seam. The write
-// never changes the exit code, stdout, or stderr on any path.
+// never changes the exit code or stdout. A dropped read-only log row adds
+// one stderr diagnostic.
 //
 // The row records argv with --principal values redacted, as before, and the
 // printed message, except when the invocation names an unknown command at
@@ -156,7 +157,7 @@ type rejectionRow struct {
 func Execute(args []string, stdout, stderr io.Writer) int {
 	code, cls, row, stateDir, exempt := executeWithDetails(args, stdout, stderr)
 	if !exempt {
-		recordCLIRejection(args, cls, row, stateDir)
+		recordCLIRejection(args, cls, row, stateDir, stderr)
 	}
 	return code
 }
@@ -261,9 +262,9 @@ func parsedStateDirOf(cmd *cobra.Command, marker *invocationMarker, flags *rootF
 
 // recordCLIRejection is the funnel write: the SOLE CLI invocation-log write
 // site. It runs AFTER and INDEPENDENTLY of the stderr print in Execute and
-// adds zero bytes to any stream on every path — it takes a NIL diagnostics
-// writer, so the core seam swallows every failure (store open, write, close)
-// silently. Each gating step below is a SILENT skip on failure: no
+// adds no output on writable destinations (nil diagnostics); an unwritable
+// state directory produces one dropped-row diagnostic on stderr. Recording
+// otherwise swallows failures (store open, write, close). Each configuration/argument gating step below skips on failure: no
 // output, no exit-code change. Only a present class is a candidate;
 // default-deny (no class) never records.
 //
@@ -298,11 +299,11 @@ func parsedStateDirOf(cmd *cobra.Command, marker *invocationMarker, flags *rootF
 // Implementer note: RECALL_QUERY_LOG defaults to enabled and
 // config.ResolveStateDir creates the directory if missing, so a rejection under
 // the default env may create a state dir/DB where none existed. Byte-identity
-// still holds (the write touches no stream), and this is the same posture as
+// still holds on writable state, and this is the same posture as
 // the query path, which also creates the state dir on a one-shot run. The one
 // command for which that is not acceptable, the install helper, never reaches
 // this function (Execute, invocationLogExemptAnnotation).
-func recordCLIRejection(args []string, cls classification, row rejectionRow, parsed parsedStateDir) {
+func recordCLIRejection(args []string, cls classification, row rejectionRow, parsed parsedStateDir, stderr io.Writer) {
 	if !cls.present {
 		return // default-deny: no class, no row.
 	}
@@ -321,7 +322,8 @@ func recordCLIRejection(args []string, cls classification, row rejectionRow, par
 		return
 	}
 	// (3) State dir: the caller's --state-dir (rejectionStateDirFlag), resolved
-	// via the existing resolveStateDir path. A --state-dir given with no
+	// via the read-aware resolver, so a failed write probe diagnoses a dropped
+	// row without opening or creating a database. A --state-dir given with no
 	// usable value (empty or whitespace-only, including the statedirflag.go
 	// refusal of exactly that) => skip silently rather than fall back to
 	// RECALL_STATE_DIR or the default. Unresolvable (including a bad
@@ -330,7 +332,7 @@ func recordCLIRejection(args []string, cls classification, row rejectionRow, par
 	if !ok {
 		return
 	}
-	stateDir, err := resolveStateDir(&rootFlags{stateDir: flagVal})
+	stateDir, readOnly, err := config.ResolveReadStateDir(flagVal)
 	if err != nil {
 		return
 	}
@@ -341,7 +343,11 @@ func recordCLIRejection(args []string, cls classification, row rejectionRow, par
 	// row.args is already redacted and, for an unknown name, cut
 	// by rejectionRowInput.
 	rawInput, _ := json.Marshal(row.args)
-	core.RecordRejectionStateDir(context.Background(), stateDir, nil, core.InvocationLogInputs{
+	var diag io.Writer
+	if readOnly {
+		diag = stderr
+	}
+	core.RecordRejectionStateDir(context.Background(), stateDir, diag, core.InvocationLogInputs{
 		Surface:        core.SurfaceCLI,
 		RejectionClass: cls.class,
 		// ToolName stays empty ⇒ SQL NULL tool_name (CLI rows carry no tool).
@@ -349,7 +355,7 @@ func recordCLIRejection(args []string, cls classification, row rejectionRow, par
 		ErrorText: row.errorText,
 		Timestamp: time.Now().Unix(),
 		Cap:       cap,
-	})
+	}, core.StateDirReadOnly(readOnly))
 }
 
 // rejectionStateDirFlag returns the --state-dir value a rejection row is
@@ -597,4 +603,26 @@ func buildRootCmd(stdout, stderr io.Writer) (*cobra.Command, *invocationMarker, 
 // rejectionStateDirFlag found usable.
 func resolveStateDir(flags *rootFlags) (string, error) {
 	return config.ResolveStateDir(flags.stateDir)
+}
+
+// resolveReadStateDir adds the strict existing-state fallback only for the
+// one-shot CLI reads that support it. Write commands keep resolveStateDir.
+func resolveReadStateDir(ctx context.Context, flags *rootFlags) (string, core.StateDirReadOnly, error) {
+	dir, readOnly, err := config.ResolveReadStateDir(flags.stateDir)
+	if err != nil {
+		return "", false, err
+	}
+	if readOnly {
+		if err := core.ValidateReadOnlyStateDir(ctx, dir); err != nil {
+			return "", true, err
+		}
+	}
+	return dir, core.StateDirReadOnly(readOnly), nil
+}
+
+func resolveReadDeployment(ctx context.Context, stateDir string, readOnly core.StateDirReadOnly) (core.Deployment, error) {
+	if readOnly {
+		return core.ResolveDeploymentStateDirReadOnly(ctx, stateDir)
+	}
+	return core.ResolveDeploymentStateDir(ctx, stateDir)
 }

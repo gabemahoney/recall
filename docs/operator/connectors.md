@@ -196,11 +196,13 @@ The surface reference lists the
 
 ## A connector deployment is permanent
 
-The first time `recall serve`, `recall query`, `recall fetch`, `recall annotate`,
-`recall status`, `recall poster conversations` or
-`recall conversation members` reads a valid `connectors.yaml` that declares
-an instance, enabled or not, it durably marks the state directory as a
-connector deployment. The mark is never cleared
+The first writable invocation of `recall serve`, `recall query`, `recall fetch`,
+`recall annotate`, `recall status`, `recall poster conversations` or
+`recall conversation members` that reads a valid `connectors.yaml` declaring
+an instance, enabled or not, durably marks the state directory as a
+connector deployment. Read-only calls cannot set the mark; see the
+[state-directory prerequisites](setup.md#1-state-directory). The mark is never
+cleared
 ([read-path-visibility-modes.md](../architecture/read-path-visibility-modes.md)
 covers the mark and the refusal order). In a connector deployment:
 

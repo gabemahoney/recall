@@ -106,9 +106,23 @@ Resolution order (first non-empty wins):
 3. Default: `$XDG_DATA_HOME/recall` when `XDG_DATA_HOME` is set, otherwise
    `$HOME/.local/share/recall`
 
-The directory is created automatically if it does not exist. `recall status`
-also creates an empty `recall.db` in a state directory that has none. Its
-root holds the database (`recall.db`),
+With write access, the directory is created automatically if it does not
+exist. `recall status` also creates an empty `recall.db` when absent.
+
+One-shot CLI reads (`query`, including `--cursor`, `status`, `poster
+list|get|lookup|conversations`, and `conversation members`) automatically
+fall back to read-only access when the directory or database is not writable.
+This requires an existing `recall.db` with the current schema and readable
+`recall.db-wal` and `recall.db-shm` files, normally kept open by `recall serve`.
+A connector deployment must already have its enforcement latch set by a
+writable run.
+The fallback creates and migrates nothing; missing state, WAL companions,
+or initialization must be resolved with write access first. See the
+[logging contract](query-log.md) for unwritable log rows. Topic reads take an
+owner lease and require write access, as do Topic writes, `fetch`, `annotate`,
+`serve` and install commands.
+
+The directory's root holds the database (`recall.db`),
 [`model_config.yaml`](#2-model_configyaml), the optional
 [`topics.yaml`](topics-config.md) and, when connector instances are
 configured, [`connectors.yaml`](connectors.md) and

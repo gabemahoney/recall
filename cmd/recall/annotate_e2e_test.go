@@ -30,6 +30,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/gabemahoney/recall/internal/config"
 	"github.com/gabemahoney/recall/testkit"
 )
 
@@ -47,6 +48,25 @@ func kvFilterX(key, val string) string { return key + "=" + val }
 func runAnnotateX(t *testing.T, args ...string) (int, string, string) {
 	t.Helper()
 	return run(t, args...)
+}
+
+// Annotate remains a write command even when the live WAL supports CLI reads.
+func TestAnnotateE2E_ReadOnlyStillRefuses(t *testing.T) {
+	testkit.SkipIfRoot(t)
+	isolate(t)
+	t.Setenv(config.QueryLogEnvVar, "off")
+	h := testkit.Load(t)
+	target := h.Item(testkit.ItemInfraCanaryFlag)
+	args := []string{"--state-dir", h.StateDir, "annotate", strconv.FormatInt(target.ID, 10), "--tag", "readonly-scope-control"}
+	testkit.PrepareReadOnlyWAL(t, h, false, nil)
+	before := testkit.SnapshotDir(t, h.StateDir)
+	code, out, diag := runAnnotateX(t, args...)
+	if code != 1 || out != "" || !strings.Contains(diag, strconv.Quote(h.StateDir)+" (from --state-dir flag) is not writable:") {
+		t.Errorf("read-only annotate: exit=%d stdout=%q stderr=%q; want write-access refusal", code, out, diag)
+	}
+	if diff := before.Diff(testkit.SnapshotDir(t, h.StateDir)); len(diff) != 0 {
+		t.Errorf("refused annotate changed state: %v", diff)
+	}
 }
 
 // queryTagJSONX runs `recall query --filter <tag> --json` against

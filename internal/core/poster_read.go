@@ -300,11 +300,11 @@ func PosterGet(ctx context.Context, s *store.Store, posterID string) (PosterReco
 // runs PosterGet and closes: the CLI's seam, so cmd/recall never
 // imports internal/store. A malformed ID is rejected before the store
 // is opened.
-func PosterGetStateDir(ctx context.Context, stateDir, posterID string) (PosterRecord, error) {
+func PosterGetStateDir(ctx context.Context, stateDir, posterID string, readOnly ...StateDirReadOnly) (PosterRecord, error) {
 	if err := ValidatePosterID(posterID); err != nil {
 		return PosterRecord{}, err
 	}
-	s, err := store.Open(stateDir)
+	s, err := openStateDirRead(ctx, stateDir, readOnly...)
 	if err != nil {
 		return PosterRecord{}, err
 	}
@@ -373,11 +373,11 @@ func PosterList(ctx context.Context, s *store.Store, req PosterListRequest) (*Po
 // PosterList and closes: the CLI's seam, mirroring QueryPageStateDir
 // without its access gate, visibility decision or query-log wiring. A
 // request failing validation is rejected before the store is opened.
-func PosterListStateDir(ctx context.Context, stateDir string, req PosterListRequest) (*PosterPage, error) {
+func PosterListStateDir(ctx context.Context, stateDir string, req PosterListRequest, readOnly ...StateDirReadOnly) (*PosterPage, error) {
 	if err := ValidatePosterListRequest(req); err != nil {
 		return nil, err
 	}
-	s, err := store.Open(stateDir)
+	s, err := openStateDirRead(ctx, stateDir, readOnly...)
 	if err != nil {
 		return nil, err
 	}

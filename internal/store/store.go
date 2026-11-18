@@ -65,8 +65,9 @@ const DriverName = "sqlite3"
 // concrete *sql.DB is safe for concurrent use; higher layers get their
 // serialization from SQLite's write lock plus BusyTimeout.
 type Store struct {
-	db     *sql.DB
-	dbPath string
+	readOnly bool
+	db       *sql.DB
+	dbPath   string
 
 	// clock is the optional injectable time source for write paths that
 	// stamp rows (annotations attached-at today; the broader

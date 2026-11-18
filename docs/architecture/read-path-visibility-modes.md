@@ -120,13 +120,25 @@ go stale between two refreshes.
 
 ## The latch
 
-The latch is its own table (migration 009). Any recall process that
+The latch is its own table (migration 009). A writable recall process that
 evaluates a valid configuration whose `connectors.yaml` declares at least one
 instance sets it: serve at start, and one-shot `query`, `fetch`, `annotate`, `status`
 and the membership reads on every invocation. Setting it again changes
 nothing; its time is the first set. The poster reads' disabled-mode check, the
 CLI admin gate ([below](#the-admin-check)) and the secrets-exposure check
 evaluate read-only and never set it.
+
+Writable invocations retain their existing initialization, migration and latch
+behavior. Supported CLI reads fall back on permission or read-only-filesystem
+errors. This path creates and migrates nothing and requires an already-set
+latch for a valid connector declaration. Its command scope and prerequisites
+are in [State directory](../operator/setup.md#1-state-directory).
+
+The shared read-only DSN selects the
+[read-only WAL VFS wrapper](../../internal/store/readonly_vfs.go). The pinned
+driver lacks SQLite's retry of a denied read-write WAL open as read-only; the
+wrapper supplies it for permission and read-only-filesystem errors, retaining
+the driver's locks and shared memory. It never uses immutable mode.
 
 The latch is never cleared: removing `connectors.yaml`, or every instance,
 never returns the directory to open mode. A config error never sets it. A
@@ -209,8 +221,8 @@ current memberships on every run, with nothing cached. The state-directory
 entry points and the CLI's early checks read the database read-only, and only
 when a declaration reaches step 5: a refusal never creates, migrates or writes
 a database through caller resolution, and a missing or pre-connector
-database reads as empty. Deployment evaluation can still set the latch, and
-binding rejections can write `invocation_log`; these are outside the
+database reads as empty. Writable deployment evaluation can still set the latch,
+and binding rejections can write `invocation_log`; these are outside the
 fetch-owned path. A failed read is not a refusal: it fails the call closed
 with an error prefixed `core: caller resolution` that never carries the
 declared value.

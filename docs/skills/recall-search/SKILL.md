@@ -17,6 +17,12 @@ context; pick the shape up front.
   and `recall poster lookup` if a name is ambiguous. Never run `recall annotate`, `recall supervise` or
   `recall secrets`. Never read recall's secrets file. Annotate is
   admin-only: bots are read-only on messages and never annotate.
+- In a sandbox, query (including cursor pages) and poster lookup can use
+  read-only state access.
+  A dropped-log diagnostic on stderr leaves the query result valid. If state
+  prerequisites fail, ask the operator to prepare it with write access.
+  CLI fetch still requires writable state; use MCP `recall_fetch` when the
+  sandbox denies it.
 - **Declare the caller on every call** with your own poster ID:
   `--principal work:U0EXAMPLE01`. Without it a connector deployment
   refuses with `caller identity missing`; an unknown ID gets `caller not
