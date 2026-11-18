@@ -45,7 +45,12 @@ and the bridge read the limit and message from `internal/mcp`
 labels each result `resultType: "complete"` itself, because go-sdk v1.8.0 sets
 it only in its own dispatch (go-sdk issue #1225); keep it until an SDK release
 sets it on forwarded results
-([mcp.md](../reference/mcp.md#recall-mcp-stdio)).
+([mcp.md](../reference/mcp.md#recall-mcp-stdio)). Every JSON number in every
+forwarded tool result must stay exact under both legacy and modern revisions,
+in `structuredContent` and all other nested fields, even when adding
+`resultType` or `serverInfo` metadata. Preserve raw results before SDK decoding,
+which can round or reject valid numbers; never regenerate forwarded payloads
+through `float64`.
 
 ### Recorded deviation: query `intent` requiredness
 

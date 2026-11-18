@@ -7,12 +7,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"reflect"
 	"strconv"
 	"strings"
-
-	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/gabemahoney/recall/internal/core"
 )
@@ -90,9 +89,21 @@ func RunCLIFetch(ctx context.Context, h *ServeHarness, req FetchRequest) (FetchR
 	return decodeFetchResult(FetchResult{Surface: StatusSurfaceCLI, Output: []byte(o.Stdout), ErrText: o.Stderr, ExitCode: o.ExitCode})
 }
 
-// FetchResultFromMCP also checks structuredContent, which the SDK exposes as a
-// decoded JSON value. Errors omit raw response data from diagnostic text.
-func FetchResultFromMCP(res *sdk.CallToolResult) (FetchResult, error) {
+// FetchResultFromMCP compares actual wire structuredContent with text, retaining
+// exact numbers. raw is the complete tools/call result, not its RPC envelope or
+// a re-marshaled SDK result. Errors omit response data from diagnostic text.
+func FetchResultFromMCP(raw json.RawMessage) (FetchResult, error) {
+	var res *struct {
+		Content []struct {
+			Type string  `json:"type"`
+			Text *string `json:"text"`
+		} `json:"content"`
+		StructuredContent json.RawMessage `json:"structuredContent"`
+		IsError           bool            `json:"isError"`
+	}
+	if err := json.Unmarshal(raw, &res); err != nil {
+		return FetchResult{}, fmt.Errorf("invalid MCP fetch result JSON")
+	}
 	if res == nil {
 		return FetchResult{}, fmt.Errorf("nil MCP fetch result")
 	}
@@ -100,28 +111,33 @@ func FetchResultFromMCP(res *sdk.CallToolResult) (FetchResult, error) {
 	if len(res.Content) != 1 {
 		return r, fmt.Errorf("MCP fetch content count = %d, want 1", len(res.Content))
 	}
-	tc, ok := res.Content[0].(*sdk.TextContent)
-	if !ok {
-		return r, fmt.Errorf("MCP fetch content is %T, want text", res.Content[0])
+	tc := res.Content[0]
+	if tc.Type != "text" || tc.Text == nil {
+		return r, fmt.Errorf("MCP fetch content must carry text")
 	}
 	if res.IsError {
-		r.ErrText = tc.Text
-		if res.StructuredContent != nil {
+		r.ErrText = *tc.Text
+		if len(res.StructuredContent) != 0 {
 			return r, fmt.Errorf("MCP fetch error carries structured content")
 		}
 		return r, nil
 	}
-	r.Output = []byte(tc.Text)
+	r.Output = []byte(*tc.Text)
 	var textValue, structuredValue any
-	if err := json.Unmarshal(r.Output, &textValue); err != nil {
-		return r, fmt.Errorf("decode MCP fetch text: %w", err)
-	}
-	b, err := json.Marshal(res.StructuredContent)
-	if err != nil {
-		return r, fmt.Errorf("encode MCP fetch structured content: %w", err)
-	}
-	if err := json.Unmarshal(b, &structuredValue); err != nil {
-		return r, err
+	for _, part := range []struct {
+		name string
+		raw  []byte
+		out  *any
+	}{{"text", r.Output, &textValue}, {"structured content", res.StructuredContent, &structuredValue}} {
+		// Valid also rejects trailing JSON values; Decode alone would not.
+		if !json.Valid(part.raw) {
+			return r, fmt.Errorf("MCP fetch %s is not JSON", part.name)
+		}
+		dec := json.NewDecoder(bytes.NewReader(part.raw))
+		dec.UseNumber()
+		if err := dec.Decode(part.out); err != nil {
+			return r, fmt.Errorf("decode MCP fetch %s", part.name)
+		}
 	}
 	if !reflect.DeepEqual(textValue, structuredValue) {
 		return r, fmt.Errorf("MCP fetch structured content differs from text")
@@ -129,8 +145,18 @@ func FetchResultFromMCP(res *sdk.CallToolResult) (FetchResult, error) {
 	return decodeFetchResult(r)
 }
 
-func RunMCPFetch(ctx context.Context, h *ServeHarness, req FetchRequest) (FetchResult, error) {
-	res, err := runMCPToolResult(ctx, h, "recall_fetch", req.MCPArgs(), req.Caller)
+func RunMCPFetch(ctx context.Context, h *ServeHarness, req FetchRequest) (result FetchResult, err error) {
+	if h == nil {
+		return FetchResult{}, fmt.Errorf("testkit.RunMCPFetch: nil harness")
+	}
+	session, err := DialMCPHTTPCaller(ctx, h.MCPURL, req.Caller)
+	if err != nil {
+		return FetchResult{}, err
+	}
+	defer func() {
+		err = req.Caller.redactErr(errors.Join(err, session.Close()))
+	}()
+	res, err := CallMCPToolRaw(ctx, h.MCPURL, session, "recall_fetch", req.MCPArgs())
 	if err != nil {
 		return FetchResult{}, err
 	}

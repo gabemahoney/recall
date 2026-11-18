@@ -34,6 +34,9 @@ package main
 //     that it is not forwarded, is mcpstdio_test.go's.
 //   - withCompleteResultType: resultType "complete" is the only change to
 //     a result, and a resultType already there is kept.
+//   - Raw HTTP results from a fake resident retain exact numbers, text,
+//     metadata and unknown fields through stdio under both revisions.
+//     Numeric SDK overflow must neither discard the result nor retry it.
 //   - serve's own Streamable HTTP surface, asked by a 2026-07-28 client:
 //     server/discover's result validates against the schema, and each
 //     tools/call is answered as discover says: a conformant result if
@@ -62,9 +65,11 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -497,6 +502,134 @@ func TestMCPStdio_ResultsPerProtocolRevision(t *testing.T) {
 			}
 			if err := b.closeStdin(t); err != nil {
 				t.Errorf("runMCPStdio returned %v after its stdin closed; want nil (exit 0)", err)
+			}
+		})
+	}
+}
+
+// TestMCPStdio_ExactForwardedResults checks the whole forwarding boundary,
+// including modern labelling and metadata insertion, without decoding the
+// result through the SDK. Stdio swapping keeps these cases serial.
+func TestMCPStdio_ExactForwardedResults(t *testing.T) {
+	isolate(t)
+	schemas := loadSpecSchemas(t)
+	bridgeInfo := bridgeServerInfo(t)
+	const page = `{"messages":[{"item_id":9007199254740992},{"item_id":9007199254740993},{"item_id":9223372036854775807}],"not_found":[9007199254740992,9007199254740993,9223372036854775807],"changed":[9007199254740992,9007199254740993,9223372036854775807],"has_more":false}`
+	precise := fmt.Sprintf(`{"content":[{"type":"text","text":%s,"_meta":{"nested":{"ids":[9007199254740993,9223372036854775807]}}}],"structuredContent":%s,"_meta":{"audit":{"ids":[9007199254740992,9007199254740993,9223372036854775807]}}}`, mustJSON(t, page+"\n"), page)
+	existing := fmt.Sprintf(`{"resultType":"complete","content":[],"isError":true,"_meta":{%s:{"name":"upstream","version":"2","sequence":9223372036854775807}},"extension":{"nested":[9007199254740993,9223372036854775807]}}`, mustJSON(t, sdk.MetaKeyServerInfo))
+	cases := []struct {
+		name, revision, payload string
+	}{
+		{"legacy_numbers", legacyProtocolVersion, precise},
+		{"modern_numbers", specRevision, precise},
+		{"existing_fields", specRevision, existing},
+		{"resource_link_size_overflow", specRevision, `{"content":[{"type":"resource_link","uri":"https://example.com/file","name":"file","size":18446744073709551616}]}`},
+		{"text_extra_size_overflow", legacyProtocolVersion, `{"content":[{"type":"text","text":"opaque","size":18446744073709551616}],"isError":false}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			resident := startFakeResident(t)
+			generation := resident.up()
+			b := launchStdioBridge(t, resident.port, "")
+			modern := tc.revision == specRevision
+			c := dialRawStdio(t, b, modern, schemas)
+			c.open(t, tc.revision)
+			// Establish the lazy upstream session before measuring one call.
+			// Only this ordinary echo can retry while the initial dial finishes.
+			waitBridge(t, "fake resident to answer the warmup", func() bool {
+				res := c.callTool(t, fakeResidentTool, map[string]any{})
+				if res.IsError && strings.HasPrefix(res.text(), upstreamUnavailableText) {
+					return false
+				}
+				if res.IsError || res.text() != generationText(generation) {
+					t.Fatalf("warmup result = %+v; want generation %d", res, generation)
+				}
+				return true
+			})
+
+			// Keep the fake's SDK session handling, but emit the tools/call
+			// result verbatim: a typed fake would lose the numbers first.
+			var calls atomic.Int64
+			resident.mu.Lock()
+			original := resident.handler
+			resident.handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPost {
+					body, err := io.ReadAll(r.Body)
+					if err != nil {
+						t.Errorf("read upstream request: %v", err)
+						return
+					}
+					r.Body = io.NopCloser(bytes.NewReader(body))
+					var req struct {
+						Method string          `json:"method"`
+						ID     json.RawMessage `json:"id"`
+					}
+					if err := json.Unmarshal(body, &req); err != nil {
+						t.Errorf("decode upstream request: %v", err)
+						return
+					}
+					if req.Method == "tools/call" {
+						calls.Add(1)
+						w.Header().Set("Content-Type", "application/json")
+						if _, err := fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":%s}`, req.ID, tc.payload); err != nil {
+							t.Errorf("write upstream result: %v", err)
+						}
+						return
+					}
+				}
+				original.ServeHTTP(w, r)
+			})
+			resident.mu.Unlock()
+			defer func() {
+				if got := calls.Load(); got != 1 {
+					t.Errorf("upstream tools/call count = %d; want exactly 1", got)
+				}
+			}()
+
+			// An unadvertised name exercises generic middleware forwarding.
+			resp := c.call(t, "tools/call", map[string]any{"name": "unadvertised_exact_result", "arguments": map[string]any{}})
+			if resp.Error != nil {
+				t.Fatalf("forwarded result: %v", resp.Error)
+			}
+			decodeExact := func(raw json.RawMessage) map[string]any {
+				d := json.NewDecoder(bytes.NewReader(raw))
+				d.UseNumber()
+				var fields map[string]any
+				if err := d.Decode(&fields); err != nil || fields == nil {
+					t.Fatalf("decode result object %s: %v", raw, err)
+				}
+				return fields
+			}
+			got, want := decodeExact(resp.Result), decodeExact(json.RawMessage(tc.payload))
+			if modern {
+				if _, present := want["resultType"]; !present {
+					// Schema validation is only a shape check; the exact-value
+					// comparison below uses the original bytes with UseNumber.
+					schemas.check(t, tc.name, specCallToolResult, resp.Result)
+					if got["resultType"] != specResultComplete {
+						t.Errorf("resultType = %v; want %q", got["resultType"], specResultComplete)
+					}
+					delete(got, "resultType")
+				}
+				wantMeta, _ := want["_meta"].(map[string]any)
+				if _, present := wantMeta[sdk.MetaKeyServerInfo]; !present {
+					gotMeta, _ := got["_meta"].(map[string]any)
+					if info := resultServerInfo(t, resp.Result); !reflect.DeepEqual(info, bridgeInfo) {
+						t.Errorf("inserted serverInfo = %+v; want %+v", info, bridgeInfo)
+					}
+					delete(gotMeta, sdk.MetaKeyServerInfo)
+					if _, present := want["_meta"]; !present && len(gotMeta) == 0 {
+						delete(got, "_meta")
+					}
+				}
+			}
+			// Whole-object equality protects exact text, numeric tokens,
+			// unknown fields and omission, apart from the checked additions.
+			if !reflect.DeepEqual(got, want) {
+				t.Errorf("forwarded result changed:\n got %s\nwant %s", mustJSON(t, got), mustJSON(t, want))
+			}
+			if err := b.closeStdin(t); err != nil {
+				t.Errorf("bridge shutdown: %v", err)
 			}
 		})
 	}

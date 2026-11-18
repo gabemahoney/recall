@@ -37,8 +37,9 @@ package main
 // calls is refused for that; the SDK instead refuses one whose _meta
 // names a revision it does not support or carries missing or invalid
 // client capabilities or invalid client info. There is no
-// hardcoded tool-name list and no raw JSON-RPC frame pumping — the SDK
-// client/server pair owns the wire on both sides.
+// hardcoded tool-name list. The SDK client/server pair owns the wire on
+// both sides; an HTTP response-body tap retains the raw result before
+// the client's typed decoder can round any JSON numbers.
 //
 // # Accepted deviations
 //
@@ -99,7 +100,7 @@ package main
 // result is (no recall tool asks the client for input). The labelled
 // results are the forwarded result and the bridge's own two: the
 // unavailable result and the oversized-call refusal. A legacy request's
-// result is relayed untouched, so it stays byte-identical to serve's, and
+// result retains every field and numeric value from serve, and
 // the bridge's own results carry no resultType.
 //
 // # Availability posture
@@ -207,8 +208,8 @@ package main
 // change the header: only Name and Arguments cross upstream, and no
 // tool takes an identity argument.
 //
-// With no declaration the transport is the SDK default and no request
-// carries the header; startup and the advertised tool set are
+// With no declaration the response tap wraps the default HTTP transport
+// and no request carries the header; startup and the advertised tool set are
 // unchanged. A value that cannot be sent as a header value
 // (principalHeaderValueOK) is refused before anything is dialled or
 // written to stdout, with the fixed mcp.UnrepresentablePrincipalText.
@@ -428,11 +429,13 @@ func connectUpstream(ctx context.Context, endpoint, principal string) (*sdk.Clie
 	// Response events up to the shared headroom, on every dial: the
 	// largest Topic page exceeds the SDK's default event size.
 	transport := &sdk.StreamableClientTransport{Endpoint: endpoint, MaxEventSize: mcp.MaxResponseEventBytes}
+	base := upstreamResultTransport{base: http.DefaultTransport}
+	transport.HTTPClient = &http.Client{Transport: base}
 	if principal != "" {
 		// Every session request goes through this client. No Timeout:
 		// like the SDK's default client, it must not sever the
 		// long-lived session.
-		hc, err := newPrincipalClient(http.DefaultTransport, endpoint, &principal)
+		hc, err := newPrincipalClient(base, endpoint, &principal)
 		if err != nil {
 			return nil, err
 		}
@@ -823,8 +826,11 @@ func (u *upstream) acquire(ctx context.Context) *upstreamConn {
 // A call that fails at the connection level drops the session and is
 // retried once on a fresh one, including all Topic writes. With no session
 // to be had or a second connection failure it returns upstreamUnavailableText.
-// Only the caller's own cancellation
-// returns any other error.
+// The forwarding middleware supplies a raw-result destination in ctx. Each
+// attempt then captures the HTTP reply before typed decoding; that raw result
+// is authoritative even if the SDK cannot represent one of its numbers.
+// Cancellation and a missing/invalid capture return errors rather than ever
+// forwarding a rounded typed result. Direct typed callers use the SDK result.
 func (u *upstream) callTool(ctx context.Context, name string, args json.RawMessage) (*sdk.CallToolResult, error) {
 	// A measure that cannot be taken (arguments the SDK cannot encode)
 	// leaves the call to fail in the forward exactly as it did before.
@@ -839,18 +845,36 @@ func (u *upstream) callTool(ctx context.Context, name string, args json.RawMessa
 		}
 		// Fresh params per attempt: CallTool may add the session's own
 		// request metadata to them.
-		res, err := conn.session.CallTool(ctx, &sdk.CallToolParams{
+		forwarded, _ := ctx.Value(forwardedToolResultKey{}).(*forwardedToolResult)
+		callCtx := ctx
+		var capture *upstreamResultCapture
+		if forwarded != nil {
+			capture = new(upstreamResultCapture)
+			callCtx = context.WithValue(ctx, upstreamResultCaptureKey{}, capture)
+		}
+		res, err := conn.session.CallTool(callCtx, &sdk.CallToolParams{
 			Name:      name,
 			Arguments: args,
 		})
+		raw, captureErr := capture.finish()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if raw != nil && (err == nil || sdkNumberConversionError(err)) {
+			forwarded.raw = raw
+			return res, nil
+		}
 		if err == nil {
+			if captureErr != nil {
+				return nil, captureErr
+			}
+			if forwarded != nil {
+				return nil, errors.New("mcp-stdio: upstream tool result was not captured; refusing lossy forwarding")
+			}
 			return res, nil
 		}
 		if wire := servedError(err); wire != nil {
 			return nil, wire
-		}
-		if ctx.Err() != nil {
-			return nil, err
 		}
 		u.drop(conn, err)
 		cause = err
@@ -1061,9 +1085,19 @@ func forwardCallToolMiddleware(up *upstream) sdk.Middleware {
 				return next(ctx, method, req)
 			}
 
-			res, err := up.callTool(ctx, params.Name, params.Arguments)
+			forwarded := new(forwardedToolResult)
+			callCtx := context.WithValue(ctx, forwardedToolResultKey{}, forwarded)
+			res, err := up.callTool(callCtx, params.Name, params.Arguments)
 			if err != nil {
 				return nil, err
+			}
+			raw := forwarded.raw
+			forwarded.raw = nil // don't retain the result through an HTTP reader's context
+			if raw != nil {
+				if modernRequest(params.Meta) {
+					raw.complete()
+				}
+				return raw, nil
 			}
 			if !modernRequest(params.Meta) {
 				return res, nil
@@ -1094,8 +1128,10 @@ func modernRequest(meta sdk.Meta) bool {
 	return ok && version >= modernProtocolVersion
 }
 
-// withCompleteResultType returns a copy of res whose resultType is
-// "complete", or res itself when it already carries a resultType.
+// withCompleteResultType labels only bridge-local typed results. Forwarded
+// payloads use rawToolResult.complete and never reenter the SDK decoder.
+// It returns a copy whose resultType is "complete", or res itself when
+// it already carries a resultType.
 //
 // The go-sdk (v1.8.0) keeps a CallToolResult's resultType in an
 // unexported field with no setter; the one way in from outside the SDK is
@@ -1134,9 +1170,9 @@ func withCompleteResultType(res *sdk.CallToolResult) (*sdk.CallToolResult, error
 // tools/call in normal operation — the receiving middleware
 // (forwardCallToolMiddleware) intercepts tools/call outermost, before the
 // SDK dispatches to the registered per-tool handler — and is retained
-// solely to satisfy the SDK registration constraint. Its body still
-// forwards through upstream.callTool so that, were it ever reached,
-// behavior would match the middleware.
+// solely to satisfy the SDK registration constraint. Its typed fallback
+// forwards through upstream.callTool; lossless wire forwarding requires the
+// receiving middleware's raw sdk.Result, which ToolHandler cannot return.
 func forwardingHandler(up *upstream) sdk.ToolHandler {
 	return func(ctx context.Context, req *sdk.CallToolRequest) (*sdk.CallToolResult, error) {
 		return up.callTool(ctx, req.Params.Name, req.Params.Arguments)

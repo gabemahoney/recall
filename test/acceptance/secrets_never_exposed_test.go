@@ -153,6 +153,7 @@ package acceptance
 // allowlists (internal/supervise).
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/base64"
@@ -454,7 +455,7 @@ func invocationRows(t *testing.T, ctx context.Context, stateDir string) int {
 }
 
 // Fetch joins the existing sweep with its raw CLI outcome and complete MCP
-// result, including every content block and structured output before decoding.
+// result, including unknown fields and JSON-escaped strings before conversion.
 func sweepFetch(t *testing.T, sw *neverExposedSweep, d *testkit.MatrixDeployment, surface string, req testkit.FetchRequest) testkit.FetchResult {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), testkit.SurfaceCallTimeout)
@@ -468,10 +469,19 @@ func sweepFetch(t *testing.T, sw *neverExposedSweep, d *testkit.MatrixDeployment
 		session, err = testkit.DialMCPHTTPCaller(ctx, d.Serve.MCPURL, req.Caller)
 		if err == nil {
 			defer session.Close()
-			var raw *sdk.CallToolResult
-			raw, err = session.CallTool(ctx, &sdk.CallToolParams{Name: "recall_fetch", Arguments: req.MCPArgs()})
+			var raw json.RawMessage
+			raw, err = testkit.CallMCPToolRaw(ctx, d.Serve.MCPURL, session, "recall_fetch", req.MCPArgs())
 			if err == nil {
-				sw.json(t, "fetch complete MCP result", raw)
+				sw.bytes(t, "fetch complete MCP wire result", raw)
+				// Decode every field, including unknown fields, so escaped
+				// strings are swept too; retain all numeric tokens unchanged.
+				var decoded any
+				decoder := json.NewDecoder(bytes.NewReader(raw))
+				decoder.UseNumber()
+				if err := decoder.Decode(&decoded); err != nil {
+					t.Fatal("decode fetch complete MCP result for secret sweep")
+				}
+				sw.json(t, "fetch complete MCP result", decoded)
 				r, err = testkit.FetchResultFromMCP(raw)
 			}
 		}

@@ -42,8 +42,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"io"
-	"net/http"
 	"os/exec"
 	"strings"
 	"syscall"
@@ -348,24 +346,11 @@ func textOf(res *sdk.CallToolResult) string {
 // raw frames.
 func rawFramePOST(t *testing.T, baseURL string, frame []byte) (int, []byte) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), toolCallTimeout)
-	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL, bytes.NewReader(frame))
-	if err != nil {
-		t.Fatalf("rawFramePOST: build request: %v", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json, text/event-stream")
-	resp, err := http.DefaultClient.Do(req)
+	status, body, err := testkit.RawMCPFramePOST(t.Context(), baseURL, frame, nil)
 	if err != nil {
 		t.Fatalf("rawFramePOST %q: %v", baseURL, err)
 	}
-	defer func() { _ = resp.Body.Close() }()
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		t.Fatalf("rawFramePOST: read body: %v", err)
-	}
-	return resp.StatusCode, body
+	return status, body
 }
 
 // jsonRPCError is the JSON-RPC error object (code/message/data) extracted from a

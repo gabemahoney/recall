@@ -107,9 +107,16 @@ func fetchParity(t *testing.T, h *testkit.ServeHarness, r testkit.FetchRequest) 
 
 // rawFetch observes actual wire fields, including structuredContent, with no
 // SDK defaults. The bridge is primed with its existing status retry helper.
-func rawFetch(t *testing.T, b *rawBridge, req testkit.FetchRequest, want []byte) {
+func rawFetch(t *testing.T, b *rawBridge, req testkit.FetchRequest, want []byte) json.RawMessage {
 	t.Helper()
 	raw := b.modernResult(t, "fetch", "tools/call", map[string]any{"name": "recall_fetch", "arguments": req.MCPArgs()})
+	return checkRawFetch(t, raw, want)
+}
+
+// checkRawFetch checks either transport's complete result against CLI bytes and
+// returns its original structured content for independent ID assertions.
+func checkRawFetch(t *testing.T, raw json.RawMessage, want []byte) json.RawMessage {
+	t.Helper()
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &fields); err != nil {
 		t.Fatal(err)
@@ -121,27 +128,16 @@ func rawFetch(t *testing.T, b *rawBridge, req testkit.FetchRequest, want []byte)
 			t.Errorf("unexpected fetch wire field %s", key)
 		}
 	}
-	var result struct {
-		IsError    bool                          `json:"isError"`
-		Content    []struct{ Type, Text string } `json:"content"`
-		Structured json.RawMessage               `json:"structuredContent"`
+	// The shared decoder checks one text block and exact structured/text
+	// equality with UseNumber, before any typed fetch decoding.
+	result, err := testkit.FetchResultFromMCP(raw)
+	if err != nil {
+		t.Error(err)
 	}
-	if err := json.Unmarshal(raw, &result); err != nil {
-		t.Fatal(err)
+	if result.IsError || !bytes.Equal(result.Output, want) {
+		t.Fatal("raw fetch outcome differs from CLI bytes")
 	}
-	if result.IsError || len(result.Content) != 1 || result.Content[0].Type != "text" || result.Content[0].Text != string(want) {
-		t.Fatal("raw stdio fetch outcome differs from CLI bytes")
-	}
-	var a, c any
-	if err := json.Unmarshal(want, &a); err != nil {
-		t.Fatal(err)
-	}
-	if err := json.Unmarshal(result.Structured, &c); err != nil {
-		t.Fatal(err)
-	}
-	if !reflect.DeepEqual(a, c) {
-		t.Error("raw structuredContent differs from text")
-	}
+	return fields["structuredContent"]
 }
 
 func TestFetchSurface_ChainsAndRecords(t *testing.T) {
@@ -410,7 +406,7 @@ func TestFetchSurface_RejectionsAndLogs(t *testing.T) {
 						errorText = tc.cliText
 						wantRaw = expectedRawInputCLI(t, h.StateDir, append([]string{"--principal-env", principalVar}, args...))
 					} else {
-						res, err := callToolRaw(t, session.ClientSession, "recall_fetch", tc.args)
+						res, err := testkit.CallMCPToolRaw(t.Context(), h.MCPURL, session, "recall_fetch", tc.args)
 						if err != nil {
 							t.Fatal(err)
 						}
@@ -586,6 +582,62 @@ func TestFetchSurface_Availability(t *testing.T) {
 	}
 	wantMessage := core.FetchMessage{ItemID: it.ID, Source: string(it.Source), SourceRef: it.SourceRef, Scope: it.Scope, Author: it.Author, Timestamp: it.Timestamp.UTC(), Text: it.Text}
 	before := fetchLogs(t, d.StateDir)
+	// One small request isolates precision from the repeated availability
+	// walks. Adjacent IDs above float64's exact range must remain distinct.
+	t.Run("exact_missing_ids", func(t *testing.T) {
+		missing := []int64{9007199254740992, 9007199254740993, 9223372036854775807}
+		req := testkit.FetchRequest{IDs: &missing, Caller: d.Admin()}
+		cli, err := testkit.RunCLIFetch(t.Context(), d.CLI, req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cli.Rejected() || cli.ErrText != "" || !bytes.HasSuffix(cli.Output, []byte("\n")) {
+			t.Fatal("large missing-ID CLI fetch must succeed with JSON and a final newline")
+		}
+		if !slices.Equal(cli.Page.NotFound, missing) || len(cli.Page.Messages) != 0 || len(cli.Page.Changed) != 0 || cli.Page.HasMore || cli.Page.NextCursor != nil {
+			t.Fatal("large missing-ID CLI fetch must return exactly the requested IDs in one page")
+		}
+		session, err := testkit.DialMCPHTTPCaller(t.Context(), d.Serve.MCPURL, req.Caller)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if err := session.Close(); err != nil {
+				t.Error(err)
+			}
+		}()
+		bridge := spawnRawBridge(t, d.StateDir, d.Serve.MCPPort, declareNamedVar(d.Secrets.AdminSecret.Reveal()))
+		bridge.callModernTool(t, "recall_status")
+		for _, transport := range []string{"http", "stdio"} {
+			t.Run(transport, func(t *testing.T) {
+				var structured json.RawMessage
+				if transport == "http" {
+					raw, err := testkit.CallMCPToolRaw(t.Context(), d.Serve.MCPURL, session, "recall_fetch", req.MCPArgs())
+					if err != nil {
+						t.Fatal(err)
+					}
+					structured = checkRawFetch(t, raw, cli.Output)
+				} else {
+					structured = rawFetch(t, bridge, req, cli.Output)
+				}
+				// json.Number also retains an out-of-int64 rounded value for
+				// useful red-run diagnostics. The parity check rejects strings.
+				var got struct {
+					NotFound []json.Number `json:"not_found"`
+				}
+				if err := json.Unmarshal(structured, &got); err != nil {
+					t.Fatal(err)
+				}
+				want := make([]json.Number, len(missing))
+				for i, id := range missing {
+					want[i] = json.Number(strconv.FormatInt(id, 10))
+				}
+				if !slices.Equal(got.NotFound, want) {
+					t.Errorf("structuredContent.not_found = %v, want %v", got.NotFound, want)
+				}
+			})
+		}
+	})
 	for _, upgrade := range []bool{false, true} {
 		if upgrade {
 			d.SeedUpgrade(t, 1, 2)

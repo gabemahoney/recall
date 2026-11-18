@@ -47,11 +47,19 @@ type rawBridge struct {
 // spawnRawBridge spawns `recall mcp-stdio` against mcpPort through the
 // spawn seam (bridgeCommand) and connects to its stdio with no MCP client.
 // At cleanup the connection closes the bridge's stdin and waits for it to
-// exit.
-func spawnRawBridge(t *testing.T, stateDir string, mcpPort int) *rawBridge {
+// exit. An optional declaration uses the same argv/environment seam as the
+// SDK bridge helper; by default the bridge declares no caller.
+func spawnRawBridge(t *testing.T, stateDir string, mcpPort int, declarations ...bridgeDeclaration) *rawBridge {
 	t.Helper()
+	var decl bridgeDeclaration
+	if len(declarations) > 1 {
+		t.Fatal("spawnRawBridge accepts at most one caller declaration")
+	}
+	if len(declarations) == 1 {
+		decl = declarations[0]
+	}
 	transport := &sdk.CommandTransport{
-		Command:           bridgeCommand(t, stateDir, mcpPort, bridgeDeclaration{}, nil),
+		Command:           bridgeCommand(t, stateDir, mcpPort, decl, nil),
 		TerminateDuration: bridgeTerminateDuration,
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), bridgeDialTimeout)

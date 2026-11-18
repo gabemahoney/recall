@@ -219,31 +219,20 @@ func TestFetch_WireResultHasOnlyFetchContent(t *testing.T) {
 		t.Fatalf("HTTP status = %d", reply.status)
 	}
 	// The rig's negotiated legacy revision sends the JSON-RPC answer as SSE.
-	var wire struct {
-		Result map[string]json.RawMessage `json:"result"`
-		Error  json.RawMessage            `json:"error"`
-	}
-	var payload []byte
-	for _, line := range bytes.Split(reply.body, []byte{'\n'}) {
-		if bytes.HasPrefix(line, []byte("data: ")) {
-			payload = bytes.TrimPrefix(line, []byte("data: "))
-		}
-	}
-	if len(payload) == 0 {
-		t.Fatal("no JSON-RPC result in event stream")
-	}
-	if err := json.Unmarshal(payload, &wire); err != nil {
-		t.Fatal(err)
-	}
-	if len(wire.Error) != 0 {
+	wire := sdkResponseFor(t, reply.body, 99)
+	if wire.Error != nil {
 		t.Fatal("unexpected JSON-RPC error")
 	}
-	for key := range wire.Result {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(wire.Result, &fields); err != nil {
+		t.Fatal(err)
+	}
+	for key := range fields {
 		if key != "content" && key != "structuredContent" && key != "isError" {
 			t.Errorf("unexpected wire result field %q", key)
 		}
 	}
-	if got := wire.Result["isError"]; len(got) > 0 && string(got) != "false" {
+	if got := fields["isError"]; len(got) > 0 && string(got) != "false" {
 		t.Error("wire result is an error")
 	}
 	empty := &core.FetchResponse{Messages: []core.FetchMessage{}, NotFound: []int64{}, Changed: []int64{}}
@@ -255,18 +244,22 @@ func TestFetch_WireResultHasOnlyFetchContent(t *testing.T) {
 		Type string `json:"type"`
 		Text string `json:"text"`
 	}
-	if err := json.Unmarshal(wire.Result["content"], &content); err != nil {
+	if err := json.Unmarshal(fields["content"], &content); err != nil {
 		t.Fatal(err)
 	}
 	if len(content) != 1 || content[0].Type != "text" || content[0].Text != string(want) {
 		t.Error("wire text differs from shared encoder bytes")
 	}
 	var gotValue, wantValue any
-	if err := json.Unmarshal(wire.Result["structuredContent"], &gotValue); err != nil {
-		t.Fatal(err)
-	}
-	if err := json.Unmarshal(want, &wantValue); err != nil {
-		t.Fatal(err)
+	for _, part := range []struct {
+		raw []byte
+		out *any
+	}{{fields["structuredContent"], &gotValue}, {want, &wantValue}} {
+		dec := json.NewDecoder(bytes.NewReader(part.raw))
+		dec.UseNumber()
+		if err := dec.Decode(part.out); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if !reflect.DeepEqual(gotValue, wantValue) {
 		t.Error("wire structuredContent differs from FetchResponse")
