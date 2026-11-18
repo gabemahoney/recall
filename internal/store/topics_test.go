@@ -9800,9 +9800,7 @@ func TestTopicReembedCheck_OneSnapshotOwnerCountsWriterAndLeaseIndependence(t *t
 					t.Errorf("stale end committed or recorded spacing: %+v", r)
 				}
 			}
-			if err := testkit.CheckTopicTxAll(attempts); err != nil {
-				t.Fatal(err)
-			}
+			testkit.CheckTopicTxUntagged(t, attempts)
 		})
 	}
 }

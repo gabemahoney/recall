@@ -7,8 +7,9 @@ package testkit
 // started have been stopped, the merged record is read and the test fails
 // on any violation of the row budget, the vector cap, the inline vector
 // limit, the point-delete form, the chunk rules or the 150 ms batch spacing
-// (CheckTopicTxLimits and CheckTopicTxSpacing). The 250 ms hold is only
-// recorded: no untagged test asserts a latency bound.
+// (CheckTopicTxLimits and CheckTopicTxSpacing). Holds are recorded here;
+// the served pass restart regression separately applies worker work bounds
+// and a gross hold backstop through CheckTopicWorkerTxBounds.
 //
 // A launcher whose caller already sets the variable (an entry in the
 // harness env, or the test process's own environment through

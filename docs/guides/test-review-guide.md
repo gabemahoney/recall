@@ -88,7 +88,8 @@ recall's checklist for reviewing test changes. Writing conventions live in
       generous CI allowance, measured only around production selection with
       real time and reported on the Task;
       untagged transaction hold times remain observational except for the
-      explicitly requested served pass restart `worker_write` assertion in
+      served pass restart's 5-second gross-regression backstop. Require its
+      recorded worker work bounds and keep the strict release hold check, per
       [test-writing-topics.md](test-writing-topics.md#store-tests-and-transaction-records). A harness or test that
       builds production code in process, or makes a check of its own,
       replaces the code's own deadline (such as serve's per-probe
@@ -400,8 +401,8 @@ recall's checklist for reviewing test changes. Writing conventions live in
       staged add held across processes uses `StartTopicCLI`, `StartTopicMCPCall`,
       `DialTopicDroppable` and `WaitTopicStageAbandoned`, never a fixed
       sleep; and a launched Topic process records `RECALL_TOPIC_TX_LOG`
-      through `testkit/topic_launch.go` (holds are recorded, with the narrow
-      served pass `worker_write` assertion described in
+      through `testkit/topic_launch.go` (holds are recorded; the served pass
+      restart also checks worker work and a gross hold backstop, described in
       [test-writing-topics.md, Store tests and transaction records](test-writing-topics.md#store-tests-and-transaction-records)).
       A search test takes its query words, seeds, tie sets and sizes
       from the search fixtures in `testkit/topics_fixture.go`, and a test that

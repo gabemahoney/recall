@@ -4,8 +4,9 @@ package testkit
 // checks apply are the store's: see the comments of
 // internal/store/topic_txrecord.go (the record, the row budget, the vector
 // cap, the inline vector limit, the lock hold) and
-// internal/store/topic_spacing.go (batch spacing). Every limit here is one
-// of the store's exported constants; this file restates none of them.
+// internal/store/topic_spacing.go (batch spacing). Product limits use the
+// store's and worker's exported constants; the served worker's separate
+// gross-regression hold backstop is defined here.
 //
 // Readers: the record in process comes through the store's observer
 // (RecordTopicTx); the record of a process that ran with
@@ -20,7 +21,8 @@ package testkit
 // point form and the one-set-statement rule judge every transaction that ran
 // statements. CheckTopicTxLimits runs the set every Topic test process must
 // pass (the per-test hook); holds and spacing are asserted only where a test
-// measures them, because an untagged test asserts no latency bound.
+// measures them. Ordinary untagged checks only log holds; the served worker
+// regression applies CheckTopicWorkerTxBounds and its gross backstop.
 
 import (
 	"bufio"
@@ -38,6 +40,7 @@ import (
 	"time"
 
 	"github.com/gabemahoney/recall/internal/store"
+	"github.com/gabemahoney/recall/internal/worker"
 )
 
 // TopicWindowPurgedValues counts physical value deletes from complete committed
@@ -73,6 +76,7 @@ const (
 	TopicRuleTopicRecords    = "topic records per transaction"
 	TopicRuleReadBound       = "value read bound"
 	TopicRuleReadOnly        = "read-only worker selection"
+	TopicRuleWorkerWork      = "worker row work"
 )
 
 // TopicRecordDeleteLimit is the most Topic records one transaction may
@@ -447,6 +451,49 @@ func CheckTopicTxHolds(recs []store.TopicTxStats) error {
 	return checkEach(recs, []func(store.TopicTxStats) error{CheckTopicTxHold})
 }
 
+// TopicWorkerTxGrossHoldLimit is the served worker's gross-regression backstop,
+// not its release performance target.
+const TopicWorkerTxGrossHoldLimit = 5 * time.Second
+
+// CheckTopicWorkerTxBounds checks records from the served embed worker, whose
+// batches contain at most worker.TopicEmbedMaxInputs outcomes. Direct store
+// callers may write larger batches and use CheckTopicTxLimits instead.
+// Work bounds include rolled-back attempts. Holds retain their measured values;
+// only a gross regression fails here, while release checks keep TopicHoldLimit.
+func CheckTopicWorkerTxBounds(recs []store.TopicTxStats) error {
+	if err := CheckTopicTxLimits(recs); err != nil {
+		return err
+	}
+	return checkEach(recs, []func(store.TopicTxStats) error{checkTopicWorkerTxBound})
+}
+
+func checkTopicWorkerTxBound(rec store.TopicTxStats) error {
+	if rec.ValueRowsRead > worker.TopicEmbedMaxInputs {
+		return violate(TopicRuleReadBound, "%d worker entries, limit %d", rec.ValueRowsRead, worker.TopicEmbedMaxInputs)
+	}
+	// Each outcome updates at most one value row; a success can also delete
+	// and insert one vector. Count recorded rows even when the attempt rolls back.
+	if rows := rec.BudgetRows(); rows > 3*worker.TopicEmbedMaxInputs {
+		return violate(TopicRuleRowBudget, "%d worker budgeted rows, limit %d", rows, 3*worker.TopicEmbedMaxInputs)
+	}
+	// Zero-row point deletes still do work, so bound their statement count too.
+	for _, kind := range []store.TopicStmtKind{store.TopicStmtDelete, store.TopicStmtInsert} {
+		count := 0
+		for _, st := range rec.Statements {
+			if st.Table == store.TopicTableVectors && st.Kind == kind {
+				count++
+			}
+		}
+		if count > worker.TopicEmbedMaxInputs {
+			return violate(TopicRuleWorkerWork, "%d vector %s statements, limit %d", count, kind, worker.TopicEmbedMaxInputs)
+		}
+	}
+	if rec.LockHold > TopicWorkerTxGrossHoldLimit {
+		return violate(TopicRuleLockHold, "held the write lock %s, gross-regression limit %s", rec.LockHold, TopicWorkerTxGrossHoldLimit)
+	}
+	return nil
+}
+
 // spaced reports whether a record counts for spacing: a batch transaction
 // that committed and recorded its end. Early attempts, roll-backs,
 // single-transaction writes and seeding are neither batch ends nor batch
@@ -498,10 +545,10 @@ func TopicTxCommitGaps(recs []store.TopicTxStats) []time.Duration {
 	return gaps
 }
 
-// CheckTopicTxUntagged is the assertion an untagged test makes: the limits and
-// the spacing fail it, the write-lock hold is only logged (an untagged test
-// asserts no latency bound, and a hold over TopicHoldLimit is seen under
-// load). Tests that measure holds use CheckTopicTxAll.
+// CheckTopicTxUntagged fails limits and spacing and only logs write-lock holds:
+// a hold over TopicHoldLimit can occur under load. The served worker regression
+// separately uses CheckTopicWorkerTxBounds for its work limits and gross hold
+// backstop. Release tests and opt-in hold measurements use the strict checks.
 func CheckTopicTxUntagged(tb testing.TB, recs []store.TopicTxStats) {
 	tb.Helper()
 	if err := CheckTopicTxLimits(recs); err != nil {

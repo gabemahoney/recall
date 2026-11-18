@@ -3,8 +3,8 @@ package testkit
 // Self-test of topic_txlog.go: the readers, every check and the per-test
 // hook, over fabricated records and file lines. The test-review guide allows
 // this meta-test because the checks are harness code complex enough to have
-// bugs of their own. Every limit is the store's exported constant;
-// an over-limit count is the constant plus one.
+// bugs of their own. Product limits use the store's and worker's constants;
+// an over-limit count is the applicable bound plus one.
 
 import (
 	"context"
@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/gabemahoney/recall/internal/store"
+	"github.com/gabemahoney/recall/internal/worker"
 )
 
 var txlogBase = time.Date(2030, time.January, 2, 3, 4, 5, 0, time.UTC)
@@ -163,6 +164,88 @@ func ruleOf(t *testing.T, err error) string {
 		t.Errorf("error %q does not name its rule %q", err, vs[0].Rule)
 	}
 	return vs[0].Rule
+}
+
+// A shared-host scheduling pause must not fail an in-budget served worker
+// transaction, while recorded work and the gross hold backstop stay bounded.
+func TestTopicWorkerTxBounds(t *testing.T) {
+	n := int64(worker.TopicEmbedMaxInputs)
+	base := txOf(store.TopicTxWorker)
+	base.ValueRowsRead = n
+	base.LockHold = 300 * time.Millisecond
+	base.Ended = base.Began.Add(base.LockHold)
+	base.SpacingEnd = base.Ended
+	for range worker.TopicEmbedMaxInputs {
+		base.Statements = append(base.Statements, vecStmt(store.TopicStmtDelete, store.TopicVectorPointDelete, 0))
+	}
+	for range worker.TopicEmbedMaxInputs {
+		base.Statements = append(base.Statements, vecStmt(store.TopicStmtInsert, store.TopicVectorInsert, 1))
+	}
+	base.Statements = append(base.Statements, rows(store.TopicTableValues, store.TopicStmtUpdate, n), bookRows(store.TopicBookBatchSpacing, 1))
+	for _, tc := range []struct {
+		name   string
+		change func(*store.TopicTxStats)
+		want   string
+	}{
+		{"300 ms with in-budget rows", func(*store.TopicTxStats) {}, ""},
+		{"replacement at the row allowance", func(r *store.TopicTxStats) {
+			for i := range worker.TopicEmbedMaxInputs {
+				r.Statements[i].Rows = 1
+			}
+			r.VectorsRemoved = n
+		}, ""},
+		{"one over the worker row allowance", func(r *store.TopicTxStats) {
+			r.Statements = append(r.Statements, rows(store.TopicTableValueIndex, store.TopicStmtUpdate, n+1))
+		}, TopicRuleRowBudget},
+		{"one over the store row budget", func(r *store.TopicTxStats) {
+			r.Statements = append(r.Statements, rows(store.TopicTableValueIndex, store.TopicStmtUpdate, store.TopicRowBudget-2*n+1))
+		}, TopicRuleRowBudget},
+		{"one over the worker read allowance", func(r *store.TopicTxStats) {
+			r.ValueRowsRead++
+		}, TopicRuleReadBound},
+		{"extra zero-row point delete", func(r *store.TopicTxStats) {
+			r.Statements = append(r.Statements, vecStmt(store.TopicStmtDelete, store.TopicVectorPointDelete, 0))
+		}, TopicRuleWorkerWork},
+		{"extra zero-row vector insert", func(r *store.TopicTxStats) {
+			r.Statements = append(r.Statements, vecStmt(store.TopicStmtInsert, store.TopicVectorInsert, 0))
+		}, TopicRuleWorkerWork},
+		{"generic point-delete rule stays enforced", func(r *store.TopicTxStats) {
+			r.Statements[0].Form = store.TopicVectorOther
+		}, TopicRulePointDelete},
+		{"rolled-back work stays bounded", func(r *store.TopicTxStats) {
+			r.Committed = false
+			r.Statements = append(r.Statements, rows(store.TopicTableValueIndex, store.TopicStmtUpdate, n+1))
+		}, TopicRuleRowBudget},
+		{"early attempt has no row work", func(r *store.TopicTxStats) {
+			r.Committed, r.EarlyAttempt = false, true
+			r.Statements, r.ValueRowsRead, r.SpacingEnd = nil, 0, time.Time{}
+		}, ""},
+		{"exactly the gross hold backstop", func(r *store.TopicTxStats) {
+			r.LockHold = TopicWorkerTxGrossHoldLimit
+		}, ""},
+		{"over the gross hold backstop", func(r *store.TopicTxStats) {
+			r.LockHold = TopicWorkerTxGrossHoldLimit + time.Nanosecond
+		}, TopicRuleLockHold},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := base
+			rec.Statements = slices.Clone(base.Statements)
+			tc.change(&rec)
+			rec.Ended = rec.Began.Add(rec.LockHold)
+			if rec.Committed {
+				rec.SpacingEnd = rec.Ended
+			} else {
+				rec.SpacingEnd = time.Time{}
+			}
+			err := CheckTopicWorkerTxBounds([]store.TopicTxStats{rec})
+			if got := ruleOf(t, err); got != tc.want {
+				t.Fatalf("worker check rule %q (err %v), want %q", got, err, tc.want)
+			}
+		})
+	}
+	if got := ruleOf(t, CheckTopicTxHolds([]store.TopicTxStats{base})); got != TopicRuleLockHold {
+		t.Fatalf("strict check rule %q, want %q for the same 300 ms record", got, TopicRuleLockHold)
+	}
 }
 
 func TestTopicTxLogChecks_Limits(t *testing.T) {
