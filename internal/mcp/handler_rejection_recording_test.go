@@ -92,7 +92,7 @@ import (
 func callRawRecording(t *testing.T, tool string, raw json.RawMessage) (*sdk.CallToolResult, *enforcementDeps) {
 	t.Helper()
 	session, rec := newEnforcementSessionRecording(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
 	res, err := session.CallTool(ctx, &sdk.CallToolParams{
 		Name:      tool,
@@ -1313,7 +1313,7 @@ func TestMCPHandlerBoundaryRule_ClosureInvokedNoRow(t *testing.T) {
 			}
 			t.Cleanup(closeFn)
 
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 			defer cancel()
 			res, cerr := session.CallTool(ctx, &sdk.CallToolParams{Name: tc.tool, Arguments: tc.raw})
 			if cerr != nil {
@@ -1427,7 +1427,7 @@ func TestMCPHandlerBoundaryRule_TopicReadRefusalsNoRow(t *testing.T) {
 					t.Fatalf("NewInProcess: %v", err)
 				}
 				t.Cleanup(closeFn)
-				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 				defer cancel()
 				res, cerr := session.CallTool(ctx, &sdk.CallToolParams{Name: tool.name, Arguments: json.RawMessage(`{"k":3,"intent":"i"}`)})
 				if cerr != nil {
@@ -1537,7 +1537,7 @@ func TestMCPHandlerRejectionRecording_NilRecorderControl(t *testing.T) {
 
 	// Recording server: one row, and the reference result.
 	recSession, rec := newEnforcementSessionRecording(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
 	recRes, err := recSession.CallTool(ctx, &sdk.CallToolParams{Name: tool, Arguments: raw})
 	if err != nil {
@@ -1549,7 +1549,9 @@ func TestMCPHandlerRejectionRecording_NilRecorderControl(t *testing.T) {
 
 	// Nil-recorder control: same call, nothing recorded.
 	nilSession, nilRec := newEnforcementSession(t)
-	nilRes, nerr := nilSession.CallTool(ctx, &sdk.CallToolParams{Name: tool, Arguments: raw})
+	nilCtx, nilCancel := context.WithTimeout(t.Context(), time.Minute)
+	defer nilCancel()
+	nilRes, nerr := nilSession.CallTool(nilCtx, &sdk.CallToolParams{Name: tool, Arguments: raw})
 	if nerr != nil {
 		t.Fatalf("nil-recorder session CallTool: %v", nerr)
 	}

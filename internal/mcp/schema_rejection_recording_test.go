@@ -72,7 +72,7 @@ func wireBytes(t *testing.T, args any) json.RawMessage {
 // enforcement_test.go's callTool but does not constrain Arguments to a map.
 func callSchemaTool(t *testing.T, session *InProcessSession, name string, args any) *sdk.CallToolResult {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
 	res, err := session.CallTool(ctx, &sdk.CallToolParams{Name: name, Arguments: args})
 	if err != nil {

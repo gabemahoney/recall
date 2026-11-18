@@ -305,7 +305,16 @@ func TestFetchSurface_ChainsAndRecords(t *testing.T) {
 
 func TestFetchSurface_RejectionsAndLogs(t *testing.T) {
 	t.Parallel()
-	f, h := startFetchSurface(t)
+	disabled := testkit.VisibilityDisabled()
+	d := testkit.StartStatusDeployment(t, testkit.MatrixOptions{NoStart: true, QueryLog: true, Visibility: &disabled})
+	heads := d.PrepareFetch(t)
+	items := d.ConversationItems(testkit.JSONLChannelOne)
+	if len(items) < 2 {
+		t.Fatal("status deployment has no short control item")
+	}
+	short := items[1]
+	d.Start(t)
+	h := d.Serve
 	k := 1
 	setup, err := testkit.RunCLIQueryOutcome(t.Context(), h, testkit.SurfaceRequest{Mode: "browse", K: &k})
 	if err != nil || setup.ExitCode != 0 {
@@ -318,7 +327,7 @@ func TestFetchSurface_RejectionsAndLogs(t *testing.T) {
 	if qp.NextCursor == nil {
 		t.Fatal("setup query has no cursor")
 	}
-	longIDs := []int64{f.LongID}
+	longIDs := []int64{heads[0]}
 	first := fetchParity(t, h, testkit.FetchRequest{IDs: &longIDs})
 	if first.NextCursor() == "" {
 		t.Fatal("long message has no fetch cursor")
@@ -339,8 +348,8 @@ func TestFetchSurface_RejectionsAndLogs(t *testing.T) {
 	repeats := make([]int64, 1001)
 	cliRepeats := make([]string, len(repeats))
 	for i := range repeats {
-		repeats[i] = f.EmptyID
-		cliRepeats[i] = strconv.FormatInt(f.EmptyID, 10)
+		repeats[i] = short.ID
+		cliRepeats[i] = strconv.FormatInt(short.ID, 10)
 	}
 	const suffix = "; re-issue the query from page 1"
 	type rejection struct {
@@ -479,8 +488,13 @@ func TestFetchSurface_RejectionsAndLogs(t *testing.T) {
 		}
 		ids := repeats[:1000]
 		res := fetchParity(t, h, testkit.FetchRequest{IDs: &ids, Caller: caller})
-		if len(res.Page.Messages) != 1 || res.Page.Messages[0].ItemID != f.EmptyID || res.Page.HasMore {
-			t.Fatal("1000 repeats did not yield one terminal record")
+		want := &core.FetchResponse{Messages: []core.FetchMessage{{ItemID: short.ID, Source: string(short.Source), SourceRef: short.SourceRef, Scope: short.Scope, Author: short.Author, Timestamp: short.Timestamp.UTC(), Text: short.Text}}, NotFound: []int64{}, Changed: []int64{}}
+		encoded, err := core.EncodeFetchResponse(want)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(res.Output, encoded) {
+			t.Fatal("1000 repeats did not yield the exact short record in one terminal page")
 		}
 		after, err := testkit.ReadInvocationLogStateDir(t.Context(), h.StateDir)
 		if err != nil {
@@ -521,7 +535,10 @@ func TestFetchSurface_RejectionsAndLogs(t *testing.T) {
 
 func TestFetchSurface_HelpAndListing(t *testing.T) {
 	t.Parallel()
-	_, h := startFetchSurface(t)
+	h, err := testkit.StartServe(t, testkit.ServeOptions{StateDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
 	http, bridge := dialBothTransports(t, h)
 	for _, command := range []struct{ name, description string }{
 		{"fetch", core.FetchDescription}, {"query", core.QuerySizeDescription},

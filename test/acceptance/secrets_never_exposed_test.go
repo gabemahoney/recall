@@ -527,20 +527,30 @@ func driveFetch(t *testing.T, sw *neverExposedSweep, v neverExposedValues, d *te
 	for _, c := range callers {
 		t.Run(c.name, func(t *testing.T) {
 			for _, surface := range matrixSurfaces {
-				for _, req := range []testkit.FetchRequest{{IDs: &ids, Caller: c.caller}, {Cursor: issued.NextCursor(), Caller: c.caller}} {
+				requests := []testkit.FetchRequest{{IDs: &ids, Caller: c.caller}}
+				if !c.accepted {
+					// Refused calls have no successful suffix: keep both forms.
+					requests = append(requests, testkit.FetchRequest{Cursor: issued.NextCursor(), Caller: c.caller})
+				}
+				for _, req := range requests {
 					r := sweepFetch(t, sw, d, surface, req)
 					if c.accepted {
-						if requireMatrixFetch(t, r).Messages[0].ItemID != ids[0] {
+						p := requireMatrixFetch(t, r)
+						if len(p.Messages) == 0 || p.Messages[0].ItemID != ids[0] {
 							t.Error("accepted fetch has no visible head")
 						}
-						// Both accepted declarations follow a genuinely successful
-						// continuation, and sweep every page until the terminal one.
+						// Each fresh chain must continue successfully; sweep it once
+						// through the terminal page, including every cursor.
+						matrixFetchCursor(t, r, ids)
 						for page := 1; r.NextCursor() != ""; page++ {
 							if page > posterMaxChainPages {
 								t.Fatal("fetch sweep chain did not terminate")
 							}
 							r = sweepFetch(t, sw, d, surface, testkit.FetchRequest{Cursor: r.NextCursor(), Caller: c.caller})
-							requireMatrixFetch(t, r)
+							p = requireMatrixFetch(t, r)
+						}
+						if p.HasMore {
+							t.Error("terminal fetch sweep page still has more")
 						}
 					} else {
 						want := core.RefusalCallerNotRecognized
@@ -548,6 +558,15 @@ func driveFetch(t *testing.T, sw *neverExposedSweep, v neverExposedValues, d *te
 							want = core.RefusalCallerIdentityMissing
 						}
 						assertMatrixFetchRefusal(t, r, want)
+					}
+				}
+				if c.name == "accepted bot" {
+					// Present the admin's cursor under the bot on each surface.
+					// Its remaining suffix was already swept by the fresh walk.
+					r := sweepFetch(t, sw, d, surface, testkit.FetchRequest{Cursor: issued.NextCursor(), Caller: c.caller})
+					p := requireMatrixFetch(t, r)
+					if len(p.Messages) == 0 || p.Messages[0].ItemID != ids[0] {
+						t.Error("foreign-caller fetch continuation has no visible head")
 					}
 				}
 			}

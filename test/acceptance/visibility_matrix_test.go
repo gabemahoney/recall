@@ -265,9 +265,10 @@ func matrixFetchCursor(t *testing.T, r testkit.FetchResult, pending []int64) *co
 	return c
 }
 
-// Verify every requested answer against stored fixture values and roster access,
+// Verify the supplied first page and each continuation against stored fixture
+// values and roster access. req, ids and position describe the supplied page,
 // including the suffix expected when starting from an admin-issued cursor.
-func matrixFetchWalk(t *testing.T, d *testkit.MatrixDeployment, surface string, req testkit.FetchRequest, ids []int64, position int, visible map[int64]bool) {
+func matrixFetchWalk(t *testing.T, d *testkit.MatrixDeployment, surface string, req testkit.FetchRequest, first testkit.FetchResult, ids []int64, position int, visible map[int64]bool) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), matrixTimeout)
 	defer cancel()
@@ -282,11 +283,11 @@ func matrixFetchWalk(t *testing.T, d *testkit.MatrixDeployment, surface string, 
 		}
 	}
 	var gotFound, gotMissing []int64
+	r := first
 	for {
 		if ctx.Err() != nil {
 			t.Fatal("fetch chain did not finish before its deadline")
 		}
-		r := d.FetchOn(t, ctx, surface, req)
 		p := requireMatrixFetch(t, r)
 		if len(p.Changed) != 0 {
 			t.Fatal("unchanged matrix fixture classified as changed")
@@ -322,6 +323,7 @@ func matrixFetchWalk(t *testing.T, d *testkit.MatrixDeployment, surface string, 
 			t.Fatal("fetch chain made no progress")
 		}
 		req = testkit.FetchRequest{Cursor: r.NextCursor(), Caller: req.Caller}
+		r = d.FetchOn(t, ctx, surface, req)
 	}
 	if !slices.Equal(gotFound, found) || !slices.Equal(gotMissing, missing) {
 		t.Error("fetch classifications/order differ from the roster")
@@ -381,7 +383,8 @@ func TestVisibilityMatrix_FetchRoster(t *testing.T) {
 								if e.Refusal != "" {
 									assertMatrixFetchRefusal(t, d.FetchOn(t, t.Context(), surface, req), e.Refusal)
 								} else {
-									matrixFetchWalk(t, d, surface, req, ids, pos, matrixVisibleItems(d, e))
+									first := d.FetchOn(t, t.Context(), surface, req)
+									matrixFetchWalk(t, d, surface, req, first, ids, pos, matrixVisibleItems(d, e))
 								}
 							}
 						})
@@ -515,7 +518,9 @@ func TestVisibilityMatrix_FetchMutations(t *testing.T) {
 				if len(p.Messages) != 1 || p.Messages[0].ItemID != ids[1] || p.Messages[0].Text != string(want[:c.Position]) {
 					t.Fatal("mutation successor prefix differs from the fixture")
 				}
-				matrixFetchWalk(t, d, surface, testkit.FetchRequest{Cursor: r.NextCursor(), Caller: caller}, c.IDs, c.Position, visible)
+				suffix := testkit.FetchRequest{Cursor: r.NextCursor(), Caller: caller}
+				first := d.FetchOn(t, t.Context(), surface, suffix)
+				matrixFetchWalk(t, d, surface, suffix, first, c.IDs, c.Position, visible)
 				if mutation == "hide" && !bytes.Equal(r.Output, hiddenContinued[surface].Output) {
 					t.Error("hidden-plus-edited continuation differs, including cursor")
 				}
@@ -526,7 +531,9 @@ func TestVisibilityMatrix_FetchMutations(t *testing.T) {
 				}
 				if mutation == "edit" {
 					one := ids[:1]
-					matrixFetchWalk(t, d, surface, testkit.FetchRequest{IDs: &one, Caller: caller}, one, 0, itemIDs(matrixFetchItems(d)[ids[0]]))
+					req := testkit.FetchRequest{IDs: &one, Caller: caller}
+					first := d.FetchOn(t, t.Context(), surface, req)
+					matrixFetchWalk(t, d, surface, req, first, one, 0, itemIDs(matrixFetchItems(d)[ids[0]]))
 				}
 			}
 			if mutation == "hide" {
@@ -603,7 +610,7 @@ func TestVisibilityMatrix_FetchModes(t *testing.T) {
 								t.Error("unrestricted fetch stdout changes with caller/surface")
 							}
 						}
-						matrixFetchWalk(t, d, surface, req, ids, pos, all)
+						matrixFetchWalk(t, d, surface, req, r, ids, pos, all)
 					}
 				}
 			}

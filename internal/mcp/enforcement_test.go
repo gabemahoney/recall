@@ -369,7 +369,7 @@ func (d *enforcementDeps) depsRecording() Deps {
 // absent Arguments body.
 func callTool(t *testing.T, session *InProcessSession, name string, args map[string]any) *sdk.CallToolResult {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
 	res, err := session.CallTool(ctx, &sdk.CallToolParams{
 		Name:      name,

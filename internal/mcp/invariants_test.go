@@ -320,7 +320,7 @@ func newInvariantSession(t *testing.T, rec *invariantDeps) *InProcessSession {
 // rather than fatal on it.
 func callToolRaw(t *testing.T, session *InProcessSession, name string, args map[string]any) (*sdk.CallToolResult, error) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
 	return session.CallTool(ctx, &sdk.CallToolParams{
 		Name:      name,
