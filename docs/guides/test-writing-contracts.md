@@ -247,6 +247,11 @@ The rules the tests check are in
   for the life of the test process; a pick whose reservation fails names the
   cause. The headers of `testkit/port_bands.go` and
   `testkit/port_ownership.go` explain the bands, the fallback and the race.
+- **Transient listener probes exclude forks until Close.** In a process
+  that forks, hold `syscall.ForkLock.RLock` from before Listen through Close
+  (`portBindable` in `testkit/port_bands.go`): close-on-exec still lets a
+  forked child hold the socket before exec. Apply this guard only to short
+  probes.
 - **Readiness checks ownership.** A harness probes the port only while the
   subprocess holds its listener there (`testkit.WaitPortOwned`), never with
   a probe that accepts any answer. It stops a serve whose readiness failed

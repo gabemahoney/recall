@@ -34,6 +34,8 @@ package testkit
 //     PickSupervisorPort picks are distinct, each in its own band and
 //     never in the other, and a picked port is never returned again,
 //     even while the probe accepts it;
+//   - a picked port can be listened on at once while other goroutines
+//     in this process fork children, without a child retaining a probe;
 //   - StartServe runs serve on a serve-band port when MCPPort is zero.
 //
 // What a lost port does to StartServe is port_ownership_test.go's.
@@ -407,6 +409,44 @@ type bandPicker struct {
 // bandPickers are the two band pickers.
 var bandPickers = []bandPicker{{servePortBand, PickServePort}, {supervisorPortBand, PickSupervisorPort}}
 
+// Not parallel: its fork load must not overlap other tests' listener-close
+// or executable-write windows. The workers still fork during its own picks.
+func TestPortPickers_BindAtOnceUnderConcurrentForks(t *testing.T) {
+	trueBin, err := exec.LookPath("true")
+	if err != nil {
+		t.Fatalf("look up true: %v", err)
+	}
+	forks, stopForkers := startForkWorkers(t, trueBin, 8)
+	defer stopForkers()
+	before := forks.Load()
+	deadline := time.Now().Add(time.Minute)
+	const picksPerBand = 256
+	for i := range picksPerBand {
+		for _, bp := range bandPickers {
+			if !time.Now().Before(deadline) {
+				t.Fatalf("%s pick %d: exceeded pick backstop", bp.band.name, i)
+			}
+			port, err := bp.pick()
+			if err != nil {
+				t.Fatalf("%s pick %d (%d forks): %v", bp.band.name, i, forks.Load()-before, err)
+			}
+			l, err := net.Listen("tcp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
+			if err != nil {
+				t.Fatalf("%s pick %d, port %d (%d forks): listen immediately after pick: %v", bp.band.name, i, port, forks.Load()-before, err)
+			}
+			if err := l.Close(); err != nil {
+				t.Fatalf("%s pick %d, port %d: close listener: %v", bp.band.name, i, port, err)
+			}
+		}
+	}
+	after := forks.Load()
+	stopForkers()
+	if after == before {
+		t.Fatal("no fork completed during the picks; the test needs concurrent forks")
+	}
+	t.Logf("%d picks (%d per band) while %d forks completed, none refused", picksPerBand*len(bandPickers), picksPerBand, after-before)
+}
+
 // holderMode is the holderModeEnv value that has the holder do action
 // (holderHold or holderNoFDs) with p's picker: "hold-serve",
 // "no-fds-supervisor" and so on.
@@ -587,10 +627,7 @@ func (h *holder) end(t *testing.T) {
 // claim the pickers pass (claimBandPort), fails; once it has exited, the
 // pick returns the port, which shows the port was bindable all along, and
 // holds its reservation in turn. A picker that reserves nothing, such as
-// one whose claim is portBindable alone, fails the first pick. The port
-// is not probed here first: a child a parallel test is forking can hold a
-// copy of the probe's listener until it execs, which would fail the later
-// pick.
+// one whose claim is portBindable alone, fails the first pick.
 func TestPickPortIn_ReservedByAnotherProcess(t *testing.T) {
 	t.Parallel()
 	for _, bp := range bandPickers {
