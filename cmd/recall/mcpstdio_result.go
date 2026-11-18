@@ -221,10 +221,9 @@ func (c *upstreamResultCapture) observe(p []byte, readErr error, sse bool) {
 	if c.finished || c.err != nil || c.result != nil {
 		return
 	}
-	if readErr != nil && !errors.Is(readErr, io.EOF) {
-		c.fail("mcp-stdio: could not read upstream tool result")
-		return
-	}
+	// A read may complete an SSE event and return an error together. Like
+	// the SDK's buffered scanner, publish that event before handling the
+	// error. JSON still needs a successful whole-body read before decoding.
 	for len(p) > 0 {
 		n := len(p)
 		if sse {
@@ -249,6 +248,10 @@ func (c *upstreamResultCapture) observe(p []byte, readErr error, sse bool) {
 				}
 			}
 		}
+	}
+	if readErr != nil && !errors.Is(readErr, io.EOF) {
+		c.fail("mcp-stdio: could not read upstream tool result")
+		return
 	}
 	if errors.Is(readErr, io.EOF) {
 		if sse {

@@ -98,8 +98,8 @@ package testkit
 //
 // # Results
 //
-// Query, Annotate, Posters and Status run on the CLI always and over MCP
-// while serve runs, keyed by StatusSurfaceCLI and StatusSurfaceMCP.
+// Query, FetchOn, Annotate, Posters, Topic and Status run on the CLI always
+// and over MCP while serve runs, keyed by StatusSurfaceCLI and StatusSurfaceMCP.
 // PosterOn runs a poster request on one named surface, and PosterPages
 // walks a paged poster read (a membership read's chain, say) by its
 // cursors, page after page on the surfaces given in turn.

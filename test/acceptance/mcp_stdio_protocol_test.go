@@ -62,7 +62,7 @@ func spawnRawBridge(t *testing.T, stateDir string, mcpPort int, declarations ...
 		Command:           bridgeCommand(t, stateDir, mcpPort, decl, nil),
 		TerminateDuration: bridgeTerminateDuration,
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), bridgeDialTimeout)
+	ctx, cancel := context.WithTimeout(t.Context(), bridgeOutageDeadline)
 	defer cancel()
 	conn, err := transport.Connect(ctx)
 	if err != nil {
@@ -78,7 +78,7 @@ func spawnRawBridge(t *testing.T, stateDir string, mcpPort int, declarations ...
 // "complete".
 func (b *rawBridge) modernResult(t *testing.T, what, method string, params map[string]any) json.RawMessage {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), bridgeDialTimeout)
+	ctx, cancel := context.WithTimeout(t.Context(), bridgeOutageDeadline)
 	defer cancel()
 	b.lastID++
 	id, err := jsonrpc.MakeID(b.lastID)

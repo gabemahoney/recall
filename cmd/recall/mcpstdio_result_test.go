@@ -242,6 +242,25 @@ func TestMCPStdio_ResultCaptureReadCloseAndLateReads(t *testing.T) {
 		}
 		assertResultJSON(t, raw, `{"content":[],"extension":9007199254740993}`)
 	})
+	t.Run("incomplete_sse_with_read_error", func(t *testing.T) {
+		// A complete JSON value without the SSE event terminator is not a
+		// completed event when the stream ends with a non-EOF error.
+		wire := "data: " + response
+		capture := new(upstreamResultCapture)
+		body := tapResult(t, capture, "text/event-stream", io.NopCloser(
+			iotest.DataErrReader(io.MultiReader(strings.NewReader(wire), iotest.ErrReader(io.ErrUnexpectedEOF))),
+		))
+		got, err := io.ReadAll(body)
+		if closeErr := body.Close(); closeErr != nil {
+			t.Fatal(closeErr)
+		}
+		if string(got) != wire || !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("Read changed bytes/error: %q, %v", got, err)
+		}
+		if raw, err := capture.finish(); raw != nil || err == nil {
+			t.Fatalf("incomplete SSE event accepted: %v, %v", raw, err)
+		}
+	})
 }
 
 // resultUpstream reuses the resident's SDK session handling. The callback owns
@@ -313,6 +332,69 @@ func waitResultSignal[T any](t *testing.T, ch <-chan T, what string) T {
 		t.Fatalf("timed out waiting for %s", what)
 		var zero T
 		return zero
+	}
+}
+
+// Serial: each case restores the default transport after its upstream stops.
+// The SDK dispatches a completed event before observing a terminal read error.
+func TestMCPStdio_ResultCaptureSSETailError(t *testing.T) {
+	const payload = `{"content":[{"type":"text","text":"completed"}],"structuredContent":{"n":9007199254740993}}`
+	for _, timing := range []string{"same_read", "next_read"} {
+		t.Run(timing, func(t *testing.T) {
+			base := http.DefaultTransport
+			t.Cleanup(func() { http.DefaultTransport = base })
+			http.DefaultTransport = resultRoundTripper(func(r *http.Request) (*http.Response, error) {
+				resp, err := base.RoundTrip(r)
+				if err != nil || r.Method != http.MethodPost || resp.Header.Get("Content-Type") != "text/event-stream" {
+					return resp, err
+				}
+				wire, readErr := io.ReadAll(resp.Body)
+				closeErr := resp.Body.Close()
+				if readErr != nil {
+					return nil, readErr
+				}
+				if closeErr != nil {
+					return nil, closeErr
+				}
+				reader := io.MultiReader(bytes.NewReader(wire), iotest.ErrReader(io.ErrUnexpectedEOF))
+				if timing == "same_read" {
+					reader = iotest.DataErrReader(reader)
+				}
+				resp.Body = io.NopCloser(reader)
+				return resp, nil
+			})
+			var calls atomic.Int64
+			up := resultUpstream(t, func(w http.ResponseWriter, r *http.Request, req *jsonrpc.Request) {
+				if req == nil {
+					t.Error("unexpected SSE resumption")
+					http.Error(w, "unexpected resumption", http.StatusBadRequest)
+					return
+				}
+				calls.Add(1)
+				writeResultStream(t, w, "text/event-stream", "data: "+resultFrame(t, req.ID, payload)+"\n\n")
+			})
+			for _, mode := range []string{"direct", "forwarded"} {
+				t.Run(mode, func(t *testing.T) {
+					ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+					defer cancel()
+					forwarded := new(forwardedToolResult)
+					if mode == "forwarded" {
+						ctx = context.WithValue(ctx, forwardedToolResultKey{}, forwarded)
+					}
+					before := calls.Load()
+					result, err := up.callTool(ctx, "opaque", json.RawMessage(`{}`))
+					if got := calls.Load() - before; got != 1 {
+						t.Errorf("upstream executions = %d; want 1", got)
+					}
+					if err != nil || result == nil || result.IsError || resultText(result) != "completed" {
+						t.Fatalf("completed SSE event rejected: result=%v, err=%v", result, err)
+					}
+					if mode == "forwarded" {
+						assertResultJSON(t, forwarded.raw, payload)
+					}
+				})
+			}
+		})
 	}
 }
 

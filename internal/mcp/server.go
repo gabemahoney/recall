@@ -986,10 +986,8 @@ type InProcessSession = sdk.ClientSession
 // tool set with identical wire behavior.
 //
 // deps carries the full Deps bundle; every closure must be non-nil.
-// newSDKServer panics on a nil Query/Annotate/Status/PosterList/PosterGet/PosterLookup
-// exactly as the HTTP path does — the caller (testkit) supplies non-nil
-// stubs for the closures it does not exercise, so this seam never relaxes that construction-time
-// guard.
+// newSDKServer enforces this exactly as the HTTP path does; testkit supplies
+// non-nil stubs for the operations it does not exercise.
 //
 // The returned close func shuts down both the client session and the
 // server session; the caller defers it. Not for production; the only

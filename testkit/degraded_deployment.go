@@ -16,10 +16,8 @@ package testkit
 // admin-only population added, every embed and chunk queue drained with
 // the existing fakes), the JSONL source file its connectors.yaml names,
 // a secrets file holding a run-time admin secret, and serve running
-// ConnectorsSingleCycle at ConnectorsServeCycleInterval. Every runner,
-// caller, append and wait of the matrix applies unchanged: Query,
-// QueryPages, Annotate, Posters, PosterOn, Status, AppendScript,
-// WaitNextCycle, Admin, Caller, and the CLI harness.
+// ConnectorsSingleCycle at ConnectorsServeCycleInterval. All MatrixDeployment
+// runners and controls apply unchanged; see visibility_matrix_harness.go.
 //
 // # What it adds
 //

@@ -425,7 +425,7 @@
 // caller roster entries into MatrixRosterGroup values, one deployment
 // each, started from the group's Options. A MatrixDeployment declares callers
 // (Caller, Admin, WrongSecret), reads on the CLI and, while serve runs,
-// MCP (Query, QueryCLI, QueryMCP, QueryPages, Annotate with
+// MCP (Query, QueryCLI, QueryMCP, QueryPages, FetchOn, Annotate with
 // AnnotateByID or AnnotateByExternalID, Posters, Topic, Status, each result a
 // MatrixOutcome or the runner's own), maps pages to roster tokens
 // (Tokens), and changes the deployment between reads with bounded

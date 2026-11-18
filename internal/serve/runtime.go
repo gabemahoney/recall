@@ -3,7 +3,7 @@ package serve
 // Runtime: the process-wide resource bundle a resident `recall
 // serve` session owns — the opened *store.Store plus the started
 // background workers. Serve opens the store ONCE and passes *store.Store
-// to core.QueryPage/core.Annotate. This file DOES import
+// to the core operations. This file DOES import
 // internal/store and internal/worker; that is allowed because the
 // serve package is the process host, not a binding surface. The
 // binding constraint is that a binding surface
@@ -121,7 +121,7 @@ type stoppable interface {
 
 // Runtime is the resident-process backing state a serve session
 // owns. Callers get a *store.Store handle for the binding surfaces
-// to use (via core.QueryPage / core.Annotate) and Close for
+// to pass to core operations, and Close for
 // ordered teardown.
 //
 // Runtime is single-use — construct via OpenRuntime, Close exactly
@@ -129,7 +129,7 @@ type stoppable interface {
 // return nil.
 type Runtime struct {
 	// Store is the single opened database handle. Binding surfaces
-	// pass it to core.QueryPage / core.Annotate; workers hold it
+	// pass it to core operations; workers hold it
 	// through their own Options fields.
 	Store *store.Store
 

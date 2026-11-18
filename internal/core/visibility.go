@@ -111,9 +111,8 @@ func RestrictedVisibility(convs []ConversationKey) Visibility {
 // GatedVisibility returns the caller gate's outcome for deployment d,
 // still to be taken: the decision every surface passes to a message read
 // or an annotate. The entry point runs the gate (accessDecision) on d
-// against the request's declaration (PageRequest.Caller,
-// AnnotateRequest.Caller) and its own database, per request, and either
-// refuses or proceeds under the explicit decision the gate yields. Open
+// against the request's Caller field and its own database, per request,
+// and either refuses or proceeds under the gate's explicit decision. Open
 // mode is reached only through that gate (or an explicit OpenVisibility),
 // never by default: a zero or unresolved d refuses every call.
 func GatedVisibility(d Deployment) Visibility {

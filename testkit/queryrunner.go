@@ -1065,8 +1065,8 @@ func runCursorRejectionEntry(ctx context.Context, h *Handle, entry QueryEntry, q
 //   - filter fields from entry.FilterSpec.
 //
 // Stub ownership: the MCP seam takes a full mcp.Deps; the runner
-// supplies the non-nil Annotate/Status/PosterList/PosterGet/PosterLookup stubs here
-// (mcp never defaults them), and the Query closure re-dispatches to core.QueryPage so a
+// supplies non-nil stubs for the other operations (mcp never defaults them),
+// and the Query closure re-dispatches to core.QueryPage so a
 // hypothetical FUTURE core-tier runtime rejection also fires from this
 // call site (belt-and-braces).
 //
@@ -1116,10 +1116,8 @@ func runErrorCaseEntry(ctx context.Context, h *Handle, entry QueryEntry, queryOp
 	}
 
 	// Full Deps bundle: the Query closure re-dispatches to core.QueryPage;
-	// the Annotate/Status/PosterList/PosterGet/PosterLookup/
-	// PosterConversations/ConversationMembers/TopicUsage stubs are non-nil (the seam
-	// never defaults them) but are never invoked by the recall_query path
-	// exercised here.
+	// the other operations have non-nil stubs (the seam never defaults them),
+	// which this recall_query path never invokes.
 	// Diagnostics goes to stderr so a core panic recovered by the MCP layer
 	// still surfaces its value and stack in the test output instead of only
 	// the generic internal-error text. RunEntry has no *testing.T to log to.
