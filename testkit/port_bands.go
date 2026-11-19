@@ -383,7 +383,13 @@ func reservePort(port int) (int, error) {
 
 // portBindable reports whether a listener can be bound on port on both
 // 127.0.0.1 and the wildcard address.
+//
+// A concurrent fork can keep a copy of a probe's listener until exec,
+// even though the socket is close-on-exec. Exclude forks from creation
+// through Close so no child can keep a successful probe's port listening.
 func portBindable(port int) bool {
+	syscall.ForkLock.RLock()
+	defer syscall.ForkLock.RUnlock()
 	for _, host := range []string{"127.0.0.1", ""} {
 		l, err := net.Listen("tcp", net.JoinHostPort(host, strconv.Itoa(port)))
 		if err != nil {

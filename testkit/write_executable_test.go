@@ -27,6 +27,7 @@ package testkit
 // not even that.
 
 import (
+	"context"
 	"errors"
 	"os"
 	"os/exec"
@@ -108,40 +109,70 @@ func TestWriteExecutable_RunsAtOnceUnderConcurrentForks(t *testing.T) {
 	}
 }
 
-// runFreshUnderForks calls place on a fresh directory and runs the command
-// it returns, over and over for budget, while forker goroutines run
-// trueBin nonstop. It fails at the first run refused with ETXTBSY, and
-// when there were no runs or no forks.
-func runFreshUnderForks(t *testing.T, trueBin string, budget time.Duration, place func(t *testing.T, dir string) *exec.Cmd) {
+// startForkWorkers runs trueBin continuously in this process's goroutines.
+// It waits for each worker's first completion and returns the count and an
+// idempotent stop that joins the workers and reports errors, also run at cleanup.
+func startForkWorkers(t *testing.T, trueBin string, forkers int) (*atomic.Int64, func()) {
 	t.Helper()
-	const forkers = 4
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	var forks atomic.Int64
 	forkErrs := make(chan error, forkers)
+	ready := make(chan struct{}, forkers)
 	stop := make(chan struct{})
 	var wg sync.WaitGroup
 	for range forkers {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			first := true
 			for {
 				select {
 				case <-stop:
 					return
 				default:
 				}
-				if err := exec.Command(trueBin).Run(); err != nil {
+				if err := exec.CommandContext(ctx, trueBin).Run(); err != nil {
 					forkErrs <- err
 					return
 				}
 				forks.Add(1)
+				if first {
+					ready <- struct{}{}
+					first = false
+				}
 			}
 		}()
 	}
 	stopForkers := sync.OnceFunc(func() {
 		close(stop)
 		wg.Wait()
+		cancel()
+		close(forkErrs)
+		for err := range forkErrs {
+			t.Errorf("fork worker stopped early: %v", err)
+		}
 	})
 	t.Cleanup(stopForkers)
+	for range forkers {
+		select {
+		case <-ready:
+		case err := <-forkErrs:
+			t.Fatalf("start fork workers: %v", err)
+		case <-ctx.Done():
+			t.Fatalf("wait for fork workers: %v", ctx.Err())
+		}
+	}
+	return &forks, stopForkers
+}
+
+// runFreshUnderForks calls place on a fresh directory and runs the command
+// it returns, over and over for budget, while forker goroutines run
+// trueBin nonstop. It fails at the first run refused with ETXTBSY, and
+// when there were no runs or no forks.
+func runFreshUnderForks(t *testing.T, trueBin string, budget time.Duration, place func(t *testing.T, dir string) *exec.Cmd) {
+	t.Helper()
+	forks, stopForkers := startForkWorkers(t, trueBin, 4)
+	defer stopForkers()
 
 	root := t.TempDir()
 	runs := 0
@@ -164,11 +195,6 @@ func runFreshUnderForks(t *testing.T, trueBin string, budget time.Duration, plac
 	}
 
 	stopForkers()
-	select {
-	case err := <-forkErrs:
-		t.Fatalf("a forker stopped early, so the runs were not all under concurrent forks: %v", err)
-	default:
-	}
 	if forks.Load() == 0 || runs == 0 {
 		t.Fatalf("%d runs against %d forker processes; the test needs both to prove anything", runs, forks.Load())
 	}
