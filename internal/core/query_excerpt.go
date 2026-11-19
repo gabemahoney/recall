@@ -35,8 +35,7 @@ func setExcerpt(env *coretype.Envelope, text string) {
 // An anchor whose first match lies past the prefix window starts near that
 // match instead. Markers are included in the limit; unchanged text is exact.
 func boundedBody(text string, limit int, terms []string) string {
-	runes := []rune(text)
-	if len(runes) <= limit {
+	if utf8.RuneCountInString(text) <= limit {
 		return text
 	}
 	if limit <= 0 {
@@ -45,6 +44,7 @@ func boundedBody(text string, limit int, terms []string) string {
 	if limit == 1 {
 		return "…"
 	}
+	runes := []rune(text)
 	start, matchEnd := 0, 0
 	lower := strings.ToLower(text)
 	first := -1

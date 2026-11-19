@@ -534,13 +534,20 @@ mode is at most max(1.2 × open p95, open p95 + 1.5 ms) on the same corpus (at
 least 50,000 messages in at least 50 conversations, the caller a member of
 10), measured in process at core.
 
-At 56db691, release validation runs 2 and 3 measured open browse at about
-1.95 ms p50 and 3.9 ms p95. The enforced-minus-open p95 delta was
+Historical release validation runs 2 and 3 at 56db691 measured open browse
+at about 1.95 ms p50 and 3.9 ms p95. The enforced-minus-open p95 delta was
 1.00–1.08 ms, on the old 1 ms allowance; before v0.3.0, the margin was
 only 0.10–0.38 ms. Browse p95 is the 11th-slowest of 200 identical calls
 (20 copies of one default page × 10 rounds), so it measures tail noise
 rather than query variety. The 1.5 ms allowance leaves room above those
 observed deltas; the 1.2× term is unchanged.
+
+Those browse timings include a page-fitting regression: rendering every
+candidate prefix repeatedly encoded earlier results. Prefix checks now
+count the same rendered size incrementally, reusing earlier contributions.
+Post-fix evidence is limited to a 2,000-message in-process benchmark; no new
+50,000-message measurement is available. These historical figures do not
+describe current expected latency.
 
 The bound's one home is `testkit/visibility_perf_bound.go`, with deterministic
 coverage in the untagged `TestVisibilityOverheadBound`. The release-tagged

@@ -490,16 +490,23 @@ func QueryPage(ctx context.Context, s *store.Store, req PageRequest, vis Visibil
 	if err != nil {
 		return nil, err
 	}
+	sizer, err := newQueryPageSizer(base)
+	if err != nil {
+		return nil, err
+	}
 	for n := 1; n <= len(candidates); n++ {
 		tentative, err := assemble(candidates[:n])
 		if err != nil {
 			return nil, err
 		}
-		fits, err := queryPageFits(tentative)
+		if err := sizer.add(&candidates[n-1]); err != nil {
+			return nil, err
+		}
+		characters, err := sizer.size(tentative)
 		if err != nil {
 			return nil, err
 		}
-		if fits {
+		if characters <= queryPageLimit {
 			page = tentative
 			continue
 		}
