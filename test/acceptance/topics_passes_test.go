@@ -104,7 +104,7 @@ func TestTopicsPasses_UpgradeKillAndNormalRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// explicitly enforces for this served worker workload.
+	// Check recorded worker work and a gross hold backstop across both launches.
 	// Other transaction kinds retain the ordinary hold reporting.
 	defer func() {
 		all, err := testkit.ReadTopicTxLog(path)
@@ -133,7 +133,7 @@ func TestTopicsPasses_UpgradeKillAndNormalRestart(t *testing.T) {
 		if worker < 0 {
 			t.Error("served upgrade recorded no worker_write transactions")
 		}
-		if err := testkit.CheckTopicTxHolds(workerRecords); err != nil {
+		if err := testkit.CheckTopicWorkerTxBounds(workerRecords); err != nil {
 			t.Error(err)
 		}
 	}()

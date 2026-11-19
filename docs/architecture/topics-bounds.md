@@ -127,10 +127,11 @@ end it wrote into the batch-spacing record. Every field is a number, a time, a
 boolean or a member of a closed enumeration, so no key, value, owner or cursor text can leak
 through it. Tests prove the row budget, the vector cap and the spacing from
 the record, never from counts they compute themselves. Untagged tests record
-the hold, with the narrow 250 ms assertion for served pass restart
-`worker_write` records defined in the
+holds. The served pass restart checks bounded `worker_write` row work and
+a loose 5-second gross-regression backstop, defined in
 [test-writing-topics.md, Store tests and transaction records](../guides/test-writing-topics.md#store-tests-and-transaction-records).
-The release check (§26) asserts the absolute hold ceiling under the full
+That backstop is no performance target. The release check (§26) retains the
+absolute 250 ms hold ceiling under the full
 real-model workload.
 
 `LockHold` uses elapsed wall time from a successful transaction begin through

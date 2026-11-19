@@ -199,12 +199,16 @@ using them.
 - **Every launched Topic process records `RECALL_TOPIC_TX_LOG`.**
   `testkit/topic_launch.go` gives each serve and CLI child one test-owned
   record file and fails the test on any limit or batch-spacing violation
-  at cleanup. Lock
-  holds are recorded, not asserted, except the served pass restart
-  regression (`TestTopicsPasses_UpgradeKillAndNormalRestart`), which applies
-  `CheckTopicTxHolds` with the 250 ms `TopicHoldLimit` to its `worker_write`
-  records alone. The record's contents are in
-  `internal/store/topic_txrecord.go`.
+  at cleanup. Holds remain recorded. The served pass restart regression
+  (`TestTopicsPasses_UpgradeKillAndNormalRestart`) also applies
+  `CheckTopicWorkerTxBounds` to its `worker_write` records: at most
+  `worker.TopicEmbedMaxInputs` (32) value reads, three times that many
+  budgeted changed rows (96), and 32 vector delete and insert statements
+  each, including zero-row deletes. These work bounds include rolled-back
+  attempts. Its `TopicWorkerTxGrossHoldLimit` (5 seconds) catches gross
+  regressions under shared-host scheduling; it is no performance target.
+  Release hold checks retain the strict 250 ms `TopicHoldLimit`. The record's
+  contents are in `internal/store/topic_txrecord.go`.
 - **A new Topic statement gets a plan case** in
   `internal/store/schema_plan_test.go` that references the production SQL
   constant, never a copy. Bounded streams (purge's candidate stream, mark
@@ -366,9 +370,9 @@ using them.
 ## Timing exceptions and measurements
 
 Untagged tests make no latency assertion except these explicit,
-user-requested regressions. Each times only the production call, with a
-generous backstop that is no performance target, and reports measured times
-on the ticket, never as a tracked claim:
+user-requested regressions. Each times only the production call or recorded
+transaction, with a generous backstop that is no performance target, and
+reports measured times on the ticket, never as a tracked claim:
 
 - `TestTopicEmbedWork_RemovedCapProgressAndReadFacts` and
   `TestTopicReembedCheck_RemovedPrefixFindsBothBlockersAndNoBlocker`
@@ -376,8 +380,8 @@ on the ticket, never as a tracked claim:
 - `TestTopicsEmbedding_CLIReadsDuringVectorReclaim`
   (`TopicVectorSpaceCLIReadBound`, 10 seconds per concurrent CLI read
   overlapping a committed compaction);
-- the served pass restart hold assertion above, and the startup schema
-  scaling regression
+- the served pass restart's gross hold backstop above;
+- the startup schema scaling regression
   ([test-writing-guide.md, Startup schema scaling](test-writing-guide.md#startup-schema-scaling)).
 
 Opt-in measurements are skipped unless their variable is set and need no
