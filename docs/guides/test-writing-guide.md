@@ -358,9 +358,34 @@ docker build -t recall-untagged -f deploy/jobsched/untagged/Dockerfile .
 docker run --rm --network none recall-untagged
 ```
 
-The image uses Go 1.26 and a non-root user. Building downloads dependencies;
-running needs no network. It executes `go test -count=1 -timeout 45m ./...`
+Both job images use Go 1.26 and a non-root user. Building downloads
+dependencies; running needs no network. The shared
+`deploy/jobsched/go-mod-download.sh` retries `go mod download` up to five
+times, waiting 2, 4, 8 and 16 seconds after failures. It logs each failure
+and preserves the final download's exit status if retries run out.
+`GO_MOD_DOWNLOAD_ATTEMPTS` and `GO_MOD_DOWNLOAD_BACKOFF_SECONDS` override
+the attempt cap and initial delay when running the script directly (tests
+use stand-in commands to avoid network access and real waits).
+
+The untagged runner executes `go test -count=1 -timeout 45m ./...`
 and `make fmt-check`. The last line reports `RECALL-SUITE: PASS` or
 `RECALL-SUITE: FAIL` with package counts and failure details; exit status is
-0 for a pass and 1 for a failure. Live integration and release validation
-remain separate required checks in their applicable gates.
+0 for a pass and 1 for a failure.
+
+`deploy/jobsched/integration/Dockerfile` runs the tagged suite against a
+scratch llama-server on container loopback. It pins llama.cpp's CPU build
+to `b11026` and Qwen2.5-0.5B-Instruct Q4_K_M to Hugging Face revision
+`9217f5db79a29953eb74d5343926648285ec7e67`, verifying both downloads with
+SHA-256. Build it from the same clone-root context, with
+`-f deploy/jobsched/integration/Dockerfile`. The runner starts the server,
+waits for health, sets `RECALL_LLM_INTEGRATION_URL`, runs both live probes
+verbosely, then runs `go test -count=1 -timeout 60m -tags integration ./...`.
+`RECALL_SUITE_TIMEOUT` overrides that timeout. Its last line is
+`RECALL-INTEGRATION: PASS` or `RECALL-INTEGRATION: FAIL` with package counts
+and failure details; exit status is 0 or 1 respectively. Setting
+`RECALL_GATE_PROBES_ONLY=1` checks only the probes and emits no gate verdict.
+The [integration runner recipe](../../deploy/jobsched/integration/README.md)
+creates a clone and prints a scheduler submission command.
+
+Live integration and release validation remain separate required checks
+in their applicable gates; an untagged pass proves neither.

@@ -26,7 +26,8 @@ ENV HOME=/home/tester \
 
 WORKDIR /src
 COPY --chown=tester:tester go.mod go.sum /src/
-RUN go mod download
+COPY deploy/jobsched/go-mod-download.sh /usr/local/bin/go-mod-download.sh
+RUN sh /usr/local/bin/go-mod-download.sh
 
 COPY --chown=tester:tester . /src
 # Warm the build cache so the run spends its time on tests.
