@@ -133,6 +133,11 @@ func WriteRepeatedReport(rep *RepeatedReport, path string) error {
 // PrintRepeatedReport renders mean and spread of grade counts across runs.
 func PrintRepeatedReport(w io.Writer, rep *RepeatedReport) {
 	fmt.Fprintf(w, "\n=== recall eval — %d repeats ===\n", rep.Repeats)
+	slips := make([]int, len(rep.Reports))
+	for i, run := range rep.Reports {
+		slips[i] = run.PlannerProtocolSlips
+	}
+	fmt.Fprintf(w, "planner protocol slips by run: %v\n", slips)
 	if rep.ForcedMaxTotal > 0 {
 		fmt.Fprintf(w, "forced_max_total=%d, graded_head=%d\n", rep.ForcedMaxTotal, rep.GradedHead)
 	}

@@ -92,8 +92,8 @@ RELEASE_TEST_PKG ?= ./test/acceptance/
 # caller's shell. The planner model is not left to the CLI default: the
 # invoker pins it with --model (PlannerModel in
 # test/eval/harness/invoker.go) and fails the run when the planner ran
-# on another model or an unrecognized one, ended in error, or had any
-# tool call denied.
+# on another model or an unrecognized one, ended in error, or had an
+# unrecovered violation (test/eval/README.md, Planner guard).
 # The live smoke contract still unsets all three: a set BASE_URL would
 # silently redirect the run off the sanctioned path just as a
 # re-injected key would. env -u tolerates any of them

@@ -96,8 +96,9 @@ or a regeneration shifts a labeled ts, printing the fix.
 5. Prints the per-category grade matrix, the all-queries `rollup:` line and
    one `rollup[<category>]:` line per category, and writes
    `results/last-run.json` (query, plan, argv, returned ids, grade,
-   reasoning, `category_rollup`, and for `current_decision` rows
-   `current_rank`, `stale_rank` and `full_constituents`).
+   reasoning, `category_rollup`, run-level [planner metadata](#planner-guard),
+   and for `current_decision` rows `current_rank`, `stale_rank` and
+   `full_constituents`).
 
 ### The `current_decision` kind (stale-answer penalty)
 
@@ -193,9 +194,10 @@ observed spread and calibrate the full-corpus budget to the corpus. For
 `N > 1`, the `-out` JSON keeps all `reports` in repeat order with `repeats`,
 `grade_counts` and `category_grade_counts`; compare their per-grade `mean`,
 `min`, `max` and `sample_stddev` (`N-1`; zero for one sample; absent grades
-count as zero) across budgets. The console prints the same summaries. `N = 1`
-keeps the single-run format. A whole-run failure in any repeat aborts without
-writing a partial aggregate; per-query failures keep their F grades.
+count as zero) across budgets. The console prints the same summaries, plus
+the per-run [planner metadata](#planner-guard) each nested report carries.
+`N = 1` keeps the single-run format. A whole-run failure in any repeat aborts
+without writing a partial aggregate; per-query failures keep their F grades.
 
 ## The batch planner
 
@@ -269,7 +271,7 @@ The skill runs headlessly as:
   `recall --help | head -c 100`; `--disallowedTools "Bash(head:*)"` blocks
   that one (verified on CLI 2.1.309) but not arbitrary compound commands.
   `--append-system-prompt` steers toward bare commands; the
-  [planner guard](#planner-guard) enforces the command shape afterwards.
+  [planner guard](#planner-guard) checks command shape and recovery afterwards.
 - `--permission-mode acceptEdits` lets the skill read the input and write the
   output in cwd only; out-of-cwd Write stays denied. Bare `Read` / `Write`
   grants would allow arbitrary-path I/O, and path-scoped `Write(//abs)` is
@@ -302,23 +304,38 @@ stderr (still shown live) and, after a clean exit, fails the run when:
 - the stream has no result event, or the result is an error, reported as
   `the planner run ended in error (subtype …, errors […], result "…")` with
   whichever the event carries, or `(the result event gives no reason)`;
-- the permission model denied any tool call (a `permission_denied` event or
-  an entry in `permission_denials`): the skill only needs granted tools;
-- any Bash `tool_use` has malformed input or is not exactly one plain command
-  starting with the bare word `recall`: no pipes, redirections, chaining
+- a tool denial (`permission_denied` or an entry in `permission_denials`)
+  remains unrecovered under the rule below;
+- an unrecovered Bash `tool_use` has malformed input or is not one plain
+  command starting with the bare word `recall`: no pipes, redirections, chaining
   (unquoted newlines included), comments, substitutions, environment prefixes
   or executable paths, though quoted or escaped literal shell characters are
   valid arguments. This runs after execution: it stops grading a degraded
   batch, not the command.
 
-The failure wraps `ErrPlannerDegraded`, names every problem and denied call,
-and gives the CLI session ID under which the CLI keeps the transcript. The
+**Recovery:** a denied plain `recall query`, or one bare `recall query`
+followed by a single `| head -c N` (positive decimal `N`), is recovered when
+any later Bash call in the same session runs the same query plainly and its
+tool result succeeds before the closing result event. The retry must not be
+denied. Query parameters must match after `MapArgv` (`harness/capture.go`),
+ignoring only `--json` and `--k`; the retry need not be the next call.
+Each recovered original call counts as one protocol slip, even if both a
+denial and a Bash-shape violation recorded it. All other denials and Bash
+violations still abort, including eligible calls without a successful retry.
+
+The failure wraps `ErrPlannerDegraded`, names every unrecovered problem and
+denied call, and gives the CLI session ID for the transcript. The
 batch seam surfaces it as an `ErrBatchInvokerFailed` abort, formatting the
 invoker error into its message, so `errors.Is` matches
 `ErrBatchInvokerFailed` there, not `ErrPlannerDegraded`. A healthy run prints
 the planner's closing answer and then:
 
-    eval-planner: model <PlannerModel>, CLI session <id>, no tool calls denied
+    eval-planner: model <m>, CLI session <id>, protocol slips: <N> (recovered by successful plain queries)
+
+The JSON report always writes `planner_protocol_slips`, including zero.
+The printed report shows `planner protocol slips: <N>`; repeated output
+shows `planner protocol slips by run: [N ...]` in run order, with each count
+also stored in its nested JSON report. These counts do not affect grades.
 
 A nonzero CLI exit is a CLI failure, not a guard verdict: the invoker returns
 the exit error (an `*exec.ExitError`) annotated with whatever the run's
@@ -493,6 +510,7 @@ with the `ANTHROPIC_*` variables unset, under the default `go test -timeout
 30m` (override with `EVAL_LIVE_TEST_TIMEOUT`). It keeps its batch files and
 state dir for inspection and asserts every question is graded once and at
 least one grade is not F. A degraded planner fails it before grading, so a
-pass also means the planner ran on `PlannerModel` with no denied call. The
-`claude` CLI must be signed in interactively first; a login failure shows as
-the `batch: invoker failed` abort quoting the CLI's reason.
+pass also means the planner ran on `PlannerModel` with no unrecovered
+[guard violation](#planner-guard). Sign in to the `claude` CLI interactively
+first; a login failure shows as the `batch: invoker failed` abort quoting
+the CLI's reason.

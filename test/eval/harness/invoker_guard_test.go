@@ -74,6 +74,14 @@ func assistantEvent(text string, blocks ...any) map[string]any {
 		"message": map[string]any{"content": content}}
 }
 
+// toolResultEvent is a user-message tool response, not the closing result.
+func toolResultEvent(toolUseID string, isError bool) map[string]any {
+	return map[string]any{"type": "user", "session_id": guardSession,
+		"message": map[string]any{"content": []any{map[string]any{
+			"type": "tool_result", "tool_use_id": toolUseID, "is_error": isError, "content": "canned tool output",
+		}}}}
+}
+
 func deniedEvent(toolUseID, tool, reason string) map[string]any {
 	return map[string]any{"type": "system", "subtype": "permission_denied", "session_id": guardSession,
 		"tool_name": tool, "tool_use_id": toolUseID, "message": reason}
@@ -250,7 +258,7 @@ func TestCheckPlannerTranscript(t *testing.T) {
 			notWant: []string{"no result event"},
 		},
 		{
-			name: "any denial fails the run",
+			name: "unrecovered denial fails the run",
 			stdout: streamOf(t, initEvent(PlannerModel), deniedEvent("toolu_a", "Bash", guardDeniedReason),
 				resultEvent("success", false, "done")),
 			want: []string{"Bash", guardDeniedReason},
@@ -282,6 +290,177 @@ func TestCheckPlannerTranscript(t *testing.T) {
 			for _, sub := range tc.notWant {
 				if strings.Contains(err.Error(), sub) {
 					t.Errorf("error mentions %q, want it not to:\n%v", sub, err)
+				}
+			}
+		})
+	}
+}
+
+// Recovery needs a later successful plain query with the same mapped parameters,
+// ignoring JSON output and K. A successful closing result alone is insufficient.
+func TestCheckPlannerTranscript_QueryRecovery(t *testing.T) {
+	const plain = `recall query "lardo" --mode lexical --k 10`
+	const piped = plain + ` --json | head -c 3000`
+	const filtered = `recall query "movie recommendation" --author guard-author --mode hybrid --k 10 --json | head -c 3000`
+	const independent = `recall query "unretried-query" --mode lexical --k 10`
+	call := func(id, command string) any {
+		return assistantEvent("checking recall results", map[string]any{
+			"type": "tool_use", "id": id, "name": "Bash", "input": bashInput(command),
+		})
+	}
+	bad := call("toolu_bad", piped)
+	denial := deniedEvent("toolu_bad", "Bash", "Permission to use Bash with command head -c 3000 has been denied.")
+	closing := resultEvent("success", false, "wrote the output file",
+		resultDenial("toolu_bad", "Bash", bashInput(piped)))
+	retry := call("toolu_retry", plain)
+	success := toolResultEvent("toolu_retry", false)
+	cleanClosing := resultEvent("success", false, "wrote the output file")
+	cases := []struct {
+		name   string
+		events []any
+		// want is a stable diagnostic substring; empty means the run passes.
+		want      string
+		wantSlips int
+	}{
+		{
+			name:      "reproduced pipeline recovers after dropping JSON",
+			events:    []any{bad, denial, retry, success, closing},
+			wantSlips: 1,
+		},
+		{
+			name:      "reproduced filtered pipeline recovers with smaller K",
+			wantSlips: 1,
+			events: []any{call("toolu_bad", filtered), denial,
+				call("toolu_retry", `recall query "movie recommendation" --author guard-author --mode hybrid --k 5`), success,
+				resultEvent("success", false, "done", resultDenial("toolu_bad", "Bash", bashInput(filtered)))},
+		},
+		{
+			name:      "later retry recovers with intervening calls",
+			wantSlips: 1,
+			events: []any{bad, denial, call("toolu_other", `recall query unrelated --mode lexical`),
+				toolResultEvent("toolu_other", false), retry, success, closing},
+		},
+		{
+			name:      "denied plain query recovers with identical retry",
+			wantSlips: 1,
+			events: []any{call("toolu_bad", plain), deniedEvent("toolu_bad", "Bash", "query denied"), retry, success,
+				resultEvent("success", false, "done", resultDenial("toolu_bad", "Bash", bashInput(plain)))},
+		},
+		{
+			name:      "shape violation without permission denial recovers",
+			events:    []any{bad, retry, success, cleanClosing},
+			wantSlips: 1,
+		},
+		{
+			name:      "closing result only denial recovers",
+			events:    []any{bad, retry, success, closing},
+			wantSlips: 1,
+		},
+		{
+			name: "two distinct bad calls each count once",
+			events: []any{bad, denial, retry, success,
+				call("toolu_bad2", filtered), deniedEvent("toolu_bad2", "Bash", "head denied"),
+				call("toolu_retry2", `recall query "movie recommendation" --author guard-author --mode hybrid --k 5`),
+				toolResultEvent("toolu_retry2", false),
+				resultEvent("success", false, "done",
+					resultDenial("toolu_bad", "Bash", bashInput(piped)),
+					resultDenial("toolu_bad2", "Bash", bashInput(filtered)))},
+			wantSlips: 2,
+		},
+		{
+			name: "no retry stays fatal alongside recovered query",
+			events: []any{bad, denial, retry, success,
+				call("toolu_unretried", independent), deniedEvent("toolu_unretried", "Bash", "query denied"),
+				resultEvent("success", false, "done",
+					resultDenial("toolu_bad", "Bash", bashInput(piped)),
+					resultDenial("toolu_unretried", "Bash", bashInput(independent)))},
+			want: "unretried-query",
+		},
+		{
+			name:   "changed query text cannot recover",
+			events: []any{bad, denial, call("toolu_retry", `recall query "other food" --mode lexical --k 10`), success, closing},
+			want:   "Bash",
+		},
+		{
+			name:   "changed mode cannot recover",
+			events: []any{bad, denial, call("toolu_retry", `recall query "lardo" --mode hybrid --k 10`), success, closing},
+			want:   "Bash",
+		},
+		{
+			name: "changed author filter cannot recover",
+			events: []any{call("toolu_bad", filtered), denial,
+				call("toolu_retry", `recall query "movie recommendation" --author other-author --mode hybrid --k 5`), success,
+				resultEvent("success", false, "done", resultDenial("toolu_bad", "Bash", bashInput(filtered)))},
+			want: "Bash",
+		},
+		{
+			name:   "retry tool error cannot recover",
+			events: []any{bad, denial, retry, toolResultEvent("toolu_retry", true), closing},
+			want:   "Bash",
+		},
+		{
+			name:   "retry with missing tool result cannot recover",
+			events: []any{bad, denial, retry, closing},
+			want:   "Bash",
+		},
+		{
+			name:   "result for another call cannot recover",
+			events: []any{bad, denial, retry, toolResultEvent("toolu_other", false), closing},
+			want:   "Bash",
+		},
+		{
+			name:   "earlier successful query cannot recover later slip",
+			events: []any{retry, success, bad, denial, closing},
+			want:   "Bash",
+		},
+		{
+			name: "file denial stays fatal alongside recovered query",
+			events: []any{bad, denial, retry, success,
+				assistantEvent("reading", map[string]any{"type": "tool_use", "id": "toolu_read", "name": "Read",
+					"input": map[string]any{"file_path": "/outside/notes.txt"}}),
+				deniedEvent("toolu_read", "Read", "outside the allowed directories"),
+				resultEvent("success", false, "done",
+					resultDenial("toolu_bad", "Bash", bashInput(piped)),
+					resultDenial("toolu_read", "Read", map[string]any{"file_path": "/outside/notes.txt"}))},
+			want: "Read",
+		},
+	}
+	for _, suffix := range []string{" | head -n 5", " | grep lardo", " | head -c 3000 | head -c 100", " > results.json", " && recall --help"} {
+		command := independent + " --json" + suffix
+		cases = append(cases, struct {
+			name      string
+			events    []any
+			want      string
+			wantSlips int
+		}{
+			name: "unsafe shape cannot recover:" + suffix,
+			// Only the independent call's shape can fail this run: the first
+			// query recovers, and the unsafe call has no permission denial.
+			events: []any{bad, denial, retry, success, call("toolu_unsafe", command),
+				call("toolu_unsafe_retry", independent), toolResultEvent("toolu_unsafe_retry", false), closing},
+			want: "unretried-query",
+		})
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			stdout := streamOf(t, append([]any{initEvent(PlannerModel)}, tc.events...)...)
+			tr := ParsePlannerTranscript([]byte(stdout), nil)
+			err := CheckPlannerTranscript(tr, PlannerModel)
+			if tc.want == "" {
+				if err != nil {
+					t.Fatalf("CheckPlannerTranscript = %v, want nil after successful plain retry", err)
+				}
+				if got := len(tr.ProtocolSlips); got != tc.wantSlips {
+					t.Errorf("protocol slips = %d, want %d (one per original bad call)", got, tc.wantSlips)
+				}
+				return
+			}
+			if !errors.Is(err, ErrPlannerDegraded) {
+				t.Fatalf("CheckPlannerTranscript = %v, want ErrPlannerDegraded", err)
+			}
+			for _, sub := range []string{tc.want, guardSession} {
+				if !strings.Contains(err.Error(), sub) {
+					t.Errorf("error does not mention %q:\n%v", sub, err)
 				}
 			}
 		})
@@ -707,9 +886,33 @@ func TestInvoke_PlannerGuard(t *testing.T) {
 		code   int
 		// leftover leaves a child holding the stand-in's pipes open after
 		// it exits (leftoverChild).
-		leftover bool
-		check    func(t *testing.T, err error)
+		leftover  bool
+		check     func(t *testing.T, err error)
+		wantSlips int
 	}{
+		{
+			name:      "denied pipeline with successful plain retry passes",
+			wantSlips: 1,
+			stdout: func(t *testing.T) string {
+				const command = `recall query "lardo" --mode lexical --k 10 --json | head -c 3000`
+				return streamOf(t, initEvent(PlannerModel),
+					assistantEvent("exploring", map[string]any{
+						"type": "tool_use", "id": "toolu_bad", "name": "Bash", "input": bashInput(command),
+					}),
+					deniedEvent("toolu_bad", "Bash", "head -c 3000 denied"),
+					assistantEvent("retrying plainly", map[string]any{
+						"type": "tool_use", "id": "toolu_retry", "name": "Bash",
+						"input": bashInput(`recall query "lardo" --mode lexical --k 10`),
+					}),
+					toolResultEvent("toolu_retry", false),
+					resultEvent("success", false, "wrote the output file", resultDenial("toolu_bad", "Bash", bashInput(command))))
+			},
+			check: func(t *testing.T, err error) {
+				if err != nil {
+					t.Fatalf("Invoke = %v, want nil after successful plain retry", err)
+				}
+			},
+		},
 		{
 			name: "piped recall fails despite success and no permission denial",
 			stdout: func(t *testing.T) string {
@@ -819,11 +1022,21 @@ func TestInvoke_PlannerGuard(t *testing.T) {
 
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			done := make(chan error, 1)
-			go func() { done <- inv.Invoke(ctx, in, out) }()
+			type invokeResult struct {
+				report PlannerRunReport
+				err    error
+			}
+			done := make(chan invokeResult, 1)
+			go func() {
+				report, err := inv.Invoke(ctx, in, out)
+				done <- invokeResult{report, err}
+			}()
 			select {
-			case err := <-done:
-				tc.check(t, err)
+			case result := <-done:
+				tc.check(t, result.err)
+				if result.report.ProtocolSlips != tc.wantSlips {
+					t.Errorf("Invoke protocol slips = %d, want %d", result.report.ProtocolSlips, tc.wantSlips)
+				}
 			case <-time.After(guardInvokeDeadline):
 				t.Fatalf("Invoke has not returned after %s; a child the CLI left behind must not hold it up past the %s pipe drain",
 					guardInvokeDeadline, guardPipeDrain)

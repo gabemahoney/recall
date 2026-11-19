@@ -76,13 +76,15 @@ type ConstituentGrade struct {
 
 // Report is the JSON written to results/last-run.json.
 type Report struct {
-	RanAt          time.Time     `json:"ran_at"`
-	PlannerBackend string        `json:"planner_backend"`
-	Transport      string        `json:"transport"`
-	StateDir       string        `json:"state_dir"`
-	CorpusMessages int           `json:"corpus_messages"`
-	SkippedDM      int           `json:"skipped_dm"`
-	Results        []QueryResult `json:"results"`
+	RanAt          time.Time `json:"ran_at"`
+	PlannerBackend string    `json:"planner_backend"`
+	// PlannerProtocolSlips counts recovered original calls, including zero.
+	PlannerProtocolSlips int           `json:"planner_protocol_slips"`
+	Transport            string        `json:"transport"`
+	StateDir             string        `json:"state_dir"`
+	CorpusMessages       int           `json:"corpus_messages"`
+	SkippedDM            int           `json:"skipped_dm"`
+	Results              []QueryResult `json:"results"`
 
 	// ForcedMaxTotal records the operator's -force-max-total override
 	// (Runner.ForceMaxTotal) when active, so a sweep artifact states its
@@ -185,7 +187,7 @@ const forcedGradeHead = core.DefaultMaxTotal
 // whole-batch aborts return an error and no report — the caller
 // surfaces the abort instead of producing a uniform-F report.
 func (r *Runner) RunAll(ctx context.Context, queries []Query, log io.Writer) (*Report, error) {
-	outcomes, err := r.Batch.Acquire(ctx, queries, r.Manifest, r.InputPath, r.OutputPath)
+	outcomes, planner, err := r.Batch.Acquire(ctx, queries, r.Manifest, r.InputPath, r.OutputPath)
 	if err != nil {
 		return nil, err
 	}
@@ -237,12 +239,13 @@ func (r *Runner) RunAll(ctx context.Context, queries []Query, log io.Writer) (*R
 	}
 
 	rep := &Report{
-		RanAt:          time.Now().UTC(),
-		PlannerBackend: r.Batch.PlannerName(),
-		Transport:      "cli",
-		StateDir:       r.State.StateDir,
-		CorpusMessages: r.State.Ingested,
-		SkippedDM:      r.State.SkippedDM,
+		RanAt:                time.Now().UTC(),
+		PlannerBackend:       r.Batch.PlannerName(),
+		PlannerProtocolSlips: planner.ProtocolSlips,
+		Transport:            "cli",
+		StateDir:             r.State.StateDir,
+		CorpusMessages:       r.State.Ingested,
+		SkippedDM:            r.State.SkippedDM,
 	}
 	// Record the run's own conditions so a sweep artifact is self-describing.
 	if r.ForceMaxTotal >= 1 {
@@ -502,6 +505,7 @@ func writeReport(rep any, path string) error {
 func PrintReport(w io.Writer, rep *Report) {
 	fmt.Fprintf(w, "\n=== recall eval — %d queries, planner=%s, transport=%s ===\n",
 		len(rep.Results), rep.PlannerBackend, rep.Transport)
+	fmt.Fprintf(w, "planner protocol slips: %d\n", rep.PlannerProtocolSlips)
 	fmt.Fprintf(w, "corpus: %d ingested messages (%d DM messages excluded by the slack mapper)\n\n",
 		rep.CorpusMessages, rep.SkippedDM)
 

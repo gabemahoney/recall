@@ -225,6 +225,17 @@ func tokenize(s string) ([]string, error) {
 	return tokenizeWords(s, false)
 }
 
+// shellMetacharacterError retains the lexer position so the planner guard
+// can recognize a truncation pipe without reimplementing shell quoting.
+type shellMetacharacterError struct {
+	character byte
+	offset    int
+}
+
+func (e *shellMetacharacterError) Error() string {
+	return fmt.Sprintf("unsupported shell metacharacter %q", e.character)
+}
+
 // tokenizeWords shares quoting rules between captured invocations and the
 // planner guard. A live Bash command must not treat an unquoted newline as
 // argument whitespace: Bash executes another command after it.
@@ -260,7 +271,7 @@ func tokenizeWords(s string, singleCommand bool) ([]string, error) {
 			flush()
 			continue
 		case '|', ';', '&', '<', '>', '`', '(', ')':
-			return nil, fmt.Errorf("unsupported shell metacharacter %q", c)
+			return nil, &shellMetacharacterError{character: c, offset: i}
 		case '$':
 			// Command/variable substitution: `$(...)`, `${...}`, `$VAR`.
 			return nil, fmt.Errorf("unsupported shell substitution")

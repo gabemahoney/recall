@@ -119,7 +119,7 @@ func TestBatchInputFileContent(t *testing.T) {
 	// assert on the input file here.
 	seam := batchSeam(stub, stateDir, conceptsPath, nil)
 
-	_, _ = seam.Acquire(context.Background(), queries, m, inputPath, outputPath)
+	_, _, _ = seam.Acquire(context.Background(), queries, m, inputPath, outputPath)
 
 	raw, err := os.ReadFile(inputPath)
 	if err != nil {
@@ -245,11 +245,15 @@ func TestBatchQueryFilterOneQuestion(t *testing.T) {
 	stub := newStubBatchInvoker()
 	stub.Entries = []BatchOutputEntry{designatedEntry("q-food-01",
 		wellFormedBrowseInvocation(t, m, stateDir, "pork", "food", ""))}
+	stub.RunReport = PlannerRunReport{ProtocolSlips: 1}
 	seam := batchSeam(stub, stateDir, conceptsPath, nil)
 
-	outcomes, err := seam.Acquire(context.Background(), queries, m, inputPath, outputPath)
+	outcomes, planner, err := seam.Acquire(context.Background(), queries, m, inputPath, outputPath)
 	if err != nil {
 		t.Fatalf("Acquire: %v", err)
+	}
+	if planner.ProtocolSlips != 1 {
+		t.Errorf("Acquire protocol slips = %d, want 1", planner.ProtocolSlips)
 	}
 	if len(outcomes) != 1 {
 		t.Fatalf("outcomes = %d, want 1", len(outcomes))
@@ -304,7 +308,7 @@ func TestBatchPerQuestionFailureClassesAllDistinguishable(t *testing.T) {
 	}
 	seam := batchSeam(stub, stateDir, conceptsPath, nil)
 
-	outcomes, err := seam.Acquire(context.Background(), queries, m, inputPath, outputPath)
+	outcomes, _, err := seam.Acquire(context.Background(), queries, m, inputPath, outputPath)
 	if err != nil {
 		t.Fatalf("Acquire: %v", err)
 	}
@@ -414,7 +418,7 @@ func TestBatchUnknownScopeAuthorAndBareBrowseSeamPassthrough(t *testing.T) {
 	}
 	seam := batchSeam(stub, stateDir, conceptsPath, nil)
 
-	outcomes, err := seam.Acquire(context.Background(), queries, m, inputPath, outputPath)
+	outcomes, _, err := seam.Acquire(context.Background(), queries, m, inputPath, outputPath)
 	if err != nil {
 		t.Fatalf("Acquire: %v", err)
 	}
@@ -472,7 +476,7 @@ func TestBatchByIDScopeAuthorAndJSONDesignations(t *testing.T) {
 	}
 	seam := batchSeam(stub, stateDir, conceptsPath, nil)
 
-	outcomes, err := seam.Acquire(context.Background(), queries, m, inputPath, outputPath)
+	outcomes, _, err := seam.Acquire(context.Background(), queries, m, inputPath, outputPath)
 	if err != nil {
 		t.Fatalf("Acquire: %v", err)
 	}
@@ -546,7 +550,7 @@ func TestBatchToleratesUnknownTopLevelOutputKey(t *testing.T) {
 	}
 	seam := batchSeam(stub, stateDir, conceptsPath, nil)
 
-	outcomes, err := seam.Acquire(context.Background(), queries, m, inputPath, outputPath)
+	outcomes, _, err := seam.Acquire(context.Background(), queries, m, inputPath, outputPath)
 	if err != nil {
 		t.Fatalf("Acquire aborted on unknown top-level key: %v", err)
 	}
@@ -652,6 +656,7 @@ func TestBatchAbortsAllDistinguishable(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			stateDir, inputPath, outputPath, conceptsPath := batchTempPaths(t)
 			stub := newStubBatchInvoker()
+			stub.RunReport = PlannerRunReport{ProtocolSlips: 2}
 			if tc.configure != nil {
 				tc.configure(stub)
 			}
@@ -661,7 +666,7 @@ func TestBatchAbortsAllDistinguishable(t *testing.T) {
 				seam.Timeout = 50 * time.Millisecond
 			}
 
-			outcomes, err := seam.Acquire(context.Background(), queries, m, inputPath, outputPath)
+			outcomes, planner, err := seam.Acquire(context.Background(), queries, m, inputPath, outputPath)
 			if err == nil {
 				t.Fatalf("Acquire returned nil error; want %v", tc.wantErr)
 			}
@@ -671,6 +676,9 @@ func TestBatchAbortsAllDistinguishable(t *testing.T) {
 			// Every abort MUST return nil outcomes (no fallback).
 			if outcomes != nil {
 				t.Errorf("outcomes = %v, want nil on abort", outcomes)
+			}
+			if planner != (PlannerRunReport{}) {
+				t.Errorf("planner = %+v, want zero metadata on abort", planner)
 			}
 
 			// Distinctness pin: err MUST NOT match any OTHER sentinel.
@@ -714,7 +722,7 @@ func TestBatchPartialDesignationDoesNotAbort(t *testing.T) {
 	}
 	seam := batchSeam(stub, stateDir, conceptsPath, nil)
 
-	outcomes, err := seam.Acquire(context.Background(), queries, m, inputPath, outputPath)
+	outcomes, _, err := seam.Acquire(context.Background(), queries, m, inputPath, outputPath)
 	if err != nil {
 		t.Fatalf("Acquire err = %v; partial designation must NOT abort", err)
 	}
@@ -757,7 +765,7 @@ func TestBatchUnmatchedOutputIDIgnoredAndNoted(t *testing.T) {
 	var log bytes.Buffer
 	seam := batchSeam(stub, stateDir, conceptsPath, &log)
 
-	outcomes, err := seam.Acquire(context.Background(), queries, m, inputPath, outputPath)
+	outcomes, _, err := seam.Acquire(context.Background(), queries, m, inputPath, outputPath)
 	if err != nil {
 		t.Fatalf("Acquire: %v", err)
 	}
@@ -811,7 +819,7 @@ func TestBatchOutputOrderIndependence(t *testing.T) {
 		stub := newStubBatchInvoker()
 		stub.Entries = shuffled
 		seam := batchSeam(stub, stateDir, conceptsPath, nil)
-		outcomes, err := seam.Acquire(context.Background(), q, m, inputPath, outputPath)
+		outcomes, _, err := seam.Acquire(context.Background(), q, m, inputPath, outputPath)
 		if err != nil {
 			t.Fatalf("Acquire (order %v): %v", order, err)
 		}
@@ -863,6 +871,7 @@ func TestBatchReportPlannerBackendFromSeam(t *testing.T) {
 	}}
 	stub := newStubBatchInvoker()
 	stub.name = "my-custom-skill"
+	stub.RunReport = PlannerRunReport{ProtocolSlips: 2}
 	// One designated (but F-graded via parse-error) row so acquisition
 	// doesn't abort on zero-designations. runOne grades it F without
 	// executing (outcome.OK is false), so we don't need Exec.
@@ -891,6 +900,9 @@ func TestBatchReportPlannerBackendFromSeam(t *testing.T) {
 	if rep.Transport != "cli" {
 		t.Errorf("Transport = %q, want \"cli\"", rep.Transport)
 	}
+	if rep.PlannerProtocolSlips != 2 {
+		t.Errorf("PlannerProtocolSlips = %d, want 2 from acquisition", rep.PlannerProtocolSlips)
+	}
 	if len(rep.Results) != 1 || rep.Results[0].Grade != "F" {
 		t.Fatalf("Results = %+v, want single F row", rep.Results)
 	}
@@ -914,6 +926,7 @@ func TestBatchAbortReturnsErrorNotUniformFReport(t *testing.T) {
 	}}
 	stub := newStubBatchInvoker()
 	stub.InvokeErr = fmt.Errorf("skill invoker not available")
+	stub.RunReport = PlannerRunReport{ProtocolSlips: 2}
 	seam := batchSeam(stub, stateDir, conceptsPath, nil)
 	runner := &Runner{
 		Manifest:   m,
