@@ -177,11 +177,12 @@ func (g *LLMSummaryGenerator) Generate(ctx context.Context, chunkID int64) (stri
 	var resp struct {
 		Summary string `json:"summary"`
 	}
+	temperature := summaryTemperature
 	if err := g.client.Complete(ctx, llm.CompletionRequest{
 		Prompt:      prompt,
 		Schema:      schema,
 		MaxTokens:   summaryMaxTokens,
-		Temperature: summaryTemperature,
+		Temperature: &temperature,
 	}, &resp); err != nil {
 		// Propagate untouched: typed llm errors reach the worker, which
 		// retries the row, or fails it after repeated rejections.

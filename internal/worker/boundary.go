@@ -285,11 +285,12 @@ func (r *LLMBoundaryResolver) Resolve(ctx context.Context, boundaries []Unresolv
 		} `json:"decisions"`
 	}
 
+	temperature := boundaryTemperature
 	if err := r.client.Complete(ctx, llm.CompletionRequest{
 		Prompt:      prompt,
 		Schema:      schema,
 		MaxTokens:   boundaryMaxTokens(len(boundaries)),
-		Temperature: boundaryTemperature,
+		Temperature: &temperature,
 	}, &resp); err != nil {
 		// Errors propagate untouched: llm typed errors (Unreachable /
 		// BackendRejectedRequest / MalformedResponse) reach the
