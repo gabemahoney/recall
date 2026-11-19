@@ -1,4 +1,4 @@
-# recall — semantic search service
+# recall — local search service
 
 ## Key rule
 
