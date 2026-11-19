@@ -18,13 +18,16 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"reflect"
+	"strconv"
 	"strings"
 )
 
 // ErrPlannerDegraded marks a planner run that exited 0 but must not be
 // graded: wrong or unrecognized model, a run that ended in error or
-// was cut short, tool calls the permission model denied, or non-bare
-// recall Bash commands (even when the CLI permits them).
+// was cut short, or unrecovered permission denials or Bash violations.
+// A denied plain query or a query piped only to head -c N is recoverable
+// by a later successful plain query with the same parameters except K/JSON.
 var ErrPlannerDegraded = errors.New("eval-planner run degraded")
 
 // UnrecognizedModelMarker is the prefix the Claude CLI writes to stderr
@@ -66,10 +69,35 @@ type PlannerTranscript struct {
 	Denials []PlannerDenial
 	// BashProblems lists malformed or non-bare recall Bash tool-use inputs
 	// from assistant messages, independently of permission denials.
-	BashProblems []string
+	BashProblems []PlannerBashProblem
+	// ProtocolSlips records recovered original calls once each, even when
+	// both the permission model and the Bash shape guard flagged the call.
+	ProtocolSlips []PlannerProtocolSlip
 	// UnrecognizedModel holds each UnrecognizedModelMarker line seen on
 	// stderr or on a non-JSON stdout line.
 	UnrecognizedModel []string
+}
+
+// PlannerBashProblem keeps the call identity alongside its diagnostic.
+type PlannerBashProblem struct {
+	ToolUseID string
+	Detail    string
+}
+
+// PlannerProtocolSlip links a bad call to its successful plain retry.
+type PlannerProtocolSlip struct {
+	ToolUseID      string
+	RetryToolUseID string
+}
+
+// plannerBashCall holds only the facts needed to prove recovery. Calls
+// without reliable IDs or with conflicting records cannot recover.
+type plannerBashCall struct {
+	id, sessionID, command string
+	order                  int
+	query                  Plan
+	queryOK, plain         bool
+	resultSeen, failed     bool
 }
 
 // PlannerDenial is one denied planner tool call.
@@ -120,7 +148,7 @@ type streamPermissionDenied struct {
 
 // Decode content blocks independently so an unrelated block cannot hide a
 // Bash call. Keep input raw: malformed Bash inputs must fail the guard.
-type streamAssistant struct {
+type streamMessage struct {
 	Message struct {
 		Content []json.RawMessage `json:"content"`
 	} `json:"message"`
@@ -148,13 +176,22 @@ type streamResult struct {
 // missing init or result event. Recognized Bash tool calls with malformed
 // inputs are recorded as problems, never skipped. A denied call reported both by a
 // permission_denied event and by the result event is merged into one
-// PlannerDenial by tool_use_id.
+// PlannerDenial by tool_use_id. User tool results establish successful
+// retries before the closing result; classification waits until all
+// denials have been collected so result-only denials also recover.
 func ParsePlannerTranscript(stdout, stderr []byte) PlannerTranscript {
 	var tr PlannerTranscript
+	var calls []plannerBashCall
+	callByID := map[string]int{}
+	invalidIDs := map[string]bool{}
 	byID := map[string]int{} // tool_use_id -> index in tr.Denials
 	addDenial := func(d PlannerDenial) {
 		if d.ToolUseID != "" {
 			if i, ok := byID[d.ToolUseID]; ok {
+				old := tr.Denials[i]
+				if old.ToolName != d.ToolName || (old.Input != "" && d.Input != "" && old.Input != d.Input) {
+					invalidIDs[d.ToolUseID] = true
+				}
 				if tr.Denials[i].Input == "" {
 					tr.Denials[i].Input = d.Input
 				}
@@ -168,7 +205,7 @@ func ParsePlannerTranscript(stdout, stderr []byte) PlannerTranscript {
 		tr.Denials = append(tr.Denials, d)
 	}
 
-	for _, line := range bytes.Split(stdout, []byte("\n")) {
+	for order, line := range bytes.Split(stdout, []byte("\n")) {
 		line = bytes.TrimSpace(line)
 		if len(line) == 0 {
 			continue
@@ -183,23 +220,85 @@ func ParsePlannerTranscript(stdout, stderr []byte) PlannerTranscript {
 		}
 		switch {
 		case env.Type == "assistant":
-			var ev streamAssistant
+			var ev streamMessage
 			if json.Unmarshal(line, &ev) != nil {
 				continue
 			}
 			for _, raw := range ev.Message.Content {
 				var block struct {
 					Type  string          `json:"type"`
+					ID    json.RawMessage `json:"id"`
 					Name  string          `json:"name"`
 					Input json.RawMessage `json:"input"`
 				}
-				if json.Unmarshal(raw, &block) != nil || block.Type != "tool_use" || block.Name != "Bash" {
+				if json.Unmarshal(raw, &block) != nil || block.Type != "tool_use" {
+					continue
+				}
+				var toolUseID string
+				if json.Unmarshal(block.ID, &toolUseID) != nil {
+					toolUseID = ""
+				}
+				if block.Name != "Bash" {
+					invalidIDs[toolUseID] = true
 					continue
 				}
 				if err := checkPlannerBash(block.Input); err != nil {
-					tr.BashProblems = append(tr.BashProblems, fmt.Sprintf("Bash %q: %s",
-						truncateRunes(denialInput(block.Input), plannerDenialInputMax), err))
+					tr.BashProblems = append(tr.BashProblems, PlannerBashProblem{
+						ToolUseID: toolUseID,
+						Detail: fmt.Sprintf("Bash %q: %s",
+							truncateRunes(denialInput(block.Input), plannerDenialInputMax), err),
+					})
 				}
+				if tr.ResultSeen {
+					invalidIDs[toolUseID] = true
+					continue
+				}
+				if toolUseID == "" {
+					continue
+				}
+				command := denialInput(block.Input)
+				if i, ok := callByID[toolUseID]; ok {
+					if calls[i].command != command || calls[i].sessionID != env.SessionID {
+						invalidIDs[toolUseID] = true
+					}
+					continue
+				}
+				query, plain, ok := plannerRecoveryQuery(command)
+				callByID[toolUseID] = len(calls)
+				calls = append(calls, plannerBashCall{
+					id: toolUseID, sessionID: env.SessionID, command: command, order: order,
+					query: query, plain: plain, queryOK: ok,
+				})
+			}
+		case env.Type == "user" && !tr.ResultSeen:
+			var ev streamMessage
+			if json.Unmarshal(line, &ev) != nil {
+				continue
+			}
+			for _, raw := range ev.Message.Content {
+				var block struct {
+					Type      string          `json:"type"`
+					ToolUseID string          `json:"tool_use_id"`
+					IsError   json.RawMessage `json:"is_error"`
+				}
+				if json.Unmarshal(raw, &block) != nil || block.Type != "tool_result" {
+					continue
+				}
+				i, ok := callByID[block.ToolUseID]
+				if !ok {
+					continue
+				}
+				call := &calls[i]
+				// Absent is_error means success in the tool-result schema;
+				// null or a non-boolean cannot prove a successful retry.
+				failed := false
+				if len(block.IsError) > 0 {
+					if bytes.Equal(block.IsError, []byte("null")) || json.Unmarshal(block.IsError, &failed) != nil {
+						failed = true
+					}
+				}
+				call.resultSeen = true
+				call.failed = call.failed || failed || call.sessionID != env.SessionID || order <= call.order
 			}
 		case env.Type == "system" && env.Subtype == "init":
 			var ev streamInit
@@ -229,7 +328,89 @@ func ParsePlannerTranscript(stdout, stderr []byte) PlannerTranscript {
 	for _, line := range bytes.Split(stderr, []byte("\n")) {
 		tr.UnrecognizedModel = appendMarkerLine(tr.UnrecognizedModel, line)
 	}
+	tr.ProtocolSlips = recoveredPlannerQueries(calls, tr.Denials, invalidIDs)
 	return tr
+}
+
+// plannerRecoveryQuery recognizes only the two approved recovery shapes.
+// It never executes shell text or broadens checkPlannerBash's acceptance.
+func plannerRecoveryQuery(command string) (query Plan, plain, ok bool) {
+	command = strings.TrimLeft(command, " \t")
+	if !strings.HasPrefix(command, "recall ") && !strings.HasPrefix(command, "recall\t") {
+		return Plan{}, false, false
+	}
+	argv, err := tokenizeWords(command, true)
+	plain = err == nil
+	if err != nil {
+		var meta *shellMetacharacterError
+		if !errors.As(err, &meta) || meta.character != '|' {
+			return Plan{}, false, false
+		}
+		suffix := strings.TrimLeft(command[meta.offset+1:], " \t")
+		if !strings.HasPrefix(suffix, "head ") && !strings.HasPrefix(suffix, "head\t") {
+			return Plan{}, false, false
+		}
+		head, err := tokenizeWords(suffix, true)
+		if err != nil || len(head) != 3 || head[0] != "head" || head[1] != "-c" || !positiveDecimal(head[2]) {
+			return Plan{}, false, false
+		}
+		argv, err = tokenizeWords(command[:meta.offset], true)
+		if err != nil {
+			return Plan{}, false, false
+		}
+	}
+	if len(argv) < 2 || argv[0] != "recall" || argv[1] != "query" {
+		return Plan{}, false, false
+	}
+	parsed := MapArgv(argv[2:])
+	if parsed.Class != CaptureOK {
+		return Plan{}, false, false
+	}
+	query = parsed.Plan
+	query.K = 0 // JSON is already stripped by MapArgv; all other parameters match.
+	return query, plain, true
+}
+
+func positiveDecimal(s string) bool {
+	for _, c := range s {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	n, err := strconv.Atoi(s)
+	return err == nil && n > 0
+}
+
+func recoveredPlannerQueries(calls []plannerBashCall, denials []PlannerDenial, invalidIDs map[string]bool) []PlannerProtocolSlip {
+	denied := map[string]bool{}
+	for _, d := range denials {
+		denied[d.ToolUseID] = true
+		if d.ToolName != "Bash" {
+			invalidIDs[d.ToolUseID] = true
+		}
+		for _, call := range calls {
+			if call.id == d.ToolUseID && d.Input != "" && d.Input != call.command {
+				invalidIDs[d.ToolUseID] = true
+			}
+		}
+	}
+	var slips []PlannerProtocolSlip
+	for _, call := range calls {
+		if !call.queryOK || invalidIDs[call.id] || (call.plain && !denied[call.id]) {
+			continue
+		}
+		for _, retry := range calls {
+			if retry.order <= call.order || retry.sessionID != call.sessionID || !retry.queryOK || !retry.plain ||
+				!retry.resultSeen || retry.failed || denied[retry.id] || invalidIDs[retry.id] {
+				continue
+			}
+			if reflect.DeepEqual(call.query, retry.query) {
+				slips = append(slips, PlannerProtocolSlip{ToolUseID: call.id, RetryToolUseID: retry.id})
+				break
+			}
+		}
+	}
+	return slips
 }
 
 // checkPlannerBash accepts one plain recall command using the same quoting
@@ -255,11 +436,9 @@ func checkPlannerBash(raw json.RawMessage) error {
 // no init event, an init model other than wantModel, an
 // unrecognized-model marker, no result event, a result that is an
 // error (quoting the event's subtype, errors and result text; see
-// resultDetail), any denied tool call, or any non-bare recall Bash input.
-// The eval-planner skill only
-// runs tools the permission model grants, so any denial means the
-// planner strayed or could not explore, and its designations are
-// unreliable.
+// resultDetail), or any unrecovered denial or Bash problem. Only denied
+// plain queries and single head -c pipelines can recover, with a later
+// successful plain query matching all MapArgv parameters except K/JSON.
 func CheckPlannerTranscript(tr PlannerTranscript, wantModel string) error {
 	var problems []string
 	if len(tr.InitModels) == 0 {
@@ -284,17 +463,29 @@ func CheckPlannerTranscript(tr PlannerTranscript, wantModel string) error {
 		}
 		problems = append(problems, "the planner run ended in error ("+detail+")")
 	}
-	if n := len(tr.Denials); n > 0 {
-		parts := make([]string, 0, n)
-		for _, d := range tr.Denials {
+	recovered := map[string]bool{}
+	for _, slip := range tr.ProtocolSlips {
+		recovered[slip.ToolUseID] = true
+	}
+	var parts []string
+	for _, d := range tr.Denials {
+		if d.ToolName != "Bash" || !recovered[d.ToolUseID] {
 			parts = append(parts, d.String())
 		}
+	}
+	if n := len(parts); n > 0 {
 		problems = append(problems, fmt.Sprintf(
 			"the permission model denied %d planner tool call(s); the eval-planner skill must run only plain `recall` commands and touch only its input and output files: %s",
 			n, strings.Join(parts, "; ")))
 	}
-	if len(tr.BashProblems) > 0 {
-		problems = append(problems, "the eval-planner must run exactly one plain recall command per Bash call: "+strings.Join(tr.BashProblems, "; "))
+	parts = nil
+	for _, problem := range tr.BashProblems {
+		if !recovered[problem.ToolUseID] {
+			parts = append(parts, problem.Detail)
+		}
+	}
+	if len(parts) > 0 {
+		problems = append(problems, "the eval-planner must run exactly one plain recall command per Bash call: "+strings.Join(parts, "; "))
 	}
 	if len(problems) == 0 {
 		return nil

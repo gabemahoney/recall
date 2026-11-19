@@ -208,6 +208,12 @@ type BatchOutputEntry struct {
 // Invoker seam
 // -----------------------------------------------------------------------------
 
+// PlannerRunReport is metadata from one successful planner invocation.
+// It travels with the batch outcomes so repeated runs cannot reuse a count.
+type PlannerRunReport struct {
+	ProtocolSlips int
+}
+
 // BatchInvoker is the injected seam. Implementations write the
 // output file at outputPath given the input at inputPath. Both the real
 // claude-CLI invoker and test stub implement it.
@@ -217,8 +223,9 @@ type BatchOutputEntry struct {
 type BatchInvoker interface {
 	// Invoke runs the skill once. On success the output file at
 	// outputPath is present and readable; on error the returned error
-	// is surfaced verbatim as the invoker-error abort.
-	Invoke(ctx context.Context, inputPath, outputPath string) error
+	// is surfaced verbatim as the invoker-error abort. Metadata describes
+	// only this invocation and is discarded on any whole-batch abort.
+	Invoke(ctx context.Context, inputPath, outputPath string) (PlannerRunReport, error)
 	// Name identifies the backend for Report.PlannerBackend, replacing
 	// the per-question Planner.Name() call.
 	Name() string
@@ -350,16 +357,17 @@ func (s *BatchSeam) PlannerName() string {
 // Returns:
 //   - outcomes: one BatchOutcome per input query, in queries order,
 //     covering every ID exactly once. Empty on whole-batch abort.
+//   - planner: metadata for this invocation, zero on whole-batch abort.
 //   - err: nil on successful acquisition (including per-question
 //     failures — those live INSIDE outcomes); non-nil only for
 //     whole-batch aborts, always one of the Err* sentinels
 //     (wrapped with fmt.Errorf %w). Never a partial outcome set.
 //
 // The caller (Task B) still owns writing/cleaning the temp paths.
-func (s *BatchSeam) Acquire(ctx context.Context, queries []Query, m *corpusfmt.Manifest, inputPath, outputPath string) ([]BatchOutcome, error) {
+func (s *BatchSeam) Acquire(ctx context.Context, queries []Query, m *corpusfmt.Manifest, inputPath, outputPath string) ([]BatchOutcome, PlannerRunReport, error) {
 	in := BuildBatchInput(queries, m, s.StateDir, s.ConceptsPath, outputPath)
 	if err := WriteBatchInput(in, inputPath); err != nil {
-		return nil, err
+		return nil, PlannerRunReport{}, err
 	}
 
 	timeout := s.Timeout
@@ -369,7 +377,7 @@ func (s *BatchSeam) Acquire(ctx context.Context, queries []Query, m *corpusfmt.M
 	invokeCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	invokeErr := s.Invoker.Invoke(invokeCtx, inputPath, outputPath)
+	planner, invokeErr := s.Invoker.Invoke(invokeCtx, inputPath, outputPath)
 
 	// Classify whole-batch aborts in priority order. Deadline check
 	// FIRST (an invoker that returned ctx.Err() should surface as a
@@ -378,22 +386,22 @@ func (s *BatchSeam) Acquire(ctx context.Context, queries []Query, m *corpusfmt.M
 	// error path — callers cancel the parent when they want to stop.
 	if invokeErr != nil {
 		if deadlineFired(invokeCtx) {
-			return nil, fmt.Errorf("%w: after %s: %v", ErrBatchTimeout, timeout, invokeErr)
+			return nil, PlannerRunReport{}, fmt.Errorf("%w: after %s: %v", ErrBatchTimeout, timeout, invokeErr)
 		}
-		return nil, fmt.Errorf("%w: %v", ErrBatchInvokerFailed, invokeErr)
+		return nil, PlannerRunReport{}, fmt.Errorf("%w: %v", ErrBatchInvokerFailed, invokeErr)
 	}
 	// Invoker reported success but the deadline still could have
 	// fired — treat that as a timeout abort regardless.
 	if deadlineFired(invokeCtx) {
-		return nil, fmt.Errorf("%w: after %s", ErrBatchTimeout, timeout)
+		return nil, PlannerRunReport{}, fmt.Errorf("%w: after %s", ErrBatchTimeout, timeout)
 	}
 
 	raw, err := os.ReadFile(outputPath)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil, fmt.Errorf("%w: %s", ErrBatchOutputMissing, outputPath)
+			return nil, PlannerRunReport{}, fmt.Errorf("%w: %s", ErrBatchOutputMissing, outputPath)
 		}
-		return nil, fmt.Errorf("%w: read %s: %v", ErrBatchOutputUnparseable, outputPath, err)
+		return nil, PlannerRunReport{}, fmt.Errorf("%w: read %s: %v", ErrBatchOutputUnparseable, outputPath, err)
 	}
 
 	// Tolerate unknown top-level fields — the pinned schema is two
@@ -401,10 +409,10 @@ func (s *BatchSeam) Acquire(ctx context.Context, queries []Query, m *corpusfmt.M
 	// without breaking the seam.
 	var out BatchOutput
 	if err := json.Unmarshal(raw, &out); err != nil {
-		return nil, fmt.Errorf("%w: decode %s: %v", ErrBatchOutputUnparseable, outputPath, err)
+		return nil, PlannerRunReport{}, fmt.Errorf("%w: decode %s: %v", ErrBatchOutputUnparseable, outputPath, err)
 	}
 	if out.Results == nil {
-		return nil, fmt.Errorf("%w: %s: missing \"results\" array", ErrBatchOutputUnparseable, outputPath)
+		return nil, PlannerRunReport{}, fmt.Errorf("%w: %s: missing \"results\" array", ErrBatchOutputUnparseable, outputPath)
 	}
 
 	// Count designated entries across ALL output IDs. Zero is the
@@ -417,10 +425,10 @@ func (s *BatchSeam) Acquire(ctx context.Context, queries []Query, m *corpusfmt.M
 		}
 	}
 	if designated == 0 {
-		return nil, fmt.Errorf("%w: %s", ErrBatchZeroDesignations, outputPath)
+		return nil, PlannerRunReport{}, fmt.Errorf("%w: %s", ErrBatchZeroDesignations, outputPath)
 	}
 
-	return s.correlate(queries, out), nil
+	return s.correlate(queries, out), planner, nil
 }
 
 // deadlineFired reports whether ctx's deadline has passed. Distinct

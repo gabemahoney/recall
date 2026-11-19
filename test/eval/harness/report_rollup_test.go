@@ -1,6 +1,6 @@
 package harness
 
-// Report shape: per-category rollups and the rollup print lines.
+// Report shape: planner protocol slips, per-category rollups and print lines.
 //
 // Scope:
 //   - Report.CategoryRollup as produced by RunAll: exactly the expected
@@ -319,6 +319,36 @@ func TestReportRollup_RunAll(t *testing.T) {
 func rrTestJSONInt(n int) string {
 	b, _ := json.Marshal(n)
 	return string(b)
+}
+
+// Both zero and nonzero counts are visible in saved JSON and before grades.
+func TestReportRollup_PlannerProtocolSlips(t *testing.T) {
+	for _, slips := range []int{0, 2} {
+		t.Run(fmt.Sprint(slips), func(t *testing.T) {
+			rep := &Report{
+				PlannerBackend: "stub", Transport: "cli", PlannerProtocolSlips: slips,
+				Results: []QueryResult{{QueryID: "q1", Category: "content", Grade: "A", Reasoning: "matched"}},
+			}
+			raw, err := json.Marshal(rep)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var fields map[string]json.RawMessage
+			if err := json.Unmarshal(raw, &fields); err != nil {
+				t.Fatal(err)
+			}
+			if got := string(fields["planner_protocol_slips"]); got != fmt.Sprint(slips) {
+				t.Errorf("JSON planner_protocol_slips = %q, want %d (always present)", got, slips)
+			}
+
+			var printed bytes.Buffer
+			PrintReport(&printed, rep)
+			wantPrefix := fmt.Sprintf("\n=== recall eval — 1 queries, planner=stub, transport=cli ===\nplanner protocol slips: %d\ncorpus: 0 ingested messages (0 DM messages excluded by the slack mapper)\n\ncontent:\n  [A] %-28s matched\n", slips, "q1")
+			if !strings.HasPrefix(printed.String(), wantPrefix) {
+				t.Errorf("PrintReport = %q, want prefix %q", printed.String(), wantPrefix)
+			}
+		})
+	}
 }
 
 // TestReportRollup_NoCategoryLines: a report without category rollups

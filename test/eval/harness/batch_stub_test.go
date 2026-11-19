@@ -114,6 +114,10 @@ type stubBatchInvoker struct {
 	// BeforeInvoke varies a sequence of fresh planning passes. Called after
 	// recording the call and paths, before applying the configured outcome.
 	BeforeInvoke func(*stubBatchInvoker)
+
+	// RunReport is returned for this call, including simulated failures so
+	// callers can verify aborts discard metadata. BeforeInvoke may vary it.
+	RunReport PlannerRunReport
 }
 
 // newStubBatchInvoker constructs a stub with default name "stub" and
@@ -136,7 +140,7 @@ func (s *stubBatchInvoker) Name() string {
 // Invoke satisfies BatchInvoker. Records the call, then routes on the
 // configured failure-mode fields, otherwise writes Entries as the
 // pinned {results:[...]} shape.
-func (s *stubBatchInvoker) Invoke(ctx context.Context, inputPath, outputPath string) error {
+func (s *stubBatchInvoker) Invoke(ctx context.Context, inputPath, outputPath string) (PlannerRunReport, error) {
 	s.Invocations++
 	s.LastInputPath = inputPath
 	s.LastOutputPath = outputPath
@@ -145,17 +149,17 @@ func (s *stubBatchInvoker) Invoke(ctx context.Context, inputPath, outputPath str
 	}
 
 	if s.InvokeErr != nil {
-		return s.InvokeErr
+		return s.RunReport, s.InvokeErr
 	}
 	if s.BlockUntilCancel {
 		<-ctx.Done()
-		return ctx.Err()
+		return s.RunReport, ctx.Err()
 	}
 	if s.SkipOutput {
-		return nil
+		return s.RunReport, nil
 	}
 	if len(s.RawOutput) > 0 {
-		return os.WriteFile(outputPath, s.RawOutput, 0o644)
+		return s.RunReport, os.WriteFile(outputPath, s.RawOutput, 0o644)
 	}
 
 	// Compose the output JSON. Use a map when ExtraTopLevel is set so
@@ -170,15 +174,15 @@ func (s *stubBatchInvoker) Invoke(ctx context.Context, inputPath, outputPath str
 		}
 		b, err := json.MarshalIndent(payload, "", "  ")
 		if err != nil {
-			return err
+			return s.RunReport, err
 		}
-		return os.WriteFile(outputPath, append(b, '\n'), 0o644)
+		return s.RunReport, os.WriteFile(outputPath, append(b, '\n'), 0o644)
 	}
 	b, err := json.MarshalIndent(BatchOutput{Results: s.Entries}, "", "  ")
 	if err != nil {
-		return err
+		return s.RunReport, err
 	}
-	return os.WriteFile(outputPath, append(b, '\n'), 0o644)
+	return s.RunReport, os.WriteFile(outputPath, append(b, '\n'), 0o644)
 }
 
 // -----------------------------------------------------------------------------
@@ -399,7 +403,7 @@ func TestBatchStubSmoke(t *testing.T) {
 		t.Fatalf("PlannerName = %q, want %q", got, "stub")
 	}
 
-	outcomes, err := seam.Acquire(context.Background(), queries, m, inputPath, outputPath)
+	outcomes, _, err := seam.Acquire(context.Background(), queries, m, inputPath, outputPath)
 	if err != nil {
 		t.Fatalf("Acquire: %v", err)
 	}

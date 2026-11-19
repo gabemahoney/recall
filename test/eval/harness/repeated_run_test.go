@@ -3,7 +3,8 @@ package harness
 // Repeated runs must acquire fresh plans, retain each report, and summarize
 // grade COUNTS (including zeroes) without presenting partial runs as success.
 // The real BatchSeam and graders use the existing stub and fake recall page.
-// Persisted and printed summaries include overall and per-category counts.
+// Persisted and printed summaries include overall and per-category counts
+// and each fresh planner invocation's protocol slips, including zeroes.
 
 import (
 	"context"
@@ -33,7 +34,9 @@ func TestRunRepeated_FreshPlansAndGradeCounts(t *testing.T) {
 					{ID: "q3", Category: "other", Expected: Expected{Kind: "content_check", MustContain: []string{"deploy"}}},
 				}
 				stub := r.Batch.Invoker.(*stubBatchInvoker)
+				wantSlips := []int{1, 0, 2}
 				stub.BeforeInvoke = func(s *stubBatchInvoker) {
+					s.RunReport = PlannerRunReport{ProtocolSlips: wantSlips[s.Invocations-1]}
 					text := "deploy"
 					if s.Invocations == 2 {
 						text = "unrelated"
@@ -70,6 +73,9 @@ func TestRunRepeated_FreshPlansAndGradeCounts(t *testing.T) {
 				for i, rep := range agg.Reports {
 					if rep == nil {
 						t.Fatalf("report %d missing", i+1)
+					}
+					if rep.PlannerProtocolSlips != wantSlips[i] {
+						t.Errorf("report %d: planner protocol slips = %d, want %d", i+1, rep.PlannerProtocolSlips, wantSlips[i])
 					}
 					wantRollup := map[string]int{"A": wantA[i], "B": 0, "C": 0, "D": 0, "F": 3 - wantA[i]}
 					if !reflect.DeepEqual(rep.Rollup, wantRollup) || len(rep.Results) != len(queries) {
@@ -170,7 +176,7 @@ func TestRunRepeated_FreshPlansAndGradeCounts(t *testing.T) {
 				if repeats == 3 {
 					var printed strings.Builder
 					PrintRepeatedReport(&printed, agg)
-					want := "\n=== recall eval — 3 repeats ===\n"
+					want := "\n=== recall eval — 3 repeats ===\nplanner protocol slips by run: [1 0 2]\n"
 					if depth > 0 {
 						want += fmt.Sprintf("forced_max_total=%d, graded_head=100\n", depth)
 					}
@@ -226,6 +232,7 @@ func TestRunRepeated_AbortDoesNotReturnPartialAggregate(t *testing.T) {
 			defer cancel()
 			stub := r.Batch.Invoker.(*stubBatchInvoker)
 			stub.BeforeInvoke = func(s *stubBatchInvoker) {
+				s.RunReport = PlannerRunReport{ProtocolSlips: 1}
 				if s.Invocations == 2 {
 					// The first call wrote a valid output. In particular, a
 					// successful no-write second call must not reuse that plan.

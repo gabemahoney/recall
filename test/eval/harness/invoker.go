@@ -62,8 +62,8 @@ package harness
 //
 //   - `--disallowedTools "Bash(head:*)"` denies the observed truncation
 //     pipeline (probed on CLI 2.1.309), but not arbitrary compound recall
-//     commands. The unchanged raw transcript guard still rejects all invalid
-//     commands and denied tool calls.
+//     commands. The transcript guard rejects unrecovered violations; a
+//     single head -c pipeline can recover through a successful plain query.
 //
 //   - `--append-system-prompt` reinforces the command policy because skill
 //     instructions alone still produced pipelines. Appending preserves the
@@ -97,9 +97,8 @@ package harness
 // field; see plannerRunError). After a clean exit the invoker runs the
 // planner guard (CheckPlannerTranscript): a run whose model is not the
 // pinned one, whose model the CLI does not recognize, that ended in
-// error, had ANY tool call denied, or used invalid Bash input or a
-// non-bare-recall command is returned as an error
-// wrapping ErrPlannerDegraded, which the seam surfaces as
+// error, or has unrecovered tool denials or Bash violations is returned
+// as an error wrapping ErrPlannerDegraded, which the seam surfaces as
 // ErrBatchInvokerFailed. A degraded planner can still write a valid
 // output file (every exploration call was denied, the
 // planner guessed all 26 designations, and eval-live passed), so the
@@ -286,7 +285,8 @@ func (c *ClaudeInvoker) BuildCommand(inputPath, outputPath string) InvokerComman
 }
 
 // Invoke runs `claude -p` for the eval-planner skill once, honoring
-// ctx cancellation. Launch failures and nonzero exits (annotated with
+// ctx cancellation and returning recovered-call metadata on success.
+// Launch failures and nonzero exits (annotated with
 // the CLI's own account of the failure by plannerRunError) and a
 // degraded planner run (CheckPlannerTranscript; error wraps
 // ErrPlannerDegraded) are returned as errors, surfaced by the batch
@@ -297,7 +297,7 @@ func (c *ClaudeInvoker) BuildCommand(inputPath, outputPath string) InvokerComman
 // batch seam classifies that as (ErrBatchOutputMissing /
 // ErrBatchOutputUnparseable / ErrBatchZeroDesignations). See file
 // header on exit 0 semantics.
-func (c *ClaudeInvoker) Invoke(ctx context.Context, inputPath, outputPath string) error {
+func (c *ClaudeInvoker) Invoke(ctx context.Context, inputPath, outputPath string) (PlannerRunReport, error) {
 	spec := c.BuildCommand(inputPath, outputPath)
 
 	// exec.CommandContext honors ctx cancellation (kill on Done). We
@@ -333,12 +333,13 @@ func (c *ClaudeInvoker) Invoke(ctx context.Context, inputPath, outputPath string
 		fmt.Fprintln(os.Stdout, tr.Result)
 	}
 	if runErr != nil {
-		return fmt.Errorf("harness: claude -p eval-planner: %w", plannerRunError(runErr, tr))
+		return PlannerRunReport{}, fmt.Errorf("harness: claude -p eval-planner: %w", plannerRunError(runErr, tr))
 	}
 	if err := CheckPlannerTranscript(tr, PlannerModel); err != nil {
-		return fmt.Errorf("harness: claude -p eval-planner: %w", err)
+		return PlannerRunReport{}, fmt.Errorf("harness: claude -p eval-planner: %w", err)
 	}
-	fmt.Fprintf(os.Stdout, "eval-planner: model %s, CLI session %s, no tool calls denied\n",
-		tr.InitModels[0], tr.SessionID)
-	return nil
+	report := PlannerRunReport{ProtocolSlips: len(tr.ProtocolSlips)}
+	fmt.Fprintf(os.Stdout, "eval-planner: model %s, CLI session %s, protocol slips: %d (recovered by successful plain queries)\n",
+		tr.InitModels[0], tr.SessionID, report.ProtocolSlips)
+	return report, nil
 }
