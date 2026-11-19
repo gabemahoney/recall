@@ -18,7 +18,8 @@ package core
 //   - allConstituents: KNN policy (all constituents marked matched)
 //   - Fallback behaviour: when no constituent matches (edge case), the
 //     caller falls back to allConstituents (tested via integration path)
-// Also pins excerpt boundaries and distinct-term anchor priority.
+// Also pins excerpt boundaries, distinct-term anchor priority and the
+// allocation-free path for bodies that need no excerpt.
 
 import (
 	"strings"
@@ -49,6 +50,25 @@ func TestBoundedBody(t *testing.T) {
 				t.Errorf("bounded body = %q, want %q within %d runes", got, tc.want, tc.limit)
 			}
 		})
+	}
+}
+
+// TestBoundedBody_UnchangedNoAllocation guards against rune-slice allocation: bodies below the
+// excerpt limit must return unchanged without allocating a rune slice.
+func TestBoundedBody_UnchangedNoAllocation(t *testing.T) {
+	// More than 32 runes prevents the old conversion's stack-buffer shortcut
+	// from hiding the allocation, while staying well below the excerpt limit.
+	text := strings.Repeat("short body ", 8)
+	var got string
+	allocs := testing.AllocsPerRun(100, func() {
+		got = boundedBody(text, queryTextLimit, nil)
+	})
+	if got != text {
+		t.Fatalf("unchanged body = %q, want %q", got, text)
+	}
+	t.Logf("unchanged %d-rune body: %.0f allocations/call", utf8.RuneCountInString(text), allocs)
+	if allocs != 0 {
+		t.Errorf("unchanged body allocates %.0f times/call, want 0 (avoid allocating a rune slice)", allocs)
 	}
 }
 
