@@ -50,7 +50,7 @@
 # needs no scope.
 display_information:
   name: recall connector
-  description: Read-only Slack connector for the recall semantic-search service, polling the Web API with a user token.
+  description: Read-only Slack connector for recall, polling the Web API with a user token.
 oauth_config:
   scopes:
     user:

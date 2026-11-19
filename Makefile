@@ -1,4 +1,4 @@
-# semantic-search / recall — Makefile
+# recall — Makefile
 #
 # The ONE documented release-validation entry point:
 #

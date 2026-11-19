@@ -1,6 +1,6 @@
 # recall
 
-`recall` is a local semantic-search service. `recall serve` runs the resident
+`recall` is a local search service. `recall serve` runs the resident
 process that hosts the MCP surface and drives the ingest workers.
 
 ## Install
@@ -43,7 +43,7 @@ STATE="$HOME/.local/share/recall"              # recall's default state director
 ### 2. Install recall
 
 ```
-git clone https://github.com/gabemahoney/semantic-search.git recall && cd recall
+git clone https://github.com/gabemahoney/recall.git recall && cd recall
 make install
 go version -m ~/.local/bin/recall | grep vcs
 ```
