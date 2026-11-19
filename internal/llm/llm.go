@@ -116,11 +116,10 @@ type CompletionRequest struct {
 	// that need deterministic bracketing pass an explicit value.
 	MaxTokens int
 
-	// Temperature overrides the sampling temperature. Zero means
-	// "use server default". For structured decisions callers typically
-	// pass a low positive value (e.g. 0.1); this package does not pick
-	// for them.
-	Temperature float32
+	// Temperature overrides the sampling temperature. Nil uses the
+	// server default by omitting the field from the request. A non-nil
+	// value is sent as written; a pointer to zero selects greedy decoding.
+	Temperature *float32
 
 	// Stop is an optional list of stop strings forwarded verbatim.
 	// Usually empty for schema-constrained calls because GBNF already

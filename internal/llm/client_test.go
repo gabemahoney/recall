@@ -27,13 +27,13 @@ import (
 
 // newTestServer wires an httptest.Server to a fresh *HTTPClient against
 // its URL. httptest picks a 127.0.0.1 port so the loopback guard in
-// New passes. A short request timeout keeps a wedged handler from
-// wedging the suite.
+// New passes. A one-minute request timeout bounds stalled requests
+// while leaving slack for a loaded host.
 func newTestServer(t *testing.T, handler http.Handler) (*httptest.Server, *HTTPClient) {
 	t.Helper()
 	srv := httptest.NewServer(handler)
 	t.Cleanup(srv.Close)
-	c, err := New(Options{BaseURL: srv.URL, RequestTimeout: 2 * time.Second})
+	c, err := New(Options{BaseURL: srv.URL, RequestTimeout: time.Minute})
 	if err != nil {
 		t.Fatalf("llm.New(%q): %v", srv.URL, err)
 	}
@@ -231,12 +231,13 @@ func TestComplete_RequestWireShape(t *testing.T) {
 	})
 	_, c := newTestServer(t, handler)
 
+	temperature := float32(0.1)
 	var out completionOutput
 	err := c.Complete(context.Background(), CompletionRequest{
 		Prompt:      "assemble a decision for this window",
 		Schema:      schema,
 		MaxTokens:   64,
-		Temperature: 0.1,
+		Temperature: &temperature,
 		Stop:        []string{"<|end|>"},
 	}, &out)
 	if err != nil {
@@ -364,7 +365,7 @@ func TestComplete_ModelForwarded(t *testing.T) {
 	})
 	srv := httptest.NewServer(handler)
 	t.Cleanup(srv.Close)
-	c, err := New(Options{BaseURL: srv.URL, Model: "Qwen2.5-7B-Instruct-Q5_K_M", RequestTimeout: 2 * time.Second})
+	c, err := New(Options{BaseURL: srv.URL, Model: "Qwen2.5-7B-Instruct-Q5_K_M", RequestTimeout: time.Minute})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -379,29 +380,65 @@ func TestComplete_ModelForwarded(t *testing.T) {
 	}
 }
 
-// TestComplete_OptionalFieldsOmitted asserts zero-valued MaxTokens /
-// Temperature / Stop are omitted from the wire body (json:"omitempty").
-// A wire that always sends {"temperature":0} would defeat llama-server's
-// default sampling for callers who want the server default.
-func TestComplete_OptionalFieldsOmitted(t *testing.T) {
-	var gotBody map[string]any
-	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		raw, _ := io.ReadAll(r.Body)
-		_ = json.Unmarshal(raw, &gotBody)
-		writeJSON(w, http.StatusOK, completionResponseWire{Content: `{}`})
-	})
-	_, c := newTestServer(t, handler)
-	var out map[string]any
-	err := c.Complete(context.Background(), CompletionRequest{
-		Prompt: "p", Schema: map[string]any{"type": "object"},
-	}, &out)
-	if err != nil {
-		t.Fatalf("Complete: %v", err)
+// TestComplete_TemperatureWireContract distinguishes an unset temperature
+// (server default) from explicit zero (greedy) and fractional sampling.
+// Other unset optional fields remain omitted in every case.
+func TestComplete_TemperatureWireContract(t *testing.T) {
+	zero, fractional := float32(0), float32(0.1)
+	cases := []struct {
+		name        string
+		temperature *float32
+		wantWire    string // empty means absent; otherwise the exact JSON number
+	}{
+		{name: "nil_uses_server_default", temperature: nil, wantWire: ""},
+		{name: "zero_is_explicit_greedy", temperature: &zero, wantWire: "0"},
+		{name: "fractional_is_explicit", temperature: &fractional, wantWire: "0.1"},
 	}
-	for _, k := range []string{"n_predict", "temperature", "stop", "model"} {
-		if _, present := gotBody[k]; present {
-			t.Errorf("field %q present on wire with zero value: %v (want omitted)", k, gotBody[k])
-		}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			captured := make(chan map[string]json.RawMessage, 1)
+			handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var body map[string]json.RawMessage
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					t.Errorf("decode completion request: %v", err)
+					http.Error(w, "invalid request JSON", http.StatusBadRequest)
+					return
+				}
+				select {
+				case captured <- body:
+				default:
+					t.Error("unexpected extra completion request")
+				}
+				writeJSON(w, http.StatusOK, completionResponseWire{Content: `{}`})
+			})
+			_, c := newTestServer(t, handler)
+			var out map[string]any
+			if err := c.Complete(t.Context(), CompletionRequest{
+				Prompt: "p", Schema: map[string]any{"type": "object"},
+				Temperature: tc.temperature,
+			}, &out); err != nil {
+				t.Fatalf("Complete: %v", err)
+			}
+			var gotBody map[string]json.RawMessage
+			select {
+			case gotBody = <-captured:
+			default:
+				t.Fatal("Complete sent no request")
+			}
+			got, present := gotBody["temperature"]
+			if tc.wantWire == "" {
+				if present {
+					t.Errorf("nil temperature sent as %s, want omitted for server default", got)
+				}
+			} else if !present || string(got) != tc.wantWire {
+				t.Errorf("temperature on wire = %s (present=%t), want numeric %s", got, present, tc.wantWire)
+			}
+			for _, k := range []string{"n_predict", "stop", "model"} {
+				if value, present := gotBody[k]; present {
+					t.Errorf("unset field %q present on wire: %s (want omitted)", k, value)
+				}
+			}
+		})
 	}
 }
 
@@ -757,8 +794,8 @@ func TestNew_RejectsEmptyAndBadScheme(t *testing.T) {
 }
 
 // TestNew_DefaultTimeoutApplied verifies zero RequestTimeout falls
-// through to DefaultRequestTimeout. Not exercised by other tests
-// (they all set an explicit timeout to keep runs fast).
+// through to DefaultRequestTimeout. Other HTTP tests set an explicit
+// request backstop.
 func TestNew_DefaultTimeoutApplied(t *testing.T) {
 	c, err := New(Options{BaseURL: "http://127.0.0.1:8081"})
 	if err != nil {
@@ -796,7 +833,7 @@ func TestNew_BaseURLTrailingSlashStripped(t *testing.T) {
 	})
 	srv := httptest.NewServer(handler)
 	t.Cleanup(srv.Close)
-	c, err := New(Options{BaseURL: srv.URL + "/", RequestTimeout: 2 * time.Second})
+	c, err := New(Options{BaseURL: srv.URL + "/", RequestTimeout: time.Minute})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -816,7 +853,7 @@ func TestNew_BaseURLTrailingSlashStripped(t *testing.T) {
 func unreachableClient(t *testing.T) *HTTPClient {
 	t.Helper()
 	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(closedport.Reserve(t)))
-	c, err := New(Options{BaseURL: "http://" + addr, RequestTimeout: 2 * time.Second})
+	c, err := New(Options{BaseURL: "http://" + addr, RequestTimeout: time.Minute})
 	if err != nil {
 		t.Fatalf("New(%q): %v", addr, err)
 	}

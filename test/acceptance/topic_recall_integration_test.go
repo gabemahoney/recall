@@ -46,6 +46,7 @@ package acceptance
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"testing"
 	"time"
@@ -108,6 +109,7 @@ func TestAcceptanceIntegration_TopicRecall_LiveLLMSummaryProbe(t *testing.T) {
 	var out struct {
 		Summary string `json:"summary"`
 	}
+	temperature := float32(0)
 	err = c.Complete(ctx, llm.CompletionRequest{
 		Prompt: "You are summarising one chat-conversation chunk. " +
 			"Produce a SINGLE-LINE topic summary in the form " +
@@ -116,9 +118,13 @@ func TestAcceptanceIntegration_TopicRecall_LiveLLMSummaryProbe(t *testing.T) {
 			"Return the summary object now.",
 		Schema:      schema,
 		MaxTokens:   64,
-		Temperature: 0,
+		Temperature: &temperature,
 	}, &out)
 	if err != nil {
+		var malformed *llm.MalformedResponseError
+		if errors.As(err, &malformed) {
+			t.Logf("%s: raw completion content: %q", endpoint, malformed.Content)
+		}
 		t.Fatalf("%s: Complete: %v", endpoint, err)
 	}
 	// Shape pins: non-empty, single-line. Exact bytes are model-version

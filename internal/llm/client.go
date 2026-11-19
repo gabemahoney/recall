@@ -117,7 +117,7 @@ type completionRequestWire struct {
 	Prompt      string   `json:"prompt"`
 	JSONSchema  any      `json:"json_schema"`
 	NPredict    int      `json:"n_predict,omitempty"`
-	Temperature float32  `json:"temperature,omitempty"`
+	Temperature *float32 `json:"temperature,omitempty"`
 	Stop        []string `json:"stop,omitempty"`
 	Model       string   `json:"model,omitempty"`
 	// CachePrompt tells llama-server to reuse the KV cache across

@@ -11,7 +11,7 @@
 // health returned <status>" rather than a bare assertion diff.
 //
 // Mirrors internal/embed/tei/smoke_test.go's shape: env-var skip on
-// missing endpoint, tight timeouts, shape + finiteness assertions.
+// missing endpoint, one-minute backstops, shape + finiteness assertions.
 package llm
 
 import (
@@ -46,7 +46,7 @@ func TestIntegration_LiveLlama(t *testing.T) {
 		t.Fatalf("ResolveLLMEndpoint: %v", err)
 	}
 
-	c, err := New(Options{BaseURL: endpoint, RequestTimeout: 30 * time.Second})
+	c, err := New(Options{BaseURL: endpoint, RequestTimeout: time.Minute})
 	if err != nil {
 		t.Fatalf("llm.New(%q): %v", endpoint, err)
 	}
@@ -71,11 +71,12 @@ func TestIntegration_LiveLlama(t *testing.T) {
 	var out struct {
 		Label string `json:"label"`
 	}
+	temperature := float32(0.1)
 	err = c.Complete(ctx, CompletionRequest{
 		Prompt:      "Answer with JSON containing a label of yes or no. Question: is water wet?",
 		Schema:      schema,
 		MaxTokens:   32,
-		Temperature: 0.1,
+		Temperature: &temperature,
 	}, &out)
 	if err != nil {
 		t.Fatalf("%s: Complete: %v", endpoint, err)

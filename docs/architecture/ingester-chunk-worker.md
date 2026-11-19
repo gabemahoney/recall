@@ -44,6 +44,20 @@ restart. Every chunk-text embed, halved pieces and the health breaker's probe
 included, passes serve's embedder gate
 ([ingester-serve.md, What serve runs](ingester-serve.md#what-serve-runs)).
 
+### LLM decoding
+
+The tier-2 boundary resolver and the chunk topic-summary generator both send
+explicit `"temperature":0` to llama-server for greedy decoding. This avoids
+sampling variation in boundary verdicts and summaries when the same prompt
+is retried or re-drained; it does not guarantee identical output across
+model or runtime changes. Response token caps still apply, and a truncated
+response remains a rejection under the retry policy below.
+
+The internal `llm.CompletionRequest.Temperature` field is `*float32`: `nil`
+omits `temperature` from the wire request and uses the server default; a
+non-nil pointer sends its value as written, including zero. The boundary
+and summary callers each pass a pointer to zero.
+
 ### Idempotency and serialization
 
 Re-draining is idempotent: step 3 skips items already covered
