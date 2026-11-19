@@ -33,7 +33,12 @@ The file must be:
 
 - outside every repository and git work tree (if your config directory is
   itself in a git work tree, use `RECALL_SECRETS_FILE` for a path outside
-  it), and outside the state directory;
+  it), and outside the state directory. For this check, a directory at or
+  above the file's directory marks a git work tree when it holds a `.git`
+  file or a `.git` directory with a `HEAD` entry. An empty or HEAD-less
+  `.git` directory is ignored only when the `HEAD` lookup confirms that
+  entry is missing; any other lookup error refuses the file. A `.git` file
+  counts regardless of its contents or target;
 - a regular file, not a symlink;
 - owned by the user that runs recall;
 - mode 0600 (no group or other permission bit).
@@ -136,7 +141,7 @@ recall: secrets file "<path>" not loaded: line <n>: <problem>
 | `not owned by the user running recall` | Recreate it as the user that runs recall. |
 | `group or other permission bits are set (run chmod 600 on it)` | `chmod 600` on it. |
 | `it lies inside the state directory (move it outside)` | Move it; use the default location. |
-| `it lies inside a git work tree (move it outside every repository)` | Move it outside every repository. |
+| `it lies inside a git work tree (.git file or .git directory with HEAD at or above its directory; move it outside every repository)` | Move it outside every directory holding a `.git` file or a `.git` directory with a `HEAD` entry. |
 | `it cannot be read` | Make it readable by its owner. |
 | `the line is not blank, a comment or KEY=value with a valid key` (with `line <n>`); also a value with a control character or invalid UTF-8 | Fix that line without printing the file; it is usually a stray or wrapped line. Rewriting the file as in [Writing the file](#writing-the-file) also fixes it. |
 | `the line repeats a key of an earlier line` (with `line <n>`) | Keep one line per key. |

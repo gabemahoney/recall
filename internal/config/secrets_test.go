@@ -22,7 +22,9 @@ package config_test
 //     FIFO, an unreadable file, a path inside the state directory (also
 //     through a linked state directory) and inside a git work tree
 //     (created with testkit.RunGit, also through a linked directory and
-//     via a .git file) are each refused with the fixed message naming the
+//     via a .git file or a .git directory holding HEAD, even when HEAD
+//     cannot be checked because of directory permissions) are each refused;
+//     an empty .git directory does not block loading. Refusals name the
 //     path and the problem; owner mismatch through the
 //     SecretsLoadOptions.OwnedByCurrentUser seam; the first failing check
 //     decides, also when the file cannot be opened (an owner, permission
@@ -464,6 +466,66 @@ func TestLoadSecretsFile_Checks(t *testing.T) {
 				func(_ *testing.T, home string) config.SecretsLoadOptions {
 					return config.SecretsLoadOptions{StateDir: filepath.Join(filepath.Dir(home), "state")}
 				}),
+		},
+		{
+			name: "file below an empty .git directory loads",
+			setup: underSetup(
+				func(t *testing.T) string {
+					top := t.TempDir()
+					if err := os.Mkdir(filepath.Join(top, ".git"), 0o700); err != nil {
+						t.Fatalf("mkdir .git: %v", err)
+					}
+					return filepath.Join(top, "nested", "cfg")
+				},
+				nil),
+		},
+		{
+			name: "file below a .git directory holding HEAD is refused",
+			setup: underSetup(
+				func(t *testing.T) string {
+					top := t.TempDir()
+					gitDir := filepath.Join(top, ".git")
+					if err := os.Mkdir(gitDir, 0o700); err != nil {
+						t.Fatalf("mkdir .git: %v", err)
+					}
+					if err := os.WriteFile(filepath.Join(gitDir, "HEAD"), nil, 0o600); err != nil {
+						t.Fatalf("write HEAD: %v", err)
+					}
+					return filepath.Join(top, "nested", "cfg")
+				},
+				nil),
+			want: config.SecretsFileInGitWorkTree, phrase: "inside a git work tree",
+		},
+		{
+			name: "file below a .git directory with inaccessible HEAD is refused",
+			setup: underSetup(
+				func(t *testing.T) string {
+					if os.Geteuid() == 0 {
+						t.Skip("root bypasses directory permissions; the HEAD lookup must fail")
+					}
+					top := t.TempDir()
+					gitDir := filepath.Join(top, ".git")
+					if err := os.Mkdir(gitDir, 0o700); err != nil {
+						t.Fatalf("mkdir .git: %v", err)
+					}
+					if err := os.WriteFile(filepath.Join(gitDir, "HEAD"), nil, 0o600); err != nil {
+						t.Fatalf("write HEAD: %v", err)
+					}
+					t.Cleanup(func() {
+						if err := os.Chmod(gitDir, 0o700); err != nil {
+							t.Errorf("restore .git permissions: %v", err)
+						}
+					})
+					if err := os.Chmod(gitDir, 0o000); err != nil {
+						t.Fatalf("chmod .git: %v", err)
+					}
+					if _, err := os.Lstat(filepath.Join(gitDir, "HEAD")); !errors.Is(err, fs.ErrPermission) {
+						t.Fatalf("HEAD lookup error = %v; want permission denied", err)
+					}
+					return filepath.Join(top, "nested", "cfg")
+				},
+				nil),
+			want: config.SecretsFileInGitWorkTree, phrase: "inside a git work tree",
 		},
 		{
 			name: "file inside a git work tree is refused",

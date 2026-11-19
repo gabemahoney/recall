@@ -31,8 +31,11 @@ package config
 //  4. no group or other permission bit may be set (0600 or stricter);
 //  5. the file must lie neither inside the state directory nor inside a
 //     git work tree (a directory, at the file's directory or above it,
-//     that has a .git entry), both judged on the path with links in its
-//     directories resolved;
+//     that has a .git file or a .git directory holding a HEAD entry;
+//     a .git file counts regardless of its contents or target). Only a
+//     missing HEAD permits a .git directory; any other HEAD lookup
+//     error refuses the file. Both locations are judged on the path
+//     with links in its directories resolved;
 //  6. the file must be readable (a path whose metadata cannot be read
 //     at all fails here too, having nothing for checks 2-5 to judge).
 //     Checks 3-5 run on the path's own metadata even when opening the
@@ -299,7 +302,7 @@ var secretsFileProblemLabels = map[SecretsFileProblem]string{
 	SecretsFileNotOwned:           "not owned by the user running recall",
 	SecretsFileGroupOrOtherAccess: "group or other permission bits are set (run chmod 600 on it)",
 	SecretsFileInStateDir:         "it lies inside the state directory (move it outside)",
-	SecretsFileInGitWorkTree:      "it lies inside a git work tree (move it outside every repository)",
+	SecretsFileInGitWorkTree:      "it lies inside a git work tree (.git file or .git directory with HEAD at or above its directory; move it outside every repository)",
 	SecretsFileUnreadable:         "it cannot be read",
 	SecretsFileMalformedLine:      "the line is not blank, a comment or KEY=value with a valid key",
 	SecretsFileDuplicateKey:       "the line repeats a key of an earlier line",
@@ -444,8 +447,14 @@ func secretsLocationProblem(path, stateDir string) SecretsFileProblem {
 		}
 	}
 	for d := dir; ; {
-		if _, err := os.Lstat(filepath.Join(d, ".git")); err == nil {
-			return SecretsFileInGitWorkTree
+		gitPath := filepath.Join(d, ".git")
+		if info, err := os.Lstat(gitPath); err == nil {
+			if !info.IsDir() {
+				return SecretsFileInGitWorkTree
+			}
+			if _, err := os.Lstat(filepath.Join(gitPath, "HEAD")); !errors.Is(err, fs.ErrNotExist) {
+				return SecretsFileInGitWorkTree
+			}
 		}
 		parent := filepath.Dir(d)
 		if parent == d {
