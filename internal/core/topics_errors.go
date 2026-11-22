@@ -27,7 +27,8 @@ package core
 //     order: cursor exclusivity first where a cursor is taken,
 //     and the well-formed owner check (TopicTextOwnerMalformed) at
 //     `owner`'s position (for usage, the only rule);
-//  6. embedding backend unavailable (semantic and hybrid search only);
+//  6. semantic search off, then embedding backend unavailable (semantic
+//     and hybrid search only);
 //  7. the per-call limit, then the key and value (or alias) size caps by
 //     position, then the embedding bound;
 //  8. the key conflict and the last-key refusal;
@@ -99,8 +100,8 @@ const (
 	// TopicTierValidation: argument validation.
 	TopicTierValidation TopicTier = 5
 
-	// TopicTierEmbedder: embedding backend unavailable (semantic and
-	// hybrid search).
+	// TopicTierEmbedder: semantic search off or embedding backend unavailable
+	// (semantic and hybrid search).
 	TopicTierEmbedder TopicTier = 6
 
 	// TopicTierLimit: the per-call limit, the key and value (or alias)
@@ -458,6 +459,9 @@ const (
 	// reused.
 	TopicTextEmbedderUnavailable = availability.ReasonEmbedderDown
 
+	// TopicTextSemanticSearchOff (tier 6): semantic and hybrid search disabled.
+	TopicTextSemanticSearchOff = availability.ReasonSemanticSearchOff
+
 	// TopicTextQueryTooLong is reported only after all earlier checks pass.
 	TopicTextQueryTooLong = "text: too long for the embedding backend; shorten the query"
 
@@ -470,6 +474,9 @@ const (
 // ErrTopicEmbedderUnavailable is the tier-6 refusal for semantic and hybrid
 // search when the backend inputs or current model are unavailable.
 var ErrTopicEmbedderUnavailable = newTopicError(TopicTierEmbedder, TopicTextEmbedderUnavailable)
+
+// ErrTopicSemanticSearchOff refuses semantic and hybrid search while off.
+var ErrTopicSemanticSearchOff = newTopicError(TopicTierEmbedder, TopicTextSemanticSearchOff)
 
 // ErrTopicQueryTooLong means the single query input was refused whole.
 // Its zero tier marks the tier-less refusal, reached only after all

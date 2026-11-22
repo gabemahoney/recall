@@ -63,8 +63,8 @@ on both surfaces. Detail:
 
 Topic calls never pass the message availability gate, the ingest gate or the
 embedder gate, and take their own option type. Of the availability signals,
-only the database probe, and for semantic and hybrid search the embedder probe,
-can refuse one. Detail:
+only the database probe and, for enabled semantic and hybrid search, the
+embedder probe can refuse one. Detail:
 [What a Topic call never consults](topics-callers.md#4-what-a-topic-call-never-consults).
 
 ## 5. Usage
@@ -234,8 +234,9 @@ never creates a database only to log. Detail:
 ## 25. Internal semantic and hybrid search
 
 Semantic search ranks owner-partitioned KNN candidates by vector distance;
-hybrid fuses it with the any-word lexical leg. Both refuse at tier 6 when the
-embedder is unavailable and never fall back. Detail:
+hybrid fuses it with the any-word lexical leg. After earlier-tier checks, both
+refuse at tier 6 while [semantic search is off](semantic-search.md#semantic-search-switch),
+or when on and the embedder is unavailable. They never fall back. Detail:
 [Internal semantic and hybrid search](topics-search.md#25-internal-semantic-and-hybrid-search).
 
 ## 26. Performance targets

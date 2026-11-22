@@ -48,10 +48,11 @@ package core
 // Topic calls never pass the message availability gate
 // (WithAvailability) or the ingest gate, and never the embedder gate:
 // TopicOption is its own type, so neither QueryOption nor AnnotateOption
-// can be given to a Topic operation. The database probe is the only
-// signal consulted. A model upgrade, an upgrade-in-progress status, a
-// down chunker, a missing ingest source, connector health and the
-// embedder never refuse a Topic call, and usage never embeds.
+// can be given to a Topic operation. Calls consult the database probe;
+// semantic and hybrid search additionally check the semantic-search switch
+// and, when on, their embedding inputs at tier 6 (topics_semantic.go).
+// A model upgrade, an upgrade-in-progress status, a down chunker, a missing
+// ingest source and connector health never refuse a Topic call. Usage never embeds.
 //
 // # The CLI's Topic reads
 //
@@ -151,6 +152,7 @@ type topicConfig struct {
 	loggingDisabled        bool
 	queryLogDiag           io.Writer
 	surface                Surface
+	semanticSearchOff      bool
 	searchEmbedder         Embedder
 	searchEmbedderProbe    TopicEmbedderProbe
 	searchEmbedderResolver TopicSearchEmbedderResolver

@@ -2,8 +2,8 @@ package acceptance
 
 // Semantic-off serve lifecycle: held startup choice, message pagination,
 // pre-off cursors and retained chunks, plus actual JSONL ingestion into a fresh
-// off database. Topic lifecycle tests extend this file using the same config
-// fixture (testkit.WithSemanticSearchConfig) and standard serve/matrix launchers.
+// off database. Topic writes, lexical reads and semantic refusals share the
+// same lifecycle, config fixture and standard serve/matrix launchers.
 
 import (
 	"context"
@@ -28,12 +28,14 @@ func TestSemanticSearchOff_RestartAndMessageQueries(t *testing.T) {
 			t.Parallel()
 			var dir, text, lexicalText string
 			var env []string
-			var caller testkit.SurfaceCaller
+			var caller, topicCaller testkit.SurfaceCaller
 			var wantLexical [][]string
 			var extByID map[int64]string
 			if connector {
 				d := testkit.StartStatusDeployment(t, testkit.MatrixOptions{NoStart: true, QueryLog: true})
 				dir, env, caller = d.StateDir, d.Env, d.Admin()
+				topicCaller = d.Caller(testkit.RosterBotFresh)
+				d.SeedTopics(t, testkit.TopicsConfigDefaults(), testkit.TopicOwnerSeed{Owner: testkit.RosterBotFresh.Poster, Seeds: testkit.TopicSemanticSeeds()})
 				text = testkit.JSONLTokenChannelOne
 				// Chunk FTS matches any query token. Each conversation folds
 				// into its own chunk, so two conversations yield two pages.
@@ -50,6 +52,7 @@ func TestSemanticSearchOff_RestartAndMessageQueries(t *testing.T) {
 					wantLexical = append(wantLexical, constituents)
 				}
 			} else {
+				topicCaller = testkit.CallerLiteral(testkit.RosterBotFresh.Poster)
 				loaded := loadSettled(t)
 				dir = loaded.StateDir
 				text = testkit.TokenBeacon
@@ -79,13 +82,39 @@ func TestSemanticSearchOff_RestartAndMessageQueries(t *testing.T) {
 				}
 			}
 			start := func() *testkit.ServeHarness {
-				h, err := testkit.StartServe(t, testkit.ServeOptions{StateDir: dir, Env: env})
+				opts := testkit.ServeOptions{StateDir: dir, Env: env}
+				if !connector {
+					// openTopicTarget uses the same secrets fixture as the open Topic tests.
+					opts.Secrets = &testkit.SecretsFixture{}
+				}
+				h, err := testkit.StartServe(t, opts)
 				if err != nil {
 					t.Fatal(err)
 				}
 				return h
 			}
 			h := start()
+			topicCursors := map[string]string{}
+			if connector {
+				testkit.WaitTopicEmbedded(t, dir)
+				for _, mode := range []string{core.TopicSearchModeSemantic, core.TopicSearchModeHybrid} {
+					req := tsInMode(testkit.TopicSemanticQuery, testkit.TopicModeArg(mode))
+					req.K = testkit.TopicKArg(1)
+					results, err := testkit.RunTopic(t.Context(), h, req, topicCaller)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err := testkit.CheckTopicEquivalence(results); err != nil {
+						t.Fatal(err)
+					}
+					for surface, r := range results {
+						if r.Rejected() || r.NextCursor() == "" {
+							t.Fatalf("on Topic %s/%s needs a cursor: %+v", mode, surface, r)
+						}
+					}
+					topicCursors[mode] = results[testkit.StatusSurfaceMCP].NextCursor()
+				}
+			}
 			ctx := t.Context()
 			k := 1
 			maxK := core.MaxK
@@ -111,6 +140,21 @@ func TestSemanticSearchOff_RestartAndMessageQueries(t *testing.T) {
 			}
 			// An edit affects the next CLI invocation, but resident MCP retains on.
 			testkit.WithSemanticSearchConfig(t, dir, "off", "")
+			if connector {
+				req := tsInMode(testkit.TopicSemanticQuery, nil)
+				r, err := testkit.RunCLITopic(t.Context(), h, req, topicCaller)
+				if err != nil {
+					t.Fatal(err)
+				}
+				amRefusedOn(t, "CLI Topic after edit", r, core.ErrTopicSemanticSearchOff)
+				for _, cursor := range topicCursors {
+					continued := testkit.TopicRequest{Op: testkit.TopicOpSearch, Cursor: testkit.TopicCursorArg(cursor)}
+					r, err := testkit.RunMCPTopic(t.Context(), h, continued, topicCaller)
+					if err != nil || r.Rejected() || r.Search == nil || len(r.Search.Results) != 1 {
+						t.Fatalf("resident on Topic continuation: %+v %v", r, err)
+					}
+				}
+			}
 			cli, err := testkit.RunCLIStatusCaller(ctx, h, caller)
 			if err != nil {
 				t.Fatal(err)
@@ -128,6 +172,62 @@ func TestSemanticSearchOff_RestartAndMessageQueries(t *testing.T) {
 				t.Fatal(err)
 			}
 			h = start()
+			if connector {
+				for _, cursor := range topicCursors {
+					assertTopicSemanticOff(t, h, testkit.TopicRequest{Op: testkit.TopicOpSearch, Cursor: testkit.TopicCursorArg(cursor)}, topicCaller)
+				}
+				// The same caller can still write and search lexically.
+				add := topicAddReq(testkit.TopicKeyPlaceholder, testkit.TopicAddValueFirst)
+				writes, err := testkit.RunTopic(t.Context(), h, add, topicCaller)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := testkit.CheckTopicEquivalence(writes); err != nil {
+					t.Fatal(err)
+				}
+				for surface, r := range writes {
+					requireAddResult(t, surface, r, bulkAddWant(1))
+				}
+				lexical := tsIn(tsLexical(testkit.TopicAddValueFirst), testkit.TopicKeyPlaceholder)
+				results, err := testkit.RunTopic(t.Context(), h, lexical, topicCaller)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := testkit.CheckTopicEquivalence(results); err != nil {
+					t.Fatal(err)
+				}
+				for surface, r := range results {
+					tsRequireHits(t, surface, r, true, kvHits(testkit.TopicKeyPlaceholder, testkit.TopicAddValueFirst))
+				}
+			}
+			for _, mode := range []string{"", core.TopicSearchModeSemantic, core.TopicSearchModeHybrid} {
+				req := tsInMode(testkit.TopicSemanticQuery, nil)
+				if mode != "" {
+					req.Mode = testkit.TopicModeArg(mode)
+				}
+				if connector {
+					assertTopicSemanticOff(t, h, req, topicCaller)
+				} else {
+					openTopicTarget(t, h).refusal(t, t.Context(), req, topicCaller, core.RefusalAcceptedCallerIdentityRequired)
+				}
+			}
+			if connector {
+				bridge := spawnBridgeDeclaring(t, dir, h.MCPPort, declareLiteral(testkit.RosterBotFresh.Poster))
+				req := tsInMode(testkit.TopicSemanticQuery, nil)
+				operation, _ := testkit.TopicOperationFor(req.Op)
+				bridged := callBridgeRaw(t, topicStepCtx(t), bridge.Session, operation, testkit.TopicRawArgsOf(req))
+				results, err := testkit.RunTopic(t.Context(), h, req, topicCaller)
+				if err != nil {
+					t.Fatal(err)
+				}
+				results["stdio"] = bridged
+				if err := testkit.CheckTopicEquivalence(results); err != nil {
+					t.Fatal(err)
+				}
+				if !bridged.Rejected() || bridged.ErrorText != core.TopicTextSemanticSearchOff {
+					t.Fatalf("stdio Topic refusal: %+v", bridged)
+				}
+			}
 			for mode, pages := range chains {
 				for surface, page := range pages {
 					t.Run(mode+" cursor/"+surface, func(t *testing.T) {
@@ -172,7 +272,18 @@ func TestSemanticSearchOff_RestartAndMessageQueries(t *testing.T) {
 				t.Fatal(err)
 			}
 			// Editing back to on still does not reload an off resident.
-			testkit.WithSemanticSearchConfig(t, dir, "on", "")
+			testkit.WithSemanticSearchConfig(t, dir, "on", testkit.TopicCurrentModel(t, dir))
+			if connector {
+				req := tsInMode(testkit.TopicSemanticQuery, nil)
+				resident, err := testkit.RunMCPTopic(t.Context(), h, req, topicCaller)
+				if err != nil || !resident.Rejected() || resident.ErrorText != core.TopicTextSemanticSearchOff {
+					t.Fatalf("off resident Topic after on edit: %+v %v", resident, err)
+				}
+				cli, err := testkit.RunCLITopic(t.Context(), h, req, topicCaller)
+				if err != nil || cli.Rejected() || cli.Search == nil || len(cli.Search.Results) == 0 {
+					t.Fatalf("on CLI Topic after edit: %+v %v", cli, err)
+				}
+			}
 			assertSemanticOffRefusal(t, ctx, h, testkit.StatusSurfaceMCP, testkit.SurfaceRequest{Text: text, Caller: caller}, true, "")
 		})
 	}
@@ -256,5 +367,19 @@ func TestSemanticSearchOff_FreshConnectorIngest(t *testing.T) {
 		if st.Ingest != (availability.PathStatus{State: availability.StateOperational}) || st.SemanticSearch == nil || st.SemanticSearch.Reason != availability.ReasonSemanticSearchOff || !slices.Equal(st.QueryModesServed, testkit.StatusQueryModesServedOff) {
 			t.Fatalf("%s fresh off status: %+v", surface, st)
 		}
+	}
+}
+
+func assertTopicSemanticOff(t *testing.T, h *testkit.ServeHarness, req testkit.TopicRequest, caller testkit.SurfaceCaller) {
+	t.Helper()
+	results, err := testkit.RunTopic(t.Context(), h, req, caller)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := testkit.CheckTopicEquivalence(results); err != nil {
+		t.Fatal(err)
+	}
+	for surface, r := range results {
+		amRefusedOn(t, surface+" Topic off", r, core.ErrTopicSemanticSearchOff)
 	}
 }

@@ -208,8 +208,9 @@ The binding decides nothing about the read flags:
   the same input at its own schema (§8): that difference is the tier-1
   exemption from parity.
 - **Search's `--mode`** is passed through unjudged, `--mode ""` included: the
-  mode rules, the 8,000-byte text limit and the tier-6 refusal are core's
-  (§21).
+  mode rules, the 8,000-byte text limit and the tier-6 refusals are core's
+  (§21). Search reads the [semantic-search switch](semantic-search.md#semantic-search-switch)
+  leniently once per invocation and passes it as a Topic option.
 
 ### Parse texts and rendering
 
@@ -350,8 +351,10 @@ state; the difference is when a change is seen.
 
 Serve builds the eleven Topic closures beside the query closure with the
 store, the start-time deployment, the Topics snapshot and the database probe.
-Search also receives the runtime's raw embedder and embedder probe; core
-consults them only for semantic and hybrid, after validation (§25). No closure
+Search also receives the runtime's retained startup semantic-search choice, raw
+embedder and embedder probe. Core checks the switch for semantic and hybrid
+after every earlier tier, before consulting embedding inputs (§25). It never
+re-reads the file; the CLI reads per invocation. No closure
 attaches the message availability gate, the ingest gate or the embedder gate
 (§4). With the database probe down every Topic call gets exactly `database
 unavailable`. No message-side condition bears on Topic data: a model upgrade, a

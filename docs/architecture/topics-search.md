@@ -172,8 +172,10 @@ CLI and MCP execute the same core paths in `topics_semantic.go` and the store
 KNN read. Serve's search closure passes `WithTopicSearchEmbedder` with
 `rt.Embedder` and `rt.TopicEmbedderProbe`. The CLI passes
 `WithTopicSearchEmbedderResolver` around the existing `resolveEmbedder`, called
-lazily once after all tier-5 checks. Core alone makes the mode decision;
-lexical search and other Topic operations never consult these inputs. The
+lazily once after all tier-5 checks and the off refusal. Both pass
+`WithTopicSemanticSearch`: serve uses its retained startup value, the CLI its
+invocation's lenient read (see the [switch contract](semantic-search.md#semantic-search-switch)).
+Core alone makes the mode decision; lexical search and other Topic operations never consult these inputs. The
 shared description in `topics_describe.go` is both CLI long help and the MCP
 tool description; no tool schema or registration differs by mode.
 
@@ -195,9 +197,12 @@ embedding calls still detect inference failures. Startup validation uses
 dimension for the model-config gate; the runtime health check does not replace
 that validation.
 
-After all tier-5 checks, absent inputs, failed resolution, a down probe or no
-recorded current Topic model give `embedding backend unavailable` without an
-embed call. Backend details never reach the caller. An available query is
+After all tier-5 checks and effective-mode/cursor resolution, core returns the
+tier-6 semantic-search-off catalogue error when off, before resolving, probing
+or calling an embedder or reading the current model. This includes default mode
+and valid continuations; lexical search and writes ignore the switch. When on,
+absent inputs, failed resolution, a down probe or no recorded current Topic
+model give `embedding backend unavailable` without an embed call. Backend details never reach the caller. An available query is
 embedded once per page as one input with `WithNoTruncation`, bypassing recall's
 background embedder gate. The query can still queue behind background inference
 inside TEI; metadata health requests avoid that inference queue. Embedding

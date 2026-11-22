@@ -205,10 +205,10 @@ and fetch reads answer alongside browse and lexical (see
 ## Topic availability
 
 Topic operations have their own availability checks, independent of the
-message query and ingest paths. With the embedder down, `add`, `remove`,
-`delete`, `alias-add`, `alias-remove`, `merge`, `get`, `list`, `usage`,
-admin's `owners` and lexical `search` keep working on CLI and MCP. Semantic
-and hybrid searches are refused with exactly `embedding backend unavailable`,
+message query and ingest paths. With semantic search on and the embedder down,
+`add`, `remove`, `delete`, `alias-add`, `alias-remove`, `merge`, `get`, `list`,
+`usage`, admin's `owners` and lexical `search` keep working on CLI and MCP.
+Semantic and hybrid searches are refused with exactly `embedding backend unavailable`,
 bare on MCP and after `recall: ` on the CLI. There is no probe-timeout suffix
 and no lexical substitution, even when hybrid's lexical leg would match.
 
@@ -216,13 +216,17 @@ Values added during an outage wait as pending, and values awaiting
 re-embedding keep their vectors; both catch up when the embedder returns,
 provided serve resolved an embedder at startup.
 
-This tier-6 refusal applies when the embedder probe is down, an embed call
-ends as unavailable, no current Topic model has been recorded, serve
-resolved no embedder, or a one-shot CLI search cannot resolve one. Serve
-records the current Topic model at a start that resolves an embedder (the
-incoming model on an upgrade or resume start, which Topic searches then
-use); one-shot calls only read it. A start without a resolved embedder
+This tier-6 backend refusal applies only with semantic search on, when the
+embedder probe is down, an embed call ends as unavailable, no current Topic
+model has been recorded, serve resolved no embedder, or a one-shot CLI search
+cannot resolve one. Serve records the current Topic model at a start that
+resolves an embedder (the incoming model on an upgrade or resume start, which
+Topic searches then use); one-shot calls only read it. A start without a resolved embedder
 leaves it unchanged and still runs clean-up and the expired-lease sweep.
+
+When [semantic search is off](../architecture/semantic-search.md#semantic-search-switch),
+semantic and hybrid Topic searches get the catalogue's [off refusal](#reason-strings)
+after earlier tiers; lexical search and writes work.
 
 Every Topic call requires an available database. An existing database that
 cannot be opened or read gives `database unavailable` at tier 2, before

@@ -1084,6 +1084,7 @@ func buildTopicListClosure(rt *serve.Runtime, diag io.Writer, queryLoggingEnable
 func buildTopicSearchClosure(rt *serve.Runtime, diag io.Writer, queryLoggingEnabled bool) mcp.TopicSearchFunc {
 	return func(ctx context.Context, req core.TopicSearchRequest) (core.TopicSearchResult, error) {
 		opts := append(topicOptions(rt, diag, queryLoggingEnabled),
+			core.WithTopicSemanticSearch(rt.SemanticSearchEnabled()),
 			core.WithTopicSearchEmbedder(rt.Embedder, rt.TopicEmbedderProbe))
 		return core.TopicSearch(ctx, rt.Store, req, opts...)
 	}

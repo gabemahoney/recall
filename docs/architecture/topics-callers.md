@@ -178,8 +178,8 @@ order:
    `PendingTopicTarget.CheckOwner`, run at `owner`'s documented
    parameter position (add: key, values, owner, intent) and after
    cursor exclusivity when the operation takes a cursor.
-6. **Embedder.** Embedding backend unavailable (semantic and hybrid
-   search only).
+6. **Embedder.** Semantic search off, otherwise embedding backend unavailable
+   (semantic and hybrid search only, including default mode and continuations).
 7. **Limits.** Total raw text bytes, then supplied-item count, then the
    applicable key and value (or alias) size caps by position, then the
    embedding bound. Both call limits apply before deduplication, including
@@ -243,8 +243,9 @@ Topic calls never pass the message query availability gate
 usage never embeds. Topic operations take their own option type,
 `core.TopicOption`, so no message-path option (the `QueryOption`s,
 `AnnotateOption`s) can be given to one. Calls consult the database probe;
-the semantic and hybrid path also consults its supplied embedder
-probe (§25). A model upgrade, an
+the semantic and hybrid path checks the [semantic-search switch](semantic-search.md#semantic-search-switch)
+at tier 6, after caller, targeting and validation checks. If on, it also consults
+its supplied embedder probe (§25). A model upgrade, an
 upgrade-in-progress status, a down chunker, a missing ingest source
 and connector health never refuse a Topic call.
 

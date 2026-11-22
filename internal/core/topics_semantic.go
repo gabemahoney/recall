@@ -5,8 +5,9 @@ package core
 // any-word lexical leg by reciprocal ranks (rrfK = 60). A value without a
 // current-model vector participates only through lexical matching.
 //
-// Tier 6 follows all validation: missing embedder, failed resolution, a
-// down probe or no recorded model gives the fixed unavailable refusal.
+// Tier 6 follows all validation: semantic search off refuses before any
+// embedding inputs are consulted. Otherwise a missing embedder, failed
+// resolution, a down probe or no recorded model gives the unavailable refusal.
 // Only a single-input rejection with HTTP 400, 413 or 422 means too long;
 // status 0 describes an undecodable answer, so is unavailable like every
 // other failure or malformed vector. Backend details never escape.
@@ -32,6 +33,12 @@ type TopicEmbedderProbe func(context.Context) bool
 // search only after tier 5. Its errors are never exposed to the caller.
 type TopicSearchEmbedderResolver func(context.Context) (Embedder, error)
 
+// WithTopicSemanticSearch sets the semantic-search switch for search only.
+// Omitted means on. Lexical search and other Topic operations ignore it.
+func WithTopicSemanticSearch(enabled bool) TopicOption {
+	return func(cfg *topicConfig) { cfg.semanticSearchOff = !enabled }
+}
+
 // WithTopicSearchEmbedder supplies interactive semantic/hybrid query inputs.
 // Lexical search and other Topic operations never consult either input.
 func WithTopicSearchEmbedder(e Embedder, probe TopicEmbedderProbe) TopicOption {
@@ -45,6 +52,9 @@ func WithTopicSearchEmbedderResolver(resolve TopicSearchEmbedderResolver) TopicO
 }
 
 func topicQueryVector(ctx context.Context, cfg topicConfig, text string, readModel func() (store.TopicEmbeddingState, error)) ([]float32, error) {
+	if cfg.semanticSearchOff {
+		return nil, ErrTopicSemanticSearchOff
+	}
 	e := cfg.searchEmbedder
 	if cfg.searchEmbedderResolver != nil {
 		var err error

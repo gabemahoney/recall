@@ -553,7 +553,8 @@ var topicSearchDescription = "Search the caller's Topic values by text, best mat
 	TopicSearchModeLexical + ", " + TopicSearchModeSemantic + ", " + TopicSearchModeHybrid + ")\", " +
 	"\"k: must be >= 1 (got <n>)\", \"k: must be <= " + strconv.Itoa(MaxK) + " (got <n>)\", " +
 	"\"max_total: must be >= 1 (got <n>)\", \"" + TopicTextOwnerMalformed + "\" (admin's owner is not a poster ID); " +
-	"then \"" + TopicTextEmbedderUnavailable + "\" for semantic and hybrid when the embedder is down, an embed call ends as unavailable, " +
+	"then \"" + TopicTextSemanticSearchOff + "\" for semantic and hybrid when semantic search is off; " +
+	"otherwise \"" + TopicTextEmbedderUnavailable + "\" for semantic and hybrid when the embedder is down, an embed call ends as unavailable, " +
 	"serve has no embedder, the CLI cannot resolve one, or no current Topic embedding model is recorded; " +
 	"after every other check, \"" + TopicTextQueryTooLong + "\" when the embedding backend cannot take the query whole. " +
 	"Query text is never truncated. No refusal repeats what was submitted, but the refused mode.\n\n" +

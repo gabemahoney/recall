@@ -179,6 +179,16 @@ func WithMissingConfig(tb testing.TB, stateDir string) {
 	}
 }
 
+// WithUnreadableConfig makes model_config.yaml a directory, so reads fail
+// even when the test runs with privileges that bypass file permissions.
+func WithUnreadableConfig(tb testing.TB, stateDir string) {
+	tb.Helper()
+	WithMissingConfig(tb, stateDir)
+	if err := os.Mkdir(config.ModelConfigPath(stateDir), 0o700); err != nil {
+		tb.Fatal(err)
+	}
+}
+
 // WithUnparsableConfig writes an intentionally-malformed YAML body into
 // the model_config.yaml under stateDir. Drives fault ii (unparsable) at
 // startup. The body is a distinctive fragment ("::: not yaml :::") so

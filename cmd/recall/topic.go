@@ -1344,6 +1344,7 @@ func newTopicSearchCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Comman
 			}
 			res, err := core.TopicSearchStateDir(ctx, stateDir, req,
 				core.WithTopicsConfig(cfg), core.WithTopicDeployment(dep),
+				core.WithTopicSemanticSearch(config.ReadSemanticSearch(stateDir)),
 				core.WithTopicSearchEmbedderResolver(func(context.Context) (core.Embedder, error) {
 					return resolveEmbedder()
 				}),
