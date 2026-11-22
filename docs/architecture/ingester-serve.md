@@ -94,6 +94,9 @@ the health read and ingest-path rules are in
 
 ### What serve runs
 
+Connectors run with semantic search on or off. Off startup and its worker
+selection are in [Semantic search switch](semantic-search.md#semantic-search-switch).
+
 - **One loop per enabled instance**, from the configuration loaded at start,
   each the runner's own loop with the configured `cycle_interval`,
   `backfill_budget`, `poster_refresh_period` and the effective
@@ -104,20 +107,21 @@ the health read and ingest-path rules are in
   sink ([ingester.md §2](ingester.md#2-the-upgrade-window)).
 - **Start and stop order.** Serve resolves the deployment, builds the status
   probes and binds the ingest gate before the scheduler starts, so no cycle
-  can emit before the gate exists, on the normal and upgrade paths alike.
+  can emit before the gate exists, on the normal, upgrade and semantic-off
+  paths alike.
   Each started instance logs
   `recall serve: connector instance "<name>" (<kind>) started: cycle interval <d>`.
-  Topic background work starts after routing and the scheduler
+  Topic background work starts after the scheduler and, while on, routing
   ([topics-storage.md, The current Topic model](topics-storage.md#the-current-topic-model)).
-  On shutdown serve first waits for the upgrade engine (below); then the
-  runtime's workers stop in reverse start order within the per-worker stop
-  budget: the Topic embed worker, the vector-pass worker, the Topic clean-up
+  On shutdown serve first waits for any upgrade engine (below); then the
+  runtime's started workers stop in reverse start order within the per-worker
+  stop budget: the Topic embed worker, the vector-pass worker, the Topic clean-up
   worker ([topics-remove-cleanup.md §20](topics-remove-cleanup.md#20-clean-up-and-the-expired-lease-sweep)),
   then the scheduler, before the chunk and embed workers.
 - **One embedder gate.** The runtime creates serve's embedder gate when it
-  opens, before any worker starts, whether or not an embedder resolves. The
-  embed worker, the chunk worker, the upgrade engine's re-embed loop and
-  coverage check ([model-upgrade.md §4](model-upgrade.md#4-the-upgrade-engine))
+  opens, before any worker starts, whether or not an embedder resolves. With
+  semantic search on, the embed worker, chunk worker, upgrade engine's
+  re-embed loop and coverage check ([model-upgrade.md §4](model-upgrade.md#4-the-upgrade-engine))
   and the Topic embed worker share it. The tier-2 Resolver, the summary
   worker, query embeds and availability probes never pass it (TEI
   availability uses metadata without inference:

@@ -6,6 +6,11 @@ the chunk and summary workers log. Setting them up is in the setup guide's
 [chunker](setup.md#5-chunking-sidecar-chunker) sections; their supervisor
 keys are in the [supervisor config file](supervisor-config.md#keys).
 
+The serve behavior below assumes
+[semantic search is on](setup.md#2-model_configyaml). Its off startup and
+worker selection are in
+[Semantic search switch](../architecture/semantic-search.md#semantic-search-switch).
+
 ## The embedder
 
 The embedder's health endpoint is `GET /info`. The supervisor uses it for

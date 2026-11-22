@@ -1,6 +1,8 @@
 package config_test
 
-// Unit tests for the model_config.yaml loader.
+// Unit tests for the model_config.yaml readers and loader. Strict parsing
+// and lenient switch fallback never probe or write; loading probes only
+// when semantic search is on.
 //
 // # Contract under test
 //
@@ -78,9 +80,11 @@ type staticProber struct {
 	modelID string
 	dim     int
 	err     error
+	calls   int
 }
 
 func (p *staticProber) ProbeModel(ctx context.Context) (string, int, error) {
+	p.calls++
 	return p.modelID, p.dim, p.err
 }
 
@@ -103,8 +107,14 @@ func (p teiProber) ProbeModel(ctx context.Context) (string, int, error) {
 // assertions.
 func writeValidConfigYAML(t *testing.T, dir, embeddingModel string) string {
 	t.Helper()
+	return writeModelConfigYAML(t, dir, fmt.Sprintf("embedding_model: %s\n", embeddingModel))
+}
+
+// writeModelConfigYAML preserves raw YAML so parser tests can vary scalar
+// spelling, quoting and invalid shapes without a serializer normalizing them.
+func writeModelConfigYAML(t *testing.T, dir, body string) string {
+	t.Helper()
 	path := config.ModelConfigPath(dir)
-	body := fmt.Sprintf("embedding_model: %s\n", embeddingModel)
 	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 		t.Fatalf("write %q: %v", path, err)
 	}
@@ -157,6 +167,213 @@ func mustAbs(t *testing.T, dir string) string {
 	return a
 }
 
+// checkModelConfigReadOnly checks the operator file and the whole state
+// directory, including unexpected database files, even if an assertion fails.
+func checkModelConfigReadOnly(t *testing.T, dir string) {
+	t.Helper()
+	before := testkit.SnapshotDir(t, dir)
+	t.Cleanup(func() {
+		if diff := before.Diff(testkit.SnapshotDir(t, dir)); len(diff) != 0 {
+			t.Errorf("config read changed state directory: %v", diff)
+		}
+	})
+}
+
+func TestReadModelConfig_SemanticSearch(t *testing.T) {
+	model := testkit.UpgradeFakeModelIDAlpha
+	trimmedModelYAML := fmt.Sprintf("embedding_model: %q\n", " \t"+model+" \t")
+	cases := []struct {
+		name    string
+		body    string
+		want    config.ModelConfig
+		invalid bool
+	}{
+		{"omitted", trimmedModelYAML, config.ModelConfig{SemanticSearch: true, EmbeddingModel: model}, false},
+		{"on", "semantic_search: on\n" + trimmedModelYAML, config.ModelConfig{SemanticSearch: true, EmbeddingModel: model}, false},
+		{"single-quoted-on", "semantic_search: 'on'\n" + trimmedModelYAML, config.ModelConfig{SemanticSearch: true, EmbeddingModel: model}, false},
+		{"double-quoted-on", "semantic_search: \"on\"\n" + trimmedModelYAML, config.ModelConfig{SemanticSearch: true, EmbeddingModel: model}, false},
+		{"off", "semantic_search: off\n" + trimmedModelYAML, config.ModelConfig{EmbeddingModel: model}, false},
+		{"single-quoted-off", "semantic_search: 'off'\n" + trimmedModelYAML, config.ModelConfig{EmbeddingModel: model}, false},
+		{"double-quoted-off", "semantic_search: \"off\"\n" + trimmedModelYAML, config.ModelConfig{EmbeddingModel: model}, false},
+		{"off-without-model", "semantic_search: off\n", config.ModelConfig{}, false},
+		{"omitted-without-model", "{}\n", config.ModelConfig{}, true},
+		{"on-without-model", "semantic_search: on\n", config.ModelConfig{}, true},
+		{"off-empty-model", "semantic_search: off\nembedding_model: \"\"\n", config.ModelConfig{}, true},
+		{"off-whitespace-model", "semantic_search: off\nembedding_model: \" \\t \"\n", config.ModelConfig{}, true},
+		{"off-null-model", "semantic_search: off\nembedding_model: null\n", config.ModelConfig{}, true},
+		{"off-sequence-model", "semantic_search: off\nembedding_model: []\n", config.ModelConfig{}, true},
+		{"off-mapping-model", "semantic_search: off\nembedding_model: {}\n", config.ModelConfig{}, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeModelConfigYAML(t, dir, tc.body)
+			checkModelConfigReadOnly(t, dir)
+			got, err := config.ReadModelConfig(dir)
+			if tc.invalid {
+				if !config.IsLoadModelConfigFault(err, config.FaultUnparsable) {
+					t.Fatalf("ReadModelConfig error = %v; want FaultUnparsable", err)
+				}
+				prober := &staticProber{err: errors.New("unexpected probe")}
+				if _, err := config.LoadModelConfig(t.Context(), dir, store.EmbeddingDim, prober); !config.IsLoadModelConfigFault(err, config.FaultUnparsable) {
+					t.Errorf("LoadModelConfig error = %v; want FaultUnparsable", err)
+				}
+				if prober.calls != 0 {
+					t.Errorf("invalid model probed backend %d times; want 0", prober.calls)
+				}
+			} else {
+				if err != nil {
+					t.Fatalf("ReadModelConfig: %v", err)
+				}
+				if got != tc.want {
+					t.Errorf("ReadModelConfig = %+v; want %+v", got, tc.want)
+				}
+			}
+			// Invalid models must also prevent a lenient reader from accepting off.
+			if got, want := config.ReadSemanticSearch(dir), tc.invalid || tc.want.SemanticSearch; got != want {
+				t.Errorf("ReadSemanticSearch = %t; want %t", got, want)
+			}
+		})
+	}
+}
+
+func TestReadModelConfig_InvalidSemanticSearch(t *testing.T) {
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct{ name, value string }{
+		{"uppercase", "ON"},
+		{"mixed-case", "Off"},
+		{"boolean-true", "true"},
+		{"boolean-false", "false"},
+		{"yaml-boolean-spelling", "yes"},
+		{"number", "0"},
+		{"null", "null"},
+		{"empty", ""},
+		{"empty-string", "\"\""},
+		{"padded-string", "\" off \""},
+		{"sequence", "[off]"},
+		{"mapping", "{value: off}"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := writeModelConfigYAML(t, dir, fmt.Sprintf("semantic_search: %s\nembedding_model: %s\n", tc.value, testkit.UpgradeFakeModelIDAlpha))
+			checkModelConfigReadOnly(t, dir)
+			// A relative input must still produce the resolved absolute diagnostic.
+			relativeDir, err := filepath.Rel(cwd, dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := fmt.Sprintf("model_config.yaml at %s is unparsable: semantic_search must be on or off", path)
+			_, readErr := config.ReadModelConfig(relativeDir)
+			prober := &staticProber{err: errors.New("unexpected probe")}
+			_, loadErr := config.LoadModelConfig(t.Context(), relativeDir, store.EmbeddingDim, prober)
+			_, nilProberErr := config.LoadModelConfig(t.Context(), relativeDir, store.EmbeddingDim, nil)
+			for name, err := range map[string]error{"ReadModelConfig": readErr, "LoadModelConfig": loadErr, "LoadModelConfig(nil prober)": nilProberErr} {
+				if !config.IsLoadModelConfigFault(err, config.FaultUnparsable) {
+					t.Fatalf("%s error = %v; want FaultUnparsable", name, err)
+				}
+				if err.Error() != want {
+					t.Errorf("%s error = %q; want %q", name, err, want)
+				}
+			}
+			if prober.calls != 0 {
+				t.Errorf("invalid config probed backend %d times; want 0", prober.calls)
+			}
+			if !config.ReadSemanticSearch(relativeDir) {
+				t.Error("ReadSemanticSearch = false for invalid switch; want true")
+			}
+		})
+	}
+}
+
+func TestLoadModelConfig_SemanticSearchOff(t *testing.T) {
+	cases := []struct {
+		name       string
+		model      string
+		withProber bool
+	}{
+		{"no-model-nil-prober", "", false},
+		{"no-model-with-prober", "", true},
+		{"model-nil-prober", testkit.UpgradeFakeModelIDAlpha, false},
+		{"model-with-prober", testkit.UpgradeFakeModelIDAlpha, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			body := "# Operator comment must survive reads.\nsemantic_search: off\n"
+			if tc.model != "" {
+				body += fmt.Sprintf("embedding_model: %q\n", " \t"+tc.model+" \t")
+			}
+			writeModelConfigYAML(t, dir, body)
+			checkModelConfigReadOnly(t, dir)
+			recorder := &staticProber{err: errors.New("unexpected probe")}
+			var prober config.Prober
+			if tc.withProber {
+				prober = recorder
+			}
+			got, err := config.LoadModelConfig(t.Context(), dir, store.EmbeddingDim, prober)
+			if err != nil {
+				t.Fatalf("LoadModelConfig off: %v", err)
+			}
+			want := config.LoadModelConfigResult{Config: config.ModelConfig{EmbeddingModel: tc.model}}
+			if got == nil || *got != want {
+				t.Errorf("LoadModelConfig off = %+v; want %+v", got, want)
+			}
+			if recorder.calls != 0 {
+				t.Errorf("semantic search off probed backend %d times; want 0", recorder.calls)
+			}
+		})
+	}
+}
+
+func TestReadSemanticSearch_FileFailuresDefaultOn(t *testing.T) {
+	cases := []struct {
+		name  string
+		setup func(*testing.T, string)
+		fault config.LoadModelConfigFault
+	}{
+		{"missing", nil, config.FaultMissingFile},
+		{"unreadable", func(t *testing.T, dir string) {
+			// Reading a directory fails even when CI runs with elevated privileges.
+			if err := os.Mkdir(config.ModelConfigPath(dir), 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}, 0},
+		{"malformed-yaml", func(t *testing.T, dir string) {
+			writeModelConfigYAML(t, dir, "[\n")
+		}, config.FaultUnparsable},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if tc.setup != nil {
+				tc.setup(t, dir)
+			}
+			checkModelConfigReadOnly(t, dir)
+			_, err := config.ReadModelConfig(dir)
+			if err == nil {
+				t.Fatal("ReadModelConfig succeeded; want strict file refusal")
+			}
+			if tc.fault != 0 {
+				if !config.IsLoadModelConfigFault(err, tc.fault) {
+					t.Errorf("ReadModelConfig error = %v; want %s", err, tc.fault)
+				}
+			} else {
+				var pathErr *os.PathError
+				if !errors.As(err, &pathErr) || pathErr.Path != config.ModelConfigPath(dir) {
+					t.Errorf("ReadModelConfig error = %v; want filesystem read error for config path", err)
+				}
+			}
+			if !config.ReadSemanticSearch(dir) {
+				t.Error("ReadSemanticSearch = false for file failure; want true")
+			}
+		})
+	}
+}
+
 // -----------------------------------------------------------------------
 // Happy path.
 // -----------------------------------------------------------------------
@@ -178,6 +395,9 @@ func TestLoadModelConfig_ValidConfigLoads(t *testing.T) {
 	}
 	if res == nil {
 		t.Fatalf("nil result on success")
+	}
+	if !res.Config.SemanticSearch {
+		t.Error("Config.SemanticSearch = false for omitted switch; want true")
 	}
 	if got, want := res.Config.EmbeddingModel, testkit.UpgradeFakeModelIDAlpha; got != want {
 		t.Errorf("Config.EmbeddingModel = %q; want %q", got, want)
@@ -380,6 +600,9 @@ func TestLoadModelConfig_ProbeUnreachableIsDegradedNotRefusal(t *testing.T) {
 	}
 	if res == nil {
 		t.Fatalf("nil result on degraded-startup path")
+	}
+	if !res.ProbeUnreachable || prober.calls != 1 {
+		t.Errorf("degraded startup: ProbeUnreachable = %t, probe calls = %d; want true, 1", res.ProbeUnreachable, prober.calls)
 	}
 	if got, want := res.Config.EmbeddingModel, testkit.UpgradeFakeModelIDAlpha; got != want {
 		t.Errorf("Config.EmbeddingModel = %q; want %q (config still returned)", got, want)

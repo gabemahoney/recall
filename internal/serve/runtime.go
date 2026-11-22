@@ -41,6 +41,12 @@ package serve
 // running workers pick it up on the next drain — none of them require
 // process restart to reach the network.
 //
+// WithSemanticSearch(false) bypasses all backend resolution and starts
+// only propagation in phase one. Before opening for writes it refuses an
+// unfinished model upgrade through the canonical read-only state reader.
+// The held switch also skips Topic reconciliation and embedding in phase
+// two, while clean-up, its expired-lease sweep and vector passes still run.
+//
 // # Embedder gate
 //
 // OpenRuntime creates the process's one embedder gate (internal/embedgate)
@@ -222,6 +228,10 @@ type Runtime struct {
 	// supervisor's durable state below it.
 	stateDir string
 
+	// semanticSearchOff is fixed before any worker starts. Keeping the
+	// disabled bit makes existing callers and literal runtimes default on.
+	semanticSearchOff bool
+
 	// topicUpgradeHold is the message-upgrade signal the Topic clean-up
 	// and vector-pass workers read: true while a message upgrade
 	// runs. StartTopicBackground sets it from the routing decision (an
@@ -237,10 +247,11 @@ type Runtime struct {
 }
 
 // OpenRuntime opens the SQLite store at stateDir, resolves the
-// embedder + optional LLM sidecar from the internal/config env
-// seams, and starts each background worker whose dependencies
-// resolved cleanly. See the degradation posture note in the file
-// header for exactly which failures are fatal vs. degraded.
+// embedder + optional LLM sidecar from the internal/config env seams when
+// semantic search is on, and starts each allowed background worker whose
+// dependencies resolved cleanly. While off, it checks for an unfinished
+// upgrade read-only before any startup write. See the degradation posture
+// note in the file header for which failures are fatal vs. degraded.
 //
 // logSink receives operator-facing warning lines when a worker is
 // degraded (backend unavailable, worker constructor rejected, etc.).
@@ -249,7 +260,7 @@ type Runtime struct {
 // whole line per Write (worker.ChunkOptions.Log), so it must accept
 // concurrent writes; serve passes its stderr. Pass io.Discard to
 // suppress.
-func OpenRuntime(ctx context.Context, stateDir string, logSink io.Writer) (*Runtime, error) {
+func OpenRuntime(ctx context.Context, stateDir string, logSink io.Writer, opts ...RuntimeOption) (*Runtime, error) {
 	if stateDir == "" {
 		return nil, errors.New("serve.OpenRuntime: state directory is required")
 	}
@@ -257,11 +268,20 @@ func OpenRuntime(ctx context.Context, stateDir string, logSink io.Writer) (*Runt
 		logSink = io.Discard
 	}
 
+	rt := &Runtime{workerStopTimeout: DefaultWorkerStopTimeout, stateDir: stateDir}
+	for _, opt := range opts {
+		opt(rt)
+	}
+	if !rt.SemanticSearchEnabled() {
+		if err := checkSemanticOffStartup(ctx, stateDir); err != nil {
+			return nil, err
+		}
+	}
 	s, err := store.Open(stateDir)
 	if err != nil {
 		return nil, fmt.Errorf("serve.OpenRuntime: %w", err)
 	}
-	rt := &Runtime{Store: s, workerStopTimeout: DefaultWorkerStopTimeout, stateDir: stateDir}
+	rt.Store = s
 
 	// The embedder gate exists before any worker starts and
 	// whether or not an embedder resolves: phase-two producers take it from
@@ -276,28 +296,28 @@ func OpenRuntime(ctx context.Context, stateDir string, logSink io.Writer) (*Runt
 	// we skip both (chunk worker is meaningless without an
 	// embedder even though the LLM Resolver is optional) and leave
 	// the summary worker on its independent gate.
-	emb, embErr := rt.resolveEmbedder()
-	switch {
-	case embErr != nil:
-		warn(logSink, "embed/chunk workers disabled: embedder resolver failed: %v", embErr)
-	case emb == nil:
-		warn(logSink, "embed/chunk workers disabled: no embedder configured")
-	default:
-		rt.Embedder = emb
-		if err := rt.startEmbedWorker(ctx, emb, logSink); err != nil {
-			warn(logSink, "embed worker disabled: %v", err)
+	if rt.SemanticSearchEnabled() {
+		emb, embErr := rt.resolveEmbedder()
+		switch {
+		case embErr != nil:
+			warn(logSink, "embed/chunk workers disabled: embedder resolver failed: %v", embErr)
+		case emb == nil:
+			warn(logSink, "embed/chunk workers disabled: no embedder configured")
+		default:
+			rt.Embedder = emb
+			if err := rt.startEmbedWorker(ctx, emb, logSink); err != nil {
+				warn(logSink, "embed worker disabled: %v", err)
+			}
+			if err := rt.startChunkWorker(ctx, emb, logSink); err != nil {
+				warn(logSink, "chunk worker disabled: %v", err)
+			}
 		}
-		if err := rt.startChunkWorker(ctx, emb, logSink); err != nil {
-			warn(logSink, "chunk worker disabled: %v", err)
-		}
-	}
 
-	// Summary worker gates on the LLM sidecar independently: the
-	// llama-server client's loopback discipline may reject a
-	// mis-configured RECALL_LLM_ENDPOINT even when the embedder is
-	// happy. Failure here does not affect the other workers.
-	if err := rt.startSummaryWorker(ctx, logSink); err != nil {
-		warn(logSink, "summary worker disabled: %v", err)
+		// While on, summary gates on the LLM independently of the
+		// embedder. While off, neither sidecar is even resolved.
+		if err := rt.startSummaryWorker(ctx, logSink); err != nil {
+			warn(logSink, "summary worker disabled: %v", err)
+		}
 	}
 
 	// Edit/Delete propagation workers: these
@@ -315,6 +335,48 @@ func OpenRuntime(ctx context.Context, stateDir string, logSink io.Writer) (*Runt
 		warn(logSink, "delete-propagate worker disabled: %v", err)
 	}
 	return rt, nil
+}
+
+// RuntimeOption configures construction before the store or workers open.
+type RuntimeOption func(*Runtime)
+
+// WithSemanticSearch holds serve's accepted startup switch. Omitting the
+// option keeps semantic search on; the runtime never re-reads the config.
+func WithSemanticSearch(enabled bool) RuntimeOption {
+	return func(rt *Runtime) { rt.semanticSearchOff = !enabled }
+}
+
+// SemanticSearchEnabled reports the switch held for this runtime's lifetime.
+// Runtimes constructed without an option retain the default-on behavior.
+func (rt *Runtime) SemanticSearchEnabled() bool {
+	return rt == nil || !rt.semanticSearchOff
+}
+
+// ErrSemanticOffUpgrade is the off-start refusal, emitted before a writable
+// open, migration, worker start or any other startup write.
+var ErrSemanticOffUpgrade = errors.New("recall serve: semantic search is off, but a model upgrade is unfinished: turn semantic search on to finish or cancel it (see the upgrade runbook), then turn it off")
+
+func checkSemanticOffStartup(ctx context.Context, stateDir string) (err error) {
+	s, err := store.OpenReadOnly(stateDir)
+	if errors.Is(err, store.ErrNoDatabase) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("serve.OpenRuntime: check unfinished upgrade: %w", err)
+	}
+	defer func() {
+		if closeErr := s.Close(); closeErr != nil && err == nil {
+			err = fmt.Errorf("serve.OpenRuntime: close upgrade check: %w", closeErr)
+		}
+	}()
+	row, err := availability.NewUpgradeStateReader(s.DB()).Read(ctx)
+	if err != nil {
+		return fmt.Errorf("serve.OpenRuntime: check unfinished upgrade: %w", err)
+	}
+	if row.InProgress {
+		return ErrSemanticOffUpgrade
+	}
+	return nil
 }
 
 // ResolveDeployment resolves the deployment once over the runtime's
@@ -344,6 +406,8 @@ func (rt *Runtime) ResolveDeployment(ctx context.Context, cfg core.DeploymentCon
 // serve; it is never called from OpenRuntime or by a one-shot command. Design:
 // docs/architecture/topics.md, "Clean-up and the expired-lease sweep" and
 // "Vector-pass store APIs".
+// While semantic search is off, decision is ignored: no routing took place,
+// no Topic model is reconciled, and no embedding subscription or worker starts.
 //
 // The sequence, in order:
 //
@@ -382,22 +446,24 @@ func (rt *Runtime) StartTopicBackground(ctx context.Context, decision startup.De
 	if logSink == nil {
 		logSink = io.Discard
 	}
-	rt.topicUpgradeHold.Store(decision.Kind == startup.KindUpgrade || decision.Kind == startup.KindResumeUpgrade)
+	rt.topicUpgradeHold.Store(rt.SemanticSearchEnabled() && (decision.Kind == startup.KindUpgrade || decision.Kind == startup.KindResumeUpgrade))
 
-	var activeModel string
-	if rt.Embedder != nil {
-		var ok bool
-		var err error
-		activeModel, ok, err = rt.Store.GetActiveModelID(ctx)
-		if err != nil {
-			return fmt.Errorf("serve.Runtime.StartTopicBackground: reconcile Topic model: read active model: %w", err)
+	if rt.SemanticSearchEnabled() {
+		var activeModel string
+		if rt.Embedder != nil {
+			var ok bool
+			var err error
+			activeModel, ok, err = rt.Store.GetActiveModelID(ctx)
+			if err != nil {
+				return fmt.Errorf("serve.Runtime.StartTopicBackground: reconcile Topic model: read active model: %w", err)
+			}
+			if !ok {
+				return errors.New("serve.Runtime.StartTopicBackground: reconcile Topic model: active model is unset")
+			}
 		}
-		if !ok {
-			return errors.New("serve.Runtime.StartTopicBackground: reconcile Topic model: active model is unset")
+		if err := worker.ReconcileTopicModel(ctx, rt.Store, decision, activeModel, rt.Embedder); err != nil {
+			return fmt.Errorf("serve.Runtime.StartTopicBackground: reconcile Topic model: %w", err)
 		}
-	}
-	if err := worker.ReconcileTopicModel(ctx, rt.Store, decision, activeModel, rt.Embedder); err != nil {
-		return fmt.Errorf("serve.Runtime.StartTopicBackground: reconcile Topic model: %w", err)
 	}
 
 	w, err := worker.NewTopicCleanup(worker.TopicCleanupOptions{
@@ -425,7 +491,7 @@ func (rt *Runtime) StartTopicBackground(ctx context.Context, decision startup.De
 		return fmt.Errorf("serve.Runtime.StartTopicBackground: %w", err)
 	}
 	rt.workers = append(rt.workers, passes)
-	if rt.Embedder != nil {
+	if rt.SemanticSearchEnabled() && rt.Embedder != nil {
 		wake, unsubscribe := rt.Store.SubscribeTopicWrites()
 		embedWorker, err := worker.NewTopicEmbed(worker.TopicEmbedOptions{
 			Store: rt.Store, Embedder: rt.Embedder, Gate: rt.embedGate,
@@ -718,6 +784,8 @@ func (rt *Runtime) startDeletePropagateWorker(ctx context.Context) error {
 // reports down with the standard reason string. logSink also receives
 // initial panic stacks and counted probe summaries (Probes.Log). logSink==nil is
 // treated as io.Discard.
+// While semantic search is off, both sidecar seams stay nil without resolving
+// their environment settings; the remaining probes are wired as usual.
 //
 // The returned *availability.Probes satisfies core.StatusProvider —
 // callers pass it to both the MCP recall_status closure (via
@@ -731,16 +799,19 @@ func (rt *Runtime) BuildAvailabilityProbes(logSink io.Writer) *availability.Prob
 	// helper serves resident-process and one-shot CLI paths so a
 	// fake-tier deployment (unit-tier seam / acceptance harness) does
 	// not silently probe a TEI endpoint that isn't running.
-	embHealth := resolveEmbedderHealth(logSink)
+	var embHealth availability.HealthChecker
 	var chunkHealth availability.HealthChecker
-	if endpoint, lerr := config.ResolveLLMEndpoint(""); lerr == nil {
-		if c, cerr := llm.New(llm.Options{BaseURL: endpoint}); cerr == nil {
-			chunkHealth = c
+	if rt.SemanticSearchEnabled() {
+		embHealth = resolveEmbedderHealth(logSink)
+		if endpoint, lerr := config.ResolveLLMEndpoint(""); lerr == nil {
+			if c, cerr := llm.New(llm.Options{BaseURL: endpoint}); cerr == nil {
+				chunkHealth = c
+			} else {
+				warn(logSink, "status: llama-server health seam disabled: %v", cerr)
+			}
 		} else {
-			warn(logSink, "status: llama-server health seam disabled: %v", cerr)
+			warn(logSink, "status: llama-server health seam disabled: %v", lerr)
 		}
-	} else {
-		warn(logSink, "status: llama-server health seam disabled: %v", lerr)
 	}
 	var db *sql.DB
 	var supervisor *availability.SupervisorStateReader

@@ -403,9 +403,11 @@ the pairing.
 
 ### The loop
 
-The loop and its first expired-lease sweep start only after startup's Topic model
-reconciliation succeeds, or is skipped because no embedder resolved
+With semantic search on (including when the key is absent), the loop and
+its first expired-lease sweep start after Topic model reconciliation
+succeeds, or is skipped because no embedder resolved
 ([The current Topic model](topics-storage.md#the-current-topic-model)).
+For off startup, see [Where it starts and stops](#where-it-starts-and-stops).
 
 The worker rechecks stop, pause and upgrade holds after discovery, before
 starting any kind of batch. `Step` makes at most one batch's progress. Row
@@ -436,8 +438,9 @@ handling).
 
 No clean-up batch runs while a message upgrade runs: the upgrade engine
 rewrites message state in the same store and should not compete with
-clean-up for the write lock. `Runtime.StartTopicBackground` sets the hold
-from the routing decision (an upgrade or a resume of one, and no other), so it
+clean-up for the write lock. With semantic search on,
+`Runtime.StartTopicBackground` sets the hold from the routing decision
+(an upgrade or a resume of one, and no other), so it
 is set before the engine begins, and serve calls `ReleaseTopicUpgradeHold`
 when the engine returns successfully. After an engine failure serve shuts down
 and the hold stays. The hold pauses batches only; the sweep keeps running.
@@ -466,14 +469,14 @@ clean-up. A failure on one owner does not stop the others.
 
 ### Where it starts and stops
 
-`serve.Runtime.StartTopicBackground(ctx, decision, log)` starts the worker. serve
-calls it once, in `cmd/recall/serve.go`, after startup routing has finished its
-work (a cancelled upgrade's row cleared, the normal route's orphan cleanup run)
-and after the connectors start. It is never called from `OpenRuntime`: that
-runs before routing, when the upgrade hold is not yet known, and it is also what
-every command that opens a runtime calls, so none of them starts Topic
-background writes. It runs in every serve,
-with or without an embedder, because it needs only the store.
+`serve.Runtime.StartTopicBackground(ctx, decision, log)` starts the worker.
+Serve calls it once, in `cmd/recall/serve.go`, after the connectors start.
+With semantic search on, routing has already finished its work (a cancelled
+upgrade's row cleared, the normal route's orphan cleanup run). Off startup
+follows [Semantic search switch](semantic-search.md#semantic-search-switch).
+The worker runs in every serve, with or without an embedder, because it needs
+only the store. `OpenRuntime` never starts Topic background work; while on,
+it runs before routing, when the upgrade hold is not yet known.
 
 The worker is a runtime worker started with serve's run context. On shutdown serve
 cancels that context, which ends an in-flight transaction (rolled back), waits

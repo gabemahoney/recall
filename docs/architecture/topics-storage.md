@@ -174,14 +174,15 @@ The start number distinguishes values first given an embedding outcome before
 an upgrade from those first given one during it. The phase and progress fields
 are durable bookkeeping; recording `topic_reembed` does not itself process values.
 
+With semantic search on (including when the key is absent),
 `Runtime.StartTopicBackground` runs `worker.ReconcileTopicModel` synchronously
 after routing, and after a cancel has cleared the message upgrade row. It
 commits before the Topic clean-up worker and its expired-lease sweep start,
-then the vector-pass worker starts in every serve, followed by the Topic
-embed worker when an embedder resolved, before `upgrade.Run`. The embed
-worker does not wait for the sweep to finish.
-Thus the incoming model is recorded before any Topic
-embedding with it, and the engine never waits for this start write.
+then the vector-pass worker starts, followed by the Topic embed worker when
+an embedder resolved, before `upgrade.Run`. The embed worker does not wait
+for the sweep to finish. Thus the incoming model is recorded before any
+Topic embedding with it, and the engine never waits for this start write.
+For off startup, see [Semantic search switch](semantic-search.md#semantic-search-switch).
 
 Reconciliation reads the singleton once under the write lock and applies at
 most one write on that snapshot. It does not scan Topic values or indexes or
@@ -230,13 +231,13 @@ writes a value row, lexical index or vector. A later normal start finding
 `message_upgrade` for an already active incoming model makes the same phase
 start through reconciliation.
 
-Without a resolved embedder reconciliation reads and writes nothing; clean-up,
-vector passes and every operation other than semantic and hybrid search still
-run. Any reconciliation failure stops startup before Topic background work and the
-upgrade engine start. `OpenRuntime` runs before routing and never reconciles
-this record; neither does a one-shot CLI call.
+On a degraded on start without a resolved embedder, reconciliation reads and
+writes nothing; clean-up, vector passes and every operation other than
+semantic and hybrid search still run. Any reconciliation failure stops
+startup before Topic background work and the upgrade engine start.
+`OpenRuntime` never reconciles this record; neither does a one-shot CLI call.
 
-The binary can reach this no-embedder path with a valid explicit
+The binary can reach this degraded on path with a valid explicit
 `model_config.yaml`: an unresolved client gives an indeterminate config probe,
 and normal, first-run and cancel routes can continue degraded. First-run
 initialization records the declared message model but does not reconcile a

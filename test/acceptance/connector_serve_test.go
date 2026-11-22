@@ -2,6 +2,8 @@ package acceptance
 
 // Serve runs every enabled connector instance, and status reports
 // their health (serve wiring).
+// With semantic search off, inserts and propagated edits/deletes still land,
+// leaving embed/chunk work durable without any sidecar requests.
 //
 // Covered here, through a real serve over two copies of the JSONL main
 // fixture (instances ConnectorsInstanceWork and ConnectorsInstanceHome)
@@ -43,6 +45,7 @@ package acceptance
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"reflect"
@@ -54,11 +57,121 @@ import (
 
 	"github.com/gabemahoney/recall/internal/availability"
 	"github.com/gabemahoney/recall/internal/config"
+	"github.com/gabemahoney/recall/internal/coretype"
 	"github.com/gabemahoney/recall/internal/ident"
 	"github.com/gabemahoney/recall/internal/ingest"
+	"github.com/gabemahoney/recall/internal/ingest/jsonl"
 	"github.com/gabemahoney/recall/internal/store"
 	"github.com/gabemahoney/recall/testkit"
 )
+
+func TestConnectorServe_SemanticOffKeepsInsertAndEditWork(t *testing.T) {
+	t.Parallel()
+	var inserts, changes []testkit.JSONLRecord
+	for _, r := range testkit.JSONLMainRecords {
+		if r.Kind == jsonl.KindEdit || r.Kind == jsonl.KindDelete {
+			changes = append(changes, r)
+		} else {
+			inserts = append(inserts, r)
+		}
+	}
+	path := testkit.WriteJSONLSource(t, testkit.RenderJSONLFile(inserts...))
+	dir := t.TempDir()
+	testkit.WithSemanticSearchConfig(t, dir, "off", "")
+	tei, llama := testkit.StartFakeTEIServer(t), testkit.StartFakeLlamaServer(t)
+	srv, err := testkit.StartServe(t, testkit.ServeOptions{
+		StateDir:   dir,
+		Env:        []string{config.EmbedderEnvVar + "=" + config.EmbedderTierTEI, config.TEIEndpointEnvVar + "=" + tei.URL, config.LLMEndpointEnvVar + "=" + llama.URL},
+		Connectors: ptr(testkit.ConnectorsSingleCycle(path, testkit.ConnectorsServeCycleInterval)),
+		Visibility: ptr(testkit.VisibilityEmpty()),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	instance := testkit.ConnectorsInstanceWork
+	wantIDs := mainFixtureStoredIDs()
+	deleted := testkit.JSONLExternalID(testkit.JSONLChannelOne, testkit.JSONLMsgDeleted)
+	beforeIDs := slices.Clone(wantIDs)
+	beforeIDs = append(beforeIDs, deleted)
+	slices.Sort(beforeIDs)
+	waitInstanceItems(t, ctx, dir, instance, func(ids []string) bool { return reflect.DeepEqual(ids, beforeIDs) }, "initial inserts")
+	s, err := store.OpenReadOnly(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	count := func(kind coretype.PendingKind) store.PendingCounts {
+		t.Helper()
+		n, err := s.CountPending(ctx, kind)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	// Each insert queues one embed and one chunk job. JSONLMsgThreadRoot
+	// precedes JSONLMsgThreadReply, whose late-root re-key adds one chunk
+	// job and no embed job (ingester-chunk-worker.md, "Thread keys").
+	insertWork := []struct {
+		kind    coretype.PendingKind
+		pending int
+	}{
+		{coretype.PendingEmbed, len(beforeIDs)},
+		{coretype.PendingChunk, len(beforeIDs) + 1},
+	}
+	for _, want := range insertWork {
+		if got := count(want.kind); got != (store.PendingCounts{Pending: want.pending}) {
+			t.Fatalf("insert %s=%+v; want %d pending", want.kind, got, want.pending)
+		}
+	}
+	// Appending the fixture's edit separately exposes its one additional
+	// embed job and one additional chunk job from PropagateEdit.
+	for _, r := range changes {
+		if r.Kind == jsonl.KindEdit {
+			testkit.AppendJSONLSource(t, path, r)
+		}
+	}
+	editID := testkit.JSONLExternalID(testkit.JSONLChannelOne, testkit.JSONLMsgEdited)
+	testkit.WaitTopicCondition(t, "served edit propagation", func() (bool, string) {
+		it, err := s.LookupItemByExternalID(ctx, instance, editID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return it.Text == testkit.JSONLTextEditedFinal && count(coretype.PendingEditPropagate).Done == 1, it.Text
+	})
+	for _, want := range insertWork {
+		if got := count(want.kind); got != (store.PendingCounts{Pending: want.pending + 1}) {
+			t.Fatalf("edit %s=%+v; want %d pending", want.kind, got, want.pending+1)
+		}
+	}
+	for _, r := range changes {
+		if r.Kind == jsonl.KindDelete {
+			testkit.AppendJSONLSource(t, path, r)
+		}
+	}
+	waitInstanceItems(t, ctx, dir, instance, func(ids []string) bool { return reflect.DeepEqual(ids, wantIDs) }, "delete propagation")
+	testkit.WaitTopicCondition(t, "delete queue completion", func() (bool, string) {
+		n := count(coretype.PendingDeletePropagate)
+		return n == (store.PendingCounts{Done: 1}), fmt.Sprint(n)
+	})
+	semanticOffResidentCalls(t, srv)
+	if err := srv.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.LookupItemByExternalID(ctx, instance, deleted); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("deleted item remains: %v", err)
+	}
+	// PropagateDelete adds a chunk job only for survivors of a dissolved
+	// chunk. No chunks were built while off, so both counts stay unchanged.
+	for _, want := range insertWork {
+		if got := count(want.kind); got != (store.PendingCounts{Pending: want.pending + 1}) {
+			t.Errorf("work not durable at shutdown: %s=%+v; want %d pending", want.kind, got, want.pending+1)
+		}
+	}
+	if tei.Requests() != 0 || llama.Requests() != 0 {
+		t.Fatalf("connector off requests: TEI=%d LLM=%d", tei.Requests(), llama.Requests())
+	}
+}
 
 const (
 	// connectorServeTimeout bounds one connector serve test.

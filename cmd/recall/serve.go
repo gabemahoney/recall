@@ -176,11 +176,6 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			// exits non-zero via main. No fault case touches the DB
 			// or writes upgrade state.
 			//
-			// The Prober is a TEI (or fake) client resolved via the
-			// same env-var seam OpenRuntime will use for the workers;
-			// resolving here and again inside OpenRuntime is a small
-			// double-cost paid once at startup so this file stays free
-			// of the *store.Store handle the routing decision needs.
 			// query-log switch, resolved ONCE per process at
 			// startup. Unlike the embedder's degrade-and-continue
 			// posture, an invalid RECALL_QUERY_LOG HARD-FAILS the
@@ -267,11 +262,18 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			// The first consumer of the snapshot is the MCP Topic closure
 			// (buildTopicUsageClosure), through rt.TopicsConfig below.
 
-			mcProber, mcResolveErr := resolveEmbedder()
-			mcResult, err := config.LoadModelConfig(
-				cmd.Context(), stateDir, serve.RequiredEmbeddingDim,
-				coreEmbedderProber{e: mcProber},
-			)
+			// Hold this one strict snapshot for the process lifetime. While
+			// off, even invalid backend environment values are ignored.
+			mcConfig, err := config.ReadModelConfig(stateDir)
+			var mcProber core.Embedder
+			var mcResolveErr error
+			if mcConfig.SemanticSearch && !errors.Is(err, config.ErrInvalidSemanticSearch) {
+				mcProber, mcResolveErr = resolveEmbedder()
+			}
+			if err == nil {
+				_, err = config.ProbeModelConfig(cmd.Context(), mcConfig,
+					serve.RequiredEmbeddingDim, coreEmbedderProber{e: mcProber})
+			}
 			if err != nil {
 				// Preserve the resolver's existing error priority and text
 				// when no valid declared model is available. Only a valid
@@ -307,8 +309,12 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			// lines about degraded backends go to stderr so an
 			// operator sees them without them being mixed into any
 			// future stdout channel we might add.
-			rt, err := serve.OpenRuntime(runCtx, stateDir, stderr)
+			rt, err := serve.OpenRuntime(runCtx, stateDir, stderr, serve.WithSemanticSearch(mcConfig.SemanticSearch))
 			if err != nil {
+				if errors.Is(err, serve.ErrSemanticOffUpgrade) {
+					fmt.Fprintln(stderr, err)
+					return &reportedError{err: err}
+				}
 				return err
 			}
 			// teardown is the one place the runtime closes
@@ -406,124 +412,130 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			//                     upgrade-state row, delete the abandoned
 			//                     target's partial vectors, and proceed
 			//                     as a normal startup.
-			decision, err := startup.DecideStartup(
-				runCtx,
-				mcResult.Config.EmbeddingModel,
-				rt.Store,
-				availability.NewUpgradeStateReader(rt.Store.DB()),
-			)
-			if err != nil {
-				return err
-			}
-			// The upgrade engine runs
-			// concurrently with the host. The surfaces must stay
-			// up during the upgrade window so a caller
-			// (operator, dashboard, MCP client) receives the
-			// status (live done/total) and the byte-identical
-			// "upgrade in progress" refusal on every query / annotate
-			// hit. The sequence:
-			//
-			//   1. Route + validate (log lines, ensure embedder is
-			//      available for upgrade paths).
-			//   2. Build availability probes, bind rt.Availability +
-			//      rt.SetSinkAvailability. This yields byte-identical
-			//      refusal reasons on both surfaces
-			//      including on the durable canonical record (live
-			//      done/total via UpgradeStateReader on every Status()).
-			//   3. Start the connector scheduler and launch host.Run in
-			//      a goroutine (MCP surface up).
-			//   4. If upgrade path: launch upgrade.Run in a goroutine.
-			//      On a nil return, keep serving. On failure, drive
-			//      teardown with the causal error. Aborted upgrade →
-			//      the flip has not committed → with model_config.yaml
-			//      unchanged, the next boot routes back into the
-			//      upgrade (KindResumeUpgrade once the in-progress row
-			//      is written).
-			isUpgradePath := decision.Kind == startup.KindUpgrade || decision.Kind == startup.KindResumeUpgrade
+			// Off has no routing decision. In particular it must never use
+			// the normal route as a stand-in, since that deletes vectors.
+			var decision startup.Decision
+			var isUpgradePath bool
 			var upgradeDeps upgrade.EngineDeps
 			var upgradeParams upgrade.Params
-			switch decision.Kind {
-			case startup.KindNormalStartup:
-				fmt.Fprintf(stderr, "recall serve: startup routing: normal (active=%q)\n",
-					decision.PriorActiveModelID)
-				// Orphan cleanup: a
-				// prior process may have crashed between the flip
-				// commit and the deferred deletion pass, leaving
-				// vec0 rows tagged with a superseded model_id. The
-				// KNN filter keeps them unreachable, but the
-				// "zero old-model rows" invariant requires
-				// their removal on the next boot. Idempotent — a
-				// no-op when nothing to clean.
-				if err := upgrade.OrphanCleanup(runCtx, rt.Store); err != nil {
-					fmt.Fprintf(stderr, "recall serve: orphan cleanup: %v\n", err)
+			if rt.SemanticSearchEnabled() {
+				decision, err = startup.DecideStartup(
+					runCtx,
+					mcConfig.EmbeddingModel,
+					rt.Store,
+					availability.NewUpgradeStateReader(rt.Store.DB()),
+				)
+				if err != nil {
+					return err
 				}
-			case startup.KindFirstRunInit:
-				fmt.Fprintf(stderr, "recall serve: startup routing: first-run initialization (active=%q)\n",
-					decision.ConfigModelID)
-			case startup.KindCancelUpgrade:
-				// Rollback: the config names the active model,
-				// so abandon the pending target, cancel the upgrade
-				// and continue serving on the active model. A failure to
-				// clear the upgrade-state row is fatal: exit non-zero;
-				// the row is still set, so the next boot routes back
-				// here. A failure to delete the abandoned target's
-				// partial vectors after the clear committed is logged,
-				// not fatal (like the normal route's orphan cleanup
-				// above and the engine's nothing-to-flip cleanup): the
-				// cancellation took effect, those rows are never
-				// queried, and the next boot routes to normal startup,
-				// whose orphan cleanup retries the deletion.
-				deleted, err := upgrade.CancelPendingUpgrade(runCtx, rt.Store, availability.NewUpgradeStateWriter(rt.Store.DB()))
-				cleanupFailed := errors.Is(err, upgrade.ErrAbandonedVectorsNotDeleted)
-				if err != nil && !cleanupFailed {
-					return fmt.Errorf("recall serve: cancel pending upgrade: %w", err)
-				}
-				fmt.Fprintf(stderr,
-					"recall serve: startup routing: cancelled pending upgrade %s because model_config.yaml now names the active model %q; continuing on the active model\n",
-					cancelledUpgradeSummary(decision.UpgradeState.TargetModelID, deleted,
-						decision.UpgradeState.Done, decision.UpgradeState.Total, cleanupFailed),
-					decision.ConfigModelID)
-				if cleanupFailed {
+				// The upgrade engine runs
+				// concurrently with the host. The surfaces must stay
+				// up during the upgrade window so a caller
+				// (operator, dashboard, MCP client) receives the
+				// status (live done/total) and the byte-identical
+				// "upgrade in progress" refusal on every query / annotate
+				// hit. The sequence:
+				//
+				//   1. Route + validate (log lines, ensure embedder is
+				//      available for upgrade paths).
+				//   2. Build availability probes, bind rt.Availability +
+				//      rt.SetSinkAvailability. This yields byte-identical
+				//      refusal reasons on both surfaces
+				//      including on the durable canonical record (live
+				//      done/total via UpgradeStateReader on every Status()).
+				//   3. Start the connector scheduler and launch host.Run in
+				//      a goroutine (MCP surface up).
+				//   4. If upgrade path: launch upgrade.Run in a goroutine.
+				//      On a nil return, keep serving. On failure, drive
+				//      teardown with the causal error. Aborted upgrade →
+				//      the flip has not committed → with model_config.yaml
+				//      unchanged, the next boot routes back into the
+				//      upgrade (KindResumeUpgrade once the in-progress row
+				//      is written).
+				isUpgradePath = decision.Kind == startup.KindUpgrade || decision.Kind == startup.KindResumeUpgrade
+				switch decision.Kind {
+				case startup.KindNormalStartup:
+					fmt.Fprintf(stderr, "recall serve: startup routing: normal (active=%q)\n",
+						decision.PriorActiveModelID)
+					// Orphan cleanup: a
+					// prior process may have crashed between the flip
+					// commit and the deferred deletion pass, leaving
+					// vec0 rows tagged with a superseded model_id. The
+					// KNN filter keeps them unreachable, but the
+					// "zero old-model rows" invariant requires
+					// their removal on the next boot. Idempotent — a
+					// no-op when nothing to clean.
+					if err := upgrade.OrphanCleanup(runCtx, rt.Store); err != nil {
+						fmt.Fprintf(stderr, "recall serve: orphan cleanup: %v\n", err)
+					}
+				case startup.KindFirstRunInit:
+					fmt.Fprintf(stderr, "recall serve: startup routing: first-run initialization (active=%q)\n",
+						decision.ConfigModelID)
+				case startup.KindCancelUpgrade:
+					// Rollback: the config names the active model,
+					// so abandon the pending target, cancel the upgrade
+					// and continue serving on the active model. A failure to
+					// clear the upgrade-state row is fatal: exit non-zero;
+					// the row is still set, so the next boot routes back
+					// here. A failure to delete the abandoned target's
+					// partial vectors after the clear committed is logged,
+					// not fatal (like the normal route's orphan cleanup
+					// above and the engine's nothing-to-flip cleanup): the
+					// cancellation took effect, those rows are never
+					// queried, and the next boot routes to normal startup,
+					// whose orphan cleanup retries the deletion.
+					deleted, err := upgrade.CancelPendingUpgrade(runCtx, rt.Store, availability.NewUpgradeStateWriter(rt.Store.DB()))
+					cleanupFailed := errors.Is(err, upgrade.ErrAbandonedVectorsNotDeleted)
+					if err != nil && !cleanupFailed {
+						return fmt.Errorf("recall serve: cancel pending upgrade: %w", err)
+					}
 					fmt.Fprintf(stderr,
-						"recall serve: cancel pending upgrade: %v; the leftover vectors are never queried, and the next start's orphan cleanup deletes them\n",
-						err)
+						"recall serve: startup routing: cancelled pending upgrade %s because model_config.yaml now names the active model %q; continuing on the active model\n",
+						cancelledUpgradeSummary(decision.UpgradeState.TargetModelID, deleted,
+							decision.UpgradeState.Done, decision.UpgradeState.Total, cleanupFailed),
+						decision.ConfigModelID)
+					if cleanupFailed {
+						fmt.Fprintf(stderr,
+							"recall serve: cancel pending upgrade: %v; the leftover vectors are never queried, and the next start's orphan cleanup deletes them\n",
+							err)
+					}
+				case startup.KindUpgrade, startup.KindResumeUpgrade:
+					// Validate: rt.Embedder must be bound to the incoming
+					// (config-declared) model since the engine calls
+					// through it under the new model ID. Config already
+					// validated the declared model (mcConfig). An unresolved
+					// embedder permits a degraded normal or first-run start,
+					// but cannot perform an upgrade or resume one.
+					if rt.Embedder == nil {
+						return fmt.Errorf("recall serve: upgrade required but no embedder resolved (config=%q, active=%q) — cannot proceed",
+							decision.ConfigModelID, decision.PriorActiveModelID)
+					}
+					if decision.Kind == startup.KindResumeUpgrade {
+						fmt.Fprintf(stderr,
+							"recall serve: startup routing: resume interrupted upgrade (in-progress, done=%d, total=%d, old=%q, new=%q)\n",
+							decision.UpgradeState.Done, decision.UpgradeState.Total,
+							decision.PriorActiveModelID, decision.ConfigModelID)
+					} else {
+						fmt.Fprintf(stderr,
+							"recall serve: startup routing: upgrade required (old=%q, new=%q); will run upgrade engine concurrently with host\n",
+							decision.PriorActiveModelID, decision.ConfigModelID)
+					}
+					upgradeDeps = upgrade.EngineDeps{
+						DB:          rt.Store.DB(),
+						Store:       rt.Store,
+						Embedder:    rt.Embedder,
+						StateReader: availability.NewUpgradeStateReader(rt.Store.DB()),
+						StateWriter: availability.NewUpgradeStateWriter(rt.Store.DB()),
+						Log:         stderr,
+						EmbedGate:   rt.EmbedGate(),
+					}
+					upgradeParams = upgrade.Params{
+						OldModelID: decision.PriorActiveModelID,
+						NewModelID: decision.ConfigModelID,
+					}
+				default:
+					return fmt.Errorf("unrecognized startup decision: %s", decision.Kind)
 				}
-			case startup.KindUpgrade, startup.KindResumeUpgrade:
-				// Validate: rt.Embedder must be bound to the incoming
-				// (config-declared) model since the engine calls
-				// through it under the new model ID. Config already
-				// validated the declared model (mcResult). An unresolved
-				// embedder permits a degraded normal or first-run start,
-				// but cannot perform an upgrade or resume one.
-				if rt.Embedder == nil {
-					return fmt.Errorf("recall serve: upgrade required but no embedder resolved (config=%q, active=%q) — cannot proceed",
-						decision.ConfigModelID, decision.PriorActiveModelID)
-				}
-				if decision.Kind == startup.KindResumeUpgrade {
-					fmt.Fprintf(stderr,
-						"recall serve: startup routing: resume interrupted upgrade (in-progress, done=%d, total=%d, old=%q, new=%q)\n",
-						decision.UpgradeState.Done, decision.UpgradeState.Total,
-						decision.PriorActiveModelID, decision.ConfigModelID)
-				} else {
-					fmt.Fprintf(stderr,
-						"recall serve: startup routing: upgrade required (old=%q, new=%q); will run upgrade engine concurrently with host\n",
-						decision.PriorActiveModelID, decision.ConfigModelID)
-				}
-				upgradeDeps = upgrade.EngineDeps{
-					DB:          rt.Store.DB(),
-					Store:       rt.Store,
-					Embedder:    rt.Embedder,
-					StateReader: availability.NewUpgradeStateReader(rt.Store.DB()),
-					StateWriter: availability.NewUpgradeStateWriter(rt.Store.DB()),
-					Log:         stderr,
-					EmbedGate:   rt.EmbedGate(),
-				}
-				upgradeParams = upgrade.Params{
-					OldModelID: decision.PriorActiveModelID,
-					NewModelID: decision.ConfigModelID,
-				}
-			default:
-				return fmt.Errorf("unrecognized startup decision: %s", decision.Kind)
 			}
 
 			// availability provider for the resident-process

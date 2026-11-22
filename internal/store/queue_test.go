@@ -1,11 +1,13 @@
 // pending_work queue tests: durability across reopen, the enqueued_at
 // clock seam, the kind and status CHECK constraints, and the claim
-// order after store.RetryPendingLast. The workers' use of the queue is
-// tested in internal/worker.
+// order after store.RetryPendingLast, plus per-kind claims and counts under
+// an older mixed-kind backlog. The workers' use of the queue is tested in
+// internal/worker.
 package store
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -209,6 +211,77 @@ func TestQueue_AllKindsAccepted(t *testing.T) {
 			t.Errorf("EnqueuePending(%q): %v", k, err)
 		}
 	}
+}
+
+func TestQueue_PerKindClaimsAndCounts(t *testing.T) {
+	s := openSchemaStore(t)
+	ctx := t.Context()
+	const backlog = 4096
+	// All semantic work predates propagation, including the terminal rows.
+	csExec(t, s.DB(), `WITH RECURSIVE backlog(n) AS (
+		VALUES(1) UNION ALL SELECT n + 1 FROM backlog WHERE n < ?
+	) INSERT INTO pending_work (kind, payload_json, enqueued_at, status)
+		SELECT CASE WHEN n % 2 = 0 THEN 'embed' ELSE 'chunk' END, '{}', n, 'pending' FROM backlog`, backlog)
+
+	wantClaims := map[coretype.PendingKind][]PendingRow{}
+	for _, kind := range []coretype.PendingKind{coretype.PendingEditPropagate, coretype.PendingDeletePropagate} {
+		// Insert the latest first so timestamp order differs from ID order;
+		// the remaining pending rows tie and must follow ascending ID order.
+		for i, seed := range []struct {
+			at     int64
+			status string
+		}{
+			{20_000, "pending"}, {10_000, "pending"}, {10_000, "pending"}, {10_000, "pending"},
+			{9_000, "in_progress"}, {9_000, "done"}, {9_000, "done"},
+			{9_000, "failed"}, {9_000, "failed"}, {9_000, "failed"},
+		} {
+			payload := fmt.Sprintf(`{"kind":%q,"row":%d}`, kind, i)
+			res := csExec(t, s.DB(), `INSERT INTO pending_work (kind, payload_json, enqueued_at, status) VALUES (?, ?, ?, ?)`,
+				string(kind), payload, seed.at, seed.status)
+			id, err := res.LastInsertId()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if seed.status == "pending" {
+				wantClaims[kind] = append(wantClaims[kind], PendingRow{
+					ID: id, Kind: kind, PayloadJSON: payload, EnqueuedAt: time.Unix(seed.at, 0).UTC(),
+				})
+			}
+		}
+	}
+	counts := func(kind coretype.PendingKind, want PendingCounts) {
+		t.Helper()
+		if got, err := s.CountPending(ctx, kind); err != nil || got != want {
+			t.Fatalf("CountPending(%q) = %+v, %v; want %+v, nil", kind, got, err, want)
+		}
+	}
+	for _, kind := range []coretype.PendingKind{coretype.PendingEditPropagate, coretype.PendingDeletePropagate} {
+		counts(kind, PendingCounts{Pending: 4, InProgress: 1, Done: 2, Failed: 3})
+		rows := wantClaims[kind]
+		// The excluded set spans the oldest eligible row and another kind.
+		exclude := []int64{rows[1].ID, 1}
+		for _, i := range []int{2, 3, 0} {
+			if got, ok, err := s.ClaimPending(ctx, kind, exclude); err != nil || !ok || got != rows[i] {
+				t.Fatalf("ClaimPending(%q, exclusions) = %+v, %v, %v; want %+v", kind, got, ok, err, rows[i])
+			}
+		}
+		if got, ok, err := s.ClaimPending(ctx, kind, exclude); err != nil || ok || got != (PendingRow{}) {
+			t.Fatalf("ClaimPending(%q, all remaining excluded) = %+v, %v, %v", kind, got, ok, err)
+		}
+		counts(kind, PendingCounts{Pending: 1, InProgress: 4, Done: 2, Failed: 3})
+		if got, ok, err := s.ClaimPending(ctx, kind, nil); err != nil || !ok || got != rows[1] {
+			t.Fatalf("ClaimPending(%q, nil) = %+v, %v, %v; want %+v", kind, got, ok, err, rows[1])
+		}
+		if got, ok, err := s.ClaimPending(ctx, kind, nil); err != nil || ok || got != (PendingRow{}) {
+			t.Fatalf("ClaimPending(%q, drained) = %+v, %v, %v", kind, got, ok, err)
+		}
+		counts(kind, PendingCounts{InProgress: 5, Done: 2, Failed: 3})
+	}
+	// Propagation must leave every row of the paused semantic queues pending.
+	for _, kind := range []coretype.PendingKind{coretype.PendingEmbed, coretype.PendingChunk} {
+		counts(kind, PendingCounts{Pending: backlog / 2})
+	}
+	counts(coretype.PendingSummary, PendingCounts{})
 }
 
 // TestQueue_RetryPendingLast pins the claim order after a retry

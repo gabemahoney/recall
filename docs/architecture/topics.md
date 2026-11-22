@@ -114,9 +114,10 @@ and writes never span owners except admin's two cross-owner reads. Detail:
 ### The current Topic model
 
 The `topic_embedding_state` singleton records the current Topic model, its
-phase and its model list. Serve reconciles it at start; the flip's conditional
-phase start is the upgrade engine's only write to it; the phase end and the
-vector passes update its phase and pass progress. Detail:
+phase and its model list. With semantic search on and an embedder resolved,
+serve reconciles it at start; the flip's conditional phase start is the
+upgrade engine's only write to it; the phase end and the vector passes update
+its phase and pass progress. Detail:
 [The current Topic model](topics-storage.md#the-current-topic-model).
 
 ### Vector-pass store APIs

@@ -39,12 +39,16 @@ package testkit
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -215,6 +219,118 @@ func WithConfigModel(tb testing.TB, stateDir, embeddingModel string) {
 	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 		tb.Fatalf("testkit.WithConfigModel: write %q: %v", path, err)
 	}
+}
+
+// WithSemanticSearchConfig writes an explicit switch fixture, with an optional
+// model. An invalid switch is useful for refusal tests; neither Load nor
+// StartServe replaces this operator-owned file.
+func WithSemanticSearchConfig(tb testing.TB, stateDir, value, model string) {
+	tb.Helper()
+	body := "semantic_search: " + value + "\n"
+	if model != "" {
+		body += fmt.Sprintf("embedding_model: %q\n", model)
+	}
+	if err := os.WriteFile(config.ModelConfigPath(stateDir), []byte(body), 0o600); err != nil {
+		tb.Fatal(err)
+	}
+}
+
+// StartupSnapshot compares durable schema and data without opening a writable
+// store. Table rows are hashed independently and sorted, so ordering and empty
+// WAL/SHM companions cannot masquerade as a mutation.
+type StartupSnapshot struct {
+	UserVersion int
+	Schema      []string
+	Rows        map[string][]string
+}
+
+// ReadStartupSnapshot captures all tables when tables is empty, or the named
+// tables otherwise. It never migrates; callers can check refusals before any
+// writable inspection helper has a chance to conceal a premature migration.
+func ReadStartupSnapshot(tb testing.TB, stateDir string, tables ...string) StartupSnapshot {
+	tb.Helper()
+	s, err := store.OpenReadOnly(stateDir)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	defer s.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	tx, err := s.DB().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		tb.Fatal(err)
+	}
+	defer tx.Rollback()
+	out := StartupSnapshot{Rows: map[string][]string{}}
+	if err := tx.QueryRowContext(ctx, "PRAGMA user_version").Scan(&out.UserVersion); err != nil {
+		tb.Fatal(err)
+	}
+	rows, err := tx.QueryContext(ctx, "SELECT type, name, tbl_name, coalesce(sql, '') FROM sqlite_schema ORDER BY type, name")
+	if err != nil {
+		tb.Fatal(err)
+	}
+	for rows.Next() {
+		var kind, name, table, ddl string
+		if err := rows.Scan(&kind, &name, &table, &ddl); err != nil {
+			tb.Fatal(err)
+		}
+		out.Schema = append(out.Schema, fmt.Sprintf("%s|%s|%s|%s", kind, name, table, ddl))
+	}
+	if err := rows.Err(); err != nil {
+		tb.Fatal(err)
+	}
+	rows.Close()
+	if len(tables) == 0 {
+		// Virtual tables expose their durable content themselves. Their shadow
+		// tables are storage details (FTS index blobs are not ordinary rows).
+		rows, err := tx.QueryContext(ctx, "SELECT name FROM pragma_table_list WHERE schema = 'main' AND type IN ('table', 'virtual') AND name != 'sqlite_schema'")
+		if err != nil {
+			tb.Fatal(err)
+		}
+		for rows.Next() {
+			var table string
+			if err := rows.Scan(&table); err != nil {
+				tb.Fatal(err)
+			}
+			tables = append(tables, table)
+		}
+		if err := rows.Err(); err != nil {
+			tb.Fatal(err)
+		}
+		rows.Close()
+	}
+	for _, table := range tables {
+		rows, err := tx.QueryContext(ctx, `SELECT * FROM "`+strings.ReplaceAll(table, `"`, `""`)+`"`)
+		if err != nil {
+			tb.Fatalf("snapshot %s: %v", table, err)
+		}
+		cols, err := rows.Columns()
+		if err != nil {
+			tb.Fatal(err)
+		}
+		out.Rows[table] = []string{}
+		for rows.Next() {
+			cells := make([]any, len(cols))
+			dest := make([]any, len(cols))
+			for i := range cells {
+				dest[i] = &cells[i]
+			}
+			if err := rows.Scan(dest...); err != nil {
+				tb.Fatalf("snapshot %s scan: %v", table, err)
+			}
+			b, err := json.Marshal(cells)
+			if err != nil {
+				tb.Fatal(err)
+			}
+			out.Rows[table] = append(out.Rows[table], fmt.Sprintf("%x", sha256.Sum256(b)))
+		}
+		if err := rows.Err(); err != nil {
+			tb.Fatalf("snapshot %s rows: %v", table, err)
+		}
+		rows.Close()
+		slices.Sort(out.Rows[table])
+	}
+	return out
 }
 
 // WithActiveModelInDB pre-populates the DB's active-model row so a

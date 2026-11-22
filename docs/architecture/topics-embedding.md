@@ -101,10 +101,13 @@ defines these starts and the abandoned-upgrade path.
 `internal/store/topic_passes.go` provide individual durable batches.
 `worker.TopicPasses` runs them one at a time as the Topic counterpart of
 `upgrade.OrphanCleanup`. `Runtime.StartTopicBackground` starts it in every
-serve, with or without an embedder, after reconciliation and clean-up start
-and before optional Topic embedding. Neither `OpenRuntime` nor a one-shot
-CLI call starts it. The passes touch only Topic vectors, value-row vector
-records and the embedding singleton, never message data.
+serve, with or without an embedder, after clean-up starts. With semantic
+search on (including when the key is absent), reconciliation precedes both
+workers and optional Topic embedding follows. Off startup is described in
+[Semantic search switch](semantic-search.md#semantic-search-switch).
+Neither `OpenRuntime` nor a one-shot CLI call starts the passes. They touch
+only Topic vectors, value-row vector records and the embedding singleton,
+never message data.
 
 Each round selects eligible work from one singleton read snapshot, released
 before batch work. The runtime's message-upgrade hold prevents both passes
@@ -349,15 +352,17 @@ retries it early.
 ## The Topic embed worker
 
 `internal/worker/topic_embed.go` runs one serial processing loop and an
-independent [phase checker](#the-topic-re-embed-phase) per serve with a resolved
-embedder. `Runtime.StartTopicBackground` starts them after routing, synchronous
-model reconciliation and clean-up startup, using the runtime's store, local
-embedder, shared gate and log sink. `OpenRuntime` starts none of this work.
+independent [phase checker](#the-topic-re-embed-phase) per serve with semantic
+search on and a resolved embedder. `Runtime.StartTopicBackground` starts them
+after routing, synchronous model reconciliation and clean-up startup, using
+the runtime's store, local embedder, shared gate and log sink.
+`OpenRuntime` starts none of this work.
 Shutdown cancels gate waits, embeds, probes and clock waits, joins both loops,
 then unsubscribes its wake signal before the store closes. The one-shot CLI
-never embeds values. Without a resolved embedder there is no embed worker:
-new values stay pending, reconciliation leaves the state record untouched,
-semantic and hybrid searches refuse at tier 6, and clean-up still runs.
+never embeds values. On a degraded on start without a resolved embedder,
+there is no embed worker: new values stay pending, reconciliation leaves the
+state record untouched, semantic and hybrid searches refuse at tier 6, and
+clean-up still runs.
 
 The worker polls at intervals of at most one second. A same-process visible
 Topic commit also wakes it immediately. `Store.SubscribeTopicWrites` supplies

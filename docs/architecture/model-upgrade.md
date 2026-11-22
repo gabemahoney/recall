@@ -93,6 +93,10 @@ works against any database. The DDL and identifiers live only in
 
 ## 2. Startup routing
 
+The routing and worker rules below apply with semantic search on or its key
+absent. Off bypasses routing; its upgrade check before writes and worker
+selection are in [Semantic search switch](semantic-search.md#semantic-search-switch).
+
 `DecideStartup` runs after `model_config.yaml` is accepted and the model
 probe confirmed it or was indeterminate (a refusal exits before the database
 is touched: [upgrade-and-availability.md, Configuration refusal cases](../operator/upgrade-and-availability.md#configuration-refusal-cases)),

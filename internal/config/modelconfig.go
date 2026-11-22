@@ -6,8 +6,9 @@ package config
 //
 // This file is startup's earliest failure gate: it fires BEFORE any DB
 // access and BEFORE any upgrade routing decision. It reads the operator-
-// edited `model_config.yaml` from the state directory, parses it, probes
-// the configured TEI backend, and refuses cleanly on any of four faults.
+// edited `model_config.yaml` from the state directory, parses it, and, when
+// semantic search is on, probes the configured TEI backend. It refuses
+// cleanly on any of four faults.
 // Each fault produces a human-readable error the main wiring maps to a
 // non-zero exit; the process NEVER enters upgrade mode on a fault and
 // NEVER writes upgrade state.
@@ -59,10 +60,11 @@ func ModelConfigPath(stateDir string) string {
 	return filepath.Join(stateDir, ModelConfigFileName)
 }
 
-// ModelConfig is the parsed model_config.yaml body. It carries exactly
-// the active embedding model name; future fields (e.g. rerank model)
-// land here as additional YAML keys without a schema-version dance.
+// ModelConfig is the accepted model_config.yaml snapshot. ReadModelConfig
+// supplies the default-on switch and validates the optional model while off.
 type ModelConfig struct {
+	SemanticSearch bool `yaml:"-"`
+
 	// EmbeddingModel is the canonical model ID the operator asks TEI to
 	// serve. Compared byte-for-byte against the backend's probed model
 	// ID (fault iii) and against the DB's active model ID during
@@ -104,6 +106,11 @@ type Prober interface {
 // into this sentinel; the loader checks errors.Is and defers the
 // model/dim validation to the runtime availability surface.
 var ErrProbeUnreachable = errors.New("modelconfig: probe backend unreachable")
+
+// ErrInvalidSemanticSearch identifies a malformed switch so startup can
+// refuse it without resolving a backend, while preserving the old resolver
+// error priority for configurations that leave semantic search on.
+var ErrInvalidSemanticSearch = errors.New("semantic_search must be on or off")
 
 // LoadModelConfigFault classifies each of the four refusal cases. The
 // enum lives on the exported *Fault so the main wiring (and acceptance
@@ -150,12 +157,16 @@ func (f LoadModelConfigFault) String() string {
 // requested model and backend response (iii), and the model + probed
 // dimension + required dimension (iv). Callers surface it verbatim.
 type LoadModelConfigError struct {
-	Kind LoadModelConfigFault
-	Msg  string
+	Kind  LoadModelConfigFault
+	Msg   string
+	cause error
 }
 
 // Error returns the human-readable stderr line.
 func (e *LoadModelConfigError) Error() string { return e.Msg }
+
+// Unwrap exposes a structural refusal's cause without changing its text.
+func (e *LoadModelConfigError) Unwrap() error { return e.cause }
 
 // IsLoadModelConfigFault reports whether err is (or wraps) a
 // LoadModelConfigError with the given fault kind.
@@ -202,15 +213,32 @@ type LoadModelConfigResult struct {
 // discipline is the acceptance criterion "no fault case touches the DB
 // or writes upgrade state".
 func LoadModelConfig(ctx context.Context, stateDir string, requiredDim int, prober Prober) (*LoadModelConfigResult, error) {
-	if stateDir == "" {
-		return nil, errors.New("modelconfig: state directory is required")
-	}
-	if prober == nil {
+	mc, err := ReadModelConfig(stateDir)
+	// Keep the existing programmer-error precedence while on. A valid off
+	// switch needs no prober, and an invalid switch has its own refusal.
+	if stateDir != "" && mc.SemanticSearch && prober == nil && !errors.Is(err, ErrInvalidSemanticSearch) {
 		return nil, errors.New("modelconfig: prober is required")
+	}
+	if err != nil {
+		return nil, err
+	}
+	return ProbeModelConfig(ctx, mc, requiredDim, prober)
+}
+
+// ReadModelConfig reads and validates one model_config.yaml snapshot without
+// resolving or probing a backend, opening a database, or writing anything.
+// Only the exact scalar strings on and off are accepted for semantic_search;
+// omission means on. An embedding_model is required while on, and validated
+// by the same rules when present while off. Callers must discard the snapshot
+// on error.
+func ReadModelConfig(stateDir string) (ModelConfig, error) {
+	mc := ModelConfig{SemanticSearch: true}
+	if stateDir == "" {
+		return mc, errors.New("modelconfig: state directory is required")
 	}
 	abs, err := filepath.Abs(stateDir)
 	if err != nil {
-		return nil, fmt.Errorf("modelconfig: resolve state directory %q: %w", stateDir, err)
+		return mc, fmt.Errorf("modelconfig: resolve state directory %q: %w", stateDir, err)
 	}
 	path := ModelConfigPath(abs)
 
@@ -218,7 +246,7 @@ func LoadModelConfig(ctx context.Context, stateDir string, requiredDim int, prob
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
-			return nil, &LoadModelConfigError{
+			return mc, &LoadModelConfigError{
 				Kind: FaultMissingFile,
 				Msg: fmt.Sprintf(
 					"model_config.yaml is missing: expected at %s",
@@ -228,29 +256,75 @@ func LoadModelConfig(ctx context.Context, stateDir string, requiredDim int, prob
 		}
 		// Non-fault read error (permissions, IO, etc.). Surface as-is;
 		// main wiring exits non-zero without ever touching the DB.
-		return nil, fmt.Errorf("modelconfig: read %s: %w", path, err)
+		return mc, fmt.Errorf("modelconfig: read %s: %w", path, err)
 	}
 
 	// Fault ii — unparsable YAML or structural refusal (missing field).
-	var mc ModelConfig
-	if err := yaml.Unmarshal(data, &mc); err != nil {
-		return nil, &LoadModelConfigError{
-			Kind: FaultUnparsable,
+	// Nodes distinguish an absent key from an explicit empty/null value.
+	var fields struct {
+		SemanticSearch yaml.Node `yaml:"semantic_search"`
+		EmbeddingModel yaml.Node `yaml:"embedding_model"`
+	}
+	unparsable := func(err error) (ModelConfig, error) {
+		return mc, &LoadModelConfigError{
+			Kind:  FaultUnparsable,
+			cause: err,
 			Msg: fmt.Sprintf(
 				"model_config.yaml at %s is unparsable: %v",
 				path, err,
 			),
 		}
 	}
-	mc.EmbeddingModel = strings.TrimSpace(mc.EmbeddingModel)
-	if mc.EmbeddingModel == "" {
-		return nil, &LoadModelConfigError{
-			Kind: FaultUnparsable,
-			Msg: fmt.Sprintf(
-				"model_config.yaml at %s is unparsable: missing or empty 'embedding_model' field",
-				path,
-			),
+	var doc yaml.Node
+	if err := yaml.Unmarshal(data, &doc); err != nil {
+		return unparsable(err)
+	}
+	if len(doc.Content) != 0 {
+		root := doc.Content[0]
+		if root.Kind == yaml.MappingNode {
+			if err := root.Decode(&fields); err != nil {
+				return unparsable(err)
+			}
+		} else if err := root.Decode(&mc); err != nil {
+			// Preserve the existing type errors for non-mapping documents.
+			// Null still reaches the missing-model check below.
+			return unparsable(err)
 		}
+	}
+	if node := fields.SemanticSearch; node.Kind != 0 {
+		if node.Kind != yaml.ScalarNode || node.Tag != "!!str" || (node.Value != "on" && node.Value != "off") {
+			return unparsable(ErrInvalidSemanticSearch)
+		}
+		mc.SemanticSearch = node.Value == "on"
+	}
+	if err := fields.EmbeddingModel.Decode(&mc.EmbeddingModel); err != nil {
+		return unparsable(err)
+	}
+	mc.EmbeddingModel = strings.TrimSpace(mc.EmbeddingModel)
+	if mc.EmbeddingModel == "" && (mc.SemanticSearch || fields.EmbeddingModel.Kind != 0) {
+		return unparsable(errors.New("missing or empty 'embedding_model' field"))
+	}
+	return mc, nil
+}
+
+// ReadSemanticSearch is the lenient switch read for one-shot callers and the
+// supervisor: a missing, unreadable or invalid config means on. Serve uses
+// ReadModelConfig instead, so its strict startup gate never hides a fault.
+func ReadSemanticSearch(stateDir string) bool {
+	mc, err := ReadModelConfig(stateDir)
+	return err != nil || mc.SemanticSearch
+}
+
+// ProbeModelConfig validates the backend against a snapshot already accepted
+// by ReadModelConfig. It never re-reads the file, so startup can resolve a
+// backend only after learning the switch, then retain that one snapshot.
+// While off it accepts a nil prober and makes no probe call.
+func ProbeModelConfig(ctx context.Context, mc ModelConfig, requiredDim int, prober Prober) (*LoadModelConfigResult, error) {
+	if !mc.SemanticSearch {
+		return &LoadModelConfigResult{Config: mc}, nil
+	}
+	if prober == nil {
+		return nil, errors.New("modelconfig: prober is required")
 	}
 
 	// Fault iii — backend RESPONDS and cannot serve the configured

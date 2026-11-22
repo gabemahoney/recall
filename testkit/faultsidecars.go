@@ -206,7 +206,8 @@ type FakeTEIServer struct {
 	state *fakeHealthState
 	srv   *httptest.Server
 	// embeds counts /embed requests (EmbedRequests).
-	embeds atomic.Int64
+	embeds   atomic.Int64
+	requests atomic.Int64
 	// embedOutage fails every /embed request while set (SetEmbedOutage).
 	embedOutage atomic.Bool
 	// overloaded answers every /embed request 429 while set (SetOverloaded).
@@ -275,7 +276,10 @@ func StartFakeTEIServer(tb testing.TB) *FakeTEIServer {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/info", f.handleInfo)
 	mux.HandleFunc("/embed", f.handleEmbed)
-	f.srv = httptest.NewServer(mux)
+	f.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		f.requests.Add(1)
+		mux.ServeHTTP(w, r)
+	}))
 	f.URL = f.srv.URL
 	tb.Cleanup(f.Close)
 	return f
@@ -536,6 +540,9 @@ func writeTEIError(w http.ResponseWriter, status int, msg, errorType string) {
 // detail.
 func (f *FakeTEIServer) EmbedRequests() int64 { return f.embeds.Load() }
 
+// Requests counts every HTTP request, including model/health probes and errors.
+func (f *FakeTEIServer) Requests() int64 { return f.requests.Load() }
+
 // ModelID returns the model identity /info reports on the happy path.
 // A caller that writes a model_config.yaml for a serve pointed at this
 // fake names this ID as embedding_model, so serve's startup probe of
@@ -568,6 +575,7 @@ type FakeLlamaServer struct {
 
 	// completions counts /completion requests answered with 200.
 	completions atomic.Int64
+	requests    atomic.Int64
 }
 
 // StartFakeLlamaServer boots the fake, wires t.Cleanup to shut it down,
@@ -578,7 +586,10 @@ func StartFakeLlamaServer(tb testing.TB) *FakeLlamaServer {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", f.handleHealth)
 	mux.HandleFunc("/completion", f.handleCompletion)
-	f.srv = httptest.NewServer(mux)
+	f.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		f.requests.Add(1)
+		mux.ServeHTTP(w, r)
+	}))
 	f.URL = f.srv.URL
 	tb.Cleanup(f.Close)
 	return f
@@ -660,6 +671,9 @@ func (f *FakeLlamaServer) handleHealth(w http.ResponseWriter, r *http.Request) {
 // answered with a 200 since it started. Rejected requests (wrong
 // method, malformed body, unknown schema) are not counted.
 func (f *FakeLlamaServer) Completions() int { return int(f.completions.Load()) }
+
+// Requests counts every HTTP request, including health probes and errors.
+func (f *FakeLlamaServer) Requests() int64 { return f.requests.Load() }
 
 // handleCompletion implements POST /completion in llama-server's wire
 // shape (see internal/llm/llm.go):

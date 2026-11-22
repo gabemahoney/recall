@@ -117,19 +117,7 @@ func (s *Store) ClaimPending(ctx context.Context, kind coretype.PendingKind, exc
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	q := `SELECT id, kind, payload_json, enqueued_at
-	      FROM pending_work
-	      WHERE status = 'pending' AND kind = ?`
-	args := []any{string(kind)}
-	if len(exclude) > 0 {
-		ph := make([]string, len(exclude))
-		for i, id := range exclude {
-			ph[i] = "?"
-			args = append(args, id)
-		}
-		q += " AND id NOT IN (" + strings.Join(ph, ",") + ")"
-	}
-	q += " ORDER BY enqueued_at ASC, id ASC LIMIT 1"
+	q, args := claimPendingSQL(kind, exclude)
 
 	var (
 		row     PendingRow
@@ -156,6 +144,25 @@ func (s *Store) ClaimPending(ctx context.Context, kind coretype.PendingKind, exc
 		return PendingRow{}, false, fmt.Errorf("store.ClaimPending: commit: %w", err)
 	}
 	return row, true, nil
+}
+
+// claimPendingSQL keeps query-plan checks on the exact selection used by
+// ClaimPending, including the optional retry exclusions.
+func claimPendingSQL(kind coretype.PendingKind, exclude []int64) (string, []any) {
+	q := `SELECT id, kind, payload_json, enqueued_at
+	      FROM pending_work
+	      WHERE status = 'pending' AND kind = ?`
+	args := []any{string(kind)}
+	if len(exclude) > 0 {
+		ph := make([]string, len(exclude))
+		for i, id := range exclude {
+			ph[i] = "?"
+			args = append(args, id)
+		}
+		q += " AND id NOT IN (" + strings.Join(ph, ",") + ")"
+	}
+	q += " ORDER BY enqueued_at ASC, id ASC LIMIT 1"
+	return q, args
 }
 
 // CompletePending marks a claimed row 'done'. Called only after the
@@ -239,7 +246,7 @@ type PendingCounts struct {
 // pending-work kind. Read-only; safe under concurrent writers.
 func (s *Store) CountPending(ctx context.Context, kind coretype.PendingKind) (PendingCounts, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT status, COUNT(*) FROM pending_work WHERE kind = ? GROUP BY status`,
+		countPendingSQL,
 		string(kind),
 	)
 	if err != nil {
@@ -269,6 +276,8 @@ func (s *Store) CountPending(ctx context.Context, kind coretype.PendingKind) (Pe
 	}
 	return out, nil
 }
+
+const countPendingSQL = `SELECT status, COUNT(*) FROM pending_work WHERE kind = ? GROUP BY status`
 
 // RequeueInProgress moves every 'in_progress' row of `kind` back to
 // 'pending'. Used on Worker.Start to recover from a prior crash that

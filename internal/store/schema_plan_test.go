@@ -1,8 +1,8 @@
 package store
 
 // ---------------------------------------------------------------------
-// Access-path plans for migrations 015 and 016 (the Topic store) — the
-// "every access path has its index" guard.
+// Access-path plans for the Topic store and the per-kind pending queue —
+// the "every access path has its index" guard.
 //
 // Here: the plan-assertion helper (assertTopicPlan) every package store
 // test of a Topic statement uses; one EXPLAIN QUERY PLAN case per access
@@ -51,6 +51,7 @@ import (
 	"testing"
 
 	"github.com/gabemahoney/recall/internal/config"
+	"github.com/gabemahoney/recall/internal/coretype"
 	"github.com/ncruces/go-sqlite3"
 	sqlite3driver "github.com/ncruces/go-sqlite3/driver"
 )
@@ -114,6 +115,28 @@ func topicPlan(t *testing.T, db *sql.DB, stmt string) []string {
 		plan = append(plan, node.detail)
 	}
 	return plan
+}
+
+// These are the statements ClaimPending and CountPending execute, on the
+// shipped SQLite through Open. Exact plans exclude both a global ready-queue
+// walk and a temporary sort; counts must read only the covering kind range.
+func TestPendingPlan_KindAccessPaths(t *testing.T) {
+	db := openSchemaStore(t).DB()
+	claim, _ := claimPendingSQL(coretype.PendingEditPropagate, nil)
+	excluded, _ := claimPendingSQL(coretype.PendingDeletePropagate, []int64{2, 5})
+	for _, tc := range []struct {
+		name, stmt, want string
+	}{
+		{"claim", claim, "SEARCH pending_work USING INDEX pending_work_kind_ready (kind=? AND status=?)"},
+		{"claim_with_exclusions", excluded, "SEARCH pending_work USING INDEX pending_work_kind_ready (kind=? AND status=?)"},
+		{"count_by_status", countPendingSQL, "SEARCH pending_work USING COVERING INDEX pending_work_kind_ready (kind=?)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := topicPlan(t, db, tc.stmt); !slices.Equal(got, []string{tc.want}) {
+				t.Fatalf("pending access plan = %v, want [%s]", got, tc.want)
+			}
+		})
+	}
 }
 
 type topicPlanNode struct {

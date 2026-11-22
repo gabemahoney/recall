@@ -148,18 +148,31 @@ connector cycle and a model upgrade preserve stored Topic keys and values.
 ## 2. `model_config.yaml`
 
 `recall serve` reads `model_config.yaml` from the root of the state
-directory on every startup. The file must exist and be valid before the
-store is opened. No upgrade state is written until after the file is
-accepted.
+directory once at startup and holds its settings until restart. The file
+must exist and be valid before the store opens for writes. `recall` never
+writes this file.
 
 ```yaml
 embedding_model: Qwen/Qwen3-Embedding-0.6B
 ```
 
-The only required field is `embedding_model`. Its value is the embedding
-model's hub ID, the same value as `embedder.model_id` in `supervisor.yaml`
-(see [Model identity](provisioning-gpu.md#model-identity)). Changing it is a
-[model upgrade](upgrade-and-availability.md).
+The optional `semantic_search` key accepts exactly `on` or `off`; absent
+means `on`. With it on, `embedding_model` is required: the model's hub ID,
+matching `embedder.model_id` in `supervisor.yaml`
+([Model identity](provisioning-gpu.md#model-identity)). Changing the model
+while on is a [model upgrade](upgrade-and-availability.md).
+
+The minimal off configuration is:
+
+```yaml
+semantic_search: off
+```
+
+While off, `embedding_model` is optional and unused. In either mode, a
+present value must be non-empty after trimming whitespace. With the switch
+off, serve uses neither the embedder nor the chunker and ignores `RECALL_EMBEDDER`,
+`RECALL_TEI_ENDPOINT` and `RECALL_LLM_ENDPOINT`. No flag, environment
+variable or GPU detection turns semantic search off.
 
 ### Four startup-refusal cases
 
@@ -170,18 +183,25 @@ write to the database.
 | Case | Trigger | Error text (verbatim) |
 |------|---------|----------------------|
 | (i) Missing file | `model_config.yaml` absent from the state directory | `model_config.yaml is missing: expected at <absolute-path>` |
-| (ii) Unparsable | File exists but is not valid YAML, or `embedding_model` is missing or empty | `model_config.yaml at <path> is unparsable: <reason>` |
+| (ii) Unparsable | Invalid YAML or switch; missing `embedding_model` while on, or an invalid/empty model value when present | `model_config.yaml at <path> is unparsable: <reason>` |
 | (iii) Unservable | The embedder responds with a different model than configured | `embedding model "<name>" is not servable: backend is serving "<other-name>"` |
 | (iii) Unservable | The embedder responds with an error | `embedding model "<name>" is not servable: backend responded: <error>` |
 | (iv) Dimension mismatch | Probed dimension differs from the required 1024 | `embedding model "<name>" produces dimension <N> but the embeddings table requires dimension 1024: a dimension-changing model requires rebuilding the vec0 embeddings table, which is currently unsupported — pick a model with dimension 1024 or plan a full rebuild` |
 
-An unreachable or unresolved embedder gives no verdict: serve accepts a valid
-file and can start degraded, except that an upgrade or resume stops startup
-without a resolved embedder. If resolution and config validation both fail,
-`resolve embedder for model_config probe: <error>` is printed. The routes
-are in [Startup routing](../architecture/model-upgrade.md#2-startup-routing);
-what a degraded start serves is in
+An invalid switch is case (ii), with exactly
+`model_config.yaml at <path> is unparsable: semantic_search must be on or off`.
+
+Model probes and cases (iii) and (iv) apply only with semantic search on or
+the key absent; off never probes. While on, an unreachable or unresolved
+embedder gives no verdict: serve accepts a valid file and can start degraded,
+except that an upgrade or resume stops startup without a resolved embedder.
+If resolution and config validation both fail on that path,
+`resolve embedder for model_config probe: <error>` is printed. The routes are
+in [Startup routing](../architecture/model-upgrade.md#2-startup-routing);
+what a degraded on start serves is in
 [Availability semantics](availability.md#query-modes-while-the-query-path-is-down).
+For the separate off-start refusal during an unfinished upgrade, see the
+[upgrade runbook](upgrade-and-availability.md#turning-semantic-search-off-during-an-unfinished-upgrade).
 
 ## 3. The Slack connector
 

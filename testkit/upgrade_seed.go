@@ -33,11 +33,82 @@ package testkit
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"testing"
 
 	"github.com/gabemahoney/recall/internal/availability"
+	"github.com/gabemahoney/recall/internal/coretype"
+	"github.com/gabemahoney/recall/internal/store"
 )
+
+// SeedSemanticOffState leaves live messages, a chunk with summary work, active
+// and orphan message vectors, and live Topic vectors under two models. No Topic
+// maintenance is outstanding, so a startup-preservation comparison does not
+// confuse permitted maintenance with routing. The completed upgrade row is
+// deliberately nonempty: off startup must not clear it.
+func SeedSemanticOffState(tb testing.TB, stateDir string) UpgradeCorpusResult {
+	tb.Helper()
+	ct, err := NewFakeConceptTable()
+	if err != nil {
+		tb.Fatal(err)
+	}
+	items := DefaultUpgradeCorpusItems()
+	seed := SeedUpgradeCorpus(tb, stateDir, ct, UpgradeFakeModelIDAlpha, items)
+	s, err := store.Open(stateDir)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	defer s.Close()
+	RecordTopicTx(tb, s)
+	ctx := context.Background()
+	SeedTopicModelData(tb, s)
+	if err := s.RecordTopicModelAtNormalStart(ctx, UpgradeFakeModelIDAlpha); err != nil {
+		tb.Fatal(err)
+	}
+	emb, err := NewUpgradeFakeEmbedder(UpgradeFakeModelIDBeta, ct)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	vec, err := emb.EmbedOne(ctx, items[0].Text)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	if err := s.SetActiveModelID(ctx, UpgradeFakeModelIDBeta); err != nil {
+		tb.Fatal(err)
+	}
+	if skipped, err := s.WriteEmbedding(ctx, store.Embedding{ID: seed.ItemIDs[0], Kind: store.EmbeddingKindItem, Source: UpgradeCorpusSource, Scope: items[0].Scope, Text: items[0].Text, ModelID: UpgradeFakeModelIDBeta, Vector: vec}); err != nil || skipped {
+		tb.Fatalf("orphan vector: skipped=%v err=%v", skipped, err)
+	}
+	if err := s.SetActiveModelID(ctx, UpgradeFakeModelIDAlpha); err != nil {
+		tb.Fatal(err)
+	}
+	SeedUpgradeStateFor(tb, s.DB(), UpgradeFakeModelIDBeta, 1, len(items))
+	if _, err := s.DB().Exec(`UPDATE upgrade_state SET in_progress = 0`); err != nil {
+		tb.Fatal(err)
+	}
+	payload, err := json.Marshal(map[string]string{"source": UpgradeCorpusSource, "external_id": items[0].ExternalID})
+	if err != nil {
+		tb.Fatal(err)
+	}
+	for _, kind := range []coretype.PendingKind{coretype.PendingEmbed, coretype.PendingChunk} {
+		if err := s.EnqueuePending(ctx, store.PendingWork{Kind: kind, PayloadJSON: string(payload)}); err != nil {
+			tb.Fatal(err)
+		}
+	}
+	return seed
+}
+
+// LeavePendingKindMigration restores the immediately preceding schema in a
+// stopped test database, so a premature writable open cannot pass unnoticed.
+func LeavePendingKindMigration(tb testing.TB, db *sql.DB) {
+	tb.Helper()
+	for _, q := range []string{`DROP INDEX pending_work_kind_ready`, `PRAGMA user_version = 20`} {
+		if _, err := db.Exec(q); err != nil {
+			tb.Fatal(err)
+		}
+	}
+}
 
 // SeedUpgradeState installs the canonical upgrade_state table if not
 // already present and writes the singleton row with
