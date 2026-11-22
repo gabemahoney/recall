@@ -1,0 +1,5 @@
+PATH    STATE            REASON
+query   operational      -
+ingest  not_operational  no ingest source configured
+query modes served: browse, lexical
+semantic search is off: no embedder is configured; browse and lexical are served; to turn it on, install an embedder and set semantic_search: on in model_config.yaml

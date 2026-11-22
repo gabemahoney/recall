@@ -94,6 +94,15 @@ specified:
   protocol revisions of the [transports](mcp.md#transports), where Streamable
   HTTP does not speak 2026-07-28 and the bridge does.
 
+The [semantic-off status block and served modes](status.md#semantic-search-off)
+and [message-query refusals](query.md#retrieval-mode) have the same contract
+on CLI and both MCP transports. Serve/MCP holds the semantic-search switch
+read at startup; one-shot `query`, `status` and `annotate` read it once per
+invocation. An edit takes effect on the next one-shot call and after restart
+for MCP. Missing, unreadable or invalid one-shot config counts as on; the
+[switch reader](../architecture/semantic-search.md#semantic-search-switch)
+defines the parsing rules.
+
 ## CLI (`recall`)
 
 The binary is named `recall`. Three global flags apply to every subcommand,

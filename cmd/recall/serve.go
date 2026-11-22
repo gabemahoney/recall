@@ -819,11 +819,9 @@ func cancelledUpgradeSummary(target string, deleted []string, done, total int, c
 // constant, so each surface's closure is identical EXCEPT for the
 // surface label it attaches via core.WithSurface — one closure per
 // surface differing only in that label. The embedder is
-// attached via core.WithEmbedder only when it resolved cleanly at
-// startup (a nil Embedder means semantic / hybrid modes will get the
-// core's own "embedder required" error at request time, which is the
-// same degradation posture the Runtime uses for the embed / chunk
-// workers).
+// attached via core.WithEmbedder only when it resolved cleanly at startup.
+// The shared availability gate handles the explicit off choice and backend
+// outages before any semantic or hybrid dispatch.
 //
 // Keeping this closure construction in cmd/recall — not inside
 // internal/mcp — preserves the binding constraint that a surface
@@ -851,7 +849,8 @@ func buildQueryClosure(rt *serve.Runtime, surface core.Surface, diag io.Writer, 
 		}
 		// pre-dispatch refusal gate. Passed at every query
 		// call site so no mode (semantic, lexical, hybrid, browse)
-		// can bypass the gate when the query path is down. The
+		// can bypass the gate when the query path is down or semantic search
+		// is off. The provider holds the runtime's startup choice. The
 		// deployment kind is the one serve resolved at start (a config
 		// edit reaches it only at the next start); core's served-modes
 		// rule decides from it which modes a degraded query path still

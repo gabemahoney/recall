@@ -30,7 +30,7 @@ the [state-directory prerequisites](../operator/setup.md#1-state-directory).
 | `--json` | Emit the `availability.Status` struct as JSON. |
 | `--principal <id>`, `--principal-env <VAR>` | Global flags: the caller whose view status shows in a connector deployment or under a config problem. Ignored in open mode. |
 
-Table mode, in open mode with no upgrade in progress:
+Table mode, in open mode with semantic search on and no upgrade in progress:
 
 ```
 PATH    STATE            REASON
@@ -54,19 +54,19 @@ reason `upgrade in progress`, in status and in query refusals (see
 [Upgrade counts are admin-only](../operator/availability.md#upgrade-counts-are-admin-only)).
 The line also reads `upgrade: in progress` while the total is still 0.
 
-In a connector deployment whose embedder alone is down (database available,
-no upgrade), the query path reads `not_operational` with
-`embedding backend unavailable`, and every caller gets one more line after the
+In a connector deployment with semantic search on, an embedder-only outage
+(database available, no upgrade) makes the query path `not_operational` with
+`embedding backend unavailable`. Every caller gets one more line after the
 path table, before any upgrade line:
 
 ```
 query modes served: browse, lexical
 ```
 
-It is absent otherwise and never in open mode
+While on, it is absent otherwise, including in open mode
 ([Connector deployments: degraded query modes](../operator/availability.md#connector-deployments-degraded-query-modes)).
 
-JSON during an upgrade:
+JSON during an upgrade, with semantic search on:
 
 ```json
 {
@@ -85,9 +85,35 @@ the same condition (see
 When no connector instance is configured (open mode, or a `connectors.yaml`
 listing none), or a recall config file is invalid, the ingest path reports
 `not_operational` with `no ingest source configured`. An upgrade, database,
-embedder or chunker reason comes before it; a deployment with at least one
-instance configured, enabled or not, never reports it
+embedder or chunker reason (the latter two only while on) comes before it;
+a deployment with at least one instance configured, enabled or not, never
+reports it
 ([Reason strings](../operator/availability.md#reason-strings)).
+
+### Semantic search off
+
+With `semantic_search: off`, CLI and MCP status add
+`"semantic_search": {"state": "off", "reason": "<off reason>"}` immediately
+after the `query_modes_served` position in JSON. Every caller sees it in
+every deployment, including open mode, refused or undeclared callers and
+config-problem status. It remains present during database and upgrade
+failures. The exact reason and a complete off example are in
+[Availability semantics](../operator/availability.md#json-shape).
+
+An operational off query path also emits
+`"query_modes_served": ["browse", "lexical"]`. After the path table, before
+any upgrade or later block, the CLI prints these two lines:
+
+```text
+query modes served: browse, lexical
+semantic search is off: no embedder is configured; browse and lexical are served; to turn it on, install an embedder and set semantic_search: on in model_config.yaml
+```
+
+When database or upgrade failure leaves no modes served, the served-modes
+element and line are omitted. The off block still follows `ingest` in JSON,
+and its table line still follows the path table, before any later block.
+With the switch on or absent, the off block and line are omitted; existing
+output, field order and outage reasons are unchanged.
 
 ### Connector deployment status
 
@@ -346,12 +372,14 @@ and [`visibility.yaml`](../operator/visibility.md).
 
 Takes no arguments, never refuses, and returns the `availability.Status` struct
 `recall status --json` emits, with the same presence rules for every element:
-the supervisor block, `query_modes_served`, the connector deployment elements,
-the caller block, conversation rows and Topic block, scoped to the caller
-declared in the `X-Recall-Principal` header exactly as the CLI scopes them.
+the supervisor block, `query_modes_served`, `semantic_search`, the connector
+deployment elements, the caller block, conversation rows and Topic block,
+scoped to the caller declared in the `X-Recall-Principal` header exactly as
+the CLI scopes them.
 
 Where the two differ, it is because serve reports its own process: the
-deployment and admin-secret state it resolved at start, and the connector
+[semantic-search switch](surfaces.md#surface-parity), deployment and
+admin-secret state it resolved at start, and the connector
 entries' `thread_horizon`, `thread_reread_window`, `rescan_window`,
 `rescan_period` and the set of enabled instances from its own
 `connectors.yaml`. After an edit without a serve restart, one-shot

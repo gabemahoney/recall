@@ -29,6 +29,8 @@ package availability_test
 //                        connector deployment); the query and ingest
 //                        refusal gates (and QueryVerdict) never read
 //                        connector health.
+//   - Semantic search off — status and both gates skip sidecars while
+//                        preserving DB, upgrade and status connector reads.
 //   - Panic recovery — a dependency call that panics inside
 //                        each probe's supervised goroutine. A bool probe
 //                        reports down with its usual reason, and the
@@ -858,6 +860,84 @@ func TestProbes_QueryVerdict(t *testing.T) {
 	want := availability.QueryVerdict{Reason: availability.ReasonEmbedderDown, Refuse: true, EmbedderOnlyOutage: true}
 	if got := p.QueryVerdict(ctx); got != want {
 		t.Fatalf("QueryVerdict = %+v, want %+v", got, want)
+	}
+}
+
+// Off skips expensive sidecar calls, but preserves every remaining signal
+// and the ingest gate's narrower upgrade-only refusal.
+func TestProbes_SemanticSearchOffFanoutAndGates(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name         string
+		dbDown       bool
+		upgrading    bool
+		noSource     bool
+		queryReason  string
+		ingestReason string
+	}{
+		{name: "connector auth", ingestReason: availability.FormatConnectorAuthReason(testkit.ConnectorsInstanceWork)},
+		{name: "no ingest source", noSource: true, ingestReason: availability.ReasonNoIngestSource},
+		{name: "database down", dbDown: true, queryReason: availability.ReasonDatabaseUnavailable, ingestReason: availability.ReasonDatabaseUnavailable},
+		{name: "upgrade beats database", dbDown: true, upgrading: true, queryReason: availability.ReasonUpgradeInProgress, ingestReason: availability.ReasonUpgradeInProgress},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			db := openMemDB(t)
+			upgradeDB := openMemDB(t)
+			installUpgradeSchema(t, upgradeDB)
+			setUpgradeRow(t, upgradeDB, tc.upgrading, 0, 0)
+			if tc.dbDown {
+				db = nil
+			}
+			var embedCalls, chunkCalls atomic.Int32
+			connectors := &fakeConnectorHealth{records: []availability.ConnectorHealthRecord{
+				{Name: testkit.ConnectorsInstanceWork, Recorded: true, State: availability.ConnectorStateAuth, LastSuccessfulCycleAt: probeNow},
+			}}
+			p := &availability.Probes{
+				SemanticSearchOff: true, DB: db, Upgrade: availability.NewUpgradeStateReader(upgradeDB),
+				Embedder:               hcFunc(func(context.Context) error { embedCalls.Add(1); return nil }),
+				Chunker:                hcFunc(func(context.Context) error { chunkCalls.Add(1); return nil }),
+				IngestSourceConfigured: !tc.noSource, Connectors: connectors,
+				Now: fixedClock(probeNow), Timeout: testkit.ProbeBackstopTimeout,
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), testkit.ProbeBackstopTimeout)
+			defer cancel()
+			got := p.Status(ctx)
+			wantQuery := availability.PathStatus{State: availability.StateOperational}
+			if tc.queryReason != "" {
+				wantQuery = availability.PathStatus{State: availability.StateNotOperational, Reason: tc.queryReason}
+			}
+			wantIngest := availability.PathStatus{State: availability.StateNotOperational, Reason: tc.ingestReason}
+			if got.Query != wantQuery || got.Ingest != wantIngest {
+				t.Errorf("paths = {%+v, %+v}, want {%+v, %+v}", got.Query, got.Ingest, wantQuery, wantIngest)
+			}
+			if got.SemanticSearch == nil || *got.SemanticSearch != (availability.SemanticSearchStatus{State: availability.SemanticSearchStateOff, Reason: availability.ReasonSemanticSearchOff}) {
+				t.Errorf("semantic search = %+v, want off with its exact reason", got.SemanticSearch)
+			}
+			if len(got.Connectors) != 1 || got.Connectors[0].State != availability.ConnectorStateAuth {
+				t.Errorf("connector status = %+v, want the auth record", got.Connectors)
+			}
+			wantVerdict := availability.QueryVerdict{SemanticSearchOff: true, Refuse: tc.queryReason != "", Reason: tc.queryReason}
+			if got := p.QueryVerdict(ctx); got != wantVerdict {
+				t.Errorf("query verdict = %+v, want %+v", got, wantVerdict)
+			}
+			if reason, refuse := p.QueryRefusalReason(ctx); reason != tc.queryReason || refuse != wantVerdict.Refuse {
+				t.Errorf("query gate = (%q, %v), want (%q, %v)", reason, refuse, tc.queryReason, wantVerdict.Refuse)
+			}
+			wantIngestReason := ""
+			if tc.upgrading {
+				wantIngestReason = availability.ReasonUpgradeInProgress
+			}
+			if reason, refuse := p.IngestRefusalReason(ctx); reason != wantIngestReason || refuse != tc.upgrading {
+				t.Errorf("ingest gate = (%q, %v), want (%q, %v)", reason, refuse, wantIngestReason, tc.upgrading)
+			}
+			if embedCalls.Load() != 0 || chunkCalls.Load() != 0 {
+				t.Errorf("off called sidecars: embedder=%d chunker=%d", embedCalls.Load(), chunkCalls.Load())
+			}
+			if got := connectors.reads.Load(); got != 1 {
+				t.Errorf("connector reads = %d, want one status read and no gate reads", got)
+			}
+		})
 	}
 }
 

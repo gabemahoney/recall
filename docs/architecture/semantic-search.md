@@ -9,7 +9,7 @@ the switch and validated model ID without probing, opening the database or
 writing. `LoadModelConfig` composes it with `ProbeModelConfig`; off accepts
 a nil prober and never calls a supplied one. The shared lenient wrapper,
 `config.ReadSemanticSearch`, returns on for a missing, unreadable or invalid
-file. It is the boundary for later one-shot and supervisor consumers.
+file. One-shot query, status and annotate use this lenient reader.
 `internal/config` stays independent of backend packages, so a supervisor
 limited to config and standard-library imports can use the same reader.
 
@@ -54,3 +54,35 @@ remains durable while its workers are disabled. Migration
 `pending_work_kind_ready(kind, status, enqueued_at, id)`: per-kind claims
 seek directly to eligible work in FIFO order, so propagation does not walk
 older embed/chunk rows. The same index covers per-kind grouped counts.
+
+## Availability and status
+
+The off choice is explicit in `availability.Probes` and its query verdict;
+it is independent of a nil sidecar, which still means an outage while on.
+The pure `availability.Aggregate` rule ignores both sidecar outcomes while
+off. Upgrade takes precedence over database failure; otherwise query is
+operational and ingest depends on its source and connector health. The
+ingest write gate still refuses only upgrades. Status, query admission and
+the ingest gate consume this shared availability computation.
+
+Resident probes use the runtime's held startup switch. One-shot availability
+holds one invocation snapshot; query passes that same value to its inference
+setup and availability provider. Off skips sidecar client/endpoint resolution
+and probe calls, including invalid sidecar environment overrides, while
+retaining database and upgrade checks and applicable status reads.
+
+`core.ServedQueryModes` is the common rule for query admission and the modes
+status lists: operational off serves browse and lexical in every deployment;
+database or upgrade refusal serves none. Query admission still runs after
+caller checks, validation, cursor decoding and effective-mode resolution,
+so frozen semantic/hybrid continuations also refuse. It uses
+`availability.ReasonSemanticSearchOff` without changing the query pipeline
+or substituting a mode.
+
+Status derives served modes before audience scoping can return for open
+mode. The optional off block survives every audience and admin-field
+withholding, even with no modes served. Both surfaces render this shared
+status; `CheckStatusEquivalence` compares block presence, state and reason
+exactly. Omitting the block while on preserves existing output bytes.
+See the [availability contract](../operator/availability.md#semantic-search-off)
+and [status shape and order](../reference/status.md#semantic-search-off).

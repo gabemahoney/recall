@@ -250,6 +250,85 @@ type statusCase struct {
 	tableForbid []string
 }
 
+// The stable open-mode bytes are shared with the served CLI/MCP goldens.
+func TestStatusCLI_SemanticOffGolden(t *testing.T) {
+	st := availability.Status{
+		Query:            availability.PathStatus{State: availability.StateOperational},
+		Ingest:           availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonNoIngestSource},
+		QueryModesServed: testkit.StatusQueryModesServedOff,
+		SemanticSearch:   &availability.SemanticSearchStatus{State: availability.SemanticSearchStateOff, Reason: availability.ReasonSemanticSearchOff},
+	}
+	for _, surface := range []string{testkit.StatusGoldenCLIJSON, testkit.StatusGoldenCLITable} {
+		var out bytes.Buffer
+		var err error
+		if surface == testkit.StatusGoldenCLIJSON {
+			err = renderStatusJSON(&out, st)
+		} else {
+			err = renderStatusTable(&out, st)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		want, err := testkit.StatusGolden(testkit.StatusScenarioSemanticOff, surface)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(out.Bytes(), want) {
+			t.Fatalf("%s bytes:\n%s\nwant:\n%s", surface, &out, want)
+		}
+	}
+	// Even when no mode is served, the reason must precede later blocks.
+	st.QueryModesServed = nil
+	st.Query = availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonUpgradeInProgress}
+	st.Upgrade = &availability.UpgradeProgress{InProgress: true}
+	var out bytes.Buffer
+	if err := renderStatusTable(&out, st); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasSuffix(out.String(), availability.ReasonSemanticSearchOff+"\nupgrade: in progress\n") {
+		t.Fatalf("off reason placement without modes:\n%s", &out)
+	}
+}
+
+// Serial: the actual command must preserve absent/on bytes and follow each
+// file edit. The stable open-mode fixture needs no wall-clock normalization.
+func TestStatusCLI_SemanticSwitchGoldenInvocations(t *testing.T) {
+	isolate(t)
+	h := testkit.Load(t, testkit.Options{Channels: []string{}})
+	llama := testkit.StartFakeLlamaServer(t)
+	t.Setenv(config.LLMEndpointEnvVar, llama.URL)
+	for _, state := range []string{"off", "on", "absent"} {
+		t.Run(state, func(t *testing.T) {
+			if state == "absent" {
+				testkit.WithMissingConfig(t, h.StateDir)
+			} else {
+				testkit.WithSemanticSearchConfig(t, h.StateDir, state, "")
+			}
+			scenario := testkit.StatusScenarioHealthy
+			if state == "off" {
+				scenario = testkit.StatusScenarioSemanticOff
+			}
+			for _, surface := range []string{testkit.StatusGoldenCLIJSON, testkit.StatusGoldenCLITable} {
+				args := []string{"--state-dir", h.StateDir, "status"}
+				if surface == testkit.StatusGoldenCLIJSON {
+					args = append(args, "--json")
+				}
+				code, out, diag := run(t, args...)
+				if code != 0 || diag != "" {
+					t.Fatalf("%s/%s exit=%d stderr=%q", state, surface, code, diag)
+				}
+				want, err := testkit.StatusGolden(scenario, surface)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !bytes.Equal([]byte(out), want) {
+					t.Fatalf("%s/%s bytes:\n%s\nwant:\n%s", state, surface, out, want)
+				}
+			}
+		})
+	}
+}
+
 // statusCases enumerates the state combinations the binding renders.
 // Each Status is a synthetic input; no probe fan-out is invoked.
 func statusCases() []statusCase {

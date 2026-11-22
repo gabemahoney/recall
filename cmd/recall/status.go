@@ -174,7 +174,8 @@ func renderStatusJSON(w io.Writer, s availability.Status) error {
 
 // renderStatusTable writes a two-column tab-aligned table with one
 // row per path (query, ingest), then the served-modes line when the
-// status carries the element (a degraded connector deployment), plus a
+// status carries the element (off or a degraded connector deployment), the
+// semantic-off reason when present, plus a
 // trailing line when an upgrade is in progress. Empty reasons render as "-" so the columns stay
 // aligned — the JSON path carries the empty string faithfully for
 // programmatic consumers.
@@ -192,10 +193,14 @@ func renderStatusTable(w io.Writer, s availability.Status) error {
 	if err := tw.Flush(); err != nil {
 		return err
 	}
-	// served-modes element: present only while a connector
-	// deployment is degraded, so open mode's table is unchanged.
+	// Both optional elements leave the on-state table unchanged.
 	if len(s.QueryModesServed) > 0 {
 		if _, err := fmt.Fprintln(w, "query modes served: "+strings.Join(s.QueryModesServed, ", ")); err != nil {
+			return err
+		}
+	}
+	if s.SemanticSearch != nil {
+		if _, err := fmt.Fprintln(w, s.SemanticSearch.Reason); err != nil {
 			return err
 		}
 	}

@@ -785,7 +785,8 @@ func (rt *Runtime) startDeletePropagateWorker(ctx context.Context) error {
 // initial panic stacks and counted probe summaries (Probes.Log). logSink==nil is
 // treated as io.Discard.
 // While semantic search is off, both sidecar seams stay nil without resolving
-// their environment settings; the remaining probes are wired as usual.
+// their environment settings; the held choice tells aggregation to ignore
+// those signals. The remaining probes are wired as usual.
 //
 // The returned *availability.Probes satisfies core.StatusProvider —
 // callers pass it to both the MCP recall_status closure (via
@@ -828,6 +829,7 @@ func (rt *Runtime) BuildAvailabilityProbes(logSink io.Writer) *availability.Prob
 		supervisor = availability.NewSupervisorStateReader(rt.stateDir, nil)
 	}
 	return &availability.Probes{
+		SemanticSearchOff:      !rt.SemanticSearchEnabled(),
 		DB:                     db,
 		Embedder:               embHealth,
 		Chunker:                chunkHealth,

@@ -194,6 +194,75 @@ func startStatusHarness(t *testing.T, extraEnv []string) *testkit.ServeHarness {
 	return startStatusHarnessSeeded(t, extraEnv, nil)
 }
 
+func TestStatus_CrossSurfaceSemanticOff(t *testing.T) {
+	t.Parallel()
+	t.Run("open bytes and declarations", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		testkit.WithSemanticSearchConfig(t, dir, "off", "")
+		h, err := testkit.StartServe(t, testkit.ServeOptions{StateDir: dir, Secrets: &testkit.SecretsFixture{}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, c := range []testkit.SurfaceCaller{{}, testkit.CallerLiteral(testkit.CallerUnknownPosterID), placementAdmin(h.Secrets)} {
+			st, err := statusUntilProbesAnswer(t, t.Context(), h, c)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := testkit.CheckStatusEquivalence(st); err != nil {
+				t.Fatal(err)
+			}
+			outs := captureStatusOutputsUntilProbesAnswer(t.Context(), t, h, c)
+			assertStatusGoldens(t, testkit.StatusScenarioSemanticOff, outs, false)
+			for _, surface := range []string{testkit.StatusGoldenCLIJSON, testkit.StatusGoldenMCPText} {
+				assertJSONKeys(t, surface, outs[surface], "", testkit.StatusTopLevelKeysOpenSemanticOff)
+				assertJSONKeys(t, surface, outs[surface], testkit.StatusFieldSemanticSearch, testkit.SemanticSearchKeys)
+			}
+		}
+	})
+	t.Run("connector audiences", func(t *testing.T) {
+		t.Parallel()
+		d := testkit.StartStatusDeployment(t, testkit.MatrixOptions{NoStart: true})
+		testkit.WithSemanticSearchConfig(t, d.StateDir, "off", "")
+		d.Start(t)
+		for _, c := range scopedCallers(d) {
+			r := readScoped(t, t.Context(), d, c)
+			v := scopedView{state: c.state, rows: c.rows, lag: c.admin, top: testkit.StatusTopLevelKeysEveryCaller}
+			if c.admin {
+				v.top, v.topics = testkit.StatusTopLevelKeysAdminTopics, &availability.TopicsStatus{Admin: &availability.TopicsAdminStatus{}}
+			} else if c.state == testkit.StatusCallerAccepted {
+				v.top, v.topics = testkit.StatusTopLevelKeysOwnerNoRows, &availability.TopicsStatus{Owner: &availability.TopicsOwnerStatus{}}
+				if len(c.rows) > 0 {
+					v.top = testkit.StatusTopLevelKeysOwner
+				}
+			}
+			v.top = testkit.StatusKeysWith(v.top, testkit.StatusFieldQueryModesServed, testkit.StatusFieldSemanticSearch)
+			for surface, raw := range r.raw {
+				st := r.statuses[surface]
+				assertScopedView(t, surface+"/"+c.name, raw, st, v)
+				assertJSONKeys(t, surface, raw, testkit.StatusFieldSemanticSearch, testkit.SemanticSearchKeys)
+				if st.SemanticSearch == nil || *st.SemanticSearch != (availability.SemanticSearchStatus{State: testkit.StatusSemanticSearchOff, Reason: availability.ReasonSemanticSearchOff}) || !slices.Equal(st.QueryModesServed, testkit.StatusQueryModesServedOff) {
+					t.Fatalf("%s/%s off metadata: %+v", surface, c.name, st)
+				}
+				modesEnd := bytes.Index(raw, []byte("\n  ],\n  \""+testkit.StatusFieldSemanticSearch+"\":"))
+				if modesEnd < bytes.Index(raw, []byte("\""+testkit.StatusFieldQueryModesServed+"\"")) {
+					t.Fatalf("%s off block is not immediately after served modes", surface)
+				}
+				if len(c.rows) == 0 {
+					assertNoneOf(t, surface, string(raw), testkit.StatusFixtureRefs)
+				}
+			}
+			table, err := testkit.RunCLIStatusOutputCaller(t.Context(), d.CLI, false, c.caller)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Contains(table, []byte(testkit.StatusTableQueryModesServedOffLine+"\n"+availability.ReasonSemanticSearchOff+"\n")) {
+				t.Fatalf("%s off table placement:\n%s", c.name, table)
+			}
+		}
+	})
+}
+
 // startStatusHarnessSeeded is startStatusHarness with seed run on the
 // state directory's open store before serve starts (nil for none).
 func startStatusHarnessSeeded(t *testing.T, extraEnv []string, seed func(s *store.Store)) *testkit.ServeHarness {

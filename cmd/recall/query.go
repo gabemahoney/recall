@@ -277,13 +277,17 @@ func newQueryCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 				return err
 			}
 
-			// Semantic embedder resolution. Two tiers, selected by
+			// Hold one invocation snapshot for inference and availability.
+			// Semantic embedder resolution while on: two tiers, selected by
 			// RECALL_EMBEDDER (see internal/config/tei.go where both
-			// this and RECALL_TEI_ENDPOINT are documented). No new CLI
-			// flags — environment variables are the only configuration input.
-			embedder, err := resolveEmbedder()
-			if err != nil {
-				return err
+			// this and RECALL_TEI_ENDPOINT are documented).
+			semanticSearch := config.ReadSemanticSearch(stateDir)
+			var embedder core.Embedder
+			if semanticSearch {
+				embedder, err = resolveEmbedder()
+				if err != nil {
+					return err
+				}
 			}
 
 			// query-log switch, resolved per invocation (CLI is
@@ -376,16 +380,15 @@ func newQueryCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			// query must consult the provider before mode
 			// dispatch so a down query path refuses, with
 			// byte-identical text, every mode core's served-modes rule
-			// does not serve for this invocation's deployment kind
-			// (all four in open mode; semantic and hybrid only in a
-			// connector deployment whose embedder alone is down). In a one-shot
+			// does not serve for this invocation's deployment kind and
+			// semantic-search choice. In a one-shot
 			// CLI the provider is
 			// built from the store handle + sidecar health seams
 			// (serve.OpenOneshotAvailability). The
 			// provider's underlying store handle is separate from
 			// the one QueryPageStateDir opens for the query — SQLite
 			// WAL journal mode makes concurrent reads safe.
-			var availabilityOpts []serve.OneshotOption
+			availabilityOpts := []serve.OneshotOption{serve.WithOneshotSemanticSearch(semanticSearch)}
 			if readOnly {
 				availabilityOpts = append(availabilityOpts, serve.WithOneshotReadOnly())
 			}

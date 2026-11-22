@@ -224,7 +224,7 @@ type inProcessStatusHarness struct {
 // startInProcessStatusHarness builds the shared availability.Probes
 // wired to fault-injectable fakes plus a real store, and stands up an
 // MCP server reading the same probes.Status closure.
-func startInProcessStatusHarness(t *testing.T) *inProcessStatusHarness {
+func startInProcessStatusHarness(t *testing.T, semanticOff ...bool) *inProcessStatusHarness {
 	t.Helper()
 	ct, err := testkit.NewFakeConceptTable()
 	if err != nil {
@@ -248,11 +248,15 @@ func startInProcessStatusHarness(t *testing.T) *inProcessStatusHarness {
 	// configured, so ingest.state depends only on chunker/DB signals
 	// under the hang/db scenarios.
 	probes := &availability.Probes{
+		SemanticSearchOff:      len(semanticOff) > 0 && semanticOff[0],
 		DB:                     dbFault.DB(),
 		Embedder:               fakeTEI.HealthChecker(),
 		Chunker:                fakeLlama.HealthChecker(),
 		IngestSourceConfigured: true,
 		Upgrade:                availability.NewUpgradeStateReader(handle.Store.DB()),
+	}
+	if probes.SemanticSearchOff {
+		probes.Timeout = testkit.ProbeBackstopTimeout
 	}
 	// One statusFn every surface reads. The DB pointer is updated by
 	// rewiring Probes.DB on every Status call so a mid-test SetDown
@@ -339,6 +343,19 @@ func startInProcessStatusHarness(t *testing.T) *inProcessStatusHarness {
 			t.Errorf("Deps.TopicMerge invoked from a status-only test")
 			return core.TopicMergeResult{}, errStatusOnlyStubInvoked
 		},
+	}
+	// The off precedence case drives real query dispatch with the same DB fault.
+	// Existing status-only cases retain their panic-if-invoked query stub.
+	if probes.SemanticSearchOff {
+		mcpDeps.Query = func(ctx context.Context, req core.PageRequest) (*core.Page, error) {
+			p := &availability.Probes{
+				SemanticSearchOff: true,
+				DB:                dbFault.DB(),
+				Upgrade:           probes.Upgrade,
+				Timeout:           testkit.ProbeBackstopTimeout,
+			}
+			return core.QueryPage(ctx, handle.Store, req, testkit.OpenVisibility, core.WithAvailability(p))
+		}
 	}
 	mcpSrv := mcp.New(0, mcpDeps)
 	mcpReady := make(chan struct{})

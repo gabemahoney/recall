@@ -2,6 +2,14 @@
 
 A healthy start is shown in [Health check](setup.md#health-check).
 
+With `semantic_search: off`, status shows `semantic_search.state: off` and
+the [off reason](availability.md#reason-strings). With a healthy database and
+no upgrade, query is `operational` and `query_modes_served` is
+`["browse", "lexical"]`, including in open mode. This is a valid chosen state;
+an unavailable embedder while the switch is on still reports an outage.
+See [Semantic search off](availability.md#semantic-search-off) for ingest
+health and refusal precedence.
+
 ## Reading the supervisor block
 
 Run `recall status --state-dir <serve.state_dir>`. A child shows `waiting`

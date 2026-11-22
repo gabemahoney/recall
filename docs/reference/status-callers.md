@@ -9,10 +9,12 @@ What [`recall status`](status.md#recall-status) and
 The [declared caller](surfaces.md#caller-declaration) (the `--principal` or
 `--principal-env` flag on the CLI, the `X-Recall-Principal` header on MCP)
 decides what status adds. Every caller sees the service-level health: the path
-states and reasons, any `query_modes_served`, whether an upgrade is in
-progress, the [supervisor block](surfaces.md#supervisor-block), and the
-elements of [Connector deployment status](status.md#connector-deployment-status).
-Status then adds:
+states and reasons, any `query_modes_served` and `semantic_search`, whether an
+upgrade is in progress, the [supervisor block](surfaces.md#supervisor-block),
+and the elements of [Connector deployment status](status.md#connector-deployment-status).
+The [semantic-off block](status.md#semantic-search-off) is shared with admin,
+accepted, refused and undeclared callers, including in open mode and under a
+config problem. Status then adds:
 
 | Caller | Caller block (`caller.state`) | Conversation rows | Topic block | Admin-only fields |
 |--------|-------------------------------|-------------------|-------------|-------------------|

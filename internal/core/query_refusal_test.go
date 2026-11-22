@@ -1,8 +1,8 @@
 package core_test
 
 // Tests: query-refusal gate consistency across the four modes
-// and the gate's per-mode decision in connector
-// deployments.
+// and the gate's per-mode decision in connector deployments and while
+// semantic search is explicitly off, including precedence and frozen cursors.
 //
 // Open-mode rule: with the availability provider seeded down
 // (fixed reason) and no connector deployment kind, every mode —
@@ -26,7 +26,8 @@ package core_test
 //
 //   - TestQueryRefusal_DeploymentStateRequestTable: deployment kind
 //     (open, connector enforced, connector disabled, none supplied) x
-//     state (embedder down, DB down, upgrade in progress, chunker down)
+//     state (embedder down, DB down, upgrade in progress, chunker down,
+//     semantic off, off with DB down or an upgrade)
 //     x request (browse, lexical, semantic, hybrid, text with no mode,
 //     semantic mode with empty text, unknown mode) x entry point
 //     (core.Query, core.QueryPage), over a chunk-drained corpus. Open
@@ -34,6 +35,8 @@ package core_test
 //     connector deployment with the embedder alone down serves browse,
 //     lexical (chunk leg included) and empty-text semantic, each equal
 //     to the same query with the gate operational, and refuses the rest;
+//     Off serves browse and lexical in every deployment, with the same
+//     existing chunk hits in lexical and singletons in browse.
 //     DB down and upgrade refuse everything; chunker down serves every
 //     valid mode. A refusal carries the reason byte for byte and no
 //     envelopes or page; the embedder is never called while the query
@@ -41,14 +44,14 @@ package core_test
 //     order: core.Query gates first, so while degraded it gets the
 //     availability refusal; QueryPage resolves the mode first, so it
 //     gets *core.UnknownModeError in every state.
-//   - TestQueryRefusal_ConnectorEmbedderDownContinuations: cursors
-//     minted while operational, continued after the embedder goes down:
+//   - TestQueryRefusal_AvailabilityContinuations: cursors
+//     minted while on, continued after off or an embedder outage:
 //     browse and lexical continue; semantic and hybrid are refused with
 //     the cursor's request_id verbatim.
-//   - TestQueryRefusal_ConnectorEmbedderDownFreshRefusalLogged: a fresh
+//   - TestQueryRefusal_AvailabilityFreshRefusalLogged: a fresh
 //     degraded semantic refusal through QueryPage carries a fresh
 //     request_id outside Error() and writes one refused query_log row.
-//   - TestQueryRefusal_ConnectorEmbedderDownCallerChecksFirst: on
+//   - TestQueryRefusal_AvailabilityCallerChecksFirst: on
 //     resolved enforced and disabled deployments, the caller checks run
 //     before the availability gate, which is never consulted for a
 //     refused or undeclared caller.
@@ -64,6 +67,7 @@ package core_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"reflect"
 	"slices"
 	"testing"
@@ -477,8 +481,8 @@ func (c *queryGateChecker) QueryVerdict(context.Context) availability.QueryVerdi
 }
 
 // queryGateState is one availability state: the Status the aggregator
-// builds for it, the refusal reason (empty while the query path is
-// operational) and whether a connector deployment still serves browse
+// builds for it, the expected refusal reason for unserved modes,
+// and whether a connector deployment still serves browse
 // and lexical in it.
 type queryGateState struct {
 	name            string
@@ -491,14 +495,15 @@ type queryGateState struct {
 var queryGateUpgrade = availability.UpgradeStateRow{InProgress: true, Done: 4, Total: 10}
 
 // queryGateStatus aggregates one state: up probes except those overridden.
-func queryGateStatus(db, embedder, chunker availability.ProbeResult, upgrade availability.UpgradeProbeResult) availability.Status {
-	return availability.Aggregate(db, embedder, chunker, availability.ProbeResult{Up: true}, upgrade)
+func queryGateStatus(db, embedder, chunker availability.ProbeResult, upgrade availability.UpgradeProbeResult, semanticOff ...bool) availability.Status {
+	return availability.Aggregate(db, embedder, chunker, availability.ProbeResult{Up: true}, upgrade, semanticOff...)
 }
 
 var (
 	queryGateUp           = availability.ProbeResult{Up: true}
 	queryGateNoUpgrade    = availability.UpgradeProbeResult{}
 	queryGateOperationalS = queryGateStatus(queryGateUp, queryGateUp, queryGateUp, queryGateNoUpgrade)
+	queryGateSemanticOff  = queryGateStatus(queryGateUp, availability.ProbeResult{}, availability.ProbeResult{}, queryGateNoUpgrade, true)
 	queryGateEmbedderDown = queryGateStatus(queryGateUp, availability.ProbeResult{Reason: availability.ReasonEmbedderDown}, queryGateUp, queryGateNoUpgrade)
 )
 
@@ -506,6 +511,11 @@ var (
 func queryGateStates(t *testing.T) []queryGateState {
 	t.Helper()
 	states := []queryGateState{
+		{name: "semantic search off", st: queryGateSemanticOff, reason: availability.ReasonSemanticSearchOff},
+		{name: "off database down", reason: availability.ReasonDatabaseUnavailable,
+			st: queryGateStatus(availability.ProbeResult{Reason: availability.ReasonDatabaseUnavailable}, queryGateUp, queryGateUp, queryGateNoUpgrade, true)},
+		{name: "off upgrade", reason: availability.FormatUpgradeReason(queryGateUpgrade.AsProgress()),
+			st: queryGateStatus(queryGateUp, queryGateUp, queryGateUp, availability.UpgradeProbeResult{Row: queryGateUpgrade}, true)},
 		{name: "embedder down", st: queryGateEmbedderDown, reason: availability.ReasonEmbedderDown, connectorServes: true},
 		{name: "database down", reason: availability.ReasonDatabaseUnavailable,
 			st: queryGateStatus(availability.ProbeResult{Reason: availability.ReasonDatabaseUnavailable}, queryGateUp, queryGateUp, queryGateNoUpgrade)},
@@ -516,9 +526,13 @@ func queryGateStates(t *testing.T) []queryGateState {
 	}
 	for _, s := range states {
 		v := availability.QueryVerdictOf(s.st)
-		if v.Refuse != (s.reason != "") || v.Reason != s.reason || v.EmbedderOnlyOutage != s.connectorServes {
-			t.Fatalf("premise: state %q aggregates to verdict %+v, want refuse %v, reason %q, embedder-only %v",
-				s.name, v, s.reason != "", s.reason, s.connectorServes)
+		wantReason := s.reason
+		if s.st.SemanticSearch != nil && s.st.Query.State == availability.StateOperational {
+			wantReason = ""
+		}
+		want := availability.QueryVerdict{Reason: wantReason, Refuse: wantReason != "", EmbedderOnlyOutage: s.connectorServes, SemanticSearchOff: s.st.SemanticSearch != nil}
+		if v != want {
+			t.Fatalf("premise: state %q aggregates to verdict %+v, want %+v", s.name, v, want)
 		}
 	}
 	return states
@@ -691,7 +705,8 @@ func TestQueryRefusal_DeploymentStateRequestTable(t *testing.T) {
 							if entry.name == "QueryPage" {
 								wantCalls = 0
 							}
-						case !down || (kind.connector && st.connectorServes && req.connectorServes):
+						case !down || (req.connectorServes && ((kind.connector && st.connectorServes) ||
+							(st.st.SemanticSearch != nil && st.st.Query.State == availability.StateOperational))):
 							if err != nil {
 								t.Fatalf("err = %v, want served", err)
 							}
@@ -702,7 +717,7 @@ func TestQueryRefusal_DeploymentStateRequestTable(t *testing.T) {
 								t.Fatalf("served result differs from the same query with the gate operational:\n got %+v\nwant %+v", envs, baseline)
 							}
 							if req.chunkLeg && !slices.ContainsFunc(envs, testkit.IsChunkEnvelope) {
-								t.Fatal("served lexical query delivered no chunk envelope")
+								t.Fatal("served query delivered no chunk envelope")
 							}
 						default:
 							refusal := asRefusal(t, err)
@@ -729,18 +744,24 @@ func TestQueryRefusal_DeploymentStateRequestTable(t *testing.T) {
 	}
 }
 
-// TestQueryRefusal_ConnectorEmbedderDownContinuations: in a connector
-// deployment, a cursor of each mode is minted while the query path is
-// operational; after the embedder goes down, the browse and lexical
-// chains continue (their pages carry the chain's request_id), while the
-// semantic and hybrid continuations are refused with the cursor's
-// request_id verbatim and no page; once the embedder is back, the same
-// refused cursor is served, carrying its request_id. The embedder is
-// never called while the query path is down.
-func TestQueryRefusal_ConnectorEmbedderDownContinuations(t *testing.T) {
+// queryGateTransitions covers the unchanged connector outage and off in both
+// deployment kinds, starting each chain with semantic search on.
+var queryGateTransitions = []struct {
+	name   string
+	kind   core.DeploymentKind
+	st     availability.Status
+	reason string
+}{
+	{"connector embedder down", core.DeploymentConnector, queryGateEmbedderDown, availability.ReasonEmbedderDown},
+	{"connector off", core.DeploymentConnector, queryGateSemanticOff, availability.ReasonSemanticSearchOff},
+	{"open off", core.DeploymentOpen, queryGateSemanticOff, availability.ReasonSemanticSearchOff},
+}
+
+// Cursors minted while on keep their modes, request IDs and logging rules
+// through off or a connector embedder outage, and can resume on recovery.
+func TestQueryRefusal_AvailabilityContinuations(t *testing.T) {
 	t.Parallel()
 	h := queryGateLoad(t)
-	kindOpt := core.WithDeploymentKind(core.DeploymentConnector)
 
 	cases := []struct {
 		mode   coretype.RetrievalMode
@@ -751,120 +772,142 @@ func TestQueryRefusal_ConnectorEmbedderDownContinuations(t *testing.T) {
 		{coretype.RetrievalModeLexical, testkit.TokenChunkable, true},
 		{coretype.RetrievalModeSemantic, testkit.TokenChunkable, false},
 		{coretype.RetrievalModeHybrid, testkit.TokenChunkable, false},
+		{coretype.RetrievalModeUnspecified, testkit.TokenChunkable, false},
 	}
-	for _, c := range cases {
-		t.Run(string(c.mode), func(t *testing.T) {
-			gate := &queryGateChecker{st: queryGateOperationalS}
-			page1, err := core.QueryPage(context.Background(), h.Store, core.PageRequest{
-				K: 1, KHasValue: true, Text: c.text, Mode: c.mode, MaxTotal: 3,
-			}, testkit.OpenVisibility, core.WithEmbedder(h.Embedder), core.WithAvailability(gate), kindOpt)
-			if err != nil {
-				t.Fatalf("fresh page under the operational gate: %v", err)
-			}
-			if !page1.HasMore || page1.NextCursor == nil || page1.RequestID == nil || !testkit.WellFormedRequestID(*page1.RequestID) {
-				t.Fatalf("premise: fresh page must continue with a request id; HasMore=%v cursor_nil=%v id=%v",
-					page1.HasMore, page1.NextCursor == nil, page1.RequestID)
-			}
-			wantID := *page1.RequestID
+	for _, transition := range queryGateTransitions {
+		kindOpt := core.WithDeploymentKind(transition.kind)
+		for _, c := range cases {
+			t.Run(transition.name+"/"+string(c.mode), func(t *testing.T) {
+				gate := &queryGateChecker{st: queryGateOperationalS}
+				page1, err := core.QueryPage(context.Background(), h.Store, core.PageRequest{
+					K: 1, KHasValue: true, Text: c.text, Mode: c.mode, MaxTotal: 3,
+				}, testkit.OpenVisibility, core.WithEmbedder(h.Embedder), core.WithAvailability(gate), kindOpt)
+				if err != nil {
+					t.Fatalf("fresh page under the operational gate: %v", err)
+				}
+				if !page1.HasMore || page1.NextCursor == nil || page1.RequestID == nil || !testkit.WellFormedRequestID(*page1.RequestID) {
+					t.Fatalf("premise: fresh page must continue with a request id; HasMore=%v cursor_nil=%v id=%v",
+						page1.HasMore, page1.NextCursor == nil, page1.RequestID)
+				}
+				wantID := *page1.RequestID
 
-			gate.st = queryGateEmbedderDown
+				gate.st = transition.st
+				beforeLog := readQueryLog(t, h.Store)
+				beforeResults := countQueryResults(t, h.Store)
+				blocked := testkit.NewBlockingEmbedder(h.Embedder)
+				ctx, cancel := context.WithTimeout(context.Background(), queryGateCallTimeout)
+				defer cancel()
+				// A core continuation takes its mode and text from the cursor,
+				// even if a surface passes conflicting fresh-query fields.
+				override := coretype.RetrievalModeLexical
+				if c.served {
+					override = coretype.RetrievalModeSemantic
+				}
+				page2, err := core.QueryPage(ctx, h.Store, core.PageRequest{Cursor: *page1.NextCursor, Mode: override, Text: testkit.TokenChunkable},
+					testkit.OpenVisibility, core.WithEmbedder(blocked), core.WithAvailability(gate), kindOpt)
+				if n := queryGateEmbedCalls(blocked); n != 0 {
+					t.Errorf("the embedder was called %d time(s) while it is down", n)
+				}
+				if c.served {
+					if err != nil {
+						t.Fatalf("degraded %s continuation: %v, want served", c.mode, err)
+					}
+					if len(page2.Results) == 0 {
+						t.Fatalf("degraded %s continuation: empty page", c.mode)
+					}
+					if page2.RequestID == nil || *page2.RequestID != wantID {
+						t.Fatalf("degraded %s continuation: RequestID = %v, want the chain's %q", c.mode, page2.RequestID, wantID)
+					}
+					return
+				}
+				if page2 != nil {
+					t.Fatalf("refused %s continuation returned a page", c.mode)
+				}
+				if after := readQueryLog(t, h.Store); !reflect.DeepEqual(after, beforeLog) {
+					t.Fatal("a refused continuation changed the query log")
+				}
+				if after := countQueryResults(t, h.Store); after != beforeResults {
+					t.Fatalf("a refused continuation changed result rows from %d to %d", beforeResults, after)
+				}
+				refusal := asRefusal(t, err)
+				if refusal.Reason != transition.reason {
+					t.Fatalf("reason = %q, want %q", refusal.Reason, transition.reason)
+				}
+				if refusal.RequestID != wantID {
+					t.Fatalf("RequestID = %q, want the cursor's %q verbatim", refusal.RequestID, wantID)
+				}
+
+				// The embedder back: the refused cursor, replayed unchanged,
+				// is served and continues the chain's request_id.
+				gate.st = queryGateOperationalS
+				resumed, err := core.QueryPage(context.Background(), h.Store, core.PageRequest{Cursor: *page1.NextCursor},
+					testkit.OpenVisibility, core.WithEmbedder(h.Embedder), core.WithAvailability(gate), kindOpt)
+				if err != nil {
+					t.Fatalf("%s continuation replayed after recovery: %v, want served", c.mode, err)
+				}
+				if len(resumed.Results) == 0 {
+					t.Fatalf("%s continuation replayed after recovery: empty page", c.mode)
+				}
+				if resumed.RequestID == nil || *resumed.RequestID != wantID {
+					t.Fatalf("%s continuation replayed after recovery: RequestID = %v, want the chain's %q", c.mode, resumed.RequestID, wantID)
+				}
+			})
+		}
+	}
+}
+
+// A fresh refusal carries a new request ID outside Error(), logs its exact
+// reason once, and writes no successful query results.
+func TestQueryRefusal_AvailabilityFreshRefusalLogged(t *testing.T) {
+	t.Parallel()
+	h := queryGateLoad(t)
+	for _, transition := range queryGateTransitions {
+		t.Run(transition.name, func(t *testing.T) {
+			before := len(readQueryLog(t, h.Store))
+
+			gate := &queryGateChecker{st: transition.st}
 			blocked := testkit.NewBlockingEmbedder(h.Embedder)
 			ctx, cancel := context.WithTimeout(context.Background(), queryGateCallTimeout)
 			defer cancel()
-			page2, err := core.QueryPage(ctx, h.Store, core.PageRequest{Cursor: *page1.NextCursor},
-				testkit.OpenVisibility, core.WithEmbedder(blocked), core.WithAvailability(gate), kindOpt)
+			p, err := core.QueryPage(ctx, h.Store, core.PageRequest{K: queryGateK, KHasValue: true, Text: testkit.TokenChunkable, Mode: coretype.RetrievalModeSemantic},
+				testkit.OpenVisibility, core.WithEmbedder(blocked), core.WithAvailability(gate),
+				core.WithDeploymentKind(transition.kind), core.WithQueryLogging(true))
+			if p != nil {
+				t.Fatal("a refused query returned a page")
+			}
+			refusal := asRefusal(t, err)
+			if refusal.Reason != transition.reason {
+				t.Fatalf("reason = %q, want %q", refusal.Reason, transition.reason)
+			}
+			if !testkit.WellFormedRequestID(refusal.RequestID) {
+				t.Fatalf("RequestID = %q, want a fresh v4 UUID", refusal.RequestID)
+			}
+			if containsQR(refusal.Error(), refusal.RequestID) {
+				t.Fatalf("Error()=%q must NOT contain the request id", refusal.Error())
+			}
 			if n := queryGateEmbedCalls(blocked); n != 0 {
 				t.Errorf("the embedder was called %d time(s) while it is down", n)
 			}
-			if c.served {
-				if err != nil {
-					t.Fatalf("degraded %s continuation: %v, want served", c.mode, err)
-				}
-				if len(page2.Results) == 0 {
-					t.Fatalf("degraded %s continuation: empty page", c.mode)
-				}
-				if page2.RequestID == nil || *page2.RequestID != wantID {
-					t.Fatalf("degraded %s continuation: RequestID = %v, want the chain's %q", c.mode, page2.RequestID, wantID)
-				}
-				return
-			}
-			if page2 != nil {
-				t.Fatalf("refused %s continuation returned a page", c.mode)
-			}
-			refusal := asRefusal(t, err)
-			if refusal.Reason != availability.ReasonEmbedderDown {
-				t.Fatalf("reason = %q, want %q", refusal.Reason, availability.ReasonEmbedderDown)
-			}
-			if refusal.RequestID != wantID {
-				t.Fatalf("RequestID = %q, want the cursor's %q verbatim", refusal.RequestID, wantID)
-			}
 
-			// The embedder back: the refused cursor, replayed unchanged,
-			// is served and continues the chain's request_id.
-			gate.st = queryGateOperationalS
-			resumed, err := core.QueryPage(context.Background(), h.Store, core.PageRequest{Cursor: *page1.NextCursor},
-				testkit.OpenVisibility, core.WithEmbedder(h.Embedder), core.WithAvailability(gate), kindOpt)
-			if err != nil {
-				t.Fatalf("%s continuation replayed after recovery: %v, want served", c.mode, err)
+			rows := readQueryLog(t, h.Store)
+			if len(rows) != before+1 {
+				t.Fatalf("query_log went from %d to %d row(s), want one refused row", before, len(rows))
 			}
-			if len(resumed.Results) == 0 {
-				t.Fatalf("%s continuation replayed after recovery: empty page", c.mode)
+			row := rows[len(rows)-1]
+			if !row.Refused || row.RequestID != refusal.RequestID || !row.RefusalReason.Valid || row.RefusalReason.String != transition.reason {
+				t.Fatalf("query_log row = {refused %v, request_id %q, reason %v}, want {true, %q, %q}",
+					row.Refused, row.RequestID, row.RefusalReason, refusal.RequestID, transition.reason)
 			}
-			if resumed.RequestID == nil || *resumed.RequestID != wantID {
-				t.Fatalf("%s continuation replayed after recovery: RequestID = %v, want the chain's %q", c.mode, resumed.RequestID, wantID)
+			if !row.ResultCount.Valid || row.ResultCount.Int64 != 0 || !row.HasMore.Valid || row.HasMore.Bool || len(readQueryResults(t, h.Store, row.ID)) != 0 {
+				t.Fatal("a fresh refusal logged successful results or more pages")
 			}
 		})
 	}
 }
 
-// TestQueryRefusal_ConnectorEmbedderDownFreshRefusalLogged: a fresh
-// semantic query through QueryPage in a connector deployment whose
-// embedder is down is refused with a freshly minted, well-formed
-// request_id that Error() does not render, and, with query logging on,
-// writes exactly one refused query_log row carrying that id and reason.
-func TestQueryRefusal_ConnectorEmbedderDownFreshRefusalLogged(t *testing.T) {
-	t.Parallel()
-	h := queryGateLoad(t)
-	before := len(readQueryLog(t, h.Store))
-
-	gate := &queryGateChecker{st: queryGateEmbedderDown}
-	blocked := testkit.NewBlockingEmbedder(h.Embedder)
-	ctx, cancel := context.WithTimeout(context.Background(), queryGateCallTimeout)
-	defer cancel()
-	p, err := core.QueryPage(ctx, h.Store, core.PageRequest{K: queryGateK, KHasValue: true, Text: testkit.TokenChunkable, Mode: coretype.RetrievalModeSemantic},
-		testkit.OpenVisibility, core.WithEmbedder(blocked), core.WithAvailability(gate),
-		core.WithDeploymentKind(core.DeploymentConnector), core.WithQueryLogging(true))
-	if p != nil {
-		t.Fatal("a refused query returned a page")
-	}
-	refusal := asRefusal(t, err)
-	if refusal.Reason != availability.ReasonEmbedderDown {
-		t.Fatalf("reason = %q, want %q", refusal.Reason, availability.ReasonEmbedderDown)
-	}
-	if !testkit.WellFormedRequestID(refusal.RequestID) {
-		t.Fatalf("RequestID = %q, want a fresh v4 UUID", refusal.RequestID)
-	}
-	if containsQR(refusal.Error(), refusal.RequestID) {
-		t.Fatalf("Error()=%q must NOT contain the request id", refusal.Error())
-	}
-	if n := queryGateEmbedCalls(blocked); n != 0 {
-		t.Errorf("the embedder was called %d time(s) while it is down", n)
-	}
-
-	rows := readQueryLog(t, h.Store)
-	if len(rows) != before+1 {
-		t.Fatalf("query_log went from %d to %d row(s), want one refused row", before, len(rows))
-	}
-	row := rows[len(rows)-1]
-	if !row.Refused || row.RequestID != refusal.RequestID || !row.RefusalReason.Valid || row.RefusalReason.String != availability.ReasonEmbedderDown {
-		t.Fatalf("query_log row = {refused %v, request_id %q, reason %v}, want {true, %q, %q}",
-			row.Refused, row.RequestID, row.RefusalReason, refusal.RequestID, availability.ReasonEmbedderDown)
-	}
-}
-
-// TestQueryRefusal_ConnectorEmbedderDownCallerChecksFirst: on deployments
+// TestQueryRefusal_AvailabilityCallerChecksFirst: on deployments
 // resolved from a real state directory over the JSONL fixture, with the
-// embedder down, the caller checks decide before the
+// embedder down or semantic search off, the caller checks decide before the
 // availability gate, through the gated decision every surface passes and
 // the resolved deployment's kind. In the enforced deployment an
 // undeclared caller and an unrecognized one get exactly their caller
@@ -872,7 +915,7 @@ func TestQueryRefusal_ConnectorEmbedderDownFreshRefusalLogged(t *testing.T) {
 // availability reason, and the availability gate is never consulted. The
 // accepted bot (the control), and in the disabled deployment every
 // caller, gets lexical results and the availability refusal for semantic.
-func TestQueryRefusal_ConnectorEmbedderDownCallerChecksFirst(t *testing.T) {
+func TestQueryRefusal_AvailabilityCallerChecksFirst(t *testing.T) {
 	t.Parallel()
 	h := testkit.Load(t, testkit.Options{JSONL: &testkit.JSONLOptions{}})
 	conn := testkit.ConnectorsSingle(h.JSONL.Path)
@@ -918,55 +961,102 @@ func TestQueryRefusal_ConnectorEmbedderDownCallerChecksFirst(t *testing.T) {
 		rows = append(rows, rowCF{name: "disabled/" + e.Name, entry: e, d: disabled})
 	}
 
-	for _, r := range rows {
-		for _, entry := range queryGateEntries {
-			for _, req := range []queryGateRequest{
-				{name: "lexical", text: lexicalText, mode: coretype.RetrievalModeLexical, connectorServes: true, caller: declare(r.entry)},
-				{name: "semantic", text: lexicalText, mode: coretype.RetrievalModeSemantic, caller: declare(r.entry)},
-			} {
-				t.Run(r.name+"/"+req.name+"/"+entry.name, func(t *testing.T) {
-					gate := &queryGateChecker{st: queryGateEmbedderDown}
-					blocked := testkit.NewBlockingEmbedder(h.Embedder)
-					ctx, cancel := context.WithTimeout(context.Background(), queryGateCallTimeout)
-					defer cancel()
-					envs, delivered, err := entry.run(ctx, h, req, core.GatedVisibility(r.d),
-						core.WithEmbedder(blocked), core.WithAvailability(gate), core.WithDeploymentKind(r.d.Kind))
-					if n := queryGateEmbedCalls(blocked); n != 0 {
-						t.Errorf("the embedder was called %d time(s) while it is down", n)
-					}
-					switch {
-					case r.refuse != "":
-						var echoes []string
-						if r.entry.Declares == testkit.RosterDeclaresPoster {
-							echoes = []string{r.entry.Poster}
+	for _, transition := range queryGateTransitions {
+		if transition.kind != core.DeploymentConnector {
+			continue
+		}
+		for _, r := range rows {
+			for _, entry := range queryGateEntries {
+				for _, req := range []queryGateRequest{
+					{name: "lexical", text: lexicalText, mode: coretype.RetrievalModeLexical, connectorServes: true, caller: declare(r.entry)},
+					{name: "semantic", text: lexicalText, mode: coretype.RetrievalModeSemantic, caller: declare(r.entry)},
+				} {
+					t.Run(transition.name+"/"+r.name+"/"+req.name+"/"+entry.name, func(t *testing.T) {
+						gate := &queryGateChecker{st: transition.st}
+						blocked := testkit.NewBlockingEmbedder(h.Embedder)
+						ctx, cancel := context.WithTimeout(context.Background(), queryGateCallTimeout)
+						defer cancel()
+						envs, delivered, err := entry.run(ctx, h, req, core.GatedVisibility(r.d),
+							core.WithEmbedder(blocked), core.WithAvailability(gate), core.WithDeploymentKind(r.d.Kind))
+						if n := queryGateEmbedCalls(blocked); n != 0 {
+							t.Errorf("the embedder was called %d time(s) while it is down", n)
 						}
-						assertAccessRefusalA(t, err, r.refuse, core.AccessRefusalCaller, echoes)
-						if errors.Is(err, core.ErrQueryRefused) {
-							t.Fatal("a refused caller got the availability refusal")
+						switch {
+						case r.refuse != "":
+							var echoes []string
+							if r.entry.Declares == testkit.RosterDeclaresPoster {
+								echoes = []string{r.entry.Poster}
+							}
+							assertAccessRefusalA(t, err, r.refuse, core.AccessRefusalCaller, echoes)
+							if errors.Is(err, core.ErrQueryRefused) {
+								t.Fatal("a refused caller got the availability refusal")
+							}
+							if delivered {
+								t.Fatal("a refused caller got results")
+							}
+							if gate.calls != 0 {
+								t.Fatalf("the availability gate was consulted %d time(s) before the caller refusal", gate.calls)
+							}
+						case req.connectorServes:
+							if err != nil || len(envs) == 0 {
+								t.Fatalf("degraded lexical: %d envelope(s), err %v; want results", len(envs), err)
+							}
+							if gate.calls != 1 {
+								t.Fatalf("availability gate consulted %d time(s), want 1", gate.calls)
+							}
+						default:
+							if refusal := asRefusal(t, err); refusal.Reason != transition.reason {
+								t.Fatalf("reason = %q, want %q", refusal.Reason, transition.reason)
+							}
+							if delivered {
+								t.Fatal("a refused query delivered results")
+							}
 						}
-						if delivered {
-							t.Fatal("a refused caller got results")
-						}
-						if gate.calls != 0 {
-							t.Fatalf("the availability gate was consulted %d time(s) before the caller refusal", gate.calls)
-						}
-					case req.connectorServes:
-						if err != nil || len(envs) == 0 {
-							t.Fatalf("degraded lexical: %d envelope(s), err %v; want results", len(envs), err)
-						}
-						if gate.calls != 1 {
-							t.Fatalf("availability gate consulted %d time(s), want 1", gate.calls)
-						}
-					default:
-						if refusal := asRefusal(t, err); refusal.Reason != availability.ReasonEmbedderDown {
-							t.Fatalf("reason = %q, want %q", refusal.Reason, availability.ReasonEmbedderDown)
-						}
-						if delivered {
-							t.Fatal("a refused query delivered results")
-						}
-					}
-				})
+					})
+				}
 			}
 		}
+	}
+}
+
+// Invalid page parameters and cursor decoding still precede availability.
+func TestQueryRefusal_SemanticOffValidationPrecedesGate(t *testing.T) {
+	t.Parallel()
+	h := queryGateLoad(t)
+	for _, tc := range []struct {
+		name        string
+		req         core.PageRequest
+		wantError   string
+		cursorError bool
+	}{
+		{name: "invalid page size", req: core.PageRequest{K: core.MaxK + 1, KHasValue: true, Text: testkit.TokenChunkable},
+			wantError: fmt.Sprintf("--k: must be <= %d (got %d)", core.MaxK, core.MaxK+1)},
+		{name: "invalid total", req: core.PageRequest{MaxTotal: -1, Text: testkit.TokenChunkable}, wantError: "--max-total: must be >= 1 (got -1)"},
+		{name: "malformed cursor", req: core.PageRequest{Cursor: testkit.InvalidCursorMalformed}, cursorError: true},
+		{name: "page validation before malformed cursor", req: core.PageRequest{Cursor: testkit.InvalidCursorMalformed, K: 0, KHasValue: true},
+			wantError: "--k: must be >= 1 (got 0)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gate := &queryGateChecker{st: queryGateSemanticOff}
+			blocked := testkit.NewBlockingEmbedder(h.Embedder)
+			ctx, cancel := context.WithTimeout(context.Background(), queryGateCallTimeout)
+			defer cancel()
+			p, err := core.QueryPage(ctx, h.Store, tc.req, testkit.OpenVisibility,
+				core.WithAvailability(gate), core.WithEmbedder(blocked), core.WithDeploymentKind(core.DeploymentOpen))
+			if p != nil || err == nil || errors.Is(err, core.ErrQueryRefused) {
+				t.Fatalf("page = %+v, error = %v; want the earlier validation error", p, err)
+			}
+			if tc.cursorError {
+				var cursor *core.CursorError
+				if !errors.As(err, &cursor) || cursor.Kind != core.CursorErrMalformed {
+					t.Fatalf("error = %v (%T), want malformed cursor", err, err)
+				}
+			} else if err.Error() != tc.wantError {
+				t.Fatalf("error = %q, want %q", err, tc.wantError)
+			}
+			if gate.calls != 0 || queryGateEmbedCalls(blocked) != 0 {
+				t.Fatalf("invalid request reached availability (%d calls) or the embedder (%d calls)", gate.calls, queryGateEmbedCalls(blocked))
+			}
+		})
 	}
 }

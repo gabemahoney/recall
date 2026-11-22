@@ -38,22 +38,24 @@ string) on a continuation from a cursor that carries none, so absence means
 
 ### Query-refusal request id
 
-When a query is refused (`503`, query path unavailable), each surface carries
-the page's `request_id` beside the byte-identical refusal reason:
+When availability refuses a query (`503`), including when semantic search is
+deliberately off, each surface carries the page's `request_id` beside the
+byte-identical refusal reason:
 
-- **CLI:** the reason on stderr, then the id on its own stderr line,
-  `request_id: <uuid>`.
+- **CLI:** `request_id: <uuid>` on its own stderr line first, followed by
+  `recall: <reason>` on the next stderr line.
 - **MCP:** a newline and `request_id: <uuid>` appended to the reason in the same
   `TextContent` (not a second content block).
 
 An empty id is omitted, leaving the refusal byte-identical to the pre-id
-shape. A `semantic` or `hybrid` query refused while a connector deployment's
-embedder is down ([Retrieval mode](query.md#retrieval-mode)) uses the same
-reason bytes and placement. The
+shape. Refusals for semantic or hybrid queries while off, or during a
+connector deployment's embedder outage, use this shape too
+([Retrieval mode](query.md#retrieval-mode)). Continuations retain the cursor's
+request ID; a cursor without one adds no ID line. The
 [caller and config-problem refusals](connector-deployments.md#caller-refusals)
 never carry a `request_id` line. Refusal reasons and the availability failure
 matrix are canonical in
-[Availability semantics](../operator/availability.md).
+[Availability semantics](../operator/availability.md#reason-strings).
 
 ## Result envelope shape
 

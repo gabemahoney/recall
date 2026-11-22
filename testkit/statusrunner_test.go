@@ -1,6 +1,7 @@
 package testkit
 
 // Self-test for CheckStatusEquivalence's caller-scoped blocks: the diff walker compares the Topic block exactly, with
+// the semantic-search block's presence, state and reason also compared exactly,
 // no tolerance, and names a presence difference, an owner shape against an
 // admin shape and each owner and admin figure by its JSON path; it names
 // the caller block's fields, the
@@ -108,6 +109,42 @@ func assertWalkerCases(t *testing.T, cases []walkerCase) {
 }
 
 func quote(s string) string { return fmt.Sprintf("%q", s) }
+
+// The off block is compared independently of path availability and ages.
+func TestCheckStatusEquivalence_NamesSemanticSearchFieldPath(t *testing.T) {
+	off := func() availability.Status {
+		s := scopedStatusFixture()
+		s.SemanticSearch = &availability.SemanticSearchStatus{State: StatusSemanticSearchOff, Reason: availability.ReasonSemanticSearchOff}
+		return s
+	}
+	p := StatusFieldSemanticSearch
+	assertWalkerCases(t, []walkerCase{
+		{
+			name: "missing on MCP", base: off,
+			mutate:   func(s *availability.Status) { s.SemanticSearch = nil },
+			wantPath: p, wantVals: [2]string{"present", "nil"},
+		},
+		{
+			name: "missing on CLI", base: scopedStatusFixture,
+			mutate:   func(s *availability.Status) { s.SemanticSearch = off().SemanticSearch },
+			wantPath: p, wantVals: [2]string{"nil", "present"},
+		},
+		{
+			name: "state", base: off,
+			mutate:   func(s *availability.Status) { s.SemanticSearch.State = "on" },
+			wantPath: p + "." + SemanticSearchFieldState, wantVals: [2]string{StatusSemanticSearchOff, "on"},
+		},
+		{
+			name: "reason", base: off,
+			mutate:   func(s *availability.Status) { s.SemanticSearch.Reason = availability.ReasonEmbedderDown },
+			wantPath: p + "." + SemanticSearchFieldReason,
+			wantVals: [2]string{quote(availability.ReasonSemanticSearchOff), quote(availability.ReasonEmbedderDown)},
+		},
+	})
+	if err := CheckStatusEquivalence(map[string]availability.Status{StatusSurfaceCLI: off(), StatusSurfaceMCP: off()}); err != nil {
+		t.Fatalf("identical off statuses reported divergent: %v", err)
+	}
+}
 
 // TestCheckStatusEquivalence_NamesCallerFieldPath: the walker reports
 // the caller block present on one surface only, each of its fields by

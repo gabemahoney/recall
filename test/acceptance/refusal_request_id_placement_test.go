@@ -235,10 +235,14 @@ func mintPreFeatureCursor(t *testing.T) string {
 // on mintPreFeatureCursor, carrying requestID ("" for the pre-feature
 // shape), and checks that it decodes back to that id.
 func mintBrowseCursor(t *testing.T, requestID string) string {
+	return mintPlacementCursor(t, requestID, coretype.RetrievalModeBrowse)
+}
+
+func mintPlacementCursor(t *testing.T, requestID string, mode coretype.RetrievalMode) string {
 	t.Helper()
 	payload := &core.CursorPayload{
 		Query: core.NormalizedQuery{
-			Mode:     coretype.RetrievalModeBrowse,
+			Mode:     mode,
 			K:        1,
 			MaxTotal: core.DefaultMaxTotal,
 		},
@@ -248,6 +252,9 @@ func mintBrowseCursor(t *testing.T, requestID string) string {
 		// because the gate refuses before retrieval runs.
 		// An empty RequestID is the pre-feature shape.
 		RequestID: requestID,
+	}
+	if mode != coretype.RetrievalModeBrowse {
+		payload.Query.Text = refusalIDPlacementQueryText
 	}
 	token, err := core.EncodeCursor(payload)
 	if err != nil {
@@ -264,6 +271,103 @@ func mintBrowseCursor(t *testing.T, requestID string) string {
 		t.Fatalf("browse cursor decodes to request-id %q, want %q; the omission cases would be vacuous", rt.RequestID, requestID)
 	}
 	return token
+}
+
+// Reuse exact per-attempt logging/placement checks for fresh off refusals and
+// real on-state chains continued after restart. No successful payload is legal.
+func assertSemanticOffRefusal(t *testing.T, ctx context.Context, h *testkit.ServeHarness, surface string, req testkit.SurfaceRequest, capture bool, chainID string) {
+	t.Helper()
+	d := &testkit.MatrixDeployment{StateDir: h.StateDir, CLI: h, Serve: h}
+	o := loggedQueryUntilProbesAnswer(t, ctx, h.StateDir, capture, chainID, func() testkit.MatrixOutcome { return matrixQuery(t, ctx, d, surface, req) })
+	if !o.Refused || queryRefusalReason(o) != availability.ReasonSemanticSearchOff || o.Page != nil {
+		t.Fatalf("%s wanted semantic-off refusal, got refused=%v reason=%q page=%+v", surface, o.Refused, queryRefusalReason(o), o.Page)
+	}
+}
+
+func TestRefusalRequestID_SemanticOff(t *testing.T) {
+	t.Parallel()
+	d := testkit.StartStatusDeployment(t, testkit.MatrixOptions{NoStart: true, QueryLog: true})
+	testkit.WithSemanticSearchConfig(t, d.StateDir, "off", "")
+	d.Start(t)
+	ctx := t.Context()
+	// Caller refusal still comes first and logs without exposing the ID.
+	for _, surface := range []string{testkit.StatusSurfaceCLI, testkit.StatusSurfaceMCP} {
+		var o testkit.MatrixOutcome
+		rows := addedQueryLogRows(t, ctx, d.StateDir, func() {
+			o = matrixQuery(t, ctx, d, surface, testkit.SurfaceRequest{Text: refusalIDPlacementQueryText})
+		})
+		if queryRefusalReason(o) != core.RefusalCallerIdentityMissing {
+			t.Fatalf("%s caller precedence: %q", surface, queryRefusalReason(o))
+		}
+		shown := o.Text
+		if surface == testkit.StatusSurfaceCLI {
+			assertCLICallerRefusal(t, o.CLI, core.RefusalCallerIdentityMissing)
+			shown = o.CLI.Stderr
+		} else {
+			assertMCPRefusalBareReasonNoID(t, o.MCP, core.RefusalCallerIdentityMissing)
+		}
+		assertOneRefusedRow(t, ctx, d.StateDir, rows, core.Surface(surface), core.RefusalCallerIdentityMissing, shown)
+		// Input errors must not be replaced by the off reason or acquire an ID.
+		for _, req := range []testkit.SurfaceRequest{
+			{Text: refusalIDPlacementQueryText, K: ptr(0), Caller: d.Admin()},
+			{Cursor: "invalid-cursor", Caller: d.Admin()},
+		} {
+			o := matrixQuery(t, ctx, d, surface, req)
+			if !o.Refused || queryRefusalReason(o) == availability.ReasonSemanticSearchOff {
+				t.Fatalf("%s validation precedence: %+v", surface, o)
+			}
+			want := "must be >= 1 (got 0)"
+			if req.Cursor != "" {
+				want = "cursor:"
+			}
+			if !strings.Contains(queryRefusalReason(o), want) {
+				t.Fatalf("%s validation reason=%q; want %q", surface, queryRefusalReason(o), want)
+			}
+			if surface == testkit.StatusSurfaceCLI {
+				assertCLINoRequestIDLine(t, []byte(o.CLI.Stderr))
+			} else if strings.Contains(o.Text, mcpRequestIDLineSep) {
+				t.Fatalf("validation returned request ID: %q", o.Text)
+			}
+		}
+		// Old cursors did not carry an ID. The new off refusal must omit it.
+		req := testkit.SurfaceRequest{Cursor: mintPlacementCursor(t, "", coretype.RetrievalModeSemantic), Caller: d.Admin()}
+		if surface == testkit.StatusSurfaceCLI {
+			out := runRefusedCLIOutcome(t, ctx, d.Serve, req, d.Secrets.AdminSecret)
+			if out.Stdout != "" || out.Stderr != testkit.CLIRefusalPrefix+availability.ReasonSemanticSearchOff+"\n" {
+				t.Fatalf("legacy off CLI: %+v", out)
+			}
+			assertCLINoRequestIDLine(t, []byte(out.Stderr))
+		} else {
+			assertMCPRefusalBareReasonNoID(t, runRefusedMCPResult(t, ctx, d.Serve, req, d.Secrets.AdminSecret), availability.ReasonSemanticSearchOff)
+		}
+	}
+}
+
+func TestRefusalRequestID_SemanticOffLoggingDisabled(t *testing.T) {
+	t.Parallel()
+	d := testkit.StartStatusDeployment(t, testkit.MatrixOptions{NoStart: true})
+	testkit.WithSemanticSearchConfig(t, d.StateDir, "off", "")
+	d.Start(t)
+	for _, surface := range []string{testkit.StatusSurfaceCLI, testkit.StatusSurfaceMCP} {
+		assertSemanticOffRefusal(t, t.Context(), d.Serve, surface, testkit.SurfaceRequest{Text: refusalIDPlacementQueryText, Caller: d.Admin()}, false, "")
+	}
+}
+
+// No filesystem damage or lock race: the established DBFault controls the
+// availability probe while a real MCP query goes through the shared gate.
+func TestRefusalRequestID_DatabaseBeforeSemanticOff(t *testing.T) {
+	t.Parallel()
+	h := startInProcessStatusHarness(t, true)
+	h.dbFault.SetDown(true)
+	res := callRefusalMCPQuery(t, t.Context(), &testkit.ServeHarness{MCPURL: h.mcpURL}, refusalIDPlacementQueryText)
+	assertMCPRefusalReasonAndAdjacentID(t, res, availability.ReasonDatabaseUnavailable)
+	st, err := h.timeStatusMCP(t.Context(), testkit.ProbeBackstopTimeout)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Query.Reason != availability.ReasonDatabaseUnavailable || st.SemanticSearch == nil || st.SemanticSearch.Reason != availability.ReasonSemanticSearchOff {
+		t.Fatalf("off DB status: %+v", st)
+	}
 }
 
 // -----------------------------------------------------------------------

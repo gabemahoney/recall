@@ -6,14 +6,15 @@ import (
 	"time"
 )
 
-// Aggregate turns the five probe outcomes into a Status per the
-// matrix, honouring signal precedence when multiple signals are down.
+// Aggregate turns the probe outcomes and semantic-search choice into a Status,
+// honouring signal precedence when multiple signals are down.
 //
 // # Availability matrix (source of truth)
 //
 //	                          query state    ingest state    reason                                      embedder-only
 //	upgrade in progress    →  not_op         not_op          "upgrade in progress: re-embedded X of Y"   false
 //	database unavailable   →  not_op         not_op          ReasonDatabaseUnavailable                   false
+//	semantic search off    →  operational    source-dependent (sidecar signals ignored)                 false
 //	embedder down          →  not_op         not_op          ReasonEmbedderDown                          true
 //	chunker down           →  operational    not_op          ReasonChunkerDown                           false
 //	no ingest source       →  operational    not_op          ReasonNoIngestSource                        false
@@ -31,7 +32,7 @@ import (
 //
 // When more than one signal is down, precedence is:
 //
-//	upgrade > DB > embedder > chunker > ingest source
+//	upgrade > DB > embedder (while on) > chunker (while on) > ingest source
 //
 // The chunker and the ingest source are both ingest-only signals; the
 // chunker wins because it is the deeper dependency (nothing chunk-shaped
@@ -43,7 +44,18 @@ import (
 // Aggregate is pure: no I/O, no goroutines, no reads outside its
 // arguments. That property is the whole point of separating aggregation
 // from probing — the matrix stays reviewable as a table.
-func Aggregate(db, embedder, chunker, ingestSource ProbeResult, upgrade UpgradeProbeResult) Status {
+//
+// The optional semanticSearchOff argument defaults to false, preserving the
+// on behavior of callers that supply only probe outcomes.
+func Aggregate(db, embedder, chunker, ingestSource ProbeResult, upgrade UpgradeProbeResult, semanticSearchOff ...bool) Status {
+	off := len(semanticSearchOff) > 0 && semanticSearchOff[0]
+	status := Status{
+		Query:  PathStatus{State: StateOperational},
+		Ingest: PathStatus{State: StateOperational},
+	}
+	if off {
+		status.SemanticSearch = &SemanticSearchStatus{State: SemanticSearchStateOff, Reason: ReasonSemanticSearchOff}
+	}
 	// Signal precedence — upgrade > DB > embedder — is expressed as a
 	// straight-line fall-through: the first winning condition returns.
 	//
@@ -56,33 +68,26 @@ func Aggregate(db, embedder, chunker, ingestSource ProbeResult, upgrade UpgradeP
 	if upgrade.Err == nil && upgrade.Row.InProgress {
 		reason := FormatUpgradeReason(upgrade.Row.AsProgress())
 		p := upgrade.Row.AsProgress()
-		return Status{
-			Query:   PathStatus{State: StateNotOperational, Reason: reason},
-			Ingest:  PathStatus{State: StateNotOperational, Reason: reason},
-			Upgrade: &p,
-		}
+		status.Query = PathStatus{State: StateNotOperational, Reason: reason}
+		status.Ingest = status.Query
+		status.Upgrade = &p
+		return status
 	}
 	if !db.Up {
-		return Status{
-			Query:  PathStatus{State: StateNotOperational, Reason: db.Reason},
-			Ingest: PathStatus{State: StateNotOperational, Reason: db.Reason},
-		}
+		status.Query = PathStatus{State: StateNotOperational, Reason: db.Reason}
+		status.Ingest = status.Query
+		return status
 	}
-	if !embedder.Up {
-		return Status{
-			Query:              PathStatus{State: StateNotOperational, Reason: embedder.Reason},
-			Ingest:             PathStatus{State: StateNotOperational, Reason: embedder.Reason},
-			EmbedderOnlyOutage: true,
-		}
+	if !off && !embedder.Up {
+		status.Query = PathStatus{State: StateNotOperational, Reason: embedder.Reason}
+		status.Ingest = status.Query
+		status.EmbedderOnlyOutage = true
+		return status
 	}
-	// Query path is up. The chunker and the ingest source gate the
-	// ingest path only; when both are down the chunker names it.
-	status := Status{
-		Query:  PathStatus{State: StateOperational},
-		Ingest: PathStatus{State: StateOperational},
-	}
+	// Query path is up. The ingest source gates only ingest; while on,
+	// the chunker does too and its failure takes precedence.
 	switch {
-	case !chunker.Up:
+	case !off && !chunker.Up:
 		status.Ingest = PathStatus{State: StateNotOperational, Reason: chunker.Reason}
 	case !ingestSource.Up:
 		status.Ingest = PathStatus{State: StateNotOperational, Reason: ingestSource.Reason}
@@ -215,7 +220,7 @@ func QueryRefusalReason(s Status) (reason string, refuse bool) {
 
 // QueryVerdict is the query path's availability as the core query gate
 // reads it: QueryRefusalReason's (reason, refuse) pair plus the
-// structured embedder-only fact (Status.EmbedderOnlyOutage) the
+// structured embedder-only fact and explicit semantic-off choice the
 // served-modes rule needs. It is one projection of one Status, so the
 // gate decides from a single snapshot.
 type QueryVerdict struct {
@@ -230,15 +235,22 @@ type QueryVerdict struct {
 	// the embedder alone: the database is up and no upgrade is in
 	// progress. Always false when Refuse is false.
 	EmbedderOnlyOutage bool
+
+	// SemanticSearchOff is an explicit choice, independent of Refuse and
+	// EmbedderOnlyOutage. An operational off path serves browse and lexical.
+	SemanticSearchOff bool
 }
 
 // QueryVerdictOf projects a Status to the query gate's QueryVerdict. It
 // is pure, like Aggregate.
 func QueryVerdictOf(s Status) QueryVerdict {
-	if s.Query.State != StateNotOperational {
-		return QueryVerdict{}
+	v := QueryVerdict{SemanticSearchOff: s.SemanticSearch != nil && s.SemanticSearch.State == SemanticSearchStateOff}
+	if s.Query.State == StateNotOperational {
+		v.Reason = s.Query.Reason
+		v.Refuse = true
+		v.EmbedderOnlyOutage = s.EmbedderOnlyOutage
 	}
-	return QueryVerdict{Reason: s.Query.Reason, Refuse: true, EmbedderOnlyOutage: s.EmbedderOnlyOutage}
+	return v
 }
 
 // IngestRefusalReason is the ingest-side sibling of QueryRefusalReason.
@@ -251,7 +263,7 @@ func QueryVerdictOf(s Status) QueryVerdict {
 // The aggregator marks the ingest path not-operational whenever
 // ANY of {upgrade, DB, embedder, chunker, ingest source} signals down
 // (embedder and DB gate the query path too; the chunker and the ingest
-// source are ingest-only), and in a connector deployment when a
+// source are ingest-only; both sidecars are ignored while off), and in a connector deployment when a
 // connector rule applies. The ingest REFUSAL gate is narrower: it fires
 // when a write against the store would be unsafe or semantically wrong,
 // not merely when downstream ingest workers can't drain. Concretely:
@@ -305,13 +317,14 @@ type IngestGate interface {
 	IngestRefusalReason(ctx context.Context) (reason string, refuse bool)
 }
 
-// Status fans the four I/O probes out concurrently under a shared
-// context, waits for all four, reads the ingest-source signal (no I/O)
+// Status fans the enabled I/O probes out concurrently under a shared
+// context, waits for them, reads the ingest-source signal (no I/O)
 // and applies Aggregate. When the Supervisor seam is wired, the
 // supervisor block is read alongside them and attached to the result;
 // it plays no part in aggregation. When the Connectors seam is
 // wired (a connector deployment), the connector health is read alongside
 // them too and AggregateConnectors applies connector rules.
+// While semantic search is off, neither sidecar is probed.
 //
 // # Concurrency
 //
@@ -345,11 +358,14 @@ func (p *Probes) status(ctx context.Context, full bool) Status {
 		connRes                 ConnectorProbeResult
 	)
 
-	wg.Add(4)
+	wg.Add(2)
 	go func() { defer wg.Done(); dbRes = p.ProbeDB(ctx) }()
-	go func() { defer wg.Done(); embRes = p.ProbeEmbedder(ctx) }()
-	go func() { defer wg.Done(); chunkRes = p.ProbeChunker(ctx) }()
 	go func() { defer wg.Done(); upRes = p.ProbeUpgrade(ctx) }()
+	if !p.SemanticSearchOff {
+		wg.Add(2)
+		go func() { defer wg.Done(); embRes = p.ProbeEmbedder(ctx) }()
+		go func() { defer wg.Done(); chunkRes = p.ProbeChunker(ctx) }()
+	}
 	if full && p.Supervisor != nil {
 		wg.Add(1)
 		go func() { defer wg.Done(); supRes = p.ProbeSupervisor(ctx) }()
@@ -360,7 +376,7 @@ func (p *Probes) status(ctx context.Context, full bool) Status {
 	}
 	wg.Wait()
 
-	status := Aggregate(dbRes, embRes, chunkRes, p.ProbeIngestSource(), upRes)
+	status := Aggregate(dbRes, embRes, chunkRes, p.ProbeIngestSource(), upRes, p.SemanticSearchOff)
 	status.Supervisor = supRes
 	return AggregateConnectors(status, connRes)
 }
@@ -377,8 +393,8 @@ func (p *Probes) QueryRefusalReason(ctx context.Context) (string, bool) {
 // QueryVerdict is Probes' implementation of the core query gate's
 // checker (core.AvailabilityChecker): the same fan-out as
 // QueryRefusalReason, projected to the QueryVerdict the served-modes
-// rule reads, so the refusal decision, its reason and the embedder-only
-// fact all come from one Status snapshot per call.
+// rule reads, so the refusal decision, its reason, the embedder-only
+// fact and the semantic-off choice all come from one Status snapshot per call.
 func (p *Probes) QueryVerdict(ctx context.Context) QueryVerdict {
 	return QueryVerdictOf(p.status(ctx, false))
 }

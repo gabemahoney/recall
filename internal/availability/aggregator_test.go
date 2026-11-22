@@ -16,6 +16,8 @@ package availability_test
 // aggregated states and reasons; and the QueryVerdictOf projection the
 // core gate reads, which QueryRefusalReason agrees with. Which modes a
 // verdict serves is core's rule (internal/core/served_modes_test.go).
+// Semantic search off ignores both sidecars, keeps the database/upgrade
+// precedence and connector rules, and survives the verdict projection.
 //
 // It also pins AggregateConnectors, connector rules applied
 // on top of Aggregate's result, on a fixed clock: the 5-minute rule on
@@ -86,6 +88,7 @@ func TestAggregate_AvailabilityMatrix(t *testing.T) {
 		db, embedder          availability.ProbeResult
 		chunker, ingestSource availability.ProbeResult
 		upgrade               availability.UpgradeProbeResult
+		semanticOff           bool
 
 		wantQueryState   availability.PathState
 		wantIngestState  availability.PathState
@@ -94,6 +97,32 @@ func TestAggregate_AvailabilityMatrix(t *testing.T) {
 		wantUpgrade      *availability.UpgradeProgress
 	}{
 		// -------- baseline rows --------
+		{
+			name: "off_absent_sidecars", semanticOff: true,
+			db: upResult(), ingestSource: upResult(),
+			wantQueryState: availability.StateOperational, wantIngestState: availability.StateOperational,
+		},
+		{
+			name: "off_unhealthy_sidecars_no_ingest_source", semanticOff: true,
+			db: upResult(), embedder: downResult(availability.ReasonEmbedderDown), chunker: downResult(availability.ReasonChunkerDown),
+			ingestSource:   downResult(availability.ReasonNoIngestSource),
+			wantQueryState: availability.StateOperational, wantIngestState: availability.StateNotOperational,
+			wantIngestReason: availability.ReasonNoIngestSource,
+		},
+		{
+			name: "off_database_down", semanticOff: true,
+			db:       downResult(availability.ReasonDatabaseUnavailable),
+			embedder: downResult(availability.ReasonEmbedderDown), chunker: downResult(availability.ReasonChunkerDown), ingestSource: upResult(),
+			wantQueryState: availability.StateNotOperational, wantIngestState: availability.StateNotOperational,
+			wantQueryReason: availability.ReasonDatabaseUnavailable, wantIngestReason: availability.ReasonDatabaseUnavailable,
+		},
+		{
+			name: "off_upgrade_beats_database_down", semanticOff: true,
+			db: downResult(availability.ReasonDatabaseUnavailable), upgrade: upgradeInProgress(5, 10),
+			wantQueryState: availability.StateNotOperational, wantIngestState: availability.StateNotOperational,
+			wantQueryReason: upgradeReason5of10, wantIngestReason: upgradeReason5of10,
+			wantUpgrade: &availability.UpgradeProgress{InProgress: true, Done: 5, Total: 10},
+		},
 		{
 			name:            "all_healthy_both_operational",
 			db:              upResult(),
@@ -272,6 +301,19 @@ func TestAggregate_AvailabilityMatrix(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			got := availability.Aggregate(tc.db, tc.embedder, tc.chunker, tc.ingestSource, tc.upgrade)
+			if tc.semanticOff {
+				got = availability.Aggregate(tc.db, tc.embedder, tc.chunker, tc.ingestSource, tc.upgrade, true)
+			}
+			var wantOff *availability.SemanticSearchStatus
+			if tc.semanticOff {
+				wantOff = &availability.SemanticSearchStatus{State: availability.SemanticSearchStateOff, Reason: availability.ReasonSemanticSearchOff}
+			}
+			if !reflect.DeepEqual(got.SemanticSearch, wantOff) {
+				t.Fatalf("SemanticSearch = %+v, want %+v", got.SemanticSearch, wantOff)
+			}
+			if tc.semanticOff && got.EmbedderOnlyOutage {
+				t.Fatal("off is not an embedder outage")
+			}
 
 			if got.Query.State != tc.wantQueryState {
 				t.Fatalf("Query.State = %q, want %q", got.Query.State, tc.wantQueryState)
@@ -476,9 +518,8 @@ func TestAggregate_EmbedderOnlyOutage(t *testing.T) {
 }
 
 // TestQueryVerdictOf_ProjectsQueryPathAndFact pins the core gate's
-// projection: the zero verdict while the query path is operational (the
-// fact included, even if a status carried it), otherwise refuse with the
-// query reason verbatim and the status's embedder-only fact. Every row
+// projection: an operational path keeps only the off fact; a down path
+// also keeps its refusal reason and embedder-only fact. Every row
 // also pins that QueryRefusalReason returns the same reason and refusal.
 func TestQueryVerdictOf_ProjectsQueryPathAndFact(t *testing.T) {
 	t.Parallel()
@@ -489,6 +530,15 @@ func TestQueryVerdictOf_ProjectsQueryPathAndFact(t *testing.T) {
 		want   availability.QueryVerdict
 	}{
 		{"all_up_zero_verdict", healthyStatus(), availability.QueryVerdict{}},
+		{"off_operational_keeps_fact",
+			availability.Aggregate(upResult(), downResult(availability.ReasonEmbedderDown), downResult(availability.ReasonChunkerDown), upResult(), noUpgrade(), true),
+			availability.QueryVerdict{SemanticSearchOff: true}},
+		{"off_database_refusal_keeps_fact",
+			availability.Aggregate(downResult(availability.ReasonDatabaseUnavailable), upResult(), upResult(), upResult(), noUpgrade(), true),
+			availability.QueryVerdict{Reason: availability.ReasonDatabaseUnavailable, Refuse: true, SemanticSearchOff: true}},
+		{"off_upgrade_refusal_keeps_fact",
+			availability.Aggregate(downResult(availability.ReasonDatabaseUnavailable), upResult(), upResult(), upResult(), upgradeInProgress(0, 0), true),
+			availability.QueryVerdict{Reason: availability.ReasonUpgradeInProgress, Refuse: true, SemanticSearchOff: true}},
 		{"ingest_only_down_zero_verdict",
 			availability.Aggregate(upResult(), upResult(), downResult(availability.ReasonChunkerDown), upResult(), noUpgrade()),
 			availability.QueryVerdict{}},
@@ -691,6 +741,18 @@ func TestAggregateConnectors_ExistingConditionsKeepTheirReasons(t *testing.T) {
 		record                availability.ConnectorHealthRecord
 		wantQuery, wantIngest availability.PathStatus
 	}{
+		{"off_with_healthy_connector",
+			availability.Aggregate(upResult(), downResult(availability.ReasonEmbedderDown), downResult(availability.ReasonChunkerDown), upResult(), noUpgrade(), true),
+			healthy, operational, operational},
+		{"off_with_auth",
+			availability.Aggregate(upResult(), downResult(availability.ReasonEmbedderDown), downResult(availability.ReasonChunkerDown), upResult(), noUpgrade(), true),
+			authFault, operational, notOperational(availability.FormatConnectorAuthReason(instWork))},
+		{"off_with_stale",
+			availability.Aggregate(upResult(), downResult(availability.ReasonEmbedderDown), downResult(availability.ReasonChunkerDown), upResult(), noUpgrade(), true),
+			staleFault, operational, notOperational(availability.FormatConnectorStaleReason(instWork, ""))},
+		{"off_no_ingest_source_with_auth",
+			availability.Aggregate(upResult(), upResult(), upResult(), downResult(availability.ReasonNoIngestSource), noUpgrade(), true),
+			authFault, operational, notOperational(availability.ReasonNoIngestSource)},
 		{"database_down_with_auth",
 			availability.Aggregate(downResult(availability.ReasonDatabaseUnavailable), upResult(), upResult(), upResult(), noUpgrade()),
 			authFault, notOperational(availability.ReasonDatabaseUnavailable), notOperational(availability.ReasonDatabaseUnavailable)},
@@ -717,6 +779,9 @@ func TestAggregateConnectors_ExistingConditionsKeepTheirReasons(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			got := availability.AggregateConnectors(tc.base, connResult(tc.record))
+			if !reflect.DeepEqual(got.SemanticSearch, tc.base.SemanticSearch) || availability.QueryVerdictOf(got) != availability.QueryVerdictOf(tc.base) {
+				t.Errorf("connector aggregation changed the off block or query verdict")
+			}
 			if got.Query != tc.wantQuery {
 				t.Errorf("Query = %+v, want %+v", got.Query, tc.wantQuery)
 			}

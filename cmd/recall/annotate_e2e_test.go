@@ -26,13 +26,54 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
 
+	"github.com/gabemahoney/recall/internal/availability"
 	"github.com/gabemahoney/recall/internal/config"
+	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/testkit"
 )
+
+// Serial: checks the one-shot writer with invalid in-process backend settings.
+func TestAnnotateE2E_SemanticOff(t *testing.T) {
+	isolate(t)
+	h := testkit.Load(t)
+	testkit.WithSemanticSearchConfig(t, h.StateDir, "off", "")
+	t.Setenv(config.EmbedderEnvVar, "invalid-tier")
+	t.Setenv(config.TEIEndpointEnvVar, "://invalid")
+	t.Setenv(config.LLMEndpointEnvVar, "://invalid")
+	target := h.Item(testkit.ItemInfraCanaryFlag)
+	args := []string{"--state-dir", h.StateDir, "annotate", strconv.FormatInt(target.ID, 10), "--tag", "semantic-off-write", "--json"}
+	code, out, diag := runAnnotateX(t, args...)
+	if code != 0 || diag != "" {
+		t.Fatalf("off annotate: exit=%d stdout=%q stderr=%q", code, out, diag)
+	}
+	code, envs, diag := queryTagJSONX(t, h.StateDir, "semantic-off-write")
+	if code != 0 || diag != "" {
+		t.Fatalf("off annotated query: exit=%d stderr=%q", code, diag)
+	}
+	if ids := envelopeIDsX(envs); len(ids) != 1 {
+		t.Fatalf("annotation matched %v; want only %d", ids, target.ID)
+	} else if _, ok := ids[target.ID]; !ok {
+		t.Fatalf("annotation missing %d", target.ID)
+	}
+	testkit.SeedUpgradeState(t, h.Store.DB(), 1, 2)
+	code, out, diag = runAnnotateX(t, args...)
+	want := availability.FormatUpgradeReason(availability.UpgradeProgress{InProgress: true, Done: 1, Total: 2})
+	if code != 1 || out != "" || diag != testkit.CLIRefusalPrefix+want+"\n" {
+		t.Fatalf("off upgrade annotate: exit=%d stdout=%q stderr=%q", code, out, diag)
+	}
+	// An undeclared connector caller remains unauthorized, ahead of upgrade.
+	testkit.ConnectorsSingleDisabled(filepath.Join(t.TempDir(), "unused.jsonl")).Write(t, h.StateDir)
+	testkit.VisibilityEmpty().Write(t, h.StateDir)
+	code, out, diag = runAnnotateX(t, args...)
+	if code != 1 || out != "" || diag != testkit.CLIRefusalPrefix+core.RefusalAdminCallerRequired+"\n" {
+		t.Fatalf("off access gate: exit=%d stdout=%q stderr=%q", code, out, diag)
+	}
+}
 
 // tagFilterX renders the pinned "tag T" expression as the --filter
 // argument: the BARE key-exists token. Centralised so a future

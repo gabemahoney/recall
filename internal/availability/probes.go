@@ -148,6 +148,10 @@ type ConnectorProbeResult struct {
 // answer Status(). Use a *Probes for providers and gates; a Probes must
 // not be copied after first use. Its fields must not change during use.
 type Probes struct {
+	// SemanticSearchOff holds the explicit process/invocation choice. Status
+	// and both gates skip sidecar probes while off; zero preserves on behavior.
+	SemanticSearchOff bool
+
 	// DB is the SQLite handle. When nil, ProbeDB reports down with
 	// ReasonDatabaseUnavailable.
 	DB *sql.DB

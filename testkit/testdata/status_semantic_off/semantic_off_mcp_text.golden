@@ -1,0 +1,17 @@
+{
+  "query": {
+    "state": "operational"
+  },
+  "ingest": {
+    "state": "not_operational",
+    "reason": "no ingest source configured"
+  },
+  "query_modes_served": [
+    "browse",
+    "lexical"
+  ],
+  "semantic_search": {
+    "state": "off",
+    "reason": "semantic search is off: no embedder is configured; browse and lexical are served; to turn it on, install an embedder and set semantic_search: on in model_config.yaml"
+  }
+}

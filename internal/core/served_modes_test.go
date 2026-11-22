@@ -29,6 +29,7 @@ import (
 // down (plain or probe-timeout reason, an ingest-only outage on top or
 // not) serves browse and lexical; nothing is served otherwise. Modes come
 // in the fixed order browse, lexical, semantic, hybrid.
+// Off serves only browse and lexical in every kind; DB/upgrade still refuse.
 func TestServedQueryModes_RuleTable(t *testing.T) {
 	t.Parallel()
 	up := availability.ProbeResult{Up: true}
@@ -55,6 +56,9 @@ func TestServedQueryModes_RuleTable(t *testing.T) {
 		connector, rest []coretype.RetrievalMode
 	}{
 		{"all up", availability.Aggregate(up, up, up, up, noUpgrade), all, all},
+		{"off", availability.Aggregate(up, embedderDown, chunkerDown, up, noUpgrade, true), degraded, degraded},
+		{"off database down", availability.Aggregate(dbDown, embedderDown, chunkerDown, up, noUpgrade, true), nil, nil},
+		{"off upgrade in progress", availability.Aggregate(dbDown, embedderDown, chunkerDown, up, upgrade, true), nil, nil},
 		{"embedder down", availability.Aggregate(up, embedderDown, up, up, noUpgrade), degraded, nil},
 		{"embedder probe timeout", availability.Aggregate(up, embedderTimeout, up, up, noUpgrade), degraded, nil},
 		{"database down", availability.Aggregate(dbDown, up, up, up, noUpgrade), nil, nil},

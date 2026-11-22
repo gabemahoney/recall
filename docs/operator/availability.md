@@ -9,8 +9,8 @@ availability state, is in the
 
 `recall status` reports two independent path states, each binary:
 
-- `operational`: the path's availability checks pass, allowing requests
-  through its availability gate.
+- `operational`: the path's required dependencies pass their availability
+  checks. The semantic-search switch still limits the query modes served.
 - `not_operational`: one or more required dependencies are reported
   unavailable.
 
@@ -22,9 +22,40 @@ which status lists in `query_modes_served`, not as a third state. Status and
 request admission use the same rule; passing it does not guarantee that an
 admitted request succeeds.
 
-The embedder check is `GET /info`, so a busy inference queue alone does not
-mark it down, and the query's `POST /embed` can still fail (see the
+With semantic search on, the embedder check is `GET /info`, so a busy
+inference queue alone does not mark it down. The query's `POST /embed` can
+still fail (see the
 [health and inference contract](../architecture/topics-search.md#query-embedding-and-refusals)).
+
+## Semantic search off
+
+`semantic_search: off` in `model_config.yaml` is an explicit choice, never
+inferred from a missing or failed embedder or GPU. Serve and one-shot
+query/status/annotate skip embedder and chunker resolution, probes and calls,
+ignoring `RECALL_EMBEDDER`, `RECALL_TEI_ENDPOINT` and `RECALL_LLM_ENDPOINT`.
+The switch's [configuration](setup.md#2-model_configyaml) and
+[process lifetime](../reference/surfaces.md#surface-parity) determine when an
+edit takes effect.
+
+With the database available and no upgrade in progress, the query path is
+`operational` and serves browse and lexical in every deployment, including
+open mode. Semantic, hybrid and text without a mode are refused with the
+fixed off reason in [Reason strings](#reason-strings), fresh or continued,
+including cursors started before off. No refused mode becomes lexical.
+Caller checks, request validation and cursor decoding still precede this
+refusal ([Retrieval mode](../reference/query.md#retrieval-mode)).
+
+An upgrade or database failure refuses every message-query mode with its
+existing reason; upgrade takes precedence over database failure. Status
+keeps the off block even then. Served modes describe availability, not caller
+access: caller and config refusals still apply.
+
+Ingest reports only its remaining database, upgrade, source and connector
+reasons, never sidecar outage reasons. Healthy connectors can keep ingest
+`operational`; only an upgrade closes the ingest write gate. Poster,
+membership, fetch and annotate keep their existing access and read/write
+rules. Browse returns single-message envelopes; lexical still finds stored
+chunks, with unchanged ranking and filters. Off creates no new chunks.
 
 ## Status is always responsive
 
@@ -209,8 +240,10 @@ without restarting a serve whose embedder resolved.
 
 ## Query modes while the query path is down
 
-Which retrieval modes a `not_operational` query path still serves depends on
-the deployment kind and on why the path is down.
+With semantic search on, which retrieval modes a `not_operational` query
+path still serves depends on the deployment kind and why the path is down.
+With it off, only database and upgrade failures make the query path down,
+and both refuse every mode.
 
 ### Open mode: all modes fail together
 
@@ -227,8 +260,9 @@ of these hold: the embedder is down, the database is available and no
 upgrade is in progress. Then:
 
 - **Browse and lexical are served** on both surfaces (CLI, MCP), fresh and
-  continued, chunk legs included. A browse or lexical cursor chain
-  continues, including one started before the outage.
+  continued. Browse returns single-message envelopes; lexical can return
+  stored chunks. A browse or lexical cursor chain continues, including one
+  started before the outage.
 - **Semantic and hybrid are refused** with `embedding backend unavailable`
   (or its probe-timeout form, `embedding backend unavailable: timeout after
   <duration>`), with the same bytes and `request_id` placement as any other
@@ -274,10 +308,11 @@ Poster, membership and fetch reads follow
 [their database/caller rules](#poster-and-membership-reads-keep-answering),
 independently of these path states.
 
-| Failure condition | Query path | Ingest path | Notes |
+| Condition | Query path | Ingest path | Notes |
 |-------------------|-----------|-------------|-------|
-| Embedding backend (TEI) down | `not_operational` — reason: `embedding backend unavailable` | `not_operational` — reason: `embedding backend unavailable` | Open mode refuses every query mode; a connector deployment serves browse and lexical ([degraded query modes](#connector-deployments-degraded-query-modes)). Topics refuse only semantic and hybrid search ([Topic availability](#topic-availability)). |
-| Chunking backend (llama-server) down | `operational` | `not_operational` — reason: `chunking backend unavailable` | Query is unaffected. The ingest pipeline is not draining, but events are durably queued, not dropped; the queue drains once the chunker recovers. Connector instances keep storing new messages. |
+| Semantic search off | `operational` unless database/upgrade refuses | Determined by database, upgrade, ingest source and connector health | Browse and lexical in every deployment; semantic/hybrid refused with the [off reason](#reason-strings). Sidecars affect neither path. |
+| Embedding backend (TEI) down, semantic search on | `not_operational` — reason: `embedding backend unavailable` | `not_operational` — reason: `embedding backend unavailable` | Open mode refuses every query mode; a connector deployment serves browse and lexical ([degraded query modes](#connector-deployments-degraded-query-modes)). Topics refuse only semantic and hybrid search ([Topic availability](#topic-availability)). |
+| Chunking backend (llama-server) down, semantic search on | `operational` | `not_operational` — reason: `chunking backend unavailable` | Query is unaffected. The ingest pipeline is not draining, but events are durably queued, not dropped; the queue drains once the chunker recovers. Connector instances keep storing new messages. |
 | Chunker or embedder up but refusing a chunk or summary row's requests (e.g. a prompt over the chunker's context) | `operational` | `operational` | Not shown in status; other rows keep draining. Chunk rows work around the refusal and complete; a summary row is marked failed after 3 refusals of its own. A sidecar that refuses every request fails no row: the rows wait until it is fixed. See [Chunk and summary worker log lines](sidecars.md#chunk-and-summary-worker-log-lines). |
 | No connector instance configured (open mode, a config error, or a connector deployment whose `connectors.yaml` lists no instance) | `operational` | `not_operational` — reason: `no ingest source configured` | Query is unaffected. Nothing ingests until an instance is declared in [`connectors.yaml`](connectors.md) (or, under a config error, the file is fixed) and serve restarts. A deployment with at least one instance configured, enabled or not, never reports it. |
 | Upgrade in progress | `not_operational` — reason: `upgrade in progress: re-embedded X of Y` | `not_operational` — reason: `upgrade in progress: re-embedded X of Y` | Counts once `total > 0`, for admin and open mode only ([Upgrade counts are admin-only](#upgrade-counts-are-admin-only)). |
@@ -291,6 +326,7 @@ The exact reason strings emitted are:
 
 | Constant | Value |
 |----------|-------|
+| Semantic search off | `semantic search is off: no embedder is configured; browse and lexical are served; to turn it on, install an embedder and set semantic_search: on in model_config.yaml` |
 | Embedder down | `embedding backend unavailable` |
 | Chunker down | `chunking backend unavailable` |
 | No connector instance configured | `no ingest source configured` |
@@ -305,9 +341,10 @@ The exact reason strings emitted are:
 `no ingest source configured` applies to the ingest path only, when no
 connector instance is configured: in open mode, under a config error (whose
 instances are unknown), and in a connector deployment whose
-`connectors.yaml` lists no instance. Upgrade, database, embedder and chunker
-reasons each name the ingest path before it. A deployment with at least one
-instance configured, enabled or not, never reports it.
+`connectors.yaml` lists no instance. Upgrade and database reasons, then
+embedder and chunker reasons while on, each name the ingest path before it.
+A deployment with at least one instance configured, enabled or not, never
+reports it.
 
 The four connector reasons apply to the ingest path only, in a connector
 deployment. The three per-instance reasons name enabled instances only;
@@ -317,8 +354,9 @@ deployment. The three per-instance reasons name enabled instances only;
 instance's health failed, timed out or panicked. The ingest path carries one
 reason, chosen in this order:
 
-1. The reasons above the connector rows (database, embedder, chunker,
-   upgrade, no ingest source) win over every connector reason.
+1. Upgrade, database, embedder and chunker (while on), then no ingest source
+   win over every connector reason. The off reason never names the ingest
+   path.
 2. Otherwise `connector health unavailable`, when the read failed.
 3. Otherwise the first enabled instance, by name, that forces a reason. For
    one instance, `auth error` wins over
@@ -326,7 +364,8 @@ reason, chosen in this order:
 
 These strings are identical across both surfaces (CLI, MCP). The
 query-refusal gate uses the same constants as the status surface, so
-`recall query` exits with the same reason string that `recall status` shows.
+`recall query` exits with the same reason string that `recall status` shows
+in its query path or, for an off refusal, its `semantic_search` block.
 
 ## JSON shape
 
@@ -383,9 +422,30 @@ ingest  not_operational  embedding backend unavailable
 query modes served: browse, lexical
 ```
 
-`query_modes_served` is present, for every caller, only while that rule
-applies: never in open mode, under a config error, with the database down
-or during an upgrade.
+With semantic search off and an operational query path, every deployment
+also shows `query_modes_served`, followed immediately by `semantic_search`.
+For example, in open mode:
+
+```json
+{
+  "query": {"state": "operational"},
+  "ingest": {"state": "not_operational", "reason": "no ingest source configured"},
+  "query_modes_served": ["browse", "lexical"],
+  "semantic_search": {
+    "state": "off",
+    "reason": "semantic search is off: no embedder is configured; browse and lexical are served; to turn it on, install an embedder and set semantic_search: on in model_config.yaml"
+  }
+}
+```
+
+`semantic_search` is present only while off, for every caller, including
+under a config problem or with the database down or an upgrade in progress.
+Those last two conditions omit `query_modes_served`; the off block stays
+after `ingest`, before later fields. Its reason is a separate table line
+after the served-modes position ([Status](../reference/status.md#semantic-search-off)).
+While on, `query_modes_served` appears only for the degraded connector rule
+above, never in open mode or under a config error. All on-state output stays
+unchanged.
 
 (The connector-deployment fields that follow are left out of these
 examples.) `reason` is omitted from the JSON when the path is `operational`
@@ -400,4 +460,5 @@ under a config problem; see
 and
 [Caller-scoped status](../reference/status-callers.md#caller-scoped-status).
 
-`state` serializes as exactly `"operational"` or `"not_operational"`.
+The query and ingest `state` serialize as exactly `"operational"` or
+`"not_operational"`.
