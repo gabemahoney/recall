@@ -139,10 +139,8 @@ combinations were not tried. `--max-batch-requests 1` makes TEI embed one
 request at a time, which lowers throughput.
 
 `--max-batch-tokens` (N) sets the embedder's peak device memory, which grows
-with the square of N. The embedder reaches that peak at warm-up and on every
-input of N tokens or more, so a memory budget counts the peak; at rest it
-holds about 2.7 GB whatever N is. Measured with the other two arguments
-above:
+with the square of N. Size for warm-up and long-input peaks rather than
+at-rest use. Measured with the other two arguments above:
 
 | `--max-batch-tokens` | Embedder peak |
 |---|---|
@@ -150,7 +148,22 @@ above:
 | 4096 | about 7 GB |
 | 6144 | about 12 GB |
 | 7168 | about 16 GB |
-| 8192 | about 20 GB, estimated from the rows above |
+| 8192 | 19174 MiB during requests; 19142 MiB at warm-up |
+
+The 8192 row records the embedder's device memory in two separate runs:
+chunker `cpu`, and chunker `dedicated` on a second, non-overlapping device.
+Both gave the listed peaks and 2694 MiB at rest on NVIDIA RTX PRO 6000
+Blackwell Server Edition, MIG `1g.24gb` (24192 MiB), with
+`Qwen/Qwen3-Embedding-0.6B`, TEI 1.9.4 and the system CUDA 12.6 runtime.
+The chunker used Qwen2.5-7B-Instruct Q5_K_M, llama.cpp b11026 and the
+[caps above](#chunker-arguments).
+
+Each run returned 20 successful 1024-dimensional embeddings of a
+24578-token input truncated to 8192. The request peak is the highest plain
+`nvidia-smi` MIG-table reading whose full sample fell inside a successful
+request window, separate from warm-up. These observations cover those
+configurations and builds; repeat the
+[peak proof](model-guide.md#long-input-peak-proof) on other hardware or builds.
 
 N also caps each input at N tokens: TEI truncates longer inputs without
 telling recall. Items and queries stay well under 4096 tokens; on one live

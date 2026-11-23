@@ -46,8 +46,8 @@ explain peak versus at-rest use and the throughput/truncation trade-off.
 | 8 GB | Two or more | 2048 | `dedicated` | Queries over 2048 tokens refused; values over it fail | Estimate | [Steps](#install-and-prove) |
 | 12–16 GB | One | 4096 | `cpu` | Queries over 4096 tokens refused; values over it fail | Estimate | [Steps](#install-and-prove) |
 | 12–16 GB | Two or more | 4096 | `dedicated` | Queries over 4096 tokens refused; values over it fail | Estimate | [Steps](#install-and-prove) |
-| 24 GB | One | 8192 | `cpu` | Meets the rule | Estimate | [Steps](#install-and-prove) |
-| 24 GB | Two or more | 8192 | `dedicated` | Meets the rule | Estimate | [Steps](#install-and-prove) |
+| 24 GB | One | 8192 | `cpu` | Meets the rule | [Measured](supervisor-config.md#embedder-arguments): NVIDIA RTX PRO 6000 Blackwell Server Edition, MIG `1g.24gb` | [Steps](#install-and-prove) |
+| 24 GB | Two or more | 8192 | `dedicated` | Meets the rule | [Measured](supervisor-config.md#embedder-arguments): NVIDIA RTX PRO 6000 Blackwell Server Edition, MIG `1g.24gb` | [Steps](#install-and-prove) |
 | 40–48 GB | One | 8192 | `shared` | Meets the rule | Estimate | [Steps](#install-and-prove) |
 | 40–48 GB | Two or more | 8192 | `dedicated` | Meets the rule | Estimate | [Steps](#install-and-prove) |
 | 80 GB and up | One | 8192 | `shared` | Meets the rule | Estimate | [Steps](#install-and-prove) |
@@ -56,7 +56,8 @@ explain peak versus at-rest use and the throughput/truncation trade-off.
 `dedicated` uses a distinct device that does not overlap the embedder's;
 `shared` uses the embedder's device. See the
 [device rule](provisioning-gpu.md#device-rule) for whole-GPU/MIG overlap.
-All ten Suggestions are estimates until measured on the chosen hardware.
+Measured labels apply only to the named GPU/MIG profile and the linked
+builds and settings. The other eight Suggestions are estimates.
 
 On one 24 GB device, the CPU/8192 Suggestion preserves longer inputs. The
 existing [shared/4096 alternative](setup.md#5-chunking-sidecar-chunker)
@@ -95,6 +96,7 @@ and readings outside the checkout.
 
 In a first terminal, start repeated **plain `nvidia-smi`** sampling before
 the embed. Replace the output path with a new file outside the checkout.
+The sampling period includes `nvidia-smi`'s run time, not just the sleep.
 Each sample has Unix start/end timestamps so it can be matched to a request:
 
 ```sh
@@ -152,13 +154,15 @@ Stop the sampler with Ctrl-C after requests finish. Require successful
 1024-dimensional responses **and a captured active-request peak** in the
 selected row, above its idle baseline. Match samples whose start/end fall
 inside a request's begin/end window; record the highest used memory.
-Compare with the [peak estimates](supervisor-config.md#embedder-arguments),
+Compare with the [peak figures](supervisor-config.md#embedder-arguments),
 allowing for shared placement and other resident allocations. An idle
 reading after completion, or warm-up alone, does not prove this step.
 
-If all samples missed the transient, repeat the same 20 requests once with
-the sampler's sleep reduced to `0.01`. If no active peak is captured, mark
-the proof inconclusive; do not label the Suggestion measured. An error,
+If all samples missed the transient, retry once with 100 sequential requests
+(`range(1, 101)`), keeping the input and settings unchanged. A full sample
+must still fit inside one request; more requests cannot fix a shorter
+request window. If no active peak is captured, mark the proof inconclusive;
+do not label the Suggestion measured. An error,
 restart or out-of-memory event fails the proof. Record the config, model
 revision, input-token count, request windows and memory log with the other
 GPU proof evidence. A measured label names only GPU model and MIG profile

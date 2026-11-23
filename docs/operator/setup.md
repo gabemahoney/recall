@@ -390,11 +390,11 @@ embedder:
 ```
 
 Both sidecars then peak at about 14 GB under full load and hold about 9 GB
-at rest; with 8192 the embedder alone peaks at about 20 GB and runs out of
-memory beside the chunker. 6144 truncates fewer chunks and should fit (an
-estimated 19 GB, unmeasured together). On a device too small for both, use
-`cpu`. On a 24 GB MIG device chunking runs about 30 times faster than on
-the CPU.
+at rest. The [8192 embedder peak](supervisor-config.md#embedder-arguments)
+leaves too little memory for the chunker on a 24 GB device. 6144 truncates
+fewer chunks and should fit (an estimated 19 GB, unmeasured together). On a
+device too small for both, use `cpu`. On a 24 GB MIG device chunking runs
+about 30 times faster than on the CPU.
 
 A GPU mode never falls back to the CPU, nor in `dedicated` mode to the
 embedder's device. When no device can be used, the chunker is `not_started`
@@ -457,18 +457,21 @@ In `cpu` mode two more checks must pass:
    or two (about 7 GB with the caps above), not tens of GB.
 5. Nothing of the GPU is in use. With the CPU build, no CUDA, GPU or offload
    line is in the log since the mark, and no CUDA library is mapped into the
-   process. Both commands print nothing (if the log rotated, so it now holds
-   fewer lines than the mark, read the whole file instead):
+   process. Exclude the model-path line, whose path may contain those words.
+   Both commands print nothing (if the log rotated, so it now holds fewer
+   lines than the mark, read the whole file instead):
 
    ```
-   tail -n +"$((chunker_log_mark + 1))" <log_dir>/chunker.log | grep -i -E 'cuda|gpu|offload'
+   tail -n +"$((chunker_log_mark + 1))" <log_dir>/chunker.log \
+     | grep -v -F "load_model: loading model '" \
+     | grep -i -E 'cuda|gpu|offload'
    grep -i cuda /proc/<pid>/maps
    ```
 
    A CUDA build loads its CUDA libraries in `cpu` mode too, so neither
    command applies to it. For a CUDA build, check 2's empty
    `CUDA_VISIBLE_DEVICES` is the proof, and the "Processes" table of plain
-   `nvidia-smi` lists no `llama-server` process.
+   `nvidia-smi` has no row for this chunker's `<pid>`.
 
 In a GPU mode, run the
 [chunker GPU proof](provisioning-gpu.md#chunker-gpu-proof) instead of checks
