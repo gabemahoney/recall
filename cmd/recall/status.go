@@ -9,9 +9,10 @@ package main
 // # Two render modes, one logical shape
 //
 // The table mode is the operator affordance: one row per path, then,
-// only while a connector deployment is degraded (its embedder alone
-// down), the "query modes served: browse, lexical" line, plus an
-// optional upgrade progress line (without counts when they are withheld
+// while semantic search is off or a connector deployment is degraded (its
+// embedder alone down), the "query modes served: browse, lexical" line, then
+// the semantic-off reason when present, plus an optional Catch-Up or
+// upgrade progress line (without counts when they are withheld
 // from the caller), then, only in a connector deployment
 // or under a config problem, the mode line, one line per mode warning
 // (disabled mode) and any config-problem line,
@@ -82,7 +83,9 @@ func newStatusCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			"When a configured DM list leaves out bots whose DM would otherwise be included, every caller sees that instance's DM-list warning " +
 			"with the number of bots; only admin sees their poster IDs. " +
 			"For a connector instance that runs a trailing rescan, every caller also sees its rescan window and period. " +
-			"An accepted Topic owner, or admin, also sees a topics line: an owner sees its own Topic figures (Topics, values and bytes used, not yet searchable, awaiting re-embedding), and admin sees the pending, failed and awaiting re-embedding totals across every owner, with no limits shown. During a Topic re-embed phase, admin also sees its progress (re-embedded and awaiting). Open mode and a refused caller see none.",
+			"An accepted Topic owner, or admin, also sees a topics line: an owner sees its own Topic figures (Topics, values and bytes used, not yet searchable, awaiting re-embedding), and admin sees the pending, failed and awaiting re-embedding totals across every owner, with no limits shown. During a Topic re-embed phase, admin also sees its progress (re-embedded and awaiting). Open mode and a refused caller see none. " +
+			"While semantic Catch-Up has outstanding work and the database and embedder are available, with semantic search on and no upgrade in progress, status shows Catch-Up progress. " +
+			"Admin and open mode see its done and total counts; every other caller in a connector deployment, or under a config problem, sees only that Catch-Up is in progress.",
 		Args:          cobra.NoArgs,
 		SilenceUsage:  true,
 		SilenceErrors: true,
@@ -176,7 +179,7 @@ func renderStatusJSON(w io.Writer, s availability.Status) error {
 // row per path (query, ingest), then the served-modes line when the
 // status carries the element (off or a degraded connector deployment), the
 // semantic-off reason when present, plus a
-// trailing line when an upgrade is in progress. Empty reasons render as "-" so the columns stay
+// trailing line for Catch-Up or an upgrade in progress. Empty reasons render as "-" so the columns stay
 // aligned — the JSON path carries the empty string faithfully for
 // programmatic consumers.
 func renderStatusTable(w io.Writer, s availability.Status) error {
@@ -202,6 +205,17 @@ func renderStatusTable(w io.Writer, s availability.Status) error {
 	if s.SemanticSearch != nil {
 		if _, err := fmt.Fprintln(w, s.SemanticSearch.Reason); err != nil {
 			return err
+		}
+	}
+	if s.CatchUp != nil && s.CatchUp.InProgress {
+		if s.CatchUp.CountsWithheld {
+			if _, err := fmt.Fprintln(w, "catch-up: in progress"); err != nil {
+				return err
+			}
+		} else {
+			if _, err := fmt.Fprintf(w, "catch-up: %d of %d\n", s.CatchUp.Done, s.CatchUp.Total); err != nil {
+				return err
+			}
 		}
 	}
 	if s.Upgrade != nil && s.Upgrade.InProgress {

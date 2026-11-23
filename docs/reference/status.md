@@ -30,7 +30,7 @@ the [state-directory prerequisites](../operator/setup.md#1-state-directory).
 | `--json` | Emit the `availability.Status` struct as JSON. |
 | `--principal <id>`, `--principal-env <VAR>` | Global flags: the caller whose view status shows in a connector deployment or under a config problem. Ignored in open mode. |
 
-Table mode, in open mode with semantic search on and no upgrade in progress:
+Table mode, in open mode with semantic search on and no upgrade or Catch-Up shown:
 
 ```
 PATH    STATE            REASON
@@ -112,13 +112,43 @@ semantic search is off: no embedder is configured; browse and lexical are served
 When database or upgrade failure leaves no modes served, the served-modes
 element and line are omitted. The off block still follows `ingest` in JSON,
 and its table line still follows the path table, before any later block.
-With the switch on or absent, the off block and line are omitted; existing
-output, field order and outage reasons are unchanged.
+With the switch on or absent, the off block and line are omitted.
 
 The [supervisor block](surfaces.md#supervisor-block) shows both sidecars
 `off` when the supervisor started with the switch off. It reflects that
 supervisor's recorded choice, independently of the top-level
 `semantic_search` element.
+
+### Catch-Up
+
+Both `recall status` and `recall_status` show Catch-Up only when the stored
+episode is active, remaining work is positive, semantic search is on, the
+database is available, no upgrade is in progress and the embedder probe is
+healthy. Chunker or connector outages alone do not suppress it. Catch-Up
+changes neither path's state nor reason; an embedder outage keeps the usual
+outage reason and omits progress.
+
+The [caller rule](status-callers.md#caller-scoped-status) determines the form:
+
+| Counts | JSON fragment | CLI table line |
+|--------|---------------|----------------|
+| Shown | `"catch_up": {"in_progress": true, "done": <done>, "total": <total>}` | `catch-up: <done> of <total>` |
+| Withheld | `"catch_up": {"in_progress": true}` | `catch-up: in progress` |
+
+`done` is `total - remaining`, clamped to `0..total`. Both counts are present
+even when zero for callers entitled to them.
+
+In JSON, `catch_up` follows the `semantic_search` position, where `upgrade`
+would be, before supervisor and deployment fields. Its table line occupies
+the upgrade-line position, before later deployment and supervisor blocks.
+Displayed Catch-Up and the semantic-off block never coexist.
+
+Status reads the stored record and both remaining counts from one read-only
+snapshot, without writing, migrating or ending an episode. A missing record
+table or row, a read failure, timeout or recovered panic omits only Catch-Up;
+absence alone does not prove completion. For capped units and episode
+accounting, including the cancelled-upgrade limit, see
+[Semantic Catch-Up](../architecture/semantic-search.md#semantic-catch-up).
 
 ### Connector deployment status
 
@@ -133,7 +163,7 @@ on stderr; it carries it in its output.
 
 | Element | When | Table line |
 |---------|------|------------|
-| **Mode**: `enforced` or `disabled`; `undetermined` under a config problem | Always, outside open mode | `mode: <mode>`, after the path rows and any upgrade line |
+| **Mode**: `enforced` or `disabled`; `undetermined` under a config problem | Always, outside open mode | `mode: <mode>`, after the path rows and any progress line |
 | **Mode warnings**: the fixed [disabled-mode warning](connector-deployments.md#disabled-mode) | Disabled mode only | `mode warning: <warning>`, after the mode line |
 | **Config problem**: the file, the problem and where it is, never a value from the file | Under a config problem, and without `visibility.yaml` (code `visibility_config_missing`; the mode stays `enforced`) | `config problem: <message>`, after the mode and warning lines |
 | **Admin secret**: `absent`, `rejected`, `insecure` or `present`; admin is enabled only in `present`. Never the secret or anything derived from it. What each state means is in [Secrets file states](../operator/secrets.md#secrets-file-states) | Every connector deployment and, on the CLI, under a config problem | `admin secret: <state>`, after the mode and config-problem lines |
@@ -377,8 +407,8 @@ and [`visibility.yaml`](../operator/visibility.md).
 
 Takes no arguments, never refuses, and returns the `availability.Status` struct
 `recall status --json` emits, with the same presence rules for every element:
-the supervisor block, `query_modes_served`, `semantic_search`, the connector
-deployment elements, the caller block, conversation rows and Topic block,
+the supervisor block, `query_modes_served`, `semantic_search`, `catch_up`, the
+connector deployment elements, the caller block, conversation rows and Topic block,
 scoped to the caller declared in the `X-Recall-Principal` header exactly as
 the CLI scopes them.
 

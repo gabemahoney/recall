@@ -903,10 +903,12 @@ func (rt *Runtime) BuildAvailabilityProbes(logSink io.Writer) *availability.Prob
 	var db *sql.DB
 	var supervisor *availability.SupervisorStateReader
 	var connectors availability.ConnectorHealthSource
+	var catchUp availability.CatchUpReader
 	var ingestSource bool
 	if rt != nil && rt.Store != nil {
 		db = rt.Store.DB()
 		connectors = newConnectorHealthSource(rt.Store, rt.Deployment)
+		catchUp = newCatchUpReader(rt.Store)
 	}
 	if rt != nil {
 		ingestSource = hasIngestSource(rt.Deployment)
@@ -921,6 +923,7 @@ func (rt *Runtime) BuildAvailabilityProbes(logSink io.Writer) *availability.Prob
 		Chunker:                chunkHealth,
 		IngestSourceConfigured: ingestSource,
 		Upgrade:                availability.NewUpgradeStateReader(db),
+		CatchUp:                catchUp,
 		Supervisor:             supervisor,
 		Connectors:             connectors,
 		Log:                    logSink,

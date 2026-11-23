@@ -10,18 +10,24 @@ The [declared caller](surfaces.md#caller-declaration) (the `--principal` or
 `--principal-env` flag on the CLI, the `X-Recall-Principal` header on MCP)
 decides what status adds. Every caller sees the service-level health: the path
 states and reasons, any `query_modes_served` and `semantic_search`, whether an
-upgrade is in progress, the [supervisor block](surfaces.md#supervisor-block),
+upgrade or an eligible [Catch-Up](status.md#catch-up) is in progress, the
+[supervisor block](surfaces.md#supervisor-block),
 and the elements of [Connector deployment status](status.md#connector-deployment-status).
 The [semantic-off block](status.md#semantic-search-off) is shared with admin,
 accepted, refused and undeclared callers, including in open mode and under a
-config problem. Status then adds:
+config problem.
+
+Only admin and open mode receive Catch-Up's `done` and `total`; a valid admin
+retains them under a config problem. Every non-admin connector caller gets
+the flag alone, including disabled-mode, refused, undeclared and config-problem
+callers. Status then adds:
 
 | Caller | Caller block (`caller.state`) | Conversation rows | Topic block | Admin-only fields |
 |--------|-------------------------------|-------------------|-------------|-------------------|
 | Declares nothing | `missing` | None | None | Withheld |
 | Declares anything that is not admin or an accepted caller | `not_recognized` | None | None | Withheld |
 | An [accepted caller](connector-deployments.md#the-access-gate) | `accepted`, with its poster ID, current name and visible-conversation count | One per conversation it can see | Its own figures (owner shape), except under a config problem | Withheld |
-| [Admin](connector-deployments.md#admin) | `admin` | Every row, also under a config problem | Totals across every owner (admin shape), also under a config problem | Shown: `lag`, the [upgrade counts](../operator/availability.md#upgrade-counts-are-admin-only) and each connector instance's `request_counts` and `dm_list_warning.poster_ids` |
+| [Admin](connector-deployments.md#admin) | `admin` | Every row, also under a config problem | Totals across every owner (admin shape), also under a config problem | Shown: `lag`, the [upgrade counts](../operator/availability.md#upgrade-counts-are-admin-only), [Catch-Up counts](status.md#catch-up) and each connector instance's `request_counts` and `dm_list_warning.poster_ids` |
 
 - **Refused or undeclared callers see service-level health only**, with no
   Topic block, except an accepted Topic owner in a deployment without
@@ -33,8 +39,10 @@ config problem. Status then adds:
 - **Disabled mode** (`enforce: false`): every non-admin caller, declared or
   not, sees every row, with an accepted caller's columns. Its caller block
   reports what its declaration would be with enforcement on: `missing`,
-  `not_recognized`, or `accepted` with the number of rows shown.
-- **Open mode:** no caller block, no row and no Topic block.
+  `not_recognized`, or `accepted` with the number of rows shown. Admin-only
+  fields remain withheld.
+- **Open mode:** no caller block, no row and no Topic block; upgrade and
+  Catch-Up counts are shown.
 - **Status always answers**, exit 0, for every caller.
 
 The CLI prints the caller block after the connector table and before the

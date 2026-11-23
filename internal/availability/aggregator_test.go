@@ -38,8 +38,11 @@ package availability_test
 // the ingest path before it.
 //
 // Reasons compare to the exported availability.* constants.
+// Catch-Up's private display projection is exercised through Probes.Status,
+// with every other field compared against the pure aggregators below.
 
 import (
+	"context"
 	"reflect"
 	"slices"
 	"strings"
@@ -69,6 +72,81 @@ func noUpgrade() availability.UpgradeProbeResult {
 func upgradeInProgress(done, total int) availability.UpgradeProbeResult {
 	return availability.UpgradeProbeResult{
 		Row: availability.UpgradeStateRow{InProgress: true, Done: done, Total: total},
+	}
+}
+
+// Drive the private Catch-Up projection through its public provider and
+// compare every other field with the pure aggregators' unchanged result.
+func TestAggregate_CatchUpDisplayAndClamp(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name                                                 string
+		inactive, off, dbDown, embDown, chunkDown, upgrading bool
+		total, remaining                                     int64
+		connector                                            *availability.ConnectorHealthRecord
+		want                                                 *availability.CatchUpProgress
+	}{
+		{name: "progress", total: 11, remaining: 4, want: &availability.CatchUpProgress{InProgress: true, Done: 7, Total: 11}},
+		{name: "inactive", inactive: true, total: 11, remaining: 4},
+		{name: "complete", total: 11},
+		{name: "off", off: true, total: 11, remaining: 4},
+		{name: "database down", dbDown: true, total: 11, remaining: 4},
+		{name: "embedder down", embDown: true, total: 11, remaining: 4},
+		{name: "upgrade wins over all outages", upgrading: true, dbDown: true, embDown: true, chunkDown: true, total: 11, remaining: 4},
+		{name: "upgrade alone", upgrading: true, total: 11, remaining: 4},
+		{name: "remaining above total", total: 3, remaining: 4, want: &availability.CatchUpProgress{InProgress: true, Total: 3}},
+		{name: "zero total still shown", remaining: 4, want: &availability.CatchUpProgress{InProgress: true}},
+		{name: "chunker down", chunkDown: true, total: 11, remaining: 4, want: &availability.CatchUpProgress{InProgress: true, Done: 7, Total: 11}},
+		{name: "connector auth", connector: new(connRec(instWork, stateAuth, time.Minute)), total: 11, remaining: 4, want: &availability.CatchUpProgress{InProgress: true, Done: 7, Total: 11}},
+		{name: "connector stale", connector: new(unrecordedRec(instWork)), total: 11, remaining: 4, want: &availability.CatchUpProgress{InProgress: true, Done: 7, Total: 11}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), testkit.ProbeBackstopTimeout)
+			defer cancel()
+			db := openMemDB(t)
+			p := &availability.Probes{
+				DB: db, Embedder: hcFunc(func(context.Context) error { return nil }),
+				Chunker:                hcFunc(func(context.Context) error { return nil }),
+				IngestSourceConfigured: true, SemanticSearchOff: tc.off,
+				Timeout: testkit.ProbeBackstopTimeout, Now: fixedClock(connNow),
+				CatchUp: func(context.Context) (availability.CatchUpSnapshot, error) {
+					return availability.CatchUpSnapshot{InProgress: !tc.inactive, Total: tc.total, Remaining: tc.remaining}, nil
+				},
+			}
+			dbResult, embResult, chunkResult, upgrade := upResult(), upResult(), upResult(), noUpgrade()
+			if tc.dbDown {
+				p.DB = nil
+				dbResult = downResult(availability.ReasonDatabaseUnavailable)
+			}
+			if tc.embDown {
+				p.Embedder = nil
+				embResult = downResult(availability.ReasonEmbedderDown)
+			}
+			if tc.chunkDown {
+				p.Chunker = nil
+				chunkResult = downResult(availability.ReasonChunkerDown)
+			}
+			if tc.upgrading {
+				upgradeDB := openMemDB(t)
+				installUpgradeSchema(t, upgradeDB)
+				setUpgradeRow(t, upgradeDB, true, 2, 8)
+				p.Upgrade = availability.NewUpgradeStateReader(upgradeDB)
+				upgrade = upgradeInProgress(2, 8)
+			}
+			want := availability.Aggregate(dbResult, embResult, chunkResult, upResult(), upgrade, tc.off)
+			if tc.connector != nil {
+				p.Connectors = &fakeConnectorHealth{records: []availability.ConnectorHealthRecord{*tc.connector}}
+				want = availability.AggregateConnectors(want, connResult(*tc.connector))
+			}
+			got := p.Status(ctx)
+			if !reflect.DeepEqual(got.CatchUp, tc.want) {
+				t.Errorf("Catch-Up = %+v, want %+v", got.CatchUp, tc.want)
+			}
+			got.CatchUp = nil
+			if !reflect.DeepEqual(got, want) || availability.QueryVerdictOf(got) != availability.QueryVerdictOf(want) {
+				t.Fatalf("Catch-Up changed paths or served-mode inputs: %+v, want %+v", got, want)
+			}
+		})
 	}
 }
 

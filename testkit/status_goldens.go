@@ -21,7 +21,7 @@ import (
 	"fmt"
 )
 
-//go:embed testdata/status_237ea59/*.golden testdata/status_semantic_off/*.golden
+//go:embed testdata/status_237ea59/*.golden testdata/status_semantic_off/*.golden testdata/status_catch_up/*.golden
 var statusGoldenFS embed.FS
 
 // statusGoldenDir is statusGoldenFS's sub-path.
@@ -41,6 +41,10 @@ const (
 	// StatusScenarioSemanticOff is open mode with semantic search disabled.
 	// Its new byte contract lives separately from the historical on goldens.
 	StatusScenarioSemanticOff = "semantic_off"
+
+	// Catch-Up contracts are synthetic, stable inputs shared by both bindings.
+	StatusScenarioCatchUpFull     = "catch_up_full"
+	StatusScenarioCatchUpWithheld = "catch_up_withheld"
 )
 
 // Status golden surfaces: which output a golden holds.
@@ -61,6 +65,9 @@ func StatusGolden(scenario, surface string) ([]byte, error) {
 	dir := statusGoldenDir
 	if scenario == StatusScenarioSemanticOff {
 		dir = "testdata/status_semantic_off"
+	}
+	if scenario == StatusScenarioCatchUpFull || scenario == StatusScenarioCatchUpWithheld {
+		dir = "testdata/status_catch_up"
 	}
 	b, err := statusGoldenFS.ReadFile(dir + "/" + scenario + "_" + surface + ".golden")
 	if err != nil {

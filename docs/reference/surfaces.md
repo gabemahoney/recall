@@ -18,7 +18,7 @@ tool are documented together in one of these files:
 | [Query and annotate](query.md) | `recall query` / `recall_query`, `recall annotate` / `recall_annotate` |
 | [Query results](query-results.md) | The query page, the result envelope, scores and the request id |
 | [Fetch](fetch.md) | `recall fetch` / `recall_fetch`, full message text by ID and continuation Pieces |
-| [Status](status.md) | `recall status` / `recall_status`, connector deployment status |
+| [Status](status.md) | `recall status` / `recall_status`, [Catch-Up](status.md#catch-up), connector deployment status |
 | [Caller-scoped status](status-callers.md) | What status shows each caller, and the Topic block |
 | [Poster records](posters.md) | `recall poster list`, `get` and `lookup` and their tools, name matching |
 | [Conversation membership](membership.md) | `recall poster conversations`, `recall conversation members` and their tools |

@@ -246,6 +246,8 @@ port 8080 or 8081.
     keeps serve's state still between the reads (a long `cycle_interval`,
     or a cycle held in a long Retry-After wait), or clears every stamp a
     cycle writes before comparing, not only the one seen to diverge.
+    For Catch-Up parity, also hold embedding work with the existing fake
+    controls; compare progress counts exactly.
   - In process, scope `core.Status` with `core.Deployment.StatusAudience`
     and inject time through `core.Deployment.Clock`. In `cmd/recall`, set
     `statusClock` with `testkit.NewTestClock` after fixture preparation,

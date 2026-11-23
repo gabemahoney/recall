@@ -10,6 +10,13 @@ an unavailable embedder while the switch is on still reports an outage.
 See [Semantic search off](availability.md#semantic-search-off) for ingest
 health and refusal precedence.
 
+`catch-up: <done> of <total>` reports completed units against the episode
+total; `catch-up: in progress` means counts are withheld. This progress is
+informational, and its absence need not mean completion. See
+[Catch-Up status](../reference/status.md#catch-up) for display conditions and
+[Semantic Catch-Up](../architecture/semantic-search.md#semantic-catch-up) for
+what it counts.
+
 ## Reading the supervisor block
 
 Run `recall status --state-dir <serve.state_dir>`. A launched or adopted

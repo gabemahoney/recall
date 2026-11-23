@@ -18,6 +18,9 @@ package availability_test
 //   - ProbeUpgrade     — no-record (zero row), in-progress row read
 //                        correctly, read error (bad handle), hanging
 //                        reader → timeout Err.
+//   - Catch-Up — snapshot mapping, failure omission, panic logging,
+//     cancellation and joined late completion, once per status and never
+//     from a query or ingest gate.
 //   - ProbeConnectors — nil seam, records judged on the
 //                        injected clock (and the wall clock when none is
 //                        injected), read error, hanging source → timeout
@@ -60,11 +63,13 @@ import (
 	"database/sql/driver"
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gabemahoney/recall/internal/availability"
@@ -489,6 +494,157 @@ func TestProbeUpgrade_NilReaderNotInProgress(t *testing.T) {
 	}
 	if got.Row.InProgress {
 		t.Fatal("nil reader: row should not be in progress")
+	}
+}
+
+// Catch-Up is status-only I/O: failures omit just its block, and gates do
+// not read it. Compare whole statuses so unrelated metadata cannot drift.
+func TestProbes_CatchUpReadOutcomesAndGates(t *testing.T) {
+	t.Parallel()
+	for _, outcome := range []string{"nil", "absent", "progress", "error", "panic"} {
+		t.Run(outcome, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), testkit.ProbeBackstopTimeout)
+			defer cancel()
+			log := &probeLog{}
+			db := openMemDB(t)
+			provider := func(reader availability.CatchUpReader) *availability.Probes {
+				return &availability.Probes{
+					DB: db, Embedder: hcFunc(func(context.Context) error { return nil }),
+					Chunker:                hcFunc(func(context.Context) error { return nil }),
+					IngestSourceConfigured: true, Timeout: testkit.ProbeBackstopTimeout,
+					Connectors: &fakeConnectorHealth{records: []availability.ConnectorHealthRecord{connRec(instWork, stateAuth, time.Minute)}},
+					Now:        fixedClock(connNow), Log: log, CatchUp: reader,
+				}
+			}
+			baseline := provider(nil).Status(ctx)
+			snapshot := availability.CatchUpSnapshot{InProgress: true, Total: 11, Remaining: 4}
+			var calls atomic.Int32
+			var reader availability.CatchUpReader
+			if outcome != "nil" {
+				reader = func(context.Context) (availability.CatchUpSnapshot, error) {
+					calls.Add(1)
+					switch outcome {
+					case "absent":
+						return availability.CatchUpSnapshot{}, nil
+					case "error":
+						return snapshot, errors.New("private Catch-Up read detail")
+					case "panic":
+						raiseProbePanic()
+					}
+					return snapshot, nil
+				}
+			}
+			p := provider(reader)
+			want := baseline
+			if outcome == "progress" {
+				want.CatchUp = &availability.CatchUpProgress{InProgress: true, Done: 7, Total: 11}
+			}
+			for read := 1; read <= 2; read++ {
+				got := p.Status(ctx)
+				if !reflect.DeepEqual(got, want) {
+					t.Fatalf("status = %+v, want %+v", got, want)
+				}
+				// The exact JSON comparison also excludes private error/panic details.
+				gotJSON, _ := decode(t, got)
+				wantJSON, _ := decode(t, want)
+				if gotJSON != wantJSON {
+					t.Fatalf("status JSON = %s, want %s", gotJSON, wantJSON)
+				}
+				wantCalls := int32(read)
+				if outcome == "nil" {
+					wantCalls = 0
+				}
+				if calls.Load() != wantCalls {
+					t.Fatalf("reader calls = %d, want %d", calls.Load(), wantCalls)
+				}
+			}
+			before := calls.Load()
+			if got := p.QueryVerdict(ctx); got != availability.QueryVerdictOf(baseline) {
+				t.Errorf("query verdict = %+v, want baseline", got)
+			}
+			wantReason, wantRefuse := availability.QueryRefusalReason(baseline)
+			if reason, refuse := p.QueryRefusalReason(ctx); reason != wantReason || refuse != wantRefuse {
+				t.Errorf("query refusal = (%q, %v), want (%q, %v)", reason, refuse, wantReason, wantRefuse)
+			}
+			wantReason, wantRefuse = availability.IngestRefusalReason(baseline)
+			if reason, refuse := p.IngestRefusalReason(ctx); reason != wantReason || refuse != wantRefuse {
+				t.Errorf("ingest refusal = (%q, %v), want (%q, %v)", reason, refuse, wantReason, wantRefuse)
+			}
+			if calls.Load() != before {
+				t.Fatalf("gates invoked Catch-Up reader %d times", calls.Load()-before)
+			}
+			entries := log.entries()
+			if outcome == "panic" {
+				if len(entries) != 1 {
+					t.Fatalf("panic log entries = %d, want one stack", len(entries))
+				}
+				assertProbePanicEntry(t, entries[0], "catch-up")
+			} else if len(entries) != 0 {
+				t.Fatalf("unexpected probe logs: %v", entries)
+			}
+		})
+	}
+}
+
+// The bubble joins the supervised goroutine, including delivery after the
+// caller has left. An unbuffered late send would deadlock this test.
+func TestProbes_CatchUpCancellationAndLateCompletion(t *testing.T) {
+	for _, cause := range []string{"deadline", "cancel", "late panic"} {
+		t.Run(cause, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), testkit.ProbeBackstopTimeout)
+				defer cancel()
+				baseline := (&availability.Probes{Timeout: testkit.ProbeBackstopTimeout, SemanticSearchOff: true}).Status(ctx)
+				log := &probeLog{}
+				p := &availability.Probes{Timeout: testkit.ProbeBackstopTimeout, SemanticSearchOff: true, Log: log}
+				if cause != "cancel" {
+					p.Timeout = shortProbeTimeout
+				}
+				started, release, returned := make(chan struct{}), make(chan struct{}), make(chan struct{})
+				releaseReader := sync.OnceFunc(func() { close(release) })
+				defer func() { releaseReader(); <-returned }()
+				observed := make(chan error, 1)
+				p.CatchUp = func(cctx context.Context) (availability.CatchUpSnapshot, error) {
+					defer close(returned)
+					close(started)
+					_ = blockingHC(t).Health(cctx)
+					observed <- cctx.Err()
+					<-release
+					if cause == "late panic" {
+						raiseProbePanic()
+					}
+					return availability.CatchUpSnapshot{InProgress: true, Total: 9, Remaining: 2}, nil
+				}
+				result := make(chan availability.Status, 1)
+				go func() { result <- p.Status(ctx) }()
+				<-started
+				if cause == "cancel" {
+					cancel()
+				}
+				if got := <-result; !reflect.DeepEqual(got, baseline) {
+					t.Errorf("cancelled read changed status: %+v, want %+v", got, baseline)
+				}
+				wantErr := context.DeadlineExceeded
+				if cause == "cancel" {
+					wantErr = context.Canceled
+				} else if ctx.Err() != nil {
+					t.Error("Catch-Up waited for the outer deadline instead of its per-probe deadline")
+				}
+				if err := <-observed; !errors.Is(err, wantErr) {
+					t.Errorf("reader context = %v, want %v", err, wantErr)
+				}
+				releaseReader()
+				<-returned
+				synctest.Wait()
+				if cause == "late panic" {
+					entries := log.entries()
+					if len(entries) != 1 {
+						t.Fatalf("late panic log entries = %d, want one", len(entries))
+					}
+					assertProbePanicEntry(t, entries[0], "catch-up")
+				}
+			})
+		})
 	}
 }
 

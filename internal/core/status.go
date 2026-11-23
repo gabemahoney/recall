@@ -72,10 +72,10 @@ type StatusProvider interface {
 //     the mode, its warnings and any config problem (including
 //     "visibility config missing"), the admin-secret state, per-instance
 //     connector health (which carries no conversation identity) and the
-//     upgrade in-progress flag;
+//     upgrade and Catch-Up in-progress flags when present;
 //   - open mode: the provider's status, with served modes while off;
 //   - admin: a caller block (admin), every included conversation's row
-//     with lag, the upgrade done and total counts, and each connector
+//     with lag, the upgrade and Catch-Up done and total counts, and each connector
 //     instance's per-method request counts and the poster IDs behind its
 //     DM-list warning;
 //   - accepted: a caller block with its poster ID, current name and
@@ -97,7 +97,7 @@ type StatusProvider interface {
 // docs/architecture/topics.md for its presence and counting rules.
 //
 // Every audience but admin and open mode goes through withholdAdminOnly,
-// so no upgrade count reaches it in any field or reason. Lag and the
+// so no upgrade or Catch-Up count reaches it in any field or reason. Lag and the
 // snapshot age are measured on the deployment's clock (Deployment.Clock).
 //
 // Every caller of a connector deployment also gets the served-modes
@@ -177,6 +177,8 @@ func (aud StatusAudience) scope(st availability.Status) availability.Status {
 //
 //   - the upgrade block keeps in_progress and withholds done and total
 //     (availability.UpgradeProgress.CountsWithheld: the keys are absent);
+//   - the Catch-Up block keeps in_progress and withholds done and total,
+//     with no numeric counts retained in process;
 //   - a path reason derived from the upgrade falls back to the bare
 //     availability.ReasonUpgradeInProgress (withholdUpgradeReason);
 //   - each conversation row loses its lag;
@@ -187,10 +189,13 @@ func (aud StatusAudience) scope(st availability.Status) availability.Status {
 //     (availability.ConnectorDMListWarning.PosterIDs: the key is
 //     absent). The warning and its bot count stay.
 //
-// Every other field is returned as is. The upgrade block and the
+// Every other field is returned as is. The progress blocks and the
 // connector block are replaced rather than written through, and the
 // rows st carries were built for this call.
 func withholdAdminOnly(st availability.Status) availability.Status {
+	if st.CatchUp != nil {
+		st.CatchUp = &availability.CatchUpProgress{InProgress: st.CatchUp.InProgress, CountsWithheld: true}
+	}
 	if st.Upgrade != nil {
 		st.Upgrade = &availability.UpgradeProgress{InProgress: st.Upgrade.InProgress, CountsWithheld: true}
 	}

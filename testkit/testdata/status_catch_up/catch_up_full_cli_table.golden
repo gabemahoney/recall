@@ -1,0 +1,4 @@
+PATH    STATE            REASON
+query   operational      -
+ingest  not_operational  no ingest source configured
+catch-up: 4 of 7

@@ -159,6 +159,7 @@ import (
 
 	"github.com/gabemahoney/recall/internal/availability"
 	"github.com/gabemahoney/recall/internal/config"
+	"github.com/gabemahoney/recall/internal/coretype"
 	"github.com/gabemahoney/recall/internal/ident"
 	"github.com/gabemahoney/recall/internal/ingest"
 	"github.com/gabemahoney/recall/internal/store"
@@ -261,6 +262,210 @@ func TestStatus_CrossSurfaceSemanticOff(t *testing.T) {
 			}
 		}
 	})
+}
+
+// A held second embed keeps this a status-contract test: one of two jobs is
+// durably complete, health stays up, and no connector cycle changes the rows.
+func TestStatus_CrossSurfaceCatchUp(t *testing.T) {
+	t.Parallel()
+	t.Run("open", func(t *testing.T) {
+		t.Parallel()
+		// Start from an empty store; Load's empty channel filter loads the
+		// entire corpus, whose queued work would join this episode.
+		dir := t.TempDir()
+		seedStatusCatchUp(t, dir)
+		hold := newUpgradeProgressHold(t, t.TempDir())
+		llama := startFakeLlamaServer(t)
+		srv, err := testkit.StartServe(t, testkit.ServeOptions{
+			StateDir: dir, Env: append(hold.env(), config.LLMEndpointEnvVar+"="+llama.URL),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), probeAnswerTimeout)
+		defer cancel()
+		hold.wait(t, ctx, nil, srv.Output)
+		assertHeldStatusCatchUp(t, srv, scopedCaller{}, nil)
+	})
+	for _, state := range scopedStates()[:2] {
+		t.Run(state.name, func(t *testing.T) {
+			t.Parallel()
+			d := testkit.StartStatusDeployment(t, testkit.MatrixOptions{NoStart: true})
+			if state.prepare != nil {
+				state.prepare(t, d)
+			}
+			seedStatusCatchUp(t, d.StateDir)
+			hold := newUpgradeProgressHold(t, t.TempDir())
+			d.SetEnv(t, hold.env()...)
+			d.Start(t)
+			ctx, cancel := context.WithTimeout(t.Context(), probeAnswerTimeout)
+			defer cancel()
+			hold.wait(t, ctx, nil, d.Serve.Output)
+			for _, c := range scopedCallers(d) {
+				if !c.admin && !(state.name == "enforced" && c.name == "accepted bot") && !(state.name == "disabled" && c.name == "undeclared") {
+					continue
+				}
+				v := state.view(c)
+				// This fixture has no Topics; the caller's shape is unchanged.
+				if c.admin {
+					v.topics = &availability.TopicsStatus{Admin: &availability.TopicsAdminStatus{}}
+				} else if v.topics != nil {
+					v.topics = &availability.TopicsStatus{Owner: &availability.TopicsOwnerStatus{}}
+				}
+				v.top = testkit.StatusKeysWith(v.top, testkit.StatusFieldCatchUp)
+				assertHeldStatusCatchUp(t, d.Serve, c, &v)
+			}
+		})
+	}
+}
+
+// Seed through production item/queue and accounting APIs. The static status
+// deployment has already drained its queues; the open fixture is empty.
+func seedStatusCatchUp(t *testing.T, dir string) {
+	t.Helper()
+	s, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	for _, it := range testkit.DefaultUpgradeCorpusItems()[:2] {
+		payload, err := json.Marshal(map[string]string{"source": testkit.UpgradeCorpusSource, "external_id": it.ExternalID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = s.InsertItem(t.Context(), coretype.Item{
+			Source: testkit.UpgradeCorpusSource, ExternalID: it.ExternalID,
+			Scope: it.Scope, Text: it.Text, Timestamp: time.Unix(1, 0).UTC(),
+		}, store.PendingWork{Kind: coretype.PendingEmbed, PayloadJSON: string(payload)})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.RecordSemanticOffStart(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.EnterSemanticCatchUp(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := s.ReadSemanticCatchUp(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !snap.Record.CatchUp || snap.Record.Total != 2 || snap.Remaining.MessageJobs != 2 || snap.Remaining.TopicValues != 0 {
+		t.Fatalf("premise: exactly two counted embed jobs: %+v", snap)
+	}
+}
+
+func assertHeldStatusCatchUp(t *testing.T, h *testkit.ServeHarness, c scopedCaller, view *scopedView) {
+	t.Helper()
+	wantIngest := availability.PathStatus{State: availability.StateOperational}
+	if view == nil {
+		wantIngest = availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonNoIngestSource}
+	}
+	// The static deployment's disabled instance is still a configured ingest
+	// source; disabling its cycles keeps fixture data still, not ingest down.
+	want := availability.CatchUpProgress{InProgress: true, Done: 1, Total: 2}
+	keys := testkit.CatchUpProgressKeys
+	line := fmt.Sprintf(testkit.StatusTableCatchUpCountsFormat, want.Done, want.Total)
+	if view != nil && !c.admin {
+		want = availability.CatchUpProgress{InProgress: true, CountsWithheld: true}
+		keys, line = testkit.CatchUpProgressKeysRedacted, testkit.StatusTableCatchUpInProgress
+	}
+	statuses := map[string]availability.Status{}
+	for _, surface := range []string{testkit.StatusSurfaceCLI, testkit.StatusSurfaceMCP} {
+		raw, err := rawStatusUntilProbesAnswer(t, t.Context(), true, func() ([]byte, error) {
+			var raw []byte
+			var err error
+			if surface == testkit.StatusSurfaceCLI {
+				raw, err = testkit.RunCLIStatusOutputCaller(t.Context(), h, true, c.caller)
+			} else {
+				var text string
+				text, err = testkit.RunMCPStatusTextCaller(t.Context(), h, c.caller)
+				raw = []byte(text)
+			}
+			if err != nil {
+				return raw, err
+			}
+			var st *availability.Status
+			if err := json.Unmarshal(raw, &st); err != nil {
+				return raw, err
+			}
+			if st == nil {
+				return raw, fmt.Errorf("expected status object")
+			}
+			// Inspect every sample before timeout classification; withheld counts
+			// must never appear even in an otherwise transient probe result.
+			if st.CatchUp != nil {
+				assertJSONKeys(t, surface, raw, testkit.StatusFieldCatchUp, keys)
+				if *st.CatchUp != want {
+					t.Fatalf("%s/%s Catch-Up=%+v; want %+v", surface, c.name, *st.CatchUp, want)
+				}
+			}
+			return raw, nil
+		}, func(raw []byte) string {
+			var st availability.Status
+			if err := json.Unmarshal(raw, &st); err != nil {
+				t.Fatal(err)
+			}
+			if st.CatchUp == nil {
+				return "known held Catch-Up block missing"
+			}
+			return ""
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var st availability.Status
+		if err := json.Unmarshal(raw, &st); err != nil {
+			t.Fatal(err)
+		}
+		if st.CatchUp == nil || *st.CatchUp != want {
+			t.Fatalf("%s missing held Catch-Up", surface)
+		}
+		if st.Query != (availability.PathStatus{State: availability.StateOperational}) || st.Ingest != wantIngest {
+			t.Fatalf("%s changed path states or reasons: query=%+v ingest=%+v", surface, st.Query, st.Ingest)
+		}
+		if view == nil {
+			assertJSONKeys(t, surface, raw, "", testkit.StatusTopLevelKeysWithCatchUp)
+		} else {
+			assertScopedView(t, surface, raw, st, *view)
+		}
+		statuses[surface] = st
+	}
+	if err := testkit.CheckStatusEquivalence(statuses); err != nil {
+		t.Fatal(err)
+	}
+	table, err := rawStatusUntilProbesAnswer(t, t.Context(), false, func() ([]byte, error) {
+		raw, err := testkit.RunCLIStatusOutputCaller(t.Context(), h, false, c.caller)
+		for _, got := range strings.Split(string(raw), "\n") {
+			if strings.HasPrefix(got, "catch-up:") && got != line {
+				t.Fatalf("%s table line=%q; want %q", c.name, got, line)
+			}
+		}
+		return raw, err
+	}, func(raw []byte) string {
+		if !bytes.Contains(raw, []byte(line+"\n")) {
+			return "known held Catch-Up table line missing"
+		}
+		return ""
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Count(table, []byte(line+"\n")) != 1 {
+		t.Fatalf("expected exactly one %q line:\n%s", line, table)
+	}
+	if view == nil {
+		base, err := testkit.StatusGolden(testkit.StatusScenarioHealthy, testkit.StatusGoldenCLITable)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(table, append(base, []byte(line+"\n")...)) {
+			t.Fatalf("open table bytes:\n%s", table)
+		}
+	} else if !bytes.Contains(table, []byte(line+"\nmode: ")) {
+		t.Fatalf("Catch-Up line must immediately precede deployment lines:\n%s", table)
+	}
 }
 
 // startStatusHarnessSeeded is startStatusHarness with seed run on the

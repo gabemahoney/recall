@@ -95,6 +95,51 @@ type SemanticSearchStatus struct {
 // SemanticSearchStateOff is the wire state of the optional semantic-search block.
 const SemanticSearchStateOff = "off"
 
+// CatchUpProgress reports progress over the semantic Catch-Up snapshot.
+// CountsWithheld follows UpgradeProgress's audience rule: only in_progress
+// is serialized, and core replaces the block with zero numeric fields.
+// Full blocks always include done and total, even when they are zero.
+type CatchUpProgress struct {
+	InProgress     bool  `json:"in_progress"`
+	Done           int64 `json:"done"`
+	Total          int64 `json:"total"`
+	CountsWithheld bool  `json:"-"`
+}
+
+// MarshalJSON writes either the full progress block or its count-free form.
+func (p CatchUpProgress) MarshalJSON() ([]byte, error) {
+	if p.CountsWithheld {
+		return json.Marshal(struct {
+			InProgress bool `json:"in_progress"`
+		}{p.InProgress})
+	}
+	return json.Marshal(struct {
+		InProgress bool  `json:"in_progress"`
+		Done       int64 `json:"done"`
+		Total      int64 `json:"total"`
+	}{p.InProgress, p.Done, p.Total})
+}
+
+// UnmarshalJSON preserves the distinction between withheld and zero counts.
+func (p *CatchUpProgress) UnmarshalJSON(b []byte) error {
+	var w struct {
+		InProgress bool   `json:"in_progress"`
+		Done       *int64 `json:"done"`
+		Total      *int64 `json:"total"`
+	}
+	if err := json.Unmarshal(b, &w); err != nil {
+		return err
+	}
+	*p = CatchUpProgress{InProgress: w.InProgress, CountsWithheld: w.Done == nil && w.Total == nil}
+	if w.Done != nil {
+		p.Done = *w.Done
+	}
+	if w.Total != nil {
+		p.Total = *w.Total
+	}
+	return nil
+}
+
 // UpgradeProgress reports the durable upgrade state. InProgress reflects
 // the persisted flag written by the upgrade engine; Done/Total are the
 // re-embed progress counters. When no upgrade record is present, the
@@ -164,6 +209,11 @@ func (p *UpgradeProgress) UnmarshalJSON(b []byte) error {
 // see. Upgrade is a pointer so surfaces can omit the field when no
 // upgrade is running (JSON `omitempty`).
 //
+// CatchUp is optional semantic Catch-Up progress, shown only while work
+// remains, semantic search is on, DB and embedder are up, and no upgrade
+// is reported. A failed read omits it. It never changes either path, and
+// its counts follow the upgrade audience rule.
+//
 // Supervisor is the supervisor block: a pointer for the same
 // reason, so a state directory no supervisor has written to leaves the
 // JSON encoding byte-identical to the pre-supervisor shape.
@@ -224,6 +274,7 @@ type Status struct {
 	Ingest           PathStatus            `json:"ingest"`
 	QueryModesServed []string              `json:"query_modes_served,omitempty"`
 	SemanticSearch   *SemanticSearchStatus `json:"semantic_search,omitempty"`
+	CatchUp          *CatchUpProgress      `json:"catch_up,omitempty"`
 	Upgrade          *UpgradeProgress      `json:"upgrade,omitempty"`
 	Supervisor       *SupervisorStatus     `json:"supervisor,omitempty"`
 	Mode             DeploymentMode        `json:"mode,omitempty"`

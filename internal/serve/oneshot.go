@@ -146,6 +146,7 @@ func OpenOneshotAvailability(stateDir string, logSink io.Writer, opts ...Oneshot
 		Embedder:          embHealth,
 		Chunker:           chunkHealth,
 		Upgrade:           availability.NewUpgradeStateReader(s.DB()),
+		CatchUp:           newCatchUpReader(s),
 		// The supervisor block reads the state directory itself, not
 		// serve, so the CLI shows it while serve is down.
 		Supervisor: availability.NewSupervisorStateReader(stateDir, nil),
@@ -161,6 +162,26 @@ func OpenOneshotAvailability(stateDir string, logSink io.Writer, opts ...Oneshot
 		probes.IngestSourceConfigured = hasIngestSource(*oc.deployment)
 	}
 	return &OneshotAvailability{Provider: probes, store: s}, nil
+}
+
+// newCatchUpReader shares the store's canonical read snapshot between resident
+// and one-shot status, including read-only handles and missing legacy records.
+// It never opens another handle or changes the Catch-Up lifecycle.
+func newCatchUpReader(s *store.Store) availability.CatchUpReader {
+	if s == nil {
+		return nil
+	}
+	return func(ctx context.Context) (availability.CatchUpSnapshot, error) {
+		snapshot, err := s.ReadSemanticCatchUp(ctx)
+		if err != nil {
+			return availability.CatchUpSnapshot{}, err
+		}
+		return availability.CatchUpSnapshot{
+			InProgress: snapshot.Record.CatchUp,
+			Total:      snapshot.Record.Total,
+			Remaining:  snapshot.Remaining.Total(),
+		}, nil
+	}
 }
 
 // OneshotOption tunes OpenOneshotAvailability.

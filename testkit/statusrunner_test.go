@@ -110,6 +110,37 @@ func assertWalkerCases(t *testing.T, cases []walkerCase) {
 
 func quote(s string) string { return fmt.Sprintf("%q", s) }
 
+func TestCheckStatusEquivalence_NamesCatchUpFieldPath(t *testing.T) {
+	full := func() availability.Status {
+		s := scopedStatusFixture()
+		s.Upgrade = nil
+		s.CatchUp = &availability.CatchUpProgress{InProgress: true, Done: 3, Total: 9}
+		return s
+	}
+	absent := func() availability.Status { s := full(); s.CatchUp = nil; return s }
+	withheld := func() availability.Status {
+		s := full()
+		s.CatchUp = &availability.CatchUpProgress{InProgress: true, CountsWithheld: true}
+		return s
+	}
+	p := StatusFieldCatchUp
+	assertWalkerCases(t, []walkerCase{
+		{name: "missing on MCP", base: full, mutate: func(s *availability.Status) { s.CatchUp = nil }, wantPath: p, wantVals: [2]string{"present", "nil"}},
+		{name: "missing on CLI", base: absent, mutate: func(s *availability.Status) { s.CatchUp = full().CatchUp }, wantPath: p, wantVals: [2]string{"nil", "present"}},
+		{name: "in progress", base: full, mutate: func(s *availability.Status) { s.CatchUp.InProgress = false }, wantPath: p + "." + StatusFieldInProgress, wantVals: [2]string{"true", "false"}},
+		{name: "done", base: full, mutate: func(s *availability.Status) { s.CatchUp.Done++ }, wantPath: p + "." + StatusFieldDone, wantVals: [2]string{"3", "4"}},
+		{name: "total", base: full, mutate: func(s *availability.Status) { s.CatchUp.Total++ }, wantPath: p + "." + StatusFieldTotal, wantVals: [2]string{"9", "10"}},
+		{name: "counts withheld on MCP", base: full, mutate: func(s *availability.Status) { s.CatchUp = withheld().CatchUp }, wantPath: p + "." + StatusFieldDone, wantVals: [2]string{"3", "withheld"}},
+		{name: "zero counts shown on MCP", base: withheld, mutate: func(s *availability.Status) { s.CatchUp = &availability.CatchUpProgress{InProgress: true} }, wantPath: p + "." + StatusFieldDone, wantVals: [2]string{"withheld", "0"}},
+	})
+	for _, base := range []func() availability.Status{full, absent, withheld} {
+		s := base()
+		if err := CheckStatusEquivalence(map[string]availability.Status{StatusSurfaceCLI: s, StatusSurfaceMCP: cloneStatus(t, s)}); err != nil {
+			t.Fatalf("identical Catch-Up statuses reported divergent: %v", err)
+		}
+	}
+}
+
 // The off block is compared independently of path availability and ages.
 func TestCheckStatusEquivalence_NamesSemanticSearchFieldPath(t *testing.T) {
 	off := func() availability.Status {

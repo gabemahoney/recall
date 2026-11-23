@@ -1,0 +1,19 @@
+{
+  "query": {
+    "state": "operational"
+  },
+  "ingest": {
+    "state": "not_operational",
+    "reason": "no ingest source configured"
+  },
+  "catch_up": {
+    "in_progress": true
+  },
+  "mode": "enforced",
+  "admin_secret": {
+    "state": "present"
+  },
+  "caller": {
+    "state": "missing"
+  }
+}

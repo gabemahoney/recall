@@ -1,7 +1,8 @@
 package serve_test
 
 // The per-probe deadline and semantic-off construction of
-// OpenOneshotAvailability's provider.
+// OpenOneshotAvailability's provider, plus both providers' real Catch-Up
+// adapters over changing store state and read-only missing-record defaults.
 //
 // Scope: with no WithOneshotProbeTimeout, or with a deadline that is not
 // positive, the one-shot provider's probes run on serve's own deadline
@@ -23,13 +24,16 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"reflect"
 	"testing"
 	"time"
 
 	"github.com/gabemahoney/recall/internal/availability"
 	"github.com/gabemahoney/recall/internal/config"
 	"github.com/gabemahoney/recall/internal/core"
+	"github.com/gabemahoney/recall/internal/coretype"
 	"github.com/gabemahoney/recall/internal/serve"
+	"github.com/gabemahoney/recall/internal/store"
 	"github.com/gabemahoney/recall/testkit"
 )
 
@@ -123,5 +127,182 @@ func TestOpenOneshotAvailability_ProbeTimeout(t *testing.T) {
 				t.Errorf("chunker probe = %+v, want down with %q (Probes.Timeout %v)", got, want, p.Timeout)
 			}
 		})
+	}
+}
+
+// Both constructors retain their real Catch-Up adapter. No runtime is opened
+// and no worker runs during status, so any durable change belongs to the read.
+func catchUpStatusProvider(t *testing.T, surface string, h *testkit.Handle) *availability.Probes {
+	t.Helper()
+	dep := core.Deployment{Kind: core.DeploymentOpen}
+	if surface == "resident" {
+		p := healthProviders["resident"](t, h.Store, h.StateDir, dep)
+		p.Timeout = testkit.ProbeBackstopTimeout
+		return p
+	}
+	o, err := serve.OpenOneshotAvailability(h.StateDir, io.Discard,
+		serve.WithOneshotDeployment(dep), serve.WithOneshotReadOnly(),
+		serve.WithOneshotProbeTimeout(testkit.ProbeBackstopTimeout))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := o.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	p, ok := o.Provider.(*availability.Probes)
+	if !ok {
+		t.Fatalf("provider = %T, want *availability.Probes", o.Provider)
+	}
+	return p
+}
+
+func assertCatchUpStatusReadOnly(t *testing.T, p *availability.Probes, dir string, want *availability.CatchUpProgress) {
+	t.Helper()
+	before := testkit.ReadStartupSnapshot(t, dir)
+	ctx, cancel := context.WithTimeout(t.Context(), testkit.ProbeBackstopTimeout)
+	defer cancel()
+	got := p.Status(ctx)
+	if !reflect.DeepEqual(got.CatchUp, want) {
+		t.Errorf("Catch-Up = %+v, want %+v", got.CatchUp, want)
+	}
+	if got.Query != (availability.PathStatus{State: availability.StateOperational}) ||
+		got.Ingest != (availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonChunkerDown}) ||
+		got.SemanticSearch != nil || got.Upgrade != nil {
+		t.Errorf("Catch-Up changed availability: %+v", got)
+	}
+	if after := testkit.ReadStartupSnapshot(t, dir); !reflect.DeepEqual(after, before) {
+		t.Fatal("status changed durable data or schema")
+	}
+}
+
+func TestAvailabilityCatchUp_RealProvidersReadFreshBothFamilies(t *testing.T) {
+	testkit.SetClosedSidecarEnv(t)
+	t.Setenv(config.EmbedderEnvVar, config.EmbedderTierFake)
+	t.Setenv(config.FakeConceptTablePathEnvVar, testkit.WriteFakeConceptTableJSON(t))
+	for _, surface := range []string{"resident", "oneshot"} {
+		t.Run(surface, func(t *testing.T) {
+			h := testkit.Load(t, testkit.Options{JSONL: &testkit.JSONLOptions{}})
+			testkit.RecordTopicTx(t, h.Store)
+			// Drain the fixture synchronously before seeding this episode.
+			// The remaining stored corpus also participates in the purity check.
+			h.JSONL.DrainQueues(t)
+			testkit.WithSemanticSearchConfig(t, h.StateDir, "on", "")
+			ctx, cancel := context.WithTimeout(t.Context(), testkit.ProbeBackstopTimeout)
+			defer cancel()
+			for _, kind := range []coretype.PendingKind{coretype.PendingEmbed, coretype.PendingChunk} {
+				if err := h.Store.EnqueuePending(ctx, store.PendingWork{Kind: kind}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			owner := testkit.JSONLPosterID(testkit.JSONLBotOne)
+			key := testkit.TopicStoreKeys[0]
+			values := testkit.TopicStoreBulkValues(len(testkit.TopicStoreKeys))
+			if _, err := h.Store.AddTopicValues(ctx, store.TopicAddRequest{
+				Owner: owner, Key: store.TopicAddKey(key), Values: values,
+			}, nil); err != nil {
+				t.Fatal(err)
+			}
+			enter := func() {
+				t.Helper()
+				if err := h.Store.RecordSemanticOffStart(ctx); err != nil {
+					t.Fatal(err)
+				}
+				if err := h.Store.EnterSemanticCatchUp(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+			complete := func(kind coretype.PendingKind) {
+				t.Helper()
+				row, found, err := h.Store.ClaimPending(ctx, kind, nil)
+				if err != nil || !found {
+					t.Fatalf("claim pending %s: found=%v err=%v", kind, found, err)
+				}
+				if err := h.Store.CompletePending(ctx, row.ID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			remove := func(values [][]byte) {
+				t.Helper()
+				result, err := h.Store.RemoveTopicValues(ctx, store.TopicRemoveRequest{Owner: owner, FoldedKey: key.Folded, Values: values})
+				if err != nil || !result.Found {
+					t.Fatalf("remove Topic values: found=%v err=%v", result.Found, err)
+				}
+				for _, removed := range result.Removed {
+					if !removed {
+						t.Fatal("fixture value was not removed")
+					}
+				}
+			}
+			enter()
+			beforeOpen := testkit.ReadStartupSnapshot(t, h.StateDir)
+			p := catchUpStatusProvider(t, surface, h)
+			if after := testkit.ReadStartupSnapshot(t, h.StateDir); !reflect.DeepEqual(after, beforeOpen) {
+				t.Fatal("provider construction changed durable data or schema")
+			}
+			// Two message jobs plus the seeded values; no production count is
+			// used to calculate any expected progress figure.
+			total := int64(2 + len(values))
+			assertCatchUpStatusReadOnly(t, p, h.StateDir, &availability.CatchUpProgress{InProgress: true, Total: total})
+			complete(coretype.PendingEmbed)
+			remove(values[:1])
+			assertCatchUpStatusReadOnly(t, p, h.StateDir, &availability.CatchUpProgress{InProgress: true, Done: 2, Total: total})
+			// A new episode snapshot changes both the record and remaining;
+			// a provider that caches either at construction is now wrong.
+			if err := h.Store.EnqueuePending(ctx, store.PendingWork{Kind: coretype.PendingChunk}); err != nil {
+				t.Fatal(err)
+			}
+			enter()
+			total++
+			assertCatchUpStatusReadOnly(t, p, h.StateDir, &availability.CatchUpProgress{InProgress: true, Done: 2, Total: total})
+			remove(values[1:])
+			complete(coretype.PendingChunk)
+			complete(coretype.PendingChunk)
+			// Status must omit completed work without clearing the active
+			// record itself; the before/after snapshot includes that record.
+			assertCatchUpStatusReadOnly(t, p, h.StateDir, nil)
+		})
+	}
+}
+
+func TestAvailabilityCatchUp_MissingRecordNeverMigrates(t *testing.T) {
+	testkit.SetClosedSidecarEnv(t)
+	t.Setenv(config.EmbedderEnvVar, config.EmbedderTierFake)
+	t.Setenv(config.FakeConceptTablePathEnvVar, testkit.WriteFakeConceptTableJSON(t))
+	for _, surface := range []string{"resident", "oneshot"} {
+		for _, missing := range []string{"table", "row"} {
+			t.Run(surface+"/"+missing, func(t *testing.T) {
+				h := testkit.Load(t)
+				testkit.RecordTopicTx(t, h.Store)
+				testkit.WithSemanticSearchConfig(t, h.StateDir, "on", "")
+				if missing == "row" {
+					if err := h.Store.RecordSemanticOffStart(t.Context()); err != nil {
+						t.Fatal(err)
+					}
+					if _, err := h.Store.DB().ExecContext(t.Context(), "DELETE FROM semantic_catch_up"); err != nil {
+						t.Fatal(err)
+					}
+				}
+				before := testkit.ReadStartupSnapshot(t, h.StateDir)
+				rows, present := before.Rows["semantic_catch_up"]
+				if present != (missing == "row") || len(rows) != 0 {
+					t.Fatal("fixture does not have the requested missing record")
+				}
+				p := catchUpStatusProvider(t, surface, h)
+				if p.CatchUp == nil {
+					t.Fatal("Catch-Up reader is not wired")
+				}
+				ctx, cancel := context.WithTimeout(t.Context(), testkit.ProbeBackstopTimeout)
+				defer cancel()
+				if result := p.ProbeCatchUp(ctx); result.Err != nil || result.Snapshot != (availability.CatchUpSnapshot{}) {
+					t.Fatalf("missing record probe = %+v, want successful empty snapshot", result)
+				}
+				assertCatchUpStatusReadOnly(t, p, h.StateDir, nil)
+				if after := testkit.ReadStartupSnapshot(t, h.StateDir); !reflect.DeepEqual(after, before) {
+					t.Fatal("read-only provider created or migrated missing state")
+				}
+			})
+		}
 	}
 }

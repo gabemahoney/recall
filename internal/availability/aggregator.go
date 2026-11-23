@@ -95,6 +95,21 @@ func Aggregate(db, embedder, chunker, ingestSource ProbeResult, upgrade UpgradeP
 	return status
 }
 
+// catchUpProgressOf projects one snapshot using only structured probe outcomes.
+// Ingest-only outages do not hide progress or change its counts.
+func catchUpProgressOf(db, embedder ProbeResult, upgrade UpgradeProbeResult, catchUp CatchUpProbeResult, semanticSearchOff bool) *CatchUpProgress {
+	snapshot := catchUp.Snapshot
+	if catchUp.Err != nil || !snapshot.InProgress || snapshot.Remaining <= 0 ||
+		semanticSearchOff || !db.Up || !embedder.Up || (upgrade.Err == nil && upgrade.Row.InProgress) {
+		return nil
+	}
+	return &CatchUpProgress{
+		InProgress: true,
+		Done:       max(0, min(snapshot.Total-snapshot.Remaining, snapshot.Total)),
+		Total:      snapshot.Total,
+	}
+}
+
 // AggregateConnectors applies connector rules to a Status
 // that Aggregate produced, and attaches the connector health block. It
 // is pure, like Aggregate.
@@ -324,6 +339,8 @@ type IngestGate interface {
 // it plays no part in aggregation. When the Connectors seam is
 // wired (a connector deployment), the connector health is read alongside
 // them too and AggregateConnectors applies connector rules.
+// CatchUp reads and projects semantic Catch-Up progress alongside these probes,
+// without affecting either path's state or reason.
 // While semantic search is off, neither sidecar is probed.
 //
 // # Concurrency
@@ -342,10 +359,10 @@ func (p *Probes) Status(ctx context.Context) Status {
 
 // status is the fan-out behind Status and the refusal gates. The gates
 // pass full=false: their decisions read only the query path and the
-// upgrade record, so they skip the supervisor state read and the
+// upgrade record, so they skip the Catch-Up read, supervisor state read and the
 // connector health read that every query and every ingest Emit would
-// otherwise pay for. Neither can change a gate's decision: the
-// supervisor block plays no part in aggregation, and the connector
+// otherwise pay for. None can change a gate's decision: Catch-Up and the
+// supervisor block never change path state, and the connector
 // rules only ever mark the ingest path not operational, which the
 // ingest refusal gate does not act on (IngestRefusalReason refuses only
 // during an upgrade).
@@ -354,6 +371,7 @@ func (p *Probes) status(ctx context.Context, full bool) Status {
 		wg                      sync.WaitGroup
 		dbRes, embRes, chunkRes ProbeResult
 		upRes                   UpgradeProbeResult
+		catchUpRes              CatchUpProbeResult
 		supRes                  *SupervisorStatus
 		connRes                 ConnectorProbeResult
 	)
@@ -374,15 +392,20 @@ func (p *Probes) status(ctx context.Context, full bool) Status {
 		wg.Add(1)
 		go func() { defer wg.Done(); connRes = p.ProbeConnectors(ctx) }()
 	}
+	if full && p.CatchUp != nil {
+		wg.Add(1)
+		go func() { defer wg.Done(); catchUpRes = p.ProbeCatchUp(ctx) }()
+	}
 	wg.Wait()
 
 	status := Aggregate(dbRes, embRes, chunkRes, p.ProbeIngestSource(), upRes, p.SemanticSearchOff)
+	status.CatchUp = catchUpProgressOf(dbRes, embRes, upRes, catchUpRes, p.SemanticSearchOff)
 	status.Supervisor = supRes
 	return AggregateConnectors(status, connRes)
 }
 
 // QueryRefusalReason is Probes' QueryGate implementation. It runs the
-// status fan-out (without the supervisor block, which no gate reads) and
+// status fan-out (without status-only reads) and
 // projects to the (reason, refuse) pair. The core query gate reads
 // QueryVerdict instead; this projection is kept for existing callers
 // and tests.

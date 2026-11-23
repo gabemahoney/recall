@@ -24,6 +24,7 @@ const (
 	StatusFieldQuery   = "query"
 	StatusFieldIngest  = "ingest"
 	StatusFieldUpgrade = "upgrade"
+	StatusFieldCatchUp = "catch_up"
 )
 
 // PathStatus field names. Match the json tags on
@@ -35,8 +36,8 @@ const (
 	StatusFieldReason = "reason"
 )
 
-// UpgradeProgress field names. Match the json tags on
-// internal/availability.UpgradeProgress.
+// Progress field names. Match the json tags on internal/availability's
+// UpgradeProgress and CatchUpProgress.
 const (
 	StatusFieldInProgress = "in_progress"
 	StatusFieldDone       = "done"
@@ -90,6 +91,24 @@ var UpgradeProgressKeys = []string{
 	StatusFieldDone,
 	StatusFieldTotal,
 }
+
+// CatchUpProgressKeys is the full Catch-Up form for admin and open mode;
+// CatchUpProgressKeysRedacted is every other audience's count-free form.
+var (
+	CatchUpProgressKeys         = []string{StatusFieldInProgress, StatusFieldDone, StatusFieldTotal}
+	CatchUpProgressKeysRedacted = []string{StatusFieldInProgress}
+)
+
+// StatusTopLevelKeysWithCatchUp extends the baseline without changing it.
+// Compose other audiences and optional blocks with StatusKeysWith.
+var StatusTopLevelKeysWithCatchUp = StatusKeysWith(StatusTopLevelKeysNoUpgrade, StatusFieldCatchUp)
+
+// Catch-Up occupies the upgrade-line position. Unlike upgrade's not-yet-counted
+// form, a full Catch-Up line includes counts even when total is zero.
+const (
+	StatusTableCatchUpInProgress   = "catch-up: in progress"
+	StatusTableCatchUpCountsFormat = "catch-up: %d of %d"
+)
 
 // Supervisor block. The `supervisor` top-level field
 // is present only when a supervisor has written state to the state

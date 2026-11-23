@@ -63,11 +63,11 @@ chunks, with unchanged ranking and filters. Off creates no new chunks.
 upgrade and with both paths `not_operational`: a down path is data, not an
 error.
 
-A probe that panics is reported down with its usual reason (a panicking
-upgrade probe reads as no upgrade in progress). The first panic per probe
-per process writes a stack to stderr as
+A database, embedder or chunker probe that panics reports its usual down
+reason; a panicking upgrade probe reads as no upgrade in progress. The first
+panic per probe per process writes a stack to stderr as
 `recall availability: recovered panic in <probe> probe: <value>`, with
-`<probe>` one of `database`, `embedder`, `chunker`, `upgrade`,
+`<probe>` one of `database`, `embedder`, `chunker`, `upgrade`, `catch-up`,
 `connector health` or `supervisor`; later ones write
 `recall availability: <probe> probe still panicking: N additional panics since T`
 at most once a minute, and only when another panic occurs. `N` counts the
@@ -77,9 +77,12 @@ starts a fresh allowance. So a down reason whose dependency is healthy is
 worth checking stderr for. A `supervisor`
 probe that panics or times out shows `"heartbeat": "unreadable"` in the
 [supervisor block](../reference/surfaces.md#supervisor-block) and leaves the
-paths alone. The ingest gate runs the same probes, except `supervisor` and
-`connector health`, before every ingest write, and proceeds past a probe
-panic, read error or timeout. A failed, panicking or timed-out Topic read
+paths alone. A failed, panicking or timed-out
+[Catch-Up](../reference/status.md#catch-up) read omits only its progress and
+affects nothing else. The ingest gate runs the same probes, except
+`catch-up`, `supervisor` and `connector health`, before every ingest write,
+and proceeds past a probe panic, read error or timeout. A failed, panicking
+or timed-out Topic read
 omits the [Topic block](../reference/status-callers.md#topic-block) and
 affects nothing else.
 
@@ -449,7 +452,7 @@ after `ingest`, before later fields. Its reason is a separate table line
 after the served-modes position ([Status](../reference/status.md#semantic-search-off)).
 While on, `query_modes_served` appears only for the degraded connector rule
 above, never in open mode or under a config error. All on-state output stays
-unchanged.
+unchanged when no Catch-Up is shown.
 
 (The connector-deployment fields that follow are left out of these
 examples.) `reason` is omitted from the JSON when the path is `operational`
