@@ -55,6 +55,106 @@ remains durable while its workers are disabled. Migration
 seek directly to eligible work in FIFO order, so propagation does not walk
 older embed/chunk rows. The same index covers per-kind grouped counts.
 
+## Semantic Catch-Up
+
+Semantic Catch-Up bounds progress over stored work when semantic search is
+turned back on. It is distinct from connector-history catch-up and
+embedder-outage draining. Existing workers keep their priorities, retries,
+gates and upgrade holds; the accounting changes no switch, model, upgrade
+row, stored content or connector cursor.
+
+### Record and counted units
+
+`internal/store/semantic_catch_up.go` owns the `semantic_catch_up` singleton
+(`id = 1`):
+
+| Field | Meaning |
+|-------|---------|
+| `last_start_off` | An accepted off start awaits on-start entry |
+| `catch_up` | An episode is active |
+| `work_cap` | Inclusive `pending_work.id` cap |
+| `value_cap` | Inclusive `topic_values.value_number` cap |
+| `total` | Carried completion credit plus outstanding units at entry |
+
+Each write ensures the schema inside its own `IMMEDIATE` transaction;
+there is no numbered migration. Reads never create or migrate it. A missing
+table or row means no Catch-Up, the last start was on, and zero caps/total.
+
+`remaining` sums two kinds of outstanding unit:
+
+- **Message jobs:** `embed`, `chunk`, `edit-propagate` or `delete-propagate`
+  rows with `id <= work_cap`, in `pending` or `in_progress`.
+- **Topic values:** stored rows with `value_number <= value_cap`, no recorded
+  vector under any model (`vector_model IS NULL`), `failed = 0`, and not
+  finally non-live under `topicValuePurgeSQL` in `internal/store/topic_live.go`.
+
+This is the shared purge rule: a [non-live value](topics-storage.md#11-liveness)
+is final when no `staging` stage protects its addition, removal or collapse.
+It then counts as finished
+before cleanup physically deletes it. Additions protected by a staging
+stage count from storage; embedding still waits for publication. Publication
+does not add a unit, and abandoning an addition's stage finishes it without
+waiting for physical cleanup. Unpublished or abandoned removal/collapse
+marks do not finish an otherwise live value; clearing those marks cannot
+raise `remaining`.
+
+`countSemanticCatchUp` is the single count definition for entry, end
+rechecks and `ReadSemanticCatchUp`. The latter returns the record and both
+counts in one read-only snapshot and never ends an episode.
+
+Both IDs are never-reused `AUTOINCREMENT` values. Propagation jobs count at
+entry, but their later embed/chunk children above the caps drain as ordinary
+work and may outlast Catch-Up.
+
+### Off starts and entry
+
+After the unfinished-upgrade refusal check above passes, an off start sets
+only `last_start_off`, preserving any episode. Off admits neither entry nor
+end rechecks. The common on-start entry point follows
+[startup routing and Topic model settlement](model-upgrade.md#2-startup-routing),
+before the MCP host starts; an entry error prevents host startup.
+
+With `last_start_off` clear, entry leaves the record unchanged, so an
+interrupted episode continues under its caps. Otherwise, one read
+transaction reads the record, the two table `MAX` values (zero for an empty
+table), and outstanding counts under the old and new caps. From that
+snapshot:
+
+- Carried credit is `max(prior total - old remaining, 0)` for an active
+  episode, otherwise zero.
+- The new caps are the table maxima; `total` is carried credit plus new
+  remaining. `catch_up` is set only for positive new remaining, and
+  `last_start_off` is cleared.
+
+A separate short `IMMEDIATE` transaction compares the entire record and
+writes only if it still matches. A changed record restarts entry from a
+fresh snapshot. All counts and maxima stay outside the write lock, so work
+can complete concurrently without losing credit; later births stay outside
+the captured caps. Failure or a crash before commit leaves entry pending.
+This same rule extends an episode after another off/on cycle.
+
+### Ending and shutdown
+
+`Runtime.StartSemanticCatchUp` admits the recheck loop only after entry
+succeeds. While on and active, it counts in a read transaction. Positive
+remaining changes nothing; zero permits a short `IMMEDIATE` transaction to
+clear only `catch_up`, provided the record is still active and its caps and
+`total` match the snapshot. The current off flag is preserved. A changed
+episode waits for a fresh recheck; count/write errors retain the record and
+are retried, never treated as zero.
+
+**Cancelled-upgrade limit.** A cancelled model upgrade's vector-deletion pass
+can clear a live value's recorded vector. That value is outstanding again
+until ordinary embedding replaces it, so `remaining` can rise within fixed
+caps, even after a zero recheck. Clearing the vector does not reopen an
+ended episode.
+
+The loop stops when inactive, without further work-table reads. Its
+cancellable `worker.Clock` wait reuses
+`worker.DefaultTopicCleanupPollInterval` in `internal/serve/runtime.go`.
+`Runtime.Close` cancels and joins it before closing the store, including on
+startup failure. This loop accounts for work; it claims or processes none.
+
 ## Availability and status
 
 The off choice is explicit in `availability.Probes` and its query verdict;

@@ -24,8 +24,8 @@ the rows:
 
 - **A removed value** is marked removed, or has its rows deleted, by the commit.
   The mark is `removed = 1` with `removed_by` cleared (no removing stage), and a
-  mark of a visible commit is in force at once (§11), so every read, lookup,
-  count and check stops seeing the value in that commit.
+  mark of a visible commit is in force at once (§11), so ordinary Topic reads,
+  lookups, counts and checks stop seeing the value in that commit.
 - **A deleted Topic** is recorded in state `deleted` and its key rows and key
   document are deleted, so none of its keys addresses anything. Every value
   stored under it is not live (§11), whatever its own marks.
@@ -186,9 +186,9 @@ deleted.
 
 ## 20. Clean-up and the expired-lease sweep
 
-Clean-up is the physical work that never changes what a caller sees: it
-reclaims the rows and records the visible commits and the abandoned stages leave
-behind ([Inline or deferred](#inline-or-deferred); §9), and the space of replaced vectors. It
+Clean-up preserves visible Topic data while reclaiming the rows and records
+that visible commits and abandoned stages leave behind
+([Inline or deferred](#inline-or-deferred); §9), and the space of replaced vectors. It
 runs in `recall serve` only, in the one
 Topic worker (`internal/worker/topic_cleanup.go`) whose other job is the
 expired-lease sweep. Row batches are in `internal/store/topic_purge.go`,
@@ -291,14 +291,14 @@ qualified statement exception in [§19](#the-purge-primitive).
 - **Idempotent.** Run twice, or stopped by a crash at any point, a batch leaves
   the same state: a transaction that did not commit changed nothing, and the next
   discovery finds the rest. The worker keeps nothing between passes.
-- **Never changing a read.** A move writes the placement already exposed to
-  readers; other changes act only on rows that liveness already treats as not
-  there, or on marks and references that have no effect, so no
-  read, count, usage figure or check returns anything different before and
-  after, with the one exception in §11: the value-index statistics count rows
-  awaiting purge, so lexical search scores can shift as purge deletes them. Only
-  the cost of a read otherwise changes: the by-bytes read bound
-  ([When an add is staged](topics-staged-writes.md#when-an-add-is-staged)) and the status read (§18) get cheaper as rows go.
+- **Preserving visible Topic data.** A move writes the placement already
+  exposed to readers; other changes act only on rows that liveness treats as not
+  there, or on marks and references that have no effect. Ordinary Topic
+  reads, counts, usage figures and checks keep the same visible data.
+  Value-index statistics can change lexical scores (§11).
+  [Semantic Catch-Up](semantic-search.md#semantic-catch-up) already treats
+  purge-eligible values as finished. By-bytes lookups
+  ([When an add is staged](topics-staged-writes.md#when-an-add-is-staged)) and the Topic status read (§18) get cheaper as rows go.
 - **Stage and lease protection is rechecked.** All value-changing kinds apply
   the protection above inside the write transaction, including when the
   discovery handle is stale. Move batches never change a stage or lease.

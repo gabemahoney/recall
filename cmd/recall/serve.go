@@ -592,6 +592,12 @@ func newServeCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			if err := rt.StartTopicBackground(runCtx, decision, stderr); err != nil {
 				return err
 			}
+			// Every on route reaches entry after Topic settlement, including
+			// permitted starts without an embedder. Entry must commit before
+			// host admission; the runtime owns and joins the later rechecks.
+			if err := rt.StartSemanticCatchUp(runCtx, stderr); err != nil {
+				return err
+			}
 
 			host := serve.NewHost(
 				DefaultHostShutdownTimeout,

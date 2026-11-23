@@ -14,6 +14,8 @@ package main
 //   - An unresolved embedder preserves the original resolver refusal when
 //     model config is invalid, refuses upgrades/resumes, and permits
 //     cancelling a reverted upgrade with valid declared model config.
+//   - Semantic Catch-Up entry on each permitted route before host admission,
+//     entry-failure teardown, and the off flag/refusal-before-write contract.
 //
 // # Teardown after the runtime is up
 //
@@ -132,6 +134,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"net"
@@ -139,6 +142,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"strconv"
 	"strings"
@@ -149,6 +153,7 @@ import (
 	"github.com/gabemahoney/recall/internal/availability"
 	"github.com/gabemahoney/recall/internal/config"
 	"github.com/gabemahoney/recall/internal/core"
+	"github.com/gabemahoney/recall/internal/coretype"
 	"github.com/gabemahoney/recall/internal/embed/fake"
 	"github.com/gabemahoney/recall/internal/mcp"
 	"github.com/gabemahoney/recall/internal/serve"
@@ -203,6 +208,23 @@ func TestServeStartupFailureCancelsInFlightWorkerRequest(t *testing.T) {
 			llm := startHungLLM(t)
 			t.Setenv(config.LLMEndpointEnvVar, llm.srv.URL)
 			stateDir := prepareSummaryPendingState(t)
+			// Keep one semantic job outstanding while the existing summary
+			// request exercises cancellation. Valid model config permits this
+			// unresolved-embedder start; no embed consumer can finish the job.
+			t.Setenv(config.FakeConceptTablePathEnvVar, "")
+			s, err := store.Open(stateDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := s.EnqueuePending(t.Context(), store.PendingWork{Kind: coretype.PendingEmbed, PayloadJSON: "not a payload"}); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.RecordSemanticOffStart(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.Close(); err != nil {
+				t.Fatal(err)
+			}
 
 			blocker, err := net.Listen("tcp", net.JoinHostPort(mcp.LoopbackHost, "0"))
 			if err != nil {
@@ -306,6 +328,14 @@ func TestServeStartupFailureCancelsInFlightWorkerRequest(t *testing.T) {
 			if _, err := os.Lstat(walPath); !errors.Is(err, fs.ErrNotExist) {
 				t.Fatalf("%s is still beside the database after serve returned (stat error %v): serve returned without "+
 					"closing its runtime\nstderr:\n%s", filepath.Base(walPath), err, stderr)
+			}
+			catchUp := readServeSemanticCatchUp(t, stateDir)
+			if tc.panicWith == nil {
+				if catchUp.Record.LastStartOff || !catchUp.Record.CatchUp || catchUp.Remaining.MessageJobs != 1 {
+					t.Fatalf("bind failure lost interrupted Catch-Up: %+v", catchUp)
+				}
+			} else if !catchUp.Record.LastStartOff || catchUp.Record.CatchUp {
+				t.Fatalf("pre-entry panic admitted Catch-Up: %+v", catchUp)
 			}
 		})
 	}
@@ -485,7 +515,7 @@ type topicsGateRun struct {
 // on an MCP port the test holds, so serve can never serve, and waits for
 // it under startupFailureBackstop. The no-legacy-Slack test runs serve
 // the same way.
-func runServeTopicsGate(t *testing.T, stateDir string) topicsGateRun {
+func runServeTopicsGate(t *testing.T, stateDir string, atRouting ...func()) topicsGateRun {
 	t.Helper()
 	blocker, err := net.Listen("tcp", net.JoinHostPort(mcp.LoopbackHost, "0"))
 	if err != nil {
@@ -496,8 +526,14 @@ func runServeTopicsGate(t *testing.T, stateDir string) topicsGateRun {
 
 	done := make(chan topicsGateRun, 1)
 	go func() {
-		var stdout, stderr bytes.Buffer
-		code := Execute([]string{"--state-dir", stateDir, "serve", "--mcp-port", strconv.Itoa(port)}, &stdout, &stderr)
+		var stdout bytes.Buffer
+		release := make(chan struct{})
+		close(release)
+		stderr := &holdingStderr{release: release, giveUp: startupFailureBackstop}
+		if len(atRouting) != 0 {
+			stderr.atHold = atRouting[0]
+		}
+		code := Execute([]string{"--state-dir", stateDir, "serve", "--mcp-port", strconv.Itoa(port)}, &stdout, stderr)
 		done <- topicsGateRun{code: code, stdout: stdout.String(), stderr: stderr.String(), port: port}
 	}()
 	select {
@@ -506,6 +542,193 @@ func runServeTopicsGate(t *testing.T, stateDir string) topicsGateRun {
 	case <-time.After(startupFailureBackstop):
 		t.Fatalf("serve did not return within %s", startupFailureBackstop)
 		return topicsGateRun{}
+	}
+}
+
+func readServeSemanticCatchUp(t *testing.T, dir string) store.SemanticCatchUpSnapshot {
+	t.Helper()
+	s, err := store.OpenReadOnly(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	got, err := s.ReadSemanticCatchUp(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return got
+}
+
+func TestServeStartup_SemanticCatchUpEntryBeforeHost(t *testing.T) {
+	for _, tc := range []struct {
+		name, route                                      string
+		active, pending, incoming, unresolved, failEntry bool
+	}{
+		{name: "first run", route: "first-run initialization"},
+		{name: "normal", route: "normal", active: true},
+		{name: "cancel", route: "cancelled pending upgrade", active: true, pending: true},
+		{name: "upgrade", route: "upgrade required", active: true, incoming: true},
+		{name: "resume", route: "resume interrupted upgrade", active: true, pending: true, incoming: true},
+		{name: "unresolved first run", route: "first-run initialization", unresolved: true},
+		{name: "unresolved normal", route: "normal", active: true, unresolved: true},
+		{name: "entry failure", route: "normal", active: true, failEntry: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			isolate(t)
+			dir := t.TempDir()
+			model := testkit.UpgradeFakeModelIDAlpha
+			if tc.incoming {
+				model = testkit.UpgradeFakeModelIDBeta
+			}
+			t.Setenv(fake.EnvFakeModelID, model)
+			if tc.unresolved {
+				t.Setenv(config.FakeConceptTablePathEnvVar, "")
+			}
+			testkit.WithConfigModel(t, dir, model)
+			s, err := store.Open(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx := context.Background()
+			if tc.active {
+				if err := s.SetActiveModelID(ctx, testkit.UpgradeFakeModelIDAlpha); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.pending {
+				testkit.SeedUpgradeStateFor(t, s.DB(), testkit.UpgradeFakeModelIDBeta, 0, 0)
+				if err := s.RecordTopicModelAtUpgradeStart(ctx, testkit.UpgradeFakeModelIDBeta); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := s.RecordSemanticOffStart(ctx); err != nil {
+				t.Fatal(err)
+			}
+			wantModel, wantPhase := model, store.TopicPhaseSteady
+			if tc.unresolved {
+				wantModel = ""
+			}
+			if tc.incoming {
+				wantPhase = store.TopicPhaseMessageUpgrade
+			}
+			testkit.InstallSemanticCatchUpEntryFault(t, s.DB(), wantModel, wantPhase, tc.failEntry)
+			if err := s.Close(); err != nil {
+				t.Fatal(err)
+			}
+			var atRouting store.SemanticCatchUpSnapshot
+			var routedModel string
+			var routedUpgrade availability.UpgradeStateRow
+			got := runServeTopicsGate(t, dir, func() {
+				atRouting = readServeSemanticCatchUp(t, dir)
+				s, err := store.OpenReadOnly(dir)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				defer s.Close()
+				routedModel, _ = testkit.ReadActiveModelIDFromDB(t, s)
+				routedUpgrade = testkit.ReadUpgradeStateRow(t, s.DB())
+			})
+			if !strings.Contains(got.stderr, startupHoldLine+tc.route) {
+				t.Fatalf("wrong route: %s", got.stderr)
+			}
+			if !atRouting.Record.LastStartOff {
+				t.Fatal("entry ran before routing's startup observation")
+			}
+			wantUpgrade := availability.UpgradeStateRow{}
+			if tc.pending && tc.incoming {
+				wantUpgrade = availability.UpgradeStateRow{InProgress: true, TargetModelID: testkit.UpgradeFakeModelIDBeta}
+			}
+			if routedModel != testkit.UpgradeFakeModelIDAlpha || routedUpgrade != wantUpgrade {
+				t.Fatalf("routing effects before entry: active=%q upgrade=%+v; want active=%q upgrade=%+v",
+					routedModel, routedUpgrade, testkit.UpgradeFakeModelIDAlpha, wantUpgrade)
+			}
+			// Inspect before reopening read-only: a read-only SQLite open may
+			// itself recreate WAL companions after the last writer has closed.
+			if _, err := os.Stat(config.DBPath(dir) + "-wal"); !errors.Is(err, fs.ErrNotExist) {
+				t.Fatalf("startup failure left runtime store open: %v", err)
+			}
+			after := readServeSemanticCatchUp(t, dir)
+			if tc.failEntry {
+				if got.code != 1 || !strings.Contains(got.stderr, "StartSemanticCatchUp: entry:") ||
+					!strings.Contains(got.stderr, testkit.SemanticCatchUpEntryFaultMessage) ||
+					testkit.ServePortLost(testkit.ErrProcessExited, got.stderr, got.port) {
+					t.Fatalf("entry failure admitted host or lost causal error: %+v", got)
+				}
+				if after != atRouting {
+					t.Fatalf("failed entry changed durable record: %+v; want %+v", after, atRouting)
+				}
+			} else {
+				if got.code != 1 || !testkit.ServePortLost(testkit.ErrProcessExited, got.stderr, got.port) {
+					t.Fatalf("successful entry did not reach occupied host bind: %+v", got)
+				}
+				if after.Record != (store.SemanticCatchUpRecord{}) {
+					t.Fatalf("empty entry was not committed before bind failure: %+v", after)
+				}
+			}
+			if got.stdout != "" {
+				t.Fatalf("unexpected stdout: %q", got.stdout)
+			}
+		})
+	}
+}
+
+func TestServeStartup_SemanticCatchUpOffAndUpgradeRefusal(t *testing.T) {
+	for _, unfinished := range []bool{false, true} {
+		t.Run(fmt.Sprint("unfinished upgrade ", unfinished), func(t *testing.T) {
+			isolate(t)
+			dir := t.TempDir()
+			testkit.SeedSemanticOffState(t, dir)
+			testkit.WithSemanticSearchConfig(t, dir, "off", "")
+			s, err := store.Open(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := s.RecordSemanticOffStart(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.EnterSemanticCatchUp(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if unfinished {
+				testkit.SeedUpgradeStateFor(t, s.DB(), testkit.UpgradeFakeModelIDBeta, 0, 1)
+				testkit.LeavePendingKindMigration(t, s.DB())
+			}
+			if err := s.Close(); err != nil {
+				t.Fatal(err)
+			}
+			before := testkit.ReadStartupSnapshot(t, dir)
+			record := readServeSemanticCatchUp(t, dir)
+			got := runServeTopicsGate(t, dir)
+			if got.code != 1 || got.stdout != "" {
+				t.Fatalf("startup result=%+v", got)
+			}
+			after := testkit.ReadStartupSnapshot(t, dir)
+			if unfinished {
+				if got.stderr != serve.ErrSemanticOffUpgrade.Error()+"\n" {
+					t.Fatalf("off refusal=%q; want the existing sentinel", got.stderr)
+				}
+				if !reflect.DeepEqual(after, before) {
+					t.Fatal("refused off start wrote schema/data before returning")
+				}
+			} else {
+				if !testkit.ServePortLost(testkit.ErrProcessExited, got.stderr, got.port) {
+					t.Fatalf("accepted off start did not reach occupied bind: %s", got.stderr)
+				}
+				record.Record.LastStartOff = true
+				if saved := readServeSemanticCatchUp(t, dir); saved != record {
+					t.Fatalf("off start changed episode: %+v; want %+v", saved, record)
+				}
+				delete(before.Rows, "semantic_catch_up")
+				delete(after.Rows, "semantic_catch_up")
+				// Existing Topic maintenance owns its bookkeeping timestamps.
+				delete(before.Rows, "topic_batch_spacing")
+				delete(after.Rows, "topic_batch_spacing")
+				if !reflect.DeepEqual(after, before) {
+					t.Fatal("off start changed data outside Catch-Up/maintenance bookkeeping")
+				}
+			}
+		})
 	}
 }
 

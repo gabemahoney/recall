@@ -64,6 +64,9 @@ const (
 
 // topicPlanWant is what a Topic access path's plan must show.
 type topicPlanWant struct {
+	// endpoint names a table whose MIN/MAX uses its rowid endpoint. SQLite
+	// reports SEARCH <table> without a USING clause; require that exact plan.
+	endpoint string
 	// uses lists every index the plan must use: an index name, or an
 	// index name followed by the constraint SQLite prints for it, such as
 	// "topic_values_by_hash (topic_id=? AND hash=?)". A rowid lookup is
@@ -130,6 +133,8 @@ func TestPendingPlan_KindAccessPaths(t *testing.T) {
 		{"claim", claim, "SEARCH pending_work USING INDEX pending_work_kind_ready (kind=? AND status=?)"},
 		{"claim_with_exclusions", excluded, "SEARCH pending_work USING INDEX pending_work_kind_ready (kind=? AND status=?)"},
 		{"count_by_status", countPendingSQL, "SEARCH pending_work USING COVERING INDEX pending_work_kind_ready (kind=?)"},
+		{"semantic_catch_up_count", semanticCatchUpWorkCountSQL, "SEARCH pending_work USING COVERING INDEX pending_work_kind_ready (kind=? AND status=?)"},
+		{"semantic_catch_up_max", semanticCatchUpWorkMaxSQL, "SEARCH pending_work"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := topicPlan(t, db, tc.stmt); !slices.Equal(got, []string{tc.want}) {
@@ -219,6 +224,13 @@ func topicPlanPartial(t *testing.T, db *sql.DB, index string) bool {
 // ordered path; and an index of want.uses the plan does not use.
 func topicPlanProblems(t *testing.T, db *sql.DB, stmt string, want topicPlanWant) (plan, problems []string) {
 	t.Helper()
+	if want.endpoint != "" {
+		plan = topicPlan(t, db, stmt)
+		if !slices.Equal(plan, []string{"SEARCH " + want.endpoint}) {
+			problems = append(problems, "expected only a primary-key endpoint SEARCH")
+		}
+		return plan, problems
+	}
 	nodes := topicPlanNodes(t, db, stmt)
 	coroutineConsumers := make(map[topicPlanNode]int)
 	for _, node := range nodes {
@@ -327,6 +339,10 @@ type topicPlanCase struct {
 // topicPlanCases is the access-path table of record: every path the
 // Topic operations query, sub-paths counted separately.
 var topicPlanCases = []topicPlanCase{
+	{"semantic Catch-Up: capped stored outstanding values", "semantic Catch-Up", semanticCatchUpValueCountSQL,
+		topicPlanWant{uses: []string{"INTEGER PRIMARY KEY (rowid<?)", "INTEGER PRIMARY KEY (rowid=?)"}, ordered: true}},
+	{"semantic Catch-Up: stored value endpoint", "semantic Catch-Up", semanticCatchUpValueMaxSQL,
+		topicPlanWant{endpoint: cs015Values}},
 	{"staged merge: source position continuation", "Topic merge", readTopicMergeSourceAfterSQL,
 		topicPlanWant{uses: []string{"sqlite_autoindex_topic_values_1 (topic_id=? AND position>?)"}, ordered: true}},
 	{"staged merge: collision bucket continuation", "Topic merge", readTopicMergeHashAfterSQL,
@@ -589,7 +605,7 @@ func TestTopicPlan_AccessPaths(t *testing.T) {
 	db := cs015SeededStore(t)
 	seen := map[string]bool{}
 	for _, tc := range topicPlanCases {
-		if seen[tc.path] || tc.role == "" || len(tc.want.uses) == 0 {
+		if seen[tc.path] || tc.role == "" || (len(tc.want.uses) == 0 && tc.want.endpoint == "") {
 			t.Fatalf("access path %q: duplicate, or no feature role or index", tc.path)
 		}
 		seen[tc.path] = true

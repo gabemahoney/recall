@@ -117,6 +117,11 @@ background work starts after routing; on upgrade and resume it records the
 incoming model before `upgrade.Run` launches, and the engine never waits for
 it ([topics-storage.md, The current Topic model](topics-storage.md#the-current-topic-model)).
 
+[Semantic Catch-Up entry](semantic-search.md#semantic-catch-up) follows
+successful routing and current Topic model settlement, before the MCP host
+starts, on first-run, normal, cancel, upgrade and resume routes. This also
+applies to permitted starts without a resolved embedder.
+
 | `upgrade_state` row | Recorded active model | Route (`startup.Kind…`) | Reason |
 |---------------------|-----------------------|-------------------------|--------|
 | In progress | Set and equal to the configured model | `KindCancelUpgrade` | The operator reverted the config mid-upgrade. Cancel abandons the recorded target and keeps serving on the active model |

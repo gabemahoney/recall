@@ -105,9 +105,9 @@ route ran. A lease lasts 30 seconds after its last renewal. Detail:
 
 ## 10. Storage and isolation
 
-Topic data lives in its own tables, scoped structurally by the owner's internal
-number in every statement, with two lexical indexes per owner. Foreground reads
-and writes never span owners except admin's two cross-owner reads. Detail:
+Topic data lives in its own tables, with two lexical indexes per owner.
+Caller-facing Topic operations scope each statement by the owner's internal
+number, except admin's two cross-owner reads. Detail:
 [Storage and isolation](topics-storage.md#10-storage-and-isolation) and
 [background embedding](topics-embedding.md).
 
@@ -128,9 +128,10 @@ spaced batches, advancing durable progress in the singleton. Detail:
 
 ## 11. Liveness
 
-Every read, count, check and result covers live Topics and values only, decided
-in one place, `internal/store/topic_live.go`. A stage's rows and marks take
-effect only when it is published. Detail: [Liveness](topics-storage.md#11-liveness).
+Ordinary Topic reads, counts and checks use the liveness rule in
+`internal/store/topic_live.go`. A stage changes their visible data only at
+publication. [Semantic Catch-Up](semantic-search.md#semantic-catch-up) uses
+the shared purge rule for completion. Detail: [Liveness](topics-storage.md#11-liveness).
 
 ## 12. The key pipeline and the Unicode freeze
 
@@ -192,9 +193,9 @@ them for clean-up. Results never depend on which happened. Detail:
 ## 20. Clean-up and the expired-lease sweep
 
 Serve's one Topic worker reclaims rows and vector space in spaced, idempotent
-batches that never change a read, and sweeps expired leases. Its batches are
-held during a message upgrade, while the sweep keeps running; the one-shot CLI
-runs neither. Detail:
+batches that preserve visible Topic data, and sweeps expired leases. Its
+batches are held during a message upgrade, while the sweep keeps running;
+the one-shot CLI runs neither. Detail:
 [Clean-up and the expired-lease sweep](topics-remove-cleanup.md#20-clean-up-and-the-expired-lease-sweep).
 
 ### Vector space

@@ -44,6 +44,8 @@ package serve
 // WithSemanticSearch(false) bypasses all backend resolution and starts
 // only propagation in phase one. Before opening for writes it refuses an
 // unfinished model upgrade through the canonical read-only state reader.
+// After that check and the writable open, it records the off start while
+// preserving any semantic Catch-Up episode.
 // The held switch also skips Topic reconciliation and embedding in phase
 // two, while clean-up, its expired-lease sweep and vector passes still run.
 //
@@ -76,7 +78,10 @@ package serve
 // only with an embedder. See docs/architecture/topics.md, "The current Topic
 // model" and "Vector-pass store APIs". Close stops Topic embedding, vector
 // passes and clean-up in that order, then earlier runtime workers, before the
-// store closes. The one-shot CLI starts no Topic background work.
+// store closes. After phase two, StartSemanticCatchUp commits entry on every
+// on route before host admission and starts the record recheck loop. Close
+// cancels and joins that loop before closing the store. The one-shot CLI
+// starts neither Topic background work nor semantic Catch-Up.
 
 import (
 	"context"
@@ -232,6 +237,13 @@ type Runtime struct {
 	// disabled bit makes existing callers and literal runtimes default on.
 	semanticSearchOff bool
 
+	// Semantic Catch-Up only rechecks its progress record; it claims no work
+	// and is separate from workers. The clock is fixed at construction.
+	// Close cancels and joins the loop before any store handle is closed.
+	semanticCatchUpClock  worker.Clock
+	semanticCatchUpCancel context.CancelFunc
+	semanticCatchUpDone   chan struct{}
+
 	// topicUpgradeHold is the message-upgrade signal the Topic clean-up
 	// and vector-pass workers read: true while a message upgrade
 	// runs. StartTopicBackground sets it from the routing decision (an
@@ -282,6 +294,11 @@ func OpenRuntime(ctx context.Context, stateDir string, logSink io.Writer, opts .
 		return nil, fmt.Errorf("serve.OpenRuntime: %w", err)
 	}
 	rt.Store = s
+	if !rt.SemanticSearchEnabled() {
+		if err := s.RecordSemanticOffStart(ctx); err != nil {
+			return nil, errors.Join(fmt.Errorf("serve.OpenRuntime: record semantic off start: %w", err), rt.Close())
+		}
+	}
 
 	// The embedder gate exists before any worker starts and
 	// whether or not an embedder resolves: phase-two producers take it from
@@ -344,6 +361,12 @@ type RuntimeOption func(*Runtime)
 // option keeps semantic search on; the runtime never re-reads the config.
 func WithSemanticSearch(enabled bool) RuntimeOption {
 	return func(rt *Runtime) { rt.semanticSearchOff = !enabled }
+}
+
+// WithSemanticCatchUpClock sets the record recheck's cancellable wait clock
+// before startup. Nil selects worker.RealClock; it never changes worker timing.
+func WithSemanticCatchUpClock(clock worker.Clock) RuntimeOption {
+	return func(rt *Runtime) { rt.semanticCatchUpClock = clock }
 }
 
 // SemanticSearchEnabled reports the switch held for this runtime's lifetime.
@@ -511,6 +534,61 @@ func (rt *Runtime) StartTopicBackground(ctx context.Context, decision startup.De
 	return nil
 }
 
+// StartSemanticCatchUp runs entry after routing and Topic model settlement,
+// before the host starts, even when no embedder resolved. Only a successful
+// entry admits the recheck loop. Off starts do neither. Serve calls this once;
+// Close owns cancellation and joins the loop on every shutdown path.
+func (rt *Runtime) StartSemanticCatchUp(ctx context.Context, logSink io.Writer) error {
+	if rt == nil || rt.Store == nil || rt.closed {
+		return errors.New("serve.Runtime.StartSemanticCatchUp: runtime has no open store")
+	}
+	if !rt.SemanticSearchEnabled() {
+		return nil
+	}
+	if rt.semanticCatchUpDone != nil {
+		return errors.New("serve.Runtime.StartSemanticCatchUp: already started")
+	}
+	if err := rt.Store.EnterSemanticCatchUp(ctx); err != nil {
+		return fmt.Errorf("serve.Runtime.StartSemanticCatchUp: entry: %w", err)
+	}
+	if logSink == nil {
+		logSink = io.Discard
+	}
+	clock := rt.semanticCatchUpClock
+	if clock == nil {
+		clock = worker.RealClock{}
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	rt.semanticCatchUpCancel = cancel
+	rt.semanticCatchUpDone = done
+	s := rt.Store
+	go func() {
+		defer close(done)
+		defer cancel()
+		failed := false
+		for ctx.Err() == nil {
+			active, err := s.RecheckSemanticCatchUp(ctx)
+			if ctx.Err() != nil {
+				return
+			}
+			if err != nil {
+				if !failed {
+					warn(logSink, "semantic Catch-Up: recheck failed, retrying")
+				}
+				failed = true
+			} else {
+				failed = false
+				if !active {
+					return
+				}
+			}
+			clock.Sleep(ctx, worker.DefaultTopicCleanupPollInterval)
+		}
+	}()
+	return nil
+}
+
 // ReleaseTopicUpgradeHold clears the message-upgrade hold
 // StartTopicBackground set, so clean-up and vector-pass batches may run.
 // Serve calls it where the upgrade engine's successful return is handled,
@@ -555,7 +633,8 @@ func (rt *Runtime) EmbedGate() *embedgate.Gate {
 	return rt.embedGate
 }
 
-// Close stops the background workers (Topic embedding, vector passes and
+// Close cancels and joins the semantic Catch-Up recheck, then stops the
+// background workers (Topic embedding, vector passes and
 // clean-up first, then earlier runtime workers in reverse start order), then
 // closes the embedder gate's log sink and the store. Errors from any
 // stop or the close are folded into a single returned error (first
@@ -573,6 +652,13 @@ func (rt *Runtime) Close() error {
 		return nil
 	}
 	rt.closed = true
+	if rt.semanticCatchUpCancel != nil {
+		rt.semanticCatchUpCancel()
+		// The loop only does context-bound database calls and cancellable
+		// waits. Join it fully: no recheck may outlive the database handle.
+		<-rt.semanticCatchUpDone
+		rt.semanticCatchUpCancel = nil
+	}
 
 	var firstErr error
 	// Stop Topic embedding, vector passes and clean-up first, then earlier

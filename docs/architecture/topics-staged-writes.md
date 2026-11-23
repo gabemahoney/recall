@@ -261,9 +261,11 @@ mixed embedding-outcome batch can affect several owners (§10).
   ([Conditional outcomes and replacement](topics-embedding.md#background-embedding-store-apis)).
   Abandonment records the stage abandoned, deletes a created
   staged Topic's key rows (so its key is free) and records that Topic deleted,
-  and clears the lease. An add stage's value rows stay, without effect: they are
-  never live and never counted. A remove or merge stage's marks stay too, and
-  are not in force (§11): its values remain live. An alias add stage left
+  and clears the lease. An add stage's value rows stay but never become live
+  or enter ordinary Topic counts; they are also finished for
+  [semantic Catch-Up](semantic-search.md#semantic-catch-up). A remove or merge
+  stage's marks stay too, and are not in force (§11): its values remain live.
+  An alias add stage left
   nothing behind. No write depends on a sweep to find an
   expired lease; serve's [expired-lease sweep](topics-remove-cleanup.md#the-expired-lease-sweep)
   abandons the ones no write meets.
