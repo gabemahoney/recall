@@ -11,12 +11,18 @@ The serve behavior below assumes
 worker selection are in
 [Semantic search switch](../architecture/semantic-search.md#semantic-search-switch).
 
+With the supervisor's startup switch off, it runs serve only. Sidecar
+sections may be omitted under the [config rules](supervisor-config.md#keys),
+and [status records both sidecars off](../reference/surfaces.md#supervisor-block).
+To enable them, change the switch and stop and start the supervisor;
+[restarting an off sidecar is refused](supervisor-operations.md#start-stop-and-restart).
+
 ## The embedder
 
 The embedder's health endpoint is `GET /info`. The supervisor uses it for
 readiness, and serve's availability probe uses it to report the embedder up
 or down. The embedder is stateless with respect to the recall corpus.
-Restarting it (`recall supervise restart embedder`) loses no data.
+Restarting it while enabled (`recall supervise restart embedder`) loses no data.
 
 The supervisor points supervised serve at the embedder on `embedder.port`
 (see [Child environments](supervisor-config.md#child-environments)); to move
@@ -106,7 +112,7 @@ chunk text the embedder refuses even on its own: it is left without a chunk,
 and its messages stay searchable on their own (see
 [Chunk and summary worker log lines](#chunk-and-summary-worker-log-lines)).
 
-Like the embedder, the chunker is stateless. Restarting it
+Like the embedder, the chunker is stateless. Restarting it while enabled
 (`recall supervise restart chunker`) loses no data.
 
 The supervisor points supervised serve at the chunker on `chunker.port`; to

@@ -79,7 +79,7 @@ func stateFile(dir string) string {
 }
 
 func TestChildStatusesAreTheDefinedSet(t *testing.T) {
-	want := []supervise.ChildStatus{"running", "waiting", "backoff", "port_conflict", "not_started", "stopped"}
+	want := []supervise.ChildStatus{"running", "waiting", "backoff", "port_conflict", "not_started", "stopped", "off"}
 	if got := supervise.ChildStatuses(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("ChildStatuses() = %v, want %v", got, want)
 	}

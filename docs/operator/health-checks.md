@@ -12,10 +12,10 @@ health and refusal precedence.
 
 ## Reading the supervisor block
 
-Run `recall status --state-dir <serve.state_dir>`. A child shows `waiting`
-until it answers its health check
+Run `recall status --state-dir <serve.state_dir>`. A launched or adopted
+child shows `waiting` until it answers its health check
 ([Children and start order](supervisor-operations.md#children-and-start-order)).
-The `--json` fields are in the
+The fields shared by CLI JSON and MCP are in the
 [supervisor block reference](../reference/surfaces.md#supervisor-block).
 
 | Status shows | Meaning |
@@ -23,6 +23,7 @@ The `--json` fields are in the
 | `supervisor: running` | The supervisor is alive and beating |
 | `supervisor: not_running, ... stopped at <time>` | Stopped on purpose (`recall supervise stop`, or a signal to the supervisor) |
 | `supervisor: not_running, last heartbeat <time>` with no stop time | The heartbeat is stale: the supervisor died. The child rows show the last state it recorded, which nothing has checked since. The respawn loop relaunches it within 2 minutes. If it stays stale longer, read `loop.log` (see [Logs](supervisor-operations.md#logs)) for why, and run the start command in case no loop is running |
+| embedder and chunker `STATE` `off`, `RESTARTS_LAST_HOUR` `0`, `LAST_EXIT` `-`, `DETAIL` `semantic search is off` | Semantic search was off at supervisor startup. Both rows stay off across stop. GPU loss while on instead retains the `not_started` device reasons below |
 | A child's `LAST_EXIT` `exited while the supervisor was down (status unknown) at <time>` | At its start the supervisor found the child's recorded process gone, as after a pod resume. It relaunched the child under the restart backoff; nothing else is needed once the row reads `running` |
 | A child's `LAST_EXIT` `status unknown: adopted at <time>` | The child was [adopted](supervisor-operations.md#relaunch-and-adoption) by a relaunched supervisor and later stopped; a supervisor that did not start a process cannot read its exit status |
 | serve `not_started`, `DETAIL` `waiting for the sidecars to become ready` | serve is held until both sidecars are ready or `readiness_bound` expires |
@@ -46,9 +47,9 @@ The `--json` fields are in the
 
 ## Post-provisioning check
 
-After [provisioning](provisioning.md), after a model upgrade and after a pod
-resume, check three things. Replace `<embedder.port>` with the configured
-port (default `8080`).
+With semantic search on, after [provisioning](provisioning.md), a model
+upgrade or a pod resume, check three things. Replace `<embedder.port>` with
+the configured port (default `8080`).
 
 1. **Every child is running**, as in [Health check](setup.md#health-check),
    with the chunker's `DETAIL` matching `chunker.device_mode`.
@@ -105,9 +106,11 @@ rmdir "$D"
 ```
 
 Replace `7318` with `serve.mcp_port` if you changed it. In open mode the
-answer reports the query path `operational` and every child `running`, with
-ingest `not_operational` (`no ingest source configured`) until an instance
-is configured; then verify each bot as in
+answer reports the query path `operational` and serve `running`. With
+semantic search on, both sidecars are `running`; with it off at supervisor
+startup, both are `off`, as [above](#reading-the-supervisor-block). Ingest is
+`not_operational` (`no ingest source configured`) until an instance is
+configured; then verify each bot as in
 [Bot onboarding step 5](visibility.md#step-5-verify-from-a-neutral-directory).
 `recall serve unavailable, retrying` means nothing answered on that port.
 

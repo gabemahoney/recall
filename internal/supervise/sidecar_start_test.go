@@ -32,12 +32,15 @@ package supervise_test
 
 import (
 	"fmt"
+	"os"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/gabemahoney/recall/internal/config"
 	"github.com/gabemahoney/recall/internal/supervise"
 	"github.com/gabemahoney/recall/testkit"
 )
@@ -357,3 +360,83 @@ func TestSupervisorStartsServeWhenSidecarBecomesReadyDuringWait(t *testing.T) {
 // supervisorPoll is how often the tests in this package re-read the
 // state while watching for something that must not happen.
 const supervisorPoll = 50 * time.Millisecond
+
+// requireSemanticOffChildren checks the entire durable record, including
+// internal restart bookkeeping that public status deliberately omits.
+func requireSemanticOffChildren(t *testing.T, st supervise.State) {
+	t.Helper()
+	for _, child := range restartSidecars {
+		got := st.Children[child]
+		want := supervise.ChildState{State: supervise.ChildOff, Reason: "semantic search is off", UpdatedAt: got.UpdatedAt}
+		if got.UpdatedAt.IsZero() || !reflect.DeepEqual(got, want) {
+			t.Fatalf("%s off record = %+v; want only state, fixed reason and updated_at", child, got)
+		}
+	}
+}
+
+func TestSupervisorSemanticOffStartup(t *testing.T) {
+	t.Parallel()
+	for _, variant := range []testkit.SupervisorConfigVariant{testkit.SupervisorVariantServeOnly, testkit.SupervisorVariantFull} {
+		t.Run(variant.String(), func(t *testing.T) {
+			t.Parallel()
+			h := testkit.NewSupervisorHarness(t,
+				testkit.WithSupervisorHarnessVariant(variant),
+				testkit.WithSupervisorHarnessReadinessBound(startLongBound),
+				testkit.WithSupervisorHarnessConfig(testkit.WithSupervisorChunkerDeviceMode(config.ChunkerDeviceModeDedicated)))
+			if err := os.MkdirAll(h.StateDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			testkit.WithSemanticSearchConfig(t, h.StateDir, "off", "")
+			model, err := os.ReadFile(config.ModelConfigPath(h.StateDir))
+			if err != nil {
+				t.Fatal(err)
+			}
+			sup, serve := supStartRunning(t, h)
+			startRequireNotDegraded(t, serve)
+			st, err := h.ReadState()
+			if err != nil {
+				t.Fatal(err)
+			}
+			requireSemanticOffChildren(t, st)
+			// Observe later heartbeat writes rather than sleeping to infer
+			// that no readiness/restart work was scheduled.
+			later := h.WaitState("two further off heartbeats", supStartupBound, func(next supervise.State) bool {
+				requireSemanticOffChildren(t, next)
+				return next.Heartbeat.BeatAt.Sub(st.Heartbeat.BeatAt) >= 2*time.Duration(st.Heartbeat.Interval)
+			})
+			if later.Heartbeat.SupervisorPID != sup.PID || sup.Exited() {
+				t.Fatal("off supervisor did not stay running")
+			}
+			for _, child := range restartSidecars {
+				if variant != testkit.SupervisorVariantServeOnly && len(h.FakeRecordsOf(child)) != 0 {
+					t.Errorf("off %s was launched", child)
+				}
+				want := child + ": off (semantic search is off)"
+				count := 0
+				for _, msg := range startLogMessages(h) {
+					if strings.HasPrefix(msg, child+":") {
+						count++
+						if msg != want {
+							t.Errorf("off %s did lifecycle work: %s", child, msg)
+						}
+					}
+				}
+				if count != 1 {
+					t.Errorf("%s off messages = %d, want 1", child, count)
+				}
+			}
+			for _, msg := range startLogMessages(h) {
+				if strings.Contains(msg, "held until") || strings.HasPrefix(msg, startGatePrefix) {
+					t.Errorf("off startup used the sidecar readiness gate: %s", msg)
+				}
+			}
+			if calls := h.NvidiaSMICalls(); len(calls) != 0 {
+				t.Errorf("off startup performed device work: %+v", calls)
+			}
+			after, err := os.ReadFile(config.ModelConfigPath(h.StateDir))
+			if err != nil || string(after) != string(model) {
+				t.Fatalf("supervisor changed model config: %v", err)
+			}
+		})
+	}
+}

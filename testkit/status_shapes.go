@@ -696,7 +696,11 @@ const (
 	SupervisorChildPortConflict = "port_conflict"
 	SupervisorChildNotStarted   = "not_started"
 	SupervisorChildStopped      = "stopped"
+	SupervisorChildOff          = "off"
 )
+
+// SupervisorReasonSemanticSearchOff is the fixed reason for an off sidecar.
+const SupervisorReasonSemanticSearchOff = "semantic search is off"
 
 // StatusTopLevelKeysWithSupervisor is the expected top-level Status key
 // set when supervisor state exists and no upgrade is running.

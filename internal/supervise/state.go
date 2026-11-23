@@ -26,7 +26,7 @@ package supervise
 //	  "children": {
 //	    "serve": {
 //	      "state":                one ChildStatus value,
-//	      "reason":               why, for not_started (fixed text),
+//	      "reason":               why, for not_started or off (fixed text),
 //	      "pid":                  the child's PID while it is recorded live,
 //	      "start_identity":       the PID-reuse guard (see procident.go),
 //	      "adopted":              true when supervised without being its parent,
@@ -119,11 +119,14 @@ const (
 	ChildChunker = "chunker"
 )
 
-// Fixed not_started reasons the supervisor records (ChildState.Reason).
+// Fixed reasons the supervisor records (ChildState.Reason).
 // A device-selection failure records the device resolver's own fixed text
 // (the ReasonDevice* constants in device.go); a port conflict records
 // PortConflictReason.
 const (
+	// ReasonSemanticSearchOff: the startup switch disables the sidecar.
+	ReasonSemanticSearchOff = "semantic search is off"
+
 	// ReasonSupervisorStarting: the supervisor is bringing the child under
 	// supervision.
 	ReasonSupervisorStarting = "supervisor starting"
@@ -171,11 +174,15 @@ const (
 	// ChildStopped: the child was stopped on purpose and is not
 	// relaunched until the next start or restart.
 	ChildStopped ChildStatus = "stopped"
+
+	// ChildOff: semantic search was off when the supervisor started, so
+	// the sidecar has no process, restart bookkeeping or pending work.
+	ChildOff ChildStatus = "off"
 )
 
 // ChildStatuses returns every child state value.
 func ChildStatuses() []ChildStatus {
-	return []ChildStatus{ChildRunning, ChildWaiting, ChildBackoff, ChildPortConflict, ChildNotStarted, ChildStopped}
+	return []ChildStatus{ChildRunning, ChildWaiting, ChildBackoff, ChildPortConflict, ChildNotStarted, ChildStopped, ChildOff}
 }
 
 // Valid reports whether s is a defined child state.

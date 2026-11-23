@@ -115,6 +115,11 @@ and its table line still follows the path table, before any later block.
 With the switch on or absent, the off block and line are omitted; existing
 output, field order and outage reasons are unchanged.
 
+The [supervisor block](surfaces.md#supervisor-block) shows both sidecars
+`off` when the supervisor started with the switch off. It reflects that
+supervisor's recorded choice, independently of the top-level
+`semantic_search` element.
+
 ### Connector deployment status
 
 In a connector deployment, or under a config problem (an invalid

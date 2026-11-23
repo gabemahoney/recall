@@ -43,10 +43,11 @@ names a TEI endpoint.
 recall resolves the embedder's URL from `RECALL_TEI_ENDPOINT` and the
 chunker's from `RECALL_LLM_ENDPOINT`, falling back to `127.0.0.1:8080` and
 `127.0.0.1:8081`, where a host running a recall stack serves its live
-sidecars. Serve's workers and the availability probe every status and query
-runs call the chunker whatever the embedder tier. So every test environment
-pins both variables to `testkit.ClosedSidecarEndpoint`, a loopback port that
-refuses connections at once:
+sidecars. With semantic search on, serve's workers and the availability
+probe every status and query runs call the chunker whatever the embedder
+tier. Every test environment pins both variables to
+`testkit.ClosedSidecarEndpoint`, a loopback port that refuses connections at
+once:
 
 - `testkit.HermeticRecallEnv(base)` is the one builder of a test-launched
   recall child's environment. It strips the recall tier, sidecar and config
@@ -84,8 +85,18 @@ its serve endpoints built from the supervisor config's ports. So the
 supervisor harness also refuses a supervisor config (under
 `XDG_CONFIG_HOME`, else `$HOME/.config`) that leaves a sidecar port to its
 default or puts it on 8080 or 8081, and takes free ports
-(`testkit.WithSupervisorFreePorts`). The respawn-loop kit runs only that
-config check, because what it starts passes no sidecar variable on.
+(`testkit.WithSupervisorFreePorts`). The sole off exemption for these
+config-derived endpoints requires **both an explicit `serve.state_dir` and
+the production parser's held off snapshot** (`SemanticSearchOff`). The
+guard inspects the same validated supervisor-config bytes for the explicit
+key; the parser alone interprets `model_config.yaml`. Such a config may
+retain default sidecar ports because off serve ignores its sidecar
+endpoints. A default-resolved state directory never qualifies: the parent
+and child environments may resolve different directories. On, absent-switch,
+missing, unreadable or invalid model configs retain the port protection.
+This exemption does not bypass the launcher's final-environment
+`CheckSidecarEnv`/`RequireSidecarEnv` checks. The respawn-loop kit runs only
+the config check, because what it starts passes no sidecar variable on.
 
 A `-tags release` or `-tags integration` build is exempt from the port rule
 only (`testkit/sidecar_tier_release.go`,

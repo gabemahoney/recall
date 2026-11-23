@@ -15,6 +15,9 @@ package supervise
 //     (or adopted, or restarted on request) it is never held again: a
 //     later relaunch happens at once, recording the sidecars not ready at
 //     that moment;
+//   - with semantic search off at startup, verified leftover sidecars
+//     are stopped and recorded off; serve has no sidecar readiness gate
+//     or degraded-start markers, and no sidecar is launched or adopted;
 //   - each child has its own restart policy: a sidecar's exit relaunches
 //     only that sidecar, and serve is never stopped, signalled or
 //     relaunched because of a sidecar;
@@ -42,7 +45,7 @@ package supervise
 //     ends;
 //   - SIGUSR1 makes it act on restart requests in the control directory;
 //   - SIGTERM, SIGINT or the context ending stops every child, serve
-//     first (SIGTERM, bounded grace, SIGKILL), records them stopped and
+//     first (SIGTERM, bounded grace, SIGKILL), records enabled children stopped and
 //     the heartbeat's clean stop, and returns nil.
 //
 // The supervisor launches only recall itself (serve) and the two
@@ -209,9 +212,9 @@ type supervisor struct {
 
 	children []*child // fixed after start; touched only by the run loop
 
-	// serveGateOpen: serve may be launched (both sidecars were ready, the
-	// readiness bound expired, serve was adopted or a restart was
-	// requested). Touched only by the run loop.
+	// serveGateOpen: serve may be launched (semantic search is off, both
+	// sidecars were ready, the readiness bound expired, serve was adopted
+	// or a restart was requested). Touched only by the run loop.
 	serveGateOpen bool
 	cancelBound   context.CancelFunc // the pending bound expiry, nil when none
 }
@@ -363,6 +366,15 @@ func (s *supervisor) run(ctx context.Context, sigCh <-chan os.Signal) error {
 	}
 
 	s.logf("supervisor started (pid %d); state directory %s", os.Getpid(), s.cfg.Serve.StateDir)
+	if s.cfg.SemanticSearchOff {
+		// Finish cleanup before the heartbeat can replace the prior state.
+		// If a stop fails, retain that record and fail startup, so a later
+		// run or stop can still identify the leftover process.
+		if err := s.stopDisabledSidecars(prior); err != nil {
+			return err
+		}
+		s.serveGateOpen = true
+	}
 	hbCtx, hbCancel := context.WithCancel(s.bg)
 	defer hbCancel()
 	hbDone := make(chan struct{})
@@ -372,7 +384,9 @@ func (s *supervisor) run(ctx context.Context, sigCh <-chan os.Signal) error {
 	}()
 	go s.enforceLogCaps(hbCtx)
 
-	s.startReadinessBound()
+	if !s.cfg.SemanticSearchOff {
+		s.startReadinessBound()
+	}
 	for _, c := range s.children {
 		s.startOrAdopt(c, prior.Children[c.spec.name])
 	}
@@ -401,6 +415,38 @@ func (s *supervisor) run(ctx context.Context, sigCh <-chan os.Signal) error {
 	}
 }
 
+// stopDisabledSidecars uses the same verified group-stop mechanism as
+// orphan cleanup. Its temporary process watcher observes only the stop:
+// it never becomes a supervised child or gets readiness/restart watchers.
+// No prior bookkeeping survives in an off record.
+func (s *supervisor) stopDisabledSidecars(prior State) error {
+	for _, c := range s.children {
+		if !c.spec.sidecar {
+			continue
+		}
+		name := c.spec.name
+		cs := prior.Children[name]
+		if cs.PID > 0 && processMatches(cs.PID, cs.StartIdentity) {
+			s.logf("%s: stopping recorded pid %d (%s)", name, cs.PID, ReasonSemanticSearchOff)
+			p := adoptChild(s.bg, s.clk, cs.PID, cs.StartIdentity)
+			killed, err := p.stop(s.bg, s.clk, s.grace)
+			if err != nil {
+				return fmt.Errorf("stop %s pid %d: %w", name, cs.PID, err)
+			}
+			if killed {
+				s.logf("%s: pid %d did not exit within %s of SIGTERM; sent SIGKILL", name, cs.PID, s.grace)
+			}
+		} else if cs.PID > 0 {
+			s.logf("%s: recorded pid %d is gone or now names another process; it is not signalled", name, cs.PID)
+		}
+		s.state.Children[name] = ChildState{
+			State: ChildOff, Reason: ReasonSemanticSearchOff, UpdatedAt: s.clk.Now(),
+		}
+		s.logf("%s: off (%s)", name, ReasonSemanticSearchOff)
+	}
+	return nil
+}
+
 // post delivers ev to the run loop unless the supervisor is closing.
 func (s *supervisor) post(ev event) {
 	select {
@@ -412,6 +458,9 @@ func (s *supervisor) post(ev event) {
 // startOrAdopt brings one child under supervision at start, from its
 // recorded state.
 func (s *supervisor) startOrAdopt(c *child, prior ChildState) {
+	if c.spec.sidecar && s.cfg.SemanticSearchOff {
+		return
+	}
 	name := c.spec.name
 	// Carry the restart accounting across supervisor restarts; the
 	// launch, adoption or backoff below sets the state.
@@ -432,6 +481,9 @@ func (s *supervisor) startOrAdopt(c *child, prior ChildState) {
 				cs.StartedAt, cs.ReadyAt, cs.Backoff = prior.StartedAt, nil, nil
 				// The adopted process's launch record stays with it.
 				cs.StartedDegraded, cs.MissingSidecars = prior.StartedDegraded, prior.MissingSidecars
+				if s.cfg.SemanticSearchOff {
+					cs.StartedDegraded, cs.MissingSidecars = false, nil
+				}
 				cs.DeviceMode, cs.Device = prior.DeviceMode, prior.Device
 			})
 			s.logf("%s: adopted recorded pid %d", name, prior.PID)
@@ -450,6 +502,7 @@ func (s *supervisor) startOrAdopt(c *child, prior ChildState) {
 
 // launch starts c's process now, unless something holds it back:
 //
+//   - a sidecar while semantic search is off: never launched;
 //   - serve while the serve gate is closed: held (not_started,
 //     ReasonAwaitingSidecars) until the gate opens;
 //   - a sidecar whose port another process holds: port_conflict, retried
@@ -461,6 +514,9 @@ func (s *supervisor) startOrAdopt(c *child, prior ChildState) {
 // counted records the launch as a relaunch in the restart accounting; it
 // is recorded only when a process is actually launched.
 func (s *supervisor) launch(c *child, counted bool) {
+	if c.spec.sidecar && s.cfg.SemanticSearchOff {
+		return
+	}
 	name := c.spec.name
 	if !c.spec.sidecar && !s.serveGateOpen {
 		c.awaitingGate = true
@@ -669,8 +725,11 @@ func (s *supervisor) startReadinessBound() {
 	}()
 }
 
-// sidecarsNotReady names the sidecars that are not ready, in start order.
+// sidecarsNotReady names enabled sidecars that are not ready, in start order.
 func (s *supervisor) sidecarsNotReady() []string {
+	if s.cfg.SemanticSearchOff {
+		return nil
+	}
 	var out []string
 	for _, c := range s.children {
 		if c.spec.sidecar && !c.ready {
@@ -799,8 +858,11 @@ func (s *supervisor) cancelPending(c *child) {
 }
 
 // stopChild stops c's process (if any) and its pending relaunch, and
-// records the child stopped.
+// records the child stopped. An off sidecar stays off, without stop work.
 func (s *supervisor) stopChild(c *child, why string) {
+	if c.spec.sidecar && s.cfg.SemanticSearchOff {
+		return
+	}
 	s.cancelPending(c)
 	p := c.proc
 	c.proc = nil
@@ -854,6 +916,10 @@ func (s *supervisor) handleRestartRequests() {
 	for _, name := range names {
 		for _, c := range s.children {
 			if c.spec.name != name {
+				continue
+			}
+			if c.spec.sidecar && s.cfg.SemanticSearchOff {
+				s.logf("%s", &ChildOffError{Name: name})
 				continue
 			}
 			s.logf("%s: restart requested", name)

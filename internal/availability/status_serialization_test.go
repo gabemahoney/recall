@@ -929,6 +929,7 @@ func TestStatusJSON_SupervisorWireValuesMatchTestkit(t *testing.T) {
 		testkit.SupervisorChildPortConflict: true,
 		testkit.SupervisorChildNotStarted:   true,
 		testkit.SupervisorChildStopped:      true,
+		testkit.SupervisorChildOff:          true,
 	}
 	states := supervise.ChildStatuses()
 	if len(states) != len(known) {

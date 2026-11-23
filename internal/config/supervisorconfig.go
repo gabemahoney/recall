@@ -15,7 +15,9 @@ package config
 // The file holds launch parameters only. No key carries a secret, an
 // environment-variable name or a host-specific default. Durations are Go
 // duration strings (time.ParseDuration). Keys marked required must be
-// present and non-empty; every other key is optional:
+// present and non-empty while semantic search is on; every other key is
+// optional. With semantic search off, every sidecar key is optional, but
+// supplied values still undergo the same validation:
 //
 //	serve.state_dir          absolute path; default: recall's state-directory
 //	                         rules ($RECALL_STATE_DIR, else the XDG data
@@ -64,7 +66,7 @@ package config
 //	                         state directory
 //
 // serve.mcp_port, embedder.port and chunker.port, defaults applied, must be
-// pairwise distinct.
+// pairwise distinct while semantic search is on.
 //
 // # Decoding
 //
@@ -150,6 +152,11 @@ const runtimeLibDirLibcudaPrefix = "libcuda.so"
 // SupervisorConfig is a loaded supervisor.yaml with every default filled
 // in. Paths are absolute and cleaned.
 type SupervisorConfig struct {
+	// SemanticSearchOff is the startup snapshot from model_config.yaml in
+	// Serve.StateDir, not a supervisor.yaml key. The zero value keeps
+	// programmatically built configs on; Run never re-reads the switch.
+	SemanticSearchOff bool
+
 	// Serve holds the serve child's launch parameters.
 	Serve SupervisorServeConfig
 
@@ -283,10 +290,10 @@ func LoadSupervisorConfig(path string) (SupervisorConfig, error) {
 }
 
 // ParseSupervisorConfig parses supervisor config content. path is used only
-// to name the file in a refusal; it is never read. The one filesystem access
-// is listing embedder.runtime_lib_dir's and chunker.runtime_lib_dir's own
-// entries, once every other check has passed. Errors are as for
-// LoadSupervisorConfig.
+// to name the file in a refusal; it is never read. It reads the semantic
+// search switch in the effective state directory before validating sidecar
+// sections, then lists runtime_lib_dir entries once every other check has
+// passed. Errors are as for LoadSupervisorConfig.
 func ParseSupervisorConfig(path string, data []byte) (SupervisorConfig, error) {
 	refuse := func(class SupervisorConfigClass) (SupervisorConfig, error) {
 		return SupervisorConfig{}, &SupervisorConfigError{Path: path, Class: class}
@@ -304,9 +311,20 @@ func ParseSupervisorConfig(path string, data []byte) (SupervisorConfig, error) {
 		}
 		p.walkMapping("", root)
 	}
-	for _, name := range supervisorRequiredKeys {
-		if !p.present[name] {
-			p.classes[SupervisorConfigRequiredKeyMissing] = true
+	stateDir := p.paths[supKeyServeStateDir]
+	var stateDirErr error
+	if !p.present[supKeyServeStateDir] {
+		stateDir, stateDirErr = defaultSupervisedStateDir()
+	}
+	semanticSearchOff := stateDir != "" && stateDirErr == nil && !ReadSemanticSearch(stateDir)
+	for name, node := range p.sidecars {
+		p.walkValue(name, supervisorKeySection, node)
+	}
+	if !semanticSearchOff {
+		for _, name := range supervisorRequiredKeys {
+			if !p.present[name] {
+				p.classes[SupervisorConfigRequiredKeyMissing] = true
+			}
 		}
 	}
 	if class, found := firstSupervisorConfigClass(p.classes); found {
@@ -314,7 +332,8 @@ func ParseSupervisorConfig(path string, data []byte) (SupervisorConfig, error) {
 	}
 
 	cfg := SupervisorConfig{
-		Serve: SupervisorServeConfig{MCPPort: p.port(supKeyServeMCPPort, DefaultMCPPort)},
+		SemanticSearchOff: semanticSearchOff,
+		Serve:             SupervisorServeConfig{StateDir: stateDir, MCPPort: p.port(supKeyServeMCPPort, DefaultMCPPort)},
 		Embedder: SupervisorEmbedderConfig{
 			Binary:        p.paths[supKeyEmbedderBinary],
 			Model:         p.paths[supKeyEmbedderModel],
@@ -353,7 +372,7 @@ func ParseSupervisorConfig(path string, data []byte) (SupervisorConfig, error) {
 	} else {
 		cfg.HeartbeatStaleness = defaultHeartbeatStaleness(cfg.HeartbeatInterval)
 	}
-	if cfg.Serve.MCPPort == cfg.Embedder.Port || cfg.Serve.MCPPort == cfg.Chunker.Port || cfg.Embedder.Port == cfg.Chunker.Port {
+	if !cfg.SemanticSearchOff && (cfg.Serve.MCPPort == cfg.Embedder.Port || cfg.Serve.MCPPort == cfg.Chunker.Port || cfg.Embedder.Port == cfg.Chunker.Port) {
 		return refuse(SupervisorConfigPortsNotDistinct)
 	}
 	if cfg.Chunker.Device != "" && cfg.Chunker.DeviceMode != ChunkerDeviceModeDedicated {
@@ -372,14 +391,10 @@ func ParseSupervisorConfig(path string, data []byte) (SupervisorConfig, error) {
 		return refuse(SupervisorConfigChunkerRuntimeLibDirHoldsLibcuda)
 	}
 
-	if v, ok := p.paths[supKeyServeStateDir]; ok {
-		cfg.Serve.StateDir = v
-	} else {
-		dir, err := defaultSupervisedStateDir()
-		if err != nil {
-			return SupervisorConfig{}, fmt.Errorf("supervisor config %q: no default state directory resolvable; set serve.state_dir to an absolute path", path)
-		}
-		cfg.Serve.StateDir = dir
+	// Preserve the refusal priority: an unresolvable default state
+	// directory follows every config validation error, as before.
+	if stateDirErr != nil {
+		return SupervisorConfig{}, fmt.Errorf("supervisor config %q: no default state directory resolvable; set serve.state_dir to an absolute path", path)
 	}
 	if v, ok := p.paths[supKeyLogDir]; ok {
 		cfg.LogDir = v
@@ -508,8 +523,9 @@ var supervisorDeviceMalformedClass = map[string]SupervisorConfigClass{
 	supKeyChunkerDevice:  SupervisorConfigChunkerDeviceMalformed,
 }
 
-// supervisorRequiredKeys lists the keys that must be present. A required key
-// present with an empty value is an empty value, not a missing key.
+// supervisorRequiredKeys lists the keys that must be present while semantic
+// search is on. A key present with an empty value is always an empty value,
+// not a missing key.
 var supervisorRequiredKeys = []string{
 	supKeyEmbedderBinary,
 	supKeyEmbedderModel,
@@ -532,6 +548,8 @@ type supervisorParse struct {
 	durations map[string]time.Duration
 	scalars   map[string]string
 	lists     map[string][]string
+	// Sidecar sections are checked after resolving the startup switch.
+	sidecars map[string]*yaml.Node
 }
 
 func newSupervisorParse() *supervisorParse {
@@ -543,6 +561,7 @@ func newSupervisorParse() *supervisorParse {
 		durations: map[string]time.Duration{},
 		scalars:   map[string]string{},
 		lists:     map[string][]string{},
+		sidecars:  map[string]*yaml.Node{},
 	}
 }
 
@@ -582,6 +601,10 @@ func (p *supervisorParse) walkMapping(prefix string, node *yaml.Node) {
 			continue
 		}
 		p.present[name] = true
+		if name == supKeyEmbedder || name == supKeyChunker {
+			p.sidecars[name] = v
+			continue
+		}
 		p.walkValue(name, kind, v)
 	}
 }

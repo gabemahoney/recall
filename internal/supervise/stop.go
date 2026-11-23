@@ -42,6 +42,16 @@ func (e *UnknownChildError) Error() string {
 	return fmt.Sprintf("%q is not a supervised child", e.Name)
 }
 
+// ChildOffError is the restart refusal for a sidecar disabled by the
+// running supervisor's startup switch.
+type ChildOffError struct {
+	Name string
+}
+
+func (e *ChildOffError) Error() string {
+	return fmt.Sprintf("%s is off: semantic search is off in model_config.yaml", e.Name)
+}
+
 // CheckChild returns an *UnknownChildError unless name is in
 // SupervisedChildren.
 func CheckChild(name string) error {
@@ -74,7 +84,8 @@ type StoppedChild struct {
 // Stop sets the explicit-stop marker, stops the running supervisor (which
 // stops its children), then stops every recorded child that is still
 // alive with its recorded identity (children orphaned by a supervisor
-// that died) and records the children stopped. It signals nothing else.
+// that died) and records enabled children stopped. Off children stay off.
+// It signals nothing else.
 // It works with no supervisor running and without supervisor.yaml. clk
 // nil means RealClock.
 func Stop(ctx context.Context, controlDir string, clk Clock) (StopOutcome, error) {
@@ -140,7 +151,8 @@ func Stop(ctx context.Context, controlDir string, clk Clock) (StopOutcome, error
 }
 
 // stopRecordedChildren stops each child recorded in stateDir's state that
-// is alive with its recorded identity, then records every child stopped.
+// is alive with its recorded identity, then records enabled children stopped.
+// Off children are left unchanged.
 // Children are stopped in reverse start order, as in the supervisor's own
 // shutdown: serve first, then the chunker, then the embedder (any other
 // recorded name after them, alphabetically). The caller holds the
@@ -161,6 +173,9 @@ func stopRecordedChildren(ctx context.Context, clk Clock, stateDir string) ([]St
 	defer cancel()
 	for _, name := range names {
 		cs := st.Children[name]
+		if cs.State == ChildOff {
+			continue
+		}
 		if cs.PID > 0 && processMatches(cs.PID, cs.StartIdentity) {
 			p := adoptChild(watchCtx, clk, cs.PID, cs.StartIdentity)
 			killed, err := p.stop(ctx, clk, stopGrace())
@@ -218,8 +233,9 @@ func recordedStopOrder(children map[string]ChildState) []string {
 // one; a child the supervisor could not launch (launch failure, port
 // conflict, no usable device) is an error naming the recorded reason. It returns an
 // *UnknownChildError for a name not in SupervisedChildren and
-// ErrNoSupervisor when no live supervisor is recorded. clk nil means
-// RealClock.
+// ErrNoSupervisor when no live supervisor is recorded. An off child returns
+// *ChildOffError without writing a request or signalling the supervisor.
+// clk nil means RealClock.
 func Restart(ctx context.Context, controlDir, name string, clk Clock) (oldPID, newPID int, err error) {
 	clk = clockOrReal(clk)
 	if err := CheckChild(name); err != nil {
@@ -230,7 +246,11 @@ func Restart(ctx context.Context, controlDir, name string, clk Clock) (oldPID, n
 		return 0, 0, ErrNoSupervisor
 	}
 	if st, err := ReadState(rec.StateDir); err == nil {
-		oldPID = st.Children[name].PID
+		cs := st.Children[name]
+		if cs.State == ChildOff {
+			return 0, 0, &ChildOffError{Name: name}
+		}
+		oldPID = cs.PID
 	}
 	requestedAt := clk.Now()
 	if err := writeRestartRequest(controlDir, name, requestedAt); err != nil {
@@ -254,6 +274,9 @@ func Restart(ctx context.Context, controlDir, name string, clk Clock) (oldPID, n
 		}
 		if st, err := ReadState(rec.StateDir); err == nil && consumed {
 			cs := st.Children[name]
+			if cs.State == ChildOff {
+				return oldPID, 0, &ChildOffError{Name: name}
+			}
 			if cs.PID > 0 && cs.PID != oldPID && (cs.State == ChildWaiting || cs.State == ChildRunning) {
 				return oldPID, cs.PID, nil
 			}

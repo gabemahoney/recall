@@ -15,10 +15,10 @@ exit behaviour in
 - The supervisor is a CLI-only operator process. It manages the processes
   that serve MCP, so it is not an MCP tool or an agent capability: a
   documented parity exception (see the surface reference).
-- `recall supervise run` keeps its children running: serve and its two
-  sidecars, the embedder and the chunker (§16). The design is per-child: one
-  list, state keyed by child name, restart requests naming a child, one log
-  writer per child.
+- `recall supervise run` keeps serve and, while semantic search is on, its
+  two sidecars running: the embedder and the chunker (§16). The design is
+  per-child: one list, state keyed by child name, restart requests naming
+  a child, one log writer per child.
 - serve is recall's own executable with explicit arguments only
   (`serve --state-dir <serve.state_dir> --mcp-port <serve.mcp_port>`); the
   sidecars are `embedder.binary` and `chunker.binary`, run directly. The
@@ -36,7 +36,8 @@ exit behaviour in
   line naming the file and a fixed problem label, never a configured value or
   parser text.
 - The file holds launch parameters only, never a secret.
-- Changes apply at the next start; a running supervisor never reloads.
+- Changes apply at the next start; a running supervisor never reloads its
+  config or semantic-search snapshot (§16).
 - The supervised state directory is `serve.state_dir`, defaulting to recall's
   state-directory rules. The global `--state-dir` flag is refused on every
   `recall supervise` action, so a flag can never appear to move the
@@ -84,10 +85,11 @@ config key moves it. It holds:
   group, stdin from `/dev/null`, stdout and stderr appended straight to its
   own log file (not a pipe), so it keeps running and logging when the
   supervisor dies.
-- **Adoption.** At start, a recorded child alive with its identity is
+- **Adoption.** At start, an enabled recorded child alive with its identity is
   supervised again without a relaunch (liveness polled). A recorded PID gone
   or naming another process is an exit with unknown status, never signalled,
   and enters backoff; a corrupt or unreadable state file adopts nothing.
+  Disabled sidecars instead undergo §16's verified cleanup.
 - **Stopping a child.** `SIGTERM` to its process group, then `SIGKILL` after
   the stop grace (35 s, longer than serve's own 30 s drain).
 
@@ -111,6 +113,8 @@ whose descriptors cannot be read is never counted as owned.
 
 ## 6. Restart policy and child states
 
+The restart policy applies to enabled children; off sidecars follow §16.
+
 - An exit the supervisor did not request enters backoff:
   `min(2 s × 2^(n−1), 2 min)`, where `n` (`consecutive_failures`) counts
   consecutive quick exits. Only an exit after at least 5 minutes of running,
@@ -128,7 +132,8 @@ whose descriptors cannot be read is never counted as owned.
   The launch that follows is a relaunch, and the failure stays in `n`.
 - Child states: `waiting` (launched or adopted, not ready), `running`
   (ready), `backoff`, `not_started` (with a fixed reason), `stopped` (on
-  purpose), and `port_conflict` (sidecars only).
+  purpose), `port_conflict` (sidecars only), and `off` (sidecars disabled by
+  the startup switch).
 
 ## 7. Durable state and heartbeat
 
@@ -142,8 +147,8 @@ whose descriptors cannot be read is never counted as owned.
 - **Staleness rule.** The supervisor counts as running when the heartbeat has
   no clean-stop time and its last beat is no older than its staleness. The
   heartbeat carries its own interval and staleness, so readers never read
-  `supervisor.yaml`. A clean stop records the stop time after every child is
-  stopped.
+  `supervisor.yaml`. A clean stop records the stop time after every enabled
+  child is stopped; off rows stay off (§16).
 - A state write failure is logged once per run of failures and never stops
   supervision.
 
@@ -182,10 +187,13 @@ The status surfaces report the durable state as a supervisor block
   wait, bounded, for it to stop its children and release the lock; past the
   bound, `SIGKILL` it after an identity re-check; take the lock; stop every
   recorded child still alive with its identity, in reverse start order
-  (serve, chunker, embedder); record them stopped.
+  (serve, chunker, embedder); record enabled children stopped, leaving off
+  rows unchanged (§16).
 - **restart:** refuse unless the control record names a live,
-  identity-verified supervisor; write the request; send `SIGUSR1`; wait,
-  bounded, until the child's recorded PID changes. The supervisor stops only
+  identity-verified supervisor, then refuse a child recorded off (§16)
+  before writing a request or signalling. Otherwise write the request;
+  send `SIGUSR1`; wait, bounded, until the child's recorded PID changes.
+  The supervisor stops only
   that child and relaunches it at once, with no backoff. A held-back sidecar
   launch (§6) makes `restart` fail with the recorded reason while the
   supervisor keeps retrying. Restarting serve ends any readiness wait (§16).
@@ -225,7 +233,8 @@ The status surfaces report the durable state as a supervisor block
 - The supervisor's own log rotates before a write would pass the cap.
 - A child writes straight to its file, so the supervisor enforces its cap
   every second by copy-truncate (the headroom covers the overshoot); an
-  orphaned child writes uncapped until the next `run` adopts it.
+  orphaned child writes uncapped until the next `run` adopts it or stops it
+  as an off sidecar (§16).
 - A log failure never stops supervision or blocks a child; a child whose log
   cannot be opened runs with its output discarded.
 
@@ -233,7 +242,8 @@ The status surfaces report the durable state as a supervisor block
 
 The supervisor recovers no panics: a panic is a process-level fault and
 crashes it by design. Its children are unaffected (separate process groups,
-output to files), and the next `recall supervise run` adopts them. See
+output to files), and the next `recall supervise run` applies §4's adoption
+and cleanup rules. See
 [engineering-best-practices.md, Error handling](engineering-best-practices.md#error-handling).
 
 ## 13. Test seams
@@ -286,7 +296,7 @@ recall's own bash scripts (`deploy/recall-supervise-loop`,
 - **A signal to the loop ends only the loop.** `SIGTERM`, `SIGINT` or
   `SIGHUP` leaves a running supervisor and its children in place; a later
   loop's supervisor is refused by `supervisor.lock` until the old one is
-  gone, then adopts its children.
+  gone, then applies §4's adoption and cleanup rules.
 - **Detached start with a minimal environment.** The start command clears
   the marker (first waiting, bounded, for a winding-down loop to release
   `loop.lock`), then starts the loop with `setsid`, stdio on `/dev/null`, and
@@ -338,9 +348,40 @@ copies. Where each goes is in [install.md, Supervisor assets](../operator/instal
 
 ## 16. Sidecar children
 
+The supervisor holds one semantic-search snapshot for its lifetime.
+`config.ParseSupervisorConfig` resolves `serve.state_dir` and calls
+`config.ReadSemanticSearch` before validating sidecar keys. The reader uses
+`<serve.state_dir>/model_config.yaml`; an absent switch or a missing,
+unreadable or invalid file counts as on. Serve keeps its separate strict
+startup validation. Neither reader writes the file. The
+[config rules](../operator/supervisor-config.md#keys) relax only sidecar-key
+omission and port distinctness while off; present values remain validated.
+
+With that snapshot off:
+
+- Serve's readiness gate opens immediately, with no sidecar wait or timer.
+  Initial, adopted and later serve processes have no `started_degraded` or
+  `missing_sidecars` metadata.
+- Sidecars are not launched, adopted, probed, checked for port ownership,
+  resolved for devices or retried. No `nvidia-smi` or device listing runs.
+- Before publishing state or a heartbeat, recorded identity-matched sidecar
+  leftovers are stopped through §4's process-group TERM/grace/KILL policy.
+  The stop watcher never joins supervision. Gone or reused PIDs are never
+  signalled. A cleanup failure aborts startup without replacing prior
+  durable state, preserving the identities for another stop or start.
+- Fresh sidecar records are `off`, with reason `semantic search is off`,
+  zero restarts and no process, failure history, last exit, backoff or device
+  data. Heartbeats and normal or orphan stops leave them off. Restart reads
+  the running supervisor's recorded state and refuses without a request or
+  signal; request consumption also refuses off children. The exact CLI
+  refusal is in [operator commands](../reference/operator-commands.md#recall-supervise-cli-only).
+
+Only a new supervisor start reads an edited switch. All launch and device
+rules below apply while on; GPU loss never selects off.
+
 The embedder (an embedding server on a GPU) and the chunker (an LLM server on
-the CPU or a GPU, per `chunker.device_mode`) are supervised children like
-serve, and the supervisor places both. Operator steps are in
+the CPU or a GPU, per `chunker.device_mode`) are then supervised children
+like serve, and the supervisor places both. Operator steps are in
 supervisor-operations.md ([Children and start order](../operator/supervisor-operations.md#children-and-start-order),
 [Port conflicts](../operator/supervisor-operations.md#port-conflicts)),
 [setup.md §5](../operator/setup.md#5-chunking-sidecar-chunker)
@@ -486,8 +527,9 @@ Every allowlist is built from scratch (§10); the contents are in
 The design rules behind it:
 
 - serve's TEI and LLM endpoints are derived loopback URLs from
-  `embedder.port` and `chunker.port`, so serve always talks to the sidecars
-  this supervisor runs; they are not pass-throughs.
+  `embedder.port` and `chunker.port`, pointing at this supervisor's sidecars;
+  they are not pass-throughs. Serve ignores them while its own switch is off
+  ([Semantic search switch](semantic-search.md#semantic-search-switch)).
 - The embedder's `HF_ENDPOINT` is a closed loopback URL: it honours no
   offline switch and looks up missing `sentence_*_config.json` files at every
   start, which then fails locally at once, so a start never downloads.

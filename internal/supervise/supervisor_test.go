@@ -46,6 +46,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"strconv"
@@ -1081,6 +1082,95 @@ func TestSupervisorRunRefusesInvalidConfig(t *testing.T) {
 				if _, err := os.Stat(dir); !os.IsNotExist(err) {
 					t.Errorf("refused run created %s (stat err %v)", dir, err)
 				}
+			}
+		})
+	}
+}
+
+// Off is held for the supervisor's lifetime, including automatic serve
+// relaunch and explicit serve restart after an on edit. Both stop paths
+// preserve off records while stopping the only supervised process.
+func TestSupervisorSemanticOffServeLifecycle(t *testing.T) {
+	t.Parallel()
+	for _, orphan := range []bool{false, true} {
+		t.Run(strconv.FormatBool(orphan), func(t *testing.T) {
+			t.Parallel()
+			h := testkit.NewSupervisorHarness(t,
+				testkit.WithSupervisorHarnessReadinessBound(startLongBound),
+				testkit.WithSupervisorHarnessConfig(testkit.WithSupervisorStateDir(t.TempDir())))
+			testkit.WithSemanticSearchConfig(t, h.StateDir, "off", "")
+			sup, serve := supStartRunning(t, h)
+			startRequireNotDegraded(t, serve)
+			if !orphan {
+				testkit.WithSemanticSearchConfig(t, h.StateDir, "on", "")
+				h.KillFake(serve.PID)
+				pid := supRequireFirstRelaunchLogged(t, h, supervise.ChildServe, serve)
+				serve = h.WaitServe("off-snapshot serve relaunched and ready", supStartupBound, func(cs supervise.ChildState) bool {
+					return cs.PID == pid && cs.State == supervise.ChildRunning
+				})
+				startRequireNotDegraded(t, serve)
+				res := h.RunCLI(supCLIBound, "supervise", "restart", supervise.ChildServe)
+				if res.ExitCode != 0 || res.Stderr != "" {
+					t.Fatalf("off-snapshot serve restart: %+v", res)
+				}
+				old := serve
+				serve = h.WaitServeRunning(supStartupBound)
+				if serve.PID == old.PID || serve.RestartsLastHour != old.RestartsLastHour+1 || serve.ConsecutiveFailures != 0 {
+					t.Fatalf("serve restart: old=%+v new=%+v", old, serve)
+				}
+				startRequireNotDegraded(t, serve)
+				testkit.WaitProcessGone(t, old.PID, old.StartIdentity, supExitBound)
+				if sigs := h.FakeSignals(old.PID); !supContains(sigs, syscall.SIGTERM.String()) {
+					t.Errorf("serve restart signals = %v, want SIGTERM", sigs)
+				}
+			}
+			before, err := h.ReadState()
+			if err != nil {
+				t.Fatal(err)
+			}
+			requireSemanticOffChildren(t, before)
+			model, err := os.ReadFile(config.ModelConfigPath(h.StateDir))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if orphan {
+				sup.Kill(t)
+			}
+			res := h.RunCLI(supCLIBound, "supervise", "stop")
+			if res.ExitCode != 0 || res.Stderr != "" {
+				t.Fatalf("off stop (orphan=%v): %+v", orphan, res)
+			}
+			if !orphan && sup.Wait(t, supExitBound) != 0 {
+				t.Error("supervisor did not exit cleanly")
+			}
+			testkit.WaitProcessGone(t, serve.PID, serve.StartIdentity, supExitBound)
+			if sigs := h.FakeSignals(serve.PID); !supContains(sigs, syscall.SIGTERM.String()) {
+				t.Errorf("serve stop signals = %v, want SIGTERM", sigs)
+			}
+			after, err := h.ReadState()
+			if err != nil {
+				t.Fatal(err)
+			}
+			requireSemanticOffChildren(t, after)
+			for _, child := range restartSidecars {
+				if !reflect.DeepEqual(after.Children[child], before.Children[child]) || len(h.FakeRecordsOf(child)) != 0 {
+					t.Errorf("stop changed or launched off %s", child)
+				}
+			}
+			if cs := after.Children[supervise.ChildServe]; cs.State != supervise.ChildStopped || cs.PID != 0 || cs.LastExit == nil || cs.Backoff != nil {
+				t.Errorf("serve after stop = %+v", cs)
+			}
+			if after.Heartbeat.StoppedAt == nil {
+				t.Error("stop left a live heartbeat")
+			}
+			if set, err := supervise.StopMarkerSet(h.ControlDir); err != nil || !set {
+				t.Errorf("stop marker: set=%v err=%v", set, err)
+			}
+			if calls := h.NvidiaSMICalls(); len(calls) != 0 {
+				t.Errorf("off lifecycle did device work: %+v", calls)
+			}
+			if data, err := os.ReadFile(config.ModelConfigPath(h.StateDir)); err != nil || string(data) != string(model) {
+				t.Errorf("stop changed model config: %v", err)
 			}
 		})
 	}
