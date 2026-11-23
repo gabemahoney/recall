@@ -140,7 +140,7 @@ SCORE   VALUE
 --- (no more results)
 ```
 
-Semantic is the default; hybrid also includes lexical matches:
+With semantic search on, semantic is the default; hybrid also includes lexical matches:
 
 ```
 recall --principal work:U0EXAMPLE01 topic search "warm drink"

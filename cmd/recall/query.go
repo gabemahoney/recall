@@ -124,6 +124,8 @@ func newQueryCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 		Short: "Browse or search items in the recall index",
 		Long: "Browse or search items in the recall index with a conjunctive filter.\n" +
 			"\n" +
+			"When semantic search is off, every mode but browse and lexical is refused, so use lexical or browse. " +
+			"The semantic/hybrid advice below applies when semantic search is on.\n\n" +
 			"With no text and no --mode, results are the filtered items newest-first (browse). " +
 			"Browse does NOT rank. Each page returns at most --k matches, fewer at the 20,000-character size limit; " +
 			"use --cursor to continue to older matches. Browse output reports \"showing newest N of TOTAL\" " +

@@ -35,6 +35,18 @@ context; pick the shape up front.
 
 ## Step 1: pick the mode from the question
 
+If a refusal or status contains this exact reason:
+
+> semantic search is off: no embedder is configured; browse and lexical are served; to turn it on, install an embedder and set semantic_search: on in model_config.yaml
+
+use lexical (or browse) for every question while off. Never retry semantic or
+hybrid, and say in the answer that only lexical retrieval was available.
+This overrides the table, follow-ups and examples below: their semantic/hybrid
+advice applies only when semantic search is on.
+
+Separately, `embedding backend unavailable` means an embedder outage while
+semantic search is on; use the existing lexical follow-up below.
+
 | Question shape | Query shape | Why |
 |---|---|---|
 | Named project term / feature, often capitalized ("Topics", "Waggle"); "do we have X?", "what about X?" | `"<Term>" --mode lexical`, bare word, **first**, before reading code or docs | A name, not a topic. These usually ask about a past request or decision; padding the name with extra words in hybrid buries it |
@@ -116,6 +128,10 @@ it is not a fresh search.
 If `has_more` is false there is no cursor.
 
 ## When one fresh-query follow-up is justified
+
+While semantic search is off, use lexical for the text-bearing follow-ups
+below and do not retry a refused semantic/hybrid cursor. Each fresh query
+includes `--intent` and the needed filters, without `--cursor`.
 
 1. Browse returned `showing newest N of TOTAL` with TOTAL ≫ N on a topical
    question → re-run with text and `--mode hybrid`.

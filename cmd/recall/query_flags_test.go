@@ -46,6 +46,27 @@ func TestQueryFlags_SizeGuidanceMatchesMCP(t *testing.T) {
 	t.Fatal("recall_query descriptor missing")
 }
 
+func TestQueryFlags_SemanticOffGuidanceMatchesMCP(t *testing.T) {
+	isolate(t)
+	code, stdout, stderr := runFlagsB(t, "query", "--help")
+	if code != 0 {
+		t.Fatalf("query help: exit %d, stderr %q", code, stderr)
+	}
+	const advice = "When semantic search is off, every mode but browse and lexical is refused, so use lexical or browse."
+	if !strings.Contains(stdout, advice) {
+		t.Error("CLI help omits the semantic-off advice")
+	}
+	for _, tool := range mcp.Tools() {
+		if tool.Name == "recall_query" {
+			if !strings.Contains(tool.Description, advice) {
+				t.Error("MCP description omits the semantic-off advice")
+			}
+			return
+		}
+	}
+	t.Fatal("recall_query descriptor missing")
+}
+
 // runFlagsB is a thin wrapper around the package-local run helper so a
 // suffix keeps these CLI helpers distinct from other query test helpers.
 func runFlagsB(t *testing.T, args ...string) (int, string, string) {

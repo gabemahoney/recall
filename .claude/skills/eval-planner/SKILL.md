@@ -71,6 +71,9 @@ Every question ID in the input must have exactly one final designation in your o
 
 ### Choosing the query shape
 
+When semantic search is off, every mode but browse and lexical is refused, so use lexical or browse.
+The semantic/hybrid advice below applies when semantic search is on.
+
 Three mechanisms drive every choice below. Confirm them against `recall query --help`; do not assume flag shapes from memory.
 
 - **No text means browse.** A query with NO text always resolves to browse mode: newest-first, no ranking. Each page returns at most `--k` matches, fewer at the 20,000-character size limit; use `--cursor` to continue to older matches. (Browse output reports "showing newest N of TOTAL" — if TOTAL greatly exceeds N, the first page is a small recent slice of a much larger population.)

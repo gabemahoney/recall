@@ -1025,6 +1025,8 @@ func NewInProcess(ctx context.Context, deps Deps) (*InProcessSession, func(), er
 // manifest. Kept short: the model reads this to decide whether to
 // call the tool at all; the field-level docs live in the JSON schema.
 const queryToolDescription = "Browse or search items in the recall index (browse / lexical / semantic / hybrid). " +
+	"When semantic search is off, every mode but browse and lexical is refused, so use lexical or browse. " +
+	"The semantic/hybrid advice below applies when semantic search is on. " +
 	"With no text and no mode, returns the filtered items newest-first (browse). " +
 	"Browse does NOT rank. Each page returns at most k matches, fewer at the 20,000-character size limit; " +
 	"use cursor to continue to older matches. The browse result carries total_matching " +

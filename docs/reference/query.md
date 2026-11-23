@@ -44,6 +44,9 @@ and reports the posters it matched in `matched_posters`; an empty
 `matched_posters` means no poster record matched, so use `--author` instead
 (see [Poster filter](#poster-filter)).
 
+When semantic search is off, every mode but browse and lexical is refused, so use lexical or browse.
+The semantic/hybrid advice below applies when semantic search is on.
+
 Match the mode to the question:
 
 - **Exact tokens or identifiers** (error codes, literal strings): `--mode lexical`
