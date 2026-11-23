@@ -3,12 +3,15 @@
 This guide takes a new operator from nothing to a running `recall serve` that
 ingests the instances in [`connectors.yaml`](connectors.md), Slack included
 ([The Slack connector](#3-the-slack-connector)), serves the CLI and MCP
-surfaces and passes [release validation](serve.md#release-validation). The
-operator docs, in the order a new install uses them:
+surfaces. With semantic search on, use
+[release validation](serve.md#release-validation); with it off, use the
+[Lexical-Only CLI/MCP health checks](lexical-only.md#start-and-check-health).
+The operator docs, in the order a new install uses them:
 
 | Doc | What it covers |
 |-----|----------------|
 | [Install](install.md) | `make install`, supervisor assets, the empty `visibility.yaml`, checkout state, reinstall |
+| [Lexical-Only Deployment](lexical-only.md) | Install, supervise and check browse/lexical search without GPU sidecars; turn semantic search on or off |
 | [Supervisor config file](supervisor-config.md) | `supervisor.yaml`: keys, sidecar arguments, refusals, child environments |
 | [Supervisor operations](supervisor-operations.md) | Start, stop, restart, autostart, state and control directories, ports, adoption, logs |
 | [Provisioning](provisioning.md) and [Provisioning on the GPU](provisioning-gpu.md) | Models, the CUDA runtime and chunker, the GPU proofs, device rules |
@@ -31,10 +34,11 @@ can do.
 
 - **Pod resume.** The desktop session's
   [autostart](supervisor-operations.md#autostart-at-login) brings everything
-  back. Then run the
+  back. With semantic search on, run the
   [post-provisioning check](health-checks.md#post-provisioning-check) and
   the GPU proofs as in
-  [After a pod resume](provisioning-gpu.md#after-a-pod-resume).
+  [After a pod resume](provisioning-gpu.md#after-a-pod-resume). With it off,
+  use the [Lexical-Only health checks](lexical-only.md#start-and-check-health).
 - **[Rebuilding the GPU embedding binary](provisioning-gpu.md#rebuilding-the-gpu-embedding-binary)**,
   only when provisioning fails on both CUDA runtimes.
 - **Writing the secrets file** and every secret in it: the admin secret
@@ -321,6 +325,9 @@ other channels are read. Then [onboard each bot](visibility.md#bot-onboarding).
 
 ## 4. Embedding sidecar (embedder)
 
+This section applies with semantic search on. With it off, use the
+[Lexical-Only health checks](lexical-only.md#start-and-check-health).
+
 **Model:** `Qwen/Qwen3-Embedding-0.6B` (1024-dimensional vectors)  
 **Server:** the GPU build of TEI (`text-embeddings-router`)  
 **Port:** `embedder.port`, default `8080`, on `127.0.0.1`
@@ -337,6 +344,9 @@ It loads its model offline from `embedder.model`, the hub cache
 [Sidecars](sidecars.md#the-embedder).
 
 ## 5. Chunking sidecar (chunker)
+
+This section applies with semantic search on. With it off, use the
+[Lexical-Only health checks](lexical-only.md#start-and-check-health).
 
 **Model:** `Qwen2.5-7B-Instruct` quantized GGUF, Q5_K_M class, in two split
 parts  
@@ -479,8 +489,12 @@ directory (`serve.state_dir`, or the default
 recall status --state-dir <serve.state_dir>
 ```
 
-A healthy start shows a heartbeat no older than `heartbeat_staleness` and
-every child `running`. With no exits recorded, it reads:
+With semantic search off, use the
+[Lexical-Only CLI/MCP health checks](lexical-only.md#start-and-check-health).
+
+With semantic search on, a healthy start shows a heartbeat no older than
+`heartbeat_staleness` and every child `running`. With no exits recorded,
+it reads:
 
 ```
 supervisor: running, last heartbeat <time>

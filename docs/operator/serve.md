@@ -128,7 +128,12 @@ These rules are not stated there:
 
 ## Release validation
 
-After initial deployment and after every upgrade, run:
+Lexical-Only deployments use the
+[CLI/MCP health checks](lexical-only.md#start-and-check-health) instead of
+this sidecar-dependent validation.
+
+With semantic search on, after initial deployment and after every upgrade,
+run:
 
 ```
 make release-validate

@@ -1,9 +1,9 @@
 package testkit
 
-// Supervisor test harness: runs `recall supervise...` from the
-// hook binary (supervisor_fakes.go) against test-owned directories, waits
-// for child state transitions, inspects the fake child's records and
-// reaps every process it started or observed.
+// Supervisor test harness: runs `recall supervise...` from the hook binary
+// (supervisor_fakes.go), or an opt-in real recall, against test-owned
+// directories. It waits for child state transitions, inspects the fake child's
+// records and reaps every process it started or observed.
 //
 // Scope. One SupervisorHarness is one isolated supervisor installation:
 //
@@ -38,7 +38,7 @@ package testkit
 //     WithSupervisorHarnessDeviceListing) picks another listing, and logs
 //     every run (NvidiaSMICalls).
 //
-// Process tracking. Every process the harness starts (supervisors, CLI
+// Process tracking in default fake mode. Every process the harness starts (supervisors, CLI
 // runs, foreign fakes) is its direct child, recorded at launch and tied
 // to the test process's life (Pdeathsig). Supervised fakes are the
 // supervisor's children, not the harness's; the harness finds them
@@ -57,6 +57,13 @@ package testkit
 //
 // Extending: add methods; keep the environment and cleanup contract
 // above.
+// WithSupervisorHarnessRealServe omits all fake builds and uses the real
+// supervisor's durable child identities instead of fake records. It restricts
+// PATH to an empty test directory and gracefully stops the supervisor before
+// the identity-aware cleanup sweep. An independent subreaper holds a lifetime
+// pipe, so an abrupt test exit also kills and reaps unrecorded real children.
+// StartSupervisedServe returns only the resident's connection metadata, with
+// no second serve or cleanup owner.
 
 import (
 	"context"
@@ -74,6 +81,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/gabemahoney/recall/internal/config"
 	"github.com/gabemahoney/recall/internal/supervise"
@@ -173,11 +182,13 @@ type SupervisorHarness struct {
 	// directories beside their models ("" when the config names none).
 	FakeDir, EmbedderFakeDir, ChunkerFakeDir string
 
-	mu       sync.Mutex
-	env      []string
-	procs    []*SupervisorProcess
-	foreign  []*ForeignFake
-	observed map[int]string // supervised fake pid -> identity, for cleanup
+	mu        sync.Mutex
+	env       []string
+	procs     []*SupervisorProcess
+	foreign   []*ForeignFake
+	observed  map[int]string // supervised child pid -> identity, for cleanup
+	binary    string
+	realServe bool
 }
 
 // SupervisorHarnessOption adjusts NewSupervisorHarness.
@@ -190,6 +201,15 @@ type supervisorHarnessOptions struct {
 	readinessBound time.Duration
 	listing        supervisorfake.DeviceListing
 	configOpts     []SupervisorConfigOption
+	realServe      bool
+}
+
+// WithSupervisorHarnessRealServe uses EnsureRecallBinary without building any
+// fake or sidecar binary. It requires the sidecar-free ServeOnly variant and
+// puts an empty, test-owned directory on PATH. The default remains fake serve
+// with the nvidia-smi stand-in; real mode never installs that stand-in.
+func WithSupervisorHarnessRealServe() SupervisorHarnessOption {
+	return func(o *supervisorHarnessOptions) { o.realServe = true }
 }
 
 // WithSupervisorHarnessConfig passes opts to WriteSupervisorConfig after
@@ -250,11 +270,23 @@ func NewSupervisorHarness(tb testing.TB, opts ...SupervisorHarnessOption) *Super
 	for _, opt := range opts {
 		opt(&o)
 	}
-	bins, err := EnsureSupervisorFakeBinaries()
-	if err != nil {
-		tb.Fatalf("testkit.NewSupervisorHarness: build supervisor fakes: %v", err)
+	var bins SupervisorFakeBinaries
+	var binary string
+	var err error
+	cfgOpts := []SupervisorConfigOption{WithSupervisorFreePorts()}
+	if o.realServe {
+		if o.variant != SupervisorVariantServeOnly {
+			tb.Fatal("real supervised serve requires SupervisorVariantServeOnly")
+		}
+		binary, err = EnsureRecallBinary()
+	} else {
+		bins, err = EnsureSupervisorFakeBinaries()
+		binary = bins.RecallHook
+		cfgOpts = append(cfgOpts, WithSupervisorSidecarBinary(bins.FakeChild))
 	}
-	cfgOpts := []SupervisorConfigOption{WithSupervisorFreePorts(), WithSupervisorSidecarBinary(bins.FakeChild)}
+	if err != nil {
+		tb.Fatalf("testkit.NewSupervisorHarness: build recall: %v", err)
+	}
 	if o.readinessBound != 0 {
 		cfgOpts = append(cfgOpts, WithSupervisorReadinessBound(o.readinessBound))
 	}
@@ -280,6 +312,8 @@ func NewSupervisorHarness(tb testing.TB, opts ...SupervisorHarnessOption) *Super
 		StateDir:        cfg.StateDir,
 		LogDir:          cfg.LogDir,
 		observed:        map[int]string{},
+		binary:          binary,
+		realServe:       o.realServe,
 	}
 	h.ControlDir = config.SupervisorControlDirIn(h.StateHome)
 	if h.LogDir == "" && h.StateDir != "" {
@@ -313,6 +347,13 @@ func NewSupervisorHarness(tb testing.TB, opts ...SupervisorHarnessOption) *Super
 	h.env = append(h.env, ClosedSidecarEnv()...)
 	for _, kv := range o.env {
 		h.setEnv(kv)
+	}
+	if o.realServe {
+		emptyPath := filepath.Join(root, "empty-bin")
+		if err := os.Mkdir(emptyPath, 0o755); err != nil {
+			tb.Fatal(err)
+		}
+		h.setEnv("PATH=" + emptyPath)
 	}
 	// Registered after every temp dir above, so it runs before they are
 	// removed.
@@ -442,11 +483,12 @@ type SupervisorProcess struct {
 	Identity string
 	Args     []string
 
-	cmd      *exec.Cmd
-	stdout   *SafeBuffer
-	stderr   *SafeBuffer
-	done     chan struct{}
-	exitCode int
+	cmd        *exec.Cmd
+	stdout     *SafeBuffer
+	stderr     *SafeBuffer
+	done       chan struct{}
+	exitCode   int
+	signalPipe *os.File // real mode: signals/lifetime to the independent guardian
 }
 
 // Done is closed once the process has exited and been reaped.
@@ -462,7 +504,8 @@ func (p *SupervisorProcess) Exited() bool {
 	}
 }
 
-// ExitCode is the exit status once Done (-1 when a signal ended it).
+// ExitCode is the exit status once Done (-1 when a signal ended a direct
+// child; real mode's guardian reports 128 plus the signal number).
 func (p *SupervisorProcess) ExitCode() int {
 	<-p.done
 	return p.exitCode
@@ -485,12 +528,17 @@ func (p *SupervisorProcess) Wait(tb testing.TB, timeout time.Duration) int {
 	}
 }
 
-// Signal sends sig to the process if it has not been reaped. The
-// process is the harness's own unreaped child, so its PID cannot have
-// been reused.
+// Signal sends sig to the process if it has not been reaped. Fake mode uses
+// the harness's own process handle; real mode forwards through the guardian's
+// pipe to its own process handle. Neither can signal a reused PID or kill the
+// guardian before it has reaped the real children.
 func (p *SupervisorProcess) Signal(sig syscall.Signal) error {
 	if p.Exited() {
 		return nil
+	}
+	if p.signalPipe != nil {
+		_, err := p.signalPipe.Write([]byte{byte(sig)})
+		return err
 	}
 	err := p.cmd.Process.Signal(sig)
 	if errors.Is(err, os.ErrProcessDone) {
@@ -508,12 +556,12 @@ func (p *SupervisorProcess) Kill(tb testing.TB) {
 	p.Wait(tb, supervisorReapWait)
 }
 
-// start launches the hook binary with args and records it. It fails the
+// start launches the selected recall binary with args and records it. It fails the
 // test, starting nothing, when the child's environment or the supervisor
 // config it names could reach a live sidecar (see the file comment).
 func (h *SupervisorHarness) start(args ...string) *SupervisorProcess {
 	h.tb.Helper()
-	cmd := exec.Command(h.Bins.RecallHook, args...)
+	cmd := exec.Command(h.binary, args...)
 	cmd.Env = h.Env()
 	if err := errors.Join(CheckSidecarEnv(cmd.Env), checkSupervisedSidecarEnv(cmd.Env)); err != nil {
 		h.tb.Fatalf("start recall %s: %v", strings.Join(args, " "), err)
@@ -522,8 +570,26 @@ func (h *SupervisorHarness) start(args ...string) *SupervisorProcess {
 	p := &SupervisorProcess{Args: args, cmd: cmd, stdout: &SafeBuffer{}, stderr: &SafeBuffer{}, done: make(chan struct{})}
 	cmd.Stdout, cmd.Stderr = p.stdout, p.stderr
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Pdeathsig: syscall.SIGKILL}
+	var ready *os.File
+	if h.realServe {
+		var err error
+		p.signalPipe, ready, err = supervisorGuardianCommand(cmd)
+		if err != nil {
+			h.tb.Fatal(err)
+		}
+		defer ready.Close()
+	}
 	if err := cmd.Start(); err != nil {
+		for _, f := range cmd.ExtraFiles {
+			_ = f.Close()
+		}
+		if p.signalPipe != nil {
+			_ = p.signalPipe.Close()
+		}
 		h.tb.Fatalf("start recall %s: %v", strings.Join(args, " "), err)
+	}
+	for _, f := range cmd.ExtraFiles {
+		_ = f.Close()
 	}
 	p.PID = cmd.Process.Pid
 	p.Identity, _ = supervise.ProcessIdentity(p.PID) // "" if it already exited; it is reaped by Wait either way
@@ -534,14 +600,176 @@ func (h *SupervisorHarness) start(args ...string) *SupervisorProcess {
 		_ = cmd.Wait()
 		p.exitCode = cmd.ProcessState.ExitCode()
 		close(p.done)
+		if p.signalPipe != nil {
+			_ = p.signalPipe.Close()
+		}
 	}()
+	if ready != nil {
+		// Registered in procs before waiting, so failed handshakes still
+		// have normal cleanup as well as the independent lifetime pipe.
+		type identity struct {
+			PID      int
+			Identity string
+		}
+		var child identity
+		read := make(chan error, 1)
+		go func() { read <- json.NewDecoder(ready).Decode(&child) }()
+		select {
+		case err := <-read:
+			if err != nil {
+				h.tb.Fatalf("supervisor guardian startup: %v; %s", err, p.Stderr())
+			}
+		case <-time.After(supervisorReapWait):
+			h.tb.Fatal("supervisor guardian startup timed out")
+		}
+		p.PID, p.Identity = child.PID, child.Identity
+	}
 	return p
+}
+
+// The guardian is a re-execution of the test binary, never a replacement
+// recall. Its sole pipe writer stays in the test process (close-on-exec).
+// EOF therefore works even on SIGKILL or a go test timeout without Cleanup.
+// Becoming a subreaper BEFORE launch also owns children orphaned before the
+// supervisor can write their identities to state. It intentionally has no
+// parent-death signal: it must survive long enough to reap the real tree.
+const (
+	supervisorGuardianArg     = "--recall-test-supervisor-guardian"
+	supervisorGuardianFailure = 125
+)
+
+func init() {
+	if len(os.Args) >= 3 && os.Args[1] == supervisorGuardianArg {
+		os.Exit(runSupervisorGuardian())
+	}
+}
+
+func supervisorGuardianCommand(cmd *exec.Cmd) (*os.File, *os.File, error) {
+	testBin, err := os.Executable()
+	if err != nil {
+		return nil, nil, err
+	}
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		return nil, nil, err
+	}
+	ready, report, err := os.Pipe()
+	if err != nil {
+		_ = reader.Close()
+		_ = writer.Close()
+		return nil, nil, err
+	}
+	cmd.Args = append([]string{testBin, supervisorGuardianArg, cmd.Path}, cmd.Args[1:]...)
+	cmd.Path = testBin
+	cmd.ExtraFiles = []*os.File{reader, report}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	return writer, ready, nil
+}
+
+func runSupervisorGuardian() int {
+	control := os.NewFile(3, "supervisor-lifetime")
+	report := os.NewFile(4, "supervisor-identity")
+	syscall.CloseOnExec(3)
+	syscall.CloseOnExec(4)
+	if err := unix.Prctl(unix.PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0); err != nil {
+		fmt.Fprintln(os.Stderr, "supervisor guardian subreaper:", err)
+		return supervisorGuardianFailure // fail before starting any real process
+	}
+	cmd := exec.Command(os.Args[2], os.Args[3:]...)
+	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		fmt.Fprintln(os.Stderr, "supervisor guardian launch:", err)
+		return supervisorGuardianFailure
+	}
+	id, _ := supervise.ProcessIdentity(cmd.Process.Pid)
+	if err := json.NewEncoder(report).Encode(struct {
+		PID      int
+		Identity string
+	}{cmd.Process.Pid, id}); err != nil {
+		_ = cmd.Process.Kill() // own unreaped child, including failed handshake
+	}
+	_ = report.Close()
+	go func() {
+		var sig [1]byte
+		for {
+			if _, err := control.Read(sig[:]); err != nil {
+				_ = cmd.Process.Kill() // EOF: prevent further launches first
+				return
+			}
+			_ = cmd.Process.Signal(syscall.Signal(sig[0]))
+		}
+	}()
+	_ = cmd.Wait()
+	// With the supervisor reaped, its surviving children are now ours.
+	// Reuse the existing /proc helpers, verify both start identity and
+	// direct parentage, and reap only our children. Re-scan for descendants
+	// reparented by each kill; ECHILD, never an empty scan, proves completion.
+	deadline := time.Now().Add(supervisorReapWait)
+	for {
+		for {
+			pid, err := syscall.Wait4(-1, nil, syscall.WNOHANG, nil)
+			if errors.Is(err, syscall.ECHILD) {
+				if cmd.ProcessState.ExitCode() < 0 {
+					return 128 + int(cmd.ProcessState.Sys().(syscall.WaitStatus).Signal())
+				}
+				return cmd.ProcessState.ExitCode()
+			}
+			if err != nil || pid == 0 {
+				break
+			}
+		}
+		for pid, id := range ProcessDescendants(os.Getpid()) {
+			st, err := ReadProcStat(pid)
+			if err == nil && st.PPID == os.Getpid() && ProcessMatches(pid, id) {
+				// No concurrent Wait reaps an adopted child, so its PID
+				// cannot be reused between verification and this signal.
+				_ = syscall.Kill(pid, syscall.SIGKILL)
+			}
+		}
+		if !time.Now().Before(deadline) {
+			fmt.Fprintln(os.Stderr, "supervisor guardian: children remain after cleanup deadline")
+			return supervisorGuardianFailure
+		}
+		time.Sleep(supervisorHarnessPoll)
+	}
 }
 
 // StartSupervisor starts `recall supervise run` and returns at once.
 func (h *SupervisorHarness) StartSupervisor() *SupervisorProcess {
 	h.tb.Helper()
 	return h.start("supervise", "run")
+}
+
+// StartSupervisedServe launches the real supervisor and waits for its recorded
+// serve to own the listener with the recorded start identity. The returned
+// ServeHarness is connection metadata only: Cmd is nil, Close is a no-op, and
+// SupervisorHarness alone owns teardown, including failed readiness. Write all
+// deployment config before calling; secrets must share the supervisor's config
+// home so every CLI and resident process uses the same files.
+func (h *SupervisorHarness) StartSupervisedServe(secrets *WrittenSecrets) *ServeHarness {
+	h.tb.Helper()
+	if !h.realServe || secrets == nil || secrets.ConfigHome != h.Config.ConfigHome {
+		h.tb.Fatal("StartSupervisedServe requires real mode and secrets in the supervisor config home")
+	}
+	for _, kv := range secrets.Env {
+		h.setEnv(kv)
+	}
+	p := h.StartSupervisor()
+	h.WaitServe("real serve owns its listener", DefaultReadinessTimeout, func(cs supervise.ChildState) bool {
+		if p.Exited() {
+			h.tb.Fatalf("supervisor exited before serve readiness: %s", p.Stderr())
+		}
+		if cs.State != supervise.ChildRunning || !ProcessMatches(cs.PID, cs.StartIdentity) {
+			return false
+		}
+		holder, err := LoopbackPortHolder(cs.PID, h.Port)
+		return err == nil && holder == PortHeldByProcess && ProcessMatches(cs.PID, cs.StartIdentity)
+	})
+	return &ServeHarness{
+		StateDir: h.StateDir, MCPPort: h.Port, MCPURL: supervise.LoopbackURL(h.Port),
+		BinPath: h.binary, Env: h.Env(), Secrets: secrets, Output: &SafeBuffer{},
+	}
 }
 
 // SupervisorCLIResult is one finished `recall` run.
@@ -1065,16 +1293,32 @@ func (h *SupervisorHarness) reap() {
 	procs := append([]*SupervisorProcess(nil), h.procs...)
 	foreign := append([]*ForeignFake(nil), h.foreign...)
 	h.mu.Unlock()
+	if h.realServe {
+		// Let the real supervisor stop and reap its child, even when startup
+		// failed. The identity-aware sweep below remains the fallback.
+		for _, p := range procs {
+			if !p.Exited() {
+				_ = p.Signal(syscall.SIGTERM)
+				select {
+				case <-p.done:
+				case <-time.After(supervisorReapWait):
+				}
+			}
+		}
+	}
 
 	// Supervisors first, so none launches a fake behind the sweep below.
 	for _, p := range procs {
 		if !p.Exited() {
-			_ = p.cmd.Process.Kill()
+			_ = p.Signal(syscall.SIGKILL)
 		}
 	}
 	for _, p := range procs {
 		select {
 		case <-p.done:
+			if p.signalPipe != nil && p.exitCode == supervisorGuardianFailure {
+				h.tb.Errorf("cleanup: supervisor guardian failed: %s", p.Stderr())
+			}
 		case <-time.After(supervisorReapWait):
 			h.tb.Errorf("cleanup: recall pid %d (%s) not reaped within %s", p.PID, strings.Join(p.Args, " "), supervisorReapWait)
 		}

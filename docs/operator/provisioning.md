@@ -24,6 +24,12 @@ are in [Provisioning on the GPU](provisioning-gpu.md).
 
 ## Before you start
 
+These GPU pre-checks and provisioning steps apply to deployments with
+semantic search on. For deployments with semantic search off, use the
+[Lexical-Only Deployment](lexical-only.md); it needs none of this
+provisioning and works without a GPU, with a non-NVIDIA GPU, or with an
+NVIDIA device under 8 GB.
+
 The commands below use these placeholders. Replace them with absolute paths
 on your host; they go into your own `supervisor.yaml`, never into a tracked
 file. From the README, `<recall sidecar dir>` is `$SIDECARS`,
