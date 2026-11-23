@@ -234,15 +234,15 @@ func TestTopicsEmbedding_HTTPOverLimitSplitsBeforeFailure(t *testing.T) {
 	if refused != testkit.TopicEmbedSingle {
 		t.Fatalf("split refused %d inputs, want only oversized one", refused)
 	}
-	r := teSearch(t, d.Serve, tsInMode(testkit.TopicSemanticQuery, testkit.TopicModeArg(core.TopicSearchModeSemantic)), kvBot(d))
+	r := teSingleSearchPage(t, teSearch(t, d.Serve, tsInMode(testkit.TopicSemanticQuery, testkit.TopicModeArg(core.TopicSearchModeSemantic)), kvBot(d)))
 	tsRequireHits(t, "HTTP ordinary mates only", r, false, kvHits(key, testkit.TopicAddValueFirst, testkit.TopicAddValueSecond))
 	if r.Search.NotYetSearchable == nil || *r.Search.NotYetSearchable != testkit.TopicEmbedSingle {
 		t.Fatalf("HTTP failed count=%+v", r.Search)
 	}
 	teStatusCounts(t, d, d.Admin(), true, 0, testkit.TopicEmbedSingle, 0)
-	lexical := teSearch(t, d.Serve, testkit.TopicRequest{Op: testkit.TopicOpSearch, Key: testkit.TopicKeyArg(key), Text: testkit.TopicTextArg(testkit.TopicSemanticQuery), Mode: testkit.TopicModeArg(core.TopicSearchModeLexical)}, kvBot(d))
+	lexical := teSingleSearchPage(t, teSearch(t, d.Serve, testkit.TopicRequest{Op: testkit.TopicOpSearch, Key: testkit.TopicKeyArg(key), Text: testkit.TopicTextArg(testkit.TopicSemanticQuery), Mode: testkit.TopicModeArg(core.TopicSearchModeLexical)}, kvBot(d)))
 	tsRequireHits(t, "oversized value remains lexical", lexical, true, kvHits(key, testkit.TopicWorkerOverLimitLexicalValue))
-	hybrid := teSearch(t, d.Serve, tsInMode(testkit.TopicSemanticQuery, testkit.TopicModeArg(core.TopicSearchModeHybrid)), kvBot(d))
+	hybrid := teSingleSearchPage(t, teSearch(t, d.Serve, tsInMode(testkit.TopicSemanticQuery, testkit.TopicModeArg(core.TopicSearchModeHybrid)), kvBot(d)))
 	tsRequireHits(t, "hybrid combines semantic mates and lexical-only failed value", hybrid, false, kvHits(key, values...))
 	if hybrid.Search.NotYetSearchable == nil || *hybrid.Search.NotYetSearchable != testkit.TopicEmbedSingle {
 		t.Fatalf("hybrid hid its lexical-only failed value count: %+v", hybrid.Search)
@@ -336,6 +336,12 @@ func teSearch(t *testing.T, srv *testkit.ServeHarness, req testkit.TopicRequest,
 	if r.Rejected() || r.Search == nil {
 		t.Fatalf("search did not answer: %s", r.ErrorText)
 	}
+	return r
+}
+
+// teSingleSearchPage requires the small Catch-Up fixtures to be complete.
+func teSingleSearchPage(t *testing.T, r testkit.TopicResult) testkit.TopicResult {
+	t.Helper()
 	if r.NextCursor() != "" {
 		t.Fatal("small embedding fixture unexpectedly needs another search page")
 	}
@@ -427,7 +433,7 @@ func TestTopicsEmbedding_AllOperationsDuringOutageAndRecovery(t *testing.T) {
 	for _, mode := range []string{core.TopicSearchModeSemantic, core.TopicSearchModeHybrid} {
 		tg.refusal(t, ctx, tsInMode(testkit.TopicSemanticQuery, testkit.TopicModeArg(mode)), kvBot(d), core.TopicTextEmbedderUnavailable)
 	}
-	tsRequireHits(t, "lexical survives", tsSearch(t, ctx, tg, tsLexical(testkit.TopicSemanticQuery), kvBot(d)), false, []testkit.TopicSearchHit{{DisplayKey: key, Value: testkit.TopicSemanticQuery}})
+	tsRequireHits(t, "lexical survives", teSingleSearchPage(t, tsSearch(t, ctx, tg, tsLexical(testkit.TopicSemanticQuery), kvBot(d))), false, []testkit.TopicSearchHit{{DisplayKey: key, Value: testkit.TopicSemanticQuery}})
 	tei.SetHealthy(true)
 	tei.SetEmbedOutage(false)
 	testkit.WaitTopicEmbedded(t, d.StateDir)
@@ -435,7 +441,7 @@ func TestTopicsEmbedding_AllOperationsDuringOutageAndRecovery(t *testing.T) {
 		t.Fatalf("recovered worker vectors=%d; want %d", got, testkit.TopicEmbedSingle)
 	}
 	for _, mode := range []string{core.TopicSearchModeSemantic, core.TopicSearchModeHybrid} {
-		p := tsSearch(t, ctx, tg, tsInMode(testkit.TopicSemanticQuery, testkit.TopicModeArg(mode)), kvBot(d))
+		p := teSingleSearchPage(t, tsSearch(t, ctx, tg, tsInMode(testkit.TopicSemanticQuery, testkit.TopicModeArg(mode)), kvBot(d)))
 		tsRequireHits(t, mode+" recovers off-stored value", p, false, kvHits(key, testkit.TopicSemanticQuery))
 		if p.Search.NotYetSearchable == nil || *p.Search.NotYetSearchable != 0 {
 			t.Fatal("recovery did not drain pending values without restart")
