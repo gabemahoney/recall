@@ -192,21 +192,20 @@ func TestTopicsEmbedding_RefusedValueStatusAndSearchability(t *testing.T) {
 	}
 }
 
-// The real HTTP client forbids truncation and isolates the oversized input
-// after the fake TEI refuses its mixed batch whole.
+// On-start Catch-Up terminates after the real HTTP client isolates an
+// off-stored oversized input; the refused value keeps its lexical result.
 func TestTopicsEmbedding_HTTPOverLimitSplitsBeforeFailure(t *testing.T) {
 	t.Parallel()
 	tei := testkit.StartFakeTEIServer(t)
 	tei.SetInputLimit(testkit.TopicWorkerInputLimit)
 	d := testkit.StartStatusDeployment(t, testkit.MatrixOptions{NoStart: true})
-	testkit.WithConfigModel(t, d.StateDir, tei.ModelID())
 	testkit.WithActiveModelInDB(t, d.StateDir, tei.ModelID())
 	d.SetEnv(t, config.EmbedderEnvVar+"="+config.EmbedderTierTEI, config.TEIEndpointEnvVar+"="+tei.URL)
 	key := testkit.TopicStoreKeys[0].Written
 	values := []string{testkit.TopicAddValueFirst, testkit.TopicWorkerOverLimitLexicalValue, testkit.TopicAddValueSecond}
-	r := d.TopicOn(t, t.Context(), testkit.StatusSurfaceCLI, topicAddReq(key, values...), kvBot(d))
-	if r.Rejected() {
-		t.Fatal(r.ErrorText)
+	teStoreWhileOff(t, d, tei.ModelID(), topicAddReq(key, values...))
+	if calls := tei.EmbedRequests(); calls != 0 {
+		t.Fatalf("off resident embedded stored values: %d requests", calls)
 	}
 	d.Start(t)
 	testkit.WaitTopicEmbeddingCounts(t, d.StateDir, "HTTP batch mates embedded and oversized input failed", func(s store.TopicAdminStatus) bool { return s.Pending == 0 && s.Failed == testkit.TopicEmbedSingle })
@@ -235,16 +234,90 @@ func TestTopicsEmbedding_HTTPOverLimitSplitsBeforeFailure(t *testing.T) {
 	if refused != testkit.TopicEmbedSingle {
 		t.Fatalf("split refused %d inputs, want only oversized one", refused)
 	}
-	r = teSearch(t, d.Serve, tsInMode(testkit.TopicSemanticQuery, testkit.TopicModeArg(core.TopicSearchModeSemantic)), kvBot(d))
+	r := teSearch(t, d.Serve, tsInMode(testkit.TopicSemanticQuery, testkit.TopicModeArg(core.TopicSearchModeSemantic)), kvBot(d))
 	tsRequireHits(t, "HTTP ordinary mates only", r, false, kvHits(key, testkit.TopicAddValueFirst, testkit.TopicAddValueSecond))
 	if r.Search.NotYetSearchable == nil || *r.Search.NotYetSearchable != testkit.TopicEmbedSingle {
 		t.Fatalf("HTTP failed count=%+v", r.Search)
 	}
 	teStatusCounts(t, d, d.Admin(), true, 0, testkit.TopicEmbedSingle, 0)
+	lexical := teSearch(t, d.Serve, testkit.TopicRequest{Op: testkit.TopicOpSearch, Key: testkit.TopicKeyArg(key), Text: testkit.TopicTextArg(testkit.TopicSemanticQuery), Mode: testkit.TopicModeArg(core.TopicSearchModeLexical)}, kvBot(d))
+	tsRequireHits(t, "oversized value remains lexical", lexical, true, kvHits(key, testkit.TopicWorkerOverLimitLexicalValue))
 	hybrid := teSearch(t, d.Serve, tsInMode(testkit.TopicSemanticQuery, testkit.TopicModeArg(core.TopicSearchModeHybrid)), kvBot(d))
 	tsRequireHits(t, "hybrid combines semantic mates and lexical-only failed value", hybrid, false, kvHits(key, values...))
 	if hybrid.Search.NotYetSearchable == nil || *hybrid.Search.NotYetSearchable != testkit.TopicEmbedSingle {
 		t.Fatalf("hybrid hid its lexical-only failed value count: %+v", hybrid.Search)
+	}
+	teWaitCatchUpEnded(t, d)
+}
+
+// An off resident holds its start-time switch while the next-start config is
+// on. One-shot CLI writes then store values without any resident embed worker.
+func teStoreWhileOff(t *testing.T, d *testkit.MatrixDeployment, model string, req testkit.TopicRequest) {
+	t.Helper()
+	testkit.WithSemanticSearchConfig(t, d.StateDir, "off", model)
+	d.Start(t)
+	testkit.WithSemanticSearchConfig(t, d.StateDir, "on", model)
+	r := d.TopicOn(t, t.Context(), testkit.StatusSurfaceCLI, req, kvBot(d))
+	want := core.TopicAddResult{Outcomes: make([]string, len(req.Values))}
+	for i := range want.Outcomes {
+		want.Outcomes[i] = core.TopicOutcomeStored
+	}
+	requireCanonical(t, "stored during off resident", r, want)
+	resident, err := testkit.RunMCPTopic(t.Context(), d.Serve, tsInMode(testkit.TopicSemanticQuery, nil), kvBot(d))
+	if err != nil || !resident.Rejected() || resident.ErrorText != core.TopicTextSemanticSearchOff {
+		t.Fatalf("resident did not remain off: %+v, %v", resident, err)
+	}
+	if counts := testkit.TopicEmbeddingCounts(t, d.StateDir); counts.Pending != int64(len(req.Values)) || counts.Failed != 0 {
+		t.Fatalf("off-stored backlog = %+v; want %d pending", counts, len(req.Values))
+	}
+	d.Stop(t)
+}
+
+func teWaitCatchUpEnded(t *testing.T, d *testkit.MatrixDeployment) {
+	t.Helper()
+	testkit.WaitTopicCondition(t, "Catch-Up finishes after worker outcomes", func() (bool, string) {
+		r := readScopedOnce(t, t.Context(), d, scopedCaller{caller: d.Admin()})
+		if sign := statusesSign(r.statuses); sign != "" {
+			return false, sign
+		}
+		for _, st := range r.statuses {
+			if st.CatchUp != nil {
+				return false, fmt.Sprintf("Catch-Up=%+v", st.CatchUp)
+			}
+		}
+		if err := testkit.CheckStatusEquivalence(r.statuses); err != nil {
+			t.Fatal(err)
+		}
+		teAssertCatchUpStatus(t, r, nil, false)
+		return true, ""
+	})
+}
+
+func teAssertCatchUpStatus(t *testing.T, r scopedRead, want *availability.CatchUpProgress, down bool) {
+	t.Helper()
+	keys := testkit.StatusTopLevelKeysAdminTopics
+	if down {
+		keys = testkit.StatusKeysWith(keys, testkit.StatusFieldQueryModesServed)
+	}
+	if want != nil {
+		keys = testkit.StatusKeysWith(keys, testkit.StatusFieldCatchUp)
+	}
+	for surface, st := range r.statuses {
+		assertJSONKeys(t, surface, r.raw[surface], "", keys)
+		if want != nil {
+			assertJSONKeys(t, surface, r.raw[surface], testkit.StatusFieldCatchUp, testkit.CatchUpProgressKeys)
+		}
+		if !reflect.DeepEqual(st.CatchUp, want) {
+			t.Fatalf("%s Catch-Up=%+v; want %+v", surface, st.CatchUp, want)
+		}
+		query, ingest := availability.PathStatus{State: availability.StateOperational}, availability.PathStatus{State: availability.StateOperational}
+		if down {
+			query = availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonEmbedderDown}
+			ingest = query
+		}
+		if st.Query != query || st.Ingest != ingest {
+			t.Fatalf("%s paths: query=%+v ingest=%+v; want %+v / %+v", surface, st.Query, st.Ingest, query, ingest)
+		}
 	}
 }
 
@@ -262,6 +335,9 @@ func teSearch(t *testing.T, srv *testkit.ServeHarness, req testkit.TopicRequest,
 	r := pair[testkit.StatusSurfaceCLI]
 	if r.Rejected() || r.Search == nil {
 		t.Fatalf("search did not answer: %s", r.ErrorText)
+	}
+	if r.NextCursor() != "" {
+		t.Fatal("small embedding fixture unexpectedly needs another search page")
 	}
 	return r
 }
@@ -301,6 +377,11 @@ func TestTopicsEmbedding_AllOperationsDuringOutageAndRecovery(t *testing.T) {
 	testkit.WithConfigModel(t, d.StateDir, tei.ModelID())
 	testkit.WithActiveModelInDB(t, d.StateDir, tei.ModelID())
 	d.SetEnv(t, config.EmbedderEnvVar+"="+config.EmbedderTierTEI, config.TEIEndpointEnvVar+"="+tei.URL)
+	key := testkit.TopicSemanticKeyA
+	teStoreWhileOff(t, d, tei.ModelID(), topicAddReq(key, testkit.TopicSemanticQuery))
+	// An embed-only outage holds the durable backlog without changing health
+	// status. Keep that same owner and value through both operation scripts.
+	tei.SetEmbedOutage(true)
 	d.Start(t)
 	if testkit.TopicCurrentModel(t, d.StateDir) != tei.ModelID() {
 		t.Fatal("serve did not record its resolved model")
@@ -309,7 +390,9 @@ func TestTopicsEmbedding_AllOperationsDuringOutageAndRecovery(t *testing.T) {
 	run := func(label string, down bool) {
 		t.Helper()
 		tei.SetHealthy(!down)
-		tei.SetEmbedOutage(down)
+		if down {
+			tei.SetEmbedOutage(true)
+		}
 		var transcript []string
 		for _, surface := range pgSurfaces {
 			for i, req := range testkit.TopicLoggingSuccessScript(testkit.TopicSearchWordA, true) {
@@ -330,14 +413,13 @@ func TestTopicsEmbedding_AllOperationsDuringOutageAndRecovery(t *testing.T) {
 		}
 	}
 	run("up", false)
+	teStatusCounts(t, d, d.Admin(), true, testkit.TopicEmbedSingle, 0, 0)
+	teAssertCatchUpStatus(t, readScoped(t, t.Context(), d, scopedCaller{caller: d.Admin()}),
+		&availability.CatchUpProgress{InProgress: true, Total: testkit.TopicEmbedSingle}, false)
 	run("down", true)
+	teAssertCatchUpStatus(t, readScoped(t, t.Context(), d, scopedCaller{caller: d.Admin()}), nil, true)
 	// A lexical match exists, proving hybrid cannot silently fall back.
 	ctx := t.Context()
-	key := testkit.TopicSemanticKeyA
-	r := d.TopicOn(t, ctx, testkit.StatusSurfaceMCP, topicAddReq(key, testkit.TopicSemanticQuery), kvBot(d))
-	if r.Rejected() || r.Add == nil {
-		t.Fatal("outage add failed")
-	}
 	if counts := testkit.TopicEmbeddingCounts(t, d.StateDir); counts.Pending != testkit.TopicEmbedSingle || counts.Failed != 0 {
 		t.Fatalf("outage changed pending to failed: %+v", counts)
 	}
@@ -349,12 +431,17 @@ func TestTopicsEmbedding_AllOperationsDuringOutageAndRecovery(t *testing.T) {
 	tei.SetHealthy(true)
 	tei.SetEmbedOutage(false)
 	testkit.WaitTopicEmbedded(t, d.StateDir)
+	if got := testkit.TopicVectorCount(t, d.StateDir, tei.ModelID()); got != testkit.TopicEmbedSingle {
+		t.Fatalf("recovered worker vectors=%d; want %d", got, testkit.TopicEmbedSingle)
+	}
 	for _, mode := range []string{core.TopicSearchModeSemantic, core.TopicSearchModeHybrid} {
 		p := tsSearch(t, ctx, tg, tsInMode(testkit.TopicSemanticQuery, testkit.TopicModeArg(mode)), kvBot(d))
+		tsRequireHits(t, mode+" recovers off-stored value", p, false, kvHits(key, testkit.TopicSemanticQuery))
 		if p.Search.NotYetSearchable == nil || *p.Search.NotYetSearchable != 0 {
 			t.Fatal("recovery did not drain pending values without restart")
 		}
 	}
+	teWaitCatchUpEnded(t, d)
 }
 
 // A one-shot-only state has never run startup reconciliation.

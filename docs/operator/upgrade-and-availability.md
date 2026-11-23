@@ -13,9 +13,18 @@ is absent, `recall` handles this automatically on startup: it compares the
 configured model against the recorded active model in the database and
 enters upgrade mode when they differ.
 
-Until it completes, message queries and ingest are refused (see
-[During the upgrade window](#during-the-upgrade-window)). The startup routes
-and crash safety are in the
+An off-to-on start with a different configured model follows this same
+upgrade; use the [turn-on procedure](lexical-only.md#turn-semantic-search-on-or-off)
+for provisioning and restart steps. Until message re-embedding completes,
+all message-query modes (browse, lexical, semantic and hybrid) and ingest
+are refused ([During the upgrade window](#during-the-upgrade-window)).
+Messages stored while off are included and become semantically searchable
+afterwards when the embedder is up.
+
+See [Topics during a model upgrade](#topics-during-a-model-upgrade) for
+Topic behavior, subject to the
+[Catch-Up cancelled-upgrade limit](../architecture/semantic-search.md#ending-and-shutdown).
+The startup routes and crash safety are in the
 [model upgrade architecture](../architecture/model-upgrade.md).
 
 ## Turning semantic search off during an unfinished upgrade

@@ -48,8 +48,11 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"os"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -58,6 +61,8 @@ import (
 
 	"github.com/gabemahoney/recall/internal/availability"
 	"github.com/gabemahoney/recall/internal/config"
+	"github.com/gabemahoney/recall/internal/core"
+	"github.com/gabemahoney/recall/internal/coretype"
 	"github.com/gabemahoney/recall/internal/embed/fake"
 	"github.com/gabemahoney/recall/internal/upgrade"
 	"github.com/gabemahoney/recall/testkit"
@@ -108,17 +113,52 @@ func TestUpgradeOfflineWindow_RefusalOnAllSurfacesPlusStandaloneCLI(t *testing.T
 		t.Fatalf("NewFakeConceptTable: %v", err)
 	}
 
-	// Seed under the OLD model. Small corpus so the engine reaches
-	// the pause gate quickly.
+	// Begin on Alpha, then store messages while semantic search is off.
 	testkit.WithActiveModelInDB(t, dir, oldModel)
-	items := buildDurableProgressCorpus(offlineRefusalCorpusSize)
-	seed := testkit.SeedUpgradeCorpus(t, dir, ct, oldModel, items)
-	wantTotal := seed.EmbeddingCount
-
-	// Config → NEW model so DecideStartup routes to upgrade.
-	testkit.WithConfigModel(t, dir, newModel)
-
+	items := testkit.DefaultUpgradeCorpusItems()
+	seed := testkit.SeedUpgradeCorpus(t, dir, ct, oldModel, items[:offlineRefusalCorpusSize])
 	llmSrv := startFakeLlamaServer(t)
+	testkit.WithSemanticSearchConfig(t, dir, "on", oldModel)
+	on, err := testkit.StartServe(t, testkit.ServeOptions{StateDir: dir, Env: []string{
+		fake.EnvFakeModelID + "=" + oldModel,
+		fmt.Sprintf("%s=0x%016x", fake.EnvFakeBasisSeed, testkit.UpgradeFakeSeedAlpha),
+		config.LLMEndpointEnvVar + "=" + llmSrv.URL,
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := on.Close(); err != nil {
+		t.Fatal(err)
+	}
+	testkit.WithSemanticSearchConfig(t, dir, "off", oldModel)
+	off, err := testkit.StartServe(t, testkit.ServeOptions{StateDir: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored := testkit.OpenStateForInspection(t, dir)
+	allIDs := slices.Clone(seed.ItemIDs)
+	for i, item := range items[offlineRefusalCorpusSize:] {
+		row, err := stored.InsertItem(t.Context(), coretype.Item{
+			Source: testkit.UpgradeCorpusSource, ExternalID: item.ExternalID, Scope: item.Scope,
+			Text: item.Text, Author: "upgrade-seed", Timestamp: time.Unix(1_800_000_100+int64(i), 0).UTC(), MetadataJSON: "{}",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		allIDs = append(allIDs, row.ID)
+	}
+	// Off-period rows have no vectors; the subsequent upgrade must cover them.
+	if got := testkit.CountEmbeddingsByModel(t, stored.DB()); !reflect.DeepEqual(got, map[string]int{oldModel: seed.EmbeddingCount}) {
+		t.Fatalf("off-period embeddings=%v", got)
+	}
+	if err := stored.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := off.Close(); err != nil {
+		t.Fatal(err)
+	}
+	wantTotal := len(allIDs) + 1 // Every stored item plus the original chunk.
+	testkit.WithSemanticSearchConfig(t, dir, "on", newModel)
 	seedHex := fmt.Sprintf("0x%016x", newSeed)
 
 	// Pre-flip pause gate — the file's existence is the "go" signal.
@@ -170,7 +210,7 @@ func TestUpgradeOfflineWindow_RefusalOnAllSurfacesPlusStandaloneCLI(t *testing.T
 	// -----------------------------------------------------------------
 	t.Run("mid_window_refusal_all_surfaces", func(t *testing.T) {
 		assertMidWindowCLIStatus(t, rootCtx, h, wantReason, pausedRow)
-		assertMidWindowMCPQueryRefused(t, rootCtx, h, wantReason)
+		assertMidWindowQueriesRefused(t, rootCtx, h, wantReason)
 		assertMidWindowMCPAnnotateRefused(t, rootCtx, h, wantReason)
 		assertMidWindowStandaloneCLIQueryRefused(t, rootCtx, dir, baseEnv, wantReason)
 		assertMidWindowStandaloneCLIAnnotateRefused(t, rootCtx, dir, baseEnv, wantReason)
@@ -185,6 +225,13 @@ func TestUpgradeOfflineWindow_RefusalOnAllSurfacesPlusStandaloneCLI(t *testing.T
 		t.Fatalf("write pause-before-flip gate: %v", err)
 	}
 	waitForUpgradeCompletion(t, rootCtx, insp.DB(), h.Output)
+	if active, ok := testkit.ReadActiveModelIDFromDB(t, insp); !ok || active != newModel {
+		t.Fatalf("active model=%q present=%v; want %q", active, ok, newModel)
+	}
+	gotItems, gotChunks, err := insp.EmbeddingIDsByModel(rootCtx, newModel)
+	if err != nil || !slices.Equal(gotItems, allIDs) || !slices.Equal(gotChunks, []int64{seed.ChunkID}) {
+		t.Fatalf("new-model vectors: items=%v chunks=%v err=%v; want items=%v chunk=%d", gotItems, gotChunks, err, allIDs, seed.ChunkID)
+	}
 
 	// -----------------------------------------------------------------
 	// Phase D: post-completion — every surface operates normally.
@@ -193,6 +240,41 @@ func TestUpgradeOfflineWindow_RefusalOnAllSurfacesPlusStandaloneCLI(t *testing.T
 		assertPostCompletionCLIStatus(t, rootCtx, h)
 		assertPostCompletionMCPQueryOK(t, rootCtx, h)
 		assertPostCompletionStandaloneCLIQueryOK(t, rootCtx, dir, baseEnv)
+		standalone, err := testkit.NewCLIOnlyHarness(dir, baseEnv)
+		if err != nil {
+			t.Fatal(err)
+		}
+		chains := map[string][]*core.Page{}
+		for _, target := range []struct {
+			h       *testkit.ServeHarness
+			surface string
+			label   string
+		}{{h, testkit.StatusSurfaceCLI, "cli"}, {h, testkit.StatusSurfaceMCP, "mcp"}, {standalone, testkit.StatusSurfaceCLI, "standalone cli"}} {
+			k := 1
+			req := testkit.SurfaceRequest{Mode: "semantic", Text: "release bug developer guide", K: &k}
+			d := &testkit.MatrixDeployment{StateDir: dir, CLI: target.h, Serve: target.h}
+			chains[target.label] = matrixWalk(t, rootCtx, d, target.surface, req)
+			seen := constituentIDs(chains[target.label]...)
+			for _, id := range allIDs[offlineRefusalCorpusSize:] {
+				if !seen[id] {
+					t.Errorf("%s semantic result chain missed off-period item %d (seen=%v)", target.label, id, seen)
+				}
+			}
+		}
+		for label, pages := range chains {
+			if len(pages) != len(chains["cli"]) {
+				t.Fatalf("%s semantic chain has %d pages; CLI has %d", label, len(pages), len(chains["cli"]))
+			}
+		}
+		for i := range chains["cli"] {
+			pages := map[string]*core.Page{}
+			for label, chain := range chains {
+				pages[label] = chain[i]
+			}
+			if err := testkit.CheckEquivalence(pages, equivEpsilon); err != nil {
+				t.Errorf("post-upgrade semantic page %d: %v", i+1, err)
+			}
+		}
 	})
 }
 
@@ -274,6 +356,21 @@ func assertMidWindowCLIStatus(t *testing.T, ctx context.Context, h *testkit.Serv
 	// paused row. Because Status() already asserted cross-surface
 	// field-identical, both carry the same values.
 	cli := statuses[testkit.StatusSurfaceCLI]
+	for surface, status := range statuses {
+		if status.CatchUp != nil {
+			t.Errorf("%s: catch_up present during model upgrade: %+v", surface, status.CatchUp)
+		}
+	}
+	outputs := captureStatusOutputsUntilProbesAnswer(ctx, t, h, testkit.SurfaceCaller{})
+	for _, surface := range []string{testkit.StatusGoldenCLIJSON, testkit.StatusGoldenMCPText} {
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(outputs[surface], &fields); err != nil {
+			t.Fatal(err)
+		}
+		if _, exists := fields["catch_up"]; exists {
+			t.Errorf("%s: catch_up must be omitted during model upgrade: %s", surface, outputs[surface])
+		}
+	}
 	if cli.Upgrade == nil || !cli.Upgrade.InProgress {
 		t.Fatalf("mid-window CLI status: Upgrade block absent or InProgress=false: %+v", cli.Upgrade)
 	}
@@ -297,33 +394,34 @@ func assertMidWindowCLIStatus(t *testing.T, ctx context.Context, h *testkit.Serv
 	}
 }
 
-// assertMidWindowMCPQueryRefused asserts recall_query returns
-// IsError=true with the bare reason as the tool text FOLLOWED by the
-// adjacent request_id line in the SAME TextContent. A fresh query
-// (no cursor) always mints an id, so the payload is
-// `<reason>\nrequest_id: <uuid>`: the reason bytes are pinned EXACTLY as
-// the prefix, then a newline-separated well-formed id. (This is the sole
-// exact-equality MCP query-refusal assertion the owns reconciling; the
-// sibling assertMidWindowMCPAnnotateRefused stays a bare exact-equality check
-// because IngestRefusalError is out scope.)
-func assertMidWindowMCPQueryRefused(t *testing.T, ctx context.Context, h *testkit.ServeHarness, wantReason string) {
+// assertMidWindowQueriesRefused uses the shared raw outcomes and reason/ID
+// assertions for every message-query mode on the existing CLI/MCP surfaces.
+func assertMidWindowQueriesRefused(t *testing.T, ctx context.Context, h *testkit.ServeHarness, wantReason string) {
 	t.Helper()
-	res := callMCPTool(t, ctx, h, "recall_query", withDefaultMCPIntent(map[string]any{"text": "any text"}))
-	if !res.IsError {
-		t.Errorf("mid-window MCP recall_query: IsError = false; want true (text=%q)", mcpText(res))
-	}
-	got := mcpText(res)
-	if !strings.HasPrefix(got, wantReason) {
-		t.Fatalf("mid-window MCP recall_query text %q does not START with reason %q byte-identical", got, wantReason)
-	}
-	const idSep = "\nrequest_id: "
-	tail := strings.TrimPrefix(got, wantReason)
-	if !strings.HasPrefix(tail, idSep) {
-		t.Fatalf("mid-window MCP recall_query text %q: reason not followed by %q (adjacency)", got, idSep)
-	}
-	id := strings.TrimPrefix(tail, idSep)
-	if !testkit.WellFormedRequestID(id) {
-		t.Errorf("mid-window MCP recall_query request_id %q is not a well-formed v4 UUID", id)
+	d := &testkit.MatrixDeployment{StateDir: h.StateDir, CLI: h, Serve: h}
+	for _, mode := range []string{"browse", "lexical", "semantic", "hybrid"} {
+		req := testkit.SurfaceRequest{Mode: mode}
+		if mode != "browse" {
+			req.Text = "release"
+		}
+		for _, surface := range matrixSurfaces {
+			out := matrixQuery(t, ctx, d, surface, req)
+			if !out.Refused || out.Page != nil || queryRefusalReason(out) != wantReason {
+				t.Fatalf("%s %s: refusal=%v page=%v reason=%q; want %q", surface, mode, out.Refused, out.Page, queryRefusalReason(out), wantReason)
+			}
+			if surface == testkit.StatusSurfaceCLI {
+				if out.CLI.Stdout != "" {
+					t.Fatalf("refused CLI returned stdout: %q", out.CLI.Stdout)
+				}
+				assertCLIRefusalReasonBytes(t, []byte(out.CLI.Stderr), wantReason)
+				assertCLIRequestIDLinePresent(t, []byte(out.CLI.Stderr), wantReason)
+			} else {
+				if out.MCP.StructuredContent != nil {
+					t.Fatal("refused MCP returned structured content")
+				}
+				assertMCPRefusalReasonAndAdjacentID(t, out.MCP, wantReason)
+			}
+		}
 	}
 }
 
@@ -352,18 +450,24 @@ func assertMidWindowMCPAnnotateRefused(t *testing.T, ctx context.Context, h *tes
 // resident serve.
 func assertMidWindowStandaloneCLIQueryRefused(t *testing.T, ctx context.Context, stateDir string, env []string, wantReason string) {
 	t.Helper()
-	subCtx, cancel := context.WithTimeout(ctx, offlineRefusalStandaloneTimeout)
-	defer cancel()
-	code, out, err := testkit.SpawnStandaloneCLI(subCtx, stateDir, env, "query", "any text")
-	if err != nil {
-		t.Fatalf("SpawnStandaloneCLI query: %v (out=%q)", err, string(out))
+	for _, mode := range []string{"browse", "lexical", "semantic", "hybrid"} {
+		subCtx, cancel := context.WithTimeout(ctx, offlineRefusalStandaloneTimeout)
+		args := []string{"query", "--mode", mode}
+		if mode != "browse" {
+			args = append(args, "release")
+		}
+		code, out, err := testkit.SpawnStandaloneCLI(subCtx, stateDir, env, args...)
+		cancel()
+		if err != nil {
+			t.Fatalf("SpawnStandaloneCLI %s: %v (out=%q)", mode, err, out)
+		}
+		if code == 0 {
+			t.Fatalf("standalone CLI %s succeeded: %s", mode, out)
+		}
+		assertCLIRefusalReasonBytes(t, out, wantReason)
+		assertCLIRequestIDLinePresent(t, out, wantReason)
 	}
-	if code == 0 {
-		t.Errorf("standalone CLI query: exit code = 0; want non-zero on refusal (out=%q)", string(out))
-	}
-	if !containsReasonBytes(out, wantReason) {
-		t.Errorf("standalone CLI query stderr = %q; want to carry reason %q", string(out), wantReason)
-	}
+
 }
 
 // assertMidWindowStandaloneCLIAnnotateRefused spawns `recall annotate`.

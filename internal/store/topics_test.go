@@ -7059,6 +7059,50 @@ func TestTopicEmbeddingState_NormalStartsAndReadOnlyPersistence(t *testing.T) {
 	assertState()
 }
 
+// Model bookkeeping preserves vectors and genuine failed/removed values.
+func TestTopicEmbeddingState_BookkeepingPreservesOutcomes(t *testing.T) {
+	t.Parallel()
+	s, _, _ := tpOpenTimed(t)
+	ctx := context.Background()
+	a, b, c := testkit.UpgradeFakeModelIDAlpha, testkit.UpgradeFakeModelIDBeta, testkit.UpgradeFakeModelIDGamma
+	teModel(t, s, a)
+	seed := tpDistinct(t, s, tpOwnerA, tpKeyOne, testkit.TopicStoreRemoveVectorDeferredValues+2)
+	work := teWork(t, s, testkit.TopicEmbedSingle*2)
+	teWrite(t, s, teOutcome(work.Candidates[0], a, store.TopicEmbedSuccess), teOutcome(work.Candidates[1], a, store.TopicEmbedRefused))
+	if !teRead(t, s, seed.ValueNumbers[1]).Failed || tpVectorCount(t, s.DB()) != 1 {
+		t.Fatal("fixture needs a real failed outcome and a stored vector")
+	}
+	values := testkit.TopicStoreValues(len(seed.ValueNumbers), testkit.TopicStoreValueMinSize)
+	trmRemove(t, s, tpOwnerA, tpKeyOne, values[2:])
+	if got := tpInt(t, s.DB(), `SELECT count(*) FROM topic_values WHERE removed=1`); got != int64(len(values)-2) {
+		t.Fatalf("committed removed rows=%d, want %d", got, len(values)-2)
+	}
+	// No workers or cleanup run here: every byte of business data, vectors,
+	// failure/retry fields and committed removal marks must survive bookkeeping.
+	before := testkit.ReadTopicDataSnapshot(t, s)
+	for _, transition := range []struct {
+		name string
+		run  func() error
+	}{
+		{"normal reconciliation", func() error { return s.RecordTopicModelAtNormalStart(ctx, b) }},
+		{"upgrade start", func() error { return s.RecordTopicModelAtUpgradeStart(ctx, c) }},
+		{"Topic phase start", func() error {
+			started, err := s.StartTopicReembedPhase(ctx, c)
+			if err == nil && !started {
+				t.Fatal("Topic phase did not start")
+			}
+			return err
+		}},
+	} {
+		if err := transition.run(); err != nil {
+			t.Fatalf("%s: %v", transition.name, err)
+		}
+		if after := testkit.ReadTopicDataSnapshot(t, s); !reflect.DeepEqual(after, before) {
+			t.Fatalf("%s changed Topic data: before=%v after=%v", transition.name, before, after)
+		}
+	}
+}
+
 // The whole-record seed supports unreachable lifecycle fixtures, but cannot
 // violate the invariant that the current model is absent from the model list.
 func TestTopicEmbeddingState_WholeRecordSeed(t *testing.T) {

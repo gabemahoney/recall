@@ -183,8 +183,28 @@ Use the [post-provisioning checks](health-checks.md#post-provisioning-check)
 for the enabled sidecars. A serve-child restart alone does not reload the
 supervisor's config or switch.
 
+If the configured model matches the database's recorded active model, or no
+model is recorded, watch Catch-Up with `recall status --state-dir "$STATE"`
+or MCP `recall_status`. The CLI table shows `catch-up: <done> of <total>`
+for admin and open mode, or `catch-up: in progress` for other connector
+callers. See the [status contract](../reference/status.md#catch-up) for JSON
+and display conditions, and [caller visibility](../reference/status-callers.md#caller-scoped-status).
+Semantic and hybrid queries are available once the embedder is up, with
+partial semantic results while Catch-Up runs.
+
+A missing Catch-Up line alone proves neither completion nor that all
+semantic work has ended; use [Health checks](health-checks.md) to interpret
+progress and outages. The [Catch-Up boundaries and lifecycle](../architecture/semantic-search.md#semantic-catch-up)
+include a limit: a cancelled model upgrade's vector-deletion pass can make a
+live Topic value outstanding again until it is re-embedded.
+
+If you chose a model different from the recorded one, follow the
+[model upgrade runbook](upgrade-and-availability.md#what-a-model-upgrade-does).
+
 To turn it off, set `semantic_search: off` in `$STATE/model_config.yaml`,
 then run the same stop/start commands and repeat this guide's health checks.
+Turning off during Catch-Up keeps its progress; the next on-start resumes
+it and includes work stored meanwhile.
 Turning off itself deletes nothing: stored messages, chunks and vectors
 stay. Edit/delete propagation and Topic clean-up still run; see the
 [semantic-search switch](../architecture/semantic-search.md#semantic-search-switch)
