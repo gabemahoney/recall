@@ -123,6 +123,8 @@ With these caps the chunker uses about 7 GB of RAM in `cpu` mode, or about
 
 ### Embedder arguments
 
+Choose a batch limit and placement with the [Model Guide](model-guide.md).
+
 The `embedder.args` above are the ones to use for TEI's flashless GPU build
 on a 24 GB device with the chunker in `cpu` or `dedicated` mode; `shared`
 mode on a 24 GB device takes `"--max-batch-tokens", "4096"` instead (see

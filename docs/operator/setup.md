@@ -12,6 +12,7 @@ The operator docs, in the order a new install uses them:
 |-----|----------------|
 | [Install](install.md) | `make install`, supervisor assets, the empty `visibility.yaml`, checkout state, reinstall |
 | [Lexical-Only Deployment](lexical-only.md) | Install, supervise and check browse/lexical search without GPU sidecars; turn semantic search on or off |
+| [Model Guide](model-guide.md) | Choose models, batch limits and chunker placement by GPU memory and device count; install and prove the configuration |
 | [Supervisor config file](supervisor-config.md) | `supervisor.yaml`: keys, sidecar arguments, refusals, child environments |
 | [Supervisor operations](supervisor-operations.md) | Start, stop, restart, autostart, state and control directories, ports, adoption, logs |
 | [Provisioning](provisioning.md) and [Provisioning on the GPU](provisioning-gpu.md) | Models, the CUDA runtime and chunker, the GPU proofs, device rules |
@@ -327,6 +328,7 @@ other channels are read. Then [onboard each bot](visibility.md#bot-onboarding).
 
 This section applies with semantic search on. With it off, use the
 [Lexical-Only health checks](lexical-only.md#start-and-check-health).
+Choose the embedder build and batch limit with the [Model Guide](model-guide.md).
 
 **Model:** `Qwen/Qwen3-Embedding-0.6B` (1024-dimensional vectors)  
 **Server:** the GPU build of TEI (`text-embeddings-router`)  
@@ -347,6 +349,7 @@ It loads its model offline from `embedder.model`, the hub cache
 
 This section applies with semantic search on. With it off, use the
 [Lexical-Only health checks](lexical-only.md#start-and-check-health).
+Choose chunker placement with the [Model Guide](model-guide.md#suggestions).
 
 **Model:** `Qwen2.5-7B-Instruct` quantized GGUF, Q5_K_M class, in two split
 parts  

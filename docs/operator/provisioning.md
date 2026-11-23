@@ -30,6 +30,10 @@ semantic search on. For deployments with semantic search off, use the
 provisioning and works without a GPU, with a non-NVIDIA GPU, or with an
 NVIDIA device under 8 GB.
 
+Use the [Model Guide](model-guide.md) to choose models, the embedder batch
+limit and chunker placement. Apply those settings in place of the examples
+below before starting the sidecars.
+
 The commands below use these placeholders. Replace them with absolute paths
 on your host; they go into your own `supervisor.yaml`, never into a tracked
 file. From the README, `<recall sidecar dir>` is `$SIDECARS`,

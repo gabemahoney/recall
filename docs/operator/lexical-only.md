@@ -166,7 +166,8 @@ measurement.
 
 ## Turn semantic search on or off
 
-To turn it on, obtain the [sidecar binaries](../../README.md#3-get-the-sidecar-binaries)
+To turn it on, choose a configuration from the [Model Guide](model-guide.md),
+obtain the [sidecar binaries](../../README.md#3-get-the-sidecar-binaries)
 and prepare the models and runtime libraries from [provisioning](provisioning.md).
 Perform its runtime proofs after enabling the switch and restarting below.
 Fill in both sidecar sections in `$CONFIG/supervisor.yaml` using the
