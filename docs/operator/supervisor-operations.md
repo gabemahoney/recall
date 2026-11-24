@@ -133,7 +133,7 @@ the shell or session that ran the start command. Its environment holds only:
 | `HOME` | From the caller; required, and must be an absolute path |
 | `XDG_STATE_HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME` | From the caller, when set and non-empty |
 | `RECALL_STATE_DIR` | From the caller, when set and non-empty |
-| `TMPDIR`, `RECALL_QUERY_LOG`, `RECALL_INVOCATION_LOG_CAP`, `RECALL_SECRETS_FILE` | From the caller, when set and non-empty |
+| `TMPDIR`, `RECALL_QUERY_LOG`, `RECALL_INVOCATION_LOG_CAP`, `RECALL_SECRETS_FILE`, `RECALL_SQLITE_COMPILE_CACHE_DIR` | From the caller, when set and non-empty |
 
 - The XDG variables locate the control directory, `supervisor.yaml` and the
   default state directory. Run `recall supervise stop` and `recall status`
@@ -148,6 +148,8 @@ the shell or session that ran the start command. Its environment holds only:
   [Secrets file location](secrets.md#secrets-file-location)). serve's
   embedder and chunker endpoints are set from `embedder.port` and
   `chunker.port`.
+  The optional [SQLite compilation cache](serve.md#sqlite-compilation-cache)
+  path must name a private, trusted directory; sidecars do not receive it.
 
 A login start uses the desktop session's environment, not your shell's: set
 what it needs there, and prefer `serve.state_dir` over `RECALL_STATE_DIR`.

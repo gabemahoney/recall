@@ -33,6 +33,10 @@ package supervise
 // the CLI resolve the same file. Both name a path, never a secret, and
 // the supervisor never opens the file.
 //
+// Serve also receives RECALL_SQLITE_COMPILE_CACHE_DIR when set and non-empty.
+// This optional SQLite cache holds native code and must be private and trusted
+// (docs/operator/serve.md, SQLite compilation cache). Neither sidecar gets it.
+//
 // Library search path: only the sidecars' allowlists have one. The
 // embedder's (EmbedderLibraryPathEnvVar) is set only when
 // embedder.runtime_lib_dir is configured and then to that directory
@@ -67,6 +71,9 @@ import (
 
 	"github.com/gabemahoney/recall/internal/config"
 )
+
+// Keep the SQLite dependency out of supervise; env_test.go pins this name.
+const compileCacheDirEnvVar = "RECALL_SQLITE_COMPILE_CACHE_DIR"
 
 // ServeEnvPath is the fixed PATH every child receives.
 const ServeEnvPath = "/usr/local/bin:/usr/bin:/bin"
@@ -167,6 +174,7 @@ var ServeEnvAllowlist = []EnvEntry{
 	{Name: config.InvocationLogCapEnvVar, PassThrough: true},
 	{Name: config.ConfigHomeEnvVar, PassThrough: true},
 	{Name: config.SecretsFileEnvVar, PassThrough: true},
+	{Name: compileCacheDirEnvVar, PassThrough: true},
 }
 
 // EmbedderEnvAllowlist is the complete definition of the embedder's

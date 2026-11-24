@@ -77,6 +77,7 @@ import (
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/coretype"
 	"github.com/gabemahoney/recall/internal/mcp"
+	"github.com/gabemahoney/recall/internal/sqlitewasm"
 )
 
 // Default readiness / shutdown timeouts. Mirrored from the acceptance
@@ -394,6 +395,7 @@ func EnsureRecallBinary() (string, error) {
 			return
 		}
 		surfaceBinPath = filepath.Join(inst, "recall")
+		surfaceBinErr = warmRecallCompileCache(surfaceBinPath)
 	})
 	if surfaceBinErr != nil {
 		return "", surfaceBinErr
@@ -1321,6 +1323,8 @@ func sortStrings(s []string) {
 // and a fake-tier default APPENDED: RECALL_EMBEDDER=fake plus
 // RECALL_FAKE_CONCEPT_TABLE pointing at the process-wide testkit concept
 // table file (EnsureFakeConceptTablePath). base is not modified.
+// The SQLite compilation cache is also pinned to this test process's private
+// temp directory, never inherited from base or set in the parent's environment.
 //
 // Every testkit launcher that starts recall from the test process's
 // environment builds on it (sanitisedServeEnv), and a launcher outside
@@ -1434,7 +1438,8 @@ func HermeticRecallEnv(base []string) []string {
 		// developer's shell must never point a test's serve at another
 		// source (or refuse its start). StartServe sets it only for a
 		// test that hands serve a fake (ServeOptions.ConnectorBaseURL).
-		config.ConnectorBaseURLEnvVar: {},
+		config.ConnectorBaseURLEnvVar:    {},
+		sqlitewasm.CompileCacheDirEnvVar: {},
 	}
 	out := make([]string, 0, len(base)+7)
 	for _, kv := range base {
@@ -1451,6 +1456,7 @@ func HermeticRecallEnv(base []string) []string {
 	out = append(out, ClosedSidecarEnv()...)
 	out = append(out, secretsEnv(HarnessConfigHome(), "")...)
 	out = append(out, xdgDataHomeEnvVar+"="+HarnessDataHome())
+	out = append(out, recallCompileCacheEnv())
 	if path, err := EnsureFakeConceptTablePath(); err == nil && path != "" {
 		out = append(out,
 			"RECALL_EMBEDDER=fake",

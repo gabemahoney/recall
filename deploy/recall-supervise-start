@@ -49,7 +49,8 @@
 #                                       non-empty
 #   TMPDIR, RECALL_QUERY_LOG,           the caller's, each only when set
 #   RECALL_INVOCATION_LOG_CAP,          and non-empty
-#   RECALL_SECRETS_FILE
+#   RECALL_SECRETS_FILE,
+#   RECALL_SQLITE_COMPILE_CACHE_DIR
 #
 # Why each is carried:
 #   - HOME and the three XDG variables: the loop's control directory
@@ -75,6 +76,10 @@
 #     reads the same secrets file as the operator's CLI. It names a path,
 #     never a secret; neither this command nor the supervisor opens the
 #     file.
+#   - RECALL_SQLITE_COMPILE_CACHE_DIR: the optional SQLite compilation
+#     cache path, passed to serve only. It holds native code and must be
+#     private and trusted; see docs/operator/serve.md, SQLite compilation
+#     cache, for the path requirements and fallback behavior.
 # Nothing else is carried: no prefix matching, no secret, no session or
 # display variable. The autostart entry runs this same command, so after a
 # login the loop carries what the desktop session sets: a variable set
@@ -104,6 +109,7 @@ readonly CARRIED_VARS=(
 	RECALL_STATE_DIR
 	TMPDIR RECALL_QUERY_LOG RECALL_INVOCATION_LOG_CAP
 	RECALL_SECRETS_FILE
+	RECALL_SQLITE_COMPILE_CACHE_DIR
 )
 
 # fail MESSAGE: print MESSAGE on stderr and exit 1.

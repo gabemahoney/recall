@@ -337,6 +337,7 @@ func NewSupervisorHarness(tb testing.TB, opts ...SupervisorHarnessOption) *Super
 		"HOME=" + h.Home,
 		"PATH=" + os.Getenv("PATH"),
 		"TMPDIR=" + h.TmpDir,
+		recallCompileCacheEnv(),
 		cfg.Env(),
 		config.StateHomeEnvVar + "=" + h.StateHome,
 		xdgDataHomeEnvVar + "=" + h.DataHome,

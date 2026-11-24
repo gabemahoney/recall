@@ -30,6 +30,7 @@ import (
 	"testing"
 
 	"github.com/gabemahoney/recall/internal/config"
+	"github.com/gabemahoney/recall/internal/sqlitewasm"
 )
 
 func TestSanitisedServeEnv_PinsConfigHome(t *testing.T) {
@@ -198,6 +199,7 @@ func TestHermeticRecallEnv_BuildsOnBase(t *testing.T) {
 		{config.ConfigHomeEnvVar, HarnessConfigHome(), ""},
 		{config.SecretsFileEnvVar, "", ""},
 		{xdgDataHomeEnvVar, HarnessDataHome(), ""},
+		{sqlitewasm.CompileCacheDirEnvVar, recallCompileCacheDir, ""},
 		{config.EmbedderEnvVar, config.EmbedderTierFake, ""},
 		{config.FakeConceptTablePathEnvVar, conceptTable, ""},
 	}

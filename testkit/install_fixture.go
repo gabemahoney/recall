@@ -1367,6 +1367,7 @@ func (f *InstallFixture) installEnv(t testing.TB) []string {
 		"PATH=" + path,
 		"HOME=" + f.Home,
 		"TMPDIR=" + f.TmpDir,
+		recallCompileCacheEnv(),
 		"LC_ALL=C",
 		"GOCACHE=" + caches.gocache,
 		"GOMODCACHE=" + caches.gomodcache,

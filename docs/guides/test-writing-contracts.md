@@ -222,6 +222,19 @@ The rules the tests check are in
   its stdin closes) or another process meant to outlive one call sets
   `SysProcAttr.Pdeathsig` to `SIGKILL`, because a `go test` timeout exits
   without running `t.Cleanup`.
+- **Recall children share a private SQLite compilation cache per test process.**
+  Testkit fixes its path at package initialization under `proctmp.Dir()`,
+  independent of later `HOME` or `TMPDIR` changes. It outlives individual
+  tests and is reaped with the process's temp directory, including after an
+  abnormal exit. The ordinary and supervisor-hook binary builders share one
+  bounded, hermetic `status --json` warm-up before returning; its scratch
+  state is removed immediately. `HermeticRecallEnv` strips any inherited
+  `RECALL_SQLITE_COMPILE_CACHE_DIR` and pins the process-owned path without
+  changing the parent's environment. The supervisor and install harnesses
+  also pin it in their environments built from scratch. Reuse these builders
+  and environments; do not give the cache an individual test's lifetime.
+  The seam's defaults, trust requirement and fallback are in
+  [serve.md, SQLite compilation cache](../operator/serve.md#sqlite-compilation-cache).
 - **A file a test writes and then executes is written with
   `testkit.WriteExecutable`,** never a plain `os.WriteFile`: a process a
   parallel test forks while the write descriptor is open keeps it until it

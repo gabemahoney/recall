@@ -2110,24 +2110,41 @@ func TestStatus_CrossSurfaceDMListWarning(t *testing.T) {
 		}
 	}
 
-	last := waitDMListCycle(t, ctx, srv, admin, prepared, true)
+	// Success timestamps have whole-second precision. Reset the baseline only
+	// after reaping serve, so even same-second restarts must prove a new cycle.
+	prepareRestart := func() time.Time {
+		t.Helper()
+		if err := srv.Close(); err != nil {
+			t.Fatalf("stop serve before preparing cycle baseline: %v", err)
+		}
+		s := testkit.OpenStateForInspection(t, srv.StateDir)
+		baseline := testkit.PrepareConnectorRestart(t, s, testkit.ConnectorsInstanceWork)
+		if err := s.Close(); err != nil {
+			t.Fatalf("close restart inspection store: %v", err)
+		}
+		return baseline
+	}
+
+	waitDMListCycle(t, ctx, srv, admin, prepared, true)
 	t.Run("enforced", func(t *testing.T) {
 		readAll(t, []string{"undeclared", "unknown ID", "wrong admin secret", "accepted bot", "admin"}, true)
 	})
 
 	testkit.VisibilityDisabled().Write(t, srv.StateDir)
+	baseline := prepareRestart()
 	if err := srv.Restart(t); err != nil {
 		t.Fatalf("restart serve in disabled mode: %v", err)
 	}
-	last = waitDMListCycle(t, ctx, srv, admin, last, true)
+	waitDMListCycle(t, ctx, srv, admin, baseline, true)
 	t.Run("disabled", func(t *testing.T) {
 		readAll(t, []string{"undeclared", "accepted bot", "admin"}, true)
 	})
 
+	baseline = prepareRestart()
 	if err := srv.RestartWithInstance(t, testkit.SlackCycleInterval(dmListWarningCycleInterval)); err != nil {
 		t.Fatalf("restart serve with dm_bots_only unset: %v", err)
 	}
-	waitDMListCycle(t, ctx, srv, admin, last, false)
+	waitDMListCycle(t, ctx, srv, admin, baseline, false)
 	t.Run("dm_bots_only_unset", func(t *testing.T) {
 		readAll(t, []string{"undeclared", "admin"}, false)
 	})

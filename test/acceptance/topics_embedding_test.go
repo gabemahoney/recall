@@ -657,6 +657,9 @@ func TestTopicsEmbedding_UpgradeResumeFlipAndCancel(t *testing.T) {
 				row := testkit.ReadUpgradeStateRow(t, insp.DB())
 				return row.InProgress && row.Total == total && row.Done == total, fmt.Sprintf("upgrade=%+v want total=%d", row, total)
 			})
+			// The flip gate holds message progress, but Topic work keeps running.
+			// Drain it before comparing status snapshots from separate calls.
+			testkit.WaitTopicEmbeddingCounts(t, d.StateDir, "B embeds new and pre-upgrade pending values only", func(s store.TopicAdminStatus) bool { return s.Pending == 0 && s.Failed == testkit.TopicEmbedSingle })
 			wantProgress := availability.UpgradeProgress{InProgress: true, Done: total, Total: total}
 			// A real serve's upgrade probe can time out and omit the block
 			// even after the durable row is ready. Await the probe's answer
@@ -715,7 +718,6 @@ func TestTopicsEmbedding_UpgradeResumeFlipAndCancel(t *testing.T) {
 				}
 				return result
 			}
-			testkit.WaitTopicEmbeddingCounts(t, d.StateDir, "B embeds new and pre-upgrade pending values only", func(s store.TopicAdminStatus) bool { return s.Pending == 0 && s.Failed == testkit.TopicEmbedSingle })
 			_, rec := waitEmbedGateLog(t, d.Serve, gateLog, "Topic and upgrade batches finished before held flip", func(rec testkit.GateRecord) bool {
 				message, topic := false, false
 				for _, batch := range rec.Batches {
@@ -829,7 +831,7 @@ func TestTopicsEmbedding_UpgradeResumeFlipAndCancel(t *testing.T) {
 
 // Serial: the real CLI latency bound and committed-compaction overlap need
 // freedom from unrelated acceptance-test load. The embed call stays held
-// throughout both reads; row purge finishes first so FTS statistics are stable.
+// throughout the read streams; row purge finishes first so FTS statistics are stable.
 func TestTopicsEmbedding_CLIReadsDuringVectorReclaim(t *testing.T) {
 	d := testkit.StartStatusDeployment(t, testkit.MatrixOptions{NoStart: true})
 	hold := testkit.TopicCleanupHoldFile(t)
@@ -901,19 +903,6 @@ func TestTopicsEmbedding_CLIReadsDuringVectorReclaim(t *testing.T) {
 	if log == "" {
 		t.Fatal("missing transaction log")
 	}
-	testkit.ReleaseTopicCleanupHold(t, hold)
-	testkit.WaitTopicCondition(t, "first vector compaction commits", func() (bool, string) {
-		records, err := testkit.ReadTopicTxLog(log)
-		if err != nil {
-			return false, err.Error()
-		}
-		for _, record := range records {
-			if record.Kind == store.TopicTxCompaction && record.Committed {
-				return true, ""
-			}
-		}
-		return false, fmt.Sprintf("%d transaction records", len(records))
-	})
 	type answer struct {
 		req          testkit.TopicRequest
 		result       testkit.TopicResult
@@ -924,49 +913,111 @@ func TestTopicsEmbedding_CLIReadsDuringVectorReclaim(t *testing.T) {
 		{Op: testkit.TopicOpList},
 		{Op: testkit.TopicOpSearch, Key: testkit.TopicKeyArg(key), Text: testkit.TopicTextArg(strings.Fields(testkit.TopicSemanticMeaning)[0]), Mode: testkit.TopicModeArg(core.TopicSearchModeLexical)},
 	}
-	answers := make(chan answer, len(requests))
+	// Fast CLI reads can fit wholly between spaced compactions. Start a
+	// bounded stream of each operation before releasing reclaim, then judge
+	// individual reads against the committed records after joining both streams.
+	answers := make(chan []answer, len(requests))
+	stop := make(chan struct{})
 	ctx := t.Context()
 	for _, req := range requests {
 		go func() {
-			began := time.Now()
-			result, err := testkit.RunCLITopic(ctx, d.CLI, req, bot)
-			answers <- answer{req: req, result: result, began: began, ended: time.Now(), err: err}
+			var replies []answer
+			defer func() { answers <- replies }()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				began := time.Now()
+				result, err := testkit.RunCLITopic(ctx, d.CLI, req, bot)
+				reply := answer{req: req, result: result, began: began, ended: time.Now(), err: err}
+				replies = append(replies, reply)
+				if err != nil || result.Rejected() || reply.ended.Sub(began) > testkit.TopicVectorSpaceCLIReadBound {
+					return // The parent checks every result after joining.
+				}
+				records, err := testkit.ReadTopicTxLog(log)
+				if err != nil {
+					replies[len(replies)-1].err = fmt.Errorf("read compaction records: %w", err)
+					return
+				}
+				for _, record := range records {
+					if !record.Committed || record.Kind != store.TopicTxCompaction {
+						continue
+					}
+					for _, candidate := range replies {
+						if record.Ended.After(candidate.began) && record.Began.Before(candidate.ended) {
+							return // Parent independently checks the committed overlap below.
+						}
+					}
+				}
+			}
 		}()
 	}
-	// Collect both processes before judging either result, including failures.
-	var replies []answer
-	for range requests {
-		replies = append(replies, <-answers)
-	}
+	var streams [][]answer
+	func() {
+		// Even a failed wait joins all CLI children before fixture teardown.
+		// Stop admission first; let in-flight bounded reads finish normally.
+		defer func() {
+			close(stop)
+			for range requests {
+				streams = append(streams, <-answers)
+			}
+		}()
+		testkit.ReleaseTopicCleanupHold(t, hold)
+		testkit.WaitTopicCondition(t, "first vector compaction commits", func() (bool, string) {
+			records, err := testkit.ReadTopicTxLog(log)
+			if err != nil {
+				return false, err.Error()
+			}
+			for _, record := range records {
+				if record.Kind == store.TopicTxCompaction && record.Committed {
+					return true, ""
+				}
+			}
+			return false, fmt.Sprintf("%d transaction records", len(records))
+		})
+		testkit.WaitTopicCleanupDone(t, d.StateDir)
+	}()
 	records, err := testkit.ReadTopicTxLog(log)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, reply := range replies {
-		elapsed := reply.ended.Sub(reply.began)
-		if reply.err != nil || reply.result.Rejected() {
-			t.Fatalf("CLI %s: err=%v refusal=%q", reply.req.Op, reply.err, reply.result.ErrorText)
+	var replies []answer
+	for _, stream := range streams {
+		if len(stream) == 0 {
+			t.Fatal("no CLI reads ran during the reclaim window")
 		}
-		if elapsed > testkit.TopicVectorSpaceCLIReadBound {
-			t.Errorf("CLI %s took %v, bound %v", reply.req.Op, elapsed, testkit.TopicVectorSpaceCLIReadBound)
-		}
-		overlap := 0
-		var maxHold time.Duration
-		for _, record := range records {
-			if record.Committed && record.Kind == store.TopicTxCompaction && record.Ended.After(reply.began) && record.Began.Before(reply.ended) {
-				overlap++
-				maxHold = max(maxHold, record.LockHold)
+		var observed bool
+		for _, reply := range stream {
+			elapsed := reply.ended.Sub(reply.began)
+			if reply.err != nil || reply.result.Rejected() {
+				t.Fatalf("CLI %s: err=%v refusal=%q", reply.req.Op, reply.err, reply.result.ErrorText)
+			}
+			if elapsed > testkit.TopicVectorSpaceCLIReadBound {
+				t.Errorf("CLI %s took %v, bound %v", reply.req.Op, elapsed, testkit.TopicVectorSpaceCLIReadBound)
+			}
+			if len(testkit.TopicPageItems(reply.result)) == 0 && len(testkit.TopicSearchHits(reply.result)) == 0 {
+				t.Errorf("CLI %s returned no rows", reply.req.Op)
+			}
+			overlap := 0
+			var maxHold time.Duration
+			for _, record := range records {
+				if record.Committed && record.Kind == store.TopicTxCompaction && record.Ended.After(reply.began) && record.Began.Before(reply.ended) {
+					overlap++
+					maxHold = max(maxHold, record.LockHold)
+				}
+			}
+			if overlap > 0 && !observed {
+				observed = true
+				replies = append(replies, reply)
+				t.Logf("CLI %s elapsed=%v overlapping_compactions=%d max_lock_hold=%v attempts=%d", reply.req.Op, elapsed, overlap, maxHold, len(stream))
 			}
 		}
-		if overlap == 0 {
-			t.Errorf("CLI %s had no committed compaction overlap", reply.req.Op)
-		}
-		t.Logf("CLI %s elapsed=%v overlapping_compactions=%d max_lock_hold=%v", reply.req.Op, elapsed, overlap, maxHold)
-		if len(testkit.TopicPageItems(reply.result)) == 0 && len(testkit.TopicSearchHits(reply.result)) == 0 {
-			t.Errorf("CLI %s returned no rows", reply.req.Op)
+		if !observed {
+			t.Errorf("CLI %s had no committed compaction overlap in %d reads", stream[0].req.Op, len(stream))
 		}
 	}
-	testkit.WaitTopicCleanupDone(t, d.StateDir)
 	for _, reply := range replies {
 		after := run(testkit.StatusSurfaceCLI, reply.req)
 		beforeText, _, _, err := testkit.TopicCanonical(reply.result)
