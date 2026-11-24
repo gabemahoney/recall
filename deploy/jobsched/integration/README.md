@@ -21,3 +21,9 @@ checkout outside another job context so scratch clones cannot nest.
 
 Submission uses the Dockerfile and runner from the cloned revision, with
 `--network off`, 16 GiB, 8 CPUs and a two-hour timeout.
+
+Each full run streams package progress, failures and short `RECALL-TIME`
+records to `run.log`, then prints a consolidated `RECALL-TEST-TIMINGS-BEGIN` /
+`RECALL-TEST-TIMINGS-END` block before the final verdict.
+`jobsched results <job-id>` locates the log. For columns and interpretation,
+see the [container runner guide](../../../docs/guides/test-writing-guide.md#container-runner).

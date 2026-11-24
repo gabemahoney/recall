@@ -61,7 +61,9 @@ RUN sh /usr/local/bin/go-mod-download.sh
 COPY deploy/jobsched/integration/run-integration.sh /opt/gate/run-integration.sh
 COPY --chown=tester:tester . /src
 # Warm the build cache, integration-tagged files included.
-RUN go build ./... && go build -tags integration ./...
+RUN test -w /tmp \
+ && go build -o /home/tester/testoutput ./deploy/jobsched/testoutput \
+ && go build ./... && go build -tags integration ./...
 
 ENV GOPROXY=off \
     GOFLAGS=-mod=readonly

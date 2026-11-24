@@ -384,7 +384,7 @@ and preserves the final download's exit status if retries run out.
 the attempt cap and initial delay when running the script directly (tests
 use stand-in commands to avoid network access and real waits).
 
-The untagged runner executes `go test -count=1 -timeout 45m ./...`
+The untagged runner executes `go test -json -count=1 -timeout 45m ./...`
 and `make fmt-check`. The last line reports `RECALL-SUITE: PASS` or
 `RECALL-SUITE: FAIL` with package counts and failure details; exit status is
 0 for a pass and 1 for a failure.
@@ -396,13 +396,36 @@ to `b11026` and Qwen2.5-0.5B-Instruct Q4_K_M to Hugging Face revision
 SHA-256. Build it from the same clone-root context, with
 `-f deploy/jobsched/integration/Dockerfile`. The runner starts the server,
 waits for health, sets `RECALL_LLM_INTEGRATION_URL`, runs both live probes
-verbosely, then runs `go test -count=1 -timeout 60m -tags integration ./...`.
+verbosely, then runs `go test -json -count=1 -timeout 60m -tags integration ./...`.
 `RECALL_SUITE_TIMEOUT` overrides that timeout. Its last line is
 `RECALL-INTEGRATION: PASS` or `RECALL-INTEGRATION: FAIL` with package counts
 and failure details; exit status is 0 or 1 respectively. Setting
 `RECALL_GATE_PROBES_ONLY=1` checks only the probes and emits no gate verdict.
 The [integration runner recipe](../../deploy/jobsched/integration/README.md)
 creates a clone and prints a scheduler submission command.
+
+Both full runners print a compact TSV block between
+`RECALL-TEST-TIMINGS-BEGIN` and `RECALL-TEST-TIMINGS-END` in `run.log`,
+before the final verdict. `jobsched results <job-id>` locates the log.
+Columns are `seconds`, `result` (`pass`, `fail`, `skip`), `package` and `test`,
+with one row per completed test/subtest in completion order. These are Go's
+reported elapsed durations: parents include synchronous subtest execution
+but exclude waiting for parallel children. Do not sum overlapping rows.
+An interrupted test has no completion row.
+
+During a full run, `RECALL-TIME` lines report completed-test timings with
+the same columns, while package progress and failure diagnostics remain
+live. These short records preserve partial timing evidence if a job is
+killed before its verdict. The final block consolidates those interleaved
+records into one table for reading or copying; it repeats their timing rows.
+Passing tests' verbose logs stay hidden.
+
+Go writes JSON to a regular file in a private temporary directory that an
+independent observer follows. Observer or log-write failure cannot close
+Go's output destination or replace its exit status; it still fails the
+runner verdict. The runner waits for Go, then finishes the observer and
+prints the verdict. Temporary logs are removed on normal exit. Targeted
+runs keep their existing verbose output.
 
 Live integration and release validation remain separate required checks
 in their applicable gates; an untagged pass proves neither.

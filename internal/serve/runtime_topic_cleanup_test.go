@@ -65,41 +65,6 @@ const (
 	rtcFailure = "failed, retrying"
 )
 
-// rtcOpen opens a runtime over dir with both sidecar endpoints closed, a log
-// sink and a cancellable runtime context, and closes it at cleanup.
-func rtcOpen(t *testing.T, dir string, opts ...serve.RuntimeOption) (*serve.Runtime, *lockedBuffer, context.Context) {
-	t.Helper()
-	testkit.SetClosedSidecarEnv(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
-	sink := &lockedBuffer{}
-	rt, err := serve.OpenRuntime(ctx, dir, sink, opts...)
-	if err != nil {
-		t.Fatalf("OpenRuntime: %v", err)
-	}
-	serve.SetWorkerStopTimeout(rt, waitBudget)
-	t.Cleanup(func() {
-		if err := rt.Close(); err != nil {
-			t.Errorf("Runtime.Close: %v", err)
-		}
-	})
-	return rt, sink, ctx
-}
-
-func rtcStart(t *testing.T, rt *serve.Runtime, ctx context.Context, kind startup.DecisionKind, sink *lockedBuffer) {
-	t.Helper()
-	// These fixtures call the post-routing method directly. Reproduce routing's
-	// durable active-model precondition whenever an embedder resolved.
-	if rt.Embedder != nil {
-		if err := rt.Store.SetActiveModelID(ctx, fake.ModelID); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := rt.StartTopicBackground(ctx, startup.Decision{Kind: kind, ConfigModelID: fake.ModelID}, sink); err != nil {
-		t.Fatalf("StartTopicBackground: %v", err)
-	}
-}
-
 // rtcWaitNoStaging waits until the sweep has abandoned the expired lease's stage.
 func rtcWaitNoStaging(t *testing.T, dir string) {
 	t.Helper()
@@ -142,13 +107,13 @@ func TestRuntimeTopicBackground_RunsInAServeWithNoEmbedder(t *testing.T) {
 	dir := t.TempDir()
 	testkit.SeedTopicBackgroundWork(t, dir)
 	t.Setenv(config.EmbedderEnvVar, rtcUnknownTier)
-	rt, sink, ctx := rtcOpen(t, dir)
+	rt, sink, ctx := testkit.OpenTopicRuntime(t, dir, serve.WithWorkerStopTimeout(waitBudget))
 	if rt.Embedder != nil {
 		t.Fatal("premise: no embedder resolved")
 	}
 	rec := testkit.RecordTopicTx(t, rt.Store)
 
-	rtcStart(t, rt, ctx, startup.KindNormalStartup, sink)
+	testkit.StartTopicRuntime(t, rt, ctx, startup.KindNormalStartup, sink)
 	if model := testkit.TopicCurrentModel(t, dir); model != "" {
 		t.Fatalf("runtime without an embedder recorded Topic model %q", model)
 	}
@@ -198,7 +163,7 @@ func TestRuntimeTopicBackground_OpenRuntimeAloneStartsNothing(t *testing.T) {
 	t.Setenv(config.EmbedderEnvVar, config.EmbedderTierFake)
 	t.Setenv(config.FakeConceptTablePathEnvVar, path)
 
-	rt, sink, _ := rtcOpen(t, dir)
+	rt, sink, _ := testkit.OpenTopicRuntime(t, dir, serve.WithWorkerStopTimeout(waitBudget))
 	rec := testkit.RecordTopicTx(t, rt.Store)
 	testkit.WaitTopicCondition(t, "the chunk worker's line", func() (bool, string) {
 		return hasLine(sink.String(), "recall chunk worker: row ", ": malformed payload, marked failed"), sink.String()
@@ -265,7 +230,7 @@ func TestRuntimeTopicBackground_CloseLetsTheInFlightWorkEndBeforeTheStoreCloses(
 				var releaseOnce sync.Once
 				t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
 
-				rtcStart(t, rt, ctx, startup.KindNormalStartup, sink)
+				testkit.StartTopicRuntime(t, rt, ctx, startup.KindNormalStartup, sink)
 				select {
 				case <-entered:
 				case <-time.After(waitBudget):
@@ -328,10 +293,10 @@ func TestRuntimeTopicBackground_TheRoutingDecisionDecidesTheUpgradeHold(t *testi
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			testkit.SeedTopicBackgroundWork(t, dir)
-			rt, sink, ctx := rtcOpen(t, dir)
+			rt, sink, ctx := testkit.OpenTopicRuntime(t, dir, serve.WithWorkerStopTimeout(waitBudget))
 			rec := testkit.RecordTopicTx(t, rt.Store)
 
-			rtcStart(t, rt, ctx, tc.kind, sink)
+			testkit.StartTopicRuntime(t, rt, ctx, tc.kind, sink)
 			if tc.held {
 				rtcWaitNoStaging(t, dir) // the sweep is not held
 				rtcNoBatchFor(t, rec, "while the upgrade hold was set")
