@@ -594,6 +594,13 @@
 // put the filter on SurfaceRequest.Poster; CheckEquivalence compares
 // matched_posters.
 //
+// # Isolated Topic runtime
+//
+// NewTopicRuntime (topic_runtime.go) opens a real store and a configured
+// in-process runtime with closed sidecar endpoints and registered shutdown.
+// It starts no workers; callers use StartTopicBackground to isolate Topic
+// workers from unrelated queue consumers when proving shutdown order.
+//
 // # Bounded Topic input and retained staging
 //
 // TopicAddCallLimitCases and TopicAliasCallLimitCases centralize supplied-item
