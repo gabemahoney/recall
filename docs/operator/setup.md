@@ -80,6 +80,11 @@ every refusal are in [Install](install.md).
 
 ## Install troubleshooting
 
+If `git config --get-regexp 'url\..*\.insteadof'` shows GitHub HTTPS
+rewritten to SSH and `cargo build` fails to fetch a Git dependency, rerun it
+with `CARGO_NET_GIT_FETCH_WITH_CLI=true` exported: Cargo then fetches with
+your `git` and the authentication it already uses.
+
 Use `recall status` and the [logs](supervisor-operations.md#logs) to match
 the symptom below.
 
