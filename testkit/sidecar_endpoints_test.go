@@ -623,3 +623,72 @@ func heldConnectionsTo(pid int, ports map[int]bool) ([]string, error) {
 	}
 	return out, nil
 }
+
+// Only the config-derived endpoints are exempt while explicitly off;
+// inherited/final environment pins and default-on protections still apply.
+func TestCheckSupervisedSidecarEnv_SemanticSearchOff(t *testing.T) {
+	t.Parallel()
+	for _, variant := range []SupervisorConfigVariant{SupervisorVariantServeOnly, SupervisorVariantFull} {
+		t.Run(variant.String(), func(t *testing.T) {
+			t.Parallel()
+			f := WriteSupervisorConfig(t, variant, WithSupervisorSidecarPorts(config.DefaultEmbedderPort, config.DefaultChunkerPort))
+			if err := os.MkdirAll(f.StateDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			env := append(ClosedSidecarEnv(), f.Env())
+			WithSemanticSearchConfig(t, f.StateDir, "off", "")
+			cfg, err := config.LoadSupervisorConfig(f.Path)
+			if err != nil || !cfg.SemanticSearchOff {
+				t.Fatalf("off premise: off=%v err=%v", cfg.SemanticSearchOff, err)
+			}
+			if err := checkSupervisedSidecarEnv(env); err != nil {
+				t.Fatalf("explicitly off config refused: %v", err)
+			}
+			if err := CheckSidecarEnv(append(env, config.LLMEndpointEnvVar+"=")); err == nil {
+				t.Fatal("off config bypassed the final environment pin")
+			}
+			if variant == SupervisorVariantServeOnly {
+				return // On rejects the missing keys before any launch.
+			}
+			for _, model := range []string{"on", "absent key", "invalid file", "missing file"} {
+				switch model {
+				case "on":
+					WithSemanticSearchConfig(t, f.StateDir, "on", "")
+				case "absent key":
+					WithConfigModel(t, f.StateDir, SupervisorFixtureModelID)
+				case "invalid file":
+					WithUnparsableConfig(t, f.StateDir)
+				case "missing file":
+					if err := os.Remove(config.ModelConfigPath(f.StateDir)); err != nil {
+						t.Fatal(err)
+					}
+				}
+				cfg, err := config.LoadSupervisorConfig(f.Path)
+				if err != nil || cfg.SemanticSearchOff {
+					t.Fatalf("%s premise: off=%v err=%v", model, cfg.SemanticSearchOff, err)
+				}
+				if err := checkSupervisedSidecarEnv(env); (err == nil) != productionSidecarsAllowed {
+					t.Errorf("%s: error=%v; production ports allowed=%v", model, err, productionSidecarsAllowed)
+				}
+			}
+		})
+	}
+}
+
+// Serial: default-resolved state never exempts production ports, including
+// when this process's off snapshot differs from the child's switch.
+func TestCheckSupervisedSidecarEnv_UsesChildStateDirectory(t *testing.T) {
+	parentState, childState := t.TempDir(), t.TempDir()
+	t.Setenv(config.StateDirEnvVar, parentState)
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	WithSemanticSearchConfig(t, parentState, "off", "")
+	f := WriteSupervisorConfig(t, SupervisorVariantRequiredOnly)
+	env := append(ClosedSidecarEnv(), f.Env(), config.StateDirEnvVar+"="+childState)
+	for _, value := range []string{"on", "off"} {
+		WithSemanticSearchConfig(t, childState, value, "")
+		if err := checkSupervisedSidecarEnv(env); (err == nil) != productionSidecarsAllowed {
+			t.Fatalf("default-resolved child is %s, but guard error=%v; production ports allowed=%v", value, err, productionSidecarsAllowed)
+		}
+	}
+}

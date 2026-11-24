@@ -18,7 +18,7 @@ tool are documented together in one of these files:
 | [Query and annotate](query.md) | `recall query` / `recall_query`, `recall annotate` / `recall_annotate` |
 | [Query results](query-results.md) | The query page, the result envelope, scores and the request id |
 | [Fetch](fetch.md) | `recall fetch` / `recall_fetch`, full message text by ID and continuation Pieces |
-| [Status](status.md) | `recall status` / `recall_status`, connector deployment status |
+| [Status](status.md) | `recall status` / `recall_status`, [Catch-Up](status.md#catch-up), connector deployment status |
 | [Caller-scoped status](status-callers.md) | What status shows each caller, and the Topic block |
 | [Poster records](posters.md) | `recall poster list`, `get` and `lookup` and their tools, name matching |
 | [Conversation membership](membership.md) | `recall poster conversations`, `recall conversation members` and their tools |
@@ -93,6 +93,15 @@ specified:
   because a CLI invocation is its own process; the request size limit and the
   protocol revisions of the [transports](mcp.md#transports), where Streamable
   HTTP does not speak 2026-07-28 and the bridge does.
+
+The [semantic-off status block and served modes](status.md#semantic-search-off)
+and [message-query refusals](query.md#retrieval-mode) have the same contract
+on CLI and both MCP transports. Serve/MCP holds the semantic-search switch
+read at startup; one-shot `query`, `status` and `annotate` read it once per
+invocation. An edit takes effect on the next one-shot call and after restart
+for MCP. Missing, unreadable or invalid one-shot config counts as on; the
+[switch reader](../architecture/semantic-search.md#semantic-search-switch)
+defines the parsing rules.
 
 ## CLI (`recall`)
 
@@ -370,6 +379,19 @@ and its entry in JSON is:
 }
 ```
 
+With semantic search off at supervisor startup, the two sidecar rows are:
+
+```text
+CHILD     STATE  RESTARTS_LAST_HOUR  LAST_EXIT  DETAIL
+chunker   off    0                   -          semantic search is off
+embedder  off    0                   -          semantic search is off
+```
+
+On both CLI JSON and MCP, an off child has only the existing fields `name`,
+`state`, `reason` and `restarts_last_hour`. Off sidecars have no `last_exit`,
+`backoff`, `device` or `device_mode`; serve has no `started_degraded` or
+`missing_sidecars` while the supervisor's switch is off.
+
 An unreadable state carries the verdict alone:
 
 ```json
@@ -385,15 +407,15 @@ An unreadable state carries the verdict alone:
 | `stopped_at` | Time the supervisor recorded a clean stop. Absent unless one is recorded. |
 | `children` | One entry per supervised child, sorted by `name`. Absent when `unreadable` or no child is recorded. |
 | `children[].name` | The child's name: `serve`, `embedder` or `chunker`. |
-| `children[].state` | `waiting` (launched or adopted, not yet ready), `running` (ready), `backoff` (exited, relaunch pending), `not_started` (not launched; see `reason`), `stopped` (stopped on purpose; not relaunched until the next start or restart), or `port_conflict` (a sidecar whose port a process the supervisor did not start holds; the sidecar is not launched and the holder is never signalled; never serve). |
-| `children[].reason` | Why the child is in its state. For `not_started`: `supervisor starting`, `launch failed`, `waiting for the sidecars to become ready` (serve held until both sidecars are ready or `readiness_bound` expires), or, when no device can be used (see [device selection](../architecture/supervisor.md#16-sidecar-children)), for the embedder and for a chunker in the `dedicated` or `shared` device mode: `embedder.device is not listed by nvidia-smi -L`, `nvidia-smi -L lists no GPU or MIG device`, `nvidia-smi -L could not be run` or `nvidia-smi -L output is not in the recognised format`; for a chunker in the `dedicated` mode also `chunker.device is not listed by nvidia-smi -L`, `chunker.device overlaps the embedder's device` or `nvidia-smi -L lists no GPU or MIG device besides the embedder's`. For `port_conflict`: `port <n> is held by a process this supervisor did not start`. Omitted when empty. |
-| `children[].restarts_last_hour` | Relaunches in the trailing hour, as counted by the supervisor. Always present. |
-| `children[].last_exit` | How the child's last process ended: `at`, then `code` (exit code) or `signal` (signal name), and `description`. Neither `code` nor `signal` is set when the exit status is unknown (an adopted child). Absent when the child has not exited. |
+| `children[].state` | `waiting` (launched or adopted, not yet ready), `running` (ready), `backoff` (exited, relaunch pending), `not_started` (not launched; see `reason`), `stopped` (stopped on purpose; not relaunched until the next start or restart), `off` (sidecar disabled by the supervisor's startup switch; stays off across stop), or `port_conflict` (a sidecar whose port a process the supervisor did not start holds; the sidecar is not launched and the holder is never signalled; never serve). |
+| `children[].reason` | Why the child is in its state. For `off`: `semantic search is off`. For `not_started`: `supervisor starting`, `launch failed`, `waiting for the sidecars to become ready` (while on, serve held until both sidecars are ready or `readiness_bound` expires), or, when no device can be used (see [device selection](../architecture/supervisor.md#16-sidecar-children)), for the embedder and for a chunker in the `dedicated` or `shared` device mode: `embedder.device is not listed by nvidia-smi -L`, `nvidia-smi -L lists no GPU or MIG device`, `nvidia-smi -L could not be run` or `nvidia-smi -L output is not in the recognised format`; for a chunker in the `dedicated` mode also `chunker.device is not listed by nvidia-smi -L`, `chunker.device overlaps the embedder's device` or `nvidia-smi -L lists no GPU or MIG device besides the embedder's`. For `port_conflict`: `port <n> is held by a process this supervisor did not start`. Omitted when empty. |
+| `children[].restarts_last_hour` | Relaunches in the trailing hour, as counted by the supervisor; `0` while off. Always present. |
+| `children[].last_exit` | How the child's last process ended: `at`, then `code` (exit code) or `signal` (signal name), and `description`. Neither `code` nor `signal` is set when the exit status is unknown (an adopted child). Absent while off or when the child has not exited; the table shows `-`. |
 | `children[].backoff` | The pending relaunch while the child is in `backoff`, or the next launch attempt while a sidecar launch is held back (`port_conflict`, or `not_started` with a hold-back reason): `delay` (Go duration string) and `next_attempt`. Absent otherwise. |
-| `children[].started_degraded` | serve only: `true` when serve's current process was launched before both sidecars were ready (`readiness_bound` expired first, or serve was relaunched while a sidecar was down). Absent otherwise. |
+| `children[].started_degraded` | serve only: `true` when semantic search is on and serve's current process was launched before both sidecars were ready (`readiness_bound` expired first, or serve was relaunched while a sidecar was down). Absent otherwise. |
 | `children[].missing_sidecars` | serve only: the sidecars not ready at that launch, in start order (`embedder`, `chunker`). Absent unless `started_degraded`. |
-| `children[].device_mode` | chunker only: the `chunker.device_mode` its current process was launched in, `cpu`, `dedicated` or `shared`. The table shows `cpu` in `DETAIL`; for the GPU modes it shows the device instead. Absent while no chunker process is recorded (not yet launched, held back, in `backoff` or `stopped`), and for a chunker process adopted from a launch that recorded no mode, until it is relaunched; kept when the process is adopted. |
-| `children[].device` | embedder, and chunker in the `dedicated` or `shared` device mode: the device its current process was launched on, chosen from `nvidia-smi -L` at that launch. `uuid` is the device's UUID as listed (`GPU-<uuid>` or `MIG-<uuid>`), `gpu_index` the index of its GPU, and `mig_device_index` the MIG device's index on that GPU, present only for a MIG device. Absent for a chunker in `cpu` mode and while no such process is recorded (not yet launched, held back, in `backoff` or `stopped`); kept when the process is adopted. |
+| `children[].device_mode` | chunker only: the `chunker.device_mode` its current process was launched in, `cpu`, `dedicated` or `shared`. The table shows `cpu` in `DETAIL`; for the GPU modes it shows the device instead. Absent while no chunker process is recorded (not yet launched, held back, in `backoff`, `stopped` or `off`), and for a chunker process adopted from a launch that recorded no mode, until it is relaunched; kept when the process is adopted. |
+| `children[].device` | embedder, and chunker in the `dedicated` or `shared` device mode: the device its current process was launched on, chosen from `nvidia-smi -L` at that launch. `uuid` is the device's UUID as listed (`GPU-<uuid>` or `MIG-<uuid>`), `gpu_index` the index of its GPU, and `mig_device_index` the MIG device's index on that GPU, present only for a MIG device. Absent for a chunker in `cpu` mode and while no such process is recorded (not yet launched, held back, in `backoff`, `stopped` or `off`); kept when the process is adopted. |
 
 Apart from the verdict, every field is copied from the recorded state; status
 computes no ages or counts. The block never changes the `query` and `ingest`

@@ -143,6 +143,7 @@ import (
 	"github.com/gabemahoney/recall/internal/availability"
 	"github.com/gabemahoney/recall/internal/config"
 	"github.com/gabemahoney/recall/internal/core"
+	"github.com/gabemahoney/recall/internal/coretype"
 	"github.com/gabemahoney/recall/internal/ingest"
 	"github.com/gabemahoney/recall/internal/supervise"
 	"github.com/gabemahoney/recall/testkit"
@@ -150,34 +151,73 @@ import (
 
 // The real CLI must preserve status on an existing, current read-only WAL DB.
 func TestStatusCLI_ReadOnlyWAL(t *testing.T) {
-	testkit.SkipIfRoot(t)
-	isolate(t)
-	h := testkit.Load(t, testkit.Options{Channels: []string{}})
-	var want availability.Status
-	testkit.PrepareReadOnlyWAL(t, h, false, func() {
-		code, out, diag := run(t, "--state-dir", h.StateDir, "status", "--json")
-		if code != 0 || diag != "" {
-			t.Fatalf("writable status: exit=%d stderr=%q", code, diag)
-		}
-		if err := json.Unmarshal([]byte(out), &want); err != nil {
-			t.Fatal(err)
-		}
-	})
-	before := testkit.SnapshotDir(t, h.StateDir)
-	code, out, diag := run(t, "--state-dir", h.StateDir, "status", "--json")
-	if code != 0 || diag != "" {
-		t.Errorf("read-only status: exit=%d stderr=%q; want exit=0 stderr empty", code, diag)
-	} else {
-		var got availability.Status
-		if err := json.Unmarshal([]byte(out), &got); err != nil {
-			t.Fatal(err)
-		}
-		if !reflect.DeepEqual(got, want) {
-			t.Errorf("read-only status=%+v; want writable status=%+v", got, want)
-		}
-	}
-	if diff := before.Diff(testkit.SnapshotDir(t, h.StateDir)); len(diff) != 0 {
-		t.Errorf("status changed read-only state: %v", diff)
+	for _, episode := range []bool{false, true} {
+		t.Run(fmt.Sprintf("episode=%v", episode), func(t *testing.T) {
+			testkit.SkipIfRoot(t)
+			isolate(t)
+			h := testkit.Load(t)
+			llama := testkit.StartFakeLlamaServer(t)
+			t.Setenv(config.LLMEndpointEnvVar, llama.URL)
+			want := availability.Status{
+				Query:  availability.PathStatus{State: availability.StateOperational},
+				Ingest: availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonNoIngestSource},
+			}
+			testkit.PrepareReadOnlyWAL(t, h, false, func() {
+				if episode {
+					if err := h.Store.RecordSemanticOffStart(t.Context()); err != nil {
+						t.Fatal(err)
+					}
+					if err := h.Store.EnterSemanticCatchUp(t.Context()); err != nil {
+						t.Fatal(err)
+					}
+					snap, err := h.Store.ReadSemanticCatchUp(t.Context())
+					if err != nil {
+						t.Fatal(err)
+					}
+					if !snap.Record.CatchUp || snap.Remaining.Total() != snap.Record.Total || snap.Record.Total < 2 {
+						t.Fatalf("premise: fresh outstanding episode: %+v", snap)
+					}
+					row, ok, err := h.Store.ClaimPending(t.Context(), coretype.PendingEmbed, nil)
+					if err != nil || !ok {
+						t.Fatalf("claim one completed job: ok=%v err=%v", ok, err)
+					}
+					if err := h.Store.CompletePending(t.Context(), row.ID); err != nil {
+						t.Fatal(err)
+					}
+					want.CatchUp = &availability.CatchUpProgress{InProgress: true, Done: 1, Total: snap.Record.Total}
+				} else {
+					var tables int
+					if err := h.Store.DB().QueryRowContext(t.Context(), "SELECT count(*) FROM sqlite_schema WHERE name='semantic_catch_up'").Scan(&tables); err != nil {
+						t.Fatal(err)
+					}
+					if tables != 0 {
+						t.Fatal("premise: record table must be missing in a current-schema database")
+					}
+				}
+			})
+			before := testkit.SnapshotDir(t, h.StateDir)
+			for _, asJSON := range []bool{true, false} {
+				args := []string{"--state-dir", h.StateDir, "status"}
+				var expected bytes.Buffer
+				var err error
+				if asJSON {
+					args = append(args, "--json")
+					err = renderStatusJSON(&expected, want)
+				} else {
+					err = renderStatusTable(&expected, want)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				code, out, diag := run(t, args...)
+				if code != 0 || diag != "" || out != expected.String() {
+					t.Errorf("read-only status json=%v: exit=%d stderr=%q stdout=%q; want exit=0 stderr empty stdout=%q", asJSON, code, diag, out, expected.String())
+				}
+			}
+			if diff := before.Diff(testkit.SnapshotDir(t, h.StateDir)); len(diff) != 0 {
+				t.Errorf("status changed read-only state: %v", diff)
+			}
+		})
 	}
 }
 
@@ -250,10 +290,161 @@ type statusCase struct {
 	tableForbid []string
 }
 
+// The stable open-mode bytes are shared with the served CLI/MCP goldens.
+func TestStatusCLI_SemanticOffGolden(t *testing.T) {
+	st := availability.Status{
+		Query:            availability.PathStatus{State: availability.StateOperational},
+		Ingest:           availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonNoIngestSource},
+		QueryModesServed: testkit.StatusQueryModesServedOff,
+		SemanticSearch:   &availability.SemanticSearchStatus{State: availability.SemanticSearchStateOff, Reason: availability.ReasonSemanticSearchOff},
+	}
+	for _, surface := range []string{testkit.StatusGoldenCLIJSON, testkit.StatusGoldenCLITable} {
+		var out bytes.Buffer
+		var err error
+		if surface == testkit.StatusGoldenCLIJSON {
+			err = renderStatusJSON(&out, st)
+		} else {
+			err = renderStatusTable(&out, st)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		want, err := testkit.StatusGolden(testkit.StatusScenarioSemanticOff, surface)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(out.Bytes(), want) {
+			t.Fatalf("%s bytes:\n%s\nwant:\n%s", surface, &out, want)
+		}
+	}
+	// Even when no mode is served, the reason must precede later blocks.
+	st.QueryModesServed = nil
+	st.Query = availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonUpgradeInProgress}
+	st.Upgrade = &availability.UpgradeProgress{InProgress: true}
+	var out bytes.Buffer
+	if err := renderStatusTable(&out, st); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasSuffix(out.String(), availability.ReasonSemanticSearchOff+"\nupgrade: in progress\n") {
+		t.Fatalf("off reason placement without modes:\n%s", &out)
+	}
+}
+
+// Both bindings consume these independently specified bytes, including the
+// withheld form's placement before deployment fields.
+func TestStatusCLI_CatchUpGoldens(t *testing.T) {
+	cases := statusCases()
+	for _, tc := range scopedStatusCases() {
+		cases = append(cases, statusCase{name: tc.name, in: tc.in})
+	}
+	for _, tc := range cases {
+		if tc.in.CatchUp == nil {
+			continue
+		}
+		t.Run(tc.name, func(t *testing.T) {
+			for _, surface := range []string{testkit.StatusGoldenCLIJSON, testkit.StatusGoldenCLITable} {
+				var out bytes.Buffer
+				var err error
+				if surface == testkit.StatusGoldenCLIJSON {
+					err = renderStatusJSON(&out, tc.in)
+				} else {
+					err = renderStatusTable(&out, tc.in)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				want, err := testkit.StatusGolden(tc.name, surface)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !bytes.Equal(out.Bytes(), want) {
+					t.Fatalf("%s bytes:\n%s\nwant:\n%s", surface, &out, want)
+				}
+			}
+		})
+	}
+}
+
+// Synthetic renderer input pins placement even when adjacent optional blocks
+// coexist. Projection separately decides which blocks are eligible.
+func TestStatusCLI_CatchUpZeroAndPlacement(t *testing.T) {
+	st := availability.Status{
+		Query:          availability.PathStatus{State: availability.StateOperational},
+		Ingest:         availability.PathStatus{State: availability.StateOperational},
+		SemanticSearch: &availability.SemanticSearchStatus{State: availability.SemanticSearchStateOff, Reason: availability.ReasonSemanticSearchOff},
+		CatchUp:        &availability.CatchUpProgress{InProgress: true},
+		Supervisor:     &availability.SupervisorStatus{Heartbeat: availability.SupervisorNotRunning},
+		Mode:           availability.ModeEnforced,
+	}
+	wantJSON := "{\n  \"query\": {\n    \"state\": \"operational\"\n  },\n  \"ingest\": {\n    \"state\": \"operational\"\n  },\n  \"semantic_search\": {\n    \"state\": \"off\",\n    \"reason\": " + fmt.Sprintf("%q", availability.ReasonSemanticSearchOff) + "\n  },\n  \"catch_up\": {\n    \"in_progress\": true,\n    \"done\": 0,\n    \"total\": 0\n  },\n  \"supervisor\": {\n    \"heartbeat\": \"not_running\"\n  },\n  \"mode\": \"enforced\"\n}\n"
+	wantTable := "PATH    STATE        REASON\nquery   operational  -\ningest  operational  -\n" + availability.ReasonSemanticSearchOff + "\n" + fmt.Sprintf(testkit.StatusTableCatchUpCountsFormat, 0, 0) + "\nmode: enforced\nsupervisor: not_running\n"
+	var jsonOut, tableOut bytes.Buffer
+	if err := renderStatusJSON(&jsonOut, st); err != nil {
+		t.Fatal(err)
+	}
+	if err := renderStatusTable(&tableOut, st); err != nil {
+		t.Fatal(err)
+	}
+	if jsonOut.String() != wantJSON {
+		t.Fatalf("JSON bytes:\n%s\nwant:\n%s", &jsonOut, wantJSON)
+	}
+	if tableOut.String() != wantTable {
+		t.Fatalf("table bytes:\n%s\nwant:\n%s", &tableOut, wantTable)
+	}
+}
+
+// Serial: the actual command must preserve absent/on bytes and follow each
+// file edit. The stable open-mode fixture needs no wall-clock normalization.
+func TestStatusCLI_SemanticSwitchGoldenInvocations(t *testing.T) {
+	isolate(t)
+	h := testkit.Load(t, testkit.Options{Channels: []string{}})
+	llama := testkit.StartFakeLlamaServer(t)
+	t.Setenv(config.LLMEndpointEnvVar, llama.URL)
+	for _, state := range []string{"off", "on", "absent"} {
+		t.Run(state, func(t *testing.T) {
+			if state == "absent" {
+				testkit.WithMissingConfig(t, h.StateDir)
+			} else {
+				testkit.WithSemanticSearchConfig(t, h.StateDir, state, "")
+			}
+			scenario := testkit.StatusScenarioHealthy
+			if state == "off" {
+				scenario = testkit.StatusScenarioSemanticOff
+			}
+			for _, surface := range []string{testkit.StatusGoldenCLIJSON, testkit.StatusGoldenCLITable} {
+				args := []string{"--state-dir", h.StateDir, "status"}
+				if surface == testkit.StatusGoldenCLIJSON {
+					args = append(args, "--json")
+				}
+				code, out, diag := run(t, args...)
+				if code != 0 || diag != "" {
+					t.Fatalf("%s/%s exit=%d stderr=%q", state, surface, code, diag)
+				}
+				want, err := testkit.StatusGolden(scenario, surface)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !bytes.Equal([]byte(out), want) {
+					t.Fatalf("%s/%s bytes:\n%s\nwant:\n%s", state, surface, out, want)
+				}
+			}
+		})
+	}
+}
+
 // statusCases enumerates the state combinations the binding renders.
 // Each Status is a synthetic input; no probe fan-out is invoked.
 func statusCases() []statusCase {
 	return []statusCase{
+		{
+			name: testkit.StatusScenarioCatchUpFull,
+			in: availability.Status{
+				Query:   availability.PathStatus{State: availability.StateOperational},
+				Ingest:  availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonNoIngestSource},
+				CatchUp: &availability.CatchUpProgress{InProgress: true, Done: 4, Total: 7},
+			},
+			tableMust: []string{fmt.Sprintf(testkit.StatusTableCatchUpCountsFormat, 4, 7)},
+		},
 		{
 			name: "both_operational",
 			in: availability.Status{
@@ -378,6 +569,16 @@ func TestStatusCLI_JSONWireKeysMatchTestkit(t *testing.T) {
 			wantKeys := testkit.StatusTopLevelKeysNoUpgrade
 			if tc.in.Upgrade != nil {
 				wantKeys = testkit.StatusTopLevelKeysWithUpgrade
+			}
+			if tc.in.CatchUp != nil {
+				wantKeys = testkit.StatusKeysWith(wantKeys, testkit.StatusFieldCatchUp)
+				block, _ := m[testkit.StatusFieldCatchUp].(map[string]any)
+				if !reflect.DeepEqual(sortedKeys(block), sortedCopy(testkit.CatchUpProgressKeys)) {
+					t.Fatalf("Catch-Up keys: %v", sortedKeys(block))
+				}
+			}
+			if !reflect.DeepEqual(sortedKeys(m), sortedCopy(wantKeys)) {
+				t.Fatalf("top-level keys: %v; want %v", sortedKeys(m), sortedCopy(wantKeys))
 			}
 			for _, k := range wantKeys {
 				if _, ok := m[k]; !ok {
@@ -2372,6 +2573,17 @@ func scopedStatusCases() []scopedStatusCase {
 	lagSecs := int64(3_000_000_000)
 	return []scopedStatusCase{
 		{
+			name: testkit.StatusScenarioCatchUpWithheld,
+			in: availability.Status{
+				Query:   up,
+				Ingest:  availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonNoIngestSource},
+				CatchUp: &availability.CatchUpProgress{InProgress: true, CountsWithheld: true},
+				Mode:    availability.ModeEnforced, AdminSecret: present,
+				Caller: &availability.CallerStatus{State: availability.CallerMissing},
+			},
+			wantKeys: testkit.StatusKeysWith(testkit.StatusTopLevelKeysRefused, testkit.StatusFieldCatchUp),
+		},
+		{
 			name:     "refused_missing",
 			in:       availability.Status{Query: up, Ingest: up, Mode: availability.ModeEnforced, AdminSecret: present, Caller: &availability.CallerStatus{State: availability.CallerMissing}},
 			wantKeys: testkit.StatusTopLevelKeysRefused,
@@ -2469,6 +2681,16 @@ func TestStatusCLI_ScopedJSONRoundTripsWithTestkitKeys(t *testing.T) {
 			}
 			if gotKeys, want := sortedKeys(m), sortedCopy(tc.wantKeys); !reflect.DeepEqual(gotKeys, want) {
 				t.Fatalf("--json top-level keys = %v, want %v", gotKeys, want)
+			}
+			if tc.in.CatchUp != nil {
+				block, _ := m[testkit.StatusFieldCatchUp].(map[string]any)
+				keys := testkit.CatchUpProgressKeys
+				if tc.in.CatchUp.CountsWithheld {
+					keys = testkit.CatchUpProgressKeysRedacted
+				}
+				if !reflect.DeepEqual(sortedKeys(block), sortedCopy(keys)) {
+					t.Fatalf("Catch-Up keys: %v; want %v", sortedKeys(block), keys)
+				}
 			}
 			caller, _ := m[testkit.StatusFieldCaller].(map[string]any)
 			wantCaller := testkit.CallerKeysStateOnly

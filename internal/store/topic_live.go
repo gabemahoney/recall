@@ -1,10 +1,12 @@
 package store
 
-// The one liveness definition for Topics and values. Every read,
+// The one liveness definition for Topics and values. Every ordinary read,
 // check, count and result of the Topic store covers live Topics and live
 // values only, and decides liveness here, never with its own spelling of
 // the rule: the single-transaction add (topic_add.go), the staged add, the
-// paged reads and clean-up all use one of the two forms below.
+// paged reads and clean-up all use one of the two forms below. Semantic
+// Catch-Up counts stored values that are not finally non-live, using the
+// same finality rule as clean-up, so unpublished staged additions still count.
 //
 // The rule in prose is in docs/architecture/topics.md, section "Liveness".
 //
@@ -33,7 +35,7 @@ package store
 // remove of a Topic's last value) records the Topic's state 'deleted': not
 // live, so every value stored under it is not live either, whatever its own
 // marks, and its keys are gone. Rows left behind by either wait for clean-up;
-// no read, lookup or count sees them, because every one decides liveness
+// no ordinary read, lookup or count sees them, because each decides liveness
 // through the two forms below. The one other test of a Topic's state is the
 // transition guard of a staged add's publish, which uses topicLiveCond.
 //
@@ -114,6 +116,16 @@ func topicValueSources(ctx context.Context, q rowQueryer, ownerID, topicID int64
 	return sources, rows.Err()
 }
 
+// topicValueUnmarkedSQL excludes committed removals and collapses of the
+// value aliased v. Unpublished stage marks have no effect on liveness.
+const topicValueUnmarkedSQL = `(
+	(v.removed = 0 OR (v.removed_by IS NOT NULL
+	     AND (SELECT s.state FROM topic_stages s
+	          WHERE s.stage_id = v.removed_by AND s.owner_id = v.owner_id) <> 'published'))
+	AND (v.collapsed = 0 OR (v.collapsed_by IS NOT NULL
+	     AND (SELECT s.state FROM topic_stages s
+	          WHERE s.stage_id = v.collapsed_by AND s.owner_id = v.owner_id) <> 'published')))`
+
 // topicValueLiveSQL is the set form of the liveness rule: true for a
 // topic_values row aliased v whose stored Topic is the topics row aliased
 // tp. Every stage and Topic it reads is the row's own owner's (v.owner_id);
@@ -121,18 +133,14 @@ func topicValueSources(ctx context.Context, q rowQueryer, ownerID, topicID int64
 const topicValueLiveSQL = `(
 	(v.staged_by IS NULL OR (SELECT s.state FROM topic_stages s
 	     WHERE s.stage_id = v.staged_by AND s.owner_id = v.owner_id) = 'published')
-	AND (v.removed = 0 OR (v.removed_by IS NOT NULL
-	     AND (SELECT s.state FROM topic_stages s
-	          WHERE s.stage_id = v.removed_by AND s.owner_id = v.owner_id) <> 'published'))
-	AND (v.collapsed = 0 OR (v.collapsed_by IS NOT NULL
-	     AND (SELECT s.state FROM topic_stages s
-	          WHERE s.stage_id = v.collapsed_by AND s.owner_id = v.owner_id) <> 'published'))
+	AND ` + topicValueUnmarkedSQL + `
 	AND (` + topicLiveSQL + ` OR (tp.state = 'merged'
 	     AND EXISTS (SELECT 1 FROM topics m
 	          WHERE m.topic_id = tp.merged_into AND m.owner_id = v.owner_id AND ` + topicMergedIntoLiveSQL + `))))`
 
-// A final non-live row may be purged. An in-flight stage's rows and marks
-// are retained even if another fact already makes the row non-live.
+// topicValuePurgeSQL is the shared final non-live rule for purging and
+// Semantic Catch-Up completion. An in-flight stage's rows and marks are
+// retained even if another fact already makes the row non-live.
 const topicValuePurgeSQL = `NOT coalesce(` + topicValueLiveSQL + `, 0)
 	AND NOT EXISTS (SELECT 1 FROM topic_stages active
 	 WHERE active.owner_id = v.owner_id AND active.state = 'staging'

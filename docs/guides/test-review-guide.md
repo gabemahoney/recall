@@ -23,7 +23,10 @@ recall's checklist for reviewing test changes. Writing conventions live in
       test launches `recall supervise run` only through
       `testkit.NewSupervisorHarness` or the respawn-loop kit
       (`testkit.NewRespawnLoopKit`), which also check the supervisor
-      config's sidecar ports. A test that wants a sidecar points
+      config's sidecar ports, subject only to the
+      [explicit-state off exemption](test-writing-guide.md#untagged-tests-never-reach-a-live-sidecar)
+      for config-derived endpoints. Final-environment checks still apply.
+      A test that wants a sidecar points
       the variable at a testkit fake; none sets either variable to empty,
       and none binds or dials port 8080 or 8081; see
       [test-writing-guide.md](test-writing-guide.md#where-tests-live).

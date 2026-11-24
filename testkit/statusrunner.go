@@ -22,11 +22,12 @@ package testkit
 //
 // pins that key ordering differences must not cause failures.
 // availability.Status is a plain struct with primitive fields and a
-// pointers *UpgradeProgress and *SupervisorStatus; reflect.DeepEqual is
+// pointers *CatchUpProgress, *UpgradeProgress and *SupervisorStatus; reflect.DeepEqual is
 // the natural field-identical comparator. When a mismatch is found, the
 // diff helper walks the two structs and names the first-diverging field
 // by path (query.state, query.reason, ingest.state, ingest.reason,
-// upgrade presence and fields, supervisor presence, and inside the
+// semantic-search presence, state and reason, Catch-Up and upgrade presence and fields,
+// supervisor presence, and inside the
 // supervisor block down to one child's field, such as
 // supervisor.children[0].backoff.delay; then mode, config_problem
 // presence and fields, such as config_problem.line, admin_secret
@@ -259,14 +260,15 @@ func StatusCaller(ctx context.Context, h *ServeHarness, c SurfaceCaller) (map[st
 // caller bug (nothing to compare).
 //
 // Field-identical semantics: reflect.DeepEqual over the two structs
-// (Query, Ingest, QueryModesServed, Upgrade, Supervisor, Mode,
+// (Query, Ingest, QueryModesServed, SemanticSearch, CatchUp, Upgrade, Supervisor, Mode,
 // ModeWarnings, ConfigProblem, AdminSecret, Connectors, Caller,
 // Conversations, Topics), after
 // the now-relative row values (lag, snapshot age) within
 // StatusAgeTolerance of the baseline's are taken as the baseline's. The
 // diff walker below refines a DeepEqual=false verdict into the first
 // diverging field's path — the served-modes element as
-// "query_modes_served" with both lists quoted ("nil" when absent) —
+// "query_modes_served" with both lists quoted ("nil" when absent), and the
+// semantic-search block's presence, state and reason exactly —
 // inside the supervisor block too, down to one
 // child's field (for example "supervisor.children[0].last_exit.code",
 // "supervisor.children[0].device_mode" or
@@ -320,11 +322,12 @@ type statusDiff struct {
 }
 
 // firstStatusDiff walks the availability.Status shape in JSON
-// serialization order (query, ingest, query_modes_served, upgrade, supervisor, mode,
+// serialization order (query, ingest, query_modes_served, semantic_search,
+// catch_up, upgrade, supervisor, mode,
 // mode_warnings, config_problem, admin_secret, connectors, caller,
 // conversations, topics) and returns the first diverging field. Optional
 // sub-objects are checked for presence before their fields; a presence
-// difference reports "nil" / "present". A withheld upgrade count reads
+// difference reports "nil" / "present". A withheld progress count reads
 // "withheld"; a null value reads "null".
 func firstStatusDiff(a, b availability.Status) statusDiff {
 	w := &statusDiffWalker{}
@@ -333,6 +336,17 @@ func firstStatusDiff(a, b availability.Status) statusDiff {
 	w.str(StatusFieldIngest+"."+StatusFieldState, string(a.Ingest.State), string(b.Ingest.State))
 	w.quoted(StatusFieldIngest+"."+StatusFieldReason, a.Ingest.Reason, b.Ingest.Reason)
 	w.quotedList(StatusFieldQueryModesServed, a.QueryModesServed, b.QueryModesServed)
+	if w.presence(StatusFieldSemanticSearch, a.SemanticSearch != nil, b.SemanticSearch != nil) {
+		p := StatusFieldSemanticSearch + "."
+		w.str(p+SemanticSearchFieldState, a.SemanticSearch.State, b.SemanticSearch.State)
+		w.quoted(p+SemanticSearchFieldReason, a.SemanticSearch.Reason, b.SemanticSearch.Reason)
+	}
+	if w.presence(StatusFieldCatchUp, a.CatchUp != nil, b.CatchUp != nil) {
+		p := StatusFieldCatchUp + "."
+		w.str(p+StatusFieldInProgress, fmt.Sprint(a.CatchUp.InProgress), fmt.Sprint(b.CatchUp.InProgress))
+		w.str(p+StatusFieldDone, catchUpCount(a.CatchUp, a.CatchUp.Done), catchUpCount(b.CatchUp, b.CatchUp.Done))
+		w.str(p+StatusFieldTotal, catchUpCount(a.CatchUp, a.CatchUp.Total), catchUpCount(b.CatchUp, b.CatchUp.Total))
+	}
 	if w.presence(StatusFieldUpgrade, a.Upgrade != nil, b.Upgrade != nil) {
 		p := StatusFieldUpgrade + "."
 		w.str(p+StatusFieldInProgress, fmt.Sprint(a.Upgrade.InProgress), fmt.Sprint(b.Upgrade.InProgress))
@@ -682,6 +696,15 @@ func withinAgeTolerance(base, b availability.Status) availability.Status {
 	}
 	b.Conversations = rows
 	return b
+}
+
+// catchUpCount renders one Catch-Up count without losing the distinction
+// between a withheld count and a present zero.
+func catchUpCount(p *availability.CatchUpProgress, n int64) string {
+	if p.CountsWithheld {
+		return "withheld"
+	}
+	return fmt.Sprint(n)
 }
 
 // upgradeCount renders one upgrade count: "withheld" when the block

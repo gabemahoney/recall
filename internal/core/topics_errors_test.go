@@ -304,10 +304,11 @@ func catalogueTE() []struct {
 		// Get, list and owners: the fixed tier-5 texts.
 		{"cursor invalid", core.ErrTopicCursorInvalid, core.TopicTierValidation, core.TopicTextCursorInvalid},
 		{"owner not accepted", core.ErrTopicOwnerNotAccepted, core.TopicTierValidation, core.TopicTextOwnerNotAccepted},
-		// Search: the fixed tier-5 texts and the tier-6 text.
+		// Search: the fixed tier-5 and tier-6 texts.
 		{"text required", core.ErrTopicTextRequired, core.TopicTierValidation, core.TopicTextTextRequired},
 		{"text invalid UTF-8", core.ErrTopicTextInvalidUTF8, core.TopicTierValidation, core.TopicTextTextInvalidUTF8},
 		{"embedder unavailable", core.ErrTopicEmbedderUnavailable, core.TopicTierEmbedder, core.TopicTextEmbedderUnavailable},
+		{"semantic search off", core.ErrTopicSemanticSearchOff, core.TopicTierEmbedder, availability.ReasonSemanticSearchOff},
 		// Alias add and alias remove: the fixed texts; the rest are
 		// topics_alias_errors_test.go's.
 		{"aliases none given", core.ErrTopicAliasesNoneGiven, core.TopicTierValidation, core.TopicTextAliasesNoneGiven},
@@ -2621,6 +2622,7 @@ func TestTopicsErrors_EmbeddingFailureClassesAndPrecedence(t *testing.T) {
 				{"bad k", func(r *core.TopicSearchRequest) { r.KSupplied = true }, core.TopicKTooSmallError(0), nil},
 				{"over bound", func(r *core.TopicSearchRequest) { r.Text = testkit.TopicSearchSizeCases()[2].Text }, core.TopicSearchTextTooLargeError(core.TopicEmbeddingBound + 1), nil},
 				{"cursor exclusivity", func(r *core.TopicSearchRequest) { r.Cursor, r.CursorSupplied = testkit.TopicSemanticMeaning, true }, core.TopicCursorExclusiveError([]string{"text", "mode"}), nil},
+				{"invalid cursor", func(r *core.TopicSearchRequest) { *r = cursorReqTQ(e.owner, testkit.TopicSemanticMeaning) }, core.ErrTopicCursorInvalid, nil},
 				{"identity", func(r *core.TopicSearchRequest) { r.Caller = core.CallerDeclaration{} }, core.ErrTopicCallerIdentityRequired, nil},
 				{"target", func(r *core.TopicSearchRequest) { r.OwnerSupplied = true }, core.ErrTopicAdminCallerRequired, nil},
 				{"database", func(r *core.TopicSearchRequest) {}, core.ErrTopicDatabaseUnavailable, []core.TopicOption{probeDownTE()}},
@@ -2630,7 +2632,7 @@ func TestTopicsErrors_EmbeddingFailureClassesAndPrecedence(t *testing.T) {
 					r := req
 					c.edit(&r)
 					calls := 0
-					opts := append([]core.TopicOption{core.WithTopicSearchEmbedderResolver(func(context.Context) (core.Embedder, error) { calls++; return limited, nil })}, c.opts...)
+					opts := append([]core.TopicOption{core.WithTopicSemanticSearch(false), core.WithTopicSearchEmbedderResolver(func(context.Context) (core.Embedder, error) { calls++; return limited, nil })}, c.opts...)
 					res, err := f.call(e, r, opts...)
 					if err == nil || err.Error() != c.want.Error() || !reflect.DeepEqual(res, core.TopicSearchResult{}) || calls != 0 {
 						t.Fatalf("result %+v err %v resolutions %d want %v", res, err, calls, c.want)
@@ -2690,6 +2692,63 @@ func TestTopicsErrors_EmbeddingTierSixInputsAndLazyResolution(t *testing.T) {
 						}
 					})
 				}
+			}
+		}
+	}
+}
+
+// Off precedes all embedding inputs, even usable ones and the model read.
+func TestTopicsErrors_SemanticSearchOff(t *testing.T) {
+	for _, recorded := range []bool{false, true} {
+		e := newSearchEnvTQ(t)
+		fake := testkit.TopicSemanticEmbedder(t)
+		if recorded {
+			p, err := fake.Probe(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := e.fx.h.Store.RecordTopicModelAtNormalStart(t.Context(), p.ModelID); err != nil {
+				t.Fatal(err)
+			}
+			testkit.SeedTopicVectors(t, e.fx.h.Store, e.owner, fake, nil)
+		}
+		for _, f := range searchFormsTQ {
+			for _, mode := range []string{"", core.TopicSearchModeSemantic, core.TopicSearchModeHybrid} {
+				t.Run(fmt.Sprintf("recorded=%v/%s/%s", recorded, f.name, mode), func(t *testing.T) {
+					embed := &topicQueryEmbedderTQ{Embedder: fake, t: t}
+					resolutions, probes := 0, 0
+					opts := []core.TopicOption{
+						core.WithTopicSemanticSearch(false),
+						core.WithTopicSearchEmbedder(embed, func(context.Context) bool { probes++; return true }),
+						core.WithTopicSearchEmbedderResolver(func(context.Context) (core.Embedder, error) { resolutions++; return embed, nil }),
+					}
+					req := reqTQ(e.owner, testkit.TopicSearchWordA, modeTQ(mode))
+					req.ModeSupplied = mode != ""
+					requests := []core.TopicSearchRequest{req}
+					if recorded {
+						first := req
+						first.K, first.KSupplied = 1, true
+						page, err := f.call(e, first, core.WithTopicSearchEmbedder(fake, nil))
+						if err != nil || page.Cursor == "" {
+							t.Fatalf("on cursor: %+v %v", page, err)
+						}
+						requests = append(requests, cursorReqTQ(e.owner, page.Cursor))
+					}
+					for _, r := range requests {
+						res, err := f.call(e, r, opts...)
+						tier, ok := core.TopicErrorTier(err)
+						if !errors.Is(err, core.ErrTopicSemanticSearchOff) || err.Error() != core.TopicTextSemanticSearchOff || !ok || tier != core.TopicTierEmbedder || !reflect.DeepEqual(res, core.TopicSearchResult{}) {
+							t.Fatalf("off result=%+v err=%v tier=%v", res, err, tier)
+						}
+					}
+					if resolutions != 0 || probes != 0 || embed.calls != 0 {
+						t.Fatalf("off resolved=%d probed=%d embedded=%d", resolutions, probes, embed.calls)
+					}
+					lexical, err := f.call(e, reqTQ(e.owner, testkit.TopicSearchWordA), opts...)
+					if err != nil || len(lexical.Results) == 0 || resolutions != 0 || probes != 0 || embed.calls != 0 {
+						t.Fatalf("off lexical: %+v %v", lexical, err)
+					}
+				})
 			}
 		}
 	}

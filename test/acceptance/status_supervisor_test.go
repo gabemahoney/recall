@@ -3,7 +3,7 @@ package acceptance
 // Supervisor block on the status surfaces. The
 // supervisor's state is written into the state directory with
 // testkit.WriteSupervisorState (the production writer); no supervisor
-// runs. Three tests:
+// runs. Cases:
 //
 //   - Stale heartbeat, resident serve: CLI and MCP status both read the
 //     supervisor as not running, show the recorded child states, and
@@ -29,6 +29,9 @@ package acceptance
 //     ("cpu" for a chunker on the CPU, its device otherwise); and with the
 //     block cut out every output is the 237ea59 healthy golden byte for
 //     byte.
+//   - Semantic search off: both sidecars have the fixed off state and
+//     reason, zero restarts and no optional lifecycle or device keys;
+//     CLI and MCP agree, and the table has exact off rows.
 //
 // The fresh-heartbeat cross-surface case and the 237ea59 byte identity
 // live in cross_surface_status_test.go; the verdict boundary, missing
@@ -38,6 +41,7 @@ package acceptance
 
 import (
 	"context"
+	"encoding/json"
 	"net"
 	"slices"
 	"strconv"
@@ -485,4 +489,110 @@ func TestStatusSupervisor_SidecarStatesOnBothSurfaces(t *testing.T) {
 			assertStatusGoldens(t, testkit.StatusScenarioHealthy, outs, true)
 		})
 	}
+}
+
+// TestStatusSupervisor_OffSidecarsOnBothSurfaces isolates recorded off
+// children from serve's semantic-search switch; the surrounding status
+// stays healthy. Real supervisor startup is covered by lifecycle tests.
+func TestStatusSupervisor_OffSidecarsOnBothSurfaces(t *testing.T) {
+	t.Parallel()
+	llmSrv := startFakeLlamaServer(t)
+	h := startStatusHarness(t, []string{config.LLMEndpointEnvVar + "=" + llmSrv.URL})
+	written := testkit.WriteSupervisorState(t, h.StateDir, testkit.FreshSupervisorState(
+		testkit.SupervisorChildFixture{Name: supervise.ChildServe, State: supervise.ChildRunning},
+		testkit.SupervisorChildFixture{Name: supervise.ChildEmbedder, State: supervise.ChildOff, Reason: supervise.ReasonSemanticSearchOff},
+		testkit.SupervisorChildFixture{Name: supervise.ChildChunker, State: supervise.ChildOff, Reason: supervise.ReasonSemanticSearchOff},
+	))
+
+	statuses, err := statusUntilProbesAnswer(t, t.Context(), h, testkit.SurfaceCaller{})
+	if err != nil {
+		t.Fatalf("cross-surface Status: %v\n--- serve output ---\n%s", err, h.Output.String())
+	}
+	if err := testkit.CheckStatusEquivalence(statuses); err != nil {
+		t.Fatalf("cross-surface divergence with off sidecars: %v", err)
+	}
+	for _, surface := range []string{testkit.StatusSurfaceCLI, testkit.StatusSurfaceMCP} {
+		sup := statuses[surface].Supervisor
+		if sup == nil {
+			t.Fatalf("surface %q: no supervisor block", surface)
+		}
+		if sup.Heartbeat.String() != testkit.SupervisorHeartbeatRunning {
+			t.Fatalf("surface %q: verdict %q, want %q", surface, sup.Heartbeat, testkit.SupervisorHeartbeatRunning)
+		}
+		if sup.LastHeartbeatAt == nil || !sup.LastHeartbeatAt.Equal(written.Heartbeat.BeatAt) {
+			t.Fatalf("surface %q: last heartbeat %v, want %v", surface, sup.LastHeartbeatAt, written.Heartbeat.BeatAt)
+		}
+		assertSupervisorChildren(t, surface, sup.Children, written)
+	}
+
+	outs := captureStatusOutputsUntilProbesAnswer(t.Context(), t, h, testkit.SurfaceCaller{})
+	for _, surface := range []string{testkit.StatusGoldenCLIJSON, testkit.StatusGoldenMCPText} {
+		raw := outs[surface]
+		assertJSONKeys(t, surface, raw, testkit.StatusFieldSupervisor, testkit.SupervisorKeysWithChildren)
+		var top, block map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &top); err != nil {
+			t.Fatalf("%s: decode status: %v", surface, err)
+		}
+		if err := json.Unmarshal(top[testkit.StatusFieldSupervisor], &block); err != nil {
+			t.Fatalf("%s: decode supervisor: %v", surface, err)
+		}
+		var children []json.RawMessage
+		if err := json.Unmarshal(block[testkit.SupervisorFieldChildren], &children); err != nil {
+			t.Fatalf("%s: decode children: %v", surface, err)
+		}
+		names := []string{supervise.ChildChunker, supervise.ChildEmbedder, supervise.ChildServe}
+		if len(children) != len(names) {
+			t.Fatalf("%s: %d children, want %d", surface, len(children), len(names))
+		}
+		for i, child := range children {
+			name := names[i]
+			label := surface + " child " + name
+			keys := testkit.SupervisorChildKeysBase
+			if name != supervise.ChildServe {
+				keys = testkit.StatusKeysWith(keys, testkit.SupervisorChildFieldReason)
+			}
+			// Exact keys reject null, empty and false optional fields too,
+			// including degraded-start markers on the normal serve row.
+			assertJSONKeys(t, label, child, "", keys)
+			var fields map[string]json.RawMessage
+			if err := json.Unmarshal(child, &fields); err != nil {
+				t.Fatalf("%s: decode child: %v", label, err)
+			}
+			if got := string(fields[testkit.SupervisorChildFieldName]); got != strconv.Quote(name) {
+				t.Fatalf("%s: name %s, want %q", label, got, name)
+			}
+			if got := string(fields[testkit.SupervisorChildFieldRestartsLastHour]); got != "0" {
+				t.Fatalf("%s: restarts_last_hour %s, want integer 0", label, got)
+			}
+			if name != supervise.ChildServe {
+				if got := string(fields[testkit.SupervisorChildFieldState]); got != strconv.Quote(testkit.SupervisorChildOff) {
+					t.Fatalf("%s: state %s, want %q", label, got, testkit.SupervisorChildOff)
+				}
+				if got := string(fields[testkit.SupervisorChildFieldReason]); got != strconv.Quote(testkit.SupervisorReasonSemanticSearchOff) {
+					t.Fatalf("%s: reason %s, want %q", label, got, testkit.SupervisorReasonSemanticSearchOff)
+				}
+			}
+		}
+	}
+
+	rawTable := outs[testkit.StatusGoldenCLITable]
+	assertSupervisorTable(t, rawTable, testkit.SupervisorHeartbeatRunning, written)
+	table, err := testkit.ParseSupervisorTable(rawTable)
+	if err != nil {
+		t.Fatalf("status table: %v", err)
+	}
+	for _, name := range []string{supervise.ChildEmbedder, supervise.ChildChunker} {
+		row, ok := table.Child(name)
+		want := testkit.SupervisorTableRow{
+			Child:            name,
+			State:            testkit.SupervisorChildOff,
+			RestartsLastHour: "0",
+			LastExit:         testkit.SupervisorTableEmptyCell,
+			Detail:           testkit.SupervisorReasonSemanticSearchOff,
+		}
+		if !ok || row != want {
+			t.Fatalf("child %q: table row %+v (present %v), want %+v", name, row, ok, want)
+		}
+	}
+	assertStatusGoldens(t, testkit.StatusScenarioHealthy, outs, true)
 }

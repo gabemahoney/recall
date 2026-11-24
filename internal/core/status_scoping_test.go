@@ -39,9 +39,12 @@ package core_test
 //     served-modes element: exactly browse and lexical, for every caller
 //     class, in a connector deployment (enforced, disabled, or without
 //     visibility.yaml) whose embedder alone is down, and absent in every
-//     other row (open mode under every outage, the config error, all up,
-//     the database down, an upgrade); and that the provider's unserialized
-//     embedder-only fact comes back cleared.
+//     other on-state row. Off retains its block for every tier, including
+//     open and zero audiences, and serves browse and lexical unless DB or
+//     upgrade refuses. The provider's embedder-only fact comes back cleared.
+//     Catch-Up counts follow the same audience rule, including the zero
+//     audience; a non-admin read followed by admin reuses the provider and
+//     must retain its original counts. Withheld counts are zero in memory.
 //   - TestStatusScoping_AdminRowsAndAges: each admin row's columns against
 //     the durable state read through the store's own primitives (an
 //     included conversation with an ingest error and one with a failed
@@ -59,7 +62,7 @@ package core_test
 //     panicking, overrunning or cancelled read omitting it while the status
 //     answers (the seam, core.SetTopicsStatusHook).
 //
-// Not here: the zero audience, audiences built with no store and the
+// Not here: other on-state zero audiences, audiences built with no store and the
 // provider-shape variants of the upgrade redaction
 // (visibility_test.go, TestVisibility_StatusTable); the row reader's
 // restriction and empty-set rule (internal/store/conversation_status_test.go);
@@ -447,6 +450,14 @@ func TestStatusScoping_CallerByStateTable(t *testing.T) {
 			})
 		}},
 		{"upgrade in progress", visUpgradeStatusV},
+		{"catch-up in progress", func() availability.Status {
+			st := visStatusBlocksV(availability.Status{
+				Query:  availability.PathStatus{State: availability.StateOperational},
+				Ingest: availability.PathStatus{State: availability.StateOperational},
+			})
+			st.CatchUp = &availability.CatchUpProgress{InProgress: true, Done: 5, Total: 12}
+			return st
+		}},
 		// the outages around the embedder-only one.
 		{"embedder down", modeStatusAggregatedSS(true, availability.ProbeResult{Reason: availability.ReasonEmbedderDown}, false)},
 		{"embedder probe timeout", modeStatusAggregatedSS(true,
@@ -454,6 +465,24 @@ func TestStatusScoping_CallerByStateTable(t *testing.T) {
 		{"database down", modeStatusAggregatedSS(false, availability.ProbeResult{Up: true}, false)},
 		{"database and embedder down", modeStatusAggregatedSS(false, availability.ProbeResult{Reason: availability.ReasonEmbedderDown}, false)},
 		{"upgrade and embedder down", modeStatusAggregatedSS(true, availability.ProbeResult{Reason: availability.ReasonEmbedderDown}, true)},
+		{"semantic search off", modeStatusAggregatedSS(true, availability.ProbeResult{}, false, true)},
+		{"off database down", modeStatusAggregatedSS(false, availability.ProbeResult{}, false, true)},
+		{"off upgrade", modeStatusAggregatedSS(true, availability.ProbeResult{}, true, true)},
+	}
+	// The zero audience retains metadata while withholding admin data.
+	for _, up := range upgrades {
+		prov := &visStatusProviderV{st: withConnectorHealthSS(up.st())}
+		if prov.st.SemanticSearch == nil && prov.st.CatchUp == nil {
+			continue
+		}
+		t.Run("zero audience/"+up.name, func(t *testing.T) {
+			got := core.Status(ctx, prov, core.StatusAudience{})
+			if !reflect.DeepEqual(got.SemanticSearch, prov.st.SemanticSearch) || !slices.Equal(got.QueryModesServed, modeStatusWantServedSS(stOpenSS, prov.st)) {
+				t.Fatalf("zero audience lost off metadata: %+v", got)
+			}
+			assertUpgradeSS(t, got, prov.st, false)
+			assertAdminOnlyConnectorFieldsSS(t, got, prov.st, false)
+		})
 	}
 
 	for _, st := range states {
@@ -467,6 +496,12 @@ func TestStatusScoping_CallerByStateTable(t *testing.T) {
 					prov := &visStatusProviderV{st: withConnectorHealthSS(up.st())}
 					got := core.Status(ctx, prov, d.StatusAudience(ctx, fx.h.Store, c.declare(sec)))
 					want := fx.expectSS(st, c)
+					if prov.st.CatchUp != nil && !want.admin && !want.open {
+						// Reuse this exact provider after redaction, including in
+						// config-problem states where admin classification wins.
+						admin := core.Status(ctx, prov, st.d.StatusAudience(ctx, fx.h.Store, core.DeclareCaller(sec.strong.AdminSecret.Reveal())))
+						assertCatchUpSS(t, admin, prov.st, true)
+					}
 					if fresh := withConnectorHealthSS(up.st()); !reflect.DeepEqual(prov.st, fresh) {
 						t.Fatalf("scoping changed the provider's status\n got: %s\nwant: %s", statusJSONV(t, prov.st), statusJSONV(t, fresh))
 					}
@@ -481,8 +516,12 @@ func TestStatusScoping_CallerByStateTable(t *testing.T) {
 					if got.EmbedderOnlyOutage {
 						t.Errorf("Status returned the embedder-only fact set, want it cleared")
 					}
+					if !reflect.DeepEqual(got.SemanticSearch, prov.st.SemanticSearch) {
+						t.Errorf("semantic search %+v, want the provider's %+v", got.SemanticSearch, prov.st.SemanticSearch)
+					}
 					prov.st.EmbedderOnlyOutage = false
 					if want.open {
+						prov.st.QueryModesServed = modeStatusWantServedSS(st.name, prov.st)
 						if !reflect.DeepEqual(got, prov.st) {
 							t.Errorf("open-mode status differs from the provider's\n got: %s\nwant: %s", statusJSONV(t, got), statusJSONV(t, prov.st))
 						}
@@ -590,6 +629,7 @@ func assertRowsSS(t *testing.T, got availability.Status, want statusExpectSS, ad
 // other reason is the provider's.
 func assertUpgradeSS(t *testing.T, got, prov availability.Status, counts bool) {
 	t.Helper()
+	assertCatchUpSS(t, got, prov, counts)
 	wantUp, wantQ, wantI := prov.Upgrade, prov.Query.Reason, prov.Ingest.Reason
 	if !counts && prov.Upgrade != nil {
 		wantUp = &availability.UpgradeProgress{InProgress: prov.Upgrade.InProgress, CountsWithheld: true}
@@ -603,11 +643,51 @@ func assertUpgradeSS(t *testing.T, got, prov availability.Status, counts bool) {
 	}
 }
 
+// Check in-memory withholding as well as keys: hidden numeric data must not
+// survive even when the serializer would keep it off the wire.
+func assertCatchUpSS(t *testing.T, got, prov availability.Status, counts bool) {
+	t.Helper()
+	want := prov.CatchUp
+	keys := testkit.CatchUpProgressKeys
+	if !counts && want != nil {
+		want = &availability.CatchUpProgress{InProgress: want.InProgress, CountsWithheld: true}
+		keys = testkit.CatchUpProgressKeysRedacted
+	}
+	if !reflect.DeepEqual(got.CatchUp, want) {
+		t.Fatalf("Catch-Up = %+v, want %+v", got.CatchUp, want)
+	}
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(statusJSONV(t, got)), &top); err != nil {
+		t.Fatal(err)
+	}
+	block, present := top[testkit.StatusFieldCatchUp]
+	if present != (want != nil) {
+		t.Fatalf("Catch-Up JSON present = %v, want %v", present, want != nil)
+	}
+	if !present {
+		return
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(block, &fields); err != nil {
+		t.Fatal(err)
+	}
+	var gotKeys []string
+	for key := range fields {
+		gotKeys = append(gotKeys, key)
+	}
+	slices.Sort(gotKeys)
+	wantKeys := slices.Clone(keys)
+	slices.Sort(wantKeys)
+	if !slices.Equal(gotKeys, wantKeys) {
+		t.Fatalf("Catch-Up keys = %v, want %v", gotKeys, wantKeys)
+	}
+}
+
 // modeStatusAggregatedSS is a provider status Aggregate computes, with
 // the supervisor and connector blocks: the database up or down as given,
 // the embedder as given, the chunker and ingest source up, and an upgrade with
 // counts in progress when upgrading.
-func modeStatusAggregatedSS(dbUp bool, embedder availability.ProbeResult, upgrading bool) func() availability.Status {
+func modeStatusAggregatedSS(dbUp bool, embedder availability.ProbeResult, upgrading bool, semanticOff ...bool) func() availability.Status {
 	return func() availability.Status {
 		db := availability.ProbeResult{Up: true}
 		if !dbUp {
@@ -619,15 +699,19 @@ func modeStatusAggregatedSS(dbUp bool, embedder availability.ProbeResult, upgrad
 			up.Row = availability.UpgradeStateRow{InProgress: true, Done: visUpgradeDoneV, Total: visUpgradeTotalV}
 		}
 		ok := availability.ProbeResult{Up: true}
-		return visStatusBlocksV(availability.Aggregate(db, embedder, ok, ok, up))
+		return visStatusBlocksV(availability.Aggregate(db, embedder, ok, ok, up, semanticOff...))
 	}
 }
 
 // modeStatusWantServedSS is the served-modes element state stName must
 // show over the provider's status prov: browse and lexical in a connector
 // deployment (enforced, disabled, or without visibility.yaml) while the
-// provider reports the embedder alone down; nil (absent) otherwise.
+// provider reports the embedder alone down, or in every deployment when
+// operational and off; nil (absent) otherwise.
 func modeStatusWantServedSS(stName string, prov availability.Status) []string {
+	if prov.SemanticSearch != nil && prov.Query.State == availability.StateOperational {
+		return testkit.StatusQueryModesServedOff
+	}
 	switch stName {
 	case stEnforcedSS, stDisabledSS, stMissingSS:
 		if prov.EmbedderOnlyOutage {

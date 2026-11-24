@@ -27,19 +27,25 @@ No flag, config file or environment variable can move the MCP surface off
    anything is written. An invalid file stops serve here (see
    [Invalid `topics.yaml`](topics-config.md#invalid-topicsyaml)); with both
    this and step 1 failing, serve prints step 1's line.
-3. `model_config.yaml` is read and the embedder is probed (see
-   [Four startup-refusal cases](setup.md#four-startup-refusal-cases)).
+3. [`model_config.yaml`](setup.md#2-model_configyaml) is read once and its
+   semantic-search switch held until restart. With the switch on, serve
+   probes the embedder. With it off, serve checks for an unfinished upgrade and
+   [refuses it](upgrade-and-availability.md#turning-semantic-search-off-during-an-unfinished-upgrade)
+   before a writable database open.
 4. The database is opened. When `connectors.yaml` declares an instance, the
    state directory is marked a
    [connector deployment](connectors.md#a-connector-deployment-is-permanent),
    and the [secrets file](secrets.md) is read. A `rejected` or `insecure`
    admin secret writes one `recall serve:` line to stderr and serve runs on
    with admin disabled.
-5. The active model ID is initialized on a fresh state directory. Otherwise
-   `model_config.yaml` is compared with it: a changed model starts or
-   resumes an upgrade, and an unfinished upgrade whose `model_config.yaml`
-   names the active model again is cancelled (see the
+5. With semantic search on (including when the key is absent), model routing
+   initializes a fresh state's active model or compares the existing active
+   model with the configured one. A changed model starts or resumes an
+   upgrade; an unfinished upgrade whose config names the active model again
+   is cancelled (see the
    [upgrade runbook](upgrade-and-availability.md#rolling-back-a-model-upgrade)).
+   The [off path](../architecture/semantic-search.md#semantic-search-switch)
+   skips model routing while its allowed background work still starts.
 6. One cycle loop starts for each enabled connector instance, and logs
    `recall serve: connector instance "<name>" (<kind>) started: cycle interval <interval>`.
 7. The MCP surface (`127.0.0.1:7318`) becomes ready.
@@ -122,7 +128,12 @@ These rules are not stated there:
 
 ## Release validation
 
-After initial deployment and after every upgrade, run:
+Lexical-Only deployments use the
+[CLI/MCP health checks](lexical-only.md#start-and-check-health) instead of
+this sidecar-dependent validation.
+
+With semantic search on, after initial deployment and after every upgrade,
+run:
 
 ```
 make release-validate

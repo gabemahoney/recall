@@ -81,7 +81,9 @@ otherwise.
   unchanged ([Secrets file states](../operator/secrets.md#secrets-file-states)).
 - **Availability.** No model upgrade, down chunker, missing ingest source,
   unhealthy connector or down embedder refuses a Topic call, apart from
-  semantic and hybrid search (tier 6). See
+  semantic and hybrid search (tier 6). Those searches also refuse while
+  [semantic search is off](../architecture/semantic-search.md#semantic-search-switch),
+  after earlier-tier checks. Lexical search and writes remain available. See
   [Topic availability](../operator/availability.md#topic-availability).
 - **MCP results and the caller** follow
   [What every tool shares](mcp.md#what-every-tool-shares): no tool takes an
@@ -179,6 +181,7 @@ exception is an invalid search mode, quoted as submitted.
 | 5 | `max_total: must be >= 1 (got <n>)` | A fresh `max_total` below 1 | `get`, `list`, `owners`, `search` |
 | 5 | `owner: not a well-formed caller identity` | Admin's `owner` is not a poster ID, the empty value and the admin secret included | All but `owners` |
 | 5 | `owner: not accepted by this operation` | Admin supplied `owner` | `owners` |
+| 6 | `semantic search is off: no embedder is configured; browse and lexical are served; to turn it on, install an embedder and set semantic_search: on in model_config.yaml` | Semantic or hybrid `search`, including default mode and continuations, while semantic search is off. After tier 5, before any backend resolution, probe or model read | `search` |
 | 6 | `embedding backend unavailable` | Semantic or hybrid `search` after every tier 5 check: embedder probe down, an embed call ending as unavailable, no recorded current Topic model, serve with no resolved embedder, or a CLI that cannot resolve one. No probe-timeout suffix | `search` |
 | 7 | `values: <n> bytes in this call exceeds the 1048576-byte per-call limit` | The [per-call byte limit](topic-data.md#topic-input) (`aliases:` for the alias commands) | The four list writes |
 | 7 | `values: <n> items in this call exceeds the 500-item per-call limit; split into separate calls` | More than 500 supplied items, duplicates and no-ops included (`aliases:` likewise) | The four list writes |

@@ -1,0 +1,14 @@
+{
+  "query": {
+    "state": "operational"
+  },
+  "ingest": {
+    "state": "not_operational",
+    "reason": "no ingest source configured"
+  },
+  "catch_up": {
+    "in_progress": true,
+    "done": 4,
+    "total": 7
+  }
+}

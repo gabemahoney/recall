@@ -27,9 +27,9 @@ package testkit
 //
 // A TEMP trigger lives on the one pooled connection that created it, so
 // a write through another connection of the store's *sql.DB, or from
-// another process, misses it. BlockVectorDeletes is the exception that
-// needs every connection: it installs a permanent trigger in the
-// database file.
+// another process, misses it. BlockVectorDeletes and
+// InstallSemanticCatchUpEntryFault need every connection, so they install
+// persistent triggers in the database file.
 
 import (
 	"context"
@@ -139,6 +139,31 @@ func InstallFault(tb testing.TB, s *store.Store, spec FaultSpec) (clear func()) 
 	}
 	tb.Cleanup(clear)
 	return clear
+}
+
+// SemanticCatchUpEntryFaultMessage identifies the database-side entry refusal.
+const SemanticCatchUpEntryFaultMessage = "injected semantic entry refusal"
+
+// InstallSemanticCatchUpEntryFault rejects entry until the expected Topic model
+// and phase are durable, or rejects every entry when alwaysFail is true. The
+// check runs inside entry's write, so later settlement cannot hide bad ordering.
+// It survives closing db and reaches serve's separate connection pool; the
+// caller owns the temporary database directory that removes the trigger.
+func InstallSemanticCatchUpEntryFault(tb testing.TB, db *sql.DB, expectedModel, expectedPhase string, alwaysFail bool) {
+	tb.Helper()
+	if db == nil {
+		tb.Fatal("testkit.InstallSemanticCatchUpEntryFault: nil db")
+	}
+	condition := "1"
+	if !alwaysFail {
+		condition = fmt.Sprintf(`coalesce((SELECT current_model FROM topic_embedding_state WHERE id = 1), '') <> %s
+			OR (SELECT phase FROM topic_embedding_state WHERE id = 1) <> %s`,
+			sqlQuoteLiteral(expectedModel), sqlQuoteLiteral(expectedPhase))
+	}
+	if _, err := db.ExecContext(context.Background(), `CREATE TRIGGER semantic_entry_order BEFORE INSERT ON semantic_catch_up
+		WHEN `+condition+` BEGIN SELECT RAISE(ABORT, `+sqlQuoteLiteral(SemanticCatchUpEntryFaultMessage)+`); END`); err != nil {
+		tb.Fatalf("testkit.InstallSemanticCatchUpEntryFault: create trigger: %v", err)
+	}
 }
 
 // blockVectorDeletesTrigger names BlockVectorDeletes' trigger.

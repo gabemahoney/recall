@@ -568,3 +568,39 @@ func TestRejectionTopic_SearchLaterErrorsWriteNoRow(t *testing.T) {
 		})
 	}
 }
+
+func TestTopicSearch_SemanticSwitchPerInvocation(t *testing.T) {
+	w, s := prepareReadRT(t)
+	recordSearchModelSR(t, s.dir)
+	t.Setenv(config.EmbedderEnvVar, "invalid-tier")
+	t.Setenv(config.TEIEndpointEnvVar, ":invalid")
+	for _, value := range []string{"off", "on", "off", "invalid", "unparsable", "missing", "unreadable"} {
+		switch value {
+		case "missing":
+			testkit.WithMissingConfig(t, s.dir)
+		case "unreadable":
+			testkit.WithUnreadableConfig(t, s.dir)
+		case "unparsable":
+			testkit.WithUnparsableConfig(t, s.dir)
+		default:
+			testkit.WithSemanticSearchConfig(t, s.dir, value, fake.ModelID)
+		}
+		want := core.TopicTextEmbedderUnavailable
+		if value == "off" {
+			want = core.TopicTextSemanticSearchOff
+		}
+		for _, mode := range []string{"", core.TopicSearchModeSemantic, core.TopicSearchModeHybrid} {
+			args := []string{testkit.TopicSearchWordA}
+			if mode != "" {
+				args = append(args, testkit.TopicFlag(testkit.TopicParamMode), mode)
+			}
+			code, out, stderr := runBounded(t, readArgvRT(s.dir, declBotTT, testkit.TopicOpSearch, args...)...)
+			assertRefusedTT(t, value+"/"+mode, code, out, stderr, want, w)
+		}
+	}
+	// The valid on value still uses the normal backend and stored model.
+	testkit.WithMissingConfig(t, s.dir)
+	testkit.WithSemanticSearchConfig(t, s.dir, "on", fake.ModelID)
+	t.Setenv(config.EmbedderEnvVar, "fake")
+	requireOKRT(t, w, readArgvRT(s.dir, declBotTT, testkit.TopicOpSearch, testkit.TopicSearchWordA))
+}

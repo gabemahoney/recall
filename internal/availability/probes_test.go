@@ -18,6 +18,9 @@ package availability_test
 //   - ProbeUpgrade     — no-record (zero row), in-progress row read
 //                        correctly, read error (bad handle), hanging
 //                        reader → timeout Err.
+//   - Catch-Up — snapshot mapping, failure omission, panic logging,
+//     cancellation and joined late completion, once per status and never
+//     from a query or ingest gate.
 //   - ProbeConnectors — nil seam, records judged on the
 //                        injected clock (and the wall clock when none is
 //                        injected), read error, hanging source → timeout
@@ -29,6 +32,8 @@ package availability_test
 //                        connector deployment); the query and ingest
 //                        refusal gates (and QueryVerdict) never read
 //                        connector health.
+//   - Semantic search off — status and both gates skip sidecars while
+//                        preserving DB, upgrade and status connector reads.
 //   - Panic recovery — a dependency call that panics inside
 //                        each probe's supervised goroutine. A bool probe
 //                        reports down with its usual reason, and the
@@ -58,11 +63,13 @@ import (
 	"database/sql/driver"
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gabemahoney/recall/internal/availability"
@@ -490,6 +497,157 @@ func TestProbeUpgrade_NilReaderNotInProgress(t *testing.T) {
 	}
 }
 
+// Catch-Up is status-only I/O: failures omit just its block, and gates do
+// not read it. Compare whole statuses so unrelated metadata cannot drift.
+func TestProbes_CatchUpReadOutcomesAndGates(t *testing.T) {
+	t.Parallel()
+	for _, outcome := range []string{"nil", "absent", "progress", "error", "panic"} {
+		t.Run(outcome, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), testkit.ProbeBackstopTimeout)
+			defer cancel()
+			log := &probeLog{}
+			db := openMemDB(t)
+			provider := func(reader availability.CatchUpReader) *availability.Probes {
+				return &availability.Probes{
+					DB: db, Embedder: hcFunc(func(context.Context) error { return nil }),
+					Chunker:                hcFunc(func(context.Context) error { return nil }),
+					IngestSourceConfigured: true, Timeout: testkit.ProbeBackstopTimeout,
+					Connectors: &fakeConnectorHealth{records: []availability.ConnectorHealthRecord{connRec(instWork, stateAuth, time.Minute)}},
+					Now:        fixedClock(connNow), Log: log, CatchUp: reader,
+				}
+			}
+			baseline := provider(nil).Status(ctx)
+			snapshot := availability.CatchUpSnapshot{InProgress: true, Total: 11, Remaining: 4}
+			var calls atomic.Int32
+			var reader availability.CatchUpReader
+			if outcome != "nil" {
+				reader = func(context.Context) (availability.CatchUpSnapshot, error) {
+					calls.Add(1)
+					switch outcome {
+					case "absent":
+						return availability.CatchUpSnapshot{}, nil
+					case "error":
+						return snapshot, errors.New("private Catch-Up read detail")
+					case "panic":
+						raiseProbePanic()
+					}
+					return snapshot, nil
+				}
+			}
+			p := provider(reader)
+			want := baseline
+			if outcome == "progress" {
+				want.CatchUp = &availability.CatchUpProgress{InProgress: true, Done: 7, Total: 11}
+			}
+			for read := 1; read <= 2; read++ {
+				got := p.Status(ctx)
+				if !reflect.DeepEqual(got, want) {
+					t.Fatalf("status = %+v, want %+v", got, want)
+				}
+				// The exact JSON comparison also excludes private error/panic details.
+				gotJSON, _ := decode(t, got)
+				wantJSON, _ := decode(t, want)
+				if gotJSON != wantJSON {
+					t.Fatalf("status JSON = %s, want %s", gotJSON, wantJSON)
+				}
+				wantCalls := int32(read)
+				if outcome == "nil" {
+					wantCalls = 0
+				}
+				if calls.Load() != wantCalls {
+					t.Fatalf("reader calls = %d, want %d", calls.Load(), wantCalls)
+				}
+			}
+			before := calls.Load()
+			if got := p.QueryVerdict(ctx); got != availability.QueryVerdictOf(baseline) {
+				t.Errorf("query verdict = %+v, want baseline", got)
+			}
+			wantReason, wantRefuse := availability.QueryRefusalReason(baseline)
+			if reason, refuse := p.QueryRefusalReason(ctx); reason != wantReason || refuse != wantRefuse {
+				t.Errorf("query refusal = (%q, %v), want (%q, %v)", reason, refuse, wantReason, wantRefuse)
+			}
+			wantReason, wantRefuse = availability.IngestRefusalReason(baseline)
+			if reason, refuse := p.IngestRefusalReason(ctx); reason != wantReason || refuse != wantRefuse {
+				t.Errorf("ingest refusal = (%q, %v), want (%q, %v)", reason, refuse, wantReason, wantRefuse)
+			}
+			if calls.Load() != before {
+				t.Fatalf("gates invoked Catch-Up reader %d times", calls.Load()-before)
+			}
+			entries := log.entries()
+			if outcome == "panic" {
+				if len(entries) != 1 {
+					t.Fatalf("panic log entries = %d, want one stack", len(entries))
+				}
+				assertProbePanicEntry(t, entries[0], "catch-up")
+			} else if len(entries) != 0 {
+				t.Fatalf("unexpected probe logs: %v", entries)
+			}
+		})
+	}
+}
+
+// The bubble joins the supervised goroutine, including delivery after the
+// caller has left. An unbuffered late send would deadlock this test.
+func TestProbes_CatchUpCancellationAndLateCompletion(t *testing.T) {
+	for _, cause := range []string{"deadline", "cancel", "late panic"} {
+		t.Run(cause, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), testkit.ProbeBackstopTimeout)
+				defer cancel()
+				baseline := (&availability.Probes{Timeout: testkit.ProbeBackstopTimeout}).Status(ctx)
+				log := &probeLog{}
+				p := &availability.Probes{Timeout: testkit.ProbeBackstopTimeout, Log: log}
+				if cause != "cancel" {
+					p.Timeout = shortProbeTimeout
+				}
+				started, release, returned := make(chan struct{}), make(chan struct{}), make(chan struct{})
+				releaseReader := sync.OnceFunc(func() { close(release) })
+				defer func() { releaseReader(); <-returned }()
+				observed := make(chan error, 1)
+				p.CatchUp = func(cctx context.Context) (availability.CatchUpSnapshot, error) {
+					defer close(returned)
+					close(started)
+					_ = blockingHC(t).Health(cctx)
+					observed <- cctx.Err()
+					<-release
+					if cause == "late panic" {
+						raiseProbePanic()
+					}
+					return availability.CatchUpSnapshot{InProgress: true, Total: 9, Remaining: 2}, nil
+				}
+				result := make(chan availability.Status, 1)
+				go func() { result <- p.Status(ctx) }()
+				<-started
+				if cause == "cancel" {
+					cancel()
+				}
+				if got := <-result; !reflect.DeepEqual(got, baseline) {
+					t.Errorf("cancelled read changed status: %+v, want %+v", got, baseline)
+				}
+				wantErr := context.DeadlineExceeded
+				if cause == "cancel" {
+					wantErr = context.Canceled
+				} else if ctx.Err() != nil {
+					t.Error("Catch-Up waited for the outer deadline instead of its per-probe deadline")
+				}
+				if err := <-observed; !errors.Is(err, wantErr) {
+					t.Errorf("reader context = %v, want %v", err, wantErr)
+				}
+				releaseReader()
+				<-returned
+				synctest.Wait()
+				if cause == "late panic" {
+					entries := log.entries()
+					if len(entries) != 1 {
+						t.Fatalf("late panic log entries = %d, want one", len(entries))
+					}
+					assertProbePanicEntry(t, entries[0], "catch-up")
+				}
+			})
+		})
+	}
+}
+
 func TestProbeUpgrade_TableMissingReadsAsAbsent(t *testing.T) {
 	t.Parallel()
 	// Reader over a DB with NO upgrade_state table — read must succeed
@@ -858,6 +1016,91 @@ func TestProbes_QueryVerdict(t *testing.T) {
 	want := availability.QueryVerdict{Reason: availability.ReasonEmbedderDown, Refuse: true, EmbedderOnlyOutage: true}
 	if got := p.QueryVerdict(ctx); got != want {
 		t.Fatalf("QueryVerdict = %+v, want %+v", got, want)
+	}
+}
+
+// Off skips expensive sidecar calls, but preserves every remaining signal
+// and the ingest gate's narrower upgrade-only refusal.
+func TestProbes_SemanticSearchOffFanoutAndGates(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name         string
+		dbDown       bool
+		upgrading    bool
+		noSource     bool
+		queryReason  string
+		ingestReason string
+	}{
+		{name: "connector auth", ingestReason: availability.FormatConnectorAuthReason(testkit.ConnectorsInstanceWork)},
+		{name: "no ingest source", noSource: true, ingestReason: availability.ReasonNoIngestSource},
+		{name: "database down", dbDown: true, queryReason: availability.ReasonDatabaseUnavailable, ingestReason: availability.ReasonDatabaseUnavailable},
+		{name: "upgrade beats database", dbDown: true, upgrading: true, queryReason: availability.ReasonUpgradeInProgress, ingestReason: availability.ReasonUpgradeInProgress},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			db := openMemDB(t)
+			upgradeDB := openMemDB(t)
+			installUpgradeSchema(t, upgradeDB)
+			setUpgradeRow(t, upgradeDB, tc.upgrading, 0, 0)
+			if tc.dbDown {
+				db = nil
+			}
+			var embedCalls, chunkCalls, catchUpCalls atomic.Int32
+			connectors := &fakeConnectorHealth{records: []availability.ConnectorHealthRecord{
+				{Name: testkit.ConnectorsInstanceWork, Recorded: true, State: availability.ConnectorStateAuth, LastSuccessfulCycleAt: probeNow},
+			}}
+			p := &availability.Probes{
+				SemanticSearchOff: true, DB: db, Upgrade: availability.NewUpgradeStateReader(upgradeDB),
+				Embedder: hcFunc(func(context.Context) error { embedCalls.Add(1); return nil }),
+				Chunker:  hcFunc(func(context.Context) error { chunkCalls.Add(1); return nil }),
+				CatchUp: func(context.Context) (availability.CatchUpSnapshot, error) {
+					catchUpCalls.Add(1)
+					return availability.CatchUpSnapshot{InProgress: true, Total: 3, Remaining: 1}, nil
+				},
+				IngestSourceConfigured: !tc.noSource, Connectors: connectors,
+				Now: fixedClock(probeNow), Timeout: testkit.ProbeBackstopTimeout,
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), testkit.ProbeBackstopTimeout)
+			defer cancel()
+			got := p.Status(ctx)
+			wantQuery := availability.PathStatus{State: availability.StateOperational}
+			if tc.queryReason != "" {
+				wantQuery = availability.PathStatus{State: availability.StateNotOperational, Reason: tc.queryReason}
+			}
+			wantIngest := availability.PathStatus{State: availability.StateNotOperational, Reason: tc.ingestReason}
+			if got.Query != wantQuery || got.Ingest != wantIngest {
+				t.Errorf("paths = {%+v, %+v}, want {%+v, %+v}", got.Query, got.Ingest, wantQuery, wantIngest)
+			}
+			if got.SemanticSearch == nil || *got.SemanticSearch != (availability.SemanticSearchStatus{State: availability.SemanticSearchStateOff, Reason: availability.ReasonSemanticSearchOff}) {
+				t.Errorf("semantic search = %+v, want off with its exact reason", got.SemanticSearch)
+			}
+			if len(got.Connectors) != 1 || got.Connectors[0].State != availability.ConnectorStateAuth {
+				t.Errorf("connector status = %+v, want the auth record", got.Connectors)
+			}
+			wantVerdict := availability.QueryVerdict{SemanticSearchOff: true, Refuse: tc.queryReason != "", Reason: tc.queryReason}
+			if got := p.QueryVerdict(ctx); got != wantVerdict {
+				t.Errorf("query verdict = %+v, want %+v", got, wantVerdict)
+			}
+			if reason, refuse := p.QueryRefusalReason(ctx); reason != tc.queryReason || refuse != wantVerdict.Refuse {
+				t.Errorf("query gate = (%q, %v), want (%q, %v)", reason, refuse, tc.queryReason, wantVerdict.Refuse)
+			}
+			wantIngestReason := ""
+			if tc.upgrading {
+				wantIngestReason = availability.ReasonUpgradeInProgress
+			}
+			if reason, refuse := p.IngestRefusalReason(ctx); reason != wantIngestReason || refuse != tc.upgrading {
+				t.Errorf("ingest gate = (%q, %v), want (%q, %v)", reason, refuse, wantIngestReason, tc.upgrading)
+			}
+			if embedCalls.Load() != 0 || chunkCalls.Load() != 0 {
+				t.Errorf("off called sidecars: embedder=%d chunker=%d", embedCalls.Load(), chunkCalls.Load())
+			}
+			if calls := catchUpCalls.Load(); calls != 0 {
+				t.Errorf("off status/gates called Catch-Up %d times, want zero", calls)
+			}
+			if got := connectors.reads.Load(); got != 1 {
+				t.Errorf("connector reads = %d, want one status read and no gate reads", got)
+			}
+		})
 	}
 }
 

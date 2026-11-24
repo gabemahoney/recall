@@ -44,6 +44,9 @@ and reports the posters it matched in `matched_posters`; an empty
 `matched_posters` means no poster record matched, so use `--author` instead
 (see [Poster filter](#poster-filter)).
 
+When semantic search is off, every mode but browse and lexical is refused, so use lexical or browse.
+The semantic/hybrid advice below applies when semantic search is on.
+
 Match the mode to the question:
 
 - **Exact tokens or identifiers** (error codes, literal strings): `--mode lexical`
@@ -79,9 +82,21 @@ Mode is ignored when `text` is empty.
 Items not yet embedded are absent from the semantic leg until embedded;
 `hybrid` can still return them through its lexical leg.
 
-**While the embedder is down.** A connector deployment whose database is
-available and which is not upgrading keeps serving `browse` and `lexical`, and
-refuses `semantic` and `hybrid` (and text with no mode, which is semantic)
+**With semantic search off.** Browse and lexical remain available in every
+deployment with a healthy database and no upgrade. Semantic, hybrid and text
+without a mode (still semantic) are refused with the
+[off reason](../operator/availability.md#reason-strings); no mode silently
+becomes lexical. The rule covers fresh requests and valid continuations,
+including semantic or hybrid cursors started before off. Caller checks,
+request validation, cursor decoding and effective-mode resolution precede
+the off refusal; an upgrade or database failure takes precedence over it
+([Failure matrix](../operator/availability.md#failure-matrix)). Browse and
+lexical keep their existing result shapes, ranking and filters.
+
+**With semantic search on and the embedder down.** A connector deployment
+whose database is available and which is not upgrading keeps serving
+`browse` and `lexical`, and refuses `semantic` and `hybrid` (and text with no
+mode, which is semantic)
 with `embedding backend unavailable`. `hybrid` is never downgraded to
 `lexical`. Open mode refuses every mode. Cursor chains follow the same split
 ([Cursors while the embedder is down](pagination.md#cursors-while-the-embedder-is-down)),

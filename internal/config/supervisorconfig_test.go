@@ -967,3 +967,139 @@ func TestSupervisorConfigTemplate_Content(t *testing.T) {
 		}
 	}
 }
+
+// Off relaxes only omission and port distinctness. Keep the refusal
+// catalogue as the source of the existing classes and their priority.
+func TestLoadSupervisorConfig_SemanticOffValidation(t *testing.T) {
+	cases := []testkit.SupervisorConfigRefusalCase{
+		{Variant: testkit.SupervisorVariantFull},
+		{Variant: testkit.SupervisorVariantRequiredOnly},
+	}
+	for _, tc := range testkit.SupervisorConfigRefusalCases {
+		switch tc.Class {
+		case config.SupervisorConfigRequiredKeyMissing, config.SupervisorConfigPortsNotDistinct:
+			tc.Class = 0
+		default:
+			// Present sidecar values retain validation, including the
+			// multi-problem variants that pin refusal precedence.
+			switch tc.Variant {
+			case testkit.SupervisorVariantEmbedderBinaryEmpty, testkit.SupervisorVariantChunkerModelEmpty,
+				testkit.SupervisorVariantEmbedderBinaryRelative, testkit.SupervisorVariantChunkerModelRelative,
+				testkit.SupervisorVariantArgsScalar, testkit.SupervisorVariantArgsEmptyItem,
+				testkit.SupervisorVariantEmbedderUnknownKey, testkit.SupervisorVariantChunkerUnknownKey,
+				testkit.SupervisorVariantChunkerPortAboveRange,
+				testkit.SupervisorVariantDeviceMalformed, testkit.SupervisorVariantChunkerDeviceModeUnknown,
+				testkit.SupervisorVariantChunkerDeviceWithoutDedicated, testkit.SupervisorVariantChunkerDeviceIsEmbedderDevice,
+				testkit.SupervisorVariantChunkerArgsDeviceFlag,
+				testkit.SupervisorVariantRuntimeLibDirLibcuda, testkit.SupervisorVariantChunkerRuntimeLibDirLibcuda,
+				testkit.SupervisorVariantSeveralSidecarProblems, testkit.SupervisorVariantSeveralChunkerProblems:
+			default:
+				continue
+			}
+		}
+		cases = append(cases, tc)
+	}
+	for _, tc := range cases {
+		t.Run(tc.Variant.String(), func(t *testing.T) {
+			stateDir := pinSupervisorEnv(t)
+			if err := os.MkdirAll(stateDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			testkit.WithSemanticSearchConfig(t, stateDir, "off", "")
+			before, err := os.ReadFile(config.ModelConfigPath(stateDir))
+			if err != nil {
+				t.Fatal(err)
+			}
+			f, cfg, err := loadFixture(t, tc.Variant, testkit.WithSupervisorStateDir(stateDir))
+			if tc.Class == 0 {
+				if err != nil {
+					t.Fatalf("off config refused: %v", err)
+				}
+				if !cfg.SemanticSearchOff || cfg.Serve.StateDir != stateDir {
+					t.Fatalf("off=%v state_dir=%q, want true and %q", cfg.SemanticSearchOff, cfg.Serve.StateDir, stateDir)
+				}
+			} else {
+				var refusal *config.SupervisorConfigError
+				if !errors.As(err, &refusal) || refusal.Class != tc.Class {
+					t.Fatalf("error = %v; want class %q", err, tc.Class)
+				}
+				if f.Sentinel != "" && strings.Contains(err.Error(), f.Sentinel) {
+					t.Errorf("refusal echoed configured content: %v", err)
+				}
+			}
+			after, readErr := os.ReadFile(config.ModelConfigPath(stateDir))
+			if readErr != nil || string(after) != string(before) {
+				t.Fatalf("loader changed model config: %v", readErr)
+			}
+		})
+	}
+}
+
+// Serial: pins the default resolver away from real state. A conflicting
+// switch in the unused directory detects reading the wrong location.
+func TestLoadSupervisorConfig_SemanticOffStateDirectory(t *testing.T) {
+	for _, explicit := range []bool{true, false} {
+		t.Run(strconv.FormatBool(explicit), func(t *testing.T) {
+			defaultDir := pinSupervisorEnv(t)
+			if err := os.MkdirAll(defaultDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			variant := testkit.SupervisorVariantServeOnly
+			if !explicit {
+				variant = testkit.SupervisorVariantNoKeys
+			}
+			f := testkit.WriteSupervisorConfig(t, variant)
+			f.Setenv(t)
+			chosen := defaultDir
+			if explicit {
+				chosen = f.StateDir
+				if err := os.MkdirAll(chosen, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				testkit.WithSemanticSearchConfig(t, defaultDir, "on", "")
+			}
+			testkit.WithSemanticSearchConfig(t, chosen, "off", "")
+			cfg, err := config.LoadSupervisorConfig(f.Path)
+			if err != nil || !cfg.SemanticSearchOff || cfg.Serve.StateDir != chosen {
+				t.Fatalf("load: off=%v state=%q err=%v, want true and %q", cfg.SemanticSearchOff, cfg.Serve.StateDir, err, chosen)
+			}
+			if explicit {
+				// An off default must not relax an explicit on directory.
+				testkit.WithSemanticSearchConfig(t, defaultDir, "off", "")
+				testkit.WithSemanticSearchConfig(t, chosen, "on", "")
+				_, err = config.LoadSupervisorConfig(f.Path)
+				var refusal *config.SupervisorConfigError
+				if !errors.As(err, &refusal) || refusal.Class != config.SupervisorConfigRequiredKeyMissing {
+					t.Fatalf("explicit on config: %v; want required keys refused", err)
+				}
+			}
+		})
+	}
+}
+
+// The lenient reader's complete file matrix belongs to modelconfig_test;
+// here one invalid file and an absent key protect the supervisor boundary.
+func TestLoadSupervisorConfig_SemanticSearchDefaultsOn(t *testing.T) {
+	for _, invalid := range []bool{false, true} {
+		t.Run(strconv.FormatBool(invalid), func(t *testing.T) {
+			stateDir := pinSupervisorEnv(t)
+			if err := os.MkdirAll(stateDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if invalid {
+				testkit.WithUnparsableConfig(t, stateDir)
+			} else {
+				testkit.WithConfigModel(t, stateDir, testkit.SupervisorFixtureModelID)
+			}
+			_, cfg, err := loadFixture(t, testkit.SupervisorVariantRequiredOnly)
+			if err != nil || cfg.SemanticSearchOff {
+				t.Fatalf("default-on load: off=%v err=%v", cfg.SemanticSearchOff, err)
+			}
+			_, _, err = loadFixture(t, testkit.SupervisorVariantServeOnly, testkit.WithSupervisorStateDir(stateDir))
+			var refusal *config.SupervisorConfigError
+			if !errors.As(err, &refusal) || refusal.Class != config.SupervisorConfigRequiredKeyMissing {
+				t.Fatalf("sidecar-free default-on config: %v; want required keys refused", err)
+			}
+		})
+	}
+}

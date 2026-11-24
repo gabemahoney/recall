@@ -4,8 +4,8 @@ The resident service and the CLI-only operator commands. Every other
 subcommand is one-shot, except two long-lived ones: the
 [`recall mcp-stdio`](mcp.md#recall-mcp-stdio) bridge, which forwards tool calls
 to `recall serve` and runs no service of its own, and `recall supervise run`,
-which runs no service itself but launches `recall serve` and its two sidecars
-(the embedder and the chunker) as children and keeps them running.
+which runs no service itself but keeps `recall serve` and, when semantic
+search is on, its two sidecars (the embedder and the chunker) running.
 
 ## `recall serve`
 
@@ -16,7 +16,8 @@ recall serve [--state-dir <path>] [--mcp-port <port>] [--log-level <level>]
 Starts the resident process: the MCP surface, one cycle loop per enabled
 connector instance in `connectors.yaml` (see the
 [`connectors.yaml`](../operator/connectors.md)),
-and the background chunk and embed workers. It is the only subcommand that runs
+and, when [semantic search is on](../operator/lexical-only.md#turn-semantic-search-on-or-off),
+the background chunk and embed workers. It is the only subcommand that runs
 the resident service.
 
 | Flag | Default | Notes |
@@ -78,12 +79,15 @@ recall supervise stop
 recall supervise restart <child>
 ```
 
-Operator commands for recall's supervisor, which keeps `recall serve`, the
-embedder and the chunker running. `run` supervises in the foreground until
+Operator commands for recall's supervisor, which keeps `recall serve` and
+the enabled sidecars running. `run` supervises in the foreground until
 stopped; `stop` stops the supervisor and every process it started and keeps
 them stopped until the next start; `restart <child>` stops one child (`serve`,
 `embedder` or `chunker`) and launches it again at once, leaving the others
-running. Launch parameters come from `supervisor.yaml`, not flags. Start order,
+running. An `off` sidecar cannot be restarted. The running supervisor's
+recorded state decides this: apply a switch edit by stopping and starting
+the supervisor, as in [Start, stop and restart](../operator/supervisor-operations.md#start-stop-and-restart).
+Launch parameters come from `supervisor.yaml`, not flags. Start order,
 the readiness bound, port conflicts, the children's environments and logs are
 in [Supervisor operations](../operator/supervisor-operations.md).
 What status shows of it is the [supervisor block](surfaces.md#supervisor-block).
@@ -101,8 +105,9 @@ not an agent capability.
 | `run`, stop marker set | The stop-marker refusal naming the marker's path (text in [Control directory and stop marker](../operator/supervisor-operations.md#control-directory-and-stop-marker)); starts nothing | 1 |
 | `stop` | stdout: `supervisor (pid <n>) stopped` or `no supervisor was running`; one line per child it stopped itself (children left by a supervisor that died, stopped serve first, then the chunker, then the embedder); then `stop marker set; nothing is relaunched until the next start` | 0 |
 | `stop`, the supervisor or a child could not be stopped | `recall: supervise stop: <reason>`, after any lines for what it did stop | 1 |
-| `restart <child>` (`serve`, `embedder` or `chunker`) | stdout: `<child> restarted: pid <old> -> pid <new>` (`<child> restarted: pid <new>` when the child had no process) | 0 |
+| `restart <child>`, enabled (`serve`, `embedder` or `chunker`) | stdout: `<child> restarted: pid <old> -> pid <new>` (`<child> restarted: pid <new>` when the child had no process) | 0 |
 | `restart <child>`, no supervisor running | `recall: supervise restart: no recall supervisor is running` | 1 |
+| `restart <child>`, embedder or chunker recorded `off` by the running supervisor | stderr: `<child> is off: semantic search is off in model_config.yaml`; no state change | 1 |
 | `restart <child>`, the child's executable could not be started | `recall: supervise restart: <child> could not be launched; see the supervisor log` | 1 |
 | `restart <sidecar>`, the launch is held back (e.g. `port_conflict`) | `recall: supervise restart: <sidecar> was not launched: <reason>; the supervisor retries it under the restart backoff` | 1 |
 | `restart <other>` | `recall: supervise restart: "<other>" is not a supervised child; restartable: serve, embedder, chunker` (`cli_validation`) | 1 |

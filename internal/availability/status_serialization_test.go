@@ -14,6 +14,8 @@ package availability_test
 //   - Upgrade sub-object presence-iff-in-progress semantics (omitempty
 //     pointer on the outer struct; all three fields on the inner
 //     sub-object emitted unconditionally).
+//   - Catch-Up omission, full/withheld forms, integer zero counts and
+//     shared field order, including a reused object's redacted decode.
 //   - Supervisor block presence only when set, its key sets
 //     per verdict and per child (sidecar children, serve's
 //     degraded-start keys, the embedder's selected device and the
@@ -929,6 +931,7 @@ func TestStatusJSON_SupervisorWireValuesMatchTestkit(t *testing.T) {
 		testkit.SupervisorChildPortConflict: true,
 		testkit.SupervisorChildNotStarted:   true,
 		testkit.SupervisorChildStopped:      true,
+		testkit.SupervisorChildOff:          true,
 	}
 	states := supervise.ChildStatuses()
 	if len(states) != len(known) {
@@ -1945,6 +1948,84 @@ func TestStatusJSON_UpgradeRedacted(t *testing.T) {
 		t.Fatalf("json.Unmarshal: %v", err)
 	}
 	assertKeySet(t, "withheld upgrade with in-process counts", up, testkit.UpgradeProgressKeysRedacted)
+}
+
+func TestStatusJSON_CatchUpFormsAndOrder(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		prog *availability.CatchUpProgress
+		keys []string
+	}{
+		{name: "absent"},
+		{name: "full", prog: &availability.CatchUpProgress{InProgress: true, Done: 5, Total: 8}, keys: testkit.CatchUpProgressKeys},
+		{name: "zero counts", prog: &availability.CatchUpProgress{InProgress: true}, keys: testkit.CatchUpProgressKeys},
+		{name: "withheld", prog: &availability.CatchUpProgress{InProgress: true, CountsWithheld: true}, keys: testkit.CatchUpProgressKeysRedacted},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in := healthyStatus()
+			in.CatchUp = tc.prog
+			raw, m := decode(t, in)
+			wantTop := testkit.StatusTopLevelKeysNoUpgrade
+			if tc.prog != nil {
+				wantTop = testkit.StatusTopLevelKeysWithCatchUp
+				block := mustPath(t, "Status", m, testkit.StatusFieldCatchUp)
+				assertKeySet(t, "Catch-Up", block, tc.keys)
+				var blocks map[string]json.RawMessage
+				if err := json.Unmarshal([]byte(raw), &blocks); err != nil {
+					t.Fatal(err)
+				}
+				want := fmt.Sprintf(`{"%s":true}`, testkit.StatusFieldInProgress)
+				if !tc.prog.CountsWithheld {
+					want = fmt.Sprintf(`{"%s":true,"%s":%d,"%s":%d}`,
+						testkit.StatusFieldInProgress, testkit.StatusFieldDone, tc.prog.Done, testkit.StatusFieldTotal, tc.prog.Total)
+				}
+				if got := string(blocks[testkit.StatusFieldCatchUp]); got != want {
+					t.Fatalf("Catch-Up JSON = %s, want ordered integer fields %s", got, want)
+				}
+			}
+			assertKeySet(t, "Status", m, wantTop)
+			assertStatusRoundTrips(t, in, raw)
+		})
+	}
+
+	// Decode into a reused full object too: withholding must erase old counts.
+	progress := availability.CatchUpProgress{InProgress: true, Done: 5, Total: 8, CountsWithheld: true}
+	raw, err := json.Marshal(progress)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(raw, &progress); err != nil {
+		t.Fatal(err)
+	}
+	if progress != (availability.CatchUpProgress{InProgress: true, CountsWithheld: true}) {
+		t.Fatalf("withheld round trip retained counts: %+v", progress)
+	}
+
+	// Off plus Catch-Up is a serialization-only fixture, never a provider state.
+	for _, off := range []bool{false, true} {
+		in := healthyStatus()
+		in.CatchUp = &availability.CatchUpProgress{InProgress: true, Done: 2, Total: 7}
+		in.Upgrade = &availability.UpgradeProgress{InProgress: true}
+		in.Supervisor = &availability.SupervisorStatus{}
+		in.Mode = availability.ModeEnforced
+		order := []string{testkit.StatusFieldQuery, testkit.StatusFieldIngest}
+		if off {
+			in.SemanticSearch = &availability.SemanticSearchStatus{State: availability.SemanticSearchStateOff, Reason: availability.ReasonSemanticSearchOff}
+			order = append(order, testkit.StatusFieldSemanticSearch)
+		}
+		order = append(order, testkit.StatusFieldCatchUp, testkit.StatusFieldUpgrade, testkit.StatusFieldSupervisor, testkit.StatusFieldMode)
+		raw, m := decode(t, in)
+		assertKeySet(t, "ordered status", m, testkit.StatusKeysWith(testkit.StatusTopLevelKeysNoUpgrade, order[2:]...))
+		last := -1
+		for _, key := range order {
+			at := strings.Index(raw, `"`+key+`":`)
+			if at <= last {
+				t.Fatalf("key %q out of order %v in %s", key, order, raw)
+			}
+			last = at
+		}
+		assertStatusRoundTrips(t, in, raw)
+	}
 }
 
 // TestStatusJSON_NoScopedKeysWithoutBlocks pins omission for the new

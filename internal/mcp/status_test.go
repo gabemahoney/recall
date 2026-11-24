@@ -48,6 +48,8 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -75,6 +77,25 @@ func mcpStatusCases() []mcpStatusCase {
 	prog := availability.UpgradeProgress{InProgress: true, Done: 1, Total: 4}
 	progReason := availability.FormatUpgradeReason(prog)
 	return []mcpStatusCase{
+		{
+			name: "catch_up_full",
+			in: availability.Status{
+				Query:   availability.PathStatus{State: availability.StateOperational},
+				Ingest:  availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonNoIngestSource},
+				CatchUp: &availability.CatchUpProgress{InProgress: true, Done: 4, Total: 7},
+			},
+		},
+		{
+			name: "catch_up_withheld",
+			in: availability.Status{
+				Query:       availability.PathStatus{State: availability.StateOperational},
+				Ingest:      availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonNoIngestSource},
+				CatchUp:     &availability.CatchUpProgress{InProgress: true, CountsWithheld: true},
+				Mode:        availability.ModeEnforced,
+				AdminSecret: &availability.AdminSecretStatus{State: availability.AdminSecretPresent},
+				Caller:      &availability.CallerStatus{State: availability.CallerMissing},
+			},
+		},
 		{
 			name: "both_operational",
 			in: availability.Status{
@@ -225,6 +246,20 @@ func TestStatusMCP_TextContentEqualsStructuredContent(t *testing.T) {
 				t.Fatalf("handleStatus: %v", err)
 			}
 			body := textOfResult(res)
+			if calls != 1 {
+				t.Fatalf("StatusFunc called %d times; want 1", calls)
+			}
+			if tc.in.CatchUp != nil {
+				// testkit imports mcp, so read the very same golden file without
+				// creating an import cycle or a separate MCP fixture.
+				want, err := os.ReadFile(filepath.Join("..", "..", "testkit", "testdata", "status_catch_up", tc.name+"_mcp_text.golden"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if body != string(want) {
+					t.Fatalf("MCP bytes:\n%s\nwant:\n%s", body, want)
+				}
+			}
 			if body == "" {
 				t.Fatalf("recall_status: expected non-empty TextContent; got none")
 			}

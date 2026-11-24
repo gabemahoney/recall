@@ -13,7 +13,7 @@ package testkit
 //     it.
 //   - Every value written comes from a named constant here or from a
 //     test-owned directory; nothing is hand-typed per call site.
-//   - Every accepted variant carries complete embedder and chunker
+//   - Every on-mode accepted variant carries complete embedder and chunker
 //     sections (the required keys at least). Their binary and model paths
 //     are test-owned and never created: config-time validation does not
 //     look at them. Their ports, when written, are
@@ -313,7 +313,9 @@ const (
 	SupervisorVariantEmptyValue
 
 	// SupervisorVariantServeOnly is the full variant without its embedder
-	// and chunker sections (an older file): required keys missing.
+	// and chunker sections: refused while semantic search is on, usable
+	// while explicitly off. It records StateDir, LogDir and MCPPort for
+	// launchers; it never writes model_config.yaml or selects the switch.
 	SupervisorVariantServeOnly
 
 	// SupervisorVariantRelativePath sets log_dir to a relative path.
@@ -708,6 +710,7 @@ func (f SupervisorConfigFixture) Setenv(t *testing.T) {
 type SupervisorConfigOption func(*supervisorConfigOptions)
 
 type supervisorConfigOptions struct {
+	stateDir                  string
 	mcpPort                   int
 	embedderPort, chunkerPort int
 	freePorts                 bool
@@ -720,6 +723,12 @@ type supervisorConfigOptions struct {
 	chunkerDevice        string
 	chunkerRuntimeLibDir string
 	chunkerArgs          []string
+}
+
+// WithSupervisorStateDir sets serve.state_dir in variants that already
+// write it. Variants testing default resolution still omit the key.
+func WithSupervisorStateDir(dir string) SupervisorConfigOption {
+	return func(o *supervisorConfigOptions) { o.stateDir = dir }
 }
 
 // WithSupervisorChunkerDeviceMode writes chunker.device_mode mode in
@@ -771,6 +780,7 @@ func WithSupervisorSidecarPorts(embedder, chunker int) SupervisorConfigOption {
 // serve and each sidecar, three distinct ports, for every one not set by
 // WithSupervisorMCPPort or WithSupervisorSidecarPorts. The fixture's
 // MCPPort, Embedder.Port and Chunker.Port say which were written.
+// ServeOnly writes only MCPPort and keeps both sidecar sections absent.
 func WithSupervisorFreePorts() SupervisorConfigOption {
 	return func(o *supervisorConfigOptions) { o.freePorts = true }
 }
@@ -980,6 +990,9 @@ func (d supervisorDoc) withSidecars(e config.SupervisorEmbedderConfig, c config.
 func supervisorConfigDoc(tb testing.TB, v SupervisorConfigVariant, root string, o supervisorConfigOptions, f *SupervisorConfigFixture) ([]byte, error) {
 	tb.Helper()
 	stateDir := filepath.Join(root, SupervisorFixtureStateDirName)
+	if o.stateDir != "" {
+		stateDir = o.stateDir
+	}
 	logDir := filepath.Join(root, SupervisorFixtureLogDirName)
 	port := SupervisorFixtureMCPPort
 	if o.mcpPort != 0 {
@@ -1138,6 +1151,7 @@ func supervisorConfigDoc(tb testing.TB, v SupervisorConfigVariant, root string, 
 	case SupervisorVariantServeOnly:
 		d := full
 		d.embedder, d.chunker = supervisorEmbedderDoc{}, supervisorChunkerDoc{}
+		f.StateDir, f.LogDir, f.MCPPort = stateDir, filepath.Join(root, sentinel), port
 		return refuse(d), nil
 
 	case SupervisorVariantUnparsable:

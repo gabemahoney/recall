@@ -3,12 +3,16 @@
 This guide takes a new operator from nothing to a running `recall serve` that
 ingests the instances in [`connectors.yaml`](connectors.md), Slack included
 ([The Slack connector](#3-the-slack-connector)), serves the CLI and MCP
-surfaces and passes [release validation](serve.md#release-validation). The
-operator docs, in the order a new install uses them:
+surfaces. With semantic search on, use
+[release validation](serve.md#release-validation); with it off, use the
+[Lexical-Only CLI/MCP health checks](lexical-only.md#start-and-check-health).
+The operator docs, in the order a new install uses them:
 
 | Doc | What it covers |
 |-----|----------------|
 | [Install](install.md) | `make install`, supervisor assets, the empty `visibility.yaml`, checkout state, reinstall |
+| [Lexical-Only Deployment](lexical-only.md) | Install, supervise and check browse/lexical search without GPU sidecars; turn semantic search on or off |
+| [Model Guide](model-guide.md) | Choose models, batch limits and chunker placement by GPU memory and device count; install and prove the configuration |
 | [Supervisor config file](supervisor-config.md) | `supervisor.yaml`: keys, sidecar arguments, refusals, child environments |
 | [Supervisor operations](supervisor-operations.md) | Start, stop, restart, autostart, state and control directories, ports, adoption, logs |
 | [Provisioning](provisioning.md) and [Provisioning on the GPU](provisioning-gpu.md) | Models, the CUDA runtime and chunker, the GPU proofs, device rules |
@@ -31,10 +35,11 @@ can do.
 
 - **Pod resume.** The desktop session's
   [autostart](supervisor-operations.md#autostart-at-login) brings everything
-  back. Then run the
+  back. With semantic search on, run the
   [post-provisioning check](health-checks.md#post-provisioning-check) and
   the GPU proofs as in
-  [After a pod resume](provisioning-gpu.md#after-a-pod-resume).
+  [After a pod resume](provisioning-gpu.md#after-a-pod-resume). With it off,
+  use the [Lexical-Only health checks](lexical-only.md#start-and-check-health).
 - **[Rebuilding the GPU embedding binary](provisioning-gpu.md#rebuilding-the-gpu-embedding-binary)**,
   only when provisioning fails on both CUDA runtimes.
 - **Writing the secrets file** and every secret in it: the admin secret
@@ -148,18 +153,31 @@ connector cycle and a model upgrade preserve stored Topic keys and values.
 ## 2. `model_config.yaml`
 
 `recall serve` reads `model_config.yaml` from the root of the state
-directory on every startup. The file must exist and be valid before the
-store is opened. No upgrade state is written until after the file is
-accepted.
+directory once at startup and holds its settings until restart. The file
+must exist and be valid before the store opens for writes. `recall` never
+writes this file.
 
 ```yaml
 embedding_model: Qwen/Qwen3-Embedding-0.6B
 ```
 
-The only required field is `embedding_model`. Its value is the embedding
-model's hub ID, the same value as `embedder.model_id` in `supervisor.yaml`
-(see [Model identity](provisioning-gpu.md#model-identity)). Changing it is a
-[model upgrade](upgrade-and-availability.md).
+The optional `semantic_search` key accepts exactly `on` or `off`; absent
+means `on`. With it on, `embedding_model` is required: the model's hub ID,
+matching `embedder.model_id` in `supervisor.yaml`
+([Model identity](provisioning-gpu.md#model-identity)). Changing the model
+while on is a [model upgrade](upgrade-and-availability.md).
+
+The minimal off configuration is:
+
+```yaml
+semantic_search: off
+```
+
+While off, `embedding_model` is optional and unused. In either mode, a
+present value must be non-empty after trimming whitespace. With the switch
+off, serve uses neither the embedder nor the chunker and ignores `RECALL_EMBEDDER`,
+`RECALL_TEI_ENDPOINT` and `RECALL_LLM_ENDPOINT`. No flag, environment
+variable or GPU detection turns semantic search off.
 
 ### Four startup-refusal cases
 
@@ -170,18 +188,25 @@ write to the database.
 | Case | Trigger | Error text (verbatim) |
 |------|---------|----------------------|
 | (i) Missing file | `model_config.yaml` absent from the state directory | `model_config.yaml is missing: expected at <absolute-path>` |
-| (ii) Unparsable | File exists but is not valid YAML, or `embedding_model` is missing or empty | `model_config.yaml at <path> is unparsable: <reason>` |
+| (ii) Unparsable | Invalid YAML or switch; missing `embedding_model` while on, or an invalid/empty model value when present | `model_config.yaml at <path> is unparsable: <reason>` |
 | (iii) Unservable | The embedder responds with a different model than configured | `embedding model "<name>" is not servable: backend is serving "<other-name>"` |
 | (iii) Unservable | The embedder responds with an error | `embedding model "<name>" is not servable: backend responded: <error>` |
 | (iv) Dimension mismatch | Probed dimension differs from the required 1024 | `embedding model "<name>" produces dimension <N> but the embeddings table requires dimension 1024: a dimension-changing model requires rebuilding the vec0 embeddings table, which is currently unsupported — pick a model with dimension 1024 or plan a full rebuild` |
 
-An unreachable or unresolved embedder gives no verdict: serve accepts a valid
-file and can start degraded, except that an upgrade or resume stops startup
-without a resolved embedder. If resolution and config validation both fail,
-`resolve embedder for model_config probe: <error>` is printed. The routes
-are in [Startup routing](../architecture/model-upgrade.md#2-startup-routing);
-what a degraded start serves is in
+An invalid switch is case (ii), with exactly
+`model_config.yaml at <path> is unparsable: semantic_search must be on or off`.
+
+Model probes and cases (iii) and (iv) apply only with semantic search on or
+the key absent; off never probes. While on, an unreachable or unresolved
+embedder gives no verdict: serve accepts a valid file and can start degraded,
+except that an upgrade or resume stops startup without a resolved embedder.
+If resolution and config validation both fail on that path,
+`resolve embedder for model_config probe: <error>` is printed. The routes are
+in [Startup routing](../architecture/model-upgrade.md#2-startup-routing);
+what a degraded on start serves is in
 [Availability semantics](availability.md#query-modes-while-the-query-path-is-down).
+For the separate off-start refusal during an unfinished upgrade, see the
+[upgrade runbook](upgrade-and-availability.md#turning-semantic-search-off-during-an-unfinished-upgrade).
 
 ## 3. The Slack connector
 
@@ -301,6 +326,10 @@ other channels are read. Then [onboard each bot](visibility.md#bot-onboarding).
 
 ## 4. Embedding sidecar (embedder)
 
+This section applies with semantic search on. With it off, use the
+[Lexical-Only health checks](lexical-only.md#start-and-check-health).
+Choose the embedder build and batch limit with the [Model Guide](model-guide.md).
+
 **Model:** `Qwen/Qwen3-Embedding-0.6B` (1024-dimensional vectors)  
 **Server:** the GPU build of TEI (`text-embeddings-router`)  
 **Port:** `embedder.port`, default `8080`, on `127.0.0.1`
@@ -317,6 +346,10 @@ It loads its model offline from `embedder.model`, the hub cache
 [Sidecars](sidecars.md#the-embedder).
 
 ## 5. Chunking sidecar (chunker)
+
+This section applies with semantic search on. With it off, use the
+[Lexical-Only health checks](lexical-only.md#start-and-check-health).
+Choose chunker placement with the [Model Guide](model-guide.md#suggestions).
 
 **Model:** `Qwen2.5-7B-Instruct` quantized GGUF, Q5_K_M class, in two split
 parts  
@@ -357,11 +390,11 @@ embedder:
 ```
 
 Both sidecars then peak at about 14 GB under full load and hold about 9 GB
-at rest; with 8192 the embedder alone peaks at about 20 GB and runs out of
-memory beside the chunker. 6144 truncates fewer chunks and should fit (an
-estimated 19 GB, unmeasured together). On a device too small for both, use
-`cpu`. On a 24 GB MIG device chunking runs about 30 times faster than on
-the CPU.
+at rest. The [8192 embedder peak](supervisor-config.md#embedder-arguments)
+leaves too little memory for the chunker on a 24 GB device. 6144 truncates
+fewer chunks and should fit (an estimated 19 GB, unmeasured together). On a
+device too small for both, use `cpu`. On a 24 GB MIG device chunking runs
+about 30 times faster than on the CPU.
 
 A GPU mode never falls back to the CPU, nor in `dedicated` mode to the
 embedder's device. When no device can be used, the chunker is `not_started`
@@ -424,18 +457,21 @@ In `cpu` mode two more checks must pass:
    or two (about 7 GB with the caps above), not tens of GB.
 5. Nothing of the GPU is in use. With the CPU build, no CUDA, GPU or offload
    line is in the log since the mark, and no CUDA library is mapped into the
-   process. Both commands print nothing (if the log rotated, so it now holds
-   fewer lines than the mark, read the whole file instead):
+   process. Exclude the model-path line, whose path may contain those words.
+   Both commands print nothing (if the log rotated, so it now holds fewer
+   lines than the mark, read the whole file instead):
 
    ```
-   tail -n +"$((chunker_log_mark + 1))" <log_dir>/chunker.log | grep -i -E 'cuda|gpu|offload'
+   tail -n +"$((chunker_log_mark + 1))" <log_dir>/chunker.log \
+     | grep -v -F "load_model: loading model '" \
+     | grep -i -E 'cuda|gpu|offload'
    grep -i cuda /proc/<pid>/maps
    ```
 
    A CUDA build loads its CUDA libraries in `cpu` mode too, so neither
    command applies to it. For a CUDA build, check 2's empty
    `CUDA_VISIBLE_DEVICES` is the proof, and the "Processes" table of plain
-   `nvidia-smi` lists no `llama-server` process.
+   `nvidia-smi` has no row for this chunker's `<pid>`.
 
 In a GPU mode, run the
 [chunker GPU proof](provisioning-gpu.md#chunker-gpu-proof) instead of checks
@@ -459,8 +495,12 @@ directory (`serve.state_dir`, or the default
 recall status --state-dir <serve.state_dir>
 ```
 
-A healthy start shows a heartbeat no older than `heartbeat_staleness` and
-every child `running`. With no exits recorded, it reads:
+With semantic search off, use the
+[Lexical-Only CLI/MCP health checks](lexical-only.md#start-and-check-health).
+
+With semantic search on, a healthy start shows a heartbeat no older than
+`heartbeat_staleness` and every child `running`. With no exits recorded,
+it reads:
 
 ```
 supervisor: running, last heartbeat <time>

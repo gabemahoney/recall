@@ -4,6 +4,8 @@ package acceptance
 //
 // # Contract under test
 //
+//   - Semantic search off skips routing and every sidecar request, preserves
+//     model/vector/chunk state, and holds its switch until the next start.
 //   - Match (config model ID == DB active model ID): serve reaches
 //     readiness and both query + ingest paths report Operational on
 //     the first status poll — no upgrade-mode entry.
@@ -42,7 +44,9 @@ package acceptance
 import (
 	"context"
 	"fmt"
+	"os"
 	"os/exec"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -50,10 +54,168 @@ import (
 
 	"github.com/gabemahoney/recall/internal/availability"
 	"github.com/gabemahoney/recall/internal/config"
+	"github.com/gabemahoney/recall/internal/coretype"
 	"github.com/gabemahoney/recall/internal/embed/fake"
+	"github.com/gabemahoney/recall/internal/store"
 	"github.com/gabemahoney/recall/internal/upgrade"
 	"github.com/gabemahoney/recall/testkit"
 )
+
+// Off startup is parse-only even with valid sidecars or an invalid backend
+// selection. Missing database/table/row all mean no unfinished upgrade.
+func TestUpgrade_SemanticOffStartsWithoutRouting(t *testing.T) {
+	t.Parallel()
+	for _, shape := range []string{"fresh", "missing table", "missing row", "completed upgrade"} {
+		t.Run(shape, func(t *testing.T) {
+			dir := t.TempDir()
+			tei, llama := testkit.StartFakeTEIServer(t), testkit.StartFakeLlamaServer(t)
+			model, backend := "", "not-a-backend"
+			var before testkit.StartupSnapshot
+			var topicBefore store.TopicEmbeddingState
+			tables := []string{"service_metadata", "upgrade_state", "items", "chunks", "embeddings", "pending_work", "topics", "topic_keys", "topic_values", "topic_vectors"}
+			if shape == "completed upgrade" {
+				testkit.SeedSemanticOffState(t, dir)
+				model, backend = testkit.UpgradeFakeModelIDGamma, config.EmbedderTierTEI
+				before = testkit.ReadStartupSnapshot(t, dir, tables...)
+				topicBefore = testkit.TopicEmbeddingSnapshot(t, dir)
+			} else if shape != "fresh" {
+				s := openStore(t, dir)
+				testkit.ClearUpgradeState(t, s.DB())
+				if shape == "missing table" {
+					if _, err := s.DB().Exec("DROP TABLE upgrade_state"); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := s.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			testkit.WithSemanticSearchConfig(t, dir, "off", model)
+			configBefore, err := os.ReadFile(config.ModelConfigPath(dir))
+			if err != nil {
+				t.Fatal(err)
+			}
+			srv, err := testkit.StartServe(t, testkit.ServeOptions{StateDir: dir, Env: []string{
+				config.EmbedderEnvVar + "=" + backend,
+				config.TEIEndpointEnvVar + "=" + tei.URL,
+				config.LLMEndpointEnvVar + "=" + llama.URL,
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			semanticOffResidentCalls(t, srv)
+			if err := srv.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if tei.Requests() != 0 || llama.Requests() != 0 {
+				t.Fatalf("off sidecar requests through joined shutdown: TEI=%d LLM=%d", tei.Requests(), llama.Requests())
+			}
+			configAfter, err := os.ReadFile(config.ModelConfigPath(dir))
+			if err != nil || string(configAfter) != string(configBefore) {
+				t.Fatalf("config changed: %v", err)
+			}
+			if shape == "completed upgrade" {
+				after := testkit.ReadStartupSnapshot(t, dir, tables...)
+				for _, table := range tables {
+					if !reflect.DeepEqual(before.Rows[table], after.Rows[table]) {
+						t.Errorf("off startup changed %s", table)
+					}
+				}
+				if got := testkit.TopicEmbeddingSnapshot(t, dir); !reflect.DeepEqual(got, topicBefore) {
+					t.Errorf("Topic routing changed: before=%+v after=%+v", topicBefore, got)
+				}
+			} else {
+				s, err := store.OpenReadOnly(dir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer s.Close()
+				if model, ok := testkit.ReadActiveModelIDFromDB(t, s); ok || model != "" {
+					t.Fatalf("initialized active model: %q", model)
+				}
+				if row := testkit.ReadUpgradeStateRow(t, s.DB()); row != (availability.UpgradeStateRow{}) {
+					t.Fatalf("wrote upgrade row: %+v", row)
+				}
+				if model := testkit.TopicCurrentModel(t, dir); model != "" {
+					t.Fatalf("initialized Topic model: %q", model)
+				}
+			}
+		})
+	}
+}
+
+func TestUpgrade_SemanticOffHoldsSwitchUntilRestart(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	testkit.WithSemanticSearchConfig(t, dir, "off", "")
+	// Load must preserve the explicit operator config while preparing real work.
+	h := testkit.Load(t, testkit.Options{StateDir: dir, Channels: []string{testkit.ChannelRecallStandup}})
+	if err := h.Close(); err != nil {
+		t.Fatal(err)
+	}
+	tei, llama := testkit.StartFakeTEIServer(t), testkit.StartFakeLlamaServer(t)
+	env := []string{config.EmbedderEnvVar + "=" + config.EmbedderTierTEI, config.TEIEndpointEnvVar + "=" + tei.URL, config.LLMEndpointEnvVar + "=" + llama.URL}
+	before := testkit.ReadStartupSnapshot(t, dir, "pending_work")
+	if len(before.Rows["pending_work"]) == 0 {
+		t.Fatal("premise: no queued work")
+	}
+	srv, err := testkit.StartServe(t, testkit.ServeOptions{StateDir: dir, Env: env})
+	if err != nil {
+		t.Fatal(err)
+	}
+	testkit.WithSemanticSearchConfig(t, dir, "on", tei.ModelID())
+	semanticOffResidentCalls(t, srv)
+	if err := srv.Close(); err != nil {
+		t.Fatal(err)
+	}
+	after := testkit.ReadStartupSnapshot(t, dir, "pending_work")
+	if !reflect.DeepEqual(before.Rows, after.Rows) {
+		t.Fatal("running off serve consumed queued work after config edit")
+	}
+	if tei.Requests() != 0 || llama.Requests() != 0 {
+		t.Fatalf("running off serve re-read config: TEI=%d LLM=%d", tei.Requests(), llama.Requests())
+	}
+
+	srv, err = testkit.StartServe(t, testkit.ServeOptions{StateDir: dir, Env: env})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := store.OpenReadOnly(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	testkit.WaitTopicCondition(t, "restarted on serve drains message embeddings", func() (bool, string) {
+		n, err := s.CountPending(t.Context(), coretype.PendingEmbed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return n.Pending == 0 && n.InProgress == 0 && n.Failed == 0 && n.Done > 0, fmt.Sprint(n)
+	})
+	if err := srv.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if tei.EmbedRequests() == 0 {
+		t.Fatal("restart did not enable embedding")
+	}
+}
+
+// Only resident calls count here: one-shot status/query reads the edited file
+// independently. The later availability task owns the exact off result shape.
+func semanticOffResidentCalls(t *testing.T, srv *testkit.ServeHarness) {
+	t.Helper()
+	if _, err := testkit.RunMCPStatus(t.Context(), srv); err != nil {
+		t.Fatalf("resident status: %v", err)
+	}
+	for _, mode := range []string{"lexical", "semantic", "hybrid"} {
+		if result, err := testkit.RunMCPQueryResult(t.Context(), srv, testkit.SurfaceRequest{Text: testkit.TopicSemanticQuery, Mode: mode}); err != nil || result == nil {
+			t.Fatalf("resident %s query: result=%v error=%v", mode, result, err)
+		}
+	}
+	if _, err := testkit.RunMCPStatus(t.Context(), srv); err != nil {
+		t.Fatalf("resident survived queries: %v", err)
+	}
+}
 
 // upgradeRoutingReadinessTimeout is the outer budget for the harness
 // to reach readiness. Mirrors testkit.DefaultReadinessTimeout so a

@@ -67,13 +67,14 @@ import (
 // topicClosureRig is serve's Topic closure over a real store, with its
 // database probe behind a fault.
 type topicClosureRig struct {
-	runtime *serve.Runtime
-	store   *store.Store
-	deps    mcp.Deps
-	fault   *testkit.DBFault
-	admin   testkit.TestSecret
-	caps    testkit.TopicsCaps
-	probes  int
+	stateDir string
+	runtime  *serve.Runtime
+	store    *store.Store
+	deps     mcp.Deps
+	fault    *testkit.DBFault
+	admin    testkit.TestSecret
+	caps     testkit.TopicsCaps
+	probes   int
 }
 
 func newTopicClosureRig(t *testing.T) *topicClosureRig {
@@ -112,7 +113,7 @@ func newTopicClosureRigSeed(t *testing.T, seed bool) *topicClosureRig {
 		t.Fatalf("premise: deployment kind %q, admin secret state %v; want a connector deployment with a present admin secret", dep.Kind, dep.AdminSecret.State())
 	}
 
-	rig := &topicClosureRig{store: h.Store, fault: testkit.NewDBFault(t, h.Store.DB()), admin: w.AdminSecret, caps: testkit.TopicsConfigPlantedCaps()}
+	rig := &topicClosureRig{stateDir: h.StateDir, store: h.Store, fault: testkit.NewDBFault(t, h.Store.DB()), admin: w.AdminSecret, caps: testkit.TopicsConfigPlantedCaps()}
 	rt := &serve.Runtime{
 		Store:        h.Store,
 		Deployment:   dep,
@@ -622,5 +623,39 @@ func TestServeTopicClosure_SemanticProbeAndMissingEmbedder(t *testing.T) {
 	req.Mode = core.TopicSearchModeSemantic
 	if _, err := search(ctx, req); !errors.Is(err, core.ErrTopicDatabaseUnavailable) {
 		t.Fatalf("database before embedder: %v", err)
+	}
+}
+
+func TestServeTopicClosure_SemanticSwitchRetained(t *testing.T) {
+	rig := newTopicClosureRigSeed(t, false)
+	serve.WithSemanticSearch(false)(rig.runtime)
+	t.Setenv(config.EmbedderEnvVar, "invalid-tier")
+	t.Setenv(config.TEIEndpointEnvVar, ":invalid")
+	owner := testkit.TopicUsageBotOne.Owner
+	if _, err := rig.deps.TopicAdd(t.Context(), rig.addAs(owner, testkit.TopicAddValueFirst)); err != nil {
+		t.Fatal(err)
+	}
+	search := buildTopicSearchClosure(rig.runtime, io.Discard, false)
+	probes := 0
+	rig.runtime.Embedder = testkit.TopicSemanticEmbedder(t)
+	rig.runtime.TopicEmbedderProbe = func(context.Context) bool { probes++; return true }
+	// Editing the file cannot change the accepted runtime choice.
+	model, err := rig.runtime.Embedder.Probe(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	testkit.WithSemanticSearchConfig(t, rig.stateDir, "on", model.ModelID)
+	for _, mode := range []string{"", core.TopicSearchModeSemantic, core.TopicSearchModeHybrid} {
+		req := core.TopicSearchRequest{TopicRequest: core.TopicRequest{Caller: core.DeclareCaller(owner)}, Text: testkit.TopicAddValueFirst, TextSupplied: true, Mode: mode, ModeSupplied: mode != ""}
+		if res, err := search(t.Context(), req); !errors.Is(err, core.ErrTopicSemanticSearchOff) || err.Error() != core.TopicTextSemanticSearchOff || len(res.Results) != 0 {
+			t.Fatalf("%s: %+v %v", mode, res, err)
+		}
+		req.Mode, req.ModeSupplied = core.TopicSearchModeLexical, true
+		if res, err := search(t.Context(), req); err != nil || len(res.Results) != 1 {
+			t.Fatalf("lexical: %+v %v", res, err)
+		}
+	}
+	if probes != 0 {
+		t.Fatalf("off probed %d times", probes)
 	}
 }

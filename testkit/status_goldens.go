@@ -5,6 +5,8 @@ package testkit
 // to commit 237ea59's. testdata/status_237ea59/ holds that commit's
 // exact bytes for the cross-surface status scenarios (see its
 // README.md for how they were captured).
+// Semantic-off bytes live separately in testdata/status_semantic_off/;
+// they pin the new public block and line without changing the on baseline.
 //
 // With supervisor state, the only permitted difference is the
 // supervisor block. StripSupervisorJSON and StripSupervisorTable cut
@@ -19,7 +21,7 @@ import (
 	"fmt"
 )
 
-//go:embed testdata/status_237ea59/*.golden
+//go:embed testdata/status_237ea59/*.golden testdata/status_semantic_off/*.golden testdata/status_catch_up/*.golden
 var statusGoldenFS embed.FS
 
 // statusGoldenDir is statusGoldenFS's sub-path.
@@ -35,6 +37,14 @@ const (
 	// StatusScenarioEmbedderDown: TEI tier pointed at a closed loopback
 	// port, reachable fake llama-server.
 	StatusScenarioEmbedderDown = "embedder_down"
+
+	// StatusScenarioSemanticOff is open mode with semantic search disabled.
+	// Its new byte contract lives separately from the historical on goldens.
+	StatusScenarioSemanticOff = "semantic_off"
+
+	// Catch-Up contracts are synthetic, stable inputs shared by both bindings.
+	StatusScenarioCatchUpFull     = "catch_up_full"
+	StatusScenarioCatchUpWithheld = "catch_up_withheld"
 )
 
 // Status golden surfaces: which output a golden holds.
@@ -49,9 +59,17 @@ const (
 	StatusGoldenMCPText = "mcp_text"
 )
 
-// StatusGolden returns 237ea59's exact bytes for scenario on surface.
+// StatusGolden returns the exact bytes for scenario on surface: the historical
+// on baseline or the separate semantic-off contract.
 func StatusGolden(scenario, surface string) ([]byte, error) {
-	b, err := statusGoldenFS.ReadFile(statusGoldenDir + "/" + scenario + "_" + surface + ".golden")
+	dir := statusGoldenDir
+	if scenario == StatusScenarioSemanticOff {
+		dir = "testdata/status_semantic_off"
+	}
+	if scenario == StatusScenarioCatchUpFull || scenario == StatusScenarioCatchUpWithheld {
+		dir = "testdata/status_catch_up"
+	}
+	b, err := statusGoldenFS.ReadFile(dir + "/" + scenario + "_" + surface + ".golden")
 	if err != nil {
 		return nil, fmt.Errorf("testkit.StatusGolden(%q, %q): %w", scenario, surface, err)
 	}

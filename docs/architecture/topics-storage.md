@@ -73,16 +73,18 @@ A forward migration must repair databases that already applied
 Migrations 015–018 remain immutable. This changes no logical rows, table
 constraints, read bounds or write/vector/spacing limits.
 
-**Owner scoping is structural.** Topic value and index statements take the owner's
-internal number and apply it in the same statement as any match, count or
-`LIMIT`, never as a filter after the read. The number is resolved from the
+**Owner scoping is structural.** Except for the cross-owner reads below,
+Topic value and index statements take the owner's internal number and apply
+it in the same statement as any match, count or `LIMIT`, never as a filter
+after the read. The number is resolved from the
 identity by one lookup, is never exposed in a response, cursor or error, and
 names the owner's indexes. The identity is only ever a statement argument, so no
 error text holds it. Foreground owner-data reads and writes never span owners,
 except admin's two cross-owner reads (the owners listing and status's totals,
 §18). Background ordinary-work and backlog selection, the phase-end check,
 the vector-pass batches, and the clean-up and expired-lease sweeps are also
-sanctioned cross-owner reads. Vector passes use bounded primary-key ranges
+sanctioned cross-owner reads. [Semantic Catch-Up accounting](semantic-search.md#semantic-catch-up)
+is a cross-owner status total. Vector passes use bounded primary-key ranges
 under their write transaction; selection and phase checking compose
 owner-qualified value passes in one snapshot (§14), never an unqualified cross-owner value
 index. The embedding-state record, batch-spacing record and key-version counter
@@ -132,7 +134,9 @@ is additional.
 figures (§18), serve's Topic model reconciliation and its clean-up and
 expired-lease sweep (§20), the Topic vector passes, and the Topic embed
 worker's selection, outcomes and phase-end store APIs
-([topics-embedding.md](topics-embedding.md)) do. Edit and delete
+([topics-embedding.md](topics-embedding.md)), and
+[semantic Catch-Up](semantic-search.md#semantic-catch-up) entry, end rechecks
+and snapshot reads do. Edit and delete
 propagation, connector cycles and orphan clean-up never read or write a Topic
 table, and the chunk and summary workers never read one. The model upgrade
 engine's sole exception is the flip's conditional embedding-state write below.
@@ -174,14 +178,15 @@ The start number distinguishes values first given an embedding outcome before
 an upgrade from those first given one during it. The phase and progress fields
 are durable bookkeeping; recording `topic_reembed` does not itself process values.
 
+With semantic search on (including when the key is absent),
 `Runtime.StartTopicBackground` runs `worker.ReconcileTopicModel` synchronously
 after routing, and after a cancel has cleared the message upgrade row. It
 commits before the Topic clean-up worker and its expired-lease sweep start,
-then the vector-pass worker starts in every serve, followed by the Topic
-embed worker when an embedder resolved, before `upgrade.Run`. The embed
-worker does not wait for the sweep to finish.
-Thus the incoming model is recorded before any Topic
-embedding with it, and the engine never waits for this start write.
+then the vector-pass worker starts, followed by the Topic embed worker when
+an embedder resolved, before `upgrade.Run`. The embed worker does not wait
+for the sweep to finish. Thus the incoming model is recorded before any
+Topic embedding with it, and the engine never waits for this start write.
+For off startup, see [Semantic search switch](semantic-search.md#semantic-search-switch).
 
 Reconciliation reads the singleton once under the write lock and applies at
 most one write on that snapshot. It does not scan Topic values or indexes or
@@ -230,13 +235,13 @@ writes a value row, lexical index or vector. A later normal start finding
 `message_upgrade` for an already active incoming model makes the same phase
 start through reconciliation.
 
-Without a resolved embedder reconciliation reads and writes nothing; clean-up,
-vector passes and every operation other than semantic and hybrid search still
-run. Any reconciliation failure stops startup before Topic background work and the
-upgrade engine start. `OpenRuntime` runs before routing and never reconciles
-this record; neither does a one-shot CLI call.
+On a degraded on start without a resolved embedder, reconciliation reads and
+writes nothing; clean-up, vector passes and every operation other than
+semantic and hybrid search still run. Any reconciliation failure stops
+startup before Topic background work and the upgrade engine start.
+`OpenRuntime` never reconciles this record; neither does a one-shot CLI call.
 
-The binary can reach this no-embedder path with a valid explicit
+The binary can reach this degraded on path with a valid explicit
 `model_config.yaml`: an unresolved client gives an indeterminate config probe,
 and normal, first-run and cancel routes can continue degraded. First-run
 initialization records the declared message model but does not reconcile a
@@ -357,11 +362,15 @@ belong only in the external run record.
 
 ## 11. Liveness
 
-Every read, count, check and result covers live Topics and live values only, and
-decides liveness in one place, `internal/store/topic_live.go`, in a set form (a
-predicate for statements that filter rows) and a row form (for a caller that
+Ordinary Topic reads, counts, checks and results cover live Topics and values.
+Liveness is decided in one place, `internal/store/topic_live.go`, in a set
+form (a predicate for statements that filter rows) and a row form (for a caller that
 holds a row), which a test pins equal over every combination of stage state,
 marks and Topic state.
+
+[Semantic Catch-Up](semantic-search.md#semantic-catch-up) uses the shared
+final-non-live rule, `topicValuePurgeSQL`, for completion. Its accounting is
+distinct from ordinary read visibility.
 
 - A Topic is live when its state is live. A deleted Topic is not, so no value
   stored under it is, whatever its own marks.
@@ -373,8 +382,8 @@ marks and Topic state.
 - A live value stored under a merged-away Topic belongs to its live into-Topic,
   at its stored position plus that source's merge offset. The source's keys have
   moved to the into-Topic, so those keys address the survivor. Liveness and
-  placement are shared by reads, lookups, counts and clean-up discovery; a live
-  merged-in value is never eligible for purge. Placement is one level deep (§23).
+  placement are shared by ordinary reads, lookups, counts and clean-up discovery;
+  a live merged-in value is never eligible for purge. Placement is one level deep (§23).
 - So a staged write's rows are not live until its publish, and the rows of an
   abandoned stage never become live. A created Topic is not live while staged.
 - A staged remove works the other way round: its marks carry the stage, a
@@ -388,7 +397,7 @@ marks and Topic state.
   keys, counts and usage. Staging or abandoned merge marks have no effect on
   any read, count or check; their source values stay live until a visible
   change makes them non-live.
-- The value-index statistics are the one exception: bm25 counts every row in the
+- Value-index statistics also include non-live rows: bm25 counts every row in the
   index, live or not, so search scores can shift while staged or purge-pending
   rows exist (§21).
 - The usage counters change only in visible commits (a single-transaction

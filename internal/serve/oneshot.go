@@ -86,6 +86,8 @@ type OneshotAvailability struct {
 // logSink and a nil health seam — the corresponding probe then reports
 // down with ReasonEmbedderDown / ReasonChunkerDown, matching the
 // contract for an absent dependency.
+// The semantic-search switch is read leniently once per invocation, unless
+// the caller supplies its snapshot. Off skips all sidecar resolution and probing.
 //
 // logSink receives one-line warnings at construction and, at probe time,
 // initial panic stacks and counted probe summaries (Probes.Log); pass io.Discard to
@@ -97,6 +99,12 @@ func OpenOneshotAvailability(stateDir string, logSink io.Writer, opts ...Oneshot
 	}
 	if stateDir == "" {
 		return nil, errors.New("serve.OpenOneshotAvailability: state directory is required")
+	}
+	var semanticSearch bool
+	if oc.semanticSearch != nil {
+		semanticSearch = *oc.semanticSearch
+	} else {
+		semanticSearch = config.ReadSemanticSearch(stateDir)
 	}
 	if logSink == nil {
 		logSink = io.Discard
@@ -114,26 +122,31 @@ func OpenOneshotAvailability(stateDir string, logSink io.Writer, opts ...Oneshot
 	// for the rationale: the fake tier serves embeds in-process, so
 	// the availability probe must NOT dial a TEI endpoint that isn't
 	// running under a fake-tier deployment.
-	embHealth := resolveEmbedderHealth(logSink)
+	var embHealth availability.HealthChecker
 
 	// llama-server (chunker) health seam. llm.HTTPClient satisfies
 	// availability.HealthChecker directly via its Health method.
 	var chunkHealth availability.HealthChecker
-	if endpoint, lerr := config.ResolveLLMEndpoint(""); lerr == nil {
-		if c, cerr := llm.New(llm.Options{BaseURL: endpoint}); cerr == nil {
-			chunkHealth = c
+	if semanticSearch {
+		embHealth = resolveEmbedderHealth(logSink)
+		if endpoint, lerr := config.ResolveLLMEndpoint(""); lerr == nil {
+			if c, cerr := llm.New(llm.Options{BaseURL: endpoint}); cerr == nil {
+				chunkHealth = c
+			} else {
+				warn(logSink, "status: llama-server health seam disabled: %v", cerr)
+			}
 		} else {
-			warn(logSink, "status: llama-server health seam disabled: %v", cerr)
+			warn(logSink, "status: llama-server health seam disabled: %v", lerr)
 		}
-	} else {
-		warn(logSink, "status: llama-server health seam disabled: %v", lerr)
 	}
 
 	probes := &availability.Probes{
-		DB:       s.DB(),
-		Embedder: embHealth,
-		Chunker:  chunkHealth,
-		Upgrade:  availability.NewUpgradeStateReader(s.DB()),
+		SemanticSearchOff: !semanticSearch,
+		DB:                s.DB(),
+		Embedder:          embHealth,
+		Chunker:           chunkHealth,
+		Upgrade:           availability.NewUpgradeStateReader(s.DB()),
+		CatchUp:           newCatchUpReader(s),
 		// The supervisor block reads the state directory itself, not
 		// serve, so the CLI shows it while serve is down.
 		Supervisor: availability.NewSupervisorStateReader(stateDir, nil),
@@ -151,13 +164,41 @@ func OpenOneshotAvailability(stateDir string, logSink io.Writer, opts ...Oneshot
 	return &OneshotAvailability{Provider: probes, store: s}, nil
 }
 
+// newCatchUpReader shares the store's active-only snapshot between resident
+// and one-shot status, including read-only handles and missing legacy records.
+// It never opens another handle or changes the Catch-Up lifecycle.
+func newCatchUpReader(s *store.Store) availability.CatchUpReader {
+	if s == nil {
+		return nil
+	}
+	return func(ctx context.Context) (availability.CatchUpSnapshot, error) {
+		snapshot, err := s.ReadSemanticCatchUpStatus(ctx)
+		if err != nil {
+			return availability.CatchUpSnapshot{}, err
+		}
+		return availability.CatchUpSnapshot{
+			InProgress: snapshot.Record.CatchUp,
+			Total:      snapshot.Record.Total,
+			Remaining:  snapshot.Remaining.Total(),
+		}, nil
+	}
+}
+
 // OneshotOption tunes OpenOneshotAvailability.
 type OneshotOption func(*oneshotConfig)
 
 type oneshotConfig struct {
-	deployment   *core.Deployment
-	readOnly     bool
-	probeTimeout time.Duration
+	deployment     *core.Deployment
+	semanticSearch *bool
+	readOnly       bool
+	probeTimeout   time.Duration
+}
+
+// WithOneshotSemanticSearch supplies an invocation's already-read switch so
+// inference resolution and availability use the same snapshot. Without this
+// option OpenOneshotAvailability reads config.ReadSemanticSearch itself.
+func WithOneshotSemanticSearch(enabled bool) OneshotOption {
+	return func(c *oneshotConfig) { c.semanticSearch = &enabled }
 }
 
 // WithOneshotReadOnly opens the existing database read-only

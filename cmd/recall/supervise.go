@@ -82,7 +82,7 @@ func newSuperviseCmd(stdout, stderr io.Writer) *cobra.Command {
 	}
 	cmd.AddCommand(newSuperviseRunCmd(stderr))
 	cmd.AddCommand(newSuperviseStopCmd(stdout))
-	cmd.AddCommand(newSuperviseRestartCmd(stdout))
+	cmd.AddCommand(newSuperviseRestartCmd(stdout, stderr))
 	return cmd
 }
 
@@ -186,7 +186,7 @@ func renderStopOutcome(w io.Writer, out supervise.StopOutcome) {
 }
 
 // newSuperviseRestartCmd registers `supervise restart <child>`.
-func newSuperviseRestartCmd(stdout io.Writer) *cobra.Command {
+func newSuperviseRestartCmd(stdout, stderr io.Writer) *cobra.Command {
 	return &cobra.Command{
 		Use:   "restart <child>",
 		Short: "Restart one supervised process (serve, embedder or chunker)",
@@ -215,6 +215,10 @@ func newSuperviseRestartCmd(stdout io.Writer) *cobra.Command {
 			}
 			oldPID, newPID, err := supervise.Restart(cmd.Context(), controlDir, name, nil)
 			if err != nil {
+				var off *supervise.ChildOffError
+				if errors.As(err, &off) {
+					return reportLine(stderr, err)
+				}
 				return fmt.Errorf("supervise restart: %w", err)
 			}
 			if oldPID > 0 {

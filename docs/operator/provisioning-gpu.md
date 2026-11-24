@@ -40,8 +40,8 @@ tag=<tag>
    `libcublasLt.so.12`) as `not found`, the archive runs with a CUDA
    runtime directory: go to step 5.3. These archives are built against
    glibc 2.38, so on an older system, such as Ubuntu 22.04 with glibc 2.35,
-   lines read `` version `GLIBC_2.38' not found ``. Then remove the
-   archive's files and build from source (step 5.2):
+   errors can name `GLIBC_2.38` or `GLIBCXX_3.4.32` as `not found`. Remove
+   the archive's files and build from source (step 5.2):
 
    ```
    rm -rf -- "$dst"
@@ -83,8 +83,10 @@ tag=<tag>
    )
    ```
 
-   Build llama-server at the release tag. On a host that is already
-   serving, keep the build at low priority with a modest job count:
+   Build llama-server at the release tag, disabling the unused browser UI
+   and ccache so no UI bundle is fetched or compiler cache left behind.
+   On a host that is already serving, keep the build at low priority with
+   a modest job count:
 
    ```
    (
@@ -93,6 +95,7 @@ tag=<tag>
      cmake -S "$src/llama.cpp" -B "$src/build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
        -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES="$arch" \
        -DCMAKE_CUDA_COMPILER="$src/toolkit/bin/nvcc" -DCUDAToolkit_ROOT="$src/toolkit" \
+       -DLLAMA_USE_PREBUILT_UI=OFF -DGGML_CCACHE=OFF \
        -DLLAMA_CURL=OFF -DGGML_NATIVE=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF
      nice -n 19 ninja -C "$src/build" -j 4 llama-server
    )

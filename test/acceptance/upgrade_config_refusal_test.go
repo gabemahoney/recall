@@ -1,6 +1,8 @@
 package acceptance
 
 //   config-refusal acceptance suite.
+// Also covers the semantic switch diagnostic and read-only off-start refusal,
+// including legacy upgrade state and a pending store migration.
 //
 // # Contract under test
 //
@@ -42,12 +44,17 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
+	"reflect"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
+	"github.com/gabemahoney/recall/internal/config"
+	"github.com/gabemahoney/recall/internal/coretype"
 	"github.com/gabemahoney/recall/internal/embed/fake"
 	"github.com/gabemahoney/recall/internal/store"
 	"github.com/gabemahoney/recall/testkit"
@@ -67,7 +74,7 @@ func TestUpgrade_ConfigRefusal_MissingFile(t *testing.T) {
 	dir := prepareUpgradeStateDir(t)
 	testkit.WithMissingConfig(t, dir)
 
-	code, out := runServeExpectingExit(t, dir, nil)
+	code, out := runServeExpectingExit(t, dir, nil, true)
 	if code == 0 {
 		t.Fatalf("exit code = 0; want non-zero\n--- output ---\n%s", string(out))
 	}
@@ -86,7 +93,7 @@ func TestUpgrade_ConfigRefusal_Unparsable(t *testing.T) {
 	dir := prepareUpgradeStateDir(t)
 	testkit.WithUnparsableConfig(t, dir)
 
-	code, out := runServeExpectingExit(t, dir, nil)
+	code, out := runServeExpectingExit(t, dir, nil, true)
 	if code == 0 {
 		t.Fatalf("exit code = 0; want non-zero\n--- output ---\n%s", string(out))
 	}
@@ -111,7 +118,7 @@ func TestUpgrade_ConfigRefusal_Unservable(t *testing.T) {
 	env := []string{
 		fake.EnvFakeModelID + "=" + testkit.UpgradeFakeModelIDBeta,
 	}
-	code, out := runServeExpectingExit(t, dir, env)
+	code, out := runServeExpectingExit(t, dir, env, true)
 	if code == 0 {
 		t.Fatalf("exit code = 0; want non-zero\n--- output ---\n%s", string(out))
 	}
@@ -144,7 +151,7 @@ func TestUpgrade_ConfigRefusal_DimensionMismatch(t *testing.T) {
 		fake.EnvFakeModelID + "=" + testkit.UpgradeFakeModelIDAlpha,
 		fake.EnvFakeProbeDim + "=" + fmt.Sprintf("%d", wrongDim),
 	}
-	code, out := runServeExpectingExit(t, dir, env)
+	code, out := runServeExpectingExit(t, dir, env, true)
 	if code == 0 {
 		t.Fatalf("exit code = 0; want non-zero\n--- output ---\n%s", string(out))
 	}
@@ -158,6 +165,132 @@ func TestUpgrade_ConfigRefusal_DimensionMismatch(t *testing.T) {
 // -----------------------------------------------------------------------
 // Local helpers
 // -----------------------------------------------------------------------
+
+func TestUpgrade_ConfigRefusal_InvalidSemanticSearch(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	testkit.SeedSemanticOffState(t, dir)
+	testkit.WithSemanticSearchConfig(t, dir, "disabled", testkit.UpgradeFakeModelIDAlpha)
+	before := testkit.ReadStartupSnapshot(t, dir)
+	configBefore, err := os.ReadFile(config.ModelConfigPath(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	code, out := runServeExpectingExit(t, dir, nil, true)
+	want := fmt.Sprintf("recall serve: model_config.yaml at %s is unparsable: semantic_search must be on or off", config.ModelConfigPath(dir))
+	if code == 0 || !slicesContainsLine(string(out), want) {
+		t.Fatalf("exit=%d output=%q; want refusal line %q", code, out, want)
+	}
+	assertStartupUnchanged(t, dir, before, configBefore)
+}
+
+func TestUpgrade_SemanticOffRefusalPreservesDatabase(t *testing.T) {
+	t.Parallel()
+	for _, shape := range []string{"current", "legacy", "read failure"} {
+		t.Run(shape, func(t *testing.T) {
+			dir := t.TempDir()
+			// Existing connector rows make any premature deployment/propagation
+			// writes visible in the same read-only snapshot as model state.
+			h := testkit.Load(t, testkit.Options{StateDir: dir, JSONL: &testkit.JSONLOptions{}})
+			if err := testkit.ConnectorsSingle(h.JSONL.Path).WriteTo(dir); err != nil {
+				t.Fatal(err)
+			}
+			if err := testkit.VisibilityEmpty().WriteTo(dir); err != nil {
+				t.Fatal(err)
+			}
+			if err := h.Close(); err != nil {
+				t.Fatal(err)
+			}
+			testkit.SeedSemanticOffState(t, dir)
+			s := openStore(t, dir)
+			switch shape {
+			case "current":
+				testkit.SeedUpgradeStateFor(t, s.DB(), testkit.UpgradeFakeModelIDBeta, 1, 3)
+			case "legacy":
+				if _, err := s.DB().Exec("DROP TABLE upgrade_state"); err != nil {
+					t.Fatal(err)
+				}
+				testkit.SeedLegacyUpgradeState(t, s.DB(), 1, 3)
+			case "read failure":
+				if _, err := s.DB().Exec("ALTER TABLE upgrade_state RENAME COLUMN in_progress TO unreadable_progress"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, kind := range []coretype.PendingKind{coretype.PendingEmbed, coretype.PendingChunk, coretype.PendingSummary, coretype.PendingEditPropagate, coretype.PendingDeletePropagate} {
+				if err := s.EnqueuePending(t.Context(), store.PendingWork{Kind: kind, PayloadJSON: "unclaimed sentinel"}); err != nil {
+					t.Fatal(err)
+				}
+				if _, ok, err := s.ClaimPending(t.Context(), kind, nil); err != nil || !ok {
+					t.Fatalf("claim %s: %v %v", kind, ok, err)
+				}
+			}
+			testkit.LeavePendingKindMigration(t, s.DB())
+			if err := s.Close(); err != nil {
+				t.Fatal(err)
+			}
+			testkit.WithSemanticSearchConfig(t, dir, "off", testkit.UpgradeFakeModelIDGamma)
+			configBefore, err := os.ReadFile(config.ModelConfigPath(dir))
+			if err != nil {
+				t.Fatal(err)
+			}
+			before := testkit.ReadStartupSnapshot(t, dir)
+			if before.UserVersion != 20 {
+				t.Fatalf("premise: version=%d", before.UserVersion)
+			}
+			tei, llama := testkit.StartFakeTEIServer(t), testkit.StartFakeLlamaServer(t)
+			code, out := runServeExpectingExit(t, dir, []string{
+				config.EmbedderEnvVar + "=" + config.EmbedderTierTEI,
+				config.TEIEndpointEnvVar + "=" + tei.URL,
+				config.LLMEndpointEnvVar + "=" + llama.URL,
+			}, true)
+			if code == 0 {
+				t.Fatalf("unexpected success: %s", out)
+			}
+			if shape == "read failure" {
+				assertOutputContains(t, out, "check unfinished upgrade", "in_progress")
+			} else {
+				want := "recall serve: semantic search is off, but a model upgrade is unfinished: turn semantic search on to finish or cancel it (see the upgrade runbook), then turn it off\n"
+				if string(out) != want {
+					t.Fatalf("output=%q; want %q", out, want)
+				}
+			}
+			assertStartupUnchanged(t, dir, before, configBefore)
+			if tei.Requests() != 0 || llama.Requests() != 0 {
+				t.Fatalf("sidecar requests: TEI=%d LLM=%d", tei.Requests(), llama.Requests())
+			}
+		})
+	}
+}
+
+func slicesContainsLine(output, want string) bool {
+	for _, line := range strings.Split(output, "\n") {
+		if line == want {
+			return true
+		}
+	}
+	return false
+}
+
+func assertStartupUnchanged(t *testing.T, dir string, before testkit.StartupSnapshot, configBefore []byte) {
+	t.Helper()
+	// This must be the first post-start database open: no migrations or repairs.
+	after := testkit.ReadStartupSnapshot(t, dir)
+	if !reflect.DeepEqual(before, after) {
+		t.Error("refused startup changed durable schema/data")
+		if !reflect.DeepEqual(before.Schema, after.Schema) || before.UserVersion != after.UserVersion {
+			t.Errorf("schema/version changed: %d -> %d", before.UserVersion, after.UserVersion)
+		}
+		for name, rows := range before.Rows {
+			if !reflect.DeepEqual(rows, after.Rows[name]) {
+				t.Errorf("changed table: %s", name)
+			}
+		}
+	}
+	configAfter, err := os.ReadFile(config.ModelConfigPath(dir))
+	if err != nil || string(configAfter) != string(configBefore) {
+		t.Fatalf("operator config changed: %v", err)
+	}
+}
 
 // prepareUpgradeStateDir returns a fresh temp state directory. Unlike
 // prepareStateDir (serve_lifecycle_test.go), it does NOT preload the
@@ -187,7 +320,11 @@ func prepareUpgradeStateDir(t *testing.T) string {
 // The env is resolved before the wait deadline starts: the first
 // serveEnv call in a process builds the fake concept table, and that
 // build is setup, not serve's exit time.
-func runServeExpectingExit(t *testing.T, stateDir string, extraEnv []string) (int, []byte) {
+//
+// With occupyPort=true, the test holds the MCP port throughout the invocation
+// so an early bind fails. Opt in only when asserting a specific refusal diagnostic;
+// an exit-code-only assertion could mistake a bind failure for the intended refusal.
+func runServeExpectingExit(t *testing.T, stateDir string, extraEnv []string, occupyPort ...bool) (int, []byte) {
 	t.Helper()
 	bin, err := testkit.EnsureRecallBinary()
 	if err != nil {
@@ -196,6 +333,13 @@ func runServeExpectingExit(t *testing.T, stateDir string, extraEnv []string) (in
 	mcpPort, err := testkit.PickServePort()
 	if err != nil {
 		t.Fatalf("PickServePort: %v", err)
+	}
+	if len(occupyPort) > 0 && occupyPort[0] {
+		occupied, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", mcpPort))
+		if err != nil {
+			t.Fatalf("hold refusal port: %v", err)
+		}
+		defer occupied.Close()
 	}
 	env := append(serveEnv(), extraEnv...)
 	// Refused when extraEnv undoes serveEnv's closed-sidecar pin.
@@ -209,6 +353,7 @@ func runServeExpectingExit(t *testing.T, stateDir string, extraEnv []string) (in
 		"--mcp-port", fmt.Sprintf("%d", mcpPort),
 	)
 	cmd.Env = env
+	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
 	var buf safeBuffer
 	cmd.Stdout = &buf
 	cmd.Stderr = &buf

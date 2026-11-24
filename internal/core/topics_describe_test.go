@@ -542,7 +542,7 @@ func TestTopicsDescribe_SearchEmbeddingModesAndRefusals(t *testing.T) {
 			if !ok {
 				return fmt.Errorf("missing ordered refusal catalogue")
 			}
-			return describeInOrder(tail, core.TopicTextDatabaseUnavailable, core.RefusalAcceptedCallerIdentityRequired, core.TopicTextAdminCallerRequired, core.TopicTextOwnerRequired, core.TopicTextCursorInvalid, core.TopicTextTextRequired, core.TopicTextKeyEmpty, core.TopicTextOwnerMalformed, core.TopicTextEmbedderUnavailable, core.TopicTextQueryTooLong)
+			return describeInOrder(tail, core.TopicTextDatabaseUnavailable, core.RefusalAcceptedCallerIdentityRequired, core.TopicTextAdminCallerRequired, core.TopicTextOwnerRequired, core.TopicTextCursorInvalid, core.TopicTextTextRequired, core.TopicTextKeyEmpty, core.TopicTextOwnerMalformed, core.TopicTextSemanticSearchOff, core.TopicTextEmbedderUnavailable, core.TopicTextQueryTooLong)
 		}},
 	})
 }

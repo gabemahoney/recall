@@ -44,6 +44,8 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strconv"
 	"strings"
@@ -531,6 +533,222 @@ func TestSupervisorRelaunchesServeDegradedWhileSidecarDown(t *testing.T) {
 			if cs := st.Children[child]; cs.PID != down.PID || cs.ReadyAt != nil {
 				t.Errorf("%s pid %d ready_at %v; want the same not-ready pid %d", child, cs.PID, cs.ReadyAt, down.PID)
 			}
+		})
+	}
+}
+
+func TestSupervisorSemanticOffRestartRequests(t *testing.T) {
+	t.Parallel()
+	h := testkit.NewSupervisorHarness(t)
+	if err := os.MkdirAll(h.StateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	testkit.WithSemanticSearchConfig(t, h.StateDir, "off", "")
+	sup, _ := supStartRunning(t, h)
+	// Control obeys the running snapshot even after an operator edits on.
+	testkit.WithSemanticSearchConfig(t, h.StateDir, "on", "")
+	before, err := h.ReadState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireSemanticOffChildren(t, before)
+	controlPath := filepath.Join(h.ControlDir, supervise.ControlRecordFileName)
+	control, err := os.ReadFile(controlPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, child := range restartSidecars {
+		res := h.RunCLI(supCLIBound, "supervise", "restart", child)
+		want := child + " is off: semantic search is off in model_config.yaml\n"
+		if res.ExitCode != 1 || res.Stdout != "" || res.Stderr != want {
+			t.Fatalf("restart %s: %+v; want exit 1, empty stdout and stderr %q", child, res, want)
+		}
+		request := filepath.Join(h.ControlDir, supervise.RestartRequestPrefix+child)
+		if _, err := os.Lstat(request); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("refused restart left a request: %v", err)
+		}
+	}
+	// A stale/racing requester may already have queued a request. Use the
+	// existing disk/signal protocol, and wait until the handler reports it.
+	for _, child := range restartSidecars {
+		path := filepath.Join(h.ControlDir, supervise.RestartRequestPrefix+child)
+		if err := os.WriteFile(path, []byte(time.Now().UTC().Format(time.RFC3339)+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := sup.Signal(syscall.SIGUSR1); err != nil {
+		t.Fatal(err)
+	}
+	after := h.WaitState("both queued off restarts refused", supStartupBound, func(st supervise.State) bool {
+		for _, child := range restartSidecars {
+			if _, err := os.Lstat(filepath.Join(h.ControlDir, supervise.RestartRequestPrefix+child)); !errors.Is(err, os.ErrNotExist) {
+				return false
+			}
+			if !strings.Contains(h.SupervisorLog(), child+" is off: semantic search is off in model_config.yaml") {
+				return false
+			}
+		}
+		return true
+	})
+	requireSemanticOffChildren(t, after)
+	if !reflect.DeepEqual(after.Children, before.Children) {
+		t.Errorf("off restart requests changed child records: before=%+v after=%+v", before.Children, after.Children)
+	}
+	if data, err := os.ReadFile(controlPath); err != nil || string(data) != string(control) {
+		t.Errorf("off restart requests changed control record: %v", err)
+	}
+	restartRequireUnchanged(t, h, before, supervise.ChildServe)
+	for _, child := range restartSidecars {
+		if len(h.FakeRecordsOf(child)) != 0 {
+			t.Errorf("off restart launched %s", child)
+		}
+	}
+	if calls := h.NvidiaSMICalls(); len(calls) != 0 {
+		t.Errorf("off restart did device work: %+v", calls)
+	}
+}
+
+// A running on supervisor holds its decision through an off edit and a
+// sidecar restart. Its replacement stops verified leftovers before off is
+// published, discards every old field and adopts only serve.
+func TestSupervisorSemanticOffRecovery(t *testing.T) {
+	t.Parallel()
+	h := testkit.NewSupervisorHarness(t, testkit.WithSupervisorHarnessConfig(
+		testkit.WithSupervisorChunkerDeviceMode(config.ChunkerDeviceModeDedicated)))
+	first := h.StartSupervisor()
+	running := h.WaitAllRunning(supStartupBound)
+	testkit.WithSemanticSearchConfig(t, h.StateDir, "off", "")
+	model, err := os.ReadFile(config.ModelConfigPath(h.StateDir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := h.RunCLI(supCLIBound, "supervise", "restart", supervise.ChildChunker)
+	if res.ExitCode != 0 {
+		t.Fatalf("on snapshot lost after off edit: %+v", res)
+	}
+	chunker := h.WaitChildRunning(supervise.ChildChunker, supStartupBound)
+	if chunker.PID == running.Children[supervise.ChildChunker].PID || chunker.Device == nil {
+		t.Fatalf("on snapshot did not restart GPU chunker: %+v", chunker)
+	}
+	restartRequireUnchanged(t, h, running, supervise.ChildServe, supervise.ChildEmbedder)
+	prior := h.WaitAllRunning(supStartupBound)
+	listings := len(h.NvidiaSMICalls())
+	first.Kill(t)
+	// Seed leftover history without changing the processes' real identities.
+	now := time.Now()
+	for _, child := range restartSidecars {
+		cs := prior.Children[child]
+		cs.Adopted = true
+		cs.RestartTimes, cs.RestartsLastHour, cs.ConsecutiveFailures = []time.Time{now}, 1, 2
+		cs.LastExit = &supervise.ExitStatus{At: now, Description: "prior exit"}
+		cs.Backoff = &supervise.BackoffState{Delay: supervise.Duration(time.Minute), NextAttempt: now.Add(time.Minute)}
+		cs.StartedDegraded, cs.MissingSidecars = true, []string{restartOther(child)}
+		prior.Children[child] = cs
+	}
+	if err := supervise.WriteState(h.StateDir, prior); err != nil {
+		t.Fatal(err)
+	}
+	second := h.StartSupervisor()
+	recovered := h.WaitState("replacement off supervisor with adopted serve", supStartupBound, func(st supervise.State) bool {
+		if st.Heartbeat.SupervisorPID != second.PID {
+			return false
+		}
+		requireSemanticOffChildren(t, st)
+		for _, child := range restartSidecars {
+			cs := prior.Children[child]
+			if testkit.ProcessMatches(cs.PID, cs.StartIdentity) {
+				t.Fatalf("%s recorded off while verified leftover %d is still alive", child, cs.PID)
+			}
+		}
+		return st.Children[supervise.ChildServe].State == supervise.ChildRunning
+	})
+	for _, child := range restartSidecars {
+		cs := prior.Children[child]
+		testkit.WaitProcessGone(t, cs.PID, cs.StartIdentity, supExitBound)
+		if got := h.FakeSignalsOf(child, cs.PID); !reflect.DeepEqual(got, []string{syscall.SIGTERM.String()}) {
+			t.Errorf("%s leftover signals = %v, want one cooperative SIGTERM", child, got)
+		}
+		wantLaunches := 1
+		if child == supervise.ChildChunker {
+			wantLaunches++ // The on snapshot's explicit restart above.
+		}
+		if len(h.FakeRecordsOf(child)) != wantLaunches {
+			t.Errorf("off recovery relaunched %s", child)
+		}
+		msgs := startLogMessages(h)
+		stop := -1
+		off := -1
+		for i, msg := range msgs {
+			if msg == fmt.Sprintf("%s: stopping recorded pid %d (semantic search is off)", child, cs.PID) {
+				stop = i
+			}
+			if msg == child+": off (semantic search is off)" {
+				off = i
+			}
+			if msg == fmt.Sprintf("%s: adopted recorded pid %d", child, cs.PID) {
+				t.Errorf("off recovery adopted %s", child)
+			}
+		}
+		if stop < 0 || off <= stop {
+			t.Errorf("%s off log did not follow its verified stop: %s", child, h.SupervisorLog())
+		}
+	}
+	serve := recovered.Children[supervise.ChildServe]
+	if !serve.Adopted || serve.PID != prior.Children[supervise.ChildServe].PID {
+		t.Errorf("serve not adopted across off recovery: %+v", serve)
+	}
+	startRequireNotDegraded(t, serve)
+	restartRequireUnchanged(t, h, prior, supervise.ChildServe)
+	if len(h.NvidiaSMICalls()) != listings {
+		t.Error("off recovery did device work")
+	}
+	if data, err := os.ReadFile(config.ModelConfigPath(h.StateDir)); err != nil || string(data) != string(model) {
+		t.Errorf("recovery changed model config: %v", err)
+	}
+}
+
+func TestSupervisorSemanticOffIgnoresUnverifiedLeftovers(t *testing.T) {
+	t.Parallel()
+	for _, reused := range []bool{false, true} {
+		t.Run(strconv.FormatBool(reused), func(t *testing.T) {
+			t.Parallel()
+			h := testkit.NewSupervisorHarness(t)
+			stranger := h.StartForeignFake(0)
+			pid, identity := stranger.PID, stranger.Identity
+			if reused {
+				boot, start, ok := strings.Cut(identity, "/")
+				ticks, err := strconv.ParseUint(start, 10, 64)
+				if !ok || err != nil {
+					t.Fatalf("parse stranger's start identity %q: %v", identity, err)
+				}
+				// A different recorded start tick always mismatches this
+				// live PID, even when other processes start in the same tick.
+				identity = boot + "/" + strconv.FormatUint(ticks^1, 10)
+			} else {
+				gone := h.StartForeignFake(0)
+				gone.Kill(t)
+				pid, identity = gone.PID, gone.Identity
+			}
+			now := time.Now()
+			st := supervise.State{Children: map[string]supervise.ChildState{}}
+			for _, child := range restartSidecars {
+				st.Children[child] = supervise.ChildState{State: supervise.ChildRunning, PID: pid, StartIdentity: identity, UpdatedAt: now}
+			}
+			if err := supervise.WriteState(h.StateDir, st); err != nil {
+				t.Fatal(err)
+			}
+			testkit.WithSemanticSearchConfig(t, h.StateDir, "off", "")
+			supStartRunning(t, h)
+			after, err := h.ReadState()
+			if err != nil {
+				t.Fatal(err)
+			}
+			requireSemanticOffChildren(t, after)
+			supRequireUntouched(t, stranger)
+			if res := h.RunCLI(supCLIBound, "supervise", "stop"); res.ExitCode != 0 {
+				t.Fatalf("stop: %+v", res)
+			}
+			supRequireUntouched(t, stranger)
 		})
 	}
 }

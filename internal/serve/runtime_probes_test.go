@@ -1,6 +1,7 @@
 package serve
 
-// BuildAvailabilityProbes wiring for recovered probe panics.
+// BuildAvailabilityProbes wiring for recovered probe panics and semantic-off
+// constructor bypasses, while retaining the database probe.
 //
 // Scope: the resident process's status provider sends a recovered probe
 // panic to the logSink it was built with (recall serve passes stderr), so
@@ -22,9 +23,40 @@ import (
 	"time"
 
 	"github.com/gabemahoney/recall/internal/availability"
+	"github.com/gabemahoney/recall/internal/config"
+	"github.com/gabemahoney/recall/internal/store"
 )
 
 const injectedProbePanic = "injected chunker panic"
+
+// Serial: constructor-rejection overrides are scoped with t.Setenv.
+func TestBuildAvailabilityProbes_SemanticOff(t *testing.T) {
+	t.Setenv(config.EmbedderEnvVar, "invalid-tier")
+	t.Setenv(config.TEIEndpointEnvVar, "://invalid")
+	t.Setenv(config.LLMEndpointEnvVar, "://invalid")
+	s, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	rt := &Runtime{Store: s}
+	WithSemanticSearch(false)(rt)
+	var sink bytes.Buffer
+	p := rt.BuildAvailabilityProbes(&sink)
+	p.Timeout = time.Minute
+	if !p.SemanticSearchOff || p.Embedder != nil || p.Chunker != nil || sink.Len() != 0 {
+		t.Fatalf("off resolved a backend: probes=%+v log=%q", p, sink.String())
+	}
+	if st := p.Status(t.Context()); st.Query.State != availability.StateOperational || st.SemanticSearch == nil || st.SemanticSearch.Reason != availability.ReasonSemanticSearchOff {
+		t.Fatalf("off runtime status: %+v", st)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if v := p.QueryVerdict(t.Context()); !v.Refuse || v.Reason != availability.ReasonDatabaseUnavailable || !v.SemanticSearchOff {
+		t.Fatalf("off lost database probe: %+v", v)
+	}
+}
 
 // raiseChunkerPanic is the named frame the injected panic comes from, so
 // the logged stack can be checked for the panic site.

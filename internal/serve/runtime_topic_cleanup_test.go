@@ -34,6 +34,7 @@ package serve_test
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -65,13 +66,13 @@ const (
 
 // rtcOpen opens a runtime over dir with both sidecar endpoints closed, a log
 // sink and a cancellable runtime context, and closes it at cleanup.
-func rtcOpen(t *testing.T, dir string) (*serve.Runtime, *lockedBuffer, context.Context) {
+func rtcOpen(t *testing.T, dir string, opts ...serve.RuntimeOption) (*serve.Runtime, *lockedBuffer, context.Context) {
 	t.Helper()
 	testkit.SetClosedSidecarEnv(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	sink := &lockedBuffer{}
-	rt, err := serve.OpenRuntime(ctx, dir, sink)
+	rt, err := serve.OpenRuntime(ctx, dir, sink, opts...)
 	if err != nil {
 		t.Fatalf("OpenRuntime: %v", err)
 	}
@@ -233,56 +234,60 @@ func TestRuntimeTopicBackground_OpenRuntimeAloneStartsNothing(t *testing.T) {
 // return until it is let go; the loop then stops without touching the closed
 // store, so the sink shows none of the worker's failure lines.
 func TestRuntimeTopicBackground_CloseLetsTheInFlightWorkEndBeforeTheStoreCloses(t *testing.T) {
-	dir := t.TempDir()
-	testkit.SeedTopicBackgroundWork(t, dir)
-	rt, sink, ctx := rtcOpen(t, dir)
+	for _, enabled := range []bool{true, false} {
+		t.Run(fmt.Sprint("semantic search ", enabled), func(t *testing.T) {
+			dir := t.TempDir()
+			testkit.SeedTopicBackgroundWork(t, dir)
+			rt, sink, ctx := rtcOpen(t, dir, serve.WithSemanticSearch(enabled))
 
-	var mu sync.Mutex
-	var recs []store.TopicTxStats
-	entered, release := make(chan struct{}), make(chan struct{})
-	var once sync.Once
-	rt.Store.SetTopicTxObserver(func(r store.TopicTxStats) {
-		mu.Lock()
-		recs = append(recs, r)
-		mu.Unlock()
-		if (r.Kind == store.TopicTxCleanup || r.Kind == store.TopicTxChunkDeletion || r.Kind == store.TopicTxCompaction) && r.Committed && !r.EarlyAttempt {
-			once.Do(func() {
-				close(entered)
-				<-release
+			var mu sync.Mutex
+			var recs []store.TopicTxStats
+			entered, release := make(chan struct{}), make(chan struct{})
+			var once sync.Once
+			rt.Store.SetTopicTxObserver(func(r store.TopicTxStats) {
+				mu.Lock()
+				recs = append(recs, r)
+				mu.Unlock()
+				if (r.Kind == store.TopicTxCleanup || r.Kind == store.TopicTxChunkDeletion || r.Kind == store.TopicTxCompaction) && r.Committed && !r.EarlyAttempt {
+					once.Do(func() {
+						close(entered)
+						<-release
+					})
+				}
 			})
-		}
-	})
-	t.Cleanup(func() { once.Do(func() { close(release) }) })
+			t.Cleanup(func() { once.Do(func() { close(release) }) })
 
-	rtcStart(t, rt, ctx, startup.KindNormalStartup, sink)
-	select {
-	case <-entered:
-	case <-time.After(waitBudget):
-		t.Fatal("the loop committed no transaction")
-	}
-	closed := make(chan error, 1)
-	go func() { closed <- rt.Close() }()
-	select {
-	case err := <-closed:
-		t.Fatalf("Close returned %v while a transaction of the loop was in flight", err)
-	default:
-	}
-	close(release)
-	select {
-	case err := <-closed:
-		if err != nil {
-			t.Errorf("Close: %v", err)
-		}
-	case <-time.After(waitBudget):
-		t.Fatal("Close did not return once the loop was let go")
-	}
+			rtcStart(t, rt, ctx, startup.KindNormalStartup, sink)
+			select {
+			case <-entered:
+			case <-time.After(waitBudget):
+				t.Fatal("the loop committed no transaction")
+			}
+			closed := make(chan error, 1)
+			go func() { closed <- rt.Close() }()
+			select {
+			case err := <-closed:
+				t.Fatalf("Close returned %v while a transaction of the loop was in flight", err)
+			default:
+			}
+			close(release)
+			select {
+			case err := <-closed:
+				if err != nil {
+					t.Errorf("Close: %v", err)
+				}
+			case <-time.After(waitBudget):
+				t.Fatal("Close did not return once the loop was let go")
+			}
 
-	if strings.Contains(sink.String(), rtcFailure) {
-		t.Errorf("the log sink shows a worker failure after Close:\n%s", sink.String())
+			if strings.Contains(sink.String(), rtcFailure) {
+				t.Errorf("the log sink shows a worker failure after Close:\n%s", sink.String())
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			testkit.CheckTopicTxUntagged(t, recs)
+		})
 	}
-	mu.Lock()
-	defer mu.Unlock()
-	testkit.CheckTopicTxUntagged(t, recs)
 }
 
 // TestRuntimeTopicBackground_TheRoutingDecisionDecidesTheUpgradeHold: an

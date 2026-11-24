@@ -34,8 +34,10 @@ import (
 	"io/fs"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -502,6 +504,66 @@ func TestSuperviseRun_RefusesWithoutStarting(t *testing.T) {
 				if set, err := supervise.StopMarkerSet(env.controlDir); err != nil || !set {
 					t.Fatalf("stop marker after refused run: set=%v err=%v, want still set", set, err)
 				}
+			}
+		})
+	}
+}
+
+// Serial: isolateSupervise pins process environment and this test catches
+// SIGUSR1 so a regression cannot terminate the test process it records.
+func TestSuperviseRestart_SemanticOffRefusal(t *testing.T) {
+	for _, child := range []string{supervise.ChildEmbedder, supervise.ChildChunker} {
+		t.Run(child, func(t *testing.T) {
+			e := isolateSupervise(t)
+			lock, err := supervise.AcquireInstanceLock(e.controlDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = lock.Release() })
+			identity, err := supervise.ProcessIdentity(os.Getpid())
+			if err != nil {
+				t.Fatal(err)
+			}
+			signals := make(chan os.Signal, 1)
+			signal.Notify(signals, syscall.SIGUSR1)
+			t.Cleanup(func() { signal.Stop(signals) })
+			now := time.Now()
+			if err := supervise.WriteControlRecord(e.controlDir, supervise.ControlRecord{
+				SupervisorPID: os.Getpid(), StartIdentity: identity, StateDir: e.stateDir, StartedAt: now,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := supervise.WriteState(e.stateDir, supervise.State{
+				Heartbeat: supervise.Heartbeat{BeatAt: now, StartedAt: now, SupervisorPID: os.Getpid()},
+				Children:  map[string]supervise.ChildState{child: {State: supervise.ChildOff, Reason: "semantic search is off", UpdatedAt: now}},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			paths := []string{config.SupervisorStatePath(e.stateDir), filepath.Join(e.controlDir, supervise.ControlRecordFileName)}
+			before := make([][]byte, len(paths))
+			for i, path := range paths {
+				before[i], err = os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			code, stdout, stderr := run(t, "supervise", "restart", child)
+			want := child + " is off: semantic search is off in model_config.yaml\n"
+			if code != 1 || stdout != "" || stderr != want {
+				t.Fatalf("restart: exit=%d stdout=%q stderr=%q; want 1, empty stdout, %q", code, stdout, stderr, want)
+			}
+			for i, path := range paths {
+				after, err := os.ReadFile(path)
+				if err != nil || string(after) != string(before[i]) {
+					t.Errorf("refusal changed %s: %v", path, err)
+				}
+			}
+			assertAbsent(t, "restart request", filepath.Join(e.controlDir, supervise.RestartRequestPrefix+child))
+			assertAbsent(t, "stop marker", supervise.StopMarkerPath(e.controlDir))
+			select {
+			case sig := <-signals:
+				t.Errorf("refused restart signalled supervisor: %s", sig)
+			default:
 			}
 		})
 	}

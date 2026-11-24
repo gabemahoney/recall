@@ -93,6 +93,10 @@ works against any database. The DDL and identifiers live only in
 
 ## 2. Startup routing
 
+The routing and worker rules below apply with semantic search on or its key
+absent. Off bypasses routing; its upgrade check before writes and worker
+selection are in [Semantic search switch](semantic-search.md#semantic-search-switch).
+
 `DecideStartup` runs after `model_config.yaml` is accepted and the model
 probe confirmed it or was indeterminate (a refusal exits before the database
 is touched: [upgrade-and-availability.md, Configuration refusal cases](../operator/upgrade-and-availability.md#configuration-refusal-cases)),
@@ -112,6 +116,11 @@ in `serve.OpenRuntime`, before routing, and run on every route. Topic
 background work starts after routing; on upgrade and resume it records the
 incoming model before `upgrade.Run` launches, and the engine never waits for
 it ([topics-storage.md, The current Topic model](topics-storage.md#the-current-topic-model)).
+
+[Semantic Catch-Up entry](semantic-search.md#semantic-catch-up) follows
+successful routing and current Topic model settlement, before the MCP host
+starts, on first-run, normal, cancel, upgrade and resume routes. This also
+applies to permitted starts without a resolved embedder.
 
 | `upgrade_state` row | Recorded active model | Route (`startup.Kind…`) | Reason |
 |---------------------|-----------------------|-------------------------|--------|

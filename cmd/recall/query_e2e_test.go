@@ -10,16 +10,76 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"sort"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/gabemahoney/recall/internal/availability"
+	"github.com/gabemahoney/recall/internal/config"
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/coretype"
 	"github.com/gabemahoney/recall/testkit"
 )
+
+// Serial: each invocation re-reads config; malformed overrides must never
+// reach the independent query resolver or the status provider while off.
+func TestQuery_SemanticOffInvocation(t *testing.T) {
+	isolate(t)
+	h := testkit.Load(t)
+	for _, tc := range []struct {
+		name  string
+		off   bool
+		write func()
+	}{
+		{"off", true, func() { testkit.WithSemanticSearchConfig(t, h.StateDir, "off", "") }},
+		{"explicit on outage", false, func() { testkit.WithSemanticSearchConfig(t, h.StateDir, "on", "") }},
+		{"invalid file falls back on", false, func() { testkit.WithUnparsableConfig(t, h.StateDir) }},
+		{"off again", true, func() { testkit.WithSemanticSearchConfig(t, h.StateDir, "off", "") }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.write()
+			if tc.off {
+				t.Setenv(config.EmbedderEnvVar, "invalid-tier")
+				t.Setenv(config.TEIEndpointEnvVar, "://invalid")
+				t.Setenv(config.LLMEndpointEnvVar, "://invalid")
+			} else {
+				t.Setenv(config.EmbedderEnvVar, "tei")
+			}
+			code, out, diag := run(t, "--state-dir", h.StateDir, "status", "--json")
+			if code != 0 || diag != "" {
+				t.Fatalf("status exit=%d stderr=%q", code, diag)
+			}
+			var st availability.Status
+			if err := json.Unmarshal([]byte(out), &st); err != nil {
+				t.Fatal(err)
+			}
+			wantReason := availability.ReasonEmbedderDown
+			if tc.off {
+				wantReason = availability.ReasonSemanticSearchOff
+				if st.SemanticSearch == nil || st.SemanticSearch.Reason != wantReason || st.Query.State != availability.StateOperational {
+					t.Fatalf("off status: %+v", st)
+				}
+				code, out, diag = run(t, "--state-dir", h.StateDir, "query", "--json")
+				if code != 0 || diag != "" || len(unmarshalQueryPage(t, out)) == 0 {
+					t.Fatalf("off browse: exit=%d stderr=%q", code, diag)
+				}
+			} else if st.SemanticSearch != nil || st.Query.Reason != wantReason {
+				t.Fatalf("on outage status: %+v", st)
+			}
+			code, out, diag = run(t, "--state-dir", h.StateDir, "query", testkit.ChannelEngInfraEmberwatch, "--json")
+			if code != 1 || out != "" {
+				t.Fatalf("semantic refusal: exit=%d stdout=%q stderr=%q", code, out, diag)
+			}
+			lines := strings.Split(strings.TrimSpace(diag), "\n")
+			if len(lines) != 2 || !testkit.WellFormedRequestID(strings.TrimPrefix(lines[0], "request_id: ")) || lines[1] != testkit.CLIRefusalPrefix+wantReason {
+				t.Fatalf("refusal or unexpected warning: %q", diag)
+			}
+		})
+	}
+}
 
 // TestQuery_FreshJSONCarriesWellFormedRequestID_B pins at the CLI
 // JSON tier: a fresh `recall query --json` mints and echoes a request_id

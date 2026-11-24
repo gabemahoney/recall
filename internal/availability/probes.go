@@ -46,6 +46,26 @@ type UpgradeProbeResult struct {
 	Err error
 }
 
+// CatchUpSnapshot is the status input from one read snapshot of the semantic
+// Catch-Up record and both outstanding counts. The store-backed adapter owns
+// reading and summing those counts; availability owns only display projection.
+type CatchUpSnapshot struct {
+	InProgress bool
+	Total      int64
+	Remaining  int64
+}
+
+// CatchUpReader reads semantic Catch-Up without writing or migrating state.
+// It must honour ctx; serve wires the same adapter for both provider lifetimes.
+type CatchUpReader func(ctx context.Context) (CatchUpSnapshot, error)
+
+// CatchUpProbeResult carries the snapshot, or an error that omits only progress.
+// Neither the read's outcome nor its detail affects an availability gate.
+type CatchUpProbeResult struct {
+	Snapshot CatchUpSnapshot
+	Err      error
+}
+
 // HealthChecker is the narrow interface a probe uses for a sidecar
 // health check. The TEI and llama-server clients' Health methods satisfy
 // this interface at the wiring layer, so this package holds no HTTP concern
@@ -148,6 +168,10 @@ type ConnectorProbeResult struct {
 // answer Status(). Use a *Probes for providers and gates; a Probes must
 // not be copied after first use. Its fields must not change during use.
 type Probes struct {
+	// SemanticSearchOff holds the explicit process/invocation choice. Status
+	// and both gates skip sidecar probes while off; zero preserves on behavior.
+	SemanticSearchOff bool
+
 	// DB is the SQLite handle. When nil, ProbeDB reports down with
 	// ReasonDatabaseUnavailable.
 	DB *sql.DB
@@ -182,6 +206,10 @@ type Probes struct {
 	// ProbeUpgrade reports "no upgrade in progress" with no error.
 	Upgrade *UpgradeStateReader
 
+	// CatchUp reads semantic Catch-Up progress for full status only. A nil
+	// reader, error, timeout or panic omits the block; refusal gates skip it.
+	CatchUp CatchUpReader
+
 	// Supervisor reads the supervisor block for the status
 	// surfaces. When nil, Status carries no supervisor block. It is not
 	// an availability signal: it never affects the query or ingest
@@ -213,7 +241,7 @@ func (p *Probes) timeout() time.Duration {
 }
 
 // recoverProbe is deferred first in each supervised probe goroutine
-// (runBool, ProbeUpgrade, ProbeSupervisor) — the goroutines where every dependency call
+// (including runBool, ProbeUpgrade, ProbeCatchUp and ProbeSupervisor) — where every dependency call
 // runs. Status runs on every query, annotate and status request, and on
 // every ingest Emit through the ingest availability gate
 // (IngestRefusalReason). A panic in these goroutines would otherwise
@@ -376,6 +404,32 @@ func (p *Probes) ProbeUpgrade(ctx context.Context) UpgradeProbeResult {
 		return UpgradeProbeResult{Row: o.row, Err: o.err}
 	case <-probeCtx.Done():
 		return UpgradeProbeResult{Err: errors.New("upgrade probe: timeout")}
+	}
+}
+
+// ProbeCatchUp reads one semantic Catch-Up snapshot under the per-probe
+// deadline. Failures carry no progress and never become a path refusal.
+func (p *Probes) ProbeCatchUp(ctx context.Context) CatchUpProbeResult {
+	if p.CatchUp == nil {
+		return CatchUpProbeResult{}
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, p.timeout())
+	defer cancel()
+
+	ch := make(chan CatchUpProbeResult, 1)
+	go func() {
+		defer p.recoverProbe("catch-up", func() {
+			ch <- CatchUpProbeResult{Err: errors.New("catch-up probe: recovered panic")}
+		})
+		snapshot, err := p.CatchUp(probeCtx)
+		ch <- CatchUpProbeResult{Snapshot: snapshot, Err: err}
+	}()
+
+	select {
+	case result := <-ch:
+		return result
+	case <-probeCtx.Done():
+		return CatchUpProbeResult{Err: errors.New("catch-up probe: timeout")}
 	}
 }
 

@@ -7,19 +7,46 @@ read `recall status` and what each failure condition means is in
 ## What a model upgrade does
 
 Switching the embedding model requires re-embedding every item and chunk in
-the database under the new model. `recall` handles this automatically on
-startup: it compares the `model_config.yaml` against the recorded active
-model in the database and enters upgrade mode when they differ.
+the database under the new model. With
+[semantic search on](setup.md#2-model_configyaml), including when the key
+is absent, `recall` handles this automatically on startup: it compares the
+configured model against the recorded active model in the database and
+enters upgrade mode when they differ.
 
-Until it completes, message queries and ingest are refused (see
-[During the upgrade window](#during-the-upgrade-window)). The startup routes
-and crash safety are in the
+An off-to-on start with a different configured model follows this same
+upgrade; use the [turn-on procedure](lexical-only.md#turn-semantic-search-on-or-off)
+for provisioning and restart steps. Until message re-embedding completes,
+all message-query modes (browse, lexical, semantic and hybrid) and ingest
+are refused ([During the upgrade window](#during-the-upgrade-window)).
+Messages stored while off are included and become semantically searchable
+afterwards when the embedder is up.
+
+See [Topics during a model upgrade](#topics-during-a-model-upgrade) for
+Topic behavior, subject to the
+[Catch-Up cancelled-upgrade limit](../architecture/semantic-search.md#ending-and-shutdown).
+The startup routes and crash safety are in the
 [model upgrade architecture](../architecture/model-upgrade.md).
+
+## Turning semantic search off during an unfinished upgrade
+
+An off start with an unfinished model upgrade exits non-zero with exactly:
+
+```text
+recall serve: semantic search is off, but a model upgrade is unfinished: turn semantic search on to finish or cancel it (see the upgrade runbook), then turn it off
+```
+
+The refusal happens before any database writes, including migrations,
+deployment-latch writes and queue changes. Turn
+[semantic search on](setup.md#2-model_configyaml), then
+[resume and finish the upgrade](#resume-after-interrupt) or
+[cancel it by returning to the old model](#during-the-upgrade-return-to-the-old-model).
+Once it is finished or cancelled, turn semantic search off and restart serve.
 
 ## Preconditions
 
 Before starting an upgrade:
 
+- Semantic search is on, as configured in [setup](setup.md#2-model_configyaml).
 - The supervisor and all three children are running (see the
   [health check](setup.md#health-check)).
 - The new model is in the embedder's hub cache. Put it there the way

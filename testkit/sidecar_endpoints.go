@@ -53,6 +53,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strconv"
 	"testing"
@@ -60,6 +61,7 @@ import (
 	"github.com/gabemahoney/recall/internal/config"
 	"github.com/gabemahoney/recall/internal/supervise"
 	"github.com/gabemahoney/recall/testkit/sidecarpin"
+	"gopkg.in/yaml.v3"
 )
 
 // ClosedSidecarEndpoint is the sidecar URL a test environment pins both
@@ -177,8 +179,10 @@ func RequireSidecarEnv(tb testing.TB, env []string) {
 // a sidecar port to its default (8080, 8081) or names a production port
 // is refused, outside the release and integration tiers. A config the
 // loader refuses, or no resolvable config path, passes: the supervisor
-// starts nothing then. It reads the config file only; nothing is dialled
-// or bound.
+// starts nothing then. Nothing is dialled or bound. The loader's off
+// snapshot exempts derived endpoints only with an explicit serve.state_dir:
+// default resolution can differ between this process and the child.
+// Launchers still check their final environment with CheckSidecarEnv.
 func checkSupervisedSidecarEnv(env []string) error {
 	home, _ := lastEnvValue(env, config.ConfigHomeEnvVar)
 	if home == "" {
@@ -189,9 +193,25 @@ func checkSupervisedSidecarEnv(env []string) error {
 		home = filepath.Join(userHome, ".config")
 	}
 	path := config.SupervisorConfigPathIn(home)
-	cfg, err := config.LoadSupervisorConfig(path)
+	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil
+	}
+	cfg, err := config.ParseSupervisorConfig(path, data)
+	if err != nil {
+		return nil
+	}
+	if cfg.SemanticSearchOff {
+		// Inspect only key presence in the same validated bytes. The
+		// production parser owns the switch decision and all validation.
+		var explicit struct {
+			Serve struct {
+				StateDir string `yaml:"state_dir"`
+			} `yaml:"serve"`
+		}
+		if err := yaml.Unmarshal(data, &explicit); err == nil && explicit.Serve.StateDir != "" {
+			return nil
+		}
 	}
 	lookup := func(name string) (string, bool) { return lastEnvValue(env, name) }
 	if err := CheckSidecarEnv(supervise.ServeEnvironment(cfg, lookup)); err != nil {

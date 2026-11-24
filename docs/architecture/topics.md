@@ -63,8 +63,8 @@ on both surfaces. Detail:
 
 Topic calls never pass the message availability gate, the ingest gate or the
 embedder gate, and take their own option type. Of the availability signals,
-only the database probe, and for semantic and hybrid search the embedder probe,
-can refuse one. Detail:
+only the database probe and, for enabled semantic and hybrid search, the
+embedder probe can refuse one. Detail:
 [What a Topic call never consults](topics-callers.md#4-what-a-topic-call-never-consults).
 
 ## 5. Usage
@@ -105,18 +105,19 @@ route ran. A lease lasts 30 seconds after its last renewal. Detail:
 
 ## 10. Storage and isolation
 
-Topic data lives in its own tables, scoped structurally by the owner's internal
-number in every statement, with two lexical indexes per owner. Foreground reads
-and writes never span owners except admin's two cross-owner reads. Detail:
+Topic data lives in its own tables, with two lexical indexes per owner.
+Caller-facing Topic operations scope each statement by the owner's internal
+number, except admin's two cross-owner reads. Detail:
 [Storage and isolation](topics-storage.md#10-storage-and-isolation) and
 [background embedding](topics-embedding.md).
 
 ### The current Topic model
 
 The `topic_embedding_state` singleton records the current Topic model, its
-phase and its model list. Serve reconciles it at start; the flip's conditional
-phase start is the upgrade engine's only write to it; the phase end and the
-vector passes update its phase and pass progress. Detail:
+phase and its model list. With semantic search on and an embedder resolved,
+serve reconciles it at start; the flip's conditional phase start is the
+upgrade engine's only write to it; the phase end and the vector passes update
+its phase and pass progress. Detail:
 [The current Topic model](topics-storage.md#the-current-topic-model).
 
 ### Vector-pass store APIs
@@ -127,9 +128,10 @@ spaced batches, advancing durable progress in the singleton. Detail:
 
 ## 11. Liveness
 
-Every read, count, check and result covers live Topics and values only, decided
-in one place, `internal/store/topic_live.go`. A stage's rows and marks take
-effect only when it is published. Detail: [Liveness](topics-storage.md#11-liveness).
+Ordinary Topic reads, counts and checks use the liveness rule in
+`internal/store/topic_live.go`. A stage changes their visible data only at
+publication. [Semantic Catch-Up](semantic-search.md#semantic-catch-up) uses
+the shared purge rule for completion. Detail: [Liveness](topics-storage.md#11-liveness).
 
 ## 12. The key pipeline and the Unicode freeze
 
@@ -191,9 +193,9 @@ them for clean-up. Results never depend on which happened. Detail:
 ## 20. Clean-up and the expired-lease sweep
 
 Serve's one Topic worker reclaims rows and vector space in spaced, idempotent
-batches that never change a read, and sweeps expired leases. Its batches are
-held during a message upgrade, while the sweep keeps running; the one-shot CLI
-runs neither. Detail:
+batches that preserve visible Topic data, and sweeps expired leases. Its
+batches are held during a message upgrade, while the sweep keeps running;
+the one-shot CLI runs neither. Detail:
 [Clean-up and the expired-lease sweep](topics-remove-cleanup.md#20-clean-up-and-the-expired-lease-sweep).
 
 ### Vector space
@@ -233,8 +235,9 @@ never creates a database only to log. Detail:
 ## 25. Internal semantic and hybrid search
 
 Semantic search ranks owner-partitioned KNN candidates by vector distance;
-hybrid fuses it with the any-word lexical leg. Both refuse at tier 6 when the
-embedder is unavailable and never fall back. Detail:
+hybrid fuses it with the any-word lexical leg. After earlier-tier checks, both
+refuse at tier 6 while [semantic search is off](semantic-search.md#semantic-search-switch),
+or when on and the embedder is unavailable. They never fall back. Detail:
 [Internal semantic and hybrid search](topics-search.md#25-internal-semantic-and-hybrid-search).
 
 ## 26. Performance targets

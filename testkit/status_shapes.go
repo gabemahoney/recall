@@ -24,6 +24,7 @@ const (
 	StatusFieldQuery   = "query"
 	StatusFieldIngest  = "ingest"
 	StatusFieldUpgrade = "upgrade"
+	StatusFieldCatchUp = "catch_up"
 )
 
 // PathStatus field names. Match the json tags on
@@ -35,8 +36,8 @@ const (
 	StatusFieldReason = "reason"
 )
 
-// UpgradeProgress field names. Match the json tags on
-// internal/availability.UpgradeProgress.
+// Progress field names. Match the json tags on internal/availability's
+// UpgradeProgress and CatchUpProgress.
 const (
 	StatusFieldInProgress = "in_progress"
 	StatusFieldDone       = "done"
@@ -90,6 +91,24 @@ var UpgradeProgressKeys = []string{
 	StatusFieldDone,
 	StatusFieldTotal,
 }
+
+// CatchUpProgressKeys is the full Catch-Up form for admin and open mode;
+// CatchUpProgressKeysRedacted is every other audience's count-free form.
+var (
+	CatchUpProgressKeys         = []string{StatusFieldInProgress, StatusFieldDone, StatusFieldTotal}
+	CatchUpProgressKeysRedacted = []string{StatusFieldInProgress}
+)
+
+// StatusTopLevelKeysWithCatchUp extends the baseline without changing it.
+// Compose other audiences and optional blocks with StatusKeysWith.
+var StatusTopLevelKeysWithCatchUp = StatusKeysWith(StatusTopLevelKeysNoUpgrade, StatusFieldCatchUp)
+
+// Catch-Up occupies the upgrade-line position. Unlike upgrade's not-yet-counted
+// form, a full Catch-Up line includes counts even when total is zero.
+const (
+	StatusTableCatchUpInProgress   = "catch-up: in progress"
+	StatusTableCatchUpCountsFormat = "catch-up: %d of %d"
+)
 
 // Supervisor block. The `supervisor` top-level field
 // is present only when a supervisor has written state to the state
@@ -696,7 +715,11 @@ const (
 	SupervisorChildPortConflict = "port_conflict"
 	SupervisorChildNotStarted   = "not_started"
 	SupervisorChildStopped      = "stopped"
+	SupervisorChildOff          = "off"
 )
+
+// SupervisorReasonSemanticSearchOff is the fixed reason for an off sidecar.
+const SupervisorReasonSemanticSearchOff = "semantic search is off"
 
 // StatusTopLevelKeysWithSupervisor is the expected top-level Status key
 // set when supervisor state exists and no upgrade is running.
@@ -1176,23 +1199,16 @@ var (
 	// unchanged for every caller and declaration. Supervisor state adds
 	// StatusFieldSupervisor (StatusTopLevelKeysWithSupervisor) and an
 	// upgrade StatusFieldUpgrade (StatusTopLevelKeysWithUpgrade); nothing
-	// else is ever added.
+	// else is added while semantic search is on. Off cases compose their
+	// extra fields with StatusKeysWith.
 	StatusTopLevelKeysOpenMode = StatusTopLevelKeysNoUpgrade
 )
 
-// Served-modes element. The `query_modes_served`
-// top-level field lists the retrieval modes a degraded query path still
-// serves, as mode wire strings in the order browse, lexical, semantic,
-// hybrid. It is present, for every caller identically, only in a
-// connector deployment (enforced or disabled) whose query path is not
-// operational because of the embedder alone; it is absent in open mode,
-// while the query path is operational, when the database is down or an
-// upgrade is in progress, and under a config error (the deployment kind
-// is undetermined). A missing visibility.yaml is still a connector
-// deployment, so the element appears there. Its spelling
-// matches the json tag on internal/availability.Status. Tests outside
-// testkit name the key, the mode values and the table line only through
-// these constants.
+// The query_modes_served element lists the modes served by an operational
+// semantic-off path in every deployment, or by an on connector deployment
+// during an embedder-only outage. Every caller sees the same modes. Database
+// and upgrade refusals carry none. Tests outside testkit name the key, mode
+// values and table line through these constants.
 const (
 	StatusFieldQueryModesServed = "query_modes_served"
 
@@ -1205,7 +1221,7 @@ const (
 	// path table and before any upgrade line, one line
 	// StatusTableQueryModesServedPrefix + the modes joined by
 	// StatusTableQueryModesServedSeparator, only when the element is
-	// present. Open mode prints no such line.
+	// present. Open mode prints it only while semantic search is off.
 	StatusTableQueryModesServedPrefix    = "query modes served: "
 	StatusTableQueryModesServedSeparator = ", "
 )
@@ -1218,6 +1234,29 @@ var StatusQueryModesServedDegraded = []string{StatusQueryModeBrowse, StatusQuery
 // connector deployment prints (without its trailing newline).
 var StatusTableQueryModesServedDegradedLine = StatusTableQueryModesServedPrefix +
 	strings.Join(StatusQueryModesServedDegraded, StatusTableQueryModesServedSeparator)
+
+// Semantic-off status is visible to every caller, even when the query path is
+// down. Compose StatusFieldSemanticSearch into an existing on-state key set
+// with StatusKeysWith, adding StatusFieldQueryModesServed only when operational.
+const (
+	StatusFieldSemanticSearch = "semantic_search"
+	SemanticSearchFieldState  = "state"
+	SemanticSearchFieldReason = "reason"
+	StatusSemanticSearchOff   = "off"
+)
+
+var SemanticSearchKeys = []string{SemanticSearchFieldState, SemanticSearchFieldReason}
+
+// StatusQueryModesServedOff reuses the mode spellings of the degraded path.
+var StatusQueryModesServedOff = []string{StatusQueryModeBrowse, StatusQueryModeLexical}
+
+var StatusTableQueryModesServedOffLine = StatusTableQueryModesServedPrefix +
+	strings.Join(StatusQueryModesServedOff, StatusTableQueryModesServedSeparator)
+
+// StatusTopLevelKeysOpenSemanticOff is the operational off shape in open mode.
+// Other audiences and down paths compose their keys with StatusKeysWith.
+var StatusTopLevelKeysOpenSemanticOff = StatusKeysWith(StatusTopLevelKeysOpenMode,
+	StatusFieldQueryModesServed, StatusFieldSemanticSearch)
 
 // Degraded connector-deployment top-level key sets: each per-tier set
 // above plus the served-modes element, which every caller sees. Compose

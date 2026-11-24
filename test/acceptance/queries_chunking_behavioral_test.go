@@ -13,12 +13,16 @@ package acceptance
 
 import (
 	"context"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/coretype"
+	"github.com/gabemahoney/recall/internal/embed/fake"
+	"github.com/gabemahoney/recall/internal/store"
 	"github.com/gabemahoney/recall/testkit"
 )
 
@@ -366,6 +370,60 @@ func TestAcceptance_Browse_SingletonsOverChunkedCorpus(t *testing.T) {
 	for _, ext := range wantAll {
 		if _, ok := seen[ext]; !ok {
 			t.Errorf("browse union missing item %q", ext)
+		}
+	}
+}
+
+// A selective chunk refusal leaves the affected messages searchable through
+// their ordinary vectors, while accepted pieces still become chunk envelopes.
+func TestAcceptance_ChunkRefusedPiecesRemainSearchable(t *testing.T) {
+	t.Parallel()
+	ct, err := testkit.NewFakeConceptTable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := testkit.Load(t, testkit.Options{
+		Channels: []string{testkit.ChannelRecallStandup},
+		Embedder: &testkit.EmbedderOptions{Kind: testkit.EmbedderFake, ConceptTable: ct},
+		Drain:    &testkit.DrainOptions{Mode: testkit.DrainFull},
+		Chunker:  &testkit.ChunkerOptions{Kind: testkit.LLMFake, FakeOptions: testkit.StandupSummaryFakeOptions()},
+	})
+	// Arm only after the ordinary message embeddings exist. The first half
+	// of the four-message span is refused; its other half is accepted.
+	h.Embedder.(*fake.Embedder).ArmRefusal(h.Item(testkit.ItemStandupChunkOne).Text)
+	testkit.DrainChunkQueue(t, h)
+	wantDone := len(testkit.StandupChunkConstituentsInOrder) + len(testkit.StandupSingletons)
+	if got, err := h.Store.CountPending(t.Context(), coretype.PendingChunk); err != nil || got != (store.PendingCounts{Done: wantDone}) {
+		t.Fatalf("chunk rows after selective refusal = %+v, %v; want %d done", got, err, wantDone)
+	}
+	for _, mode := range []coretype.RetrievalMode{coretype.RetrievalModeLexical, coretype.RetrievalModeSemantic, coretype.RetrievalModeHybrid} {
+		req := standupPageReq(t, core.FilterSpec{}, testkit.TokenChunkable, mode, 1)
+		pages := testkit.WalkAllPages(t.Context(), t, h, req, testkit.OpenVisibility, 8, core.WithEmbedder(h.Embedder))
+		var singles []int64
+		var chunks [][]int64
+		for _, e := range testkit.UnionEnvelopes(pages) {
+			if testkit.IsChunkEnvelope(e) {
+				var ids []int64
+				for _, c := range e.Constituents {
+					ids = append(ids, c.ItemID)
+				}
+				chunks = append(chunks, ids)
+				continue
+			}
+			if len(e.Constituents) != 1 || len(e.MatchedConstituents) != 1 || e.Constituents[0].ItemID != e.MatchedConstituents[0].ItemID || e.TimestampRange != nil {
+				t.Fatalf("%s malformed singleton: %+v", mode, e)
+			}
+			singles = append(singles, e.Constituents[0].ItemID)
+		}
+		wantSingles := []int64{
+			h.Item(testkit.ItemStandupChunkOne).ID, h.Item(testkit.ItemStandupChunkTwo).ID,
+			h.Item(testkit.ItemStandupSingleAlpha).ID, h.Item(testkit.ItemStandupSingleBeta).ID,
+		}
+		slices.Sort(singles)
+		slices.Sort(wantSingles)
+		wantChunks := [][]int64{{h.Item(testkit.ItemStandupChunkThree).ID, h.Item(testkit.ItemStandupChunkFour).ID}}
+		if !slices.Equal(singles, wantSingles) || !reflect.DeepEqual(chunks, wantChunks) {
+			t.Fatalf("%s retrieval: singletons=%v chunks=%v; want %v / %v", mode, singles, chunks, wantSingles, wantChunks)
 		}
 	}
 }

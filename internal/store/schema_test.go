@@ -3952,7 +3952,7 @@ func TestSchema016_FreshMigrate(t *testing.T) {
 		}
 	}
 	sort.Strings(added)
-	if want := []string{"index sqlite_autoindex_topic_query_log_1", "index topic_values_by_owner_number", "index topic_values_collapsed_by_state", "index topic_values_failed_by_phase", "index topic_values_failed_by_state", "index topic_values_nonfailed_by_owner_model", "index topic_values_nonfailed_by_owner_model_outcome", "index topic_values_nonfailed_by_topic_model", "index topic_values_removed_by_state", "table " + cs016Table}; !reflect.DeepEqual(added, want) {
+	if want := []string{"index pending_work_kind_ready", "index sqlite_autoindex_topic_query_log_1", "index topic_values_by_owner_number", "index topic_values_collapsed_by_state", "index topic_values_failed_by_phase", "index topic_values_failed_by_state", "index topic_values_nonfailed_by_owner_model", "index topic_values_nonfailed_by_owner_model_outcome", "index topic_values_nonfailed_by_topic_model", "index topic_values_removed_by_state", "table " + cs016Table}; !reflect.DeepEqual(added, want) {
 		t.Errorf("schema objects 016 added %v, want exactly %v", added, want)
 	}
 
@@ -4162,6 +4162,7 @@ func TestSchema019_SeekPathsForwardAndIdempotent(t *testing.T) {
 		delete(after.master, "index "+name)
 	}
 	delete(after.master, "index topic_values_nonfailed_by_owner_model_outcome")
+	delete(after.master, "index pending_work_kind_ready")
 	csAssertPreserved(t, before, after)
 	if !reflect.DeepEqual(before.master, after.master) {
 		t.Error("019 added unexpected schema objects")
@@ -4199,6 +4200,7 @@ func TestSchema020_EmbedRangesForwardAndIdempotent(t *testing.T) {
 		}
 		delete(after.master, "index "+name)
 	}
+	delete(after.master, "index pending_work_kind_ready")
 	csAssertPreserved(t, before, after)
 	if !reflect.DeepEqual(before.master, after.master) {
 		t.Error("020 added unexpected schema objects")
@@ -4211,4 +4213,100 @@ func TestSchema020_EmbedRangesForwardAndIdempotent(t *testing.T) {
 	csExec(t, db, string(blob))
 	csAssertPreserved(t, baseline, csTakeSnapshot(t, db, cs015Tables))
 	csIntegrityOK(t, db)
+}
+
+// The pending-kind index preserves the queue and its allocation high-water
+// mark, including IDs whose rows were deleted before migration.
+func TestSchema021_PendingKindForwardAndReopen(t *testing.T) {
+	for _, populated := range []bool{false, true} {
+		name := "fresh"
+		if populated {
+			name = "populated_version20"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			var before csSnapshot
+			var tables []string
+			const highID = int64(100_000)
+			if populated {
+				db := rawOpenMigratedTo(t, dir, 20)
+				csSeedPreTopicQueryLog(t, db)
+				for i, kind := range []coretype.PendingKind{
+					coretype.PendingEmbed, coretype.PendingChunk, coretype.PendingSummary,
+					coretype.PendingEditPropagate, coretype.PendingDeletePropagate,
+				} {
+					for j, status := range []string{"pending", "in_progress", "done", "failed"} {
+						csExec(t, db, `INSERT INTO pending_work (kind, payload_json, enqueued_at, status) VALUES (?, ?, ?, ?)`,
+							string(kind), fmt.Sprintf(`{"kind":%q,"status":%q}`, kind, status), 1_700_000_100-i*10-j, status)
+					}
+				}
+				csExec(t, db, `INSERT INTO pending_work (id, kind, payload_json, enqueued_at, status) VALUES (?, 'embed', '{}', 1, 'done')`, highID)
+				csExec(t, db, `DELETE FROM pending_work WHERE id = ?`, highID)
+				tables = csTableNames(t, db)
+				before = csTakeSnapshot(t, db, tables)
+				if got := before.sequence["pending_work"]; got != highID {
+					t.Fatalf("pre-migration queue sequence = %v, want %d", got, highID)
+				}
+				if err := db.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			s := openSchemaStoreAt(t, dir)
+			t.Cleanup(func() { _ = s.Close() })
+			db := s.DB()
+			if v, want := csUserVersion(t, db), latestMigrationVersion(t); v != want {
+				t.Fatalf("user_version = %d, want %d", v, want)
+			}
+			if table, partial := csIndexOn(t, db, "pending_work_kind_ready"); table != "pending_work" || partial {
+				t.Fatalf("pending kind index: table=%q partial=%v", table, partial)
+			}
+			if got, want := csIndexKeys(t, db, "pending_work_kind_ready"), []string{"kind", "status", "enqueued_at", "id"}; !slices.Equal(got, want) {
+				t.Fatalf("pending kind index keys = %v, want %v", got, want)
+			}
+			if populated {
+				after := csTakeSnapshot(t, db, tables)
+				delete(after.master, "index pending_work_kind_ready")
+				csAssertPreserved(t, before, after)
+				if !reflect.DeepEqual(before, after) {
+					t.Fatal("migration changed more than the pending kind index")
+				}
+			}
+			csIntegrityOK(t, db)
+			tables = csTableNames(t, db)
+			baseline := csTakeSnapshot(t, db, tables)
+			if populated {
+				// Reapply the migration over its own index, as the older
+				// migration rerun tests do after rewinding user_version.
+				blob, err := fs.ReadFile(migrationsFS, "migrations/021_pending_kind.sql")
+				if err != nil {
+					t.Fatal(err)
+				}
+				csExec(t, db, string(blob))
+			}
+			if err := s.Close(); err != nil {
+				t.Fatal(err)
+			}
+			reopened := openSchemaStoreAt(t, dir)
+			t.Cleanup(func() { _ = reopened.Close() })
+			after := csTakeSnapshot(t, reopened.DB(), tables)
+			csAssertPreserved(t, baseline, after)
+			if !reflect.DeepEqual(baseline, after) {
+				t.Fatal("reopen changed schema, queue rows or sequence counters")
+			}
+			if err := reopened.EnqueuePending(t.Context(), PendingWork{
+				Kind: coretype.PendingEmbed, PayloadJSON: `{"after":"reopen"}`, EnqueuedAt: time.Unix(2, 0),
+			}); err != nil {
+				t.Fatal(err)
+			}
+			wantID := int64(1)
+			if populated {
+				wantID = highID + 1
+			}
+			if got := csDumpRows(t, reopened.DB(), `SELECT id FROM pending_work WHERE payload_json = '{"after":"reopen"}'`); !reflect.DeepEqual(got, [][]any{{wantID}}) {
+				t.Fatalf("new queue ID = %v, want %d", got, wantID)
+			}
+			csIntegrityOK(t, reopened.DB())
+		})
+	}
 }

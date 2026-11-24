@@ -383,6 +383,10 @@ The write-lock ceiling remains a release measurement target
 - **Liveness is decided once,** in `internal/store/topic_live.go`. Flag a read
   that spells its own predicate; completing a merged value's move must not
   change a get or list keyset.
+  [Semantic Catch-Up](semantic-search.md#semantic-catch-up) reuses its
+  final-non-live rule for completion; ordinary reads retain
+  their liveness/visibility rule. These cross-owner counts are status totals
+  under the rules above, with the same plan assertions and write bounds.
 - **The awaiting-purge count stays exact** wherever once-live value rows are
   left to clean-up or deleted
   ([topics-storage.md, The awaiting-purge count](topics-storage.md#the-awaiting-purge-count)).

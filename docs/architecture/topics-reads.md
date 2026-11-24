@@ -233,8 +233,8 @@ running serve can push it toward the probe deadline, which then omits the block.
 - **Usage from the counters.** An owner's Topics, values and bytes are its
   usage counters, which change only in visible commits (§11), so they are
   live-only without a count.
-- **Staged and removed values** are never counted: liveness is the rule of
-  §11, not a second spelling of it.
+- **Staged and removed values** are excluded from the `topics` block:
+  liveness is the rule of §11, not a second spelling of it.
 - **Backlog members are never pending.** The [derived backlog](topics-storage.md#the-derived-backlog)
   is counted from the covering model/first-outcome index during
   `message_upgrade` and `topic_reembed`. Sparse non-live and failed corrections

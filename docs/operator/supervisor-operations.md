@@ -1,8 +1,8 @@
 # Supervisor operations
 
-The recall supervisor keeps three children running: `recall serve` and its
-two sidecars, the embedder (embedding model) and the chunker (chunking
-model). A respawn loop keeps the supervisor running. The supervisor reads
+The recall supervisor keeps `recall serve` running, plus the embedder
+(embedding model) and chunker (chunking model) when semantic search is on.
+A respawn loop keeps the supervisor running. The supervisor reads
 its [config file](supervisor-config.md) at every start. It is CLI-only; the
 command reference is
 [`recall supervise`](../reference/operator-commands.md#recall-supervise-cli-only),
@@ -44,9 +44,9 @@ then prints what it stopped and
 `stop marker set; nothing is relaunched until the next start`. Nothing is
 relaunched until the start command runs again, by you or by autostart at
 your next login. Stop works with no supervisor running and with
-`supervisor.yaml` missing or invalid.
+`supervisor.yaml` missing or invalid. Sidecars recorded `off` stay `off`.
 
-Restart one child under a running supervisor:
+Restart one enabled child under a running supervisor:
 
 ```
 recall supervise restart serve
@@ -61,6 +61,17 @@ exits 1 with `recall: supervise restart: no recall supervisor is running`.
 When a sidecar cannot be launched (see [Port conflicts](#port-conflicts)),
 it exits 1 with
 `recall: supervise restart: <child> was not launched: <reason>; the supervisor retries it under the restart backoff`.
+
+Restarting an `off` embedder or chunker exits 1, changes nothing and prints
+exactly:
+
+```
+<child> is off: semantic search is off in model_config.yaml
+```
+
+The running supervisor's recorded state controls this refusal. After
+editing `semantic_search` in `model_config.yaml`, stop and start the
+supervisor to apply it; restarting a child does not reload the switch.
 
 The global `--state-dir` flag does not apply to any `recall supervise`
 command; passing it is refused (see
@@ -86,8 +97,8 @@ The respawn loop keeps `recall supervise run` running:
 - Whenever the supervisor exits, the loop relaunches it unless the stop
   marker is set, after a delay that starts at 2 s and doubles after each run
   shorter than 5 minutes, capped at 2 minutes; a run of 5 minutes or more
-  starts again from 2 s. The relaunched supervisor adopts the children
-  still running.
+  starts again from 2 s. The relaunched supervisor applies the
+  [adoption and off cleanup rules](#relaunch-and-adoption).
 - `recall supervise stop` ends it, also while it waits out a delay.
 
 The loop's log is `loop.log` in the control directory (see [Logs](#logs)).
@@ -245,7 +256,14 @@ running has no `pid` in the state file, so the first command prints `None`.
 
 ## Children and start order
 
-The supervisor starts its children in this order:
+With semantic search off at supervisor startup, it starts serve immediately
+after [leftover cleanup](#relaunch-and-adoption), without a sidecar
+readiness wait. Neither that launch nor a later serve launch is marked
+degraded because of the sidecars. The sidecars stay `off`: they are never
+launched, adopted, probed, resolved for a device or retried. No `nvidia-smi`
+or device listing runs.
+
+With semantic search on, the supervisor starts its children in this order:
 
 1. **The embedder**, `embedder.binary`, run directly as
    `--model-id <embedder.model_id> --huggingface-hub-cache <embedder.model>
@@ -323,7 +341,8 @@ what an operator sees:
   backoff: 2 s after the first quick exit, doubling with each further
   consecutive quick exit, capped at 2 minutes. A child that ran for at least
   5 minutes, or that you restart with `recall supervise restart <child>`,
-  starts again from 2 s; the count survives supervisor stops and starts.
+  starts again from 2 s; the count survives supervisor stops and starts
+  while that child remains enabled.
   Each decision is one line in `supervisor.log`:
 
   ```
@@ -332,7 +351,11 @@ what an operator sees:
 
 - **Adoption.** Children do not die with the supervisor. The next
   `recall supervise run` recognises the children it started and supervises
-  them again instead of launching second copies.
+  them again instead of launching second copies, except sidecars disabled
+  by its startup switch. Before recording those sidecars `off`, it stops
+  any identity-matched leftovers with the process-group stop policy below.
+  Unknown or reused PIDs are never signalled. If cleanup fails, startup
+  fails and preserves the prior durable state for a later stop or start.
 - **Never kills an unknown process.** The supervisor and
   `recall supervise stop` signal only processes the supervisor started,
   checked by PID and process start time.
@@ -359,4 +382,5 @@ Each log rotates at 4 MB into `<name>.log.1` (newest) to `<name>.log.3`
 (oldest), so a log keeps at most four files. All recall-supervised logs
 together stay within a 100 MB budget. The child log caps hold only while a
 supervisor runs: a child left running after its supervisor crashed writes
-uncapped until the next `recall supervise run` adopts it.
+uncapped until the next `recall supervise run` adopts it or stops it as an
+off sidecar.

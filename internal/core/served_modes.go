@@ -11,7 +11,8 @@ package core
 // matrix.
 //
 //	deployment kind          query path                           served modes
-//	any                      operational                          browse, lexical, semantic, hybrid
+//	any                      operational, semantic search on      browse, lexical, semantic, hybrid
+//	any                      operational, semantic search off     browse, lexical
 //	DeploymentConnector      down: embedder only (DB up, no       browse, lexical
 //	                         upgrade; EmbedderOnlyOutage)
 //	DeploymentConnector      down: database or upgrade            none
@@ -30,6 +31,8 @@ package core
 //     served while the query path is down.
 //   - A chunker outage never makes the query path not
 //     operational (the aggregator's matrix), so it never removes a mode.
+//   - While semantic search is off, sidecars affect neither path; database
+//     and upgrade refusals still serve no modes.
 //   - Semantic and hybrid need the embedder; browse and lexical never
 //     call it. A hybrid query is never run as lexical: an unserved mode
 //     is refused, never substituted.
@@ -50,6 +53,11 @@ import (
 // kind other than DeploymentConnector, gets open mode's rule.
 func ServedQueryModes(kind DeploymentKind, v availability.QueryVerdict) []coretype.RetrievalMode {
 	switch {
+	case !v.Refuse && v.SemanticSearchOff:
+		return []coretype.RetrievalMode{
+			coretype.RetrievalModeBrowse,
+			coretype.RetrievalModeLexical,
+		}
 	case !v.Refuse:
 		return []coretype.RetrievalMode{
 			coretype.RetrievalModeBrowse,
@@ -57,7 +65,7 @@ func ServedQueryModes(kind DeploymentKind, v availability.QueryVerdict) []corety
 			coretype.RetrievalModeSemantic,
 			coretype.RetrievalModeHybrid,
 		}
-	case kind == DeploymentConnector && v.EmbedderOnlyOutage:
+	case !v.SemanticSearchOff && kind == DeploymentConnector && v.EmbedderOnlyOutage:
 		return []coretype.RetrievalMode{
 			coretype.RetrievalModeBrowse,
 			coretype.RetrievalModeLexical,
@@ -69,14 +77,12 @@ func ServedQueryModes(kind DeploymentKind, v availability.QueryVerdict) []corety
 
 // statusQueryModesServed is the status served-modes element
 // (availability.Status.QueryModesServed) for a deployment of kind kind
-// and the provider's status st: the served modes as wire strings, only
-// while the query path is not operational and the rule still serves a
-// mode (a degraded connector deployment), and nil otherwise, so the
-// element is absent when everything is up, when the database is down or
-// an upgrade runs, under a config error and in open mode.
+// and the provider's status st: the modes as wire strings while semantic search
+// is off or the query path is degraded, provided the rule still serves a mode.
+// It stays absent for operational on paths and database or upgrade refusals.
 func statusQueryModesServed(kind DeploymentKind, st availability.Status) []string {
 	v := availability.QueryVerdictOf(st)
-	if !v.Refuse {
+	if !v.Refuse && !v.SemanticSearchOff {
 		return nil
 	}
 	modes := ServedQueryModes(kind, v)

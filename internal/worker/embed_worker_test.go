@@ -7,6 +7,8 @@
 //     untouched; non-embed kinds (chunk) untouched.
 //   - retry contract: embedder error on one item leaves that row
 //     pending (not lost); other items drain.
+//   - confirmed input refusals finish Catch-Up without losing searchable
+//     data; cancellation, malformed answers and store faults remain retryable.
 //   - crash / restart idempotency: RequeueInProgress + re-drain
 //     produces exactly one vec0 row per item (WriteEmbedding is
 //     replace-not-duplicate).
@@ -41,7 +43,9 @@ package worker_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"reflect"
 	"sync"
 	"testing"
 	"time"
@@ -116,6 +120,11 @@ type scriptedEmbedder struct {
 	// probe call.
 	probeErr error
 
+	// One-shot scripts run outside the lock, after recording the call.
+	// Nil preserves the existing fake and failOnce behavior.
+	embedNext func(context.Context, []string) ([][]float32, error)
+	probeNext func(context.Context) (core.ProbeResult, error)
+
 	// modelIDOverride, if non-empty, is returned by Probe as the
 	// model ID. Used to simulate a mismatch against a pre-populated
 	// active-model row.
@@ -135,6 +144,11 @@ func (s *scriptedEmbedder) failNextN(text string, n int) {
 func (s *scriptedEmbedder) Embed(ctx context.Context, texts []string) ([][]float32, error) {
 	s.mu.Lock()
 	s.callCount++
+	if next := s.embedNext; next != nil {
+		s.embedNext = nil
+		s.mu.Unlock()
+		return next(ctx, texts)
+	}
 	for _, t := range texts {
 		if s.failOnce[t] > 0 {
 			s.failOnce[t]--
@@ -163,6 +177,11 @@ func (s *scriptedEmbedder) EmbedOne(ctx context.Context, text string) ([]float32
 
 func (s *scriptedEmbedder) Probe(ctx context.Context) (core.ProbeResult, error) {
 	s.mu.Lock()
+	if next := s.probeNext; next != nil {
+		s.probeNext = nil
+		s.mu.Unlock()
+		return next(ctx)
+	}
 	err := s.probeErr
 	s.probeErr = nil
 	over := s.modelIDOverride
@@ -543,6 +562,358 @@ func TestEmbedWorker_EmbedderError_RetryContract(t *testing.T) {
 	}
 	if h.countEmbeddings() != 3 {
 		t.Fatalf("embeddings = %d, want 3", h.countEmbeddings())
+	}
+}
+
+func TestEmbedWorker_ConfirmedRefusal_RetainsDataAndEndsCatchUp(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		refusal error
+		catchUp bool
+	}{
+		{"bad_request", embedRejected(400), true},
+		{"wrapped_too_large", fmt.Errorf("embed request: %w", embedRejected(413)), true},
+		{"unprocessable", embedRejected(422), true},
+		{"without_catch_up", embedRejected(422), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			companion := h.seedItem("retained-companion", "hello companion")
+			if stats, err := h.wrk.Drain(h.ctx); err != nil || stats != (worker.Stats{Processed: 1}) {
+				t.Fatalf("prepare companion: stats=%+v err=%v", stats, err)
+			}
+			it := h.seedItem("refused", "hello refusalneedle")
+			it.MetadataJSON = "{}" // InsertItem normalizes absent metadata on disk.
+			vector, err := h.emb.inner.EmbedOne(h.ctx, it.Text)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if skipped, err := h.store.WriteEmbedding(h.ctx, store.Embedding{
+				ID: it.ID, Kind: store.EmbeddingKindItem, Source: it.Source,
+				Scope: it.Scope, ModelID: fake.ModelID, Text: it.Text, Vector: vector,
+			}); err != nil || skipped {
+				t.Fatalf("seed retained item vector: skipped=%v err=%v", skipped, err)
+			}
+			chunkText := it.Text + "\n" + companion.Text
+			chunkVector, err := h.emb.inner.EmbedOne(h.ctx, chunkText)
+			if err != nil {
+				t.Fatal(err)
+			}
+			chunk, skipped, err := h.store.WriteChunk(h.ctx, store.ChunkWrite{
+				Source: it.Source, Scope: it.Scope, ChunkText: chunkText,
+				ConstituentItemIDs:  []int64{it.ID, companion.ID},
+				ConstituentTexts:    []string{it.Text, companion.Text},
+				ConstituentMetadata: []string{it.MetadataJSON, companion.MetadataJSON},
+				TSStart:             it.Timestamp, TSEnd: companion.Timestamp,
+				ModelID: fake.ModelID, Vector: chunkVector,
+			})
+			if err != nil || skipped {
+				t.Fatalf("seed retained chunk: skipped=%v err=%v", skipped, err)
+			}
+			var failedID, workCap int64
+			if err := h.store.DB().QueryRowContext(h.ctx,
+				`SELECT id, (SELECT max(id) FROM pending_work) FROM pending_work
+				 WHERE kind = 'embed' AND status = 'pending'`).Scan(&failedID, &workCap); err != nil {
+				t.Fatal(err)
+			}
+			if tc.catchUp {
+				if err := h.store.RecordSemanticOffStart(h.ctx); err != nil {
+					t.Fatal(err)
+				}
+				if err := h.store.EnterSemanticCatchUp(h.ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before, err := h.store.ReadSemanticCatchUp(h.ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.catchUp {
+				if before.Record != (store.SemanticCatchUpRecord{CatchUp: true, WorkCap: workCap, Total: 1}) ||
+					before.Remaining != (store.SemanticCatchUpCounts{MessageJobs: 1}) {
+					t.Fatalf("only refused job should hold Catch-Up: %+v", before)
+				}
+			} else if before != (store.SemanticCatchUpSnapshot{}) {
+				t.Fatalf("unexpected Catch-Up before refusal: %+v", before)
+			}
+
+			// Compare actual stored bytes, including vectors and constituent IDs,
+			// and exercise the production lexical, chunk hydration and KNN reads.
+			readRetained := func() testkit.StartupSnapshot {
+				t.Helper()
+				filter := store.ListFilter{Conversations: store.Unrestricted()}
+				hits, err := h.store.LexicalSearch(h.ctx, "refusalneedle", filter, 10)
+				if err != nil || len(hits) != 1 || !reflect.DeepEqual(hits[0].Item, it) {
+					t.Fatalf("lexical message: got=%+v want=%+v err=%v", hits, it, err)
+				}
+				chunks, err := h.store.LexicalSearchChunks(h.ctx, "refusalneedle", filter, nil, 10, false)
+				if err != nil || len(chunks) != 1 || chunks[0].ChunkID != chunk.ID {
+					t.Fatalf("lexical chunk: got=%+v want ID=%d err=%v", chunks, chunk.ID, err)
+				}
+				hydrated, err := h.store.ChunksByIDsWithin(h.ctx, []int64{chunk.ID}, store.Unrestricted())
+				if err != nil || len(hydrated) != 1 || !reflect.DeepEqual(hydrated[chunk.ID], &chunk) {
+					t.Fatalf("hydrated chunk: got=%+v want=%+v err=%v", hydrated[chunk.ID], chunk, err)
+				}
+				for _, entry := range []struct {
+					kind   store.EmbeddingKind
+					id     int64
+					vector []float32
+				}{
+					{store.EmbeddingKindItem, it.ID, vector},
+					{store.EmbeddingKindChunk, chunk.ID, chunkVector},
+				} {
+					got, err := h.store.KNNSearch(h.ctx, store.KNNQuery{
+						Kind: entry.kind, CandidateIDs: []int64{entry.id}, Vector: entry.vector, K: 1,
+					})
+					want := []store.KNNHit{{Kind: entry.kind, ID: entry.id, Distance: 0}}
+					if err != nil || !reflect.DeepEqual(got, want) {
+						t.Fatalf("retained %s vector retrieval: got=%+v want=%+v err=%v", entry.kind, got, want, err)
+					}
+				}
+				return testkit.ReadStartupSnapshot(t, h.dir, "items", "chunks", "embeddings", "search_fts")
+			}
+			dataBefore := readRetained()
+			for table, want := range map[string]int{"items": 2, "chunks": 1, "embeddings": 3, "search_fts": 3} {
+				if got := len(dataBefore.Rows[table]); got != want {
+					t.Fatalf("nonempty retention fixture %s: rows=%d want=%d", table, got, want)
+				}
+			}
+
+			attempt, cancel := context.WithCancel(h.ctx)
+			defer cancel()
+			var calls []string
+			h.emb.embedNext = func(ctx context.Context, texts []string) ([][]float32, error) {
+				if ctx != attempt || !reflect.DeepEqual(texts, []string{it.Text}) {
+					t.Fatalf("refused Embed has wrong context or text: %v", texts)
+				}
+				calls = append(calls, "embed")
+				return nil, tc.refusal
+			}
+			h.emb.probeNext = func(ctx context.Context) (core.ProbeResult, error) {
+				if ctx != attempt || !reflect.DeepEqual(calls, []string{"embed"}) ||
+					h.counts(coretype.PendingEmbed) != (store.PendingCounts{Done: 1, InProgress: 1}) {
+					t.Fatalf("probe must immediately follow refused Embed within its attempt: calls=%v", calls)
+				}
+				calls = append(calls, "probe")
+				return h.emb.inner.Probe(ctx)
+			}
+			if stats, err := h.wrk.Drain(attempt); err != nil || stats != (worker.Stats{Failed: 1}) {
+				t.Fatalf("refused drain: stats=%+v err=%v", stats, err)
+			}
+			if !reflect.DeepEqual(calls, []string{"embed", "probe"}) {
+				t.Fatalf("refusal call sequence = %v", calls)
+			}
+			if got := h.counts(coretype.PendingEmbed); got != (store.PendingCounts{Done: 1, Failed: 1}) {
+				t.Fatalf("confirmed refusal counts = %+v", got)
+			}
+			rec := testkit.ReadGateRecord(t, h.gate)
+			assertGatedOneByOne(t, rec, embedgate.ProducerItemEmbed, 2, true)
+			testkit.CheckGate(t, rec, testkit.GateNoTopicViolations)
+			after, err := h.store.ReadSemanticCatchUp(h.ctx)
+			if err != nil || after.Record != before.Record || after.Remaining != (store.SemanticCatchUpCounts{}) {
+				t.Fatalf("refusal should finish the only unit, preserving record: %+v err=%v", after, err)
+			}
+			if active, err := h.store.RecheckSemanticCatchUp(h.ctx); err != nil || active {
+				t.Fatalf("zero recheck: active=%v err=%v", active, err)
+			}
+			ended, err := h.store.ReadSemanticCatchUp(h.ctx)
+			wantEnded := after
+			wantEnded.Record.CatchUp = false
+			if err != nil || ended != wantEnded {
+				t.Fatalf("ended Catch-Up = %+v want=%+v err=%v", ended, wantEnded, err)
+			}
+			h.clock.advance(time.Hour)
+			if stats, err := h.wrk.Drain(h.ctx); err != nil || stats != (worker.Stats{}) || h.emb.calls() != 2 {
+				t.Fatalf("terminal row retried: stats=%+v calls=%d err=%v", stats, h.emb.calls(), err)
+			}
+			if got := readRetained(); !reflect.DeepEqual(got, dataBefore) {
+				t.Fatal("refusal changed retained message, chunks, constituents, vectors or lexical data")
+			}
+
+			// Ordinary edit propagation must create new executable work; the
+			// previous failed job remains terminal rather than being resurrected.
+			const edited = "goodbye editedneedle"
+			if err := h.store.PropagateEdit(h.ctx, store.EditPropagation{
+				ItemID: it.ID, NewText: edited, EnqueuedAt: h.clock.Now(),
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if got := h.counts(coretype.PendingEmbed); got != (store.PendingCounts{Done: 1, Failed: 1, Pending: 1}) {
+				t.Fatalf("edit did not enqueue a fresh embed: %+v", got)
+			}
+			var freshID int64
+			if err := h.store.DB().QueryRowContext(h.ctx,
+				`SELECT id FROM pending_work WHERE kind = 'embed' AND status = 'pending'`).Scan(&freshID); err != nil || freshID <= failedID {
+				t.Fatalf("edit job ID=%d must follow failed ID=%d: %v", freshID, failedID, err)
+			}
+			h.emb.embedNext = func(ctx context.Context, texts []string) ([][]float32, error) {
+				if !reflect.DeepEqual(texts, []string{edited}) {
+					t.Fatalf("edit embedded stale text: %v", texts)
+				}
+				return h.emb.inner.Embed(ctx, texts)
+			}
+			if stats, err := h.wrk.Drain(h.ctx); err != nil || stats != (worker.Stats{Processed: 1}) {
+				t.Fatalf("edited drain: stats=%+v err=%v", stats, err)
+			}
+			if got := h.counts(coretype.PendingEmbed); got != (store.PendingCounts{Done: 2, Failed: 1}) {
+				t.Fatalf("edited work counts = %+v", got)
+			}
+			for id, want := range map[int64]string{failedID: "failed", freshID: "done"} {
+				var got string
+				if err := h.store.DB().QueryRowContext(h.ctx, `SELECT status FROM pending_work WHERE id = ?`, id).Scan(&got); err != nil || got != want {
+					t.Fatalf("job %d status=%q want=%q err=%v", id, got, want, err)
+				}
+			}
+			if has, err := h.store.HasEmbedding(h.ctx, store.EmbeddingKindItem, it.ID); err != nil || !has {
+				t.Fatalf("edited item vector absent: %v", err)
+			}
+		})
+	}
+}
+
+func TestEmbedWorker_RetryClasses_NeverChargeTerminalRefusal(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		embedErr error
+		probeErr error
+		probe    bool
+		cancelAt string
+	}{
+		{"refusal_probe_unreachable", embedRejected(413), &core.BackendUnreachableError{Op: "probe", Err: errors.New("offline")}, true, ""},
+		{"refusal_probe_refused", embedRejected(413), embedRejected(422), true, ""},
+		{"refusal_probe_cancelled", embedRejected(413), context.Canceled, true, ""},
+		{"refusal_probe_deadline", embedRejected(413), context.DeadlineExceeded, true, ""},
+		{"request_timeout", &core.BackendUnreachableError{Op: "embed", Err: context.DeadlineExceeded}, nil, false, ""},
+		{"server_error", embedRejected(503), nil, false, ""},
+		{"other_client_error", embedRejected(429), nil, false, ""},
+		{"malformed_status_zero", embedUndecodable(), nil, false, ""},
+		{"invalid_vector_count", nil, nil, false, ""},
+		{"cancelled_before_probe", embedRejected(413), nil, false, "embed"},
+		{"cancelled_during_successful_probe", embedRejected(413), nil, true, "probe"},
+		{"refusal_wrapping_cancellation", &core.BackendRejectedInputError{StatusCode: 413, Err: context.Canceled}, nil, false, ""},
+		{"refusal_wrapping_deadline", &core.BackendRejectedInputError{StatusCode: 413, Err: context.DeadlineExceeded}, nil, false, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			it := h.seedItem("retry", "hello retry")
+			attempt, cancel := context.WithCancel(h.ctx)
+			defer cancel()
+			healthy, err := h.emb.inner.Probe(h.ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var calls []string
+			h.emb.embedNext = func(ctx context.Context, texts []string) ([][]float32, error) {
+				if ctx != attempt || !reflect.DeepEqual(texts, []string{it.Text}) {
+					t.Fatalf("unexpected attempt context or text: %v", texts)
+				}
+				calls = append(calls, "embed")
+				if tc.cancelAt == "embed" {
+					cancel()
+				}
+				// nil,nil is a malformed zero-vector answer for a one-text call.
+				return nil, tc.embedErr
+			}
+			h.emb.probeNext = func(ctx context.Context) (core.ProbeResult, error) {
+				if ctx != attempt || !reflect.DeepEqual(calls, []string{"embed"}) {
+					t.Fatalf("probe outside refused attempt: calls=%v", calls)
+				}
+				calls = append(calls, "probe")
+				if tc.cancelAt == "probe" {
+					cancel()
+				}
+				// Deliberately succeeds even on a cancelled context. The worker
+				// must not charge shutdown to the input on that basis.
+				return healthy, tc.probeErr
+			}
+			worked, err := h.wrk.ProcessOne(attempt)
+			if !worked || (tc.cancelAt == "" && err != nil) || (tc.cancelAt != "" && !errors.Is(err, context.Canceled)) {
+				t.Fatalf("retry attempt: worked=%v err=%v", worked, err)
+			}
+			wantCalls := []string{"embed"}
+			if tc.probe {
+				wantCalls = append(wantCalls, "probe")
+			}
+			if !reflect.DeepEqual(calls, wantCalls) {
+				t.Fatalf("calls=%v want=%v", calls, wantCalls)
+			}
+			if tc.cancelAt != "" {
+				// Cancelled SQLite bookkeeping can leave the claim in progress.
+				// Recover it exactly as startup/Stop does before judging pending.
+				c := h.counts(coretype.PendingEmbed)
+				if c.Done != 0 || c.Failed != 0 || c.Pending+c.InProgress != 1 {
+					t.Fatalf("cancelled work was lost or terminally charged: %+v", c)
+				}
+				if n, err := h.store.RequeueInProgress(h.ctx, coretype.PendingEmbed); err != nil || n != c.InProgress {
+					t.Fatalf("recover cancelled attempt: moved=%d want=%d err=%v", n, c.InProgress, err)
+				}
+			}
+			if got := h.counts(coretype.PendingEmbed); got != (store.PendingCounts{Pending: 1}) {
+				t.Fatalf("retryable outcome became terminal: %+v", got)
+			}
+			if h.countEmbeddings() != 0 {
+				t.Fatal("failed attempt wrote a vector")
+			}
+			assertGatedOneByOne(t, testkit.ReadGateRecord(t, h.gate), embedgate.ProducerItemEmbed, 1, true)
+			h.emb.probeNext = nil
+			if stats, err := h.wrk.Drain(h.ctx); err != nil || stats != (worker.Stats{}) || h.emb.calls() != 1 {
+				t.Fatalf("retry ignored backoff: stats=%+v calls=%d err=%v", stats, h.emb.calls(), err)
+			}
+			h.clock.advance(time.Second)
+			if stats, err := h.wrk.Drain(h.ctx); err != nil || stats != (worker.Stats{Processed: 1}) {
+				t.Fatalf("recovery: stats=%+v err=%v", stats, err)
+			}
+			if got := h.counts(coretype.PendingEmbed); got != (store.PendingCounts{Done: 1}) || h.countEmbeddings() != 1 || h.emb.calls() != 2 {
+				t.Fatalf("recovered work: counts=%+v embeddings=%d calls=%d", got, h.countEmbeddings(), h.emb.calls())
+			}
+		})
+	}
+}
+
+func TestEmbedWorker_StoreWriteFailure_RetriesWithoutTerminalCharge(t *testing.T) {
+	h := newHarness(t)
+	it := h.seedItem("store-fault", "hello stored")
+	vector, err := h.emb.inner.EmbedOne(h.ctx, it.Text)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if skipped, err := h.store.WriteEmbedding(h.ctx, store.Embedding{
+		ID: it.ID, Kind: store.EmbeddingKindItem, Source: it.Source,
+		Scope: it.Scope, ModelID: fake.ModelID, Text: it.Text, Vector: vector,
+	}); err != nil || skipped {
+		t.Fatalf("seed vector: skipped=%v err=%v", skipped, err)
+	}
+	before := testkit.ReadStartupSnapshot(t, h.dir, "embeddings")
+	unblock := testkit.BlockVectorDeletes(t, h.store.DB())
+	t.Cleanup(func() { unblock() })
+	// Prove the real delete-before-insert write fails, then let the message
+	// worker encounter the same database fault after a successful Embed.
+	if _, err := h.store.WriteEmbedding(h.ctx, store.Embedding{
+		ID: it.ID, Kind: store.EmbeddingKindItem, Source: it.Source,
+		Scope: it.Scope, ModelID: fake.ModelID, Text: it.Text, Vector: vector,
+	}); err == nil {
+		t.Fatal("vector write fault did not fire")
+	}
+	if stats, err := h.wrk.Drain(h.ctx); err != nil || stats != (worker.Stats{Failed: 1}) {
+		t.Fatalf("store failure: stats=%+v err=%v", stats, err)
+	}
+	if got := h.counts(coretype.PendingEmbed); got != (store.PendingCounts{Pending: 1}) || h.emb.calls() != 1 {
+		t.Fatalf("store error terminally charged work: counts=%+v calls=%d", got, h.emb.calls())
+	}
+	assertGatedOneByOne(t, testkit.ReadGateRecord(t, h.gate), embedgate.ProducerItemEmbed, 1, true)
+	// Ignore the deliberately added trigger when comparing durable vectors.
+	after := testkit.ReadStartupSnapshot(t, h.dir, "embeddings")
+	if !reflect.DeepEqual(after.Rows, before.Rows) {
+		t.Fatal("failed vector write changed existing vector data")
+	}
+	unblock()
+	unblock = func() {} // cleanup has already been satisfied
+	h.clock.advance(time.Second)
+	if stats, err := h.wrk.Drain(h.ctx); err != nil || stats != (worker.Stats{Processed: 1}) {
+		t.Fatalf("store recovery: stats=%+v err=%v", stats, err)
+	}
+	if got := h.counts(coretype.PendingEmbed); got != (store.PendingCounts{Done: 1}) || h.countEmbeddings() != 1 {
+		t.Fatalf("store recovery counts=%+v embeddings=%d", got, h.countEmbeddings())
 	}
 }
 

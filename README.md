@@ -5,8 +5,8 @@ process that hosts the MCP surface and drives the ingest workers.
 
 ## Install
 
-These steps take a fresh Linux x86_64 machine with an NVIDIA GPU (whole or a
-MIG slice) to a Slack workspace your bots can search. Run every command in
+These steps take a fresh Linux x86_64 machine to a Slack workspace your bots
+can search. Step 1 also links the Lexical-Only path. Run every command in
 bash as the user that will run recall; each step links the
 [operator doc](docs/operator/setup.md) covering it in full. Placeholders:
 `C0EXAMPLE01` is a Slack channel ID, `U0EXAMPLE01` a Slack user ID, `work`
@@ -18,6 +18,12 @@ STATE="$HOME/.local/share/recall"              # recall's default state director
 ```
 
 ### 1. Prerequisites
+
+For no GPU, a non-NVIDIA GPU, or an NVIDIA device under 8 GB, follow the
+[Lexical-Only Deployment](docs/operator/lexical-only.md). The steps below
+enable semantic search with an NVIDIA GPU (whole or a MIG slice).
+Choose your GPU-Class row in the [Model Guide](docs/operator/model-guide.md#suggestions)
+for the batch limit and chunker placement used below.
 
 - **Tools:** bash 5.1+, `flock` and `setsid` (util-linux), GNU coreutils, git,
   make, curl, python3, tar with xz, openssl and `ss` (Ubuntu 22.04 has all).
@@ -123,7 +129,10 @@ env -i PATH=/usr/local/bin:/usr/bin:/bin ldd -r "$SIDECARS/bin/text-embeddings-r
 
 ### 5. Fill in `supervisor.yaml`
 
-The supervisor refuses the template until `embedder` and `chunker` are set:
+The supervisor refuses the template until `embedder` and `chunker` are set.
+This example uses the 24 GB CPU-chunker row; apply your chosen Model Guide
+row's batch limit and `chunker.device_mode`, binary and device settings
+before starting:
 
 ```
 cat > ~/.config/recall/supervisor.yaml <<EOF
@@ -144,7 +153,7 @@ chunker:
 EOF
 ```
 
-Keep `embedder.args` as shown. In `chunker.args` keep `--ctx-size 16384`,
+In `chunker.args` keep `--ctx-size 16384`,
 keep `--threads` well under `nproc`, and add no device flag
 ([Supervisor config file](docs/operator/supervisor-config.md)).
 
@@ -295,6 +304,8 @@ For install problems, see [Install troubleshooting](docs/operator/setup.md#insta
 
 ## Release validation
 
-After initial deploy, after every upgrade and before any release, run
-`make release-validate`: it probes both sidecars, builds `recall` and runs
-the release-tagged acceptance suite; exit code zero means every test passed.
+With semantic search on, after initial deploy, after every upgrade and
+before any release, run `make release-validate`: it probes both sidecars,
+builds `recall` and runs the release-tagged acceptance suite; exit code zero
+means every test passed. Lexical-Only deployments use the guide's CLI/MCP
+health checks instead.

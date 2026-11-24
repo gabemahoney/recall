@@ -1,6 +1,7 @@
 package testkit
 
 // Self-test for CheckStatusEquivalence's caller-scoped blocks: the diff walker compares the Topic block exactly, with
+// the semantic-search block's presence, state and reason also compared exactly,
 // no tolerance, and names a presence difference, an owner shape against an
 // admin shape and each owner and admin figure by its JSON path; it names
 // the caller block's fields, the
@@ -108,6 +109,73 @@ func assertWalkerCases(t *testing.T, cases []walkerCase) {
 }
 
 func quote(s string) string { return fmt.Sprintf("%q", s) }
+
+func TestCheckStatusEquivalence_NamesCatchUpFieldPath(t *testing.T) {
+	full := func() availability.Status {
+		s := scopedStatusFixture()
+		s.Upgrade = nil
+		s.CatchUp = &availability.CatchUpProgress{InProgress: true, Done: 3, Total: 9}
+		return s
+	}
+	absent := func() availability.Status { s := full(); s.CatchUp = nil; return s }
+	withheld := func() availability.Status {
+		s := full()
+		s.CatchUp = &availability.CatchUpProgress{InProgress: true, CountsWithheld: true}
+		return s
+	}
+	p := StatusFieldCatchUp
+	assertWalkerCases(t, []walkerCase{
+		{name: "missing on MCP", base: full, mutate: func(s *availability.Status) { s.CatchUp = nil }, wantPath: p, wantVals: [2]string{"present", "nil"}},
+		{name: "missing on CLI", base: absent, mutate: func(s *availability.Status) { s.CatchUp = full().CatchUp }, wantPath: p, wantVals: [2]string{"nil", "present"}},
+		{name: "in progress", base: full, mutate: func(s *availability.Status) { s.CatchUp.InProgress = false }, wantPath: p + "." + StatusFieldInProgress, wantVals: [2]string{"true", "false"}},
+		{name: "done", base: full, mutate: func(s *availability.Status) { s.CatchUp.Done++ }, wantPath: p + "." + StatusFieldDone, wantVals: [2]string{"3", "4"}},
+		{name: "total", base: full, mutate: func(s *availability.Status) { s.CatchUp.Total++ }, wantPath: p + "." + StatusFieldTotal, wantVals: [2]string{"9", "10"}},
+		{name: "counts withheld on MCP", base: full, mutate: func(s *availability.Status) { s.CatchUp = withheld().CatchUp }, wantPath: p + "." + StatusFieldDone, wantVals: [2]string{"3", "withheld"}},
+		{name: "zero counts shown on MCP", base: withheld, mutate: func(s *availability.Status) { s.CatchUp = &availability.CatchUpProgress{InProgress: true} }, wantPath: p + "." + StatusFieldDone, wantVals: [2]string{"withheld", "0"}},
+	})
+	for _, base := range []func() availability.Status{full, absent, withheld} {
+		s := base()
+		if err := CheckStatusEquivalence(map[string]availability.Status{StatusSurfaceCLI: s, StatusSurfaceMCP: cloneStatus(t, s)}); err != nil {
+			t.Fatalf("identical Catch-Up statuses reported divergent: %v", err)
+		}
+	}
+}
+
+// The off block is compared independently of path availability and ages.
+func TestCheckStatusEquivalence_NamesSemanticSearchFieldPath(t *testing.T) {
+	off := func() availability.Status {
+		s := scopedStatusFixture()
+		s.SemanticSearch = &availability.SemanticSearchStatus{State: StatusSemanticSearchOff, Reason: availability.ReasonSemanticSearchOff}
+		return s
+	}
+	p := StatusFieldSemanticSearch
+	assertWalkerCases(t, []walkerCase{
+		{
+			name: "missing on MCP", base: off,
+			mutate:   func(s *availability.Status) { s.SemanticSearch = nil },
+			wantPath: p, wantVals: [2]string{"present", "nil"},
+		},
+		{
+			name: "missing on CLI", base: scopedStatusFixture,
+			mutate:   func(s *availability.Status) { s.SemanticSearch = off().SemanticSearch },
+			wantPath: p, wantVals: [2]string{"nil", "present"},
+		},
+		{
+			name: "state", base: off,
+			mutate:   func(s *availability.Status) { s.SemanticSearch.State = "on" },
+			wantPath: p + "." + SemanticSearchFieldState, wantVals: [2]string{StatusSemanticSearchOff, "on"},
+		},
+		{
+			name: "reason", base: off,
+			mutate:   func(s *availability.Status) { s.SemanticSearch.Reason = availability.ReasonEmbedderDown },
+			wantPath: p + "." + SemanticSearchFieldReason,
+			wantVals: [2]string{quote(availability.ReasonSemanticSearchOff), quote(availability.ReasonEmbedderDown)},
+		},
+	})
+	if err := CheckStatusEquivalence(map[string]availability.Status{StatusSurfaceCLI: off(), StatusSurfaceMCP: off()}); err != nil {
+		t.Fatalf("identical off statuses reported divergent: %v", err)
+	}
+}
 
 // TestCheckStatusEquivalence_NamesCallerFieldPath: the walker reports
 // the caller block present on one surface only, each of its fields by

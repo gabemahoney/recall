@@ -1,0 +1,7 @@
+PATH    STATE            REASON
+query   operational      -
+ingest  not_operational  no ingest source configured
+catch-up: in progress
+mode: enforced
+admin secret: present
+caller: missing

@@ -365,7 +365,9 @@ func runQueryPipeline(ctx context.Context, s *store.Store, req QueryRequest, res
 	// deployment kind supplied); semantic and hybrid only in a connector
 	// deployment whose embedder alone is down, where browse and lexical
 	// go on to their normal pipelines, chunk legs included, and never
-	// call the embedder. No-op when WithAvailability is not set
+	// call the embedder. While semantic search is explicitly off, every
+	// deployment serves only browse and lexical, unless DB or upgrade refuses.
+	// No-op when WithAvailability is not set
 	// (test entry points). An audience that may not see the upgrade
 	// counts gets the bare upgrade reason.
 	if err := checkAvailabilityGate(ctx, cfg, req, cfg.withholdUpgradeCounts || aud.withholdsUpgradeCounts()); err != nil {

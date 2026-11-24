@@ -58,8 +58,8 @@
 // one stretch (embedgate.ProducerItemEmbed) once a nonempty item text is resolved and
 // closes it, deferred, after the row's outcome is recorded: complete
 // (including a vector the store's re-check skipped because the item
-// changed), retry, or the row returned for a model upgrade
-// (heldWrite). Deleted-item, empty-text and malformed-payload attempts
+// changed), terminal failure, retry, or the row returned for a model
+// upgrade (heldWrite). Deleted-item, empty-text and malformed-payload attempts
 // open no stretch: they have no embedding work. This prevents overlapping
 // no-op attempts in a pool from indefinitely holding Topic work behind
 // an empty message turn. So a
@@ -74,14 +74,18 @@
 //
 // # Retry & backoff (in-memory)
 //
-// Typed embedder-unreachable errors are retried, not failed: the row
-// is returned to 'pending' via RetryPending, and the worker parks a
-// small in-memory not-before timestamp keyed by row ID. Subsequent
-// claims skip that row until the clock passes the not-before. The
-// backoff state is intentionally not persisted — a restart forgets
-// it, which is fine because Start's RequeueInProgress already resets
-// the queue to a clean state and the next probe re-establishes
-// reachability. See TestClock below for the test seam.
+// A malformed payload or a confirmed refusal of the message's own
+// text ends the job through FailPending. A refusal is confirmed only
+// when Embed returns a typed input rejection with HTTP status 400,
+// 413 or 422 and an immediate Probe succeeds without cancellation.
+// All other errors, including a failed probe or malformed embedder
+// answer, are retried: the row is returned to 'pending' via RetryPending,
+// and the worker parks a small in-memory not-before timestamp keyed
+// by row ID. Subsequent claims skip that row until the clock passes
+// the not-before. The backoff state is intentionally not persisted —
+// a restart forgets it, which is fine because Start's RequeueInProgress
+// already resets the queue to a clean state and the next probe
+// re-establishes reachability. See Clock below for the test seam.
 package worker
 
 import (
@@ -89,6 +93,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"sync"
 	"time"
 
@@ -188,14 +193,14 @@ type Stats struct {
 	// So does an embed row whose write the store skipped because the
 	// item was deleted or edited after the worker read it.
 	Processed int
-	// Failed counts attempts that ended with a typed-unreachable
-	// error (or another retryable error) and were returned to
-	// 'pending'. A single row can contribute multiple Failed
-	// increments across successive drains if the embedder stays
-	// unreachable — Failed is per-attempt, not per-row. An attempt
-	// whose write was held back by a model upgrade (heldWrite) counts
-	// in neither field, and neither does a chunk attempt sent back
-	// because a span's items changed before its write (errSpanChanged).
+	// Failed counts attempts that ended in an error, whether retried
+	// as 'pending' or marked terminally 'failed'. A single row can
+	// contribute multiple Failed increments across successive drains
+	// if the embedder stays unreachable — Failed is per-attempt, not
+	// per-row. An attempt whose write was held back by a model upgrade
+	// (heldWrite) counts in neither field, and neither does a chunk
+	// attempt sent back because a span's items changed before its write
+	// (errSpanChanged).
 	Failed int
 }
 
@@ -417,8 +422,8 @@ func (w *Worker) runLoop(ctx context.Context) {
 // row pending, or reads the model a flip committed, and this Drain
 // writes the row under it.
 //
-// Drain does not sleep. Retryable failures are absorbed as Failed
-// counts and returned rows are left pending for the next Drain.
+// Drain does not sleep. Retryable and terminal failures are absorbed
+// as Failed counts; only retried rows are left pending for the next Drain.
 func (w *Worker) Drain(ctx context.Context) (Stats, error) {
 	var stats Stats
 	for {
@@ -440,8 +445,9 @@ func (w *Worker) Drain(ctx context.Context) (Stats, error) {
 // DrainN processes at most n embed rows and returns the counts. Used
 // by testkit to produce a partially-drained state deterministically.
 // n <= 0 returns zeroed stats without touching the queue. An attempt
-// counts toward n whether it completed, was retried or had its write
-// held back by a model upgrade; DrainN stops early when Drain would.
+// counts toward n whether it completed, failed terminally, was retried
+// or had its write held back by a model upgrade; DrainN stops early
+// when Drain would.
 func (w *Worker) DrainN(ctx context.Context, n int) (Stats, error) {
 	var stats Stats
 	for i := 0; i < n; i++ {
@@ -463,11 +469,11 @@ func (w *Worker) DrainN(ctx context.Context, n int) (Stats, error) {
 
 // ProcessOne claims and processes at most one embed row. Returns
 // (worked=true) when a row was claimed and its attempt finished:
-// completed, retried, or held back because a model upgrade entered or
-// a flip committed during the attempt, so the row went back unchanged
-// (heldWrite) and the caller should call again; that call holds or
-// writes under the new model. Returns (worked=false) when no claimable
-// row remained, or when a model upgrade in progress holds the queue,
+// completed, failed terminally, retried, or held back because a model
+// upgrade entered or a flip committed during the attempt, so the row
+// went back unchanged (heldWrite) and the caller should call again;
+// that call holds or writes under the new model. Returns (worked=false)
+// when no claimable row remained, or when a model upgrade holds the queue,
 // so nothing was claimed. Errors returned here are fatal-to-the-caller
 // conditions (unset active ID, store IO failure); typed-unreachable
 // embedder errors are absorbed as retries and do not surface.
@@ -512,8 +518,9 @@ func (w *Worker) processOne(ctx context.Context) (Stats, bool, error) {
 		}
 		return Stats{}, true, nil
 	}
-	if errors.Is(attemptErr, errMalformedPayload) {
-		// Dead-letter: malformed payload cannot succeed on retry.
+	if errors.Is(attemptErr, errMalformedPayload) || errors.Is(attemptErr, errConfirmedRefusal) {
+		// Dead-letter: a malformed payload or confirmed input refusal
+		// cannot succeed on retry.
 		// Terminal 'failed' status keeps it grep-visibly distinct
 		// from the deleted-item / empty-text no-op path (which
 		// completes as 'done' because those outcomes are
@@ -557,15 +564,19 @@ func (w *Worker) processOne(ctx context.Context) (Stats, bool, error) {
 // from the deleted-item / empty-text no-op that lands in 'done').
 var errMalformedPayload = errors.New("worker: malformed embed payload")
 
-// processRow is the pure per-row work: resolve the item, embed its
-// text, write the vector under model (writeModel), mark done. The
+// errConfirmedRefusal signals that Embed refused the message's own
+// text and an immediate probe succeeded without cancellation.
+// processOne records it through FailPending, preserving the item's data.
+var errConfirmedRefusal = errors.New("worker: confirmed embed input refusal")
+
+// processRow resolves the item, embeds its text and writes the vector
+// under model (writeModel); processOne records the queue outcome. The
 // deleted-item no-op path is handled here — a missing item is not an
 // error, it is a completed row with no side effect, and so is an item
 // deleted or edited between the read and the write, whose vector the
-// store skips (store.WriteEmbedding). Retryable errors
-// (typed-unreachable) are returned so processOne can drive the retry
-// transition; errMalformedPayload signals the terminal-failure
-// transition.
+// store skips (store.WriteEmbedding). Retryable errors are returned so
+// processOne can drive the retry transition; errMalformedPayload and
+// errConfirmedRefusal signal the terminal-failure transition.
 // startStretch opens the caller-owned stretch only once this attempt has
 // resolved a nonempty input; the caller ends it after queue bookkeeping.
 func (w *Worker) processRow(ctx context.Context, row store.PendingRow, model string, startStretch func()) error {
@@ -616,11 +627,23 @@ func (w *Worker) processRow(ctx context.Context, row store.PendingRow, model str
 	vectors, err := w.emb.Embed(ctx, texts)
 	batch.Done()
 	if err != nil {
-		// Typed-unreachable → retry. Rejected-input on the
-		// item's own text is a permanent problem (unlikely, but
-		// possible if the model has a hard input-length ceiling
-		// beyond our chunking). Rejected input is retried for now;
-		// terminal handling remains pending.
+		// Only an outright refusal of this input can be terminal.
+		// Cancellation takes precedence, even if a backend wraps it
+		// in a typed rejection or a probe ignores the cancelled context.
+		if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return err
+		}
+		var refusal *core.BackendRejectedInputError
+		if errors.As(err, &refusal) {
+			switch refusal.StatusCode {
+			case http.StatusBadRequest, http.StatusRequestEntityTooLarge, http.StatusUnprocessableEntity:
+				// A failed probe cannot confirm that the refusal belongs
+				// to this message, so it keeps the original error retryable.
+				if _, probeErr := w.emb.Probe(ctx); probeErr == nil && ctx.Err() == nil {
+					return errConfirmedRefusal
+				}
+			}
+		}
 		return err
 	}
 	if len(vectors) != 1 {

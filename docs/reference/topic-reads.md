@@ -140,7 +140,7 @@ SCORE   VALUE
 --- (no more results)
 ```
 
-Semantic is the default; hybrid also includes lexical matches:
+With semantic search on, semantic is the default; hybrid also includes lexical matches:
 
 ```
 recall --principal work:U0EXAMPLE01 topic search "warm drink"
@@ -376,7 +376,8 @@ restricted to the search's scope. Removed values and deleted Topics never appear
 after the removal or deletion returns.
 
 After an alias add, alias remove or merge, lexical matching reflects the current
-keys at once. Semantic matching catches up in the background under the
+keys at once. With semantic search on, semantic matching catches up in the
+background under the
 [key-change freshness target](../operator/topics-config.md#key-change-freshness-target):
 meanwhile each value keeps its existing vector and stays searchable on its
 previous keys, with no gap or duplicate result, and never counts as
@@ -395,8 +396,9 @@ Each page embeds the query once, with truncation forbidden, outside the
 background embedder gate; a backend that cannot take it whole gets the
 too-long refusal, and the
 [Topic query deployment rule](../operator/topics-config.md#topic-query-deployment-rule)
-says how to configure its limits. Serve embeds new and pending values in the
-background ([How Topics share the embedder](../operator/topics-config.md#how-topics-share-the-embedder));
+says how to configure its limits. With semantic search on, serve embeds new
+and pending values in the background
+([How Topics share the embedder](../operator/topics-config.md#how-topics-share-the-embedder));
 failed values with a current-model vector stay eligible for ranking.
 
 **What a lexical query matches.** The query is split on whitespace into words.

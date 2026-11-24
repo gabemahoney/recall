@@ -57,6 +57,8 @@ package store_test
 // independently verifies every transaction, vector safety, merge and rollback.
 // The TopicEmbeddingState and TopicCurrentModel tests cover the durable
 // complete model record and current-model inline/purge vector limits.
+// SemanticCatchUp covers durable accounting, snapshot/guard interleavings and
+// stage cleanup. Its SQL access plans are in schema_plan_test.go.
 
 import (
 	"bytes"
@@ -83,6 +85,7 @@ import (
 	sqlite3driver "github.com/ncruces/go-sqlite3/driver"
 
 	"github.com/gabemahoney/recall/internal/availability"
+	"github.com/gabemahoney/recall/internal/config"
 	"github.com/gabemahoney/recall/internal/store"
 	"github.com/gabemahoney/recall/testkit"
 )
@@ -7056,6 +7059,50 @@ func TestTopicEmbeddingState_NormalStartsAndReadOnlyPersistence(t *testing.T) {
 	assertState()
 }
 
+// Model bookkeeping preserves vectors and genuine failed/removed values.
+func TestTopicEmbeddingState_BookkeepingPreservesOutcomes(t *testing.T) {
+	t.Parallel()
+	s, _, _ := tpOpenTimed(t)
+	ctx := context.Background()
+	a, b, c := testkit.UpgradeFakeModelIDAlpha, testkit.UpgradeFakeModelIDBeta, testkit.UpgradeFakeModelIDGamma
+	teModel(t, s, a)
+	seed := tpDistinct(t, s, tpOwnerA, tpKeyOne, testkit.TopicStoreRemoveVectorDeferredValues+2)
+	work := teWork(t, s, testkit.TopicEmbedSingle*2)
+	teWrite(t, s, teOutcome(work.Candidates[0], a, store.TopicEmbedSuccess), teOutcome(work.Candidates[1], a, store.TopicEmbedRefused))
+	if !teRead(t, s, seed.ValueNumbers[1]).Failed || tpVectorCount(t, s.DB()) != 1 {
+		t.Fatal("fixture needs a real failed outcome and a stored vector")
+	}
+	values := testkit.TopicStoreValues(len(seed.ValueNumbers), testkit.TopicStoreValueMinSize)
+	trmRemove(t, s, tpOwnerA, tpKeyOne, values[2:])
+	if got := tpInt(t, s.DB(), `SELECT count(*) FROM topic_values WHERE removed=1`); got != int64(len(values)-2) {
+		t.Fatalf("committed removed rows=%d, want %d", got, len(values)-2)
+	}
+	// No workers or cleanup run here: every byte of business data, vectors,
+	// failure/retry fields and committed removal marks must survive bookkeeping.
+	before := testkit.ReadTopicDataSnapshot(t, s)
+	for _, transition := range []struct {
+		name string
+		run  func() error
+	}{
+		{"normal reconciliation", func() error { return s.RecordTopicModelAtNormalStart(ctx, b) }},
+		{"upgrade start", func() error { return s.RecordTopicModelAtUpgradeStart(ctx, c) }},
+		{"Topic phase start", func() error {
+			started, err := s.StartTopicReembedPhase(ctx, c)
+			if err == nil && !started {
+				t.Fatal("Topic phase did not start")
+			}
+			return err
+		}},
+	} {
+		if err := transition.run(); err != nil {
+			t.Fatalf("%s: %v", transition.name, err)
+		}
+		if after := testkit.ReadTopicDataSnapshot(t, s); !reflect.DeepEqual(after, before) {
+			t.Fatalf("%s changed Topic data: before=%v after=%v", transition.name, before, after)
+		}
+	}
+}
+
 // The whole-record seed supports unreachable lifecycle fixtures, but cannot
 // violate the invariant that the current model is absent from the model list.
 func TestTopicEmbeddingState_WholeRecordSeed(t *testing.T) {
@@ -7799,20 +7846,25 @@ func TestTopicAwaitingPurge_InlineDeletesEarlierAwaitingAndUnderflowRollsBack(t 
 
 // tpAuthorizer changes only the store's sole pooled SQLite connection, so
 // production SQL runs under the same authorizer installed by the test.
-func tpAuthorizer(t *testing.T, s *store.Store, fn func(sqlite3.AuthorizerActionCode, string, string, string, string) sqlite3.AuthorizerReturnCode) {
+func tpAuthorizer(t *testing.T, s *store.Store, fn func(sqlite3.AuthorizerActionCode, string, string, string, string) sqlite3.AuthorizerReturnCode) *sqlite3.Conn {
 	t.Helper()
 	s.DB().SetMaxOpenConns(1)
 	conn, err := s.DB().Conn(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = conn.Raw(func(dc any) error { return dc.(sqlite3driver.Conn).Raw().SetAuthorizer(fn) })
+	var raw *sqlite3.Conn
+	err = conn.Raw(func(dc any) error {
+		raw = dc.(sqlite3driver.Conn).Raw()
+		return raw.SetAuthorizer(fn)
+	})
 	if closeErr := conn.Close(); err == nil {
 		err = closeErr
 	}
 	if err != nil {
 		t.Fatal(err)
 	}
+	return raw
 }
 
 func TestTopicAwaitingPurge_RaiseNeverReadsVectors(t *testing.T) {
@@ -8627,6 +8679,14 @@ func TestTopicEmbedOutcomes_DurableLadderAndFirstOutcome(t *testing.T) {
 	model := testkit.UpgradeFakeModelIDAlpha
 	teModel(t, s, model)
 	seed := tpDistinct(t, s, tpOwnerA, tpKeyOne, testkit.TopicEmbedSingle)
+	if err := s.RecordSemanticOffStart(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.EnterSemanticCatchUp(ctx); err != nil {
+		t.Fatal(err)
+	}
+	catchUp := store.SemanticCatchUpRecord{CatchUp: true, ValueCap: seed.ValueNumbers[0], Total: 1}
+	tscWant(t, s, catchUp, 0, 1)
 	c := teWork(t, s, testkit.TopicEmbedSingle).Candidates[0]
 	charge := teOutcome(c, model, store.TopicEmbedChargedFailure)
 	for i := int64(1); i <= 3; i++ {
@@ -8635,6 +8695,11 @@ func TestTopicEmbedOutcomes_DurableLadderAndFirstOutcome(t *testing.T) {
 		if row.Charges != i || row.Failed != (i == 3) || row.First.Valid != (i == 3) || !row.Latest.Valid {
 			t.Fatalf("charge %d %+v", i, row)
 		}
+		remaining := int64(1)
+		if i == 3 {
+			remaining = 0
+		}
+		tscWant(t, s, catchUp, 0, remaining)
 	}
 	first := teRead(t, s, c.ValueNumber).First
 	for i, delay := range testkit.TopicEmbedRetryMinutes {
@@ -8652,6 +8717,7 @@ func TestTopicEmbedOutcomes_DurableLadderAndFirstOutcome(t *testing.T) {
 		if after := teRead(t, s, c.ValueNumber); after != row {
 			t.Fatalf("reopen lost state %+v -> %+v", row, after)
 		}
+		tscWant(t, s, catchUp, 0, 0)
 		clock.Set(time.UnixMilli(row.Due.Int64).Add(-time.Millisecond))
 		if len(teWork(t, s, testkit.TopicEmbedSingle).Candidates) != 0 {
 			t.Fatal("early retry after reopen")
@@ -8663,9 +8729,10 @@ func TestTopicEmbedOutcomes_DurableLadderAndFirstOutcome(t *testing.T) {
 		if i+1 < len(testkit.TopicEmbedRetryMinutes) {
 			teWrite(t, s, teOutcome(c, model, store.TopicEmbedRefused))
 			next := teRead(t, s, c.ValueNumber)
-			if next.Charges != 3 || next.First != first {
+			if next.Charges != 3 || next.First != first || !next.Failed || next.Model.Valid {
 				t.Fatal("refusal charged or replaced first outcome")
 			}
+			tscWant(t, s, catchUp, 0, 0)
 		}
 	}
 	// Advance phase without changing the model, then succeed: reset both
@@ -8673,11 +8740,19 @@ func TestTopicEmbedOutcomes_DurableLadderAndFirstOutcome(t *testing.T) {
 	if err := s.RecordTopicModelAtUpgradeStart(ctx, model); err != nil {
 		t.Fatal(err)
 	}
+	if row := teRead(t, s, c.ValueNumber); !row.Failed || row.Model.Valid {
+		t.Fatalf("model reconciliation resurrected a failed value: %+v", row)
+	}
+	tscWant(t, s, catchUp, 0, 0)
 	teWrite(t, s, teOutcome(c, model, store.TopicEmbedSuccess))
 	row := teRead(t, s, c.ValueNumber)
 	if row.Failed || row.Charges != 0 || row.Retries != 0 || row.Due.Valid || row.First != first || !row.Latest.Valid || row.Latest.Int64 <= first.Int64 {
 		t.Fatalf("success reset/phase %+v", row)
 	}
+	if blob, found := tpVector(t, s.DB(), store.TopicVectorKey(c.ValueNumber, model)); !found || !bytes.Equal(blob, tpBlob(t, tpVectorOf(c.ValueNumber))) || row.Model.String != model {
+		t.Fatal("cleared failure without recording its successful vector")
+	}
+	tscWant(t, s, catchUp, 0, 0)
 	if err := testkit.CheckTopicTxSpacing(rec.Records()); err != nil {
 		t.Fatal(err)
 	}
@@ -11132,6 +11207,1172 @@ func TestTopicWorkerCheckpoint_MaintenanceFailurePreservesCommittedOutcomes(t *t
 		var charges int
 		if err := db.QueryRowContext(ctx, `SELECT charged_failures FROM topic_values WHERE value_number=?`, batch[i].ValueNumber).Scan(&charges); err != nil || charges != expected {
 			t.Errorf("outcome %d durable failure charges=%d want=%d err=%v", i, charges, expected, err)
+		}
+	}
+}
+
+// tscWant checks the public snapshot and independently reads the durable row.
+func tscWant(t *testing.T, s *store.Store, record store.SemanticCatchUpRecord, jobs, values int64) {
+	t.Helper()
+	want := store.SemanticCatchUpSnapshot{Record: record, Remaining: store.SemanticCatchUpCounts{MessageJobs: jobs, TopicValues: values}}
+	got, err := s.ReadSemanticCatchUp(t.Context())
+	if err != nil || got != want || got.Remaining.Total() != jobs+values {
+		t.Fatalf("Catch-Up snapshot = %+v, %v; want %+v", got, err, want)
+	}
+	var durable store.SemanticCatchUpRecord
+	err = s.DB().QueryRow(`SELECT last_start_off,catch_up,work_cap,value_cap,total FROM semantic_catch_up WHERE id=1`).Scan(
+		&durable.LastStartOff, &durable.CatchUp, &durable.WorkCap, &durable.ValueCap, &durable.Total)
+	if err != nil || durable != record {
+		t.Fatalf("durable record = %+v, %v; want %+v", durable, err, record)
+	}
+}
+
+func tscRecord(t *testing.T, s *store.Store, r store.SemanticCatchUpRecord) {
+	t.Helper()
+	if err := s.RecordSemanticOffStart(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	teExec(t, s, `UPDATE semantic_catch_up SET last_start_off=?,catch_up=?,work_cap=?,value_cap=?,total=? WHERE id=1`,
+		r.LastStartOff, r.CatchUp, r.WorkCap, r.ValueCap, r.Total)
+}
+
+func tscJob(t *testing.T, s *store.Store, kind, status string) int64 {
+	t.Helper()
+	r, err := s.DB().Exec(`INSERT INTO pending_work(kind,status,enqueued_at) VALUES (?,?,?)`, kind, status, testkit.TopicStoreClockBase.UnixMilli())
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := r.LastInsertId()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+// tscCleanup bounds the whole drain, including a blocked database operation
+// or repeatedly selected work that makes no progress. Store time stays fake.
+func tscCleanup(t *testing.T, s *store.Store) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), testkit.ProbeBackstopTimeout)
+	defer cancel()
+	var work store.TopicCleanupWork
+	var batch store.TopicCleanupBatch
+	for {
+		if err := ctx.Err(); err != nil {
+			t.Fatalf("cleanup did not reach quiescence: %v; last work=%+v batch=%+v", err, work, batch)
+		}
+		next, found, err := s.FindTopicCleanup(ctx)
+		if err != nil {
+			t.Fatalf("select cleanup: %v; last work=%+v batch=%+v", err, work, batch)
+		}
+		if !found {
+			return
+		}
+		work = next
+		batch, err = s.RunTopicCleanupBatch(ctx, work)
+		if err != nil || batch.Kind != work.Kind {
+			t.Fatalf("run cleanup: %v; work=%+v batch=%+v", err, work, batch)
+		}
+	}
+}
+
+// tscWatch observes the real pooled connection. The authorizer prevents any
+// work-table read under the write lock and any unrelated write. At the first
+// record/schema access after BEGIN, TXN_WRITE proves BEGIN already took the
+// write lock (IMMEDIATE); deferred reads have no lock yet. Hooks write through
+// a separate store handle only.
+func tscWatch(t *testing.T, s *store.Store, hook func(sqlite3.AuthorizerActionCode, string, string, sqlite3.TxnState) sqlite3.AuthorizerReturnCode) (*[]string, func()) {
+	t.Helper()
+	var raw *sqlite3.Conn
+	var begins []string
+	raw = tpAuthorizer(t, s, func(action sqlite3.AuthorizerActionCode, a, b, _, _ string) sqlite3.AuthorizerReturnCode {
+		state := raw.TxnState("main")
+		if action == sqlite3.AUTH_TRANSACTION && a == "BEGIN" {
+			begins = append(begins, "BEGIN")
+		}
+		if len(begins) > 0 && begins[len(begins)-1] == "BEGIN" &&
+			((action == sqlite3.AUTH_READ && a == "semantic_catch_up") || action == sqlite3.AUTH_CREATE_TABLE) {
+			begins[len(begins)-1] = "BEGIN DEFERRED"
+			if state == sqlite3.TXN_WRITE {
+				begins[len(begins)-1] = "BEGIN IMMEDIATE"
+			}
+		}
+		if action == sqlite3.AUTH_READ && state == sqlite3.TXN_WRITE && a != "semantic_catch_up" && a != "sqlite_master" {
+			t.Errorf("write transaction read unrelated table %s.%s", a, b)
+			return sqlite3.AUTH_DENY
+		}
+		if action == sqlite3.AUTH_INSERT || action == sqlite3.AUTH_UPDATE || action == sqlite3.AUTH_DELETE || action == sqlite3.AUTH_CREATE_TABLE {
+			if (a != "semantic_catch_up" && a != "sqlite_master") || state != sqlite3.TXN_WRITE {
+				t.Errorf("unexpected write: action=%v table=%s state=%v", action, a, state)
+				return sqlite3.AUTH_DENY
+			}
+		}
+		if hook != nil {
+			return hook(action, a, b, state)
+		}
+		return sqlite3.AUTH_OK
+	})
+	stop := func() {
+		if err := raw.SetAuthorizer(nil); err != nil {
+			t.Error(err)
+		}
+	}
+	return &begins, stop
+}
+
+func TestSemanticCatchUp_DefaultsAndAtomicSingleton(t *testing.T) {
+	for _, shape := range []string{"missing table", "missing row", "legacy"} {
+		t.Run(shape, func(t *testing.T) {
+			dir := t.TempDir()
+			if shape == "legacy" {
+				db, err := sql.Open(store.DriverName, "file:"+config.DBPath(dir)+"?_pragma="+url.QueryEscape(fmt.Sprintf("busy_timeout(%d)", store.BusyTimeout.Milliseconds())))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := db.Exec(`PRAGMA user_version=1`); err != nil {
+					t.Fatal(err)
+				}
+				if err := db.Close(); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				s, _ := tpOpenIn(t, dir)
+				if shape == "missing row" {
+					if err := s.RecordSemanticOffStart(t.Context()); err != nil {
+						t.Fatal(err)
+					}
+					teExec(t, s, `DELETE FROM semantic_catch_up`)
+				}
+			}
+			before := testkit.ReadStartupSnapshot(t, dir)
+			s, err := store.OpenReadOnly(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			testkit.RecordTopicTx(t, s)
+			got, err := s.ReadSemanticCatchUp(t.Context())
+			if err != nil || got != (store.SemanticCatchUpSnapshot{}) {
+				t.Fatalf("default = %+v, %v", got, err)
+			}
+			if after := testkit.ReadStartupSnapshot(t, dir); !reflect.DeepEqual(after, before) {
+				t.Fatal("read-only default changed schema or data")
+			}
+		})
+	}
+	dir := t.TempDir()
+	s, _ := tpOpenIn(t, dir)
+	// A failure after CREATE must roll back the schema as well as the row.
+	begins, stop := tscWatch(t, s, func(a sqlite3.AuthorizerActionCode, table, _ string, _ sqlite3.TxnState) sqlite3.AuthorizerReturnCode {
+		if a == sqlite3.AUTH_INSERT && table == "semantic_catch_up" {
+			return sqlite3.AUTH_DENY
+		}
+		return sqlite3.AUTH_OK
+	})
+	err := s.RecordSemanticOffStart(t.Context())
+	stop()
+	if err == nil || !slices.Equal(*begins, []string{"BEGIN IMMEDIATE"}) || tpInt(t, s.DB(), `SELECT count(*) FROM sqlite_schema WHERE name='semantic_catch_up'`) != 0 {
+		t.Fatalf("failed off write left schema or missed IMMEDIATE: %v, %v", err, *begins)
+	}
+	begins, stop = tscWatch(t, s, nil)
+	err = s.RecordSemanticOffStart(t.Context())
+	stop()
+	if err != nil || !slices.Equal(*begins, []string{"BEGIN IMMEDIATE"}) {
+		t.Fatalf("off write: %v, %v", err, *begins)
+	}
+	tscWant(t, s, store.SemanticCatchUpRecord{LastStartOff: true}, 0, 0)
+	if got := tpStrings(t, s.DB(), `SELECT name FROM pragma_table_info('semantic_catch_up') ORDER BY cid`); !slices.Equal(got, []string{"id", "last_start_off", "catch_up", "work_cap", "value_cap", "total"}) {
+		t.Fatalf("record columns: %v", got)
+	}
+	if _, err := s.DB().Exec(`INSERT INTO semantic_catch_up(id) VALUES (2)`); err == nil {
+		t.Fatal("singleton admitted a second identity")
+	}
+	r := store.SemanticCatchUpRecord{CatchUp: true, WorkCap: 7, ValueCap: 9, Total: 11}
+	tscRecord(t, s, r)
+	for range 2 {
+		if err := s.RecordSemanticOffStart(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r.LastStartOff = true
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s, _ = tpOpenIn(t, dir)
+	tscWant(t, s, r, 0, 0)
+	if n := tpInt(t, s.DB(), `SELECT count(*) FROM semantic_catch_up`); n != 1 {
+		t.Fatalf("record count = %d", n)
+	}
+}
+
+func TestSemanticCatchUp_MembershipAndStoredEndpoints(t *testing.T) {
+	s, _, _ := tpOpenTimed(t)
+	var cap int64
+	for _, kind := range []string{"embed", "chunk", "edit-propagate", "delete-propagate", "summary"} {
+		for _, status := range []string{"pending", "in_progress", "done", "failed"} {
+			cap = tscJob(t, s, kind, status)
+		}
+	}
+	// Make the inclusive endpoint itself outstanding.
+	cap = tscJob(t, s, "embed", "pending")
+	removedEndpoint := tscJob(t, s, "embed", "pending")
+	teExec(t, s, `DELETE FROM pending_work WHERE id=?`, removedEndpoint)
+	valueCases := []string{"failed", "other model vector", "removed", "collapsed", "pending", "inclusive endpoint"}
+	seed := tpDistinct(t, s, tpOwnerA, tpKeyOne, len(valueCases))
+	teModel(t, s, testkit.UpgradeFakeModelIDAlpha)
+	work := teWork(t, s, testkit.TopicEmbedSingle)
+	if !slices.Equal(teNumbers(work), seed.ValueNumbers[:1]) {
+		t.Fatalf("failure candidate = %v, want %v", teNumbers(work), seed.ValueNumbers[:1])
+	}
+	if got := teWrite(t, s, teOutcome(work.Candidates[0], work.Model, store.TopicEmbedRefused)); got.Applied != 1 || got.Discarded != 0 {
+		t.Fatalf("refusal was not applied: %+v", got)
+	}
+	if _, err := s.TestOnlySeedTopicVectors(t.Context(), tpVectorSeed(tpOwnerA, testkit.UpgradeFakeModelIDBeta, seed.ValueNumbers[1:2], tpVectorOf)); err != nil {
+		t.Fatal(err)
+	}
+	teExec(t, s, `UPDATE topic_values SET removed=1 WHERE value_number=?`, seed.ValueNumbers[2])
+	teExec(t, s, `UPDATE topic_values SET collapsed=1 WHERE value_number=?`, seed.ValueNumbers[3])
+	// The last stored value remains outstanding; delete a later allocation.
+	later := tpDistinct(t, s, tpOwnerB, tpKeyTwo, testkit.TopicEmbedSingle).ValueNumbers[0]
+	teExec(t, s, `DELETE FROM topic_values WHERE value_number=?`, later)
+	if err := s.RecordSemanticOffStart(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	before := testkit.ReadTopicDataSnapshot(t, s)
+	_, stop := tscWatch(t, s, nil)
+	err := s.EnterSemanticCatchUp(t.Context())
+	stop()
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := store.SemanticCatchUpRecord{CatchUp: true, WorkCap: cap, ValueCap: seed.ValueNumbers[5], Total: 11}
+	tscWant(t, s, r, 9, 2)
+	if after := testkit.ReadTopicDataSnapshot(t, s); !reflect.DeepEqual(before, after) {
+		t.Fatal("entry changed Topic data")
+	}
+	if id := tscJob(t, s, "chunk", "pending"); id <= removedEndpoint {
+		t.Fatal("job allocation reused removed endpoint")
+	}
+	newValue := tpDistinct(t, s, tpOwnerB, tpKeys3, testkit.TopicEmbedSingle).ValueNumbers[0]
+	if newValue <= later {
+		t.Fatal("value allocation reused removed endpoint")
+	}
+	tscWant(t, s, r, 9, 2)
+}
+
+func TestSemanticCatchUp_StatusSnapshotSkipsInactiveWork(t *testing.T) {
+	for _, active := range []bool{false, true} {
+		t.Run(fmt.Sprint("active=", active), func(t *testing.T) {
+			s, _, _ := tpOpenTimed(t)
+			job := tscJob(t, s, "embed", "pending")
+			value := tpDistinct(t, s, tpOwnerA, tpKeyOne, testkit.TopicEmbedSingle).ValueNumbers[0]
+			r := store.SemanticCatchUpRecord{LastStartOff: true, CatchUp: active, WorkCap: job, ValueCap: value, Total: 2}
+			tscRecord(t, s, r)
+			before := testkit.ReadStartupSnapshot(t, filepath.Dir(s.Path()))
+			reads := map[string]bool{}
+			begins, stop := tscWatch(t, s, func(a sqlite3.AuthorizerActionCode, table, _ string, _ sqlite3.TxnState) sqlite3.AuthorizerReturnCode {
+				if a == sqlite3.AUTH_INSERT || a == sqlite3.AUTH_UPDATE || a == sqlite3.AUTH_DELETE || a == sqlite3.AUTH_CREATE_TABLE {
+					t.Error("status attempted a write")
+					return sqlite3.AUTH_DENY
+				}
+				if a == sqlite3.AUTH_READ && (table == "pending_work" || table == "topic_values") {
+					reads[table] = true
+					if !active {
+						return sqlite3.AUTH_DENY
+					}
+				}
+				return sqlite3.AUTH_OK
+			})
+			got, err := s.ReadSemanticCatchUpStatus(t.Context())
+			stop()
+			want := store.SemanticCatchUpSnapshot{Record: r}
+			if active {
+				want.Remaining = store.SemanticCatchUpCounts{MessageJobs: 1, TopicValues: 1}
+			}
+			if err != nil || got != want {
+				t.Fatalf("status snapshot = %+v, %v; want %+v", got, err, want)
+			}
+			if reads["pending_work"] != active || reads["topic_values"] != active || !slices.Equal(*begins, []string{"BEGIN DEFERRED"}) {
+				t.Fatalf("status reads=%v transactions=%v; active=%v", reads, *begins, active)
+			}
+			if after := testkit.ReadStartupSnapshot(t, filepath.Dir(s.Path())); !reflect.DeepEqual(after, before) {
+				t.Fatal("status snapshot changed schema or data")
+			}
+			// Full accounting retains both counts even for an inactive record.
+			tscWant(t, s, r, 1, 1)
+		})
+	}
+}
+
+func TestSemanticCatchUp_RetiredStoredMaximumSetsValueCap(t *testing.T) {
+	s, _, _ := tpOpenTimed(t)
+	live := tpDistinct(t, s, tpOwnerA, tpKeyOne, testkit.TopicEmbedSingle).ValueNumbers[0]
+	retired := tpDistinct(t, s, tpOwnerB, tpKeyTwo, testkit.TopicStoreDeleteDeferredValues)
+	retiredID := tpTopicID(t, s, tpOwnerB, tpKeyTwo)
+	if got := trmDelete(t, s, tpOwnerB, tpKeyTwo); !got.Found || got.RowsDeleted || got.ValuesRemoved != int64(len(retired.ValueNumbers)) {
+		t.Fatalf("deferred Topic deletion: %+v", got)
+	}
+	cap := retired.ValueNumbers[len(retired.ValueNumbers)-1]
+	// Observe the stored endpoints and final retirement independently of the
+	// Catch-Up count: no stage protects these unmarked, vectorless rows.
+	if live >= cap || tpInt(t, s.DB(), `SELECT max(value_number) FROM topic_values`) != cap {
+		t.Fatal("retired value is not the highest stored allocation")
+	}
+	if n := tpInt(t, s.DB(), `SELECT count(*) FROM topic_values v JOIN topics tp USING(topic_id,owner_id)
+		WHERE tp.topic_id=? AND tp.state='deleted' AND v.vector_model IS NULL AND v.failed=0
+		AND v.removed=0 AND v.collapsed=0 AND v.staged_by IS NULL AND v.removed_by IS NULL AND v.collapsed_by IS NULL`, retiredID); n != int64(len(retired.ValueNumbers)) {
+		t.Fatalf("retained finally retired vectorless rows=%d want=%d", n, len(retired.ValueNumbers))
+	}
+	if n := tpInt(t, s.DB(), `SELECT count(*) FROM topic_values v JOIN topics tp USING(topic_id,owner_id)
+		WHERE v.value_number=? AND tp.state='live' AND v.vector_model IS NULL AND v.failed=0
+		AND v.removed=0 AND v.collapsed=0 AND v.staged_by IS NULL`, live); n != 1 {
+		t.Fatalf("lower live outstanding row=%d want=1", n)
+	}
+	if got, err := s.ReadSemanticCatchUp(t.Context()); err != nil || got != (store.SemanticCatchUpSnapshot{}) {
+		t.Fatalf("fixture already has an episode: %+v, %v", got, err)
+	}
+	if err := s.RecordSemanticOffStart(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.EnterSemanticCatchUp(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	tscWant(t, s, store.SemanticCatchUpRecord{CatchUp: true, ValueCap: cap, Total: 1}, 0, 1)
+	if n := tpInt(t, s.DB(), `SELECT count(*) FROM topic_values WHERE topic_id=?`, retiredID); n != int64(len(retired.ValueNumbers)) {
+		t.Fatalf("entry purged retained rows: got=%d want=%d", n, len(retired.ValueNumbers))
+	}
+}
+
+func TestSemanticCatchUp_SnapshotAllowsWriterAndRetainsCompletionCredit(t *testing.T) {
+	for _, operation := range []string{"entry", "status", "active-only status", "end"} {
+		t.Run(operation, func(t *testing.T) {
+			dir := t.TempDir()
+			s, _, _ := tpTimedIn(t, dir)
+			other, _, _ := tpTimedIn(t, dir)
+			j1 := tscJob(t, s, "embed", "pending")
+			v1 := tpDistinct(t, s, tpOwnerA, tpKeyOne, testkit.TopicEmbedSingle).ValueNumbers[0]
+			r := store.SemanticCatchUpRecord{LastStartOff: true, CatchUp: true, WorkCap: j1, ValueCap: v1, Total: 5}
+			tscRecord(t, s, r)
+			j2 := tscJob(t, s, "chunk", "pending")
+			v2 := tpDistinct(t, s, tpOwnerB, tpKeyTwo, testkit.TopicEmbedSingle).ValueNumbers[0]
+			wrote := false
+			begins, stop := tscWatch(t, s, func(a sqlite3.AuthorizerActionCode, table, _ string, state sqlite3.TxnState) sqlite3.AuthorizerReturnCode {
+				if a == sqlite3.AUTH_READ && table == "pending_work" && !wrote {
+					wrote = true
+					if state != sqlite3.TXN_READ {
+						t.Errorf("count/MAX outside established read snapshot: %v", state)
+						return sqlite3.AUTH_DENY
+					}
+					// Both changes commit before the old snapshot reads either family.
+					teExec(t, other, `UPDATE pending_work SET status='done' WHERE id=?`, j1)
+					trmRemove(t, other, tpOwnerA, tpKeyOne, testkit.TopicStoreValues(testkit.TopicEmbedSingle, testkit.TopicStoreValueMinSize))
+					tscJob(t, other, "embed", "pending")
+					tpDistinct(t, other, tpOwnerA, tpKeys3, testkit.TopicEmbedSingle)
+					if operation == "status" || operation == "active-only status" {
+						teExec(t, other, `UPDATE semantic_catch_up SET total=total+1`)
+					}
+				}
+				return sqlite3.AUTH_OK
+			})
+			switch operation {
+			case "entry":
+				if err := s.EnterSemanticCatchUp(t.Context()); err != nil {
+					t.Error(err)
+				}
+			case "status":
+				got, err := s.ReadSemanticCatchUp(t.Context())
+				want := store.SemanticCatchUpSnapshot{Record: r, Remaining: store.SemanticCatchUpCounts{MessageJobs: 1, TopicValues: 1}}
+				if err != nil || got != want {
+					t.Errorf("spliced snapshot: %+v, %v; want %+v", got, err, want)
+				}
+			case "active-only status":
+				got, err := s.ReadSemanticCatchUpStatus(t.Context())
+				want := store.SemanticCatchUpSnapshot{Record: r, Remaining: store.SemanticCatchUpCounts{MessageJobs: 1, TopicValues: 1}}
+				if err != nil || got != want {
+					t.Errorf("spliced active-only snapshot: %+v, %v; want %+v", got, err, want)
+				}
+			case "end":
+				if active, err := s.RecheckSemanticCatchUp(t.Context()); err != nil || !active {
+					t.Errorf("positive snapshot ended: active=%v err=%v", active, err)
+				}
+			}
+			stop()
+			wantBegins := []string{"BEGIN DEFERRED"}
+			if operation == "entry" {
+				wantBegins = append(wantBegins, "BEGIN IMMEDIATE")
+			}
+			if !wrote || !slices.Equal(*begins, wantBegins) {
+				t.Fatalf("writer=%v transactions=%v want=%v", wrote, *begins, wantBegins)
+			}
+			switch operation {
+			case "entry":
+				// Three old completed units plus four snapshot units. Two of those
+				// four finished in the window, and the two later births stay outside.
+				r = store.SemanticCatchUpRecord{CatchUp: true, WorkCap: j2, ValueCap: v2, Total: 7}
+				tscWant(t, s, r, 1, 1)
+			case "status", "active-only status":
+				r.Total++
+				tscWant(t, s, r, 0, 0)
+			case "end":
+				tscWant(t, s, r, 0, 0)
+				if active, err := s.RecheckSemanticCatchUp(t.Context()); err != nil || active {
+					t.Fatalf("fresh zero recheck: %v, %v", active, err)
+				}
+				r.CatchUp = false
+				tscWant(t, s, r, 0, 0)
+			}
+		})
+	}
+}
+
+func TestSemanticCatchUp_EntryRejectsEveryChangedFieldAndRetriesFresh(t *testing.T) {
+	for _, field := range []string{"last_start_off", "catch_up", "work_cap", "value_cap", "total"} {
+		t.Run(field, func(t *testing.T) {
+			dir := t.TempDir()
+			s, _, _ := tpTimedIn(t, dir)
+			other, _, _ := tpTimedIn(t, dir)
+			j := tscJob(t, s, "embed", "pending")
+			v := tpDistinct(t, s, tpOwnerA, tpKeyOne, testkit.TopicEmbedSingle).ValueNumbers[0]
+			r := store.SemanticCatchUpRecord{LastStartOff: true, CatchUp: true, WorkCap: j, ValueCap: v, Total: 6}
+			tscRecord(t, s, r)
+			changed, writes := false, 0
+			var newJob, newValue int64
+			begins, stop := tscWatch(t, s, func(a sqlite3.AuthorizerActionCode, table, _ string, state sqlite3.TxnState) sqlite3.AuthorizerReturnCode {
+				if a == sqlite3.AUTH_INSERT && table == "semantic_catch_up" {
+					writes++
+				}
+				if a == sqlite3.AUTH_TRANSACTION && table == "ROLLBACK" && state == sqlite3.TXN_READ && !changed {
+					changed = true
+					switch field {
+					case "last_start_off":
+						r.LastStartOff = false
+					case "catch_up":
+						r.CatchUp = false
+					case "work_cap":
+						r.WorkCap = 0
+					case "value_cap":
+						r.ValueCap = 0
+					case "total":
+						r.Total++
+					}
+					tscRecord(t, other, r)
+					newJob = tscJob(t, other, "chunk", "pending")
+					newValue = tpDistinct(t, other, tpOwnerB, tpKeyTwo, testkit.TopicEmbedSingle).ValueNumbers[0]
+				}
+				return sqlite3.AUTH_OK
+			})
+			err := s.EnterSemanticCatchUp(t.Context())
+			stop()
+			if err != nil || !changed {
+				t.Fatalf("entry retry changed=%v err=%v", changed, err)
+			}
+			if field == "last_start_off" {
+				if writes != 0 || !slices.Equal(*begins, []string{"BEGIN DEFERRED", "BEGIN IMMEDIATE", "BEGIN DEFERRED"}) {
+					t.Fatalf("resume retry writes=%d transactions=%v", writes, *begins)
+				}
+				tscWant(t, s, r, 1, 1)
+				return
+			}
+			wantTotal := int64(9) // five completed credits plus four fresh units
+			if field == "catch_up" {
+				wantTotal = 4
+			}
+			r = store.SemanticCatchUpRecord{CatchUp: true, WorkCap: newJob, ValueCap: newValue, Total: wantTotal}
+			if writes != 1 || !slices.Equal(*begins, []string{"BEGIN DEFERRED", "BEGIN IMMEDIATE", "BEGIN DEFERRED", "BEGIN IMMEDIATE"}) {
+				t.Fatalf("retry writes=%d transactions=%v", writes, *begins)
+			}
+			tscWant(t, s, r, 2, 2)
+		})
+	}
+}
+
+func TestSemanticCatchUp_EndGuardAndPropagationChildren(t *testing.T) {
+	for _, field := range []string{"unchanged", "last_start_off", "catch_up", "work_cap", "value_cap", "total"} {
+		t.Run(field, func(t *testing.T) {
+			dir := t.TempDir()
+			s, _, _ := tpTimedIn(t, dir)
+			other, _, _ := tpTimedIn(t, dir)
+			parent := tscJob(t, s, "edit-propagate", "pending")
+			if err := s.RecordSemanticOffStart(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.EnterSemanticCatchUp(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			r := store.SemanticCatchUpRecord{CatchUp: true, WorkCap: parent, Total: 1}
+			teExec(t, s, `UPDATE pending_work SET status='done' WHERE id=?`, parent)
+			// Propagation children are deliberately ordinary work above the cap.
+			tscJob(t, s, "embed", "pending")
+			tscJob(t, s, "chunk", "pending")
+			changed := false
+			begins, stop := tscWatch(t, s, func(a sqlite3.AuthorizerActionCode, name, _ string, state sqlite3.TxnState) sqlite3.AuthorizerReturnCode {
+				if a == sqlite3.AUTH_TRANSACTION && name == "ROLLBACK" && state == sqlite3.TXN_READ && !changed {
+					changed = true
+					switch field {
+					case "last_start_off":
+						r.LastStartOff = true
+					case "catch_up":
+						r.CatchUp = false
+					case "work_cap":
+						r.WorkCap++
+					case "value_cap":
+						r.ValueCap++
+					case "total":
+						r.Total++
+					}
+					tscRecord(t, other, r)
+				}
+				return sqlite3.AUTH_OK
+			})
+			active, err := s.RecheckSemanticCatchUp(t.Context())
+			stop()
+			wantActive := field == "work_cap" || field == "value_cap" || field == "total"
+			if err != nil || active != wantActive || !changed || !slices.Equal(*begins, []string{"BEGIN DEFERRED", "BEGIN IMMEDIATE"}) {
+				t.Fatalf("end active=%v err=%v changed=%v transactions=%v", active, err, changed, *begins)
+			}
+			r.CatchUp = wantActive
+			remaining := int64(0)
+			if field == "work_cap" {
+				remaining = 1
+			}
+			tscWant(t, s, r, remaining, 0)
+			if wantActive {
+				teExec(t, s, `UPDATE pending_work SET status='done' WHERE id<=?`, r.WorkCap)
+				if active, err := s.RecheckSemanticCatchUp(t.Context()); err != nil || active {
+					t.Fatalf("later end: %v, %v", active, err)
+				}
+				r.CatchUp = false
+				tscWant(t, s, r, 0, 0)
+			}
+			begins, stop = tscWatch(t, s, func(a sqlite3.AuthorizerActionCode, table, _ string, _ sqlite3.TxnState) sqlite3.AuthorizerReturnCode {
+				if a == sqlite3.AUTH_READ && (table == "pending_work" || table == "topic_values") {
+					return sqlite3.AUTH_DENY
+				}
+				return sqlite3.AUTH_OK
+			})
+			active, err = s.RecheckSemanticCatchUp(t.Context())
+			stop()
+			if err != nil || active || !slices.Equal(*begins, []string{"BEGIN DEFERRED"}) {
+				t.Fatalf("inactive check read work: %v, %v", active, err)
+			}
+			tscWant(t, s, r, 0, 0)
+		})
+	}
+}
+
+func TestSemanticCatchUp_FailuresRemainDurableAndRetry(t *testing.T) {
+	for _, failure := range []string{"entry count", "end count", "entry write", "cancel before commit", "end write"} {
+		t.Run(failure, func(t *testing.T) {
+			dir := t.TempDir()
+			s, _, _ := tpTimedIn(t, dir)
+			j := tscJob(t, s, "embed", "done")
+			r := store.SemanticCatchUpRecord{LastStartOff: true, CatchUp: true, WorkCap: j, Total: 3}
+			tscRecord(t, s, r)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			clear := func() {}
+			if failure == "entry write" || failure == "end write" {
+				s.DB().SetMaxOpenConns(1)
+				event := testkit.FaultEventInsert
+				if failure == "end write" {
+					event = testkit.FaultEventUpdate
+				}
+				clear = testkit.InstallFault(t, s, testkit.FaultSpec{Table: "semantic_catch_up", Event: event, When: testkit.FaultAfter, Name: "catch_up_abort", Message: "catch-up injected write failure"})
+			} else {
+				fired := false
+				tpAuthorizer(t, s, func(a sqlite3.AuthorizerActionCode, table, _, _, _ string) sqlite3.AuthorizerReturnCode {
+					if strings.HasSuffix(failure, " count") && a == sqlite3.AUTH_READ && table == "topic_values" {
+						fired = true
+						return sqlite3.AUTH_DENY
+					}
+					if failure == "cancel before commit" && a == sqlite3.AUTH_TRANSACTION && table == "ROLLBACK" {
+						fired = true
+						cancel()
+					}
+					return sqlite3.AUTH_OK
+				})
+				clear = func() {
+					tpAuthorizer(t, s, nil)
+					if !fired {
+						t.Error("failure boundary not reached")
+					}
+				}
+			}
+			var err error
+			if strings.HasPrefix(failure, "end ") {
+				active, e := s.RecheckSemanticCatchUp(ctx)
+				err = e
+				if !active {
+					t.Error("error reported completed episode")
+				}
+			} else {
+				err = s.EnterSemanticCatchUp(ctx)
+			}
+			clear()
+			if err == nil {
+				t.Fatal("injected failure succeeded")
+			}
+			if err := s.Close(); err != nil {
+				t.Fatal(err)
+			}
+			s, _ = tpOpenIn(t, dir)
+			tscWant(t, s, r, 0, 0)
+			if err := s.EnterSemanticCatchUp(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			r.LastStartOff = false
+			r.CatchUp = false
+			tscWant(t, s, r, 0, 0)
+		})
+	}
+}
+
+func TestSemanticCatchUp_EntryAccountingAndContinuation(t *testing.T) {
+	for _, tc := range []struct {
+		name                  string
+		active                bool
+		priorTotal, wantTotal int64
+	}{
+		{"inactive has no carried credit", false, 8, 4},
+		{"active carries completed work", true, 8, 10},
+		{"active credit clamps at zero", true, 1, 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _, _ := tpOpenTimed(t)
+			oldJob := tscJob(t, s, "chunk", "in_progress")
+			oldValue := tpDistinct(t, s, tpOwnerA, tpKeyOne, testkit.TopicEmbedSingle).ValueNumbers[0]
+			r := store.SemanticCatchUpRecord{LastStartOff: true, CatchUp: tc.active, WorkCap: oldJob, ValueCap: oldValue, Total: tc.priorTotal}
+			tscRecord(t, s, r)
+			newJob := tscJob(t, s, "embed", "pending")
+			newValue := tpDistinct(t, s, tpOwnerB, tpKeyTwo, testkit.TopicEmbedSingle).ValueNumbers[0]
+			if err := s.EnterSemanticCatchUp(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			r = store.SemanticCatchUpRecord{CatchUp: true, WorkCap: newJob, ValueCap: newValue, Total: tc.wantTotal}
+			tscWant(t, s, r, 2, 2)
+			tscJob(t, s, "chunk", "pending")
+			begins, stop := tscWatch(t, s, func(a sqlite3.AuthorizerActionCode, table, _ string, _ sqlite3.TxnState) sqlite3.AuthorizerReturnCode {
+				if a == sqlite3.AUTH_READ && (table == "pending_work" || table == "topic_values") {
+					return sqlite3.AUTH_DENY
+				}
+				return sqlite3.AUTH_OK
+			})
+			err := s.EnterSemanticCatchUp(t.Context())
+			stop()
+			if err != nil || !slices.Equal(*begins, []string{"BEGIN DEFERRED"}) {
+				t.Fatalf("continuation: %v, %v", err, *begins)
+			}
+			tscWant(t, s, r, 2, 2)
+		})
+	}
+	t.Run("empty entry resets caps to stored MAX", func(t *testing.T) {
+		s, _, _ := tpOpenTimed(t)
+		tscJob(t, s, "embed", "done")
+		tpDistinct(t, s, tpOwnerA, tpKeyOne, testkit.TopicEmbedSingle)
+		teExec(t, s, `DELETE FROM pending_work`)
+		teExec(t, s, `DELETE FROM topic_values`)
+		tscRecord(t, s, store.SemanticCatchUpRecord{LastStartOff: true, CatchUp: true, WorkCap: 1, ValueCap: 1, Total: 3})
+		if err := s.EnterSemanticCatchUp(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		tscWant(t, s, store.SemanticCatchUpRecord{Total: 3}, 0, 0)
+	})
+}
+
+func TestSemanticCatchUp_StoredAddsPublicationAndExpiredCleanup(t *testing.T) {
+	for _, scenario := range []string{"capped publication during end check", "expired before publication", "publish above cap during episode", "publish above cap after end"} {
+		t.Run(scenario, func(t *testing.T) {
+			dir := t.TempDir()
+			s, _, clock := tpTimedIn(t, dir)
+			publisher, _ := tpOpenIn(t, dir)
+			publisher.SetClock(clock.Now)
+			publisher.SetSleep(clock.Sleep)
+			model := testkit.UpgradeFakeModelIDAlpha
+			teModel(t, s, model)
+			base := tpDistinct(t, s, tpOwnerB, tpKeyTwo, testkit.TopicEmbedSingle).ValueNumbers[0]
+			above := strings.HasPrefix(scenario, "publish above cap")
+			enter := func() {
+				t.Helper()
+				if err := s.RecordSemanticOffStart(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				if err := s.EnterSemanticCatchUp(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if above {
+				enter()
+			}
+			a := tsBegin(t, publisher, tpKeyOne, testkit.TopicStoreBulkValues(testkit.TopicEmbedSingle))
+			tsReady(t, a)
+			value := tpInt(t, s.DB(), `SELECT value_number FROM topic_values WHERE staged_by=?`, a.Lease().StageID())
+			if !above {
+				enter()
+			}
+			r := store.SemanticCatchUpRecord{CatchUp: true, ValueCap: value, Total: 2}
+			if above {
+				r.ValueCap = base
+				r.Total = 1
+			}
+			tscWant(t, s, r, 0, r.Total)
+			work := teWork(t, s, store.TopicValueReadBound)
+			if !slices.Equal(teNumbers(work), []int64{base}) {
+				t.Fatal("unpublished addition became embedding eligible")
+			}
+			if scenario == "publish above cap during episode" {
+				if _, err := a.Publish(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				tscWant(t, s, r, 0, 1)
+			}
+			teWrite(t, s, teOutcome(work.Candidates[0], model, store.TopicEmbedSuccess))
+			if above {
+				if active, err := s.RecheckSemanticCatchUp(t.Context()); err != nil || active {
+					t.Fatalf("above-cap birth blocked end: %v, %v", active, err)
+				}
+				r.CatchUp = false
+				if scenario == "publish above cap after end" {
+					if _, err := a.Publish(t.Context()); err != nil {
+						t.Fatal(err)
+					}
+				}
+				tscWant(t, s, r, 0, 0)
+				if active, err := s.RecheckSemanticCatchUp(t.Context()); err != nil || active {
+					t.Fatalf("publication reopened episode: %v, %v", active, err)
+				}
+				if got := teNumbers(teWork(t, s, store.TopicValueReadBound)); !slices.Equal(got, []int64{value}) {
+					t.Fatalf("ordinary work disappeared: %v", got)
+				}
+				return
+			}
+			published := false
+			stop := func() {}
+			if scenario == "capped publication during end check" {
+				_, stop = tscWatch(t, s, func(action sqlite3.AuthorizerActionCode, name, _ string, tx sqlite3.TxnState) sqlite3.AuthorizerReturnCode {
+					if action == sqlite3.AUTH_TRANSACTION && name == "ROLLBACK" && tx == sqlite3.TXN_READ && !published {
+						if _, err := a.Publish(t.Context()); err != nil {
+							t.Fatal(err)
+						}
+						published = true
+					}
+					return sqlite3.AUTH_OK
+				})
+			}
+			active, err := s.RecheckSemanticCatchUp(t.Context())
+			stop()
+			if err != nil || !active {
+				t.Fatalf("stored unpublished value did not block end: %v, %v", active, err)
+			}
+			tscWant(t, s, r, 0, 1)
+			if scenario == "expired before publication" {
+				clock.Advance(3 * s.TopicLeasePeriod())
+				if _, err := s.SweepExpiredTopicLeases(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				if state := tlStageState(t, s.DB(), a.Lease().StageID()); state != store.TopicStageAbandoned {
+					t.Fatalf("expired stage=%s", state)
+				}
+				// Abandonment is final even while the row is physically retained.
+				tscWant(t, s, r, 0, 0)
+				if tpInt(t, s.DB(), `SELECT count(*) FROM topic_values WHERE value_number=?`, value) != 1 {
+					t.Fatal("expiry unexpectedly reclaimed the stored addition")
+				}
+				if active, err := s.RecheckSemanticCatchUp(t.Context()); err != nil || active {
+					t.Fatalf("abandoned addition blocked end: %v, %v", active, err)
+				}
+				r.CatchUp = false
+				// A capped stage cannot successfully publish after completion:
+				// while active it blocks end, and once abandoned it loses its lease.
+				if result, err := a.Publish(t.Context()); !errors.Is(err, store.ErrTopicLeaseLost) || result.Tx.Committed {
+					t.Fatalf("abandoned publication after end: committed=%v err=%v", result.Tx.Committed, err)
+				}
+				tscWant(t, s, r, 0, 0)
+				tscCleanup(t, s)
+				if tpInt(t, s.DB(), `SELECT count(*) FROM topic_values WHERE value_number=?`, value) != 0 {
+					t.Fatal("expired addition not reclaimed")
+				}
+			} else {
+				if !published {
+					t.Fatal("publication did not commit during the end check")
+				}
+				tscWant(t, s, r, 0, 1)
+				work = teWork(t, s, store.TopicValueReadBound)
+				if !slices.Equal(teNumbers(work), []int64{value}) {
+					t.Fatalf("published work: %v", teNumbers(work))
+				}
+				teWrite(t, s, teOutcome(work.Candidates[0], model, store.TopicEmbedSuccess))
+			}
+			if active, err := s.RecheckSemanticCatchUp(t.Context()); err != nil || active {
+				t.Fatalf("completed addition did not end: %v, %v", active, err)
+			}
+			r.CatchUp = false
+			tscWant(t, s, r, 0, 0)
+		})
+	}
+}
+
+func TestSemanticCatchUp_VectorDeletionOnRetiredAndLiveValues(t *testing.T) {
+	for _, tc := range []struct {
+		name, placement string
+		retired         bool
+	}{
+		{"retired/between end read and write", "during end", true},
+		{"retired/after end", "after end", true},
+		{"cancelled upgrade/active", "before end", false},
+		{"cancelled upgrade/between end read and write", "during end", false},
+		{"cancelled upgrade/after end", "after end", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			s, _, clock := tpTimedIn(t, dir)
+			other, _ := tpOpenIn(t, dir)
+			other.SetClock(clock.Now)
+			other.SetSleep(clock.Sleep)
+			old, incoming := testkit.UpgradeFakeModelIDAlpha, testkit.UpgradeFakeModelIDBeta
+			teModel(t, s, old)
+			if err := s.SetActiveModelID(t.Context(), old); err != nil {
+				t.Fatal(err)
+			}
+			var retiredID, retiredRows int64
+			if tc.retired {
+				seed := tpDistinct(t, s, tpOwnerA, tpKeyOne, testkit.TopicStoreDeleteVectorDeferredValues)
+				retiredID = tpTopicID(t, s, tpOwnerA, tpKeyOne)
+				retiredRows = int64(len(seed.ValueNumbers))
+				if _, err := s.TestOnlySeedTopicVectors(t.Context(), tpVectorSeed(tpOwnerA, old, seed.ValueNumbers, tpVectorOf)); err != nil {
+					t.Fatal(err)
+				}
+				if got := trmDelete(t, s, tpOwnerA, tpKeyOne); !got.Found || got.RowsDeleted || got.ValuesRemoved != retiredRows {
+					t.Fatalf("deferred Topic deletion: %+v", got)
+				}
+				// These retained rows have no removal/collapse marks: retirement
+				// comes from the deleted Topic, not a mark or a missing vector.
+				if n := tpInt(t, s.DB(), `SELECT count(*) FROM topic_values WHERE topic_id=? AND vector_model=?
+					AND removed=0 AND collapsed=0 AND removed_by IS NULL AND collapsed_by IS NULL`, retiredID, old); n != retiredRows {
+					t.Fatalf("retained unmarked old-model rows=%d want=%d", n, retiredRows)
+				}
+			}
+			live := tpDistinct(t, s, tpOwnerB, tpKeyTwo, testkit.TopicEmbedSingle).ValueNumbers[0]
+			if err := s.RecordSemanticOffStart(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.RecordTopicModelAtUpgradeStart(t.Context(), incoming); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.EnterSemanticCatchUp(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			r := store.SemanticCatchUpRecord{CatchUp: true, ValueCap: live, Total: 1}
+			tscWant(t, s, r, 0, 1)
+			// Ordinary work can record the incoming vector during message
+			// upgrade, before the Topic re-embed phase can start.
+			if state := tpassState(t, s); state.Phase != store.TopicPhaseMessageUpgrade || state.CurrentModel != incoming {
+				t.Fatalf("upgrade state: %+v", state)
+			}
+			work := teWork(t, s, testkit.TopicEmbedSingle)
+			if work.Model != incoming || !slices.Equal(teNumbers(work), []int64{live}) {
+				t.Fatalf("ordinary work during upgrade: %+v", work)
+			}
+			if got := teWrite(t, s, teOutcome(work.Candidates[0], incoming, store.TopicEmbedSuccess)); got.Applied != 1 || got.Discarded != 0 {
+				t.Fatalf("incoming vector outcome: %+v", got)
+			}
+			tscWant(t, s, r, 0, 0)
+			if tc.placement == "after end" {
+				if active, err := s.RecheckSemanticCatchUp(t.Context()); err != nil || active {
+					t.Fatalf("end before model transition: active=%v err=%v", active, err)
+				}
+				r.CatchUp = false
+				tscWant(t, s, r, 0, 0)
+			}
+			deleting, current := incoming, old
+			if tc.retired {
+				// A successful model transition can retire the old model while
+				// its deleted Topic's physical value/vector rows still remain.
+				if err := s.SetActiveModelID(t.Context(), incoming); err != nil {
+					t.Fatal(err)
+				}
+				if started, err := s.StartTopicReembedPhase(t.Context(), incoming); err != nil || !started {
+					t.Fatalf("start re-embed phase: started=%v err=%v", started, err)
+				}
+				check, err := s.CheckTopicReembedPhase(t.Context())
+				if err != nil || !check.InPhase || !check.Holds {
+					t.Fatalf("retired rows blocked phase: check=%+v err=%v", check, err)
+				}
+				if ended, err := s.EndTopicReembedPhase(t.Context(), check.PhaseNumber); err != nil || !ended {
+					t.Fatalf("end re-embed phase: ended=%v err=%v", ended, err)
+				}
+				deleting, current = old, incoming
+			} else if err := s.AbandonTopicModelUpgrade(t.Context(), old); err != nil {
+				t.Fatal(err)
+			}
+			if state := tpassState(t, s); state.Phase != store.TopicPhaseSteady || state.CurrentModel != current || !slices.Equal(state.ModelList, []string{deleting}) {
+				t.Fatalf("model reconciliation: %+v", state)
+			}
+			// An on-to-on start preserves the episode, including a cleared one.
+			if err := s.EnterSemanticCatchUp(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			tscWant(t, s, r, 0, 0)
+			wantRemaining := int64(1)
+			if tc.retired {
+				wantRemaining = 0
+			}
+			deleted := false
+			deleteVectors := func() {
+				t.Helper()
+				ctx, cancel := context.WithTimeout(t.Context(), testkit.ProbeBackstopTimeout)
+				defer cancel()
+				before := tpVectorCount(t, other.DB())
+				batch, err := other.RunTopicVectorDeletionBatch(ctx)
+				if err != nil || !batch.DidWork || batch.Ended || batch.RecordsCleared <= 0 || batch.VectorsRemoved != batch.RecordsCleared {
+					t.Fatalf("obsolete-vector batch: %+v err=%v", batch, err)
+				}
+				deleted = true
+				if got := tpVectorCount(t, other.DB()); got != before-batch.VectorsRemoved {
+					t.Fatalf("physical vectors=%d want=%d", got, before-batch.VectorsRemoved)
+				}
+				if n := tpInt(t, other.DB(), `SELECT count(*) FROM topic_values`); n != retiredRows+1 {
+					t.Fatalf("vector pass changed value population: %d want=%d", n, retiredRows+1)
+				}
+				if tc.retired {
+					// The elapsed-work guard may stop a batch early; require its
+					// actual committed clears, not a particular batch size.
+					if n := tpInt(t, other.DB(), `SELECT count(*) FROM topic_values WHERE topic_id=? AND vector_model IS NULL`, retiredID); n != batch.RecordsCleared {
+						t.Fatalf("retired NULL-vector records=%d want=%d", n, batch.RecordsCleared)
+					}
+				} else {
+					if batch.RowsCovered != 1 || batch.RecordsCleared != 1 {
+						t.Fatalf("single live value deletion: %+v", batch)
+					}
+					if row := teRead(t, other, live); row.Model.Valid || row.Failed {
+						t.Fatalf("live value after vector clear: %+v", row)
+					}
+				}
+				tscWant(t, other, r, 0, wantRemaining)
+			}
+			if tc.placement != "during end" {
+				deleteVectors()
+			}
+			begins, stop := tscWatch(t, s, func(action sqlite3.AuthorizerActionCode, name, _ string, tx sqlite3.TxnState) sqlite3.AuthorizerReturnCode {
+				if tc.placement == "during end" && !deleted && action == sqlite3.AUTH_TRANSACTION && name == "ROLLBACK" && tx == sqlite3.TXN_READ {
+					deleteVectors()
+				}
+				return sqlite3.AUTH_OK
+			})
+			active, err := s.RecheckSemanticCatchUp(t.Context())
+			stop()
+			wantActive := !tc.retired && tc.placement == "before end"
+			if err != nil || active != wantActive || !deleted {
+				t.Fatalf("end after deletion: active=%v want=%v deleted=%v err=%v", active, wantActive, deleted, err)
+			}
+			if tc.placement == "during end" && !slices.Equal(*begins, []string{"BEGIN DEFERRED", "BEGIN IMMEDIATE"}) {
+				t.Fatalf("end transaction sequence: %v", *begins)
+			}
+			r.CatchUp = wantActive
+			tscWant(t, s, r, 0, wantRemaining)
+			if !tc.retired {
+				// Accepted cancellation limit: a live capped value is outstanding
+				// again even if end already cleared the episode. Ordinary work
+				// restores its vector without changing the caps or total.
+				work = teWork(t, s, testkit.TopicEmbedSingle)
+				if work.Model != old || !slices.Equal(teNumbers(work), []int64{live}) {
+					t.Fatalf("ordinary work after cancellation: %+v", work)
+				}
+				if got := teWrite(t, s, teOutcome(work.Candidates[0], old, store.TopicEmbedSuccess)); got.Applied != 1 || got.Discarded != 0 {
+					t.Fatalf("replacement vector outcome: %+v", got)
+				}
+				tscWant(t, s, r, 0, 0)
+				if active, err := s.RecheckSemanticCatchUp(t.Context()); err != nil || active {
+					t.Fatalf("end after replacement: active=%v err=%v", active, err)
+				}
+				r.CatchUp = false
+				tscWant(t, s, r, 0, 0)
+			}
+		})
+	}
+}
+
+func TestSemanticCatchUp_StagedMarksAndCleanupAcrossReadWriteWindows(t *testing.T) {
+	for _, kind := range []string{"remove", "collapse"} {
+		for _, state := range []store.TopicStageState{store.TopicStageStaging, store.TopicStagePublished, store.TopicStageAbandoned} {
+			t.Run(kind+"/"+string(state), func(t *testing.T) {
+				dir := t.TempDir()
+				s, _, clock := tpTimedIn(t, dir)
+				other, _ := tpOpenIn(t, dir)
+				other.SetClock(clock.Now)
+				other.SetSleep(clock.Sleep)
+				teModel(t, s, testkit.UpgradeFakeModelIDAlpha)
+				var publish, release func() error
+				var stage, count, marked int64
+				if kind == "remove" {
+					values := testkit.TopicStoreBulkValues(testkit.TopicStoreRemoveDeferredValues + 1)
+					tpSeed(t, s, tpOwnerA, tpKeyOne, tpSeedValues(values))
+					r, id := tsrReady(t, s, tpKeyOne, values[:len(values)-1])
+					stage, count, marked = id, int64(len(values)), int64(len(values)-1)
+					publish = func() error { _, err := r.Publish(t.Context()); return err }
+					release = func() error { return r.Release(t.Context()) }
+				} else {
+					into, from, _ := testkit.TopicMergeCollapseSet(1, testkit.TopicMergeOverLimit)
+					testkit.SeedTopicMergeValues(t, s, tpOwnerA, into, from)
+					m := tsmReady(t, s, tmReq())
+					stage, count, marked = m.Lease().StageID(), int64(len(into)+len(from)), int64(len(from)-1)
+					publish = func() error { _, err := m.Publish(t.Context()); return err }
+					release = func() error { return m.Release(t.Context()) }
+				}
+				cap := tpInt(t, s.DB(), `SELECT max(value_number) FROM topic_values`)
+				switch state {
+				case store.TopicStagePublished:
+					if err := publish(); err != nil {
+						t.Fatal(err)
+					}
+					count -= marked
+				case store.TopicStageAbandoned:
+					if err := release(); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if got := tlStageState(t, s.DB(), stage); got != state {
+					t.Fatalf("stage=%s want=%s", got, state)
+				}
+				if err := s.RecordSemanticOffStart(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				cleaned := false
+				cleanup := func() {
+					t.Helper()
+					cleaned = true
+					tscCleanup(t, other)
+				}
+				// Abandoned marks are cleared between entry's read and write. Their
+				// removal cannot turn a counted value into new outstanding work.
+				_, stop := tscWatch(t, s, func(a sqlite3.AuthorizerActionCode, name, _ string, tx sqlite3.TxnState) sqlite3.AuthorizerReturnCode {
+					if state == store.TopicStageAbandoned && !cleaned && a == sqlite3.AUTH_TRANSACTION && name == "ROLLBACK" && tx == sqlite3.TXN_READ {
+						cleanup()
+					}
+					return sqlite3.AUTH_OK
+				})
+				err := s.EnterSemanticCatchUp(t.Context())
+				stop()
+				if err != nil {
+					t.Fatal(err)
+				}
+				r := store.SemanticCatchUpRecord{CatchUp: true, ValueCap: cap, Total: count}
+				tscWant(t, s, r, 0, count)
+				if active, err := s.RecheckSemanticCatchUp(t.Context()); err != nil || !active {
+					t.Fatalf("marks falsely ended episode: %v, %v", active, err)
+				}
+				if state == store.TopicStageStaging {
+					clock.Advance(3 * s.TopicLeasePeriod())
+					if _, err := other.SweepExpiredTopicLeases(t.Context()); err != nil {
+						t.Fatal(err)
+					}
+					if got := tlStageState(t, s.DB(), stage); got != store.TopicStageAbandoned {
+						t.Fatalf("expired mark stage=%s", got)
+					}
+					cleanup()
+					tscWant(t, s, r, 0, count)
+				}
+				// Complete only eligible values through real vector outcomes. In
+				// the published cases, committed marks remain untouched until cleanup.
+				ctx, cancel := context.WithTimeout(t.Context(), testkit.ProbeBackstopTimeout)
+				defer cancel()
+				for completed := int64(0); completed < count; {
+					work, err := s.SelectTopicEmbedWork(ctx, min(testkit.TopicEmbedMixedBatch, int(count-completed)))
+					if err != nil || len(work.Candidates) == 0 {
+						t.Fatalf("select completion after %d of %d values: candidates=%d err=%v", completed, count, len(work.Candidates), err)
+					}
+					outcomes := make([]store.TopicEmbedOutcome, len(work.Candidates))
+					for i, candidate := range work.Candidates {
+						outcomes[i] = teOutcome(candidate, work.Model, store.TopicEmbedSuccess)
+					}
+					got, err := s.WriteTopicEmbedOutcomes(ctx, outcomes)
+					if err != nil || got.Applied != len(outcomes) || got.Discarded != 0 {
+						t.Fatalf("complete values: applied=%d discarded=%d want=%d err=%v", got.Applied, got.Discarded, len(outcomes), err)
+					}
+					completed += int64(got.Applied)
+				}
+				tscWant(t, s, r, 0, 0)
+				beforeRows := tpInt(t, s.DB(), `SELECT count(*) FROM topic_values`)
+				// Committed marks are physically reclaimed after the zero snapshot,
+				// before its guarded clear. No cleanup write belongs to Catch-Up.
+				_, stop = tscWatch(t, s, func(a sqlite3.AuthorizerActionCode, name, _ string, tx sqlite3.TxnState) sqlite3.AuthorizerReturnCode {
+					if state == store.TopicStagePublished && !cleaned && a == sqlite3.AUTH_TRANSACTION && name == "ROLLBACK" && tx == sqlite3.TXN_READ {
+						cleanup()
+					}
+					return sqlite3.AUTH_OK
+				})
+				active, err := s.RecheckSemanticCatchUp(t.Context())
+				stop()
+				if err != nil || active || !cleaned {
+					t.Fatalf("cleanup/end active=%v cleaned=%v err=%v", active, cleaned, err)
+				}
+				r.CatchUp = false
+				tscWant(t, s, r, 0, 0)
+				if state == store.TopicStagePublished && tpInt(t, s.DB(), `SELECT count(*) FROM topic_values`) != beforeRows-marked {
+					t.Fatal("committed marked rows not reclaimed exactly")
+				}
+				if n := tpInt(t, s.DB(), `SELECT count(*) FROM topic_values WHERE removed_by=? OR collapsed_by=?`, stage, stage); n != 0 {
+					t.Fatalf("cleanup left %d stage marks", n)
+				}
+			})
+		}
+	}
+}
+
+func TestSemanticCatchUp_OperationsPreserveAllOtherData(t *testing.T) {
+	dir := t.TempDir()
+	s, _, _ := tpTimedIn(t, dir)
+	model := testkit.UpgradeFakeModelIDAlpha
+	teModel(t, s, model)
+	if err := s.SetActiveModelID(t.Context(), model); err != nil {
+		t.Fatal(err)
+	}
+	if err := availability.NewUpgradeStateWriter(s.DB()).SetInProgressFor(testkit.UpgradeFakeModelIDBeta, 2, 7); err != nil {
+		t.Fatal(err)
+	}
+	pending := tpDistinct(t, s, tpOwnerA, tpKeyOne, testkit.TopicEmbedSingle)
+	vector := tpDistinct(t, s, tpOwnerB, tpKeyTwo, testkit.TopicEmbedSingle)
+	if _, err := s.TestOnlySeedTopicVectors(t.Context(), tpVectorSeed(tpOwnerB, model, vector.ValueNumbers, tpVectorOf)); err != nil {
+		t.Fatal(err)
+	}
+	tscJob(t, s, "embed", "pending")
+	if err := s.RecordSemanticOffStart(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	for _, operation := range []string{"off", "entry", "positive end", "zero end"} {
+		if operation == "zero end" {
+			teExec(t, s, `UPDATE pending_work SET status='done'`)
+			work := teWork(t, s, testkit.TopicEmbedSingle)
+			if !slices.Equal(teNumbers(work), pending.ValueNumbers) {
+				t.Fatalf("completion candidate = %v, want %v", teNumbers(work), pending.ValueNumbers)
+			}
+			if got := teWrite(t, s, teOutcome(work.Candidates[0], work.Model, store.TopicEmbedSuccess)); got.Applied != 1 || got.Discarded != 0 {
+				t.Fatalf("completion was not applied: %+v", got)
+			}
+		}
+		before := testkit.ReadStartupSnapshot(t, dir)
+		_, stop := tscWatch(t, s, nil)
+		var err error
+		switch operation {
+		case "off":
+			err = s.RecordSemanticOffStart(t.Context())
+		case "entry":
+			err = s.EnterSemanticCatchUp(t.Context())
+		default:
+			var active bool
+			active, err = s.RecheckSemanticCatchUp(t.Context())
+			if active != (operation == "positive end") {
+				t.Errorf("%s active=%v", operation, active)
+			}
+		}
+		stop()
+		if err != nil {
+			t.Fatal(err)
+		}
+		after := testkit.ReadStartupSnapshot(t, dir)
+		delete(before.Rows, "semantic_catch_up")
+		delete(after.Rows, "semantic_catch_up")
+		if !reflect.DeepEqual(after, before) {
+			t.Fatalf("%s changed non-Catch-Up schema/data", operation)
 		}
 	}
 }

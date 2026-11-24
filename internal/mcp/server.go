@@ -1025,6 +1025,8 @@ func NewInProcess(ctx context.Context, deps Deps) (*InProcessSession, func(), er
 // manifest. Kept short: the model reads this to decide whether to
 // call the tool at all; the field-level docs live in the JSON schema.
 const queryToolDescription = "Browse or search items in the recall index (browse / lexical / semantic / hybrid). " +
+	"When semantic search is off, every mode but browse and lexical is refused, so use lexical or browse. " +
+	"The semantic/hybrid advice below applies when semantic search is on. " +
 	"With no text and no mode, returns the filtered items newest-first (browse). " +
 	"Browse does NOT rank. Each page returns at most k matches, fewer at the 20,000-character size limit; " +
 	"use cursor to continue to older matches. The browse result carries total_matching " +
@@ -1050,8 +1052,10 @@ const annotateToolDescription = "Attach tags and key/value entries to an item id
 	"No remove-flavored operation exists on this surface by design."
 
 const statusToolDescription = "Report the availability of the query and ingest paths as observed from the recall service. " +
-	"Two independent binary path states plus an optional in-progress upgrade progress fragment; " +
-	"the result is the shared availability.Status struct. Takes no arguments. " +
+	"Two independent binary path states plus optional upgrade or semantic Catch-Up progress. " +
+	"Catch-Up is shown while work remains, semantic search is on, the database and embedder are available, and no upgrade is in progress. " +
+	"Admin and open mode see progress counts; every other caller in a connector deployment, or under a config problem, sees only the in-progress flag. " +
+	"The result is the shared availability.Status struct. Takes no arguments. " +
 	"Always succeeds regardless of path state — a down path is data, not an error."
 
 // statusInputSchema has no properties: recall_status is a nullary tool.

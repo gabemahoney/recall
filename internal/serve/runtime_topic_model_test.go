@@ -1,7 +1,7 @@
 package serve_test
 
 // Scope: post-routing model reconciliation before
-// cleanup, and failed-start teardown. OpenRuntime's lack of
+// cleanup, semantic Catch-Up entry after settlement, and failed-start teardown. OpenRuntime's lack of
 // Topic work is checked in runtime_topic_cleanup_test.go.
 
 import (
@@ -34,6 +34,9 @@ func TestRuntimeTopicModel_ReconcilesBeforeCleanup(t *testing.T) {
 				t.Fatal("premise: no resolved embedder")
 			}
 			rec := testkit.RecordTopicTx(t, rt.Store)
+			if err := rt.Store.RecordSemanticOffStart(ctx); err != nil {
+				t.Fatal(err)
+			}
 			if err := rt.Store.SetActiveModelID(ctx, fake.ModelID); err != nil {
 				t.Fatal(err)
 			}
@@ -42,6 +45,15 @@ func TestRuntimeTopicModel_ReconcilesBeforeCleanup(t *testing.T) {
 			want := store.TopicEmbeddingState{CurrentModel: fake.ModelID, Phase: store.TopicPhaseSteady, ModelList: []string{}}
 			if err != nil || !reflect.DeepEqual(state, want) {
 				t.Fatalf("after start state=%+v, %v; want %+v", state, err, want)
+			}
+			if !semanticCatchUpSnapshot(t, rt.Store).Record.LastStartOff {
+				t.Fatal("Topic settlement entered Catch-Up prematurely")
+			}
+			if err := rt.StartSemanticCatchUp(ctx, sink); err != nil {
+				t.Fatal(err)
+			}
+			if semanticCatchUpSnapshot(t, rt.Store).Record.LastStartOff {
+				t.Fatal("settled startup skipped Catch-Up entry")
 			}
 			testkit.WaitTopicCleanupDone(t, dir)
 			records := rec.Records()
@@ -82,6 +94,9 @@ func TestRuntimeTopicModel_FailureStartsNoTopicWorkAndCloses(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := rt.Store.RecordSemanticOffStart(ctx); err != nil {
+		t.Fatal(err)
+	}
 	// Keep InstallFault's TEMP trigger on the connection reconciliation uses.
 	// The live context lets the active-model read succeed; only the Topic
 	// state UPDATE fails, after running inside its bookkeeping transaction.
@@ -100,6 +115,9 @@ func TestRuntimeTopicModel_FailureStartsNoTopicWorkAndCloses(t *testing.T) {
 		t.Fatalf("failed reconciliation=%v; want the injected Topic state write failure", err)
 	}
 	clear()
+	if !semanticCatchUpSnapshot(t, rt.Store).Record.LastStartOff {
+		t.Fatal("failed Topic settlement committed Catch-Up entry")
+	}
 	if err := rt.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -146,6 +164,9 @@ func TestRuntimeTopicModel_UpgradeResumeCancelAreCommittedBeforeReturn(t *testin
 				t.Fatal(err)
 			}
 			rec := testkit.RecordTopicTx(t, rt.Store)
+			if err := rt.Store.RecordSemanticOffStart(ctx); err != nil {
+				t.Fatal(err)
+			}
 			if err := rt.Store.SetActiveModelID(ctx, testkit.UpgradeFakeModelIDAlpha); err != nil {
 				t.Fatal(err)
 			}
@@ -163,6 +184,15 @@ func TestRuntimeTopicModel_UpgradeResumeCancelAreCommittedBeforeReturn(t *testin
 			got, err := rt.Store.ReadTopicEmbeddingState(ctx)
 			if err != nil || got.CurrentModel != tc.wantModel || got.Phase != tc.wantPhase {
 				t.Fatalf("state immediately on return=%+v, %v; want model %q phase %q", got, err, tc.wantModel, tc.wantPhase)
+			}
+			if !semanticCatchUpSnapshot(t, rt.Store).Record.LastStartOff {
+				t.Fatal("Topic settlement entered Catch-Up prematurely")
+			}
+			if err := rt.StartSemanticCatchUp(ctx, sink); err != nil {
+				t.Fatal(err)
+			}
+			if semanticCatchUpSnapshot(t, rt.Store).Record.LastStartOff {
+				t.Fatal("settled routing skipped Catch-Up entry")
 			}
 			if err := rt.Close(); err != nil {
 				t.Fatal(err)

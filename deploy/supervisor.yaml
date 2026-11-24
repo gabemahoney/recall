@@ -1,7 +1,9 @@
 # recall supervisor config. Read by `recall supervise run` at start; edits apply at the next start.
 # Launch parameters only, never a secret. Durations are Go duration strings (90s, 10m, 1h30m).
 # Unknown keys, empty values, missing required keys, relative paths, bad ports and bad durations are refused.
-# The embedder and chunker paths and embedder.model_id are left empty here: this file is refused until you fill them in.
+# Choose semantic_search: off in the effective state directory's model_config.yaml to run serve only.
+# While off, either sidecar section may be omitted; every present value is still validated.
+# The empty sidecar paths and embedder.model_id below are refused even while off: fill them in or remove both sections.
 
 serve:
   # Absolute state directory for serve; default: $RECALL_STATE_DIR, else $XDG_DATA_HOME/recall, else ~/.local/share/recall.
@@ -9,13 +11,13 @@ serve:
   # Loopback TCP port for serve's MCP Streamable HTTP surface (1-65535).
   mcp_port: 7318
 
-# Embedding sidecar (GPU build). serve.mcp_port, embedder.port and chunker.port must all differ.
+# Embedding sidecar (GPU build). While on, serve.mcp_port, embedder.port and chunker.port must all differ.
 embedder:
-  # Required: absolute path of the embedding sidecar's executable.
+  # Required while on: absolute path of the embedding sidecar's executable.
   binary:
-  # Required: absolute path of the recall-owned hub cache root holding the embedding model.
+  # Required while on: absolute path of the recall-owned hub cache root holding the embedding model.
   model:
-  # Required: hub model ID of the embedding model (never a local path: may not start with /, . or ~).
+  # Required while on: hub model ID of the embedding model (never a local path: may not start with /, . or ~).
   model_id:
   # Loopback TCP port (1-65535).
   port: 8080
@@ -32,9 +34,9 @@ embedder:
 
 # Chunking sidecar: llama.cpp's llama-server, its CPU build or a CUDA build (on the CPU by default; device_mode can put it on a GPU).
 chunker:
-  # Required: absolute path of the chunking sidecar's executable.
+  # Required while on: absolute path of the chunking sidecar's executable.
   binary:
-  # Required: absolute path of the chunking model; for a split model, its first part.
+  # Required while on: absolute path of the chunking model; for a split model, its first part.
   model:
   # Loopback TCP port (1-65535).
   port: 8081
@@ -54,7 +56,8 @@ chunker:
   # -sm or --split-mode is accepted; under cpu only -ngl/--gpu-layers/--n-gpu-layers 0 and -dev/--device none.
   # args: ["--ctx-size", "16384", "--parallel", "1", "--threads", "8"]
 
-# Readiness time bound (positive duration): how long serve's launch waits for both sidecars to answer their health endpoints before serve starts degraded.
+# Readiness time bound (positive duration): while on, how long serve's first launch waits for both sidecars before starting degraded.
+# While off, serve skips this wait.
 readiness_bound: 5m
 # How often the supervisor writes its heartbeat to the state directory.
 heartbeat_interval: 10s

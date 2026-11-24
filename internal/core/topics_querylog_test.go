@@ -497,30 +497,35 @@ func TestTopicsQueryLog_AdminConfigErrorGateAndAliasPresence(t *testing.T) {
 	}
 }
 
-// The terminal query refusal has no tier, but is still a logged Topic
-// refusal after caller/target/privacy checks have succeeded.
-func TestTopicsQueryLog_TierlessEmbeddingRefusalStillLogs(t *testing.T) {
+// Embedding refusals retain the normal Topic log row and companion.
+func TestTopicsQueryLog_EmbeddingRefusalsStillLog(t *testing.T) {
 	e, embed := semanticEnvTQ(t)
 	for _, stateDir := range []bool{false, true} {
 		for _, mode := range []string{core.TopicSearchModeSemantic, core.TopicSearchModeHybrid} {
-			r := testkit.TopicRequest{Op: testkit.TopicOpSearch, Text: testkit.TopicTextArg(testkit.TopicSemanticQuery), Mode: testkit.TopicModeArg(mode)}
-			fault := &queryFaultTE{Embedder: embed.Embedder, err: &core.BackendRejectedInputError{StatusCode: 413, Err: errors.New(testkit.TopicSemanticMeaning)}}
-			a, b := logCountsTQ(t, e.addEnvTO)
-			_, err := logRunTQ(context.Background(), e.addEnvTO, stateDir, r, core.DeclareCaller(e.owner), core.WithTopicSearchEmbedder(fault, nil))
-			if !errors.Is(err, core.ErrTopicQueryTooLong) {
-				t.Fatal(err)
-			}
-			if _, ok := core.TopicErrorTier(err); ok {
-				t.Fatal("terminal refusal unexpectedly has a tier")
-			}
-			logWantDeltaTQ(t, e.addEnvTO, a, b, 1)
-			rows, err := testkit.ReadQueryLog(context.Background(), e.fx.h.Store)
-			if err != nil {
-				t.Fatal(err)
-			}
-			last := rows[len(rows)-1]
-			if !last.TopicParamsJSON.Valid {
-				t.Fatal("refusal lost Topic companion")
+			for _, off := range []bool{false, true} {
+				r := testkit.TopicRequest{Op: testkit.TopicOpSearch, Text: testkit.TopicTextArg(testkit.TopicSemanticQuery), Mode: testkit.TopicModeArg(mode)}
+				fault := &queryFaultTE{Embedder: embed.Embedder, err: &core.BackendRejectedInputError{StatusCode: 413, Err: errors.New(testkit.TopicSemanticMeaning)}}
+				a, b := logCountsTQ(t, e.addEnvTO)
+				_, err := logRunTQ(context.Background(), e.addEnvTO, stateDir, r, core.DeclareCaller(e.owner), core.WithTopicSemanticSearch(!off), core.WithTopicSearchEmbedder(fault, nil))
+				want := core.ErrTopicQueryTooLong
+				if off {
+					want = core.ErrTopicSemanticSearchOff
+				}
+				if !errors.Is(err, want) {
+					t.Fatal(err)
+				}
+				if _, tiered := core.TopicErrorTier(err); tiered != off {
+					t.Fatalf("off=%v tiered=%v", off, tiered)
+				}
+				logWantDeltaTQ(t, e.addEnvTO, a, b, 1)
+				rows, err := testkit.ReadQueryLog(context.Background(), e.fx.h.Store)
+				if err != nil {
+					t.Fatal(err)
+				}
+				last := rows[len(rows)-1]
+				if !last.TopicParamsJSON.Valid {
+					t.Fatal("refusal lost Topic companion")
+				}
 			}
 		}
 	}
