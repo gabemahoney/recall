@@ -157,6 +157,11 @@ In `chunker.args` keep `--ctx-size 16384`,
 keep `--threads` well under `nproc`, and add no device flag
 ([Supervisor config file](docs/operator/supervisor-config.md)).
 
+To run the chunker on the embedder's GPU, set `device_mode: shared`; on a
+24 GB device also set `--max-batch-tokens 4096` in `embedder.args`, or the
+embedder runs out of memory beside the chunker, and Topic queries over that
+limit are refused whole ([Chunking sidecar](docs/operator/setup.md#5-chunking-sidecar-chunker)).
+
 ### 6. Write `model_config.yaml`
 
 Its `embedding_model` equals `embedder.model_id`
