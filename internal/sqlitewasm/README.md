@@ -50,6 +50,16 @@ amalgamation. The bundle retains the upstream compiler flags, exports,
 extensions and sqlite-vec registration recipe. Database formats, connection
 pooling and pragmas retain their contracts; no schema migration is required.
 
+## Runtime compilation cache
+
+The optional [SQLite compilation cache](../../docs/operator/serve.md#sqlite-compilation-cache)
+reuses native code across recall processes. `init.go` precompiles the bundled
+module before configuring the driver's one-shot initialization, so cache
+errors can fall back safely. A successful compile stays in the shared
+engine's memory cache for subsequent SQLite opens. The runtime retains the
+driver's core features and memory limits: 4096 WASM pages on 64-bit platforms,
+512 on 32-bit platforms.
+
 ## Rebuild and verify
 
 Run from the repository root on Linux x86-64. Prerequisites are Python 3 with

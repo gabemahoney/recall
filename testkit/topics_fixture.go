@@ -1497,7 +1497,7 @@ const (
 	TopicVectorSpaceRemovalStride = 4
 	TopicVectorSpaceSeveralChunks = (TopicVectorSpaceRemovalStride-1)*store.TopicChunkSlots + 1
 	TopicVectorSpaceReembedRounds = TopicVectorSpaceRemovalStride
-	// Leave enough real compaction batches to overlap fresh CLI process startup.
+	// Leave enough real compaction batches to sample individual CLI read overlap.
 	TopicVectorSpaceCLIReadPopulation = 2*TopicVectorSpaceRemovalStride*store.TopicChunkSlots + 1
 	// Generous CPU-load allowance for normally subsecond CLI reads during reclaim.
 	TopicVectorSpaceCLIReadBound = 10 * time.Second

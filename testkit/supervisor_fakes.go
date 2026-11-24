@@ -122,6 +122,9 @@ func EnsureSupervisorFakeBinaries() (SupervisorFakeBinaries, error) {
 			supervisorFakesErr = RequireNvidiaSMIStandIn(bins)
 		}
 		if supervisorFakesErr == nil {
+			supervisorFakesErr = warmRecallCompileCache(bins.RecallHook)
+		}
+		if supervisorFakesErr == nil {
 			supervisorFakesBins = bins
 		}
 	})

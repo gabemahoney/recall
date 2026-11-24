@@ -122,6 +122,7 @@ var RespawnLoopCarriedEnv = []string{
 	"RECALL_STATE_DIR",
 	"TMPDIR", "RECALL_QUERY_LOG", "RECALL_INVOCATION_LOG_CAP",
 	"RECALL_SECRETS_FILE",
+	"RECALL_SQLITE_COMPILE_CACHE_DIR",
 }
 
 // Stable fragments of the loop's and start command's output.

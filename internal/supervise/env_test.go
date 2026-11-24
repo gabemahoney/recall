@@ -48,6 +48,7 @@ import (
 	"time"
 
 	"github.com/gabemahoney/recall/internal/config"
+	"github.com/gabemahoney/recall/internal/sqlitewasm"
 	"github.com/gabemahoney/recall/internal/supervise"
 	"github.com/gabemahoney/recall/testkit"
 	"github.com/gabemahoney/recall/testkit/supervisorfake"
@@ -140,7 +141,7 @@ func TestChildEnvironmentsAreExactlyTheirAllowlists(t *testing.T) {
 			name: "runtime_lib_dir set", variant: testkit.SupervisorVariantFull, libDir: true, device: testkit.SupervisorFixtureGPUDevice,
 			secretsFile: true,
 			received: map[string][]string{
-				"serve":    {"HOME", "PATH", "LANG", "TMPDIR", "RECALL_TEI_ENDPOINT", "RECALL_LLM_ENDPOINT", "RECALL_INVOCATION_LOG_CAP", "XDG_CONFIG_HOME", "RECALL_SECRETS_FILE"},
+				"serve":    {"HOME", "PATH", "LANG", "TMPDIR", "RECALL_TEI_ENDPOINT", "RECALL_LLM_ENDPOINT", "RECALL_INVOCATION_LOG_CAP", "XDG_CONFIG_HOME", "RECALL_SECRETS_FILE", "RECALL_SQLITE_COMPILE_CACHE_DIR"},
 				"embedder": {"HOME", "PATH", "LANG", "HF_ENDPOINT", "LD_LIBRARY_PATH", "CUDA_VISIBLE_DEVICES"},
 				"chunker":  {"HOME", "PATH", "LANG", "CUDA_VISIBLE_DEVICES"},
 			},
@@ -148,7 +149,7 @@ func TestChildEnvironmentsAreExactlyTheirAllowlists(t *testing.T) {
 		{
 			name: "runtime_lib_dir unset", variant: testkit.SupervisorVariantMinimal, device: supervisorfake.MIGDevice0,
 			received: map[string][]string{
-				"serve":    {"HOME", "PATH", "LANG", "TMPDIR", "RECALL_TEI_ENDPOINT", "RECALL_LLM_ENDPOINT", "RECALL_INVOCATION_LOG_CAP", "XDG_CONFIG_HOME"},
+				"serve":    {"HOME", "PATH", "LANG", "TMPDIR", "RECALL_TEI_ENDPOINT", "RECALL_LLM_ENDPOINT", "RECALL_INVOCATION_LOG_CAP", "XDG_CONFIG_HOME", "RECALL_SQLITE_COMPILE_CACHE_DIR"},
 				"embedder": {"HOME", "PATH", "LANG", "HF_ENDPOINT", "CUDA_VISIBLE_DEVICES"},
 				"chunker":  {"HOME", "PATH", "LANG", "CUDA_VISIBLE_DEVICES"},
 			},
@@ -157,7 +158,7 @@ func TestChildEnvironmentsAreExactlyTheirAllowlists(t *testing.T) {
 			name: "chunker shared, chunker.runtime_lib_dir set", variant: testkit.SupervisorVariantMinimal, device: supervisorfake.MIGDevice0,
 			chunkerMode: config.ChunkerDeviceModeShared, chunkerLibDir: true, chunkerDevice: supervisorfake.MIGDevice0,
 			received: map[string][]string{
-				"serve":    {"HOME", "PATH", "LANG", "TMPDIR", "RECALL_TEI_ENDPOINT", "RECALL_LLM_ENDPOINT", "RECALL_INVOCATION_LOG_CAP", "XDG_CONFIG_HOME"},
+				"serve":    {"HOME", "PATH", "LANG", "TMPDIR", "RECALL_TEI_ENDPOINT", "RECALL_LLM_ENDPOINT", "RECALL_INVOCATION_LOG_CAP", "XDG_CONFIG_HOME", "RECALL_SQLITE_COMPILE_CACHE_DIR"},
 				"embedder": {"HOME", "PATH", "LANG", "HF_ENDPOINT", "CUDA_VISIBLE_DEVICES"},
 				"chunker":  {"HOME", "PATH", "LANG", "LD_LIBRARY_PATH", "CUDA_VISIBLE_DEVICES"},
 			},
@@ -221,6 +222,8 @@ func TestChildEnvAllowlistsArePinned(t *testing.T) {
 				"RECALL_INVOCATION_LOG_CAP pass-through",
 				"XDG_CONFIG_HOME pass-through",
 				"RECALL_SECRETS_FILE pass-through",
+				// Pin supervise's local name to the SQLite cache contract.
+				sqlitewasm.CompileCacheDirEnvVar + " pass-through",
 			},
 		},
 		{
@@ -326,6 +329,15 @@ func TestServeEnvironmentPassesSecretsLocatorsOnlyWhenSet(t *testing.T) {
 			name:  "config home only",
 			extra: map[string]string{config.ConfigHomeEnvVar: "/home/example/.config-alt"},
 			want:  []string{config.ConfigHomeEnvVar + "=/home/example/.config-alt"},
+		},
+		{
+			name:  "compilation cache path only",
+			extra: map[string]string{"RECALL_SQLITE_COMPILE_CACHE_DIR": "/tmp/example/sqlite-cache"},
+			want:  []string{"RECALL_SQLITE_COMPILE_CACHE_DIR=/tmp/example/sqlite-cache"},
+		},
+		{
+			name:  "compilation cache path empty",
+			extra: map[string]string{"RECALL_SQLITE_COMPILE_CACHE_DIR": ""},
 		},
 		{name: "both unset"},
 		{

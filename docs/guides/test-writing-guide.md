@@ -339,6 +339,10 @@ unpatched source rebuild
 
 ## Running
 
+Each full untagged or integration run should finish within 15 minutes of
+run time. The longer `go test` timeouts below are hang backstops, not runtime
+budgets.
+
 ```
 go build ./... && go vet ./...   # compile and vet
 go test ./...          # unit + untagged acceptance; no sidecars needed

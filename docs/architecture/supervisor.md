@@ -215,6 +215,9 @@ The status surfaces report the durable state as a supervisor block
 - `RECALL_CONNECTOR_BASE_URL`, the connectors' loopback-only test seam, is
   not on serve's allowlist, so supervised serve always calls production URLs
   ([ingester-slack.md](ingester-slack.md#the-base-url-override)).
+- `RECALL_SQLITE_COMPILE_CACHE_DIR` is an exact-name pass-through to serve
+  only, for the optional [SQLite compilation cache](../operator/serve.md#sqlite-compilation-cache).
+  Its native-code contents require a private, trusted directory.
 - `recall secrets check-exposure` searches the loop's, the supervisor's and
   each child's argv and environment for the secrets file's values, finding
   them only through recall-owned state (control record, `state.json`, the
@@ -302,8 +305,9 @@ recall's own bash scripts (`deploy/recall-supervise-loop`,
   `loop.lock`), then starts the loop with `setsid`, stdio on `/dev/null`, and
   an environment built from empty: a fixed `PATH` and `LANG`, `HOME`, the XDG
   variables, `RECALL_STATE_DIR`, and exactly the variables the supervisor
-  passes to serve (§10). The supervisor receives the loop's environment
-  unchanged. Rationale: the loop must outlive the session, carry none of its
+  passes to serve (§10), including the optional SQLite cache path. The
+  supervisor receives the loop's environment unchanged. Rationale: the loop
+  must outlive the session, carry none of its
   secrets, and resolve the same directories and config as a later `stop` and
   `status`; so a login start carries only what the desktop session sets.
 - **The autostart entry runs the start command** and does nothing a manual

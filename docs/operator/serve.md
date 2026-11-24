@@ -126,6 +126,24 @@ These rules are not stated there:
 - The `RECALL_FAKE_CALL_LOG_FILE` log contains input text, so use it only
   with test-owned placeholder data.
 
+### SQLite compilation cache
+
+`RECALL_SQLITE_COMPILE_CACHE_DIR` opts into a disk cache of compiled SQLite
+WASM. Unset or empty keeps the driver's uncached defaults. When set, recall
+eagerly precompiles SQLite at process startup, even for `--help`; a warm
+cache avoids recompilation but still costs cache loading. This is a runtime
+cache, separate from Go's build cache. SQLite's memory limits stay unchanged.
+
+The directory must be private and trusted: it holds native machine code.
+Neither it nor its contents may be writable or replaceable by untrusted
+users. recall does not validate ownership or permissions. Any cache or
+precompilation error (including setup, loading, deserialization or writing)
+discards the cache before driver initialization. recall then uses uncached
+compilation and prints this fixed warning:
+`recall: SQLite compilation cache unavailable; using uncached compilation`.
+The supervisor passes this optional path to serve, and the start command
+carries it through the respawn loop; neither sidecar receives it.
+
 ## Release validation
 
 Lexical-Only deployments use the

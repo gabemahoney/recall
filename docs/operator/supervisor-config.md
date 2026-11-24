@@ -245,6 +245,7 @@ serve:
 | `RECALL_INVOCATION_LOG_CAP` | Passed through |
 | `XDG_CONFIG_HOME` | Passed through (locates the secrets file; a path, never a secret) |
 | `RECALL_SECRETS_FILE` | Passed through (the secrets-file path override; never a secret) |
+| `RECALL_SQLITE_COMPILE_CACHE_DIR` | Passed through ([private, trusted SQLite compilation cache](serve.md#sqlite-compilation-cache)) |
 
 `RECALL_CONNECTOR_BASE_URL` (see [Starting `recall serve`](serve.md)) is
 never passed, so supervised serve always calls the connectors' production
