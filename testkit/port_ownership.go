@@ -30,6 +30,7 @@ package testkit
 import (
 	"errors"
 	"fmt"
+	"syscall"
 	"time"
 
 	"github.com/gabemahoney/recall/internal/supervise"
@@ -123,6 +124,8 @@ func LoopbackPortHolder(pid, port int) (PortHolder, error) {
 //     exited (it may have refused to start for another reason and the
 //     port been taken meanwhile), so a caller deciding whether pid lost
 //     its port reads pid's own output for that (ServePortLost).
+//   - pid's process state cannot be read and the kernel does not confirm
+//     its exit: wraps the read error, neither sentinel, and ends the wait.
 //   - pid still running at the deadline while another process holds the
 //     port and pid holds none: wraps ErrPortLost.
 //   - pid still running at the deadline otherwise (it holds the port but
@@ -131,14 +134,34 @@ func LoopbackPortHolder(pid, port int) (PortHolder, error) {
 //     bound to the port without listening, which can still refuse pid's
 //     bind; a caller reads pid's own output for that too (ServePortLost).
 func WaitPortOwned(pid, port int, timeout time.Duration, ready func() bool) error {
-	deadline := time.Now().Add(timeout)
-	for {
-		holder, err := LoopbackPortHolder(pid, port)
-		if processGone(pid) {
+	return waitPortOwned(pid, port, timeout, ready, ReadProcStat, LoopbackPortHolder)
+}
+
+// The readers let tests reproduce an inaccessible proc filesystem without
+// changing the host's mounts or permissions.
+func waitPortOwned(pid, port int, timeout time.Duration, ready func() bool, readStat func(int) (ProcStat, error), portHolder func(int, int) (PortHolder, error)) error {
+	checkProcess := func(holder PortHolder) error {
+		gone, err := processGone(pid, readStat)
+		if err != nil {
+			return fmt.Errorf("pid %d not ready on 127.0.0.1:%d: read process state: %w", pid, port, err)
+		}
+		if gone {
 			return processExitedError(pid, port, holder)
 		}
+		return nil
+	}
+	deadline := time.Now().Add(timeout)
+	for {
+		holder, err := portHolder(pid, port)
+		if err := checkProcess(holder); err != nil {
+			return err
+		}
 		if holder == PortHeldByProcess && ready() {
-			if again, _ := LoopbackPortHolder(pid, port); again == PortHeldByProcess && !processGone(pid) {
+			again, _ := portHolder(pid, port)
+			if err := checkProcess(again); err != nil {
+				return err
+			}
+			if again == PortHeldByProcess {
 				return nil
 			}
 		}
@@ -146,8 +169,8 @@ func WaitPortOwned(pid, port int, timeout time.Duration, ready func() bool) erro
 			// pid may have exited since the liveness read above, during
 			// ready or just after; that is an exit, never a lost port or a
 			// timeout.
-			if processGone(pid) {
-				return processExitedError(pid, port, holder)
+			if err := checkProcess(holder); err != nil {
+				return err
 			}
 			switch {
 			case err != nil:
@@ -171,9 +194,16 @@ func processExitedError(pid, port int, holder PortHolder) error {
 	return fmt.Errorf("pid %d: %w", pid, ErrProcessExited)
 }
 
-// processGone reports whether pid has exited: a zombie awaiting its
-// reaper, or no longer in /proc.
-func processGone(pid int) bool {
-	st, err := ReadProcStat(pid)
-	return err != nil || st.State == 'Z' || st.State == 'X'
+// processGone recognizes zombies and dead processes. A missing /proc entry
+// alone is not proof of exit: a sandbox can expose a different PID namespace.
+// Signal zero sends no signal; ESRCH confirms that pid is actually gone.
+func processGone(pid int, readStat func(int) (ProcStat, error)) (bool, error) {
+	st, err := readStat(pid)
+	if err != nil {
+		if pid > 0 && errors.Is(syscall.Kill(pid, 0), syscall.ESRCH) {
+			return true, nil
+		}
+		return false, err
+	}
+	return st.State == 'Z' || st.State == 'X', nil
 }

@@ -38,6 +38,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gabemahoney/recall/internal/config"
@@ -236,56 +237,73 @@ func TestRuntimeTopicBackground_OpenRuntimeAloneStartsNothing(t *testing.T) {
 func TestRuntimeTopicBackground_CloseLetsTheInFlightWorkEndBeforeTheStoreCloses(t *testing.T) {
 	for _, enabled := range []bool{true, false} {
 		t.Run(fmt.Sprint("semantic search ", enabled), func(t *testing.T) {
-			dir := t.TempDir()
-			testkit.SeedTopicBackgroundWork(t, dir)
-			rt, sink, ctx := rtcOpen(t, dir, serve.WithSemanticSearch(enabled))
+			synctest.Test(t, func(t *testing.T) {
+				dir := t.TempDir()
+				testkit.SeedTopicBackgroundWork(t, dir)
+				rt, ctx := testkit.NewTopicRuntime(t, dir, func(rt *serve.Runtime) {
+					serve.WithSemanticSearch(enabled)(rt)
+					serve.SetWorkerStopTimeout(rt, waitBudget)
+				})
+				sink := &lockedBuffer{}
 
-			var mu sync.Mutex
-			var recs []store.TopicTxStats
-			entered, release := make(chan struct{}), make(chan struct{})
-			var once sync.Once
-			rt.Store.SetTopicTxObserver(func(r store.TopicTxStats) {
+				synctest.Wait()
+				var mu sync.Mutex
+				var recs []store.TopicTxStats
+				entered, release := make(chan struct{}), make(chan struct{})
+				var once sync.Once
+				rt.Store.SetTopicTxObserver(func(r store.TopicTxStats) {
+					mu.Lock()
+					recs = append(recs, r)
+					mu.Unlock()
+					if (r.Kind == store.TopicTxCleanup || r.Kind == store.TopicTxChunkDeletion || r.Kind == store.TopicTxCompaction) && r.Committed && !r.EarlyAttempt {
+						once.Do(func() {
+							close(entered)
+							<-release
+						})
+					}
+				})
+				var releaseOnce sync.Once
+				t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+
+				rtcStart(t, rt, ctx, startup.KindNormalStartup, sink)
+				select {
+				case <-entered:
+				case <-time.After(waitBudget):
+					t.Fatal("the loop committed no transaction")
+				}
+				db := rt.Store.DB()
+				closed := make(chan error, 1)
+				go func() { closed <- rt.Close() }()
+				synctest.Wait()
+				select {
+				case err := <-closed:
+					t.Fatalf("Close returned %v while a transaction of the loop was in flight", err)
+				default:
+				}
+				// DB.Close can itself wait for a connection: a blocked Close
+				// alone does not prove the worker was joined first.
+				probeCtx, cancel := context.WithTimeout(t.Context(), waitBudget)
+				if err := db.PingContext(probeCtx); err != nil {
+					t.Errorf("store closed before the held worker joined: %v", err)
+				}
+				cancel()
+				releaseOnce.Do(func() { close(release) })
+				select {
+				case err := <-closed:
+					if err != nil {
+						t.Errorf("Close: %v", err)
+					}
+				case <-time.After(waitBudget):
+					t.Fatal("Close did not return once the loop was let go")
+				}
+
+				if strings.Contains(sink.String(), rtcFailure) {
+					t.Errorf("the log sink shows a worker failure after Close:\n%s", sink.String())
+				}
 				mu.Lock()
-				recs = append(recs, r)
-				mu.Unlock()
-				if (r.Kind == store.TopicTxCleanup || r.Kind == store.TopicTxChunkDeletion || r.Kind == store.TopicTxCompaction) && r.Committed && !r.EarlyAttempt {
-					once.Do(func() {
-						close(entered)
-						<-release
-					})
-				}
+				defer mu.Unlock()
+				testkit.CheckTopicTxUntagged(t, recs)
 			})
-			t.Cleanup(func() { once.Do(func() { close(release) }) })
-
-			rtcStart(t, rt, ctx, startup.KindNormalStartup, sink)
-			select {
-			case <-entered:
-			case <-time.After(waitBudget):
-				t.Fatal("the loop committed no transaction")
-			}
-			closed := make(chan error, 1)
-			go func() { closed <- rt.Close() }()
-			select {
-			case err := <-closed:
-				t.Fatalf("Close returned %v while a transaction of the loop was in flight", err)
-			default:
-			}
-			close(release)
-			select {
-			case err := <-closed:
-				if err != nil {
-					t.Errorf("Close: %v", err)
-				}
-			case <-time.After(waitBudget):
-				t.Fatal("Close did not return once the loop was let go")
-			}
-
-			if strings.Contains(sink.String(), rtcFailure) {
-				t.Errorf("the log sink shows a worker failure after Close:\n%s", sink.String())
-			}
-			mu.Lock()
-			defer mu.Unlock()
-			testkit.CheckTopicTxUntagged(t, recs)
 		})
 	}
 }

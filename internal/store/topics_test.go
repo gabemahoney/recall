@@ -86,7 +86,9 @@ import (
 
 	"github.com/gabemahoney/recall/internal/availability"
 	"github.com/gabemahoney/recall/internal/config"
+	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/store"
+	"github.com/gabemahoney/recall/internal/worker"
 	"github.com/gabemahoney/recall/testkit"
 )
 
@@ -4692,15 +4694,13 @@ func TestTopicStatus_BacklogSparseCorrections(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// Fail while both values are live, then restore the fixture's removed
+	// prefix. Only the live failure corrects the status totals.
+	teExec(t, s, `UPDATE topic_values SET removed=0 WHERE value_number=?`, w.numbers[0])
+	teRefuse(t, s, a, w.numbers[0], w.numbers[7])
+	teExec(t, s, `UPDATE topic_values SET removed=1 WHERE value_number=?`, w.numbers[0])
 	if err := s.RecordTopicModelAtUpgradeStart(ctx, b); err != nil {
 		t.Fatal(err)
-	}
-	// The fixture's first value is removed, while its last first-Topic
-	// value is live. Both were first embedded before the upgrade.
-	for _, num := range []int64{w.numbers[0], w.numbers[7]} {
-		if _, err := s.DB().Exec(`UPDATE topic_values SET failed = 1, retry_due_ms = ? WHERE value_number = ?`, testkit.TopicStoreClockBase.UnixMilli(), num); err != nil {
-			t.Fatal(err)
-		}
 	}
 	for _, phase := range []string{store.TopicPhaseMessageUpgrade, store.TopicPhaseReembed} {
 		if phase == store.TopicPhaseReembed {
@@ -7782,10 +7782,18 @@ func TestTopicAwaitingPurge_AllWriteKindsAndCleanup(t *testing.T) {
 				}
 				tpAwaiting(t, s, tpOwnerA, want)
 			}
+			cleanupCtx, cancel := context.WithTimeout(t.Context(), testkit.TopicPauseWaitDeadline)
+			defer cancel()
 			for {
-				_, _, found := tcuStep(t, s)
+				work, found, err := s.FindTopicCleanup(cleanupCtx)
+				if err != nil {
+					t.Fatalf("find clean-up: %v", err)
+				}
 				if !found {
 					break
+				}
+				if _, err := s.RunTopicCleanupBatch(cleanupCtx, work); err != nil {
+					t.Fatalf("clean-up %s: %v", work.Kind, err)
 				}
 			}
 			tpAwaiting(t, s, tpOwnerA, 0)
@@ -7944,10 +7952,11 @@ func TestTopicKNN_EmptyScopesNoModelAndAwaitingReembedding(t *testing.T) {
 			owner   string
 			key     store.TopicSeedKey
 			pending int64
-		}{{tpOwnerA, tpKeyOne, int64(len(seed.ValueNumbers))}, {tpOwnerA, tpKeyTwo, 0}, {tpOwnerB, store.TopicSeedKey{}, 0}} {
+			form    store.TopicKNNForm
+		}{{tpOwnerA, tpKeyOne, int64(len(seed.ValueNumbers)), store.TopicKNNInSet}, {tpOwnerA, tpKeyTwo, 0, ""}, {tpOwnerB, store.TopicSeedKey{}, 0, ""}} {
 			before := len(rec.Records())
 			p := tpKNN(t, s, tc.owner, tc.key, tpVectorOf(0), 1)
-			if p.Model != model || p.NotYetSearchable != tc.pending || len(p.Hits) != 0 || p.Statements != 0 || len(rec.Records()) != before {
+			if p.Form != tc.form || p.Model != model || p.NotYetSearchable != tc.pending || len(p.Hits) != 0 || p.Statements != 0 || len(rec.Records()) != before {
 				t.Fatalf("empty/model read %+v", p)
 			}
 		}
@@ -7956,7 +7965,7 @@ func TestTopicKNN_EmptyScopesNoModelAndAwaitingReembedding(t *testing.T) {
 		t.Fatal(err)
 	}
 	tpDistinct(t, s, tpOwnerA, tpKeys3, 1)
-	if empty := tpKNN(t, s, tpOwnerA, tpKeys3, tpVectorOf(seed.ValueNumbers[0]), 1); len(empty.Hits) != 0 || empty.Statements != 0 {
+	if empty := tpKNN(t, s, tpOwnerA, tpKeys3, tpVectorOf(seed.ValueNumbers[0]), 1); empty.Form != store.TopicKNNInSet || len(empty.Hits) != 0 || empty.Statements != 0 {
 		t.Fatal("empty IN-set widened to another Topic")
 	}
 	before := tpKNN(t, s, tpOwnerA, tpKeyOne, tpVectorOf(0), 1)
@@ -7968,14 +7977,12 @@ func TestTopicKNN_EmptyScopesNoModelAndAwaitingReembedding(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(before.Hits, after.Hits) || after.NotYetSearchable != 0 || status.AwaitingReembed != int64(len(seed.ValueNumbers)) {
+	if before.Form != store.TopicKNNInSet || after.Form != store.TopicKNNInSet || !reflect.DeepEqual(before.Hits, after.Hits) || after.NotYetSearchable != 0 || status.AwaitingReembed != int64(len(seed.ValueNumbers)) {
 		t.Fatalf("awaiting vector lost rank: %+v status %+v", after, status)
 	}
-	if _, err := s.DB().ExecContext(ctx, `UPDATE topic_values SET failed = 1, retry_due_ms = ? WHERE value_number = ?`, testkit.TopicStoreClockBase.UnixMilli(), seed.ValueNumbers[0]); err != nil {
-		t.Fatal(err)
-	}
+	teRefuse(t, s, testkit.UpgradeFakeModelIDAlpha, seed.ValueNumbers[0])
 	failed := tpKNN(t, s, tpOwnerA, tpKeyOne, tpVectorOf(0), 1)
-	if !reflect.DeepEqual(failed.Hits, before.Hits) || failed.NotYetSearchable != 0 {
+	if failed.Form != store.TopicKNNInSet || !reflect.DeepEqual(failed.Hits, before.Hits) || failed.NotYetSearchable != 0 {
 		t.Fatal("failed current-vector value stopped ranking")
 	}
 }
@@ -8019,10 +8026,18 @@ func TestTopicAwaitingPurge_MergePublishAbandonAndCompletion(t *testing.T) {
 				}
 				tpAwaiting(t, s, tpOwnerA, want)
 				tpAwaiting(t, s, tpOwnerB, 0)
+				cleanupCtx, cancel := context.WithTimeout(t.Context(), testkit.TopicPauseWaitDeadline)
+				defer cancel()
 				for {
-					_, _, found := tcuStep(t, s)
+					work, found, err := s.FindTopicCleanup(cleanupCtx)
+					if err != nil {
+						t.Fatalf("find clean-up: %v", err)
+					}
 					if !found {
 						break
+					}
+					if _, err := s.RunTopicCleanupBatch(cleanupCtx, work); err != nil {
+						t.Fatalf("clean-up %s: %v", work.Kind, err)
 					}
 				}
 				tpAwaiting(t, s, tpOwnerA, 0)
@@ -8060,6 +8075,49 @@ func teWrite(t *testing.T, s *store.Store, out ...store.TopicEmbedOutcome) store
 	}
 	return r
 }
+
+// teRefuse records fake-refused inputs within one Topic through the worker's classifier and
+// production outcome writer. It does not run selection: these store tests
+// deliberately exercise outcomes for saved candidates and backlog members.
+func teRefuse(t *testing.T, s *store.Store, model string, numbers ...int64) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), testkit.TopicPauseWaitDeadline)
+	defer cancel()
+	concepts, err := testkit.NewFakeConceptTable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var embedder *testkit.UpgradeFakeEmbedder
+	for batch := range slices.Chunk(numbers, worker.TopicEmbedMaxInputs) {
+		var outcomes []store.TopicEmbedOutcome
+		for _, number := range batch {
+			var c store.TopicEmbedCandidate
+			if err := s.DB().QueryRowContext(ctx, `SELECT o.owner,v.value_number,v.topic_id,tp.key_version,v.bytes
+				FROM topic_values v JOIN topic_owners o USING(owner_id)
+				JOIN topics tp ON tp.topic_id=v.topic_id WHERE v.value_number=?`, number).
+				Scan(&c.Owner, &c.ValueNumber, &c.TopicID, &c.KeyVersion, &c.Bytes); err != nil {
+				t.Fatal(err)
+			}
+			c.Keys = tpStrings(t, s.DB(), `SELECT written FROM topic_keys WHERE topic_id=? ORDER BY place`, c.TopicID)
+			if embedder == nil {
+				embedder, err = testkit.NewUpgradeFakeEmbedder(model, concepts, testkit.UpgradeFakeInputFailure(c.Keys[0], false))
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			vectors, err := embedder.Embed(core.WithNoTruncation(ctx), []string{core.TopicEmbeddingText(c.Keys, string(c.Bytes))})
+			if class := worker.ClassifyTopicEmbed(ctx, 1, vectors, err); class != worker.TopicEmbedRefused {
+				t.Fatalf("fake refusal classified %s: %v", class, err)
+			}
+			outcomes = append(outcomes, teOutcome(c, model, store.TopicEmbedRefused))
+		}
+		got, err := s.WriteTopicEmbedOutcomes(ctx, outcomes)
+		if err != nil || got.Applied != len(batch) || got.Discarded != 0 {
+			t.Fatalf("refused outcomes: %+v, %v; want %d applied", got, err, len(batch))
+		}
+	}
+}
+
 func teExec(t *testing.T, s *store.Store, q string, args ...any) {
 	t.Helper()
 	if _, err := s.DB().Exec(q, args...); err != nil {
@@ -8280,62 +8338,71 @@ func TestTopicEmbedWork_RemovedCapProgressAndReadFacts(t *testing.T) {
 }
 
 func TestTopicEmbedWork_ExcludedDuePrefixAndManyPhaseGroups(t *testing.T) {
-	s, rec, clock := tpOpenTimed(t)
-	ctx := context.Background()
-	model := testkit.UpgradeFakeModelIDBeta
-	teModel(t, s, model)
-	seed := tpDistinct(t, s, tpOwnerA, tpKeyOne, testkit.TopicEmbedPrefix+testkit.TopicEmbedSingle)
-	// Distinct abandoned-model/outcome groups in inverse age order defeat
-	// bounded group enumeration; the oldest remains globally first.
-	teExec(t, s, `UPDATE topic_values SET vector_model=?,vector_key_version=1,first_outcome_phase=?-value_number`, testkit.UpgradeFakeModelIDAlpha, seed.ValueNumbers[len(seed.ValueNumbers)-1]+1)
-	if got := teNumbers(teWork(t, s, testkit.TopicEmbedSingle)); !slices.Equal(got, seed.ValueNumbers[:1]) {
-		t.Fatalf("many groups: %v", got)
-	}
-	// All earlier failures are non-live and due before the eligible tail.
-	teExec(t, s, `UPDATE topic_values SET failed=1,retry_due_ms=?,removed=CASE WHEN value_number<? THEN 1 ELSE 0 END`, clock.Now().UnixMilli(), seed.ValueNumbers[len(seed.ValueNumbers)-1])
-	if got := teNumbers(teWork(t, s, testkit.TopicEmbedSingle)); !slices.Equal(got, seed.ValueNumbers[len(seed.ValueNumbers)-1:]) {
-		t.Fatalf("due prefix: %v", got)
-	}
-	for _, r := range tsOfKind(rec, store.TopicTxWorkerSelection) {
-		if r.ValueRowsRead != int64(len(seed.ValueNumbers)) {
-			t.Fatal("owner entries reread or skipped")
+	t.Run("many groups and removed due prefix", func(t *testing.T) {
+		s, rec, clock := tpOpenTimed(t)
+		model := testkit.UpgradeFakeModelIDBeta
+		teModel(t, s, model)
+		seed := tpDistinct(t, s, tpOwnerA, tpKeyOne, testkit.TopicEmbedPrefix+testkit.TopicEmbedSingle)
+		// Inverse outcome age defeats bounded group enumeration.
+		teExec(t, s, `UPDATE topic_values SET vector_model=?,vector_key_version=1,first_outcome_phase=?-value_number`, testkit.UpgradeFakeModelIDAlpha, seed.ValueNumbers[len(seed.ValueNumbers)-1]+1)
+		if got := teNumbers(teWork(t, s, testkit.TopicEmbedSingle)); !slices.Equal(got, seed.ValueNumbers[:1]) {
+			t.Fatalf("many groups: %v", got)
 		}
-	}
-	if err := s.RecordTopicModelAtUpgradeStart(ctx, testkit.UpgradeFakeModelIDGamma); err != nil {
-		t.Fatal(err)
-	}
-	// More than one read bound of live backlog entries must never hide
-	// eligible work, in either upgrade phase and either pending/failed tier.
-	last := seed.ValueNumbers[len(seed.ValueNumbers)-1]
+		teRefuse(t, s, model, seed.ValueNumbers...)
+		teExec(t, s, `UPDATE topic_values SET removed=1 WHERE value_number<?`, seed.ValueNumbers[len(seed.ValueNumbers)-1])
+		clock.Advance(time.Minute)
+		if got := teNumbers(teWork(t, s, testkit.TopicEmbedSingle)); !slices.Equal(got, seed.ValueNumbers[len(seed.ValueNumbers)-1:]) {
+			t.Fatalf("due prefix: %v", got)
+		}
+		for _, r := range tsOfKind(rec, store.TopicTxWorkerSelection) {
+			if r.ValueRowsRead != int64(len(seed.ValueNumbers)) {
+				t.Fatal("owner entries reread or skipped")
+			}
+		}
+	})
+	// Each case starts fresh: pending and failed tiers retain the same
+	// over-bound live backlog prefix without resetting failure state by SQL.
 	for _, phase := range []string{store.TopicPhaseMessageUpgrade, store.TopicPhaseReembed} {
-		if phase == store.TopicPhaseReembed {
-			if _, err := s.StartTopicReembedPhase(ctx, testkit.UpgradeFakeModelIDGamma); err != nil {
-				t.Fatal(err)
-			}
-		}
 		for _, failed := range []bool{false, true} {
-			teExec(t, s, `UPDATE topic_values SET removed=0,first_outcome_phase=0,failed=0,retry_due_ms=NULL`)
-			if failed {
-				teExec(t, s, `UPDATE topic_values SET failed=1,retry_due_ms=?`, clock.Now().UnixMilli())
-				teExec(t, s, `UPDATE topic_values SET first_outcome_phase=1 WHERE value_number=?`, last)
-			} else {
+			t.Run(fmt.Sprintf("%s/failed=%t", phase, failed), func(t *testing.T) {
+				s, rec, clock := tpOpenTimed(t)
+				ctx := t.Context()
+				a, b := testkit.UpgradeFakeModelIDAlpha, testkit.UpgradeFakeModelIDGamma
+				teModel(t, s, a)
+				seed := tpDistinct(t, s, tpOwnerA, tpKeyOne, testkit.TopicEmbedPrefix+testkit.TopicEmbedSingle)
+				if _, err := s.TestOnlySeedTopicVectors(ctx, tpVectorSeed(tpOwnerA, a, seed.ValueNumbers, tpVectorOf)); err != nil {
+					t.Fatal(err)
+				}
+				if err := s.RecordTopicModelAtUpgradeStart(ctx, b); err != nil {
+					t.Fatal(err)
+				}
+				last := seed.ValueNumbers[len(seed.ValueNumbers)-1]
 				teExec(t, s, `UPDATE topic_values SET first_outcome_phase=NULL WHERE value_number=?`, last)
-			}
-			if got := teNumbers(teWork(t, s, testkit.TopicEmbedSingle)); !slices.Equal(got, []int64{last}) {
-				t.Fatalf("%s failed=%t eligible tail %v", phase, failed, got)
-			}
-			records := tsOfKind(rec, store.TopicTxWorkerSelection)
-			wantRead := int64(testkit.TopicEmbedSingle)
-			if failed {
-				wantRead = int64(len(seed.ValueNumbers))
-			}
-			if got := records[len(records)-1].ValueRowsRead; got != wantRead {
-				t.Fatalf("%s failed=%t raw reads=%d want %d", phase, failed, got, wantRead)
-			}
-			teExec(t, s, `UPDATE topic_values SET first_outcome_phase=0 WHERE value_number=?`, last)
-			if got := teWork(t, s, testkit.TopicEmbedSingle); len(got.Candidates) != 0 {
-				t.Fatal("backlog selected")
-			}
+				if failed {
+					teRefuse(t, s, b, seed.ValueNumbers...)
+					clock.Advance(time.Minute)
+				}
+				if phase == store.TopicPhaseReembed {
+					if _, err := s.StartTopicReembedPhase(ctx, b); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if got := teNumbers(teWork(t, s, testkit.TopicEmbedSingle)); !slices.Equal(got, []int64{last}) {
+					t.Fatalf("eligible tail %v", got)
+				}
+				records := tsOfKind(rec, store.TopicTxWorkerSelection)
+				wantRead := int64(testkit.TopicEmbedSingle)
+				if failed {
+					wantRead = int64(len(seed.ValueNumbers))
+				}
+				if got := records[len(records)-1].ValueRowsRead; got != wantRead {
+					t.Fatalf("raw reads=%d want %d", got, wantRead)
+				}
+				teExec(t, s, `UPDATE topic_values SET first_outcome_phase=0 WHERE value_number=?`, last)
+				if got := teWork(t, s, testkit.TopicEmbedSingle); len(got.Candidates) != 0 {
+					t.Fatal("backlog selected")
+				}
+			})
 		}
 	}
 }
@@ -9601,10 +9668,11 @@ func TestTopicEmbedBacklog_SelectionByPhaseClassAndStoreClock(t *testing.T) {
 			for _, i := range []int{0, 1, 2, 3, 7} {
 				teWrite(t, s, teOutcome(old.Candidates[i], a, store.TopicEmbedSuccess))
 			}
+			teRefuse(t, s, a, seed.ValueNumbers[2], seed.ValueNumbers[3])
 			if err := s.RecordTopicModelAtUpgradeStart(ctx, b); err != nil {
 				t.Fatal(err)
 			}
-			teExec(t, s, `UPDATE topic_values SET failed=1,retry_due_ms=? WHERE value_number IN (?,?)`, clock.Now().UnixMilli(), seed.ValueNumbers[2], seed.ValueNumbers[3])
+			teExec(t, s, `UPDATE topic_values SET retry_due_ms=? WHERE value_number=?`, clock.Now().UnixMilli(), seed.ValueNumbers[2])
 			teExec(t, s, `UPDATE topic_values SET retry_due_ms=? WHERE value_number=?`, clock.Now().Add(time.Minute).UnixMilli(), seed.ValueNumbers[3])
 			added := tpDistinct(t, s, tpOwnerB, tpKeyTwo, testkit.TopicEmbedSingle)
 			// Already re-embedded members are excluded; a failed Topic-work row is not a member.
@@ -9614,7 +9682,7 @@ func TestTopicEmbedBacklog_SelectionByPhaseClassAndStoreClock(t *testing.T) {
 			current := teWork(t, s, store.TopicValueReadBound)
 			for _, c := range current.Candidates {
 				if c.ValueNumber == seed.ValueNumbers[6] {
-					teWrite(t, s, teOutcome(c, b, store.TopicEmbedRefused))
+					teRefuse(t, s, b, c.ValueNumber)
 				}
 			}
 			teExec(t, s, `UPDATE topic_values SET removed=1 WHERE value_number=?`, seed.ValueNumbers[7])
@@ -9738,15 +9806,27 @@ func TestTopicReembedCheck_RemovedPrefixFindsBothBlockersAndNoBlocker(t *testing
 			if err := s.RecordTopicModelAtUpgradeStart(ctx, b); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := s.StartTopicReembedPhase(ctx, b); err != nil {
-				t.Fatal(err)
-			}
 			last := seed.ValueNumbers[len(seed.ValueNumbers)-1]
 			if blocker != "all removed" {
 				teExec(t, s, `UPDATE topic_values SET removed=0 WHERE value_number=?`, last)
 			}
 			if blocker == "failed older attempt" {
-				teExec(t, s, `UPDATE topic_values SET failed=1,first_outcome_phase=NULL,retry_due_ms=? WHERE value_number=?`, testkit.TopicStoreClockBase.Add(time.Hour).UnixMilli(), last)
+				teExec(t, s, `UPDATE topic_values SET first_outcome_phase=NULL WHERE value_number=?`, last)
+				teRefuse(t, s, b, last)
+				teExec(t, s, `UPDATE topic_values SET retry_due_ms=? WHERE value_number=?`, testkit.TopicStoreClockBase.Add(time.Hour).UnixMilli(), last)
+			}
+			if _, err := s.StartTopicReembedPhase(ctx, b); err != nil {
+				t.Fatal(err)
+			}
+			if blocker == "failed older attempt" {
+				state, err := s.ReadTopicEmbeddingState(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				row := teRead(t, s, last)
+				if !row.Failed || !row.First.Valid || state.UpgradeStartNumber == nil || row.First.Int64 < *state.UpgradeStartNumber || !row.Latest.Valid || row.Latest.Int64 >= state.PhaseNumber {
+					t.Fatalf("premise: want a failed nonmember with an older attempt: row=%+v state=%+v", row, state)
+				}
 			}
 			before := len(rec.Records())
 			start := time.Now()

@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gabemahoney/recall/internal/config"
@@ -231,62 +232,77 @@ func TestRuntimeTopicPasses_OpenAloneDoesNotStartPasses(t *testing.T) {
 func TestRuntimeTopicPasses_CloseJoinsBeforeStoreClose(t *testing.T) {
 	for _, enabled := range []bool{true, false} {
 		t.Run(fmt.Sprint("semantic search ", enabled), func(t *testing.T) {
-			t.Setenv(config.EmbedderEnvVar, rtcUnknownTier)
-			rt, sink, ctx := rtcOpen(t, t.TempDir(), serve.WithSemanticSearch(enabled))
-			rtpSeed(t, rt.Store, true)
-			var mu sync.Mutex
-			var records []store.TopicTxStats
-			entered, release := make(chan struct{}), make(chan struct{})
-			var once sync.Once
-			var releaseOnce sync.Once
-			t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
-			rt.Store.SetTopicTxObserver(func(r store.TopicTxStats) {
-				mu.Lock()
-				records = append(records, r)
-				mu.Unlock()
-				if len(rtpPasses([]store.TopicTxStats{r})) != 0 {
-					once.Do(func() { close(entered); <-release })
-				}
-			})
-			if err := rt.StartTopicBackground(ctx, startup.Decision{Kind: startup.KindNormalStartup}, sink); err != nil {
-				t.Fatal(err)
-			}
-			select {
-			case <-entered:
-			case <-time.After(waitBudget):
-				t.Fatal("no pass entered")
-			}
-			closed := make(chan error, 1)
-			go func() { closed <- rt.Close() }()
-			select {
-			case err := <-closed:
-				t.Fatalf("Close returned with pass observer held: %v", err)
-			default:
-			}
-			releaseOnce.Do(func() { close(release) })
-			select {
-			case err := <-closed:
-				if err != nil {
+			synctest.Test(t, func(t *testing.T) {
+				rt, ctx := testkit.NewTopicRuntime(t, t.TempDir(), func(rt *serve.Runtime) {
+					serve.WithSemanticSearch(enabled)(rt)
+					serve.SetWorkerStopTimeout(rt, waitBudget)
+				})
+				sink := &lockedBuffer{}
+				rtpSeed(t, rt.Store, true)
+				synctest.Wait()
+				var mu sync.Mutex
+				var records []store.TopicTxStats
+				entered, release := make(chan struct{}), make(chan struct{})
+				var once sync.Once
+				var releaseOnce sync.Once
+				t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+				rt.Store.SetTopicTxObserver(func(r store.TopicTxStats) {
+					mu.Lock()
+					records = append(records, r)
+					mu.Unlock()
+					if len(rtpPasses([]store.TopicTxStats{r})) != 0 {
+						once.Do(func() { close(entered); <-release })
+					}
+				})
+				if err := rt.StartTopicBackground(ctx, startup.Decision{Kind: startup.KindNormalStartup}, sink); err != nil {
 					t.Fatal(err)
 				}
-			case <-time.After(waitBudget):
-				t.Fatal("Close did not join passes")
-			}
-			mu.Lock()
-			before := slices.Clone(records)
-			mu.Unlock()
-			if err := rt.Close(); err != nil {
-				t.Fatal(err)
-			}
-			mu.Lock()
-			defer mu.Unlock()
-			if !reflect.DeepEqual(before, records) {
-				t.Fatal("pass transaction after Close returned")
-			}
-			if strings.Contains(sink.String(), "class=state_read_failed") || strings.Contains(sink.String(), "class=batch_failed") {
-				t.Fatalf("store closed under pass worker: %s", sink.String())
-			}
-			testkit.CheckTopicTxUntagged(t, records)
+				select {
+				case <-entered:
+				case <-time.After(waitBudget):
+					t.Fatal("no pass entered")
+				}
+				db := rt.Store.DB()
+				closed := make(chan error, 1)
+				go func() { closed <- rt.Close() }()
+				synctest.Wait()
+				select {
+				case err := <-closed:
+					t.Fatalf("Close returned with pass observer held: %v", err)
+				default:
+				}
+				// DB.Close can itself wait for a connection: a blocked Close
+				// alone does not prove the worker was joined first.
+				probeCtx, cancel := context.WithTimeout(t.Context(), waitBudget)
+				if err := db.PingContext(probeCtx); err != nil {
+					t.Errorf("store closed before the held worker joined: %v", err)
+				}
+				cancel()
+				releaseOnce.Do(func() { close(release) })
+				select {
+				case err := <-closed:
+					if err != nil {
+						t.Fatal(err)
+					}
+				case <-time.After(waitBudget):
+					t.Fatal("Close did not join passes")
+				}
+				mu.Lock()
+				before := slices.Clone(records)
+				mu.Unlock()
+				if err := rt.Close(); err != nil {
+					t.Fatal(err)
+				}
+				mu.Lock()
+				defer mu.Unlock()
+				if !reflect.DeepEqual(before, records) {
+					t.Fatal("pass transaction after Close returned")
+				}
+				if strings.Contains(sink.String(), "class=state_read_failed") || strings.Contains(sink.String(), "class=batch_failed") {
+					t.Fatalf("store closed under pass worker: %s", sink.String())
+				}
+				testkit.CheckTopicTxUntagged(t, records)
+			})
 		})
 	}
 }
