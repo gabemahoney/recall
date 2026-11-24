@@ -40,8 +40,9 @@ Beside the default `max_key_bytes` of 256, the largest valid
 
 ## The embedding bound
 
-Each value is embedded with its Topic's keys, within an 8,000-byte bound B
-plus 64 bytes of overhead, the same for every model and deployment. The caps
+With semantic search on, each value is embedded with its Topic's keys.
+Writes always enforce an 8,000-byte bound B plus 64 bytes of overhead, the
+same for every model and deployment. The caps
 can change after a Topic exists, so an add, an alias add or a merge can be
 refused within every cap; the refusal changes nothing. The rules, worked
 examples and texts are in
@@ -68,10 +69,14 @@ tokens fail whole. Typical English values are unaffected.
 
 ## How Topics share the embedder
 
-`recall serve` embeds new and pending Topic values in the background, never
-during the add. They become searchable by meaning without caller action.
+With semantic search on, `recall serve` embeds new and pending Topic values
+in the background, never during the add. They become searchable by meaning
+without caller action.
 Values added while no serve runs, or while its embedder is down, wait as
 pending and catch up once serve and the embedder are available.
+
+While off, Topic writes and lexical reads continue, but embedding waits for
+the explicit [turn-on, supervisor restart and Catch-Up procedure](lexical-only.md#turn-semantic-search-on-or-off).
 
 Ordinary Topic work runs in this order:
 
@@ -105,8 +110,9 @@ Serve logs numeric worker events as
 `phase_check_failed`. These lines never contain key, alias or value text, or
 backend error text.
 
-With a healthy embedder, the declared freshness targets for a new value are
-60 seconds while no message work waits throughout that window and 120 seconds
+With semantic search on and a healthy embedder, the declared freshness
+targets for a new value are 60 seconds while no message work waits throughout
+that window and 120 seconds
 otherwise. They apply to values of at most 1 KiB of English text, key size at
 most 768 bytes and at most 1,000 values in the freshness backlog. The target
 also applies during a message backfill of at least 50,000 pending items, a
@@ -116,8 +122,8 @@ measurements against the real embedder remain pending. Watch `pending` drain
 and check `failed` through the
 [admin status check](health-checks.md#admin-status-check).
 
-Adding or removing an alias re-embeds every value of that Topic; a merge
-re-embeds every value of the merged Topic. Successive changes before
+With semantic search on, adding or removing an alias re-embeds every value
+of that Topic; a merge re-embeds every value of the merged Topic. Successive changes before
 processing coalesce into one embedding per value, and a call that changes no
 key causes none. Key-change re-embedding waits until the message upgrade
 completes.
@@ -127,8 +133,8 @@ completes.
 The target is for every nonfailed value to match semantically on the changed
 keys, or later keys, within 60 seconds of the call returning if no message
 work waits throughout that window, and within 120 seconds otherwise. It
-applies with a healthy embedder, no model upgrade or Topic re-embed phase
-running, at most 250 new or pending values, and at most 500 values awaiting
+applies with semantic search on, a healthy embedder, no model upgrade or
+Topic re-embed phase running, at most 250 new or pending values, and at most 500 values awaiting
 re-embedding including this change. Values must be at most 1 KiB of English
 text, in Topics with key size at most 768 bytes. This is a declared target
 awaiting release measurement. Meanwhile values stay searchable on their

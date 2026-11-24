@@ -127,8 +127,9 @@ git rev-parse v0.1.0^{commit}
 
 The `build vcs.revision=` line must equal the tag's commit SHA, and
 `build vcs.modified=` must be `false`. Then run
-`recall status --state-dir "$state_dir"` and confirm the supervisor and all
-three children are `running`.
+`recall status --state-dir "$state_dir"`. With semantic search on, confirm
+the supervisor and all three children are `running`. With it off, use the
+[Lexical-Only CLI/MCP health checks](operator/lexical-only.md#start-and-check-health).
 
 ## Restoring the previous release
 

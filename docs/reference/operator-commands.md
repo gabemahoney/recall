@@ -16,7 +16,8 @@ recall serve [--state-dir <path>] [--mcp-port <port>] [--log-level <level>]
 Starts the resident process: the MCP surface, one cycle loop per enabled
 connector instance in `connectors.yaml` (see the
 [`connectors.yaml`](../operator/connectors.md)),
-and the background chunk and embed workers. It is the only subcommand that runs
+and, when [semantic search is on](../operator/lexical-only.md#turn-semantic-search-on-or-off),
+the background chunk and embed workers. It is the only subcommand that runs
 the resident service.
 
 | Flag | Default | Notes |

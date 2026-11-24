@@ -52,7 +52,7 @@ commands, matched by the folding above, so aliases are case-insensitive.
   `max_storage_bytes` and [the alias-add bound](#the-alias-add-bound); alias
   remove to none of them.
 
-Key changes also trigger
+With semantic search on, key changes also trigger
 [background semantic catch-up](topic-reads.md#search-modes).
 
 ## Values
@@ -135,9 +135,9 @@ there is room.
 
 ## The embedding bound
 
-Each value is embedded together with its Topic's keys, and the text must fit
-the embedder. The bound B is 8,000 bytes and the overhead 64 bytes, the same for
-every model and deployment. For each newly stored value,
+With semantic search on, each value is embedded together with its Topic's keys.
+Writes enforce the bound even while off. The bound B is 8,000 bytes and the
+overhead 64 bytes, the same for every model and deployment. For each newly stored value,
 
 ```
 value bytes + the Topic's key size + 64 <= 8000

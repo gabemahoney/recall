@@ -211,7 +211,10 @@ For tag pruning and latest-release lookup, see [release step 5](../release.md#5-
 
 Follow the [release procedure](../release.md) to validate and tag the commit,
 stop the supervisor, back up the stopped state directory, install from the
-tag, start and check the installed version. Local `main` need not be updated
+tag, start and [check the installed version](../release.md#6-check-the-installed-version)
+for the configured semantic-search switch. Release validation before tagging
+requires semantic search on; an installed Lexical-Only host uses the linked
+health checks. Local `main` need not be updated
 to install an annotated release tag. Keep the supervisor and other writers
 stopped between the backup and install; the
 [backup step](../release.md#4-stop-and-back-up) protects Topics through
