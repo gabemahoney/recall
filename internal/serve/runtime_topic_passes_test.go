@@ -84,7 +84,7 @@ func TestRuntimeTopicPasses_NormalAndCancelReconcileBeforeFirstBatch(t *testing.
 	for _, kind := range []startup.DecisionKind{startup.KindNormalStartup, startup.KindCancelUpgrade} {
 		t.Run(fmt.Sprint(kind), func(t *testing.T) {
 			t.Setenv(config.EmbedderEnvVar, rtcUnknownTier)
-			rt, sink, ctx := rtcOpen(t, t.TempDir())
+			rt, sink, ctx := testkit.OpenTopicRuntime(t, t.TempDir(), serve.WithWorkerStopTimeout(waitBudget))
 			rec := testkit.RecordTopicTx(t, rt.Store)
 			rtpSeed(t, rt.Store, false)
 			model := testkit.UpgradeFakeModelIDGamma
@@ -143,7 +143,7 @@ func TestRuntimeTopicPasses_NoEmbedderAndUpgradeResumeHold(t *testing.T) {
 			t.Setenv(config.EmbedderEnvVar, rtcUnknownTier)
 			dir := t.TempDir()
 			testkit.SeedTopicBackgroundWork(t, dir)
-			rt, sink, ctx := rtcOpen(t, dir)
+			rt, sink, ctx := testkit.OpenTopicRuntime(t, dir, serve.WithWorkerStopTimeout(waitBudget))
 			if rt.Embedder != nil {
 				t.Fatal("expected no embedder")
 			}
@@ -211,7 +211,7 @@ func TestRuntimeTopicPasses_OpenAloneDoesNotStartPasses(t *testing.T) {
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
 	}
-	rt, sink, _ := rtcOpen(t, dir)
+	rt, sink, _ := testkit.OpenTopicRuntime(t, dir, serve.WithWorkerStopTimeout(waitBudget))
 	rec := testkit.RecordTopicTx(t, rt.Store)
 	testkit.WaitTopicCondition(t, "unrelated Runtime worker ran", func() (bool, string) {
 		return hasLine(sink.String(), "recall chunk worker: row ", ": malformed payload, marked failed"), sink.String()

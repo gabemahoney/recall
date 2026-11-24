@@ -46,7 +46,7 @@ func semanticCatchUpSnapshot(t *testing.T, s *store.Store) store.SemanticCatchUp
 }
 
 // A record-only Runtime avoids starting unrelated queue consumers in the
-// synctest bubble. OpenRuntime/off-start coverage below uses rtcOpen instead.
+// synctest bubble. OpenRuntime/off-start coverage below uses testkit.OpenTopicRuntime instead.
 func semanticCatchUpRuntime(t *testing.T, clock worker.Clock) (*serve.Runtime, *store.Store) {
 	t.Helper()
 	testkit.SetClosedSidecarEnv(t)
@@ -305,7 +305,7 @@ func TestRuntimeSemanticCatchUp_OffOnPreservesAndExtends(t *testing.T) {
 		t.Fatal(err)
 	}
 	clock := &semanticCatchUpClock{}
-	off, log, ctx := rtcOpen(t, dir, serve.WithSemanticSearch(false), serve.WithSemanticCatchUpClock(clock))
+	off, log, ctx := testkit.OpenTopicRuntime(t, dir, serve.WithWorkerStopTimeout(waitBudget), serve.WithSemanticSearch(false), serve.WithSemanticCatchUpClock(clock))
 	want := before.Record
 	want.LastStartOff = true
 	if got := semanticCatchUpSnapshot(t, off.Store); got.Record != want {
@@ -327,7 +327,7 @@ func TestRuntimeSemanticCatchUp_OffOnPreservesAndExtends(t *testing.T) {
 	if len(clock.sleeps) != 0 {
 		t.Fatal("off start admitted the end loop")
 	}
-	on, log, ctx := rtcOpen(t, dir)
+	on, log, ctx := testkit.OpenTopicRuntime(t, dir, serve.WithWorkerStopTimeout(waitBudget))
 	if err := on.StartSemanticCatchUp(ctx, log); err != nil {
 		t.Fatal(err)
 	}

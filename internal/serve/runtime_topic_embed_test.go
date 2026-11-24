@@ -138,7 +138,7 @@ func TestRuntimeTopicEmbedOwnership(t *testing.T) {
 
 func TestRuntimeTopicEmbedCloseCancelsBeforeStoreClose(t *testing.T) {
 	t.Setenv(config.EmbedderEnvVar, rtcUnknownTier)
-	rt, sink, ctx := rtcOpen(t, t.TempDir())
+	rt, sink, ctx := testkit.OpenTopicRuntime(t, t.TempDir(), serve.WithWorkerStopTimeout(waitBudget))
 	rteSeed(t, rt.Store)
 	inner := testkit.TopicSemanticEmbedder(t)
 	blocked := testkit.NewBlockingEmbedder(inner)
@@ -172,7 +172,7 @@ func TestRuntimeTopicReembedPhaseOwnershipAndClose(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			t.Setenv(config.EmbedderEnvVar, rtcUnknownTier)
 			dir := t.TempDir()
-			rt, sink, ctx := rtcOpen(t, dir)
+			rt, sink, ctx := testkit.OpenTopicRuntime(t, dir, serve.WithWorkerStopTimeout(waitBudget))
 			testkit.SeedTopicModelData(t, rt.Store)
 			a, b := testkit.UpgradeFakeModelIDAlpha, testkit.UpgradeFakeModelIDBeta
 			if err := rt.Store.RecordTopicModelAtNormalStart(ctx, a); err != nil {

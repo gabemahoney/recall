@@ -13,6 +13,7 @@ import (
 
 	"github.com/gabemahoney/recall/internal/config"
 	"github.com/gabemahoney/recall/internal/embed/fake"
+	"github.com/gabemahoney/recall/internal/serve"
 	"github.com/gabemahoney/recall/internal/startup"
 	"github.com/gabemahoney/recall/internal/store"
 	"github.com/gabemahoney/recall/testkit"
@@ -29,7 +30,7 @@ func TestRuntimeTopicModel_ReconcilesBeforeCleanup(t *testing.T) {
 			t.Setenv(config.FakeConceptTablePathEnvVar, path)
 			dir := t.TempDir()
 			testkit.SeedTopicBackgroundWork(t, dir)
-			rt, sink, ctx := rtcOpen(t, dir)
+			rt, sink, ctx := testkit.OpenTopicRuntime(t, dir, serve.WithWorkerStopTimeout(waitBudget))
 			if rt.Embedder == nil {
 				t.Fatal("premise: no resolved embedder")
 			}
@@ -40,7 +41,7 @@ func TestRuntimeTopicModel_ReconcilesBeforeCleanup(t *testing.T) {
 			if err := rt.Store.SetActiveModelID(ctx, fake.ModelID); err != nil {
 				t.Fatal(err)
 			}
-			rtcStart(t, rt, ctx, kind, sink)
+			testkit.StartTopicRuntime(t, rt, ctx, kind, sink)
 			state, err := rt.Store.ReadTopicEmbeddingState(ctx)
 			want := store.TopicEmbeddingState{CurrentModel: fake.ModelID, Phase: store.TopicPhaseSteady, ModelList: []string{}}
 			if err != nil || !reflect.DeepEqual(state, want) {
@@ -82,7 +83,7 @@ func TestRuntimeTopicModel_FailureStartsNoTopicWorkAndCloses(t *testing.T) {
 	t.Setenv(config.FakeConceptTablePathEnvVar, path)
 	dir := t.TempDir()
 	testkit.SeedTopicBackgroundWork(t, dir)
-	rt, sink, ctx := rtcOpen(t, dir)
+	rt, sink, ctx := testkit.OpenTopicRuntime(t, dir, serve.WithWorkerStopTimeout(waitBudget))
 	if rt.Embedder == nil {
 		t.Fatal("premise: no resolved embedder")
 	}
@@ -154,7 +155,7 @@ func TestRuntimeTopicModel_UpgradeResumeCancelAreCommittedBeforeReturn(t *testin
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
-			rt, sink, ctx := rtcOpen(t, dir)
+			rt, sink, ctx := testkit.OpenTopicRuntime(t, dir, serve.WithWorkerStopTimeout(waitBudget))
 			table, err := testkit.NewFakeConceptTable()
 			if err != nil {
 				t.Fatal(err)
