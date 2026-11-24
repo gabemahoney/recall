@@ -81,11 +81,6 @@ cargo build --release --bin text-embeddings-router --no-default-features -F <fea
 mkdir -p "$SIDECARS/bin" && cp target/release/text-embeddings-router "$SIDECARS/bin/"
 ```
 
-If `git config --get-regexp 'url\..*\.insteadof'` shows GitHub HTTPS
-rewritten to SSH and `cargo build` fails to fetch a Git dependency, rerun it
-with `CARGO_NET_GIT_FETCH_WITH_CLI=true` exported: Cargo then fetches with
-your `git` and the authentication it already uses.
-
 **Chunker:** llama.cpp's prebuilt CPU `llama-server`, build `b11026`:
 
 ```
