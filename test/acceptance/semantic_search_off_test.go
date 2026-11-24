@@ -302,7 +302,6 @@ func runSemanticOffTurnOn(t *testing.T, off *testkit.ServeHarness, sup *testkit.
 		t.Fatal("off deployment has no unfinished stored work")
 	}
 	var beforeIngest store.IngestState
-	var beforeCycle time.Time
 	ref, err := ident.ConversationRef(testkit.ConnectorsInstanceWork, testkit.JSONLChannelOne)
 	if err != nil {
 		t.Fatal(err)
@@ -312,11 +311,6 @@ func runSemanticOffTurnOn(t *testing.T, off *testkit.ServeHarness, sup *testkit.
 		if err != nil || beforeIngest.Cursor == "" || !beforeIngest.BackfillComplete || beforeIngest.FetchedCount != int64(len(wantIDs)) {
 			t.Fatalf("off ingest state: %+v, %v", beforeIngest, err)
 		}
-		health, err := s.GetConnectorHealth(t.Context(), testkit.ConnectorsInstanceWork)
-		if err != nil {
-			t.Fatal(err)
-		}
-		beforeCycle = health.LastSuccessfulCycleAt
 	}
 	// ServeHarness.Close is metadata-only for a supervised serve. Reap owns
 	// the guardian, lifetime pipe and process/start-identity checks.
@@ -333,8 +327,14 @@ func runSemanticOffTurnOn(t *testing.T, off *testkit.ServeHarness, sup *testkit.
 		config.LLMEndpointEnvVar + "=" + llama.URL,
 		fake.EnvFakeModelID + "=" + model,
 	}
-	start := func(on bool, pause *testkit.TopicEmbedPause) *testkit.ServeHarness {
+	start := func(on bool, pause *testkit.TopicEmbedPause) (*testkit.ServeHarness, time.Time) {
 		t.Helper()
+		// Every caller has stopped/reaped the previous serve. Prepare here
+		// so every restart waits on its own durable cycle and sync evidence.
+		var baseline time.Time
+		if connector {
+			baseline = testkit.PrepareConnectorRestart(t, s, testkit.ConnectorsInstanceWork, ref)
+		}
 		switchValue := "off"
 		if on {
 			switchValue = "on"
@@ -348,7 +348,7 @@ func runSemanticOffTurnOn(t *testing.T, off *testkit.ServeHarness, sup *testkit.
 		if err != nil {
 			t.Fatal(err)
 		}
-		return h
+		return h, baseline
 	}
 	closeServe := func(h *testkit.ServeHarness) {
 		t.Helper()
@@ -372,7 +372,7 @@ func runSemanticOffTurnOn(t *testing.T, off *testkit.ServeHarness, sup *testkit.
 			if err := s.DB().QueryRowContext(t.Context(), "SELECT count(*) FROM items").Scan(&count); err != nil {
 				t.Fatal(err)
 			}
-			return health.State == "ok" && health.LastSuccessfulCycleAt.After(after) && count == n && state.FetchedCount == int64(n), fmt.Sprintf("health=%+v ingest=%+v count=%d\n%s", health, state, count, h.Output.String())
+			return health.State == "ok" && health.LastSuccessfulCycleAt.After(after) && state.LastSuccessfulSyncAt.After(after) && count == n && state.FetchedCount == int64(n), fmt.Sprintf("health=%+v ingest=%+v count=%d\n%s", health, state, count, h.Output.String())
 		})
 		return state
 	}
@@ -446,14 +446,14 @@ func runSemanticOffTurnOn(t *testing.T, off *testkit.ServeHarness, sup *testkit.
 	}
 	pause := testkit.NewTopicEmbedPause(t)
 	beforeOutcome := readOutcome()
-	h := start(true, pause)
+	h, cycleBaseline := start(true, pause)
 	progress := waitHeld(pause, beforeOutcome)
 	if progress.Total > wantTotal {
 		t.Fatalf("first turn-on total %d exceeds its %d existing jobs and Topic values", progress.Total, wantTotal)
 	}
 	if connector {
-		after := waitCycle(h, beforeCycle, len(wantIDs))
-		if after.Cursor != beforeIngest.Cursor || after.BackfillComplete != beforeIngest.BackfillComplete || after.FetchedCount != beforeIngest.FetchedCount || !after.LastSuccessfulSyncAt.After(beforeIngest.LastSuccessfulSyncAt) {
+		after := waitCycle(h, cycleBaseline, len(wantIDs))
+		if after.Cursor != beforeIngest.Cursor || after.BackfillComplete != beforeIngest.BackfillComplete || after.FetchedCount != beforeIngest.FetchedCount || !after.LastSuccessfulSyncAt.After(cycleBaseline) {
 			t.Fatalf("turn-on reset or failed to poll stored source: before=%+v after=%+v", beforeIngest, after)
 		}
 	}
@@ -505,16 +505,8 @@ func runSemanticOffTurnOn(t *testing.T, off *testkit.ServeHarness, sup *testkit.
 		for _, msg := range messages {
 			wantIDs = append(slices.Clone(wantIDs), testkit.JSONLExternalID(msg.Conversation, msg.ID))
 		}
-		before, err := s.GetConnectorHealth(t.Context(), testkit.ConnectorsInstanceWork)
-		if err != nil {
-			t.Fatal(err)
-		}
-		h = start(false, nil)
-		offState := waitCycle(h, before.LastSuccessfulCycleAt, len(wantIDs))
-		offHealth, err := s.GetConnectorHealth(t.Context(), testkit.ConnectorsInstanceWork)
-		if err != nil {
-			t.Fatal(err)
-		}
+		h, cycleBaseline = start(false, nil)
+		offState := waitCycle(h, cycleBaseline, len(wantIDs))
 		for _, value := range additions {
 			addTopic(h, value)
 			values = append(values, value)
@@ -528,10 +520,10 @@ func runSemanticOffTurnOn(t *testing.T, off *testkit.ServeHarness, sup *testkit.
 		closeServe(h)
 		pause = testkit.NewTopicEmbedPause(t)
 		beforeOutcome = readOutcome()
-		h = start(true, pause)
+		h, cycleBaseline = start(true, pause)
 		progress = waitHeld(pause, beforeOutcome)
-		postOn := waitCycle(h, offHealth.LastSuccessfulCycleAt, len(wantIDs))
-		if postOn.Cursor != offState.Cursor || postOn.BackfillComplete != offState.BackfillComplete || postOn.FetchedCount != offState.FetchedCount || !postOn.LastSuccessfulSyncAt.After(offState.LastSuccessfulSyncAt) {
+		postOn := waitCycle(h, cycleBaseline, len(wantIDs))
+		if postOn.Cursor != offState.Cursor || postOn.BackfillComplete != offState.BackfillComplete || postOn.FetchedCount != offState.FetchedCount || !postOn.LastSuccessfulSyncAt.After(cycleBaseline) {
 			t.Fatalf("on episode reset or failed to poll stored source: off=%+v on=%+v", offState, postOn)
 		}
 		// Workers run before entry too; a freshly captured total includes
@@ -552,14 +544,10 @@ func runSemanticOffTurnOn(t *testing.T, off *testkit.ServeHarness, sup *testkit.
 			closeServe(h)
 			previous := progress
 			pause = testkit.NewTopicEmbedPause(t)
-			health, err := s.GetConnectorHealth(t.Context(), testkit.ConnectorsInstanceWork)
-			if err != nil {
-				t.Fatal(err)
-			}
 			beforeOutcome = readOutcome()
-			h = start(true, pause)
+			h, cycleBaseline = start(true, pause)
 			progress = waitHeld(pause, beforeOutcome)
-			waitCycle(h, health.LastSuccessfulCycleAt, len(wantIDs))
+			waitCycle(h, cycleBaseline, len(wantIDs))
 			if progress.Total != previous.Total || progress.Done <= previous.Done {
 				t.Fatalf("same-on restart did not retain caps and earn credit: before=%+v after=%+v", previous, progress)
 			}

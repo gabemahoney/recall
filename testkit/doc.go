@@ -225,6 +225,9 @@
 // or handed to StartServe as ServeOptions.Connectors, which writes it
 // before serve launches. Use these builders rather than writing
 // connectors.yaml in a test; add a variant here when one is missing.
+// PrepareConnectorRestart (connector_restart.go) prepares cycle and sync
+// timestamp baselines while serve is stopped, so restart waits require fresh
+// durable success without depending on successive starts crossing a second.
 //
 // HoldStoreWriteLock (store_writelock.go) makes another connection hold
 // a state directory's write lock, as a running serve's writer can, for
