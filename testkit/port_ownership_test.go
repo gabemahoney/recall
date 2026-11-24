@@ -595,3 +595,64 @@ func TestServePortLost(t *testing.T) {
 		}
 	}
 }
+
+// An inaccessible stat, including a PID missing only from proc, must never
+// masquerade as an exited child. Cover every liveness read in readiness.
+func TestWaitPortOwned_ProcReadFailure(t *testing.T) {
+	t.Parallel()
+	for _, cause := range []error{os.ErrPermission, os.ErrNotExist, errors.New("malformed stat")} {
+		for _, at := range []string{"before probe", "after probe", "at deadline"} {
+			t.Run(cause.Error()+"/"+at, func(t *testing.T) {
+				t.Parallel()
+				pid := startSleeper(t)
+				port := ReserveClosedPort(t)
+				readErr := &os.PathError{Op: "read", Path: fmt.Sprintf("/proc/%d/stat", pid), Err: cause}
+				reads, probes := 0, 0
+				err := waitPortOwned(pid, port, 0, func() bool { probes++; return true }, func(int) (ProcStat, error) {
+					reads++
+					if at == "before probe" || reads > 1 {
+						return ProcStat{}, readErr
+					}
+					return ProcStat{State: 'S'}, nil
+				}, func(int, int) (PortHolder, error) {
+					if at == "after probe" {
+						return PortHeldByProcess, nil
+					}
+					return PortHeldByNone, nil
+				})
+				if !errors.Is(err, cause) || errors.Is(err, ErrProcessExited) || errors.Is(err, ErrPortLost) || !strings.Contains(err.Error(), "read process state") {
+					t.Fatalf("readiness error = %v; want process-state read failure wrapping %v only", err, cause)
+				}
+				wantProbes := 0
+				if at == "after probe" {
+					wantProbes = 1
+				}
+				if probes != wantProbes {
+					t.Fatalf("probes = %d, want %d", probes, wantProbes)
+				}
+			})
+		}
+	}
+}
+
+func TestWaitPortOwned_ConfirmedExit(t *testing.T) {
+	t.Parallel()
+	for _, state := range []byte{'Z', 'X', 0} {
+		t.Run(fmt.Sprintf("state %d", state), func(t *testing.T) {
+			t.Parallel()
+			pid := startExited(t, true)
+			err := waitPortOwned(pid, ReserveClosedPort(t), longPortWait, func() bool {
+				t.Error("probed an exited child")
+				return true
+			}, func(int) (ProcStat, error) {
+				if state == 0 {
+					return ProcStat{}, os.ErrNotExist
+				}
+				return ProcStat{State: state}, nil
+			}, func(int, int) (PortHolder, error) { return PortHeldByNone, nil })
+			if !errors.Is(err, ErrProcessExited) || errors.Is(err, ErrPortLost) {
+				t.Fatalf("readiness error = %v; want confirmed exit", err)
+			}
+		})
+	}
+}
