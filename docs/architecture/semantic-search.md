@@ -59,9 +59,11 @@ older embed/chunk rows. The same index covers per-kind grouped counts.
 
 Semantic Catch-Up bounds progress over stored work when semantic search is
 turned back on. It is distinct from connector-history catch-up and
-embedder-outage draining. Existing workers keep their priorities, retries,
-gates and upgrade holds; the accounting changes no switch, model, upgrade
-row, stored content or connector cursor.
+embedder-outage draining. Existing workers keep their priorities, failure
+policies, gates and upgrade holds; the accounting changes no switch, model,
+upgrade row, stored content or connector cursor. A confirmed message refusal
+counts as finished under the [worker's failure policy](ingester-chunk-worker.md#failures-and-retries),
+so it does not keep Catch-Up open.
 
 ### Record and counted units
 

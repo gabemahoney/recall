@@ -1,8 +1,8 @@
 package worker
 
 // Failure policy shared by the two LLM-backed drainers, ChunkWorker and
-// SummaryWorker. The embed worker keeps its own retry-only
-// policy (embed.go).
+// SummaryWorker. The message embed worker keeps its own failure policy
+// in embed.go.
 //
 // # Rejections
 //

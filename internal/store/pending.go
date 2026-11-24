@@ -219,10 +219,11 @@ func (s *Store) RetryPendingLast(ctx context.Context, id int64) error {
 
 // FailPending marks a claimed row 'failed' — a terminal state
 // reserved for classes of error the worker knows will never succeed
-// on retry: a malformed payload, or a summary row whose backend keeps
-// rejecting its own request (the summary worker's rejection cap,
-// internal/worker/retry.go). The embed and chunk workers drive it only
-// for a malformed payload.
+// on retry: a malformed payload, a message embed refusal confirmed by
+// a successful probe, or a summary row whose backend keeps rejecting
+// its own request (the summary worker's rejection cap,
+// internal/worker/retry.go). The chunk worker uses it only for a
+// malformed payload.
 func (s *Store) FailPending(ctx context.Context, id int64) error {
 	if _, err := s.db.ExecContext(ctx,
 		`UPDATE pending_work SET status = 'failed' WHERE id = ? AND status IN ('in_progress','pending')`,

@@ -79,12 +79,20 @@ not supported.
 
 ### Failures and retries
 
-The policy is in `internal/worker/retry.go`, whose header is its full
-statement. The ChunkWorker shares it with the summary worker, which drains
-`pending_summary` rows into chunk topic summaries. The embed worker keeps its
-own: it fails a row only for a malformed payload and retries everything else
-in place without limit or logging. Every failed chunk or summary attempt is
-one of:
+The **message embed worker** (`internal/worker/embed.go`) marks a row `failed`
+for a malformed payload or a typed refusal of the message's own text (HTTP
+400, 413 or 422) confirmed by an immediate successful embedder probe. The
+attempt must remain uncancelled. A `failed` row is final; the probe prevents
+an embedder that refuses every input from failing jobs. Every other failure,
+including a failed probe or malformed embedder answer, retries in place
+without limit. The worker writes no log lines. A refused message stays
+findable by lexical search and through any existing chunks; its stored
+vectors are unchanged. An edit enqueues a fresh job. This policy applies
+with or without Catch-Up.
+
+The **chunk and summary workers** share the policy in
+`internal/worker/retry.go`. The summary worker drains `pending_summary` rows
+into chunk topic summaries. Every failed chunk or summary attempt is one of:
 
 - **A rejection**: the backend was reached and refused or garbled one
   request (LLM or embedder HTTP 400, 413 or 422; an embedder answer that does
@@ -177,7 +185,8 @@ breaker stays healthy. The count is in memory, so a restart allows a fresh 3.
 
 **Failed rows.** A `failed` row is never claimed again, even after a restart.
 A failed summary row leaves its chunk without a topic summary; the chunk is
-still searchable. Failed rows appear only in the log and in `pending_work`.
+still searchable. Failed chunk and summary rows appear only in the log and
+in `pending_work`.
 
 **Retried rows step aside.** `ClaimPending` takes the oldest `enqueued_at`
 first, and every retry goes through `store.RetryPendingLast`, which moves the
