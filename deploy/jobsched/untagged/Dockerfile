@@ -31,7 +31,9 @@ RUN sh /usr/local/bin/go-mod-download.sh
 
 COPY --chown=tester:tester . /src
 # Warm the build cache so the run spends its time on tests.
-RUN go build ./...
+RUN test -w /tmp \
+ && go build -o /home/tester/testoutput ./deploy/jobsched/testoutput \
+ && go build ./...
 
 # From here on the module cache is all there is.
 ENV GOPROXY=off \
