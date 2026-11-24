@@ -594,9 +594,9 @@ func TestProbes_CatchUpCancellationAndLateCompletion(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				ctx, cancel := context.WithTimeout(t.Context(), testkit.ProbeBackstopTimeout)
 				defer cancel()
-				baseline := (&availability.Probes{Timeout: testkit.ProbeBackstopTimeout, SemanticSearchOff: true}).Status(ctx)
+				baseline := (&availability.Probes{Timeout: testkit.ProbeBackstopTimeout}).Status(ctx)
 				log := &probeLog{}
-				p := &availability.Probes{Timeout: testkit.ProbeBackstopTimeout, SemanticSearchOff: true, Log: log}
+				p := &availability.Probes{Timeout: testkit.ProbeBackstopTimeout, Log: log}
 				if cause != "cancel" {
 					p.Timeout = shortProbeTimeout
 				}
@@ -1045,14 +1045,18 @@ func TestProbes_SemanticSearchOffFanoutAndGates(t *testing.T) {
 			if tc.dbDown {
 				db = nil
 			}
-			var embedCalls, chunkCalls atomic.Int32
+			var embedCalls, chunkCalls, catchUpCalls atomic.Int32
 			connectors := &fakeConnectorHealth{records: []availability.ConnectorHealthRecord{
 				{Name: testkit.ConnectorsInstanceWork, Recorded: true, State: availability.ConnectorStateAuth, LastSuccessfulCycleAt: probeNow},
 			}}
 			p := &availability.Probes{
 				SemanticSearchOff: true, DB: db, Upgrade: availability.NewUpgradeStateReader(upgradeDB),
-				Embedder:               hcFunc(func(context.Context) error { embedCalls.Add(1); return nil }),
-				Chunker:                hcFunc(func(context.Context) error { chunkCalls.Add(1); return nil }),
+				Embedder: hcFunc(func(context.Context) error { embedCalls.Add(1); return nil }),
+				Chunker:  hcFunc(func(context.Context) error { chunkCalls.Add(1); return nil }),
+				CatchUp: func(context.Context) (availability.CatchUpSnapshot, error) {
+					catchUpCalls.Add(1)
+					return availability.CatchUpSnapshot{InProgress: true, Total: 3, Remaining: 1}, nil
+				},
 				IngestSourceConfigured: !tc.noSource, Connectors: connectors,
 				Now: fixedClock(probeNow), Timeout: testkit.ProbeBackstopTimeout,
 			}
@@ -1089,6 +1093,9 @@ func TestProbes_SemanticSearchOffFanoutAndGates(t *testing.T) {
 			}
 			if embedCalls.Load() != 0 || chunkCalls.Load() != 0 {
 				t.Errorf("off called sidecars: embedder=%d chunker=%d", embedCalls.Load(), chunkCalls.Load())
+			}
+			if calls := catchUpCalls.Load(); calls != 0 {
+				t.Errorf("off status/gates called Catch-Up %d times, want zero", calls)
 			}
 			if got := connectors.reads.Load(); got != 1 {
 				t.Errorf("connector reads = %d, want one status read and no gate reads", got)

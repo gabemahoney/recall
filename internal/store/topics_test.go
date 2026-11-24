@@ -11460,8 +11460,91 @@ func TestSemanticCatchUp_MembershipAndStoredEndpoints(t *testing.T) {
 	tscWant(t, s, r, 9, 2)
 }
 
+func TestSemanticCatchUp_StatusSnapshotSkipsInactiveWork(t *testing.T) {
+	for _, active := range []bool{false, true} {
+		t.Run(fmt.Sprint("active=", active), func(t *testing.T) {
+			s, _, _ := tpOpenTimed(t)
+			job := tscJob(t, s, "embed", "pending")
+			value := tpDistinct(t, s, tpOwnerA, tpKeyOne, testkit.TopicEmbedSingle).ValueNumbers[0]
+			r := store.SemanticCatchUpRecord{LastStartOff: true, CatchUp: active, WorkCap: job, ValueCap: value, Total: 2}
+			tscRecord(t, s, r)
+			before := testkit.ReadStartupSnapshot(t, filepath.Dir(s.Path()))
+			reads := map[string]bool{}
+			begins, stop := tscWatch(t, s, func(a sqlite3.AuthorizerActionCode, table, _ string, _ sqlite3.TxnState) sqlite3.AuthorizerReturnCode {
+				if a == sqlite3.AUTH_INSERT || a == sqlite3.AUTH_UPDATE || a == sqlite3.AUTH_DELETE || a == sqlite3.AUTH_CREATE_TABLE {
+					t.Error("status attempted a write")
+					return sqlite3.AUTH_DENY
+				}
+				if a == sqlite3.AUTH_READ && (table == "pending_work" || table == "topic_values") {
+					reads[table] = true
+					if !active {
+						return sqlite3.AUTH_DENY
+					}
+				}
+				return sqlite3.AUTH_OK
+			})
+			got, err := s.ReadSemanticCatchUpStatus(t.Context())
+			stop()
+			want := store.SemanticCatchUpSnapshot{Record: r}
+			if active {
+				want.Remaining = store.SemanticCatchUpCounts{MessageJobs: 1, TopicValues: 1}
+			}
+			if err != nil || got != want {
+				t.Fatalf("status snapshot = %+v, %v; want %+v", got, err, want)
+			}
+			if reads["pending_work"] != active || reads["topic_values"] != active || !slices.Equal(*begins, []string{"BEGIN DEFERRED"}) {
+				t.Fatalf("status reads=%v transactions=%v; active=%v", reads, *begins, active)
+			}
+			if after := testkit.ReadStartupSnapshot(t, filepath.Dir(s.Path())); !reflect.DeepEqual(after, before) {
+				t.Fatal("status snapshot changed schema or data")
+			}
+			// Full accounting retains both counts even for an inactive record.
+			tscWant(t, s, r, 1, 1)
+		})
+	}
+}
+
+func TestSemanticCatchUp_RetiredStoredMaximumSetsValueCap(t *testing.T) {
+	s, _, _ := tpOpenTimed(t)
+	live := tpDistinct(t, s, tpOwnerA, tpKeyOne, testkit.TopicEmbedSingle).ValueNumbers[0]
+	retired := tpDistinct(t, s, tpOwnerB, tpKeyTwo, testkit.TopicStoreDeleteDeferredValues)
+	retiredID := tpTopicID(t, s, tpOwnerB, tpKeyTwo)
+	if got := trmDelete(t, s, tpOwnerB, tpKeyTwo); !got.Found || got.RowsDeleted || got.ValuesRemoved != int64(len(retired.ValueNumbers)) {
+		t.Fatalf("deferred Topic deletion: %+v", got)
+	}
+	cap := retired.ValueNumbers[len(retired.ValueNumbers)-1]
+	// Observe the stored endpoints and final retirement independently of the
+	// Catch-Up count: no stage protects these unmarked, vectorless rows.
+	if live >= cap || tpInt(t, s.DB(), `SELECT max(value_number) FROM topic_values`) != cap {
+		t.Fatal("retired value is not the highest stored allocation")
+	}
+	if n := tpInt(t, s.DB(), `SELECT count(*) FROM topic_values v JOIN topics tp USING(topic_id,owner_id)
+		WHERE tp.topic_id=? AND tp.state='deleted' AND v.vector_model IS NULL AND v.failed=0
+		AND v.removed=0 AND v.collapsed=0 AND v.staged_by IS NULL AND v.removed_by IS NULL AND v.collapsed_by IS NULL`, retiredID); n != int64(len(retired.ValueNumbers)) {
+		t.Fatalf("retained finally retired vectorless rows=%d want=%d", n, len(retired.ValueNumbers))
+	}
+	if n := tpInt(t, s.DB(), `SELECT count(*) FROM topic_values v JOIN topics tp USING(topic_id,owner_id)
+		WHERE v.value_number=? AND tp.state='live' AND v.vector_model IS NULL AND v.failed=0
+		AND v.removed=0 AND v.collapsed=0 AND v.staged_by IS NULL`, live); n != 1 {
+		t.Fatalf("lower live outstanding row=%d want=1", n)
+	}
+	if got, err := s.ReadSemanticCatchUp(t.Context()); err != nil || got != (store.SemanticCatchUpSnapshot{}) {
+		t.Fatalf("fixture already has an episode: %+v, %v", got, err)
+	}
+	if err := s.RecordSemanticOffStart(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.EnterSemanticCatchUp(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	tscWant(t, s, store.SemanticCatchUpRecord{CatchUp: true, ValueCap: cap, Total: 1}, 0, 1)
+	if n := tpInt(t, s.DB(), `SELECT count(*) FROM topic_values WHERE topic_id=?`, retiredID); n != int64(len(retired.ValueNumbers)) {
+		t.Fatalf("entry purged retained rows: got=%d want=%d", n, len(retired.ValueNumbers))
+	}
+}
+
 func TestSemanticCatchUp_SnapshotAllowsWriterAndRetainsCompletionCredit(t *testing.T) {
-	for _, operation := range []string{"entry", "status", "end"} {
+	for _, operation := range []string{"entry", "status", "active-only status", "end"} {
 		t.Run(operation, func(t *testing.T) {
 			dir := t.TempDir()
 			s, _, _ := tpTimedIn(t, dir)
@@ -11485,7 +11568,7 @@ func TestSemanticCatchUp_SnapshotAllowsWriterAndRetainsCompletionCredit(t *testi
 					trmRemove(t, other, tpOwnerA, tpKeyOne, testkit.TopicStoreValues(testkit.TopicEmbedSingle, testkit.TopicStoreValueMinSize))
 					tscJob(t, other, "embed", "pending")
 					tpDistinct(t, other, tpOwnerA, tpKeys3, testkit.TopicEmbedSingle)
-					if operation == "status" {
+					if operation == "status" || operation == "active-only status" {
 						teExec(t, other, `UPDATE semantic_catch_up SET total=total+1`)
 					}
 				}
@@ -11501,6 +11584,12 @@ func TestSemanticCatchUp_SnapshotAllowsWriterAndRetainsCompletionCredit(t *testi
 				want := store.SemanticCatchUpSnapshot{Record: r, Remaining: store.SemanticCatchUpCounts{MessageJobs: 1, TopicValues: 1}}
 				if err != nil || got != want {
 					t.Errorf("spliced snapshot: %+v, %v; want %+v", got, err, want)
+				}
+			case "active-only status":
+				got, err := s.ReadSemanticCatchUpStatus(t.Context())
+				want := store.SemanticCatchUpSnapshot{Record: r, Remaining: store.SemanticCatchUpCounts{MessageJobs: 1, TopicValues: 1}}
+				if err != nil || got != want {
+					t.Errorf("spliced active-only snapshot: %+v, %v; want %+v", got, err, want)
 				}
 			case "end":
 				if active, err := s.RecheckSemanticCatchUp(t.Context()); err != nil || !active {
@@ -11521,7 +11610,7 @@ func TestSemanticCatchUp_SnapshotAllowsWriterAndRetainsCompletionCredit(t *testi
 				// four finished in the window, and the two later births stay outside.
 				r = store.SemanticCatchUpRecord{CatchUp: true, WorkCap: j2, ValueCap: v2, Total: 7}
 				tscWant(t, s, r, 1, 1)
-			case "status":
+			case "status", "active-only status":
 				r.Total++
 				tscWant(t, s, r, 0, 0)
 			case "end":

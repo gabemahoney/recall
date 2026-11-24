@@ -104,14 +104,22 @@ func countSemanticCatchUp(ctx context.Context, tx *sql.Tx, workCap, valueCap int
 }
 
 // ReadSemanticCatchUp returns one read snapshot without creating or migrating
-// anything. It works on OpenReadOnly as well as Open. An absent record returns
-// the default without requiring the queue or Topic tables to exist.
+// anything, including both counts even when the record is inactive. It works
+// on OpenReadOnly as well as Open. An absent record returns the default without
+// requiring the queue or Topic tables to exist.
 func (s *Store) ReadSemanticCatchUp(ctx context.Context) (SemanticCatchUpSnapshot, error) {
 	return s.readSemanticCatchUp(ctx, false)
 }
 
-// activeOnly lets the end recheck stop at an inactive record without touching
-// the work tables. Status can still read both counts regardless of the flag.
+// ReadSemanticCatchUpStatus returns a read-only snapshot for status, skipping
+// both work-table counts when the record is absent or inactive. Like the full
+// read, it neither migrates state nor ends an episode.
+func (s *Store) ReadSemanticCatchUpStatus(ctx context.Context) (SemanticCatchUpSnapshot, error) {
+	return s.readSemanticCatchUp(ctx, true)
+}
+
+// activeOnly lets status and the end recheck stop at an inactive record
+// without touching the work tables.
 func (s *Store) readSemanticCatchUp(ctx context.Context, activeOnly bool) (SemanticCatchUpSnapshot, error) {
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
@@ -178,16 +186,16 @@ func (s *Store) prepareSemanticCatchUpEntry(ctx context.Context) (prior, next Se
 	if err = tx.QueryRowContext(ctx, semanticCatchUpValueMaxSQL).Scan(&next.ValueCap); err != nil {
 		return prior, next, fmt.Errorf("read semantic Catch-Up value cap: %w", err)
 	}
-	old, err := countSemanticCatchUp(ctx, tx, prior.WorkCap, prior.ValueCap)
-	if err != nil {
-		return prior, next, err
+	if prior.CatchUp {
+		old, err := countSemanticCatchUp(ctx, tx, prior.WorkCap, prior.ValueCap)
+		if err != nil {
+			return prior, next, err
+		}
+		next.Total = max(prior.Total-old.Total(), 0)
 	}
 	remaining, err := countSemanticCatchUp(ctx, tx, next.WorkCap, next.ValueCap)
 	if err != nil {
 		return prior, next, err
-	}
-	if prior.CatchUp {
-		next.Total = max(prior.Total-old.Total(), 0)
 	}
 	next.Total += remaining.Total()
 	next.CatchUp = remaining.Total() > 0

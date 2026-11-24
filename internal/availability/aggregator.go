@@ -341,7 +341,7 @@ type IngestGate interface {
 // them too and AggregateConnectors applies connector rules.
 // CatchUp reads and projects semantic Catch-Up progress alongside these probes,
 // without affecting either path's state or reason.
-// While semantic search is off, neither sidecar is probed.
+// While semantic search is off, neither sidecar nor Catch-Up is probed.
 //
 // # Concurrency
 //
@@ -392,7 +392,7 @@ func (p *Probes) status(ctx context.Context, full bool) Status {
 		wg.Add(1)
 		go func() { defer wg.Done(); connRes = p.ProbeConnectors(ctx) }()
 	}
-	if full && p.CatchUp != nil {
+	if full && !p.SemanticSearchOff && p.CatchUp != nil {
 		wg.Add(1)
 		go func() { defer wg.Done(); catchUpRes = p.ProbeCatchUp(ctx) }()
 	}

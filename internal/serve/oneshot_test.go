@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"io"
 	"reflect"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -132,16 +133,19 @@ func TestOpenOneshotAvailability_ProbeTimeout(t *testing.T) {
 
 // Both constructors retain their real Catch-Up adapter. No runtime is opened
 // and no worker runs during status, so any durable change belongs to the read.
-func catchUpStatusProvider(t *testing.T, surface string, h *testkit.Handle) *availability.Probes {
+func catchUpStatusProvider(t *testing.T, surface string, h *testkit.Handle, semanticSearch bool) *availability.Probes {
 	t.Helper()
 	dep := core.Deployment{Kind: core.DeploymentOpen}
 	if surface == "resident" {
-		p := healthProviders["resident"](t, h.Store, h.StateDir, dep)
+		rt := &serve.Runtime{Store: h.Store, Deployment: dep}
+		serve.WithSemanticSearch(semanticSearch)(rt)
+		p := rt.BuildAvailabilityProbes(io.Discard)
 		p.Timeout = testkit.ProbeBackstopTimeout
 		return p
 	}
 	o, err := serve.OpenOneshotAvailability(h.StateDir, io.Discard,
 		serve.WithOneshotDeployment(dep), serve.WithOneshotReadOnly(),
+		serve.WithOneshotSemanticSearch(semanticSearch),
 		serve.WithOneshotProbeTimeout(testkit.ProbeBackstopTimeout))
 	if err != nil {
 		t.Fatal(err)
@@ -237,7 +241,7 @@ func TestAvailabilityCatchUp_RealProvidersReadFreshBothFamilies(t *testing.T) {
 			}
 			enter()
 			beforeOpen := testkit.ReadStartupSnapshot(t, h.StateDir)
-			p := catchUpStatusProvider(t, surface, h)
+			p := catchUpStatusProvider(t, surface, h, true)
 			if after := testkit.ReadStartupSnapshot(t, h.StateDir); !reflect.DeepEqual(after, beforeOpen) {
 				t.Fatal("provider construction changed durable data or schema")
 			}
@@ -289,7 +293,7 @@ func TestAvailabilityCatchUp_MissingRecordNeverMigrates(t *testing.T) {
 				if present != (missing == "row") || len(rows) != 0 {
 					t.Fatal("fixture does not have the requested missing record")
 				}
-				p := catchUpStatusProvider(t, surface, h)
+				p := catchUpStatusProvider(t, surface, h, true)
 				if p.CatchUp == nil {
 					t.Fatal("Catch-Up reader is not wired")
 				}
@@ -304,5 +308,56 @@ func TestAvailabilityCatchUp_MissingRecordNeverMigrates(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestAvailabilityCatchUp_RealProvidersOffSkipReader(t *testing.T) {
+	testkit.SetClosedSidecarEnv(t)
+	for _, surface := range []string{"resident", "oneshot"} {
+		t.Run(surface, func(t *testing.T) {
+			h := testkit.Load(t, testkit.Options{JSONL: &testkit.JSONLOptions{}})
+			testkit.RecordTopicTx(t, h.Store)
+			h.JSONL.DrainQueues(t)
+			ctx, cancel := context.WithTimeout(t.Context(), testkit.ProbeBackstopTimeout)
+			defer cancel()
+			if err := h.Store.EnqueuePending(ctx, store.PendingWork{Kind: coretype.PendingEmbed}); err != nil {
+				t.Fatal(err)
+			}
+			if err := h.Store.RecordSemanticOffStart(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := h.Store.EnterSemanticCatchUp(ctx); err != nil {
+				t.Fatal(err)
+			}
+			snapshot, err := h.Store.ReadSemanticCatchUp(ctx)
+			if err != nil || !snapshot.Record.CatchUp || snapshot.Record.Total != 1 || snapshot.Remaining.Total() != 1 {
+				t.Fatalf("fixture lacks an active stored episode: %+v, %v", snapshot, err)
+			}
+			testkit.WithSemanticSearchConfig(t, h.StateDir, "off", "")
+			before := testkit.ReadStartupSnapshot(t, h.StateDir)
+			p := catchUpStatusProvider(t, surface, h, false)
+			if !p.SemanticSearchOff || p.CatchUp == nil {
+				t.Fatal("constructor lost the held off switch or real Catch-Up reader")
+			}
+			realReader := p.CatchUp
+			var calls atomic.Int32
+			p.CatchUp = func(ctx context.Context) (availability.CatchUpSnapshot, error) {
+				calls.Add(1)
+				return realReader(ctx)
+			}
+			// Changing disk config cannot change this provider's held switch.
+			testkit.WithSemanticSearchConfig(t, h.StateDir, "on", "")
+			got := p.Status(ctx)
+			if got.CatchUp != nil || got.SemanticSearch == nil || *got.SemanticSearch != (availability.SemanticSearchStatus{State: availability.SemanticSearchStateOff, Reason: availability.ReasonSemanticSearchOff}) ||
+				got.Query != (availability.PathStatus{State: availability.StateOperational}) || got.Ingest != (availability.PathStatus{State: availability.StateNotOperational, Reason: availability.ReasonNoIngestSource}) {
+				t.Errorf("off status: %+v", got)
+			}
+			if n := calls.Load(); n != 0 {
+				t.Errorf("off full status called the real Catch-Up reader %d times, want zero", n)
+			}
+			if after := testkit.ReadStartupSnapshot(t, h.StateDir); !reflect.DeepEqual(after, before) {
+				t.Fatal("off provider construction/status changed durable data or schema")
+			}
+		})
 	}
 }

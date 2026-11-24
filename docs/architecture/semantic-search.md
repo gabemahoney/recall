@@ -99,8 +99,10 @@ marks do not finish an otherwise live value; clearing those marks cannot
 raise `remaining`.
 
 `countSemanticCatchUp` is the single count definition for entry, end
-rechecks and `ReadSemanticCatchUp`. The latter returns the record and both
-counts in one read-only snapshot and never ends an episode.
+rechecks and both snapshot readers. `ReadSemanticCatchUp` returns the record
+and both counts in one read-only snapshot regardless of the active flag;
+status's `ReadSemanticCatchUpStatus` skips counts when inactive. Neither read
+ends an episode.
 
 Both IDs are never-reused `AUTOINCREMENT` values. Propagation jobs count at
 entry, but their later embed/chunk children above the caps drain as ordinary

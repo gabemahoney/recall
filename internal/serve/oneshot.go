@@ -164,7 +164,7 @@ func OpenOneshotAvailability(stateDir string, logSink io.Writer, opts ...Oneshot
 	return &OneshotAvailability{Provider: probes, store: s}, nil
 }
 
-// newCatchUpReader shares the store's canonical read snapshot between resident
+// newCatchUpReader shares the store's active-only snapshot between resident
 // and one-shot status, including read-only handles and missing legacy records.
 // It never opens another handle or changes the Catch-Up lifecycle.
 func newCatchUpReader(s *store.Store) availability.CatchUpReader {
@@ -172,7 +172,7 @@ func newCatchUpReader(s *store.Store) availability.CatchUpReader {
 		return nil
 	}
 	return func(ctx context.Context) (availability.CatchUpSnapshot, error) {
-		snapshot, err := s.ReadSemanticCatchUp(ctx)
+		snapshot, err := s.ReadSemanticCatchUpStatus(ctx)
 		if err != nil {
 			return availability.CatchUpSnapshot{}, err
 		}
