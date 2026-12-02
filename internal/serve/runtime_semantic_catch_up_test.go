@@ -9,6 +9,7 @@ import (
 	"context"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -148,6 +149,10 @@ func TestRuntimeSemanticCatchUp_RecheckRetainsPositiveAndErrorsThenStopsAtZero(t
 		if s.DB().Stats().WaitCount != waits || len(clock.sleeps) != sleeps {
 			t.Fatal("finished episode kept polling")
 		}
+		// The reservation proved polling stopped; return it before pool drain.
+		if err := conn.Close(); err != nil {
+			t.Fatal(err)
+		}
 		if err := rt.Close(); err != nil {
 			t.Fatal(err)
 		}
@@ -218,21 +223,28 @@ func TestRuntimeSemanticCatchUp_CloseCancelsAndJoins(t *testing.T) {
 				semanticCatchUpEnqueue(t, s)
 				log := &lockedBuffer{}
 				cancelled, release := make(chan struct{}), make(chan struct{})
+				releaseClock := sync.OnceFunc(func() { close(release) })
 				if !inFlight {
 					clock.afterCancel = func() { close(cancelled); <-release }
-					defer close(release)
+					defer releaseClock()
 				}
-				if err := rt.StartSemanticCatchUp(t.Context(), log); err != nil {
+				runCtx, cancelRun := context.WithCancel(t.Context())
+				defer cancelRun()
+				if err := rt.StartSemanticCatchUp(runCtx, log); err != nil {
 					t.Fatal(err)
 				}
 				synctest.Wait()
-				var releaseConn func()
+				releaseConn := func() {}
 				if inFlight {
 					conn, err := s.DB().Conn(t.Context())
 					if err != nil {
 						t.Fatal(err)
 					}
-					releaseConn = func() { _ = conn.Close() }
+					releaseConn = sync.OnceFunc(func() {
+						if err := conn.Close(); err != nil {
+							t.Errorf("release test connection: %v", err)
+						}
+					})
 					defer releaseConn()
 					waits := s.DB().Stats().WaitCount
 					worker.RealClock{}.Sleep(t.Context(), worker.DefaultTopicCleanupPollInterval)
@@ -241,8 +253,19 @@ func TestRuntimeSemanticCatchUp_CloseCancelsAndJoins(t *testing.T) {
 						t.Fatal("premise: recheck did not wait for the held database connection")
 					}
 				}
-				done := make(chan error, 1)
-				go func() { done <- rt.Close() }()
+				done := make(chan struct{})
+				var closeErr error
+				go func() {
+					defer close(done)
+					closeErr = rt.Close()
+				}()
+				defer func() {
+					// Unwind assertion failures without leaving a timer waiter in the bubble.
+					cancelRun()
+					releaseClock()
+					releaseConn()
+					<-done
+				}()
 				synctest.Wait()
 				if !inFlight {
 					select {
@@ -251,24 +274,26 @@ func TestRuntimeSemanticCatchUp_CloseCancelsAndJoins(t *testing.T) {
 						t.Fatal("Close did not cancel the pending clock wait")
 					}
 					select {
-					case err := <-done:
-						t.Fatalf("Close returned before recheck joined: %v", err)
+					case <-done:
+						t.Fatalf("Close returned before recheck joined: %v", closeErr)
 					default:
 					}
 					if err := s.DB().PingContext(t.Context()); err != nil {
 						t.Fatalf("store closed before recheck joined: %v", err)
 					}
-					// Release without closing: deferred close remains safe on failures.
-					release <- struct{}{}
-					synctest.Wait()
+					releaseClock()
+				} else {
+					// Cancellation joins the queued recheck, but pool drain still needs
+					// the connection this test reserved to force that queue wait.
+					releaseConn()
 				}
 				select {
-				case err := <-done:
-					if err != nil {
-						t.Fatal(err)
+				case <-done:
+					if closeErr != nil {
+						t.Fatal(closeErr)
 					}
-				default:
-					t.Fatal("Close did not join the cancelled recheck")
+				case <-time.After(waitBudget):
+					t.Fatal("Close did not finish shutdown after the test-owned hold was released")
 				}
 				if err := rt.Close(); err != nil {
 					t.Fatal(err)
