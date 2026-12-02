@@ -136,13 +136,50 @@ func (s *Store) DB() *sql.DB { return s.db }
 func (s *Store) Path() string { return s.dbPath }
 
 // Close releases the RECALL_TOPIC_TX_LOG file, if the seam opened one,
-// and closes the underlying database handle.
+// closes the database handle, and waits up to five more seconds for its
+// connections to close, including cancelled transactions' SQL-owned rollback.
+// A drain timeout wraps context.DeadlineExceeded; the pool remains closed to
+// new work, but its remaining connections may finish closing later.
 func (s *Store) Close() error {
 	s.txLog.close()
 	if s.db == nil {
 		return nil
 	}
-	return s.db.Close()
+	return closeDB(s.db)
+}
+
+// dbCloseDrainTimeout bounds cleanup left behind by database/sql after the
+// application's database users have stopped. It is independent of their contexts.
+const dbCloseDrainTimeout = 5 * time.Second
+
+// closeDB closes admission, then waits for connections still owned by SQL
+// cleanup. A cancelled transaction's Rollback can return ErrTxDone before the
+// background rollback releases its connection. OpenConnections decreases only
+// after the driver's Close returns, so an empty pool establishes completion.
+func closeDB(db *sql.DB) error {
+	err := db.Close()
+	if db.Stats().OpenConnections == 0 {
+		return err
+	}
+	timeout := time.NewTimer(dbCloseDrainTimeout)
+	defer timeout.Stop()
+	tick := time.NewTicker(time.Millisecond)
+	defer tick.Stop()
+	for {
+		select {
+		case <-tick.C:
+			if db.Stats().OpenConnections == 0 {
+				return err
+			}
+		case <-timeout.C:
+			// Completion wins even when both the deadline and a release are ready.
+			open := db.Stats().OpenConnections
+			if open == 0 {
+				return err
+			}
+			return errors.Join(err, fmt.Errorf("store: database close timed out with %d open connections: %w", open, context.DeadlineExceeded))
+		}
+	}
 }
 
 // Open opens (creating if necessary) the recall database inside the given

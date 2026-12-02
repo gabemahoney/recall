@@ -66,7 +66,8 @@ const connectorSchemaVersion = 8
 // migration, sets no persistent pragma and never creates a file: when
 // the database file does not exist it returns found=false without
 // calling fn. Any other failure to open or read the version is an
-// error.
+// error. Before returning, it drains the pool as Store.Close does; a cleanup
+// error is joined with any operation error.
 func withReadOnlyDB(ctx context.Context, stateDir string, fn func(ctx context.Context, db *sql.DB, version int) error) (found bool, err error) {
 	if stateDir == "" {
 		return false, errors.New("empty state directory")
@@ -92,7 +93,11 @@ func withReadOnlyDB(ctx context.Context, stateDir string, fn func(ctx context.Co
 	if err != nil {
 		return true, fmt.Errorf("open %q read-only: %w", dbPath, err)
 	}
-	defer func() { _ = db.Close() }()
+	defer func() {
+		if closeErr := closeDB(db); closeErr != nil {
+			err = errors.Join(err, closeErr)
+		}
+	}()
 
 	version, err := currentUserVersion(ctx, db)
 	if err != nil {
@@ -278,7 +283,8 @@ func (r ReadOnlyRecords) FreshCurrentMemberships(ctx context.Context, posterID s
 // written. A missing database file, or one whose schema predates the
 // connector tables (user_version below 8), passes the zero value (an
 // empty database). The records are valid only during the call. A failure
-// to open the database is an error, and fn's error is returned as is.
+// to open the database is an error. fn's error is returned as is unless joined
+// with a database cleanup error.
 func WithReadOnlyRecords(ctx context.Context, stateDir string, fn func(ctx context.Context, r ReadOnlyRecords) error) error {
 	var fnErr error
 	called := false
@@ -292,7 +298,7 @@ func WithReadOnlyRecords(ctx context.Context, stateDir string, fn func(ctx conte
 		return nil
 	})
 	if err != nil {
-		return fmt.Errorf("store.WithReadOnlyRecords: %w", err)
+		return errors.Join(fnErr, fmt.Errorf("store.WithReadOnlyRecords: %w", err))
 	}
 	if !found && !called {
 		return fn(ctx, ReadOnlyRecords{})

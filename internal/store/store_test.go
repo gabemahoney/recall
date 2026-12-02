@@ -5,7 +5,8 @@ package store
 // Scope: the ~guarantees~ of store.Open — WAL journal mode, sqlite-vec
 // loaded, FTS5 loaded, busy_timeout applied, WAL readers not blocked by
 // writers, concurrent writers serialize instead of erroring immediately,
-// and reopen preserves data + re-applies per-connection pragmas.
+// reopen preserves data + re-applies per-connection pragmas, and Close
+// waits for cancelled transactions to release their connections.
 //
 // Not here: Open contending with other connections and processes
 // opening the same database (contention_test.go).
@@ -14,6 +15,9 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
+	"io/fs"
+	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -21,6 +25,9 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/ncruces/go-sqlite3"
+	sqlite3driver "github.com/ncruces/go-sqlite3/driver"
 )
 
 // openBootstrapStore opens a fresh store rooted at t.TempDir().
@@ -52,6 +59,97 @@ func pinnedBootstrapConn(t *testing.T, db *sql.DB) *sql.Conn {
 	}
 	t.Cleanup(func() { _ = c.Close() })
 	return c
+}
+
+// holdCancelledRollback forces database/sql's cancellation goroutine to own
+// rollback, but holds the real SQLite connection until release. Use in synctest.
+func holdCancelledRollback(ctx context.Context, db *sql.DB, readOnly bool) (release func(), err error) {
+	db.SetMaxOpenConns(1)
+	entered, resume := make(chan struct{}), make(chan struct{})
+	release = sync.OnceFunc(func() { close(resume) })
+	defer func() {
+		if err != nil {
+			release()
+			synctest.Wait()
+		}
+	}()
+	var signal sync.Once
+	setupCtx, cancelSetup := context.WithTimeout(ctx, time.Minute)
+	defer cancelSetup()
+	conn, err := db.Conn(setupCtx)
+	if err != nil {
+		return release, fmt.Errorf("acquire rollback connection: %w", err)
+	}
+	err = conn.Raw(func(dc any) error {
+		return dc.(sqlite3driver.Conn).Raw().SetAuthorizer(func(action sqlite3.AuthorizerActionCode, operation, _, _, _ string) sqlite3.AuthorizerReturnCode {
+			if action == sqlite3.AUTH_TRANSACTION && operation == "ROLLBACK" {
+				signal.Do(func() { close(entered) })
+				<-resume
+			}
+			return sqlite3.AUTH_OK
+		})
+	})
+	if closeErr := conn.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return release, err
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: readOnly})
+	if err != nil {
+		return release, err
+	}
+	if !readOnly {
+		if _, err = tx.ExecContext(ctx, `INSERT INTO items (source, external_id, timestamp, text)
+			VALUES ('bootstrap-close', 'held', 1, 'rollback')`); err != nil {
+			return release, err
+		}
+	}
+	cancel()
+	<-entered
+	if err := tx.Rollback(); !errors.Is(err, sql.ErrTxDone) {
+		return release, fmt.Errorf("Rollback = %v, want ErrTxDone while SQLite rollback is held", err)
+	}
+	return release, nil
+}
+
+func TestStoreClose_WaitsForCancelledRollback(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := openBootstrapStore(t)
+		release, err := holdCancelledRollback(t.Context(), s.DB(), false)
+		defer func() { release(); synctest.Wait() }()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(s.Path() + "-wal"); err != nil {
+			t.Fatalf("premise: WAL missing while transaction is open: %v", err)
+		}
+		type result struct {
+			err, walErr error
+			open        int
+		}
+		closed := make(chan result, 1)
+		go func() {
+			var got result
+			defer func() { closed <- got }()
+			got.err = s.Close()
+			got.open = s.DB().Stats().OpenConnections
+			_, got.walErr = os.Stat(s.Path() + "-wal")
+		}()
+		synctest.Wait()
+		select {
+		case got := <-closed:
+			t.Fatalf("Close returned before rollback completed: err=%v OpenConnections=%d WAL stat=%v", got.err, got.open, got.walErr)
+		default:
+		}
+		release()
+		got := <-closed
+		if got.err != nil || got.open != 0 || !errors.Is(got.walErr, fs.ErrNotExist) {
+			t.Fatalf("after Close: err=%v OpenConnections=%d WAL stat=%v; want nil, 0, not exist", got.err, got.open, got.walErr)
+		}
+	})
 }
 
 // -----------------------------------------------------------------------------

@@ -4,7 +4,8 @@ package store
 // readonly.go. withReadOnlyDB's open
 // contract: a missing database is not found and nothing is created,
 // what is not a database file is an error, fn receives the
-// user_version, writes are refused and fn's error is returned.
+// user_version, writes are refused, cancelled rollbacks drain before return,
+// and fn's error is preserved even when cleanup fails.
 // InstanceDataNames over hand-built states: a schema older than the
 // connector tables (237ea59 at version 6, version 7, an empty file)
 // gives an empty set and leaves the file byte-identical; each kind of
@@ -38,6 +39,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gabemahoney/recall/internal/config"
@@ -466,6 +468,93 @@ func TestWithReadOnlyDB_PassesVersionRefusesWritesAndReturnsFnError(t *testing.T
 		t.Fatalf("withReadOnlyDB = (found %v, err %v), want found and fn's error", found, err)
 	}
 	roAssertFileUnchanged(t, dir, before, latest)
+}
+
+func TestWithReadOnlyDB_CancelledRollback(t *testing.T) {
+	for _, timeout := range []bool{false, true} {
+		name := "release"
+		if timeout {
+			name = "timeout"
+		}
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s := openBootstrapStore(t)
+				if err := s.Close(); err != nil {
+					t.Fatal(err)
+				}
+				type heldRollback struct {
+					db      *sql.DB
+					release func()
+				}
+				held := make(chan heldRollback)
+				finished := make(chan error, 1)
+				callbackErr := errors.New("read-only callback failed")
+				go func() {
+					var err error
+					release := func() {}
+					defer func() { release(); finished <- err }()
+					callback := func(ctx context.Context, db *sql.DB) error {
+						var setupErr error
+						release, setupErr = holdCancelledRollback(ctx, db, true)
+						if setupErr != nil {
+							return setupErr
+						}
+						held <- heldRollback{db, release}
+						// The test goroutine now owns release, including on failure.
+						release = func() {}
+						return callbackErr
+					}
+					if timeout {
+						err = WithReadOnlyRecords(context.Background(), filepath.Dir(s.Path()), func(ctx context.Context, r ReadOnlyRecords) error {
+							return callback(ctx, r.db)
+						})
+					} else {
+						_, err = withReadOnlyDB(context.Background(), filepath.Dir(s.Path()), func(ctx context.Context, db *sql.DB, _ int) error {
+							return callback(ctx, db)
+						})
+					}
+				}()
+				var rollback heldRollback
+				select {
+				case rollback = <-held:
+				case err := <-finished:
+					t.Fatalf("read-only setup failed before holding rollback: %v", err)
+				}
+				defer func() { rollback.release(); synctest.Wait() }()
+				synctest.Wait()
+				select {
+				case err := <-finished:
+					t.Fatalf("read-only open returned before rollback completed: %v", err)
+				default:
+				}
+				if !timeout {
+					rollback.release()
+				}
+				err := <-finished // In the timeout case, only bubble time advances.
+				if !errors.Is(err, callbackErr) {
+					t.Fatalf("callback error was lost: %v", err)
+				}
+				if timeout {
+					if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "1 open connections") {
+						t.Fatalf("want drain timeout naming the open count, got %v", err)
+					}
+					if open := rollback.db.Stats().OpenConnections; open != 1 {
+						t.Fatalf("timed-out close has %d open connections, want 1", open)
+					}
+					rollback.release()
+					// DB.Close already ran; Store.Close must still drain on a later call.
+					if err := (&Store{db: rollback.db}).Close(); err != nil {
+						t.Fatal(err)
+					}
+				} else if err != callbackErr {
+					t.Fatalf("successful cleanup changed callback error: %v", err)
+				}
+				if open := rollback.db.Stats().OpenConnections; open != 0 {
+					t.Fatalf("after drained close: OpenConnections=%d, want 0", open)
+				}
+			})
+		})
+	}
 }
 
 func TestInstanceDataNames_PreConnectorSchemaIsEmptyAndUntouched(t *testing.T) {

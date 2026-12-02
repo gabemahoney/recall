@@ -264,8 +264,14 @@ error):
 3. Close the runtime: workers stop in reverse start order, then the store
    closes.
 
-The wait is bounded by the shutdown grace (30 s), shared with the drain after
-a signal; a second signal ends the drain but not the wait. A writer still
+Successful store close waits for database/sql-owned rollback cleanup to release
+every pooled connection. After `db.Close`, this can add up to five seconds to
+teardown, independently of the cancelled run context. A pool-drain timeout
+returns an error with the pool still closing; it refuses new work while its
+remaining connections finish closing.
+
+The writer wait is bounded by the shutdown grace (30 s), shared with the drain
+after a signal; a second signal ends the drain but not the wait. A writer still
 running then is left behind, the store closes anyway, and serve names it in
 one stderr line, on every exit that leaves one:
 
