@@ -263,6 +263,9 @@ func TestTopicsLogging_SuccessParityAndPrivacy(t *testing.T) {
 								testkit.SeedTopicVectorsStateDir(t, d.StateDir, target, testkit.TopicSemanticEmbedder(t), nil)
 							} else {
 								testkit.WaitTopicEmbedded(t, d.StateDir)
+								// The alias add also queues key-change re-embedding;
+								// both deployments must settle before comparing scores.
+								testkit.WaitTopicAwaitingDrained(t, d.Serve, d.Admin())
 							}
 						}
 					}
