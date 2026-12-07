@@ -174,6 +174,21 @@ const refusingTrialInterval = time.Minute
 // ahead of it have been tried, and an early retry costs one attempt.
 const maxBackoffExclusions = 256
 
+// backoffExclusions returns the bounded claim exclusions shared by the
+// embed, chunk and summary workers. The caller holds its backoff mutex.
+func backoffExclusions(backoff map[int64]backoffEntry, now time.Time) []int64 {
+	var out []int64
+	for id, e := range backoff {
+		if now.Before(e.notBefore) {
+			out = append(out, id)
+			if len(out) == maxBackoffExclusions {
+				break
+			}
+		}
+	}
+	return out
+}
+
 // isRejection reports whether err is a rejection (see the file header):
 // the backend refused or garbled one request, so a retry of the same
 // request would fail the same way. A backend's refusal counts only when

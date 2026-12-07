@@ -79,10 +79,11 @@
 // when Embed returns a typed input rejection with HTTP status 400,
 // 413 or 422 and an immediate Probe succeeds without cancellation.
 // All other errors, including a failed probe or malformed embedder
-// answer, are retried: the row is returned to 'pending' via RetryPending,
-// and the worker parks a small in-memory not-before timestamp keyed
-// by row ID. Subsequent claims skip that row until the clock passes
-// the not-before. The backoff state is intentionally not persisted —
+// answer, are retried via RetryPendingLast, behind other pending work.
+// The worker parks an in-memory not-before timestamp keyed by row ID.
+// Claims skip at most maxBackoffExclusions rows until their not-before;
+// an omitted row may retry early, but cannot starve the queue.
+// The backoff state is intentionally not persisted —
 // a restart forgets it, which is fine because Start's RequeueInProgress
 // already resets the queue to a clean state and the next probe
 // re-establishes reachability. See Clock below for the test seam.
@@ -402,8 +403,8 @@ func (w *Worker) runLoop(ctx context.Context) {
 		if worked {
 			continue
 		}
-		// Queue empty (or only backed-off rows remain), or held for a
-		// model upgrade in progress. Idle.
+		// Queue empty (or all remaining rows were excluded for backoff),
+		// or held for a model upgrade in progress. Idle.
 		w.clock.Sleep(ctx, w.pollInterval)
 	}
 }
@@ -413,8 +414,9 @@ func (w *Worker) runLoop(ctx context.Context) {
 // returns the (processed, failed) counts. Terminates (no spin) when
 // only non-embed kinds remain in pending_work — ClaimPending filters
 // by kind, so a queue of chunk / propagate rows looks empty here.
-// Backed-off rows also count as "not claimable" until the injected
-// Clock advances past their not-before.
+// Claims exclude at most maxBackoffExclusions backed-off rows; omitted
+// rows may retry early. Drain can continue during an outage until
+// recovery or context cancellation.
 //
 // A row whose write a model upgrade held back mid-attempt (heldWrite)
 // does not end the drain: Drain goes round again, and the next
@@ -546,12 +548,12 @@ func (w *Worker) processOne(ctx context.Context) (Stats, bool, error) {
 		return Stats{Processed: 1}, true, nil
 	}
 
-	// Retry path. RetryPending returns the row to 'pending'; we
-	// bump the in-memory backoff. Typed-unreachable errors are the
+	// Retry path. RetryPendingLast returns the row behind other pending
+	// work; we bump the in-memory backoff. Typed-unreachable errors are the
 	// primary retry driver; other retryable errors follow the same
 	// path.
 	w.bumpBackoff(row.ID)
-	if err := w.store.RetryPending(ctx, row.ID); err != nil {
+	if err := w.store.RetryPendingLast(ctx, row.ID); err != nil {
 		return Stats{Failed: 1}, true, err
 	}
 	return Stats{Failed: 1}, true, nil
@@ -736,23 +738,16 @@ func heldWrite(err error) bool {
 	return errors.Is(err, store.ErrUpgradeInProgress) || errors.Is(err, store.ErrModelInactive)
 }
 
-// backoffExclusions returns the IDs whose backoff has not yet
-// elapsed, per the injected clock. Called on every processOne so
-// the exclusion set is fresh w.r.t. the clock.
+// backoffExclusions returns at most maxBackoffExclusions of the IDs
+// whose backoff has not yet elapsed (see maxBackoffExclusions for why
+// the cap is safe).
 func (w *Worker) backoffExclusions() []int64 {
 	w.backoffMu.Lock()
 	defer w.backoffMu.Unlock()
 	if len(w.backoff) == 0 {
 		return nil
 	}
-	now := w.clock.Now()
-	var out []int64
-	for id, e := range w.backoff {
-		if now.Before(e.notBefore) {
-			out = append(out, id)
-		}
-	}
-	return out
+	return backoffExclusions(w.backoff, w.clock.Now())
 }
 
 func (w *Worker) clearBackoff(id int64) {

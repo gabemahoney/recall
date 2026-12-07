@@ -180,9 +180,10 @@ func (s *Store) CompletePending(ctx context.Context, id int64) error {
 }
 
 // RetryPending returns a claimed row from 'in_progress' back to
-// 'pending' so a subsequent claim can retry it. Used both for
-// transient embedder failures and for graceful worker Stop's requeue
-// of an in-flight row. Idempotent on 'pending' rows.
+// 'pending' in place so a subsequent claim can retry it. Used for
+// model-upgrade holds and other retries that preserve queue order.
+// Embed, chunk and summary failures use RetryPendingLast to step aside
+// for other work. Idempotent on 'pending' rows.
 func (s *Store) RetryPending(ctx context.Context, id int64) error {
 	if _, err := s.db.ExecContext(ctx,
 		`UPDATE pending_work SET status = 'pending' WHERE id = ? AND status = 'in_progress'`,

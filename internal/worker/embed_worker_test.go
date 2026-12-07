@@ -565,6 +565,37 @@ func TestEmbedWorker_EmbedderError_RetryContract(t *testing.T) {
 	}
 }
 
+// A held clock keeps more rows in backoff than a claim may bind. Even an
+// omitted row must step behind untried work rather than monopolize the head.
+func TestEmbedWorker_BackoffExclusionsBoundedAndRetriesStepAside(t *testing.T) {
+	h := newHarness(t)
+	n := worker.MaxBackoffExclusionsForTest + 2
+	for i := 0; i < n; i++ {
+		text := fmt.Sprintf("hello unavailable %d", i)
+		h.seedItem(fmt.Sprintf("unavailable-%d", i), text)
+		h.emb.failNextN(text, n+2)
+	}
+	h.seedItem("healthy-tail", "hello healthy")
+
+	stats, err := h.wrk.DrainN(h.ctx, n)
+	if err != nil || stats.Processed != 0 || stats.Failed != n {
+		t.Fatalf("outage attempts: stats=%+v err=%v, want {0,%d}", stats, err, n)
+	}
+	if got := len(worker.EmbedBackoffExclusionsForTest(h.wrk)); got != worker.MaxBackoffExclusionsForTest {
+		t.Errorf("claim backoff exclusions = %d, want %d", got, worker.MaxBackoffExclusionsForTest)
+	}
+
+	// With all n rows still backed off, at least two are omitted from
+	// the capped list. They must be behind this never-attempted row.
+	stats, err = h.wrk.DrainN(h.ctx, 1)
+	if err != nil || stats.Processed != 1 || stats.Failed != 0 {
+		t.Fatalf("healthy tail starved by early retry: stats=%+v err=%v", stats, err)
+	}
+	if c := h.counts(coretype.PendingEmbed); c.Pending != n || c.Done != 1 || c.Failed != 0 || c.InProgress != 0 {
+		t.Fatalf("counts after healthy tail = %+v, want {P:%d,D:1,F:0,IP:0}", c, n)
+	}
+}
+
 func TestEmbedWorker_ConfirmedRefusal_RetainsDataAndEndsCatchUp(t *testing.T) {
 	for _, tc := range []struct {
 		name    string

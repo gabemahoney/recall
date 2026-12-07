@@ -17,6 +17,14 @@ import "github.com/gabemahoney/recall/internal/coretype"
 // fake clock past it.
 const RetryLogIntervalForTest = retryLogInterval
 
+// MaxBackoffExclusionsForTest is the SQL exclusion budget per claim.
+const MaxBackoffExclusionsForTest = maxBackoffExclusions
+
+// EmbedBackoffExclusionsForTest returns the exclusions passed to the next claim.
+func EmbedBackoffExclusionsForTest(w *Worker) []int64 {
+	return w.backoffExclusions()
+}
+
 // RefusingTrialIntervalForTest is refusingTrialInterval, the time
 // between two trial attempts while a backend appears to refuse every
 // request, so a test can step the fake clock to the next trial.

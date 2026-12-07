@@ -84,8 +84,8 @@ for a malformed payload or a typed refusal of the message's own text (HTTP
 400, 413 or 422) confirmed by an immediate successful embedder probe. The
 attempt must remain uncancelled. A `failed` row is final; the probe prevents
 an embedder that refuses every input from failing jobs. Every other failure,
-including a failed probe or malformed embedder answer, retries in place
-without limit. The worker writes no log lines. A refused message stays
+including a failed probe or malformed embedder answer, retries without limit
+behind other pending work. The worker writes no log lines. A refused message stays
 findable by lexical search and through any existing chunks; its stored
 vectors are unchanged. An edit enqueues a fresh job. This policy applies
 with or without Catch-Up.
@@ -188,12 +188,14 @@ A failed summary row leaves its chunk without a topic summary; the chunk is
 still searchable. Failed chunk and summary rows appear only in the log and
 in `pending_work`.
 
-**Retried rows step aside.** `ClaimPending` takes the oldest `enqueued_at`
-first, and every retry goes through `store.RetryPendingLast`, which moves the
-row one second past the newest pending row of its kind, so a few failing rows
+**Retried rows step aside.** For embed, chunk and summary work,
+`ClaimPending` takes the oldest `enqueued_at` first, and every failure retry
+goes through `store.RetryPendingLast`, which moves the row one second past
+the newest pending row of its kind, so a few failing rows
 cannot starve the rest. `enqueued_at` is only a claim-order key and can run
 ahead of wall time in a long outage. A claim skips at most 256 rows still in
-backoff (one SQL variable per ID).
+backoff (one SQL variable per ID). An omitted row may retry early, after the
+pending rows ahead of it have been tried.
 
 **A model upgrade is not a failure.** While one is in progress the worker
 claims nothing. A write refused because an upgrade entered or a flip

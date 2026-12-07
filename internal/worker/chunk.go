@@ -1788,17 +1788,7 @@ func (w *ChunkWorker) backoffExclusions() []int64 {
 	if len(w.backoff) == 0 {
 		return nil
 	}
-	now := w.clock.Now()
-	var out []int64
-	for id, e := range w.backoff {
-		if now.Before(e.notBefore) {
-			out = append(out, id)
-			if len(out) == maxBackoffExclusions {
-				break
-			}
-		}
-	}
-	return out
+	return backoffExclusions(w.backoff, w.clock.Now())
 }
 
 func (w *ChunkWorker) clearBackoff(id int64) {
