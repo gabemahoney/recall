@@ -35,6 +35,10 @@ Topic tests also follow [test-writing-topics.md](test-writing-topics.md).
   and each envelope's `posters`, where an absent field differs from an empty
   list and a null from `[]`. A demo transcript renders the command a user
   would type with `testkit.CLIQueryCommandLine`.
+- **Query bind-limit tests share `testkit/queryseed`.** Its
+  [bulk seeder](../../testkit/queryseed/seed.go) supplies items, FTS rows,
+  annotations and optional paired chunks without importing store or core.
+  Use its constants and `VariableLimit` for boundary populations.
 - **Shared fixtures are read-only for consumers.** A new case is added to the
   fixture, with its hand-derived outcome and its literals registered in the
   deny-set, never built in a test.

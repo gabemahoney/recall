@@ -66,16 +66,14 @@ package core
 // envelope's TimestampRange spans all constituents, not just the
 // in-window ones.
 //
-// # Point-lookups only
+// # Snapshot reads
 //
-// A chunkify snapshot read (readChunkifySnapshot) is one
-// store.ReadChunkifySnapshot call: two batched SQL point-lookups in one
-// read snapshot, both under the visibility restriction (the
-// chunk-for-item map, then hydration of non-hit constituents so they can
-// carry source_ref on the wire). No FTS5 scan, no vec0 scan. This
-// upper-bound is what makes chunk-envelope construction cost proportional
-// to the ranking depth, not to the corpus size; foldItemHits takes one
-// such read per ranking (item_legs.go, Cost).
+// Each ranking/snapshot attempt makes one batched chunk lookup through
+// store.ReadChunkifySnapshot. Chunk membership scans chunk rows;
+// constituent hydration reads items by ID. Lookup, hydration and optional
+// annotations share one read snapshot under the visibility restriction.
+// The fold adds no FTS5 or vec0 ranking. foldItemHits may repeat the
+// snapshot read as ranking depth increases (item_legs.go, Cost).
 
 import (
 	"context"

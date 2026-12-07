@@ -152,9 +152,8 @@ func (s *Store) LookupItemByExternalIDWithin(ctx context.Context, source, extern
 // One SELECT with an IN-list rather than N point lookups; the caller
 // site (envelope construction, internal/core/chunkify.go) needs to
 // hydrate the non-hit constituents of an admitted chunk, and a batch
-// keeps that off the per-item hot path. Annotations are NOT populated
-// — the envelope construction stage does not read them, and asking for
-// them would cost an extra JOIN we do not need.
+// keeps that off the per-item hot path. Annotations are not populated
+// here; snapshot readers attach them separately when filters need them.
 //
 // An empty or nil id list returns an empty map (never nil) so callers
 // can range without a length check.
@@ -178,14 +177,9 @@ func itemsByIDsOn(ctx context.Context, qer queryer, ids []int64, r ConversationR
 	if len(ids) == 0 {
 		return out, nil
 	}
-	ph := make([]string, len(ids))
-	args := make([]any, len(ids))
-	for i, id := range ids {
-		ph[i] = "?"
-		args[i] = id
-	}
+	args := []any{jsonIntArray(ids)}
 	q := `SELECT id, source, external_id, scope, timestamp, author, source_ref, text, metadata_json
-	      FROM items WHERE id IN (` + strings.Join(ph, ",") + `)`
+	      FROM items WHERE id IN (SELECT value FROM json_each(?))`
 	if pred, pargs := r.sqlPredicate("source", "scope"); pred != "" {
 		q += " AND " + pred
 		args = append(args, pargs...)
@@ -450,20 +444,18 @@ func attachAnnotationsOn(ctx context.Context, qer queryer, items []coretype.Item
 		return nil
 	}
 	idx := make(map[int64]int, len(items))
-	placeholders := make([]string, len(items))
-	args := make([]any, len(items))
+	ids := make([]int64, len(items))
 	for i, it := range items {
 		idx[it.ID] = i
-		placeholders[i] = "?"
-		args[i] = it.ID
+		ids[i] = it.ID
 	}
 
 	q := `SELECT id, item_id, kind, key, value, attached_at
 	      FROM annotations
-	      WHERE item_id IN (` + strings.Join(placeholders, ",") + `)
+	      WHERE item_id IN (SELECT value FROM json_each(?))
 	      ORDER BY attached_at ASC, id ASC`
 
-	rows, err := qer.QueryContext(ctx, q, args...)
+	rows, err := qer.QueryContext(ctx, q, jsonIntArray(ids))
 	if err != nil {
 		return err
 	}

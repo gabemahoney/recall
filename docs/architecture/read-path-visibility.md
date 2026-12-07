@@ -299,6 +299,12 @@ item legs deepen until their hits fold into `max_total + 1` envelopes or run
 out, so a budget of the visible envelope count delivers every envelope and one
 short ends with `more_beyond_budget` true.
 
+The store binds ID sets for chunk lookup, item hydration and annotation
+loading as one JSON-array parameter through `json_each`. Ranked depth and
+the full pair-filter population can exceed SQLite's per-statement variable
+limit without consuming one bind per ID. Conversation restrictions remain
+in the selecting statements, and chunk hydration keeps its read snapshot.
+
 ## 8. Annotate
 
 Annotate is the one message write, and it is admin only: bots are read-only on

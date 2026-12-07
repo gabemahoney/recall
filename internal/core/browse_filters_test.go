@@ -3,6 +3,8 @@ package core_test
 // Tests: browse per-dimension filter narrowing, AND composition,
 // metadata∪annotation union, boundary semantics, and the two
 // empty-result contracts.
+// Also covers pair-filter population size through QueryPage in all modes,
+// where browse and the ranked legs share the unbounded annotation read.
 //
 // Metadata-attached and annotation-attached pairs match
 // through ONE evaluation path (core.matchesPair). Annotation values
@@ -19,13 +21,78 @@ package core_test
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/coretype"
+	"github.com/gabemahoney/recall/internal/store"
 	"github.com/gabemahoney/recall/testkit"
+	"github.com/gabemahoney/recall/testkit/queryseed"
 )
+
+// The default max_total must not limit the population inspected for --filter.
+// Only two of the 32,767 candidates pass: one by metadata, one by annotation.
+func TestQueryPage_PairFilterBeyondBindVariableLimit(t *testing.T) {
+	h := loadPreDrainEI(t)
+	ids, _ := queryseed.Seed(t, h.Store.DB(), queryseed.VariableLimit+1, false)
+	ctx := t.Context()
+	vec, err := h.Embedder.EmbedOne(ctx, queryseed.SelectedText)
+	if err != nil {
+		t.Fatal(err)
+	}
+	model, err := h.Embedder.Probe(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []int64{ids[0], ids[len(ids)-1]}
+	for _, id := range want {
+		skipped, err := h.Store.WriteEmbedding(ctx, store.Embedding{
+			ID: id, Kind: store.EmbeddingKindItem, Source: queryseed.Source,
+			Scope: queryseed.Scope, Text: queryseed.SelectedText, ModelID: model.ModelID, Vector: vec,
+		})
+		if err != nil || skipped {
+			t.Fatalf("embed item %d: skipped=%v err=%v", id, skipped, err)
+		}
+	}
+	filter, err := core.NewFilter(core.FilterSpec{
+		Source: queryseed.Source,
+		Pairs:  []core.KV{{Key: queryseed.SelectedKey, Value: queryseed.SelectedValue, ValueSet: true}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []coretype.RetrievalMode{
+		coretype.RetrievalModeBrowse, coretype.RetrievalModeLexical,
+		coretype.RetrievalModeSemantic, coretype.RetrievalModeHybrid,
+	} {
+		t.Run(string(mode), func(t *testing.T) {
+			req := core.PageRequest{Filter: filter, Mode: mode}
+			if mode != coretype.RetrievalModeBrowse {
+				req.Text = queryseed.SelectedText
+			}
+			page, err := core.QueryPage(ctx, h.Store, req, testkit.OpenVisibility, core.WithEmbedder(h.Embedder))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got []int64
+			for _, env := range page.Results {
+				if len(env.Constituents) != 1 || env.Source != queryseed.Source || env.Scope != queryseed.Scope {
+					t.Fatalf("unexpected envelope: %+v", env)
+				}
+				got = append(got, env.Constituents[0].ItemID)
+			}
+			slices.Sort(got)
+			if !slices.Equal(got, want) {
+				t.Fatalf("result IDs=%v, want %v", got, want)
+			}
+			if page.HasMore || page.MoreBeyondBudget || page.NextCursor != nil {
+				t.Fatalf("two matching rows must exhaust default budget: %+v", page)
+			}
+		})
+	}
+}
 
 // mustParseTsKa parses an RFC3339 corpus-range constant to time.Time
 // or fatals. Used to keep the tests string-literal-free while still

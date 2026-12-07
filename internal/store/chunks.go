@@ -513,23 +513,22 @@ func (s *Store) ChunkCoveredItemIDs(ctx context.Context, source, scope string) (
 //
 // # Why this shape
 //
-// The envelope-construction stage (internal/core/chunkify.go) needs
-// exactly one thing at query time: "for each ranked hit, does it belong
-// to a chunk, and if so which one?" — a per-item pointer, called ONCE
-// per query, over the K ranked hits. Batching keeps the SQL round-trips
-// at one and folds the constituent-membership decode into the same read.
-// Point-lookups only, no new FTS5 or vec0 scans, preserving query
-// isolation in the retrieval discipline (chunks are consulted only after
-// ranking; they never widen the candidate set).
+// The envelope-construction stage (internal/core/chunkify.go) needs a
+// per-item chunk pointer for each ranked hit. Each ranking/snapshot
+// attempt makes one batched chunk lookup, scanning chunk rows for
+// constituent membership; item hydration then reads by ID. The snapshot
+// path keeps lookup, hydration and optional annotations in one read
+// snapshot. The fold adds no FTS5 or vec0 ranking: chunks are consulted
+// only after ranking and never widen the candidate set.
 //
 // # constituent_item_ids is a JSON array
 //
 // The 001 schema stores constituent_item_ids as an opaque JSON array of
 // integer item IDs. SQLite json1 exposes json_each so a chunk
 // whose array contains any of the target IDs can be matched with a
-// correlated subquery. The query builds one placeholder per target ID
-// and pushes the entire IN-list to SQLite; the deduping-by-chunk-id
-// happens on the SQL side via `chunks.id IN (SELECT DISTINCT c.id ...)`.
+// correlated subquery. The target IDs bind as one JSON-array parameter
+// unnested by json_each, so their count does not consume bind variables.
+// EXISTS returns each matching chunk once, even with several target hits.
 // Decoding is done Go-side (json.Unmarshal per chunk row) because the
 // constituent list is what maps every chunk row back to its full item
 // set, including item IDs that were NOT in the target set. That full
@@ -557,12 +556,7 @@ func chunksForItemsOn(ctx context.Context, q queryer, ids []int64, r Conversatio
 	if len(ids) == 0 {
 		return out, nil
 	}
-	ph := make([]string, len(ids))
-	args := make([]any, len(ids))
-	for i, id := range ids {
-		ph[i] = "?"
-		args[i] = id
-	}
+	args := []any{jsonIntArray(ids)}
 	// Correlated json_each subquery: for each chunk row, check whether
 	// any element of its constituent_item_ids JSON array is in the
 	// caller-supplied ID set. Runs once per chunk row, but the chunks
@@ -574,7 +568,7 @@ func chunksForItemsOn(ctx context.Context, q queryer, ids []int64, r Conversatio
 	      FROM chunks c
 	      WHERE EXISTS (
 	          SELECT 1 FROM json_each(c.constituent_item_ids) je
-	          WHERE je.value IN (` + strings.Join(ph, ",") + `)
+	          WHERE je.value IN (SELECT value FROM json_each(?))
 	      )`
 	if pred, pargs := r.sqlPredicate("c.source", "c.scope"); pred != "" {
 		sqlQ += " AND " + pred
@@ -670,16 +664,11 @@ func chunksByIDsOn(ctx context.Context, q queryer, ids []int64, r ConversationRe
 	if len(ids) == 0 {
 		return out, nil
 	}
-	ph := make([]string, len(ids))
-	args := make([]any, len(ids))
-	for i, id := range ids {
-		ph[i] = "?"
-		args[i] = id
-	}
+	args := []any{jsonIntArray(ids)}
 	sqlQ := `SELECT c.id, c.source, c.scope, c.constituent_item_ids, c.chunk_text,
 	             c.topic_summary, c.ts_start, c.ts_end
 	      FROM chunks c
-	      WHERE c.id IN (` + strings.Join(ph, ",") + `)`
+	      WHERE c.id IN (SELECT value FROM json_each(?))`
 	if pred, pargs := r.sqlPredicate("c.source", "c.scope"); pred != "" {
 		sqlQ += " AND " + pred
 		args = append(args, pargs...)

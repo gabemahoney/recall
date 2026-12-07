@@ -33,6 +33,7 @@ import (
 	"testing"
 
 	"github.com/gabemahoney/recall/testkit/fakeslack"
+	"github.com/gabemahoney/recall/testkit/queryseed"
 )
 
 // textFragmentPrefixLen is the number of leading runes taken from
@@ -134,6 +135,9 @@ func buildDenySet(t *testing.T) []string {
 	t.Helper()
 	set := map[string]struct{}{}
 	for _, s := range []string{fetchSurfaceStem, fetchSurfaceUnicode} {
+		set[s] = struct{}{}
+	}
+	for _, s := range queryseed.AllDistinctiveLiterals {
 		set[s] = struct{}{}
 	}
 
