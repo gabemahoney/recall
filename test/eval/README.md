@@ -11,9 +11,15 @@ The skill designates one `recall query` invocation per question; the harness
 executes each and grades the results.
 
 The eval-planner skill is the only planner: there is no backend selection,
-availability probe or fallback, and nothing reads any `ANTHROPIC_*`
-variable. It runs headlessly via `claude -p` on a pinned model, and the
-signed-in Enterprise Claude login is the sole credential path.
+availability probe or fallback. It runs headlessly via `claude -p` on a
+pinned model and requires a signed-in Enterprise Claude login. The harness
+passes inherited `ANTHROPIC_*` variables through to the CLI; see
+[Permission model](#permission-model) for the environment rules.
+
+Run the eval from a shell where the CLI's sign-in is visible. A sandboxed
+shell that hides it fails with `Not logged in`. Hosts with only an API
+gateway credential are unsupported and get the `batch: invoker failed`
+abort, with no graded report.
 
 ## What the corpus is
 
@@ -288,9 +294,12 @@ The skill runs headlessly as:
 - `--output-format stream-json --verbose` makes stdout the JSON event stream
   the guard reads (`claude -p` requires `--verbose` for it).
 
-`--model` overrides an inherited `ANTHROPIC_MODEL`, and `make eval-live`
-unsets `ANTHROPIC_API_KEY`, `ANTHROPIC_BASE_URL` and `ANTHROPIC_MODEL`, so
-the run uses the Enterprise Claude login against the default endpoint.
+The harness does not interpret `ANTHROPIC_*` variables: it passes the caller's
+environment, except PATH, unchanged to the CLI, which can read them.
+`--model` overrides an inherited `ANTHROPIC_MODEL`. `make eval-live` unsets
+`ANTHROPIC_API_KEY`, `ANTHROPIC_BASE_URL` and `ANTHROPIC_MODEL` to exercise
+the Enterprise Claude login against the default endpoint; a direct
+`go run ./test/eval/cmd/eval` does not unset them.
 
 ### Planner guard
 
@@ -506,8 +515,9 @@ The one test that dials Claude, `harness/live_smoke_test.go`
     make eval-live
 
 It checks `claude` is on PATH, builds `./cmd/recall`, and runs the full batch
-with the `ANTHROPIC_*` variables unset, under the default `go test -timeout
-30m` (override with `EVAL_LIVE_TEST_TIMEOUT`). It keeps its batch files and
+with the three variables named in [Permission model](#permission-model)
+unset, under the default `go test -timeout 30m` (override with
+`EVAL_LIVE_TEST_TIMEOUT`). It keeps its batch files and
 state dir for inspection and asserts every question is graded once and at
 least one grade is not F. A degraded planner fails it before grading, so a
 pass also means the planner ran on `PlannerModel` with no unrecovered

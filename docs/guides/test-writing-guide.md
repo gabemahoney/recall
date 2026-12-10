@@ -19,7 +19,7 @@ and fixtures. This guide gives the rules for using them.
 |------|----------|-----------|
 | Unit tests | Next to the code (`internal/<pkg>/*_test.go`) | `go test ./...` |
 | Acceptance tests | `test/acceptance/` | `go test ./...` (untagged tier) |
-| Release-tier acceptance | `test/acceptance/` with `//go:build release` | `make release-validate` only |
+| Release-tier acceptance | `test/acceptance/` with `//go:build release` | `make release-validate` only, after the [PID-namespace check](../release.md#2-validate-that-exact-commit) |
 | Full-scale seeded Topic regression | `testkit/topic_lock_seeded_test.go` with `//go:build release` | Scoped command in [test-writing-topics.md](test-writing-topics.md#the-full-scale-seeded-write-lock-regression); no sidecars |
 | Live llama-server probes | `internal/llm/`, `test/acceptance/` with `//go:build integration` | `go test -tags integration`, against the server `RECALL_LLM_INTEGRATION_URL` names (see below) |
 | Shared scaffolding | `testkit/` | imported by the above |
@@ -342,6 +342,9 @@ unpatched source rebuild
 Each full untagged or integration run should finish within 15 minutes of
 run time. The longer `go test` timeouts below are hang backstops, not runtime
 budgets.
+
+Before `make release-validate`, complete the
+[PID-namespace check](../release.md#2-validate-that-exact-commit).
 
 ```
 go build ./... && go vet ./...   # compile and vet

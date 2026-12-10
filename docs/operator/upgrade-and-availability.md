@@ -54,7 +54,8 @@ Before starting an upgrade:
   the new hub ID and that step's disk pre-flight. The new model must produce
   1024-dimensional vectors (see case (iv) under
   [Configuration refusal cases](#configuration-refusal-cases)).
-- Run `make release-validate` now. Record the result. You will re-run it
+- Complete the [PID-namespace check](../release.md#2-validate-that-exact-commit),
+  then run `make release-validate`. Record the result. You will re-run it
   after the upgrade to confirm correctness.
 
 The supervisor launches the embedder; never stop or start a sidecar by hand.
@@ -282,12 +283,15 @@ attempt during that phase, as ordinary Topic work.
 
 ## Step 4 — Run release validation
 
+If the shell has changed, repeat the
+[PID-namespace check](../release.md#2-validate-that-exact-commit) first.
+
 ```
 make release-validate
 ```
 
-Every release-tagged test must pass; a failure means the new model's
-vectors miss the corpus-level quality requirements.
+Every release-tagged test must pass. Inspect the failing test and its error
+before diagnosing a model-quality regression.
 
 ## Resume after interrupt
 

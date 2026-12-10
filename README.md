@@ -300,7 +300,8 @@ For install problems, see [Install troubleshooting](docs/operator/setup.md#insta
 ## Release validation
 
 With semantic search on, after initial deploy, after every upgrade and
-before any release, run `make release-validate`: it probes both sidecars,
+before any release, run `make release-validate` from a shell whose PID
+namespace matches its mounted `/proc`: it probes both sidecars,
 builds `recall` and runs the release-tagged acceptance suite; exit code zero
 means every test passed. Lexical-Only deployments use the guide's CLI/MCP
 health checks instead.

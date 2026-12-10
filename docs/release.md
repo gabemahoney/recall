@@ -22,6 +22,18 @@ Record the SHA. Every later step uses this exact commit.
 
 ## 2. Validate that exact commit
 
+Run `make release-validate` from a shell whose PID namespace matches the
+mounted `/proc`. Check first:
+
+```sh
+bash -c 'read -r proc_pid rest < /proc/self/stat; printf "shell PID=%s /proc PID=%s\n" "$$" "$proc_pid"; test "$$" = "$proc_pid"'
+```
+
+Both numbers must match and the command must exit zero. Otherwise, use a
+shell with a matching `/proc` before continuing. The suite reads
+`/proc/<pid>/stat` for the processes it starts; a namespace mismatch makes
+serve-readiness checks fail.
+
 With the supervisor and its sidecars running (see the
 [health check](operator/setup.md#health-check)):
 
