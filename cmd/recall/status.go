@@ -79,7 +79,7 @@ func newStatusCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			"one row per conversation it can see (in disabled mode, every row); admin sees every row with its lag, and the upgrade progress counts. " +
 			"Status always exits 0, whoever the caller is. " +
 			"For a connector instance that tracks thread replies within a horizon, every caller sees that thread-reply horizon, its per-cycle re-read window " +
-			"and whether it is being rate limited; admin also sees, per instance and per source method, the requests in the last 60 minutes and the busiest single minute. " +
+			"and whether it is being rate limited; admin also sees each configured credential key and, per key and source method, the requests in the last 60 minutes and the busiest single minute. " +
 			"When a configured DM list leaves out bots whose DM would otherwise be included, every caller sees that instance's DM-list warning " +
 			"with the number of bots; only admin sees their poster IDs. " +
 			"For a connector instance that runs a trailing rescan, every caller also sees its rescan window and period. " +
@@ -499,29 +499,33 @@ func renderConnectorDMListTable(w io.Writer, conns []availability.ConnectorStatu
 
 // renderConnectorRequestTable appends the per-method request counts,
 // which only admin's status carries, after the connector
-// table: a tab-aligned table with one row per instance and method, in
-// the block's (instance name, then method) order, giving the requests in
-// the last 60 minutes and the busiest single minute among them. No
+// table: a tab-aligned table with one row per instance, Credential and method,
+// in the block's order (instance name, configured Credential, then method),
+// giving the requests in the last 60 minutes and the busiest single minute. No
 // counts write nothing.
 func renderConnectorRequestTable(w io.Writer, conns []availability.ConnectorStatus) error {
 	hasCounts := false
 	for _, c := range conns {
-		if len(c.RequestCounts) > 0 {
-			hasCounts = true
-			break
+		for _, credential := range c.Credentials {
+			if len(credential.RequestCounts) > 0 {
+				hasCounts = true
+				break
+			}
 		}
 	}
 	if !hasCounts {
 		return nil
 	}
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
-	if _, err := fmt.Fprintln(tw, "CONNECTOR\tMETHOD\tREQUESTS_LAST_60_MINUTES\tBUSIEST_MINUTE"); err != nil {
+	if _, err := fmt.Fprintln(tw, "CONNECTOR\tKEY\tMETHOD\tREQUESTS_LAST_60_MINUTES\tBUSIEST_MINUTE"); err != nil {
 		return err
 	}
 	for _, c := range conns {
-		for _, rc := range c.RequestCounts {
-			if _, err := fmt.Fprintf(tw, "%s\t%s\t%d\t%d\n", c.Name, rc.Method, rc.Last60Minutes, rc.BusiestMinute); err != nil {
-				return err
+		for _, credential := range c.Credentials {
+			for _, rc := range credential.RequestCounts {
+				if _, err := fmt.Fprintf(tw, "%s\t%s\t%s\t%d\t%d\n", c.Name, credential.Key, rc.Method, rc.Last60Minutes, rc.BusiestMinute); err != nil {
+					return err
+				}
 			}
 		}
 	}

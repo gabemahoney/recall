@@ -110,8 +110,10 @@ exact by construction.
   is in [slack-connector.md, Rate limits](../operator/slack-connector.md#rate-limits).
 - **Every request counts**, per method at the transport, whatever the answer
   (success, Slack error, 429, 5xx, network failure), retries and `auth.test`
-  included, never per conversation, kept by UTC minute and handed to the
-  runner (`ingest.RequestCounter`). Status shows them to admin only.
+  included. Counts carry the configured token-key name as their Credential,
+  never the token value or a conversation, and are kept by UTC minute and
+  handed to the runner (`ingest.RequestCounter`). Status shows them to admin
+  only.
 - **The budget rule.** At steady state each method should use at most half
   its floor over 60 minutes: a target the operator measures
   ([slack-connector.md, The request budget](../operator/slack-connector.md#the-request-budget)),

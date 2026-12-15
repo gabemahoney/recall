@@ -827,7 +827,8 @@ func (f *fakeConnectorHealthAt) ConnectorHealthAt(_ context.Context, now time.Ti
 func TestProbeConnectors_TimeDependentSourceReadAtTheProbesClock(t *testing.T) {
 	t.Parallel()
 	counts := []availability.ConnectorRequestCount{{Method: "test.history", Last60Minutes: 5, BusiestMinute: 2}}
-	atRecords := []availability.ConnectorHealthRecord{{Name: testkit.ConnectorsInstanceWork, RequestCounts: &counts}}
+	credentials := []availability.ConnectorCredentialStatus{{Key: testkit.SecretsTokenKey, RequestCounts: counts}}
+	atRecords := []availability.ConnectorHealthRecord{{Name: testkit.ConnectorsInstanceWork, Credentials: &credentials}}
 	plain := []availability.ConnectorHealthRecord{{Name: testkit.ConnectorsInstanceHome}}
 	readErr := errors.New("connector health read failed")
 	cases := []struct {

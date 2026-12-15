@@ -21,7 +21,8 @@ package connector_test
 //     a refused mark retried by the cycle's next report, and at most one
 //     mark written per cycle, also under concurrent reports;
 //   - a connector's cycle condition, which does not fail the cycle;
-//   - request counts recorded at the end of every cycle (auth waits and
+//   - request counts kept distinct per Credential and method, recorded
+//     at the end of every cycle (auth waits and
 //     ended contexts included) and when Run returns, a refused write kept
 //     for the next flush, and counts the store would never accept dropped
 //     (logged once, with no value) so they never hold back valid ones.
@@ -888,34 +889,34 @@ func TestCycle_RateLimitMarkIsWrittenAtMostOncePerCycle(t *testing.T) {
 	}
 }
 
+type requestCountKey struct{ credential, method string }
+type requestFigures struct{ total, busiest int }
+
 // storedCounts returns the instance's recorded request figures by
-// method, at the core clock's time.
-func storedCounts(t *testing.T, ci *core.ConnectorInstance) map[string]core.RequestCountSummary {
+// Credential and method, at the core clock's time.
+func storedCounts(t *testing.T, ci *core.ConnectorInstance) map[requestCountKey]requestFigures {
 	t.Helper()
 	sums, err := ci.RequestCounts(context.Background())
 	if err != nil {
 		t.Fatalf("RequestCounts: %v", err)
 	}
-	out := make(map[string]core.RequestCountSummary, len(sums))
+	out := make(map[requestCountKey]requestFigures, len(sums))
 	for _, s := range sums {
-		out[s.Method] = s
+		key := requestCountKey{s.Credential, s.Method}
+		if _, exists := out[key]; exists || s.Instance != ci.Name() {
+			t.Fatalf("duplicate or wrong-instance summary: %+v", s)
+		}
+		out[key] = requestFigures{s.Last60Minutes, s.BusiestMinute}
 	}
 	return out
 }
 
-// assertStoredCounts fails unless the recorded figures are, for each
-// method of want, want's total with busiest minute busiest (and no other
-// method).
-func assertStoredCounts(t *testing.T, step string, ci *core.ConnectorInstance, want map[string]int, busiest int) {
+// assertStoredCounts compares the exact set of Credential/method figures.
+func assertStoredCounts(t *testing.T, step string, ci *core.ConnectorInstance, want map[requestCountKey]requestFigures) {
 	t.Helper()
 	got := storedCounts(t, ci)
-	if len(got) != len(want) {
-		t.Fatalf("%s: recorded methods %v, want %v", step, got, want)
-	}
-	for m, n := range want {
-		if s := got[m]; s.Last60Minutes != n || s.BusiestMinute != busiest {
-			t.Fatalf("%s: %s recorded %+v, want %d in the window, busiest minute %d", step, m, s, n, busiest)
-		}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("%s: recorded Credential/method figures %v, want %v", step, got, want)
 	}
 }
 
@@ -924,7 +925,7 @@ func assertStoredCounts(t *testing.T, step string, ci *core.ConnectorInstance, w
 func refuseCountWrites(t *testing.T, rig *testkit.ConnectorRig) (heal func()) {
 	t.Helper()
 	db := rig.Handle.Store.DB()
-	if _, err := db.Exec(`CREATE TRIGGER test_refuse_request_counts BEFORE INSERT ON connector_request_counts
+	if _, err := db.Exec(`CREATE TRIGGER test_refuse_request_counts BEFORE INSERT ON connector_credential_request_counts
 		BEGIN SELECT RAISE(ABORT, 'test: request counts refused'); END`); err != nil {
 		t.Fatalf("install the refusing trigger: %v", err)
 	}
@@ -936,7 +937,7 @@ func refuseCountWrites(t *testing.T, rig *testkit.ConnectorRig) (heal func()) {
 }
 
 // TestCycle_RequestCountsAreRecordedAtTheEndOfEveryCycle: the counts a
-// connector took are recorded per method at the end of every cycle,
+// connector took are recorded per Credential/method at the end of every cycle,
 // equal to what it counted; a write the store refuses is logged, kept
 // and recorded with the next flush (summed into the same minute), apart
 // from minutes that have left the window meanwhile, and each flush
@@ -945,38 +946,40 @@ func refuseCountWrites(t *testing.T, rig *testkit.ConnectorRig) (heal func()) {
 func TestCycle_RequestCountsAreRecordedAtTheEndOfEveryCycle(t *testing.T) {
 	ctx := context.Background()
 	rig := testkit.NewConnectorRig(t)
-	fake := testkit.NewFakeReauthConnector(testkit.WithFakeRequestCounts(rig.Clock))
+	fake := testkit.NewFakeReauthConnector(testkit.WithFakeRequestCounts(rig.Clock, testkit.SecretsTokenKey))
+	// The second Credential sends twice as many requests of each method
+	// in the same minute, including failed calls and re-authentication.
+	fake.SetCallHook(func(c testkit.FakeCall) {
+		fake.AddRequests(testkit.SecretsTokenKeyOther, string(c.Op), rig.Clock.Now(), 2)
+	})
 	fake.SetConversations(testkit.FakeConversation(convA))
 	appendMessages(fake.FakeConnector, convA, userA, 1, 1)
 	var log bytes.Buffer
 	r := newRunner(t, rig, testkit.ContractInstance, fake, connector.Settings{BackfillBudget: time.Hour}, connector.WithLog(&log))
 	ci := r.Instance()
-	cycle := map[string]int{} // one cycle's requests: one call of each method
-	for _, op := range []testkit.FakeOp{testkit.FakeOpStartCycle, testkit.FakeOpConversations, testkit.FakeOpMembership,
-		testkit.FakeOpPosters, testkit.FakeOpFetch, testkit.FakeOpEndCycle} {
-		cycle[string(op)] = 1
-	}
-	times := func(n int) map[string]int {
-		out := map[string]int{}
-		for m, c := range cycle {
-			out[m] = c * n
+	times := func(n, busiest int) map[requestCountKey]requestFigures {
+		out := map[requestCountKey]requestFigures{}
+		for _, op := range []testkit.FakeOp{testkit.FakeOpStartCycle, testkit.FakeOpConversations, testkit.FakeOpMembership,
+			testkit.FakeOpPosters, testkit.FakeOpFetch, testkit.FakeOpEndCycle} {
+			out[requestCountKey{testkit.SecretsTokenKey, string(op)}] = requestFigures{n, busiest}
+			out[requestCountKey{testkit.SecretsTokenKeyOther, string(op)}] = requestFigures{2 * n, 2 * busiest}
 		}
 		return out
 	}
 
 	r.Cycle(ctx)
-	assertStoredCounts(t, "first cycle", ci, fake.CountedRequests(), 1)
+	assertStoredCounts(t, "first cycle", ci, times(1, 1))
 
 	rig.Clock.Advance(time.Minute)
 	heal := refuseCountWrites(t, rig)
 	r.Cycle(ctx)
-	assertStoredCounts(t, "refused write", ci, times(1), 1)
+	assertStoredCounts(t, "refused write", ci, times(1, 1))
 	if !strings.Contains(log.String(), testkit.ContractInstance) {
 		t.Fatalf("log %q, want a line naming the instance for the refused write", log.String())
 	}
 	heal()
 	r.Cycle(ctx) // the same minute: the held counts and these are summed
-	assertStoredCounts(t, "retried with the next flush", ci, fake.CountedRequests(), 2)
+	assertStoredCounts(t, "retried with the next flush", ci, times(3, 2))
 
 	// Held across the window's end: the old minute is dropped, and the
 	// flush prunes the minutes recorded before the window.
@@ -986,7 +989,7 @@ func TestCycle_RequestCountsAreRecordedAtTheEndOfEveryCycle(t *testing.T) {
 	rig.Clock.Advance(store.RequestWindowMinutes * time.Minute)
 	heal()
 	r.Cycle(ctx)
-	assertStoredCounts(t, "held past the window", ci, times(1), 1)
+	assertStoredCounts(t, "held past the window", ci, times(1, 1))
 	rows, err := rig.Handle.Store.RequestCounts(ctx, testkit.ContractInstance)
 	if err != nil {
 		t.Fatalf("Store.RequestCounts: %v", err)
@@ -1003,103 +1006,145 @@ func TestCycle_RequestCountsAreRecordedAtTheEndOfEveryCycle(t *testing.T) {
 	fake.SetError(testkit.FakeOpStartCycle, "", authFailure("test: credentials refused"))
 	fake.SetError(testkit.FakeOpReauthenticate, "", authFailure("test: credentials refused"))
 	r.Cycle(ctx)
-	want := times(1)
-	want[string(testkit.FakeOpStartCycle)]++
-	assertStoredCounts(t, "auth failure", ci, want, 1)
+	want := times(1, 1)
+	want[requestCountKey{testkit.SecretsTokenKey, string(testkit.FakeOpStartCycle)}] = requestFigures{2, 1}
+	want[requestCountKey{testkit.SecretsTokenKeyOther, string(testkit.FakeOpStartCycle)}] = requestFigures{4, 2}
+	assertStoredCounts(t, "auth failure", ci, want)
 	rig.Clock.Advance(connector.AuthRetryInterval)
 	if rep := r.Cycle(ctx); !rep.AuthWaiting || !rep.AuthRetried {
 		t.Fatalf("retry cycle: waiting %v, retried %v; want a refused retry", rep.AuthWaiting, rep.AuthRetried)
 	}
-	want[string(testkit.FakeOpReauthenticate)] = 1
-	assertStoredCounts(t, "refused retry", ci, want, 1)
+	want[requestCountKey{testkit.SecretsTokenKey, string(testkit.FakeOpReauthenticate)}] = requestFigures{1, 1}
+	want[requestCountKey{testkit.SecretsTokenKeyOther, string(testkit.FakeOpReauthenticate)}] = requestFigures{2, 2}
+	assertStoredCounts(t, "refused retry", ci, want)
 }
 
 // TestCycle_RequestCountsTheStoreWouldRefuseAreDropped: request counts
-// the store never accepts (an empty or blank method, no minute, a count
-// below 1) are dropped before the write, so the valid counts taken with
-// them are recorded by the same flush, every cycle, and nothing invalid
-// is stored or held. The drop is logged once per runner, naming the
-// instance and none of the counts' methods or minutes.
+// the store never accepts (unnamed/malformed Credentials, an empty or blank
+// method, no minute, a count below 1) never hold back valid peers or later
+// cycles. Each runner logs its first drop only, with no submitted values.
 func TestCycle_RequestCountsTheStoreWouldRefuseAreDropped(t *testing.T) {
 	const valid, zeroCount, negative, noMinute = "test.valid", "test.zero-count", "test.negative-count", "test.no-minute"
 	ctx := context.Background()
 	rig := testkit.NewConnectorRig(t)
-	fake := testkit.NewFakeConnector()
-	var log bytes.Buffer
-	r := newRunner(t, rig, testkit.ContractInstance, fake, connector.Settings{BackfillBudget: time.Hour}, connector.WithLog(&log))
 	minute := rig.Clock.Now().UTC().Truncate(time.Minute)
+	invalidCredentials := []string{"", " \t", "9" + testkit.SecretsTokenKey, testkit.SecretsTokenKey + ".bad"}
+	for _, instance := range []string{testkit.ContractInstance, testkit.ContractInstanceOther} {
+		t.Run(instance, func(t *testing.T) {
+			fake := testkit.NewFakeConnector()
+			var log bytes.Buffer
+			r := newRunner(t, rig, instance, fake, connector.Settings{BackfillBudget: time.Hour}, connector.WithLog(&log))
+			for i, cycle := range []string{"first mixed cycle", "second mixed cycle", "valid-only cycle"} {
+				if i < 2 {
+					for _, credential := range invalidCredentials {
+						fake.AddRequests(credential, valid, minute, 7)
+					}
+					fake.AddRequests(testkit.SecretsTokenKey, "", minute, 2)
+					fake.AddRequests(testkit.SecretsTokenKey, " \t", minute, 1)
+					fake.AddRequests(testkit.SecretsTokenKey, zeroCount, minute, 0)
+					fake.AddRequests(testkit.SecretsTokenKey, negative, minute, -1)
+					fake.AddRequests(testkit.SecretsTokenKey, noMinute, time.Time{}, 4)
+				}
+				fake.AddRequests(testkit.SecretsTokenKey, valid, minute, 3)
+				fake.AddRequests(testkit.SecretsTokenKeyOther, valid, minute, 5)
+				r.Cycle(ctx) // the same minute: only the valid counts sum
 
-	for i, cycle := range []string{"first cycle", "second cycle"} {
-		fake.AddRequests("", minute, 2)
-		fake.AddRequests(" \t", minute, 1)
-		fake.AddRequests(zeroCount, minute, 0)
-		fake.AddRequests(negative, minute, -1)
-		fake.AddRequests(noMinute, time.Time{}, 4)
-		fake.AddRequests(valid, minute, 3)
-		r.Cycle(ctx) // the same minute: the valid counts sum
-
-		rows, err := rig.Handle.Store.RequestCounts(ctx, testkit.ContractInstance)
-		if err != nil {
-			t.Fatalf("%s: Store.RequestCounts: %v", cycle, err)
-		}
-		if want := 3 * (i + 1); len(rows) != 1 || rows[0].Method != valid || rows[0].Count != want || !rows[0].Minute.Equal(minute) {
-			t.Fatalf("%s: stored rows %+v, want only %s with %d at %v", cycle, rows, valid, want, minute)
-		}
-	}
-
-	lines := strings.Split(strings.TrimSuffix(log.String(), "\n"), "\n")
-	if len(lines) != 1 || !strings.Contains(lines[0], testkit.ContractInstance) {
-		t.Fatalf("log %q, want one line, naming the instance, across both cycles", log.String())
-	}
-	for _, v := range []string{valid, zeroCount, negative, noMinute, " \t",
-		minute.Format(time.RFC3339), minute.Format("15:04"), strconv.FormatInt(minute.Unix(), 10), "0001-01-01"} {
-		if strings.Contains(lines[0], v) {
-			t.Fatalf("log line %q holds %q, want no method or minute", lines[0], v)
-		}
+				rows, err := rig.Handle.Store.RequestCounts(ctx, instance)
+				if err != nil {
+					t.Fatalf("%s: Store.RequestCounts: %v", cycle, err)
+				}
+				want := []store.RequestCount{
+					{Credential: testkit.SecretsTokenKey, Method: valid, Minute: minute, Count: 3 * (i + 1)},
+					{Credential: testkit.SecretsTokenKeyOther, Method: valid, Minute: minute, Count: 5 * (i + 1)},
+				}
+				if !reflect.DeepEqual(rows, want) {
+					t.Fatalf("%s: stored rows %+v, want only %+v", cycle, rows, want)
+				}
+				lines := strings.Split(strings.TrimSuffix(log.String(), "\n"), "\n")
+				if len(lines) != 1 || !strings.Contains(lines[0], instance) || !strings.Contains(lines[0], "dropped invalid request counts") {
+					t.Fatalf("%s: log %q, want one invalid-count warning naming this runner's instance", cycle, log.String())
+				}
+			}
+			for _, v := range append(invalidCredentials[1:], testkit.SecretsTokenKey, testkit.SecretsTokenKeyOther,
+				valid, zeroCount, negative, noMinute, minute.Format(time.RFC3339), minute.Format("15:04"),
+				strconv.FormatInt(minute.Unix(), 10), "0001-01-01") {
+				if strings.Contains(log.String(), v) || strings.Contains(log.String(), strconv.Quote(v)) {
+					t.Fatal("invalid-count warning includes a submitted Credential, method or minute")
+				}
+			}
+		})
 	}
 }
 
 // TestRun_RecordsRequestCountsOnceTheContextHasEnded: a cycle whose
 // context has already ended still records the requests it made, and
-// Run records the counts still held when it returns, both on a context
-// of their own.
+// Run records both a refused write and counts taken after the final cycle
+// when it returns, on a context of its own. Both Credentials share a method
+// and minute but retain their separate totals and busiest minutes.
 func TestRun_RecordsRequestCountsOnceTheContextHasEnded(t *testing.T) {
 	const extra = "test.extra"
 	rig := testkit.NewConnectorRig(t)
-	fake := testkit.NewFakeConnector(testkit.WithFakeRequestCounts(rig.Clock))
+	fake := testkit.NewFakeConnector(testkit.WithFakeRequestCounts(rig.Clock, testkit.SecretsTokenKey))
 	fake.SetConversations(testkit.FakeConversation(convA))
 	ended, cancelEnded := context.WithCancel(context.Background())
 	cancelEnded()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	cycles := 0
+	var firstMinute map[string]int
+	var beforeRefusal map[requestCountKey]requestFigures
+	var heal func()
 	r := newRunner(t, rig, testkit.ContractInstance, fake, connector.Settings{BackfillBudget: time.Hour},
 		connector.WithCycleHook(func(connector.CycleReport) {
 			cycles++
+			if cycles == 2 {
+				firstMinute = fake.CountedRequests()
+				beforeRefusal = storedCounts(t, rig.Instance(t, testkit.ContractInstance))
+				// Held across a refused cycle flush, then retried at shutdown.
+				fake.AddRequests(testkit.SecretsTokenKey, extra, rig.Clock.Now(), 3)
+				fake.AddRequests(testkit.SecretsTokenKeyOther, extra, rig.Clock.Now(), 5)
+				heal = refuseCountWrites(t, rig)
+			}
 			if cycles == 3 {
+				assertStoredCounts(t, "refused final cycle flush", rig.Instance(t, testkit.ContractInstance), beforeRefusal)
+				heal()
 				// After this cycle's flush: only Run's own can record it.
-				fake.AddRequests(extra, rig.Clock.Now(), 3)
+				fake.AddRequests(testkit.SecretsTokenKey, extra, rig.Clock.Now(), 3)
+				fake.AddRequests(testkit.SecretsTokenKeyOther, extra, rig.Clock.Now(), 5)
 				cancel()
 			}
 		}))
 
+	fake.AddRequests(testkit.SecretsTokenKey, extra, rig.Clock.Now(), 3)
+	fake.AddRequests(testkit.SecretsTokenKeyOther, extra, rig.Clock.Now(), 5)
 	r.Cycle(ended)
 	counted := fake.CountedRequests()
-	if len(counted) == 0 {
+	if len(counted) <= 1 {
 		t.Fatalf("the cycle on an ended context made no request; nothing to record")
 	}
-	assertStoredCounts(t, "cycle on an ended context", r.Instance(), counted, 1)
+	want := map[requestCountKey]requestFigures{
+		{testkit.SecretsTokenKey, extra}:      {3, 3},
+		{testkit.SecretsTokenKeyOther, extra}: {5, 5},
+	}
+	for method, n := range counted {
+		if method != extra {
+			want[requestCountKey{testkit.SecretsTokenKey, method}] = requestFigures{n, n}
+		}
+	}
+	assertStoredCounts(t, "cycle on an ended context", r.Instance(), want)
 
 	if err := r.Run(ctx, time.Minute); err != nil {
 		t.Fatalf("Run = %v", err)
 	}
-	got := storedCounts(t, r.Instance())
-	if s := got[extra]; s.Last60Minutes != 3 || s.BusiestMinute != 3 {
-		t.Fatalf("%s recorded %+v, want 3 recorded when Run returned", extra, s)
+	if cycles != 3 {
+		t.Fatalf("cycles = %d, want the ended-context cycle and two Run cycles", cycles)
 	}
-	for m, n := range fake.CountedRequests() {
-		if got[m].Last60Minutes != n {
-			t.Fatalf("%s recorded %+v, want %d (everything counted)", m, got[m], n)
+	want[requestCountKey{testkit.SecretsTokenKey, extra}] = requestFigures{9, 6}
+	want[requestCountKey{testkit.SecretsTokenKeyOther, extra}] = requestFigures{15, 10}
+	for method, n := range fake.CountedRequests() {
+		if method != extra {
+			want[requestCountKey{testkit.SecretsTokenKey, method}] = requestFigures{n, max(firstMinute[method], n-firstMinute[method])}
 		}
 	}
+	assertStoredCounts(t, "detached shutdown flush", r.Instance(), want)
 }

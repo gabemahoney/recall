@@ -32,6 +32,8 @@ package config_test
 //     channels list, a repeated channel ID counted once, a disabled
 //     entry, token_key names inside the secrets-file key grammar that
 //     are not the admin key, and a slack entry beside a jsonl one.
+//     CredentialNames returns the configured token key for Slack,
+//     including disabled entries, and no names for JSONL.
 //     Invalid (rows in TestConnectorsConfigInvalid, with the same
 //     assertions as every other row): a missing, empty or non-string
 //     token_key, a token_key outside the secrets-file key grammar or
@@ -571,7 +573,17 @@ func TestConnectorsConfigSlackValid(t *testing.T) {
 				t.Fatalf("LoadConnectorsConfig: %v", err)
 			}
 			if !reflect.DeepEqual(cfg.Instances, tc.wantInstances) {
-				t.Errorf("Instances = %s, want %s", describeInstances(cfg.Instances), describeInstances(tc.wantInstances))
+				t.Fatalf("Instances = %s, want %s", describeInstances(cfg.Instances), describeInstances(tc.wantInstances))
+			}
+			for i, in := range tc.wantInstances {
+				var want []string
+				if in.Slack != nil {
+					want = []string{in.Slack.TokenKey}
+				}
+				got := cfg.Instances[i].CredentialNames()
+				if len(got) != len(want) || (len(want) > 0 && !reflect.DeepEqual(got, want)) {
+					t.Errorf("%s: CredentialNames() = %v, want %v", in.Name, got, want)
+				}
 			}
 			wantEnabled := tc.wantEnabled
 			if wantEnabled == nil && tc.wantInstances[0].Enabled {

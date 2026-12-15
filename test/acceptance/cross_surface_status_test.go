@@ -1065,6 +1065,16 @@ func readScopedOnce(t *testing.T, ctx context.Context, d *testkit.MatrixDeployme
 func assertScopedView(t *testing.T, what string, raw []byte, st availability.Status, v scopedView) {
 	t.Helper()
 	assertJSONKeys(t, what, raw, "", v.top)
+	var top struct {
+		Connectors []json.RawMessage `json:"connectors"`
+	}
+	if err := json.Unmarshal(raw, &top); err != nil {
+		t.Fatalf("%s: decode connectors: %v", what, err)
+	}
+	for _, entry := range top.Connectors {
+		// JSONL has no Credentials, for admin as well as all other tiers.
+		assertCredentialJSON(t, what+" JSONL connector", entry, "", false)
+	}
 	callerKeys := testkit.CallerKeysStateOnly
 	if v.state == testkit.StatusCallerAccepted {
 		callerKeys = testkit.CallerKeysAccepted
@@ -1368,6 +1378,7 @@ const (
 type slackStatusCaller struct {
 	name     string
 	caller   testkit.SurfaceCaller
+	bridge   bridgeDeclaration
 	admin    bool
 	accepted bool
 }
@@ -1381,10 +1392,10 @@ func slackStatusCallers(t *testing.T, srv *testkit.SlackServe) []slackStatusCall
 		t.Fatalf("ident.PosterID: %v", err)
 	}
 	return []slackStatusCaller{
-		{name: "admin", caller: testkit.CallerEnv(callerVarName(t), srv.Secrets.AdminSecret.Reveal()), admin: true},
-		{name: "bot member", caller: testkit.CallerLiteral(bot), accepted: true},
+		{name: "admin", caller: testkit.CallerEnv(callerVarName(t), srv.Secrets.AdminSecret.Reveal()), bridge: declareNamedVar(srv.Secrets.AdminSecret.Reveal()), admin: true},
+		{name: "bot member", caller: testkit.CallerLiteral(bot), bridge: declareLiteral(bot), accepted: true},
 		{name: "undeclared"},
-		{name: "unknown ID", caller: testkit.CallerLiteral(testkit.CallerUnknownPosterID)},
+		{name: "unknown ID", caller: testkit.CallerLiteral(testkit.CallerUnknownPosterID), bridge: declareLiteral(testkit.CallerUnknownPosterID)},
 	}
 }
 
@@ -1411,9 +1422,17 @@ func waitSlackEntry(t *testing.T, ctx context.Context, srv *testkit.SlackServe, 
 	t.Helper()
 	deadline := time.Now().Add(connectorWaitTimeout)
 	for {
-		st, err := testkit.RunCLIStatusCaller(ctx, srv.ServeHarness, admin)
+		raw, err := testkit.RunCLIStatusOutputCaller(ctx, srv.ServeHarness, true, admin)
+		testkit.AssertNoSecrets(t, "Slack status wait", raw, srv.FakeToken, srv.Secrets.AdminSecret)
+		if err != nil {
+			t.Fatalf("waiting for %s: read status: %v", what, err)
+		}
+		var st availability.Status
+		if err := json.Unmarshal(raw, &st); err != nil {
+			t.Fatalf("waiting for %s: decode status: %v", what, err)
+		}
 		e, found := connectorEntry(st, testkit.ConnectorsInstanceWork)
-		if err == nil && found && ok(e) {
+		if found && ok(e) {
 			return
 		}
 		if ctx.Err() != nil {
@@ -1474,18 +1493,27 @@ func assertSettingsJSON(t *testing.T, what string, entry json.RawMessage, v slac
 // while either shows a probe's timeout result, the instance's connector
 // block left out included (status_probe_deadline_test.go). A read or
 // decode error fails the test.
-func readJSONStatusUntilProbesAnswer(t *testing.T, ctx context.Context, h *testkit.ServeHarness, c testkit.SurfaceCaller, name string) map[string][]byte {
+func readJSONStatusUntilProbesAnswer(t *testing.T, ctx context.Context, h *testkit.ServeHarness, c testkit.SurfaceCaller, name string, secrets ...testkit.TestSecret) map[string][]byte {
 	t.Helper()
 	raw, _ := untilProbesAnswer(t, ctx, func() (map[string][]byte, error) {
 		cli, err := testkit.RunCLIStatusOutputCaller(ctx, h, true, c)
+		testkit.AssertNoSecrets(t, "CLI status ("+name+")", cli, secrets...)
 		if err != nil {
 			t.Fatalf("recall status --json (%s): %v", name, err)
 		}
 		text, err := testkit.RunMCPStatusTextCaller(ctx, h, c)
+		testkit.AssertNoSecrets(t, "MCP status ("+name+")", []byte(text), secrets...)
 		if err != nil {
 			t.Fatalf("recall_status (%s): %v", name, err)
 		}
-		return map[string][]byte{testkit.StatusSurfaceCLI: cli, testkit.StatusSurfaceMCP: []byte(text)}, nil
+		raw := map[string][]byte{testkit.StatusSurfaceCLI: cli, testkit.StatusSurfaceMCP: []byte(text)}
+		for surface, b := range raw {
+			var st *availability.Status
+			if err := json.Unmarshal(b, &st); err != nil || st == nil {
+				t.Fatalf("%s status (%s): expected a JSON object (err %v)", surface, name, err)
+			}
+		}
+		return raw, nil
 	}, func(raw map[string][]byte, _ error) string {
 		statuses := map[string]availability.Status{}
 		for surface, b := range raw {
@@ -1498,6 +1526,57 @@ func readJSONStatusUntilProbesAnswer(t *testing.T, ctx context.Context, h *testk
 		return statusesSign(statuses, connectorBlockMissing)
 	})
 	return raw
+}
+
+// assertCredentialJSON checks the raw boundary before typed decoding can
+// discard a retired field: only admin sees the configured key and its ordered
+// per-method counts. JSONL calls it with admin=false even for an admin caller.
+func assertCredentialJSON(t *testing.T, what string, raw json.RawMessage, key string, admin bool) {
+	t.Helper()
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil || fields == nil {
+		t.Fatalf("%s: expected a connector object (err %v)", what, err)
+	}
+	if _, exists := fields[testkit.ConnectorFieldRequestCounts]; exists {
+		t.Errorf("%s: retired instance-level request_counts present", what)
+	}
+	credentials, exists := fields[testkit.ConnectorFieldCredentials]
+	if !admin {
+		if exists {
+			t.Errorf("%s: credentials must be absent", what)
+		}
+		return
+	}
+	var entries []json.RawMessage
+	if err := json.Unmarshal(credentials, &entries); err != nil || len(entries) != 1 {
+		t.Fatalf("%s: expected one configured Credential, got %d (err %v)", what, len(entries), err)
+	}
+	assertJSONKeys(t, what+" Credential", entries[0], "", testkit.CredentialKeys)
+	var credential struct {
+		Key           string            `json:"key"`
+		RequestCounts []json.RawMessage `json:"request_counts"`
+	}
+	if err := json.Unmarshal(entries[0], &credential); err != nil {
+		t.Fatalf("%s: decode Credential: %v", what, err)
+	}
+	if credential.Key != key {
+		t.Errorf("%s: Credential does not name the configured token key", what)
+	}
+	if credential.RequestCounts == nil {
+		t.Errorf("%s: Credential request_counts must be an array", what)
+	}
+	previous := ""
+	for _, count := range credential.RequestCounts {
+		assertJSONKeys(t, what+" request count", count, "", testkit.RequestCountKeys)
+		var rc availability.ConnectorRequestCount
+		if err := json.Unmarshal(count, &rc); err != nil {
+			t.Fatalf("%s: decode request count: %v", what, err)
+		}
+		if rc.Method <= previous {
+			t.Errorf("%s: request methods must be unique and sorted", what)
+		}
+		previous = rc.Method
+	}
 }
 
 // slackStatusTableUntilProbesAnswer reads the CLI status table declaring
@@ -1520,14 +1599,14 @@ func slackStatusTableUntilProbesAnswer(t *testing.T, ctx context.Context, h *tes
 // assertSlackStatus reads status declaring c on both surfaces (CLI
 // --json, MCP) and the CLI table, requires the surfaces to agree, and
 // checks the instance's entry against v on each: its key set (the
-// request block admin's alone), state, rate-limited flag, thread horizon
+// Credential list admin's alone), state, rate-limited flag, thread horizon
 // and D, and rescan window and period; and the table's columns and
 // instance row, with the request table for admin only. It returns the
 // CLI status. Every read is taken again while it shows a probe's timeout
 // result (readJSONStatusUntilProbesAnswer, slackStatusTableUntilProbesAnswer).
 func assertSlackStatus(t *testing.T, ctx context.Context, srv *testkit.SlackServe, c slackStatusCaller, v slackStatusView) availability.Status {
 	t.Helper()
-	raw := readJSONStatusUntilProbesAnswer(t, ctx, srv.ServeHarness, c.caller, c.name)
+	raw := readJSONStatusUntilProbesAnswer(t, ctx, srv.ServeHarness, c.caller, c.name, srv.FakeToken, srv.Secrets.AdminSecret)
 	statuses := map[string]availability.Status{}
 	for surface, b := range raw {
 		what := fmt.Sprintf("%s status (%s)", surface, c.name)
@@ -1543,6 +1622,7 @@ func assertSlackStatus(t *testing.T, ctx context.Context, srv *testkit.SlackServ
 			t.Fatalf("%s: connector block %s; want one entry (err %v)", what, b, err)
 		}
 		assertJSONKeys(t, what+" "+testkit.StatusFieldConnectors+"[0]", top.Connectors[0], "", v.keys)
+		assertCredentialJSON(t, what+" connector", top.Connectors[0], testkit.SecretsTokenKey, c.admin)
 		assertSettingsJSON(t, what+" "+testkit.StatusFieldConnectors+"[0]", top.Connectors[0], v)
 		if c.accepted && (st.Caller == nil || st.Caller.State != availability.CallerAccepted) {
 			t.Errorf("%s: caller block %+v; want accepted", what, st.Caller)
@@ -1563,9 +1643,12 @@ func assertSlackStatus(t *testing.T, ctx context.Context, srv *testkit.SlackServ
 	if err != nil {
 		t.Fatalf("recall status (%s): %v", c.name, err)
 	}
+	testkit.AssertNoSecrets(t, "CLI status table ("+c.name+")", table, srv.FakeToken, srv.Secrets.AdminSecret)
+	testkit.AssertNoSecrets(t, "serve output", []byte(srv.Output.String()), srv.FakeToken, srv.Secrets.AdminSecret)
 	columns := testkit.ConnectorTableColumnsRescan
 	cell := func(f []string, column string) string { return f[slices.Index(columns, column)] }
 	var header, rows, requests int
+	var requestRows [][]string
 	for _, line := range strings.Split(string(table), "\n") {
 		f := strings.Fields(line)
 		switch {
@@ -1573,6 +1656,8 @@ func assertSlackStatus(t *testing.T, ctx context.Context, srv *testkit.SlackServ
 			header++
 		case slices.Equal(f, testkit.ConnectorRequestTableColumns):
 			requests++
+		case len(f) == len(testkit.ConnectorRequestTableColumns) && f[0] == testkit.ConnectorsInstanceWork:
+			requestRows = append(requestRows, f)
 		case len(f) == len(columns) && f[0] == testkit.ConnectorsInstanceWork:
 			rows++
 			if f[1] != v.state || cell(f, testkit.ConnectorTableColumnThreadHorizon) != v.horizon.String() ||
@@ -1588,6 +1673,16 @@ func assertSlackStatus(t *testing.T, ctx context.Context, srv *testkit.SlackServ
 	if wantRequests := map[bool]int{true: 1, false: 0}[c.admin]; header != 1 || rows != 1 || requests != wantRequests {
 		t.Errorf("CLI status table (%s): %d connector headers %v, %d instance rows, %d request tables; want 1, 1 and %d:\n%s",
 			c.name, header, columns, rows, requests, wantRequests, table)
+	}
+	var wantRows [][]string
+	for _, credential := range statuses[testkit.StatusSurfaceCLI].Connectors[0].Credentials {
+		for _, rc := range credential.RequestCounts {
+			wantRows = append(wantRows, []string{testkit.ConnectorsInstanceWork, credential.Key, rc.Method,
+				strconv.Itoa(rc.Last60Minutes), strconv.Itoa(rc.BusiestMinute)})
+		}
+	}
+	if !reflect.DeepEqual(requestRows, wantRows) {
+		t.Errorf("CLI status table (%s): request rows %v; want %v", c.name, requestRows, wantRows)
 	}
 	return statuses[testkit.StatusSurfaceCLI]
 }
@@ -1743,7 +1838,7 @@ func TestStatus_CrossSurfaceSlackHealth(t *testing.T) {
 			}
 			want := srv.Fake.Counts()
 			want[fakeslack.MethodConversationsInfo]--
-			if got := requestCountsOf(st, testkit.ConnectorsInstanceWork); !maps.Equal(got, want) {
+			if got := requestCountsOf(t, st, testkit.ConnectorsInstanceWork, testkit.SecretsTokenKey); !maps.Equal(got, want) {
 				t.Errorf("admin request counts %v; want the fake's counters but the waiting 429, %v", got, want)
 			}
 		}
@@ -1768,7 +1863,7 @@ func TestStatus_CrossSurfaceSlackHealth(t *testing.T) {
 		// The restarted serve authenticates at its first cycle; its
 		// counts are recorded when that cycle ends.
 		waitSlackEntry(t, ctx, srv, admin, "state auth with every request recorded", func(e availability.ConnectorStatus) bool {
-			return e.State == string(ingest.ClassAuth) && maps.Equal(requestCountsOf(availability.Status{Connectors: []availability.ConnectorStatus{e}}, e.Name), srv.Fake.Counts())
+			return e.State == string(ingest.ClassAuth) && maps.Equal(requestCountsOf(t, availability.Status{Connectors: []availability.ConnectorStatus{e}}, e.Name, testkit.SecretsTokenKey), srv.Fake.Counts())
 		})
 
 		for _, c := range callers {
@@ -1784,7 +1879,7 @@ func TestStatus_CrossSurfaceSlackHealth(t *testing.T) {
 			}
 			assertNoneOf(t, c.name+" ingest reason", st.Ingest.Reason, []string{fakeslack.ChannelPublic, fakeslack.ChannelPrivate})
 			if c.admin {
-				if got, want := requestCountsOf(st, testkit.ConnectorsInstanceWork), srv.Fake.Counts(); !maps.Equal(got, want) {
+				if got, want := requestCountsOf(t, st, testkit.ConnectorsInstanceWork, testkit.SecretsTokenKey), srv.Fake.Counts(); !maps.Equal(got, want) {
 					t.Errorf("admin request counts %v; want the fake's counters %v", got, want)
 				}
 			}
@@ -1922,7 +2017,7 @@ func waitDMListCycle(t *testing.T, ctx context.Context, srv *testkit.SlackServe,
 // slackStatusTableUntilProbesAnswer).
 func readDMListStatus(t *testing.T, ctx context.Context, srv *testkit.SlackServe, c dmListCaller) dmListRead {
 	t.Helper()
-	r := dmListRead{raw: readJSONStatusUntilProbesAnswer(t, ctx, srv.ServeHarness, c.caller, c.name), statuses: map[string]availability.Status{}}
+	r := dmListRead{raw: readJSONStatusUntilProbesAnswer(t, ctx, srv.ServeHarness, c.caller, c.name, srv.FakeToken, srv.Secrets.AdminSecret), statuses: map[string]availability.Status{}}
 	var err error
 	for surface, b := range r.raw {
 		var st availability.Status
@@ -1965,6 +2060,7 @@ func assertDMListJSON(t *testing.T, what string, raw []byte, st availability.Sta
 		{true, true}:   testkit.ConnectorKeysSlackDMListWarningAdmin,
 	}[[2]bool{warned, c.admin}]
 	assertJSONKeys(t, entry, top.Connectors[0], "", keys)
+	assertCredentialJSON(t, entry, top.Connectors[0], testkit.SecretsTokenKey, c.admin)
 	if !warned {
 		if strings.Contains(string(raw), testkit.ConnectorFieldDMListWarning) {
 			t.Errorf("%s: names %q with dm_bots_only unset:\n%s", what, testkit.ConnectorFieldDMListWarning, raw)

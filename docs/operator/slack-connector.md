@@ -155,8 +155,9 @@ re-reads every thread inside the horizon. Leave it there unless the request
 counts show that the per-cycle re-read does not fit the budget.
 
 1. **Read the counts after backfill.** Once every included conversation's
-   backfill is complete, read the per-method request counts as admin and
-   compare them with the [request budget](#the-request-budget)
+   backfill is complete, select the instance and Credential key in the
+   [admin request table](#reading-the-request-counts), then compare its
+   per-method counts with the [request budget](#the-request-budget)
    ([The budget measurement](#the-budget-measurement)). The per-cycle
    re-read shows in `conversations.history` and `conversations.replies`.
 2. **Lower D only if it does not fit.** Set `thread_reread_window` to the
@@ -192,11 +193,12 @@ counts show that the per-cycle re-read does not fit the budget.
    ```
 
 5. **Read the counts again.** Wait about an hour after the restart before
-   reading the counts again, so that the 60-minute counts hold only requests
-   made with the new D.
+   reading the same instance and Credential's counts, so they hold only
+   requests made with the new D.
 
 recall never changes D, the horizon or the budget on its own. Record the
-counts that led to a D in the rollout notes, never in the repo.
+counts that led to a D by instance, Credential key and method in the rollout
+notes, never in the repo.
 
 ## Rate limits
 
@@ -260,13 +262,14 @@ of `15m`). This is arithmetic on the defaults, not a measurement.
 
 Only admin sees the counts. Run the
 [admin status check](health-checks.md#admin-status-check) as admin
-([Admin through the CLI](secrets.md#admin-through-the-cli)): each connector
-entry carries `request_counts`, one element per Web API method called in the
-last 60 minutes, with `method`, `last_60_minutes` and `busiest_minute`.
-Without `--json` the same counts are the
-`CONNECTOR METHOD REQUESTS_LAST_60_MINUTES BUSIEST_MINUTE` table after the
-connector table. The counts are written at the end of each cycle, so a cycle
-in progress is not yet included. Every field is described in
+([Admin through the CLI](secrets.md#admin-through-the-cli)). Select the
+connector by `name`, then its Credential by `key`: counts are at
+`connectors[].credentials[].request_counts`. A Slack instance's one key is
+its configured `token_key` name, such as `slack_work_token`, never the token
+value. Without `--json`, select the same `CONNECTOR` and `KEY` in the
+`CONNECTOR KEY METHOD REQUESTS_LAST_60_MINUTES BUSIEST_MINUTE` table after the
+connector table. Read each Credential's figures separately. Field definitions,
+the counting window and cycle-flush lag are in
 [Connector deployment status](../reference/status.md#connector-deployment-status).
 
 ## Rate limited and `auth`
@@ -303,10 +306,12 @@ in progress is not yet included. Every field is described in
 **Operator-only** ([operator-only steps](setup.md#operator-only-steps)).
 Once every included conversation's backfill is `complete` in the
 [admin status check](health-checks.md#admin-status-check), let the instance
-run for at least 60 minutes, then read the request counts as admin. For each
-method, compare `last_60_minutes` with its steady-state limit and
+run for at least 60 minutes, then select its Credential key in the
+[admin request counts](#reading-the-request-counts). For each method of that
+Credential, compare `last_60_minutes` with its steady-state limit and
 `busiest_minute` with its floor ([Rate limits](#rate-limits)). A 60-minute
 window that contains a full poster refresh is part of steady state. Record
-the counts and the comparison in the rollout notes, never in the repo. When
-the per-cycle thread re-read does not fit, lower D
+the counts and the comparison per instance, Credential key and method in the
+rollout notes, never in the repo. Keep different Credentials' counts separate.
+When the per-cycle thread re-read does not fit, lower D
 ([How D is set](#how-d-is-set)).

@@ -548,10 +548,12 @@ type Connector interface {
 }
 
 // RequestCount is the number of requests a connector sent to its
-// source with one method during one minute (request
-// accounting). It is per instance and per method only: it never names
-// a conversation.
+// source with one Credential and method during one minute (request
+// accounting). It never names a conversation or carries a credential value.
 type RequestCount struct {
+	// Credential is the configured credential name (a valid secrets-file
+	// key), never its value. Required.
+	Credential string
 	// Method is the source's name for the request kind (for a web API,
 	// the method called). Required.
 	Method string
@@ -567,10 +569,11 @@ type RequestCount struct {
 // the end of every cycle (whatever the cycle's outcome) and once more
 // when its loop stops, and records them durably through core; a count
 // the store could not record is kept by the runner and recorded with
-// the next ones. Every request counts, whatever its answer.
+// the next ones. Every request names its Credential and counts, whatever
+// its answer.
 type RequestCounter interface {
 	// TakeRequestCounts returns the requests sent since the previous
-	// call, by method and minute, and forgets them. It does not fail.
+	// call, by Credential, method and minute, and forgets them. It does not fail.
 	TakeRequestCounts() []RequestCount
 }
 

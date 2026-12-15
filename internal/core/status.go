@@ -73,11 +73,12 @@ type StatusProvider interface {
 //     "visibility config missing"), the admin-secret state, per-instance
 //     connector health (which carries no conversation identity) and the
 //     upgrade and Catch-Up in-progress flags when present;
-//   - open mode: the provider's status, with served modes while off;
+//   - open mode: the provider's status, with served modes while off and
+//     no connector Credentials;
 //   - admin: a caller block (admin), every included conversation's row
 //     with lag, the upgrade and Catch-Up done and total counts, and each connector
-//     instance's per-method request counts and the poster IDs behind its
-//     DM-list warning;
+//     instance's configured Credentials and their per-method request counts,
+//     and the poster IDs behind its DM-list warning;
 //   - accepted: a caller block with its poster ID, current name and
 //     visible-conversation count (the number of rows shown, with the
 //     fixed warning at zero), and the rows of its visible set;
@@ -96,8 +97,9 @@ type StatusProvider interface {
 // A read that fails, times out or panics omits the whole block. See
 // docs/architecture/topics.md for its presence and counting rules.
 //
-// Every audience but admin and open mode goes through withholdAdminOnly,
-// so no upgrade or Catch-Up count reaches it in any field or reason. Lag and the
+// Every audience but admin goes through withholdAdminOnly. Open mode keeps
+// its existing progress fields; other non-admin audiences receive no upgrade
+// or Catch-Up count in any field or reason. Lag and the
 // snapshot age are measured on the deployment's clock (Deployment.Clock).
 //
 // Every caller of a connector deployment also gets the served-modes
@@ -141,13 +143,13 @@ func (aud StatusAudience) scope(st availability.Status) availability.Status {
 		if st.SemanticSearch != nil {
 			st.QueryModesServed = statusQueryModesServed(DeploymentOpen, st)
 		}
-		return withholdAdminOnly(st)
+		return withholdAdminOnly(st, false)
 	}
 	// Every caller, including open mode: derive the modes before either
 	// audience return. Admin-only withholding preserves both off elements.
 	st.QueryModesServed = statusQueryModesServed(d.Kind, st)
 	if aud.caller.kind == audienceOpen {
-		return st
+		return withholdAdminOnly(st, true)
 	}
 	st.Mode = d.Mode()
 	st.ModeWarnings = d.StatusModeWarnings()
@@ -168,12 +170,12 @@ func (aud StatusAudience) scope(st availability.Status) availability.Status {
 	if aud.caller.kind == audienceAdmin {
 		return st
 	}
-	return withholdAdminOnly(st)
+	return withholdAdminOnly(st, false)
 }
 
 // withholdAdminOnly is the one admin-only field selection: it
 // removes from st every field reserved for admin, for every audience but
-// admin and open mode.
+// admin. Open mode keeps its historical fields other than connector Credentials.
 //
 //   - the upgrade block keeps in_progress and withholds done and total
 //     (availability.UpgradeProgress.CountsWithheld: the keys are absent);
@@ -182,8 +184,8 @@ func (aud StatusAudience) scope(st availability.Status) availability.Status {
 //   - a path reason derived from the upgrade falls back to the bare
 //     availability.ReasonUpgradeInProgress (withholdUpgradeReason);
 //   - each conversation row loses its lag;
-//   - each connector instance loses its per-method request counts
-//     (availability.ConnectorStatus.RequestCounts: the key is
+//   - each connector instance loses its whole Credentials list
+//     (availability.ConnectorStatus.Credentials: the key is
 //     absent). Its state, rate-limited flag and thread windows stay;
 //   - each connector instance's DM-list warning loses its poster IDs
 //     (availability.ConnectorDMListWarning.PosterIDs: the key is
@@ -192,7 +194,21 @@ func (aud StatusAudience) scope(st availability.Status) availability.Status {
 // Every other field is returned as is. The progress blocks and the
 // connector block are replaced rather than written through, and the
 // rows st carries were built for this call.
-func withholdAdminOnly(st availability.Status) availability.Status {
+func withholdAdminOnly(st availability.Status, openMode bool) availability.Status {
+	if len(st.Connectors) > 0 {
+		conns := make([]availability.ConnectorStatus, len(st.Connectors))
+		copy(conns, st.Connectors)
+		for i := range conns {
+			conns[i].Credentials = nil
+			if w := conns[i].DMListWarning; w != nil && !openMode {
+				conns[i].DMListWarning = &availability.ConnectorDMListWarning{BotCount: w.BotCount}
+			}
+		}
+		st.Connectors = conns
+	}
+	if openMode {
+		return st
+	}
 	if st.CatchUp != nil {
 		st.CatchUp = &availability.CatchUpProgress{InProgress: st.CatchUp.InProgress, CountsWithheld: true}
 	}
@@ -203,17 +219,6 @@ func withholdAdminOnly(st availability.Status) availability.Status {
 	st.Ingest.Reason = withholdUpgradeReason(st.Ingest.Reason)
 	for i := range st.Conversations {
 		st.Conversations[i].Lag = nil
-	}
-	if len(st.Connectors) > 0 {
-		conns := make([]availability.ConnectorStatus, len(st.Connectors))
-		copy(conns, st.Connectors)
-		for i := range conns {
-			conns[i].RequestCounts = nil
-			if w := conns[i].DMListWarning; w != nil {
-				conns[i].DMListWarning = &availability.ConnectorDMListWarning{BotCount: w.BotCount}
-			}
-		}
-		st.Connectors = conns
 	}
 	return st
 }

@@ -31,7 +31,8 @@ package core_test
 //     windows, rescan window and period and DM-list warning with its bot
 //     count; disabled-mode
 //     non-admin every row without lag, counts or poster IDs, with the identity
-//     enforced mode would give; open mode the provider's status exactly.
+//     enforced mode would give; open mode omits Credentials and keeps the
+//     provider's other fields.
 //     The provider axis also carries the outages: the
 //     embedder down (plain and probe-timeout reason), the database down,
 //     and the database or an upgrade with the embedder down, each
@@ -481,7 +482,7 @@ func TestStatusScoping_CallerByStateTable(t *testing.T) {
 				t.Fatalf("zero audience lost off metadata: %+v", got)
 			}
 			assertUpgradeSS(t, got, prov.st, false)
-			assertAdminOnlyConnectorFieldsSS(t, got, prov.st, false)
+			assertAdminOnlyConnectorFieldsSS(t, got, prov.st, false, false)
 		})
 	}
 
@@ -501,6 +502,7 @@ func TestStatusScoping_CallerByStateTable(t *testing.T) {
 						// config-problem states where admin classification wins.
 						admin := core.Status(ctx, prov, st.d.StatusAudience(ctx, fx.h.Store, core.DeclareCaller(sec.strong.AdminSecret.Reveal())))
 						assertCatchUpSS(t, admin, prov.st, true)
+						assertAdminOnlyConnectorFieldsSS(t, admin, prov.st, true, false)
 					}
 					if fresh := withConnectorHealthSS(up.st()); !reflect.DeepEqual(prov.st, fresh) {
 						t.Fatalf("scoping changed the provider's status\n got: %s\nwant: %s", statusJSONV(t, prov.st), statusJSONV(t, fresh))
@@ -522,8 +524,14 @@ func TestStatusScoping_CallerByStateTable(t *testing.T) {
 					prov.st.EmbedderOnlyOutage = false
 					if want.open {
 						prov.st.QueryModesServed = modeStatusWantServedSS(st.name, prov.st)
-						if !reflect.DeepEqual(got, prov.st) {
-							t.Errorf("open-mode status differs from the provider's\n got: %s\nwant: %s", statusJSONV(t, got), statusJSONV(t, prov.st))
+						assertAdminOnlyConnectorFieldsSS(t, got, prov.st, false, true)
+						expected := prov.st
+						expected.Connectors = slices.Clone(prov.st.Connectors)
+						for i := range expected.Connectors {
+							expected.Connectors[i].Credentials = nil
+						}
+						if !reflect.DeepEqual(got, expected) {
+							t.Errorf("open-mode status differs beyond Credentials\n got: %s\nwant: %s", statusJSONV(t, got), statusJSONV(t, expected))
 						}
 						return
 					}
@@ -531,7 +539,7 @@ func TestStatusScoping_CallerByStateTable(t *testing.T) {
 					assertCallerBlockSS(t, got, want)
 					assertRowsSS(t, got, want, adminRows)
 					assertUpgradeSS(t, got, prov.st, want.admin)
-					assertAdminOnlyConnectorFieldsSS(t, got, prov.st, want.admin)
+					assertAdminOnlyConnectorFieldsSS(t, got, prov.st, want.admin, false)
 				})
 			}
 		}
@@ -724,8 +732,8 @@ func modeStatusWantServedSS(stName string, prov availability.Status) []string {
 // withConnectorHealthSS returns st with its connector entries (a copy)
 // carrying the request-accounting fields: the rate-limited flag, the
 // thread windows and the rescan window and period every caller
-// sees, and the per-method request counts
-// that only admin and open mode see; and a DM-list
+// sees, and the Credentials with per-method request counts
+// that only admin sees; and a DM-list
 // warning, whose count every caller sees and whose poster IDs
 // only admin and open mode see.
 func withConnectorHealthSS(st availability.Status) availability.Status {
@@ -735,9 +743,15 @@ func withConnectorHealthSS(st availability.Status) availability.Status {
 		conns[i].RateLimited = true
 		conns[i].ThreadHorizon, conns[i].ThreadRereadWindow = "2160h0m0s", "720h0m0s"
 		conns[i].RescanWindow, conns[i].RescanPeriod = "168h0m0s", "15m0s"
-		conns[i].RequestCounts = []availability.ConnectorRequestCount{
-			{Method: "test.history", Last60Minutes: 7, BusiestMinute: 3},
-			{Method: "test.members", Last60Minutes: 1, BusiestMinute: 1},
+		conns[i].Credentials = []availability.ConnectorCredentialStatus{
+			{Key: testkit.SecretsTokenKeyOther, RequestCounts: []availability.ConnectorRequestCount{
+				{Method: "test.history", Last60Minutes: 7, BusiestMinute: 3},
+				{Method: "test.members", Last60Minutes: 1, BusiestMinute: 1},
+			}},
+			{Key: testkit.SecretsTokenKey, RequestCounts: []availability.ConnectorRequestCount{
+				{Method: "test.history", Last60Minutes: 11, BusiestMinute: 5},
+			}},
+			{Key: testkit.SecretsUnusedKey, RequestCounts: []availability.ConnectorRequestCount{}},
 		}
 		conns[i].DMListWarning = &availability.ConnectorDMListWarning{BotCount: 2, PosterIDs: []string{
 			testkit.JSONLPosterID(testkit.JSONLBotTwo), testkit.JSONLPosterID(testkit.JSONLGoneBot),
@@ -753,7 +767,7 @@ func withoutAdminOnlySS(conns []availability.ConnectorStatus) []availability.Con
 	out := make([]availability.ConnectorStatus, len(conns))
 	copy(out, conns)
 	for i := range out {
-		out[i].RequestCounts = nil
+		out[i].Credentials = nil
 		if w := out[i].DMListWarning; w != nil {
 			out[i].DMListWarning = &availability.ConnectorDMListWarning{BotCount: w.BotCount}
 		}
@@ -762,24 +776,47 @@ func withoutAdminOnlySS(conns []availability.ConnectorStatus) []availability.Con
 }
 
 // assertAdminOnlyConnectorFieldsSS checks the connector entries'
-// admin-only fields: the provider's request counts and DM-list poster IDs
-// on admin's status, none on any other caller's, whose DM-list warning
-// keeps the provider's count.
-func assertAdminOnlyConnectorFieldsSS(t *testing.T, got, prov availability.Status, admin bool) {
+// admin-only Credentials and the existing DM-list scoping. Open mode keeps
+// the DM-list poster IDs, but withholds Credentials like every non-admin.
+func assertAdminOnlyConnectorFieldsSS(t *testing.T, got, prov availability.Status, admin, open bool) {
 	t.Helper()
 	if len(got.Connectors) != len(prov.Connectors) || len(prov.Connectors) == 0 {
 		t.Fatalf("premise: %d connector entries, want the provider's %d (at least one)", len(got.Connectors), len(prov.Connectors))
 	}
 	for i, c := range got.Connectors {
-		want := prov.Connectors[i].RequestCounts
+		want := prov.Connectors[i].Credentials
 		if !admin {
 			want = nil
 		}
-		if !reflect.DeepEqual(c.RequestCounts, want) {
-			t.Errorf("connector %s request counts %+v, want %+v", c.Name, c.RequestCounts, want)
+		if !reflect.DeepEqual(c.Credentials, want) {
+			t.Errorf("connector %s Credentials %+v, want %+v", c.Name, c.Credentials, want)
+		}
+		raw, err := json.Marshal(c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &fields); err != nil {
+			t.Fatal(err)
+		}
+		if _, legacy := fields[testkit.ConnectorFieldRequestCounts]; legacy {
+			t.Fatalf("connector %s has retired instance request_counts: %s", c.Name, raw)
+		}
+		if _, present := fields[testkit.ConnectorFieldCredentials]; present != admin {
+			t.Fatalf("connector %s credentials present = %t, admin = %t", c.Name, present, admin)
+		}
+		if !admin {
+			for _, credential := range prov.Connectors[i].Credentials {
+				if bytes.Contains(raw, []byte(credential.Key)) {
+					t.Fatalf("non-admin connector %s leaks a Credential name", c.Name)
+				}
+			}
+			if bytes.Contains(raw, []byte(testkit.CredentialFieldRequestCounts)) {
+				t.Fatalf("non-admin connector %s leaks request counts", c.Name)
+			}
 		}
 		wantWarning := prov.Connectors[i].DMListWarning
-		if !admin {
+		if !admin && !open {
 			wantWarning = &availability.ConnectorDMListWarning{BotCount: wantWarning.BotCount}
 		}
 		if !reflect.DeepEqual(c.DMListWarning, wantWarning) {

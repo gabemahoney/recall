@@ -131,9 +131,10 @@
 // scoping over serve's own availability probes, on the harness clock
 // and under a one-minute per-probe deadline rather than serve's, for
 // any caller declaration), AdminStatus (Status for the run-time
-// admin secret) and RequestCounts (the instance's recorded per-method
-// request figures over the last 60 minutes, as admin status reads
-// them); Fake, Connector (its Client's counts and Owner) and Clock are
+// admin secret) and RequestCounts (the instance's recorded per-Credential,
+// per-method request figures over the last 60 minutes, as admin status reads
+// them under credentials[].request_counts; other audiences have no credentials
+// field); Fake, Connector (its Client's counts and Owner) and Clock are
 // exposed. SlackOptions.Client adjusts the Web API client's
 // configuration, and SlackOptions.RequestClockStep makes each request
 // advance the clock, so the backfill budget can end a cycle.
@@ -173,8 +174,11 @@
 // FakeRenderingConnector is a FakeConnector with one, for the runner.
 // The fake also scripts the runner's optional hooks: rate-limit reports
 // (SetRateLimit), a cycle condition (SetCondition) and request counts
-// (WithFakeRequestCounts, AddRequests; CountedRequests totals every
-// request counted, taken or not); FakeReauthConnector
+// (WithFakeRequestCounts(clock, credential), AddRequests(credential, method,
+// at, count); each names its Credential, while CountedRequests totals every
+// request by method across Credentials, taken or not). TakeRequestCounts keeps
+// names distinct, including deliberately invalid names for rejection tests.
+// FakeReauthConnector
 // (NewFakeReauthConnector) adds the re-authentication hook,
 // FakeSelectingConnector (NewFakeSelectingConnector) adds the selection
 // view hook (ingest.ConversationSelector) and records every view, and

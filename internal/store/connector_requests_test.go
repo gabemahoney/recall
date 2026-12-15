@@ -1,7 +1,7 @@
 package store_test
 
-// Scope: the store side of migration 013: per-instance,
-// per-method request counts by UTC minute (AddRequestCounts sums into a
+// Scope: the store side of migration 022: per-instance,
+// per-Credential, per-method request counts by UTC minute (AddRequestCounts sums into a
 // minute's row and never replaces it, refuses an invalid count whole, and
 // prunes only that instance's minutes before the window in the same
 // write), the window RequestCountSummaries reads (the
@@ -9,16 +9,18 @@ package store_test
 // the counts surviving a reopen, and the rate-limited mark written with
 // health, which keeps the start of the current limit.
 //
-// Not here: the 013 schema, its constraints and its forward migration
+// Not here: the schema, its constraints and its forward migration
 // (schema_test.go); the runner's flush and the mid-cycle mark
 // (internal/connector/runner_recovery_test.go).
 
 import (
 	"context"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/gabemahoney/recall/internal/ident"
 	"github.com/gabemahoney/recall/internal/ingest"
 	"github.com/gabemahoney/recall/internal/store"
 	"github.com/gabemahoney/recall/testkit"
@@ -46,27 +48,29 @@ func storedRequestRows(t *testing.T, s *store.Store, instance string) []store.Re
 }
 
 // TestRequestCounts_AddSumsIntoTheMinuteAndSurvivesReopen: counts of the
-// same method and minute, in one write or across writes, are summed into
+// same Credential, method and minute, in one write or across writes, are summed into
 // one row at the start of the minute (a time within it is truncated); a
 // later write adds to the stored count rather than replacing it. The
 // rows survive a close and reopen.
 func TestRequestCounts_AddSumsIntoTheMinuteAndSurvivesReopen(t *testing.T) {
 	h := testkit.OpenEmptyStore(t)
 	addCounts(t, h.Store, testkit.ContractInstance, time.Time{},
-		store.RequestCount{Method: methodRead, Minute: reqMinute.Add(10 * time.Second), Count: 2},
-		store.RequestCount{Method: methodRead, Minute: reqMinute.Add(50 * time.Second), Count: 3},
-		store.RequestCount{Method: methodList, Minute: reqMinute, Count: 1},
+		store.RequestCount{Credential: testkit.SecretsTokenKeyOther, Method: methodRead, Minute: reqMinute, Count: 11},
+		store.RequestCount{Credential: testkit.SecretsTokenKey, Method: methodRead, Minute: reqMinute.Add(10*time.Second + time.Nanosecond).In(time.FixedZone("offset", 5*3600+30*60)), Count: 2},
+		store.RequestCount{Credential: testkit.SecretsTokenKey, Method: methodRead, Minute: reqMinute.Add(50 * time.Second), Count: 3},
+		store.RequestCount{Credential: testkit.SecretsTokenKey, Method: methodList, Minute: reqMinute, Count: 1},
 	)
 	addCounts(t, h.Store, testkit.ContractInstance, time.Time{},
-		store.RequestCount{Method: methodRead, Minute: reqMinute.Add(59 * time.Second), Count: 4},
-		store.RequestCount{Method: methodRead, Minute: reqMinute.Add(time.Minute), Count: 1},
+		store.RequestCount{Credential: testkit.SecretsTokenKey, Method: methodRead, Minute: reqMinute.Add(59 * time.Second), Count: 4},
+		store.RequestCount{Credential: testkit.SecretsTokenKey, Method: methodRead, Minute: reqMinute.Add(time.Minute), Count: 1},
 	)
 	testkit.Restart(t, h)
 
 	want := []store.RequestCount{
-		{Method: methodList, Minute: reqMinute, Count: 1},
-		{Method: methodRead, Minute: reqMinute, Count: 9},
-		{Method: methodRead, Minute: reqMinute.Add(time.Minute), Count: 1},
+		{Credential: testkit.SecretsTokenKey, Method: methodList, Minute: reqMinute, Count: 1},
+		{Credential: testkit.SecretsTokenKey, Method: methodRead, Minute: reqMinute, Count: 9},
+		{Credential: testkit.SecretsTokenKey, Method: methodRead, Minute: reqMinute.Add(time.Minute), Count: 1},
+		{Credential: testkit.SecretsTokenKeyOther, Method: methodRead, Minute: reqMinute, Count: 11},
 	}
 	if got := storedRequestRows(t, h.Store, testkit.ContractInstance); !reflect.DeepEqual(got, want) {
 		t.Fatalf("rows after reopen = %+v, want %+v", got, want)
@@ -79,8 +83,8 @@ func TestRequestCounts_AddSumsIntoTheMinuteAndSurvivesReopen(t *testing.T) {
 // TestRequestCountSummaries_WindowAndBusiestMinute: at any time within a
 // minute the window is that minute and the 59 before it
 // (RequestWindowStart); a method's figure is the sum of its minutes in
-// the window and the largest single minute among them, per instance and
-// method, ordered by instance then method. A minute just outside the
+// the window and the largest single minute among them, per instance,
+// Credential and method, ordered in that order. A minute just outside the
 // window counts for nothing, however large, and a method with no minute
 // in the window is absent.
 func TestRequestCountSummaries_WindowAndBusiestMinute(t *testing.T) {
@@ -88,21 +92,26 @@ func TestRequestCountSummaries_WindowAndBusiestMinute(t *testing.T) {
 	h := testkit.OpenEmptyStore(t)
 	m := func(d time.Duration) time.Time { return reqMinute.Add(d) }
 	addCounts(t, h.Store, testkit.ContractInstance, time.Time{},
-		store.RequestCount{Method: methodRead, Minute: m(0), Count: 2},
-		store.RequestCount{Method: methodRead, Minute: m(-59 * time.Minute), Count: 7},
-		store.RequestCount{Method: methodRead, Minute: m(-60 * time.Minute), Count: 100},
-		store.RequestCount{Method: methodList, Minute: m(-59 * time.Minute), Count: 4},
+		store.RequestCount{Credential: testkit.SecretsTokenKeyOther, Method: methodRead, Minute: m(0), Count: 5},
+		store.RequestCount{Credential: testkit.SecretsTokenKeyOther, Method: methodRead, Minute: m(-59 * time.Minute), Count: 3},
+		store.RequestCount{Credential: testkit.SecretsTokenKeyOther, Method: methodList, Minute: m(0), Count: 6},
+		store.RequestCount{Credential: testkit.SecretsTokenKey, Method: methodRead, Minute: m(0), Count: 2},
+		store.RequestCount{Credential: testkit.SecretsTokenKey, Method: methodRead, Minute: m(-59 * time.Minute), Count: 7},
+		store.RequestCount{Credential: testkit.SecretsTokenKey, Method: methodRead, Minute: m(-60 * time.Minute), Count: 100},
+		store.RequestCount{Credential: testkit.SecretsTokenKey, Method: methodList, Minute: m(-59 * time.Minute), Count: 4},
 	)
 	addCounts(t, h.Store, testkit.ContractInstanceOther, time.Time{},
-		store.RequestCount{Method: methodRead, Minute: m(-time.Minute), Count: 1},
+		store.RequestCount{Credential: testkit.SecretsTokenKeyOther, Method: methodRead, Minute: m(-time.Minute), Count: 1},
 	)
-	sum := func(inst, method string, total, busiest int) store.RequestCountSummary {
-		return store.RequestCountSummary{Instance: inst, Method: method, Last60Minutes: total, BusiestMinute: busiest}
+	sum := func(inst, credential, method string, total, busiest int) store.RequestCountSummary {
+		return store.RequestCountSummary{Instance: inst, Credential: credential, Method: method, Last60Minutes: total, BusiestMinute: busiest}
 	}
 	inWindow := []store.RequestCountSummary{
-		sum(testkit.ContractInstanceOther, methodRead, 1, 1),
-		sum(testkit.ContractInstance, methodList, 4, 4),
-		sum(testkit.ContractInstance, methodRead, 9, 7),
+		sum(testkit.ContractInstanceOther, testkit.SecretsTokenKeyOther, methodRead, 1, 1),
+		sum(testkit.ContractInstance, testkit.SecretsTokenKey, methodList, 4, 4),
+		sum(testkit.ContractInstance, testkit.SecretsTokenKey, methodRead, 9, 7),
+		sum(testkit.ContractInstance, testkit.SecretsTokenKeyOther, methodList, 6, 6),
+		sum(testkit.ContractInstance, testkit.SecretsTokenKeyOther, methodRead, 8, 5),
 	}
 	cases := []struct {
 		name string
@@ -111,9 +120,12 @@ func TestRequestCountSummaries_WindowAndBusiestMinute(t *testing.T) {
 	}{
 		{"at the start of the minute", m(0), inWindow},
 		{"at the end of the minute", m(time.Minute - time.Nanosecond), inWindow},
+		{"a local time denotes the same UTC window", m(10 * time.Second).In(time.FixedZone("offset", -7*3600)), inWindow},
 		{"the next minute: the oldest minute leaves", m(time.Minute), []store.RequestCountSummary{
-			sum(testkit.ContractInstanceOther, methodRead, 1, 1),
-			sum(testkit.ContractInstance, methodRead, 2, 2),
+			sum(testkit.ContractInstanceOther, testkit.SecretsTokenKeyOther, methodRead, 1, 1),
+			sum(testkit.ContractInstance, testkit.SecretsTokenKey, methodRead, 2, 2),
+			sum(testkit.ContractInstance, testkit.SecretsTokenKeyOther, methodList, 6, 6),
+			sum(testkit.ContractInstance, testkit.SecretsTokenKeyOther, methodRead, 5, 5),
 		}},
 		{"an hour on: nothing", m(time.Hour + time.Minute), []store.RequestCountSummary{}},
 	}
@@ -128,6 +140,9 @@ func TestRequestCountSummaries_WindowAndBusiestMinute(t *testing.T) {
 			}
 		})
 	}
+	if got := storedRequestRows(t, h.Store, testkit.ContractInstance); len(got) != 7 {
+		t.Fatalf("summary reads changed stored rows: got %d, want 7", len(got))
+	}
 }
 
 // TestRequestCounts_PruneDeletesOnlyThatInstancesOlderMinutes: a write
@@ -139,64 +154,101 @@ func TestRequestCounts_PruneDeletesOnlyThatInstancesOlderMinutes(t *testing.T) {
 	h := testkit.OpenEmptyStore(t)
 	s := h.Store
 	window := store.RequestWindowStart(reqMinute)
-	old := store.RequestCount{Method: methodRead, Minute: window.Add(-time.Minute), Count: 1}
-	edge := store.RequestCount{Method: methodRead, Minute: window, Count: 1}
-	now := store.RequestCount{Method: methodList, Minute: reqMinute, Count: 1}
-	addCounts(t, s, testkit.ContractInstance, time.Time{}, old, edge)
-	addCounts(t, s, testkit.ContractInstanceOther, time.Time{}, old)
+	old := store.RequestCount{Credential: testkit.SecretsTokenKey, Method: methodRead, Minute: window.Add(-time.Minute), Count: 1}
+	edge := store.RequestCount{Credential: testkit.SecretsTokenKey, Method: methodRead, Minute: window, Count: 1}
+	otherOld, otherEdge := old, edge
+	otherOld.Credential, otherEdge.Credential = testkit.SecretsTokenKeyOther, testkit.SecretsTokenKeyOther
+	now := store.RequestCount{Credential: testkit.SecretsTokenKeyOther, Method: methodList, Minute: reqMinute, Count: 1}
+	addCounts(t, s, testkit.ContractInstance, time.Time{}, old, edge, otherOld, otherEdge)
+	addCounts(t, s, testkit.ContractInstanceOther, time.Time{}, old, otherOld)
 
-	addCounts(t, s, testkit.ContractInstance, window, now)
-	if got, want := storedRequestRows(t, s, testkit.ContractInstance), []store.RequestCount{now, edge}; !reflect.DeepEqual(got, want) {
-		t.Fatalf("rows after a pruning write = %+v, want %+v", got, want)
+	kept := []store.RequestCount{edge, now, otherEdge}
+	addCounts(t, s, testkit.ContractInstance, window.Add(10*time.Second).In(time.FixedZone("offset", 3600)), now)
+	if got := storedRequestRows(t, s, testkit.ContractInstance); !reflect.DeepEqual(got, kept) {
+		t.Fatalf("rows after a pruning write = %+v, want %+v", got, kept)
 	}
-	if got := storedRequestRows(t, s, testkit.ContractInstanceOther); !reflect.DeepEqual(got, []store.RequestCount{old}) {
+	if got := storedRequestRows(t, s, testkit.ContractInstanceOther); !reflect.DeepEqual(got, []store.RequestCount{old, otherOld}) {
 		t.Fatalf("other instance rows = %+v, want its old minute kept", got)
 	}
 
-	addCounts(t, s, testkit.ContractInstance, time.Time{}, old)
-	if got := storedRequestRows(t, s, testkit.ContractInstance); len(got) != 3 {
+	addCounts(t, s, testkit.ContractInstance, time.Time{}, old, otherOld)
+	if got := storedRequestRows(t, s, testkit.ContractInstance); !reflect.DeepEqual(got, []store.RequestCount{old, edge, now, otherOld, otherEdge}) {
 		t.Fatalf("rows after a write with no prune time = %+v, want the old minute kept", got)
 	}
 	addCounts(t, s, testkit.ContractInstance, window)
-	if got, want := storedRequestRows(t, s, testkit.ContractInstance), []store.RequestCount{now, edge}; !reflect.DeepEqual(got, want) {
-		t.Fatalf("rows after an empty pruning write = %+v, want %+v", got, want)
+	if got := storedRequestRows(t, s, testkit.ContractInstance); !reflect.DeepEqual(got, kept) {
+		t.Fatalf("rows after an empty pruning write = %+v, want %+v", got, kept)
 	}
 
 	addCounts(t, s, testkit.ContractInstanceOther, window)
 	if got := storedRequestRows(t, s, testkit.ContractInstanceOther); len(got) != 0 {
 		t.Fatalf("other instance rows after its empty pruning write = %+v, want none", got)
 	}
-	if got := storedRequestRows(t, s, testkit.ContractInstance); len(got) != 2 {
-		t.Fatalf("rows after another instance's prune = %+v, want both kept", got)
+	if got := storedRequestRows(t, s, testkit.ContractInstance); !reflect.DeepEqual(got, kept) {
+		t.Fatalf("rows after another instance's prune = %+v, want %+v", got, kept)
 	}
 }
 
 // TestRequestCounts_AnInvalidCountIsRefusedWhole: a write with an
-// invalid instance name, or any count without a method, with a count
-// below 1 or without a minute, fails and records nothing, not even its
-// valid counts.
+// invalid instance/Credential name, or any count without a method, with
+// a count below 1 or without a minute, fails without inserting its valid
+// counts or pruning existing rows. No rejected name reaches the error.
 func TestRequestCounts_AnInvalidCountIsRefusedWhole(t *testing.T) {
-	valid := store.RequestCount{Method: methodRead, Minute: reqMinute, Count: 1}
+	valid := store.RequestCount{Credential: testkit.SecretsTokenKey, Method: methodRead, Minute: reqMinute, Count: 1}
+	changed := func(change func(*store.RequestCount)) store.RequestCount {
+		c := valid
+		change(&c)
+		return c
+	}
 	cases := []struct {
 		name     string
 		instance string
 		bad      store.RequestCount
 	}{
-		{"invalid instance name", "", valid},
-		{"empty method", testkit.ContractInstance, store.RequestCount{Minute: reqMinute, Count: 1}},
-		{"blank method", testkit.ContractInstance, store.RequestCount{Method: "  ", Minute: reqMinute, Count: 1}},
-		{"zero count", testkit.ContractInstance, store.RequestCount{Method: methodList, Minute: reqMinute, Count: 0}},
-		{"negative count", testkit.ContractInstance, store.RequestCount{Method: methodList, Minute: reqMinute, Count: -1}},
-		{"no minute", testkit.ContractInstance, store.RequestCount{Method: methodList, Count: 1}},
+		{"empty instance", "", valid},
+		{"malformed instance", testkit.ConnectorsPlantMalformedName, valid},
+		{"reserved instance", ident.ReservedInstanceName, valid},
+		{"overlong instance", strings.Repeat(testkit.ContractInstance, ident.MaxInstanceNameLen), valid},
+		{"empty credential", testkit.ContractInstance, changed(func(c *store.RequestCount) { c.Credential = "" })},
+		{"malformed credential", testkit.ContractInstance, changed(func(c *store.RequestCount) { c.Credential = testkit.ConnectorsPlantSlackTokenKey })},
+		{"credential starts with digit", testkit.ContractInstance, changed(func(c *store.RequestCount) { c.Credential = "0" + testkit.SecretsTokenKey })},
+		{"blank credential", testkit.ContractInstance, changed(func(c *store.RequestCount) { c.Credential = "  " })},
+		{"empty method", testkit.ContractInstance, changed(func(c *store.RequestCount) { c.Method = "" })},
+		{"blank method", testkit.ContractInstance, changed(func(c *store.RequestCount) { c.Method = "  " })},
+		{"zero count", testkit.ContractInstance, changed(func(c *store.RequestCount) { c.Count = 0 })},
+		{"negative count", testkit.ContractInstance, changed(func(c *store.RequestCount) { c.Count = -1 })},
+		{"no minute", testkit.ContractInstance, changed(func(c *store.RequestCount) { c.Minute = time.Time{} })},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			s := testkit.OpenEmptyStore(t).Store
-			if err := s.AddRequestCounts(context.Background(), tc.instance, []store.RequestCount{valid, tc.bad}, time.Time{}); err == nil {
-				t.Fatalf("AddRequestCounts accepted %+v", tc.bad)
+			old := valid
+			old.Minute = reqMinute.Add(-2 * time.Hour)
+			for _, instance := range []string{testkit.ContractInstance, testkit.ContractInstanceOther} {
+				addCounts(t, s, instance, time.Time{}, old)
 			}
-			if got := storedRequestRows(t, s, testkit.ContractInstance); len(got) != 0 {
-				t.Fatalf("rows after a refused write = %+v, want none", got)
+			// Observe the whole count table, including any accidentally accepted
+			// invalid instance, and old rows a premature prune would remove.
+			before, err := s.RequestCountSummaries(t.Context(), old.Minute)
+			must(t, err, "summaries before invalid batch")
+			err = s.AddRequestCounts(t.Context(), tc.instance, []store.RequestCount{valid, tc.bad}, store.RequestWindowStart(reqMinute))
+			if err == nil {
+				t.Fatal("AddRequestCounts accepted the invalid batch")
+			}
+			for _, submitted := range []string{tc.instance, tc.bad.Credential} {
+				if submitted != "" && strings.Contains(err.Error(), submitted) {
+					t.Fatal("validation error disclosed a submitted name")
+				}
+			}
+			after, err := s.RequestCountSummaries(t.Context(), old.Minute)
+			must(t, err, "summaries after invalid batch")
+			if !reflect.DeepEqual(after, before) {
+				t.Fatal("refused batch inserted counts or pruned existing rows")
+			}
+			for _, instance := range []string{testkit.ContractInstance, testkit.ContractInstanceOther} {
+				if got := storedRequestRows(t, s, instance); !reflect.DeepEqual(got, []store.RequestCount{old}) {
+					t.Fatal("refused batch changed stored minute rows")
+				}
 			}
 		})
 	}

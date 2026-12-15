@@ -27,7 +27,10 @@ callers. Status then adds:
 | Declares nothing | `missing` | None | None | Withheld |
 | Declares anything that is not admin or an accepted caller | `not_recognized` | None | None | Withheld |
 | An [accepted caller](connector-deployments.md#the-access-gate) | `accepted`, with its poster ID, current name and visible-conversation count | One per conversation it can see | Its own figures (owner shape), except under a config problem | Withheld |
-| [Admin](connector-deployments.md#admin) | `admin` | Every row, also under a config problem | Totals across every owner (admin shape), also under a config problem | Shown: `lag`, the [upgrade counts](../operator/availability.md#upgrade-counts-are-admin-only), [Catch-Up counts](status.md#catch-up) and each connector instance's `request_counts` and `dm_list_warning.poster_ids` |
+| [Admin](connector-deployments.md#admin) | `admin` | Every row, also under a config problem | Totals across every owner (admin shape), also under a config problem | Shown: `lag`, the [upgrade counts](../operator/availability.md#upgrade-counts-are-admin-only), [Catch-Up counts](status.md#catch-up) and each connector instance's [`credentials`](status.md#connector-deployment-status) array and `dm_list_warning.poster_ids` |
+
+Every non-admin view omits `credentials` entirely, including its key names and
+counts, also in disabled mode and when the declaration cannot be resolved.
 
 - **Refused or undeclared callers see service-level health only**, with no
   Topic block, except an accepted Topic owner in a deployment without

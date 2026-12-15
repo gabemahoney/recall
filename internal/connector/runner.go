@@ -178,7 +178,7 @@
 // A connector that implements ingest.RequestCounter has its request
 // counts taken at the end of every cycle, whatever its outcome, and once
 // more when Run returns, and recorded durably through core (per
-// instance, per method, per minute; never per conversation). When the
+// instance, Credential, method and minute; never per conversation). When the
 // context has ended (shutdown) the record is written on a detached
 // context bounded by shutdownFlushTimeout. Counts the store could not
 // record are kept and recorded with the next ones.
@@ -201,6 +201,7 @@ import (
 	"time"
 
 	"github.com/gabemahoney/recall/internal/core"
+	"github.com/gabemahoney/recall/internal/ident"
 	"github.com/gabemahoney/recall/internal/ingest"
 )
 
@@ -909,8 +910,8 @@ func (r *Runner) onRateLimited(limit *ingest.Error) {
 // bounded by shutdownFlushTimeout. Counts the store refuses to record
 // are kept for the next flush, apart from minutes already outside the
 // accounting window. Counts the store refuses whatever its state (an
-// empty method, no minute, a count below 1) are dropped before the
-// write, logged once per runner, so they never hold back valid ones.
+// invalid Credential, empty method, no minute, a count below 1) are dropped
+// before the write, logged once per runner, so they never hold back valid ones.
 func (r *Runner) flushRequestCounts(ctx context.Context) {
 	rc, ok := r.conn.(ingest.RequestCounter)
 	if !ok {
@@ -918,9 +919,9 @@ func (r *Runner) flushRequestCounts(ctx context.Context) {
 	}
 	taken, dropped := validRequestCounts(rc.TakeRequestCounts())
 	if dropped > 0 && !r.warnedBadCounts {
-		// The values are not echoed: a method name is the connector's.
+		// Submitted values are never echoed, including Credential names.
 		r.warnedBadCounts = true
-		r.logf("dropped %d request count(s) with an empty method, no minute or a count below 1; further ones are dropped silently", dropped)
+		r.logf("dropped invalid request counts: invalid credential name, empty method, no minute or count below 1; further ones are dropped silently")
 	}
 	r.pendingCounts = mergeRequestCounts(r.pendingCounts, taken)
 	if len(r.pendingCounts) == 0 {
@@ -948,12 +949,12 @@ func (r *Runner) flushRequestCounts(ctx context.Context) {
 }
 
 // validRequestCounts returns the counts the store accepts
-// (store.AddRequestCounts: a method that is not blank, a minute, a count
-// of at least 1), and how many it dropped.
+// (store.AddRequestCounts: a valid Credential name, a method that is not
+// blank, a minute, a count of at least 1), and how many it dropped.
 func validRequestCounts(counts []ingest.RequestCount) ([]ingest.RequestCount, int) {
 	valid := make([]ingest.RequestCount, 0, len(counts))
 	for _, c := range counts {
-		if strings.TrimSpace(c.Method) == "" || c.Minute.IsZero() || c.Count < 1 {
+		if !ident.ValidCredentialName(c.Credential) || strings.TrimSpace(c.Method) == "" || c.Minute.IsZero() || c.Count < 1 {
 			continue
 		}
 		valid = append(valid, c)
@@ -962,22 +963,22 @@ func validRequestCounts(counts []ingest.RequestCount) ([]ingest.RequestCount, in
 }
 
 // mergeRequestCounts adds more to held, summing the counts of the same
-// method and minute, so held counts stay one entry per method and
-// minute.
+// Credential, method and minute, so held counts stay one entry per key.
 func mergeRequestCounts(held, more []ingest.RequestCount) []ingest.RequestCount {
 	if len(more) == 0 {
 		return held
 	}
 	type key struct {
-		method string
-		minute int64
+		credential string
+		method     string
+		minute     int64
 	}
 	at := make(map[key]int, len(held)+len(more))
 	for i, c := range held {
-		at[key{c.Method, c.Minute.Unix()}] = i
+		at[key{c.Credential, c.Method, c.Minute.Unix()}] = i
 	}
 	for _, c := range more {
-		k := key{c.Method, c.Minute.Unix()}
+		k := key{c.Credential, c.Method, c.Minute.Unix()}
 		if i, ok := at[k]; ok {
 			held[i].Count += c.Count
 			continue

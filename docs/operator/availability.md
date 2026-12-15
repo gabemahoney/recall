@@ -99,8 +99,9 @@ state (`ok`, `backfilling`, or an error class such as `auth` or
 rate limited and, for a Slack instance, its thread horizon and re-read
 window, its rescan window and rescan period, and its DM-list warning when it
 has one. Health is per instance and names no conversation, so every caller
-sees the same, except the per-method request counts and the bots behind a
-DM-list warning, which only admin sees. The fields are in
+sees the same, except the `credentials` list with its key names and per-method
+request counts, and the bots behind a DM-list warning, which only admin sees.
+The fields are in
 [Connector deployment status](../reference/status.md#connector-deployment-status).
 
 - **Backfilling is healthy.** An instance reports `backfilling` while any of

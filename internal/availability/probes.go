@@ -138,11 +138,11 @@ type ConnectorHealthRecord struct {
 	RescanWindow time.Duration
 	RescanPeriod time.Duration
 
-	// RequestCounts are the instance's per-method request figures over
-	// the last 60 minutes, ordered by method; nil (or empty) when it sent
-	// no request in that window. They do not depend on Recorded. A
-	// pointer, so the record stays comparable with ==.
-	RequestCounts *[]ConnectorRequestCount
+	// Credentials are the configured names in configuration order, with
+	// their per-method request figures. They do not depend on Recorded.
+	// Nil (or empty) means the instance has no Credentials. A pointer
+	// keeps the record comparable with ==.
+	Credentials *[]ConnectorCredentialStatus
 
 	// DMListExcluded are the poster IDs behind the instance's DM-list
 	// warning, ascending; nil (or empty) when no bot is excluded. Only a

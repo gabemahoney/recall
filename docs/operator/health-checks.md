@@ -143,8 +143,8 @@ ADMIN_CALLER="$(sed -n 's/^admin_secret=//p' "$f")" \
    was lost; recheck an `in_progress` row later.
 3. **Lag shows freshness.** A `lag` that keeps growing on a conversation in
    use means its messages are not arriving.
-4. **Request counts show the budget.** Compare each Slack instance's
-   `request_counts` with the
+4. **Request counts show the budget.** For each Slack instance and Credential
+   key, compare `connectors[].credentials[].request_counts` with the
    [request budget](slack-connector.md#the-request-budget).
 5. **Topic values become searchable.** With a resolved embedder,
    `topics.pending` drains; `topics.failed` values retry after backoff.

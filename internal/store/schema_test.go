@@ -1,5 +1,8 @@
 package store
 
+// Scope: embedded migrations, historical schema contracts, forward upgrades,
+// constraints and durable reruns. Store API behavior has its own test files.
+
 import (
 	"context"
 	"crypto/sha256"
@@ -1528,7 +1531,8 @@ func csAssertLatchUnset(t *testing.T, s *Store) {
 // 015 table populated), each with a row in every table it holds, open
 // through Open and reach the latest version with exactly a fresh
 // database's tables, every row, rowid, AUTOINCREMENT counter and schema
-// object intact (no table rebuilt, query_log included; at version 11
+// object intact except 022's retired instance request counts (no other
+// table rebuilt, query_log included; at version 11
 // the thread-key index too; the vec0 tables read by key with their
 // rowids shadow), and the enforcement
 // latch as it was: unset when the database predates it, its row kept
@@ -1581,6 +1585,9 @@ func TestSchema_ForwardMigration(t *testing.T) {
 				t.Errorf("tables after forward migration %v, a fresh database has %v", got, freshTables)
 			}
 			migrated := csTakeSnapshot(t, s1.DB(), freshTables)
+			// 022 deliberately discards 013's counts; all other old objects
+			// and rows retain the same preservation requirements.
+			cs022ExcludeRetiredCounts(&before)
 			csAssertPreserved(t, before, migrated)
 			if !tc.latch {
 				csAssertLatchUnset(t, s1)
@@ -2598,7 +2605,8 @@ func TestSchema011And012_RerunIsIdempotent(t *testing.T) {
 // header lists as schema-enforced, and the rules it leaves to the
 // application; a re-run over its own objects. The forward migration
 // from version 12 with every row intact is TestSchema_ForwardMigration.
-// The accounting reads and writes are connector_requests_test.go.
+// This historical contract stops at 013: 022 retires its count table.
+// Current accounting reads and writes are connector_requests_test.go.
 // ---------------------------------------------------------------------
 
 // The version and tables 013 adds.
@@ -2630,10 +2638,10 @@ func csSeedPreAccounting(t *testing.T, db *sql.DB) {
 
 // TestSchema013_FreshMigrate covers 013 on a fresh database: both tables
 // with exactly their documented columns (none names a conversation),
-// their primary keys, no foreign key and no row, and the latest
+// their primary keys, no foreign key and no row, and the historical
 // user_version.
 func TestSchema013_FreshMigrate(t *testing.T) {
-	db := openSchemaStore(t).DB()
+	db := rawOpenMigratedTo(t, t.TempDir(), cs013Version)
 	cases := []struct {
 		table   string
 		columns []string
@@ -2663,7 +2671,7 @@ func TestSchema013_FreshMigrate(t *testing.T) {
 			t.Errorf("%s holds %d rows on a fresh database, want 0", tc.table, n)
 		}
 	}
-	if v, want := csUserVersion(t, db), latestMigrationVersion(t); v != want {
+	if v, want := csUserVersion(t, db), cs013Version; v != want {
 		t.Errorf("user_version after fresh migrate: got %d want %d", v, want)
 	}
 }
@@ -2675,7 +2683,7 @@ func TestSchema013_FreshMigrate(t *testing.T) {
 // application: a count lowered, a minute before the window and a mark
 // for an instance with no health row are not refused by the schema.
 func TestSchema013_Constraints(t *testing.T) {
-	db := openSchemaStore(t).DB()
+	db := rawOpenMigratedTo(t, t.TempDir(), cs013Version)
 	counts := `INSERT INTO connector_request_counts (instance, method, minute_at, count) VALUES (?, ?, ?, ?)`
 	limits := `INSERT INTO connector_rate_limits (instance, limited_since) VALUES (?, ?)`
 	csExec(t, db, counts, csInstance, "test.read", cs013Minute, 3)
@@ -2709,38 +2717,26 @@ func TestSchema013_Constraints(t *testing.T) {
 
 // TestSchema013_RerunIsIdempotent covers a re-run of 013 over its own
 // objects: a database whose user_version was set back to 12 reopens with
-// both tables' rows and objects unchanged (same SQL, not rebuilt), and
-// the counts and the mark read back.
+// both tables' rows and objects unchanged at version 13, before 022's
+// deliberate count retirement.
 func TestSchema013_RerunIsIdempotent(t *testing.T) {
 	dir := t.TempDir()
-	ctx := context.Background()
-	minute := time.Unix(cs013Minute, 0).UTC()
-	s1 := openSchemaStoreAt(t, dir)
-	if err := s1.AddRequestCounts(ctx, csInstance, []RequestCount{{Method: "test.read", Minute: minute, Count: 3}}, time.Time{}); err != nil {
-		t.Fatalf("AddRequestCounts: %v", err)
+	db := rawOpenMigratedTo(t, dir, cs013Version)
+	csSeedPreListWarning(t, db)
+	tables := csTableNames(t, db)
+	before := csTakeSnapshot(t, db, tables)
+	csExec(t, db, fmt.Sprintf(`PRAGMA user_version = %d`, cs013Version-1))
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
 	}
-	if err := s1.UpdateConnectorHealth(ctx, csInstance, HealthUpdate{State: "rate_limited", RateLimited: true, At: minute}); err != nil {
-		t.Fatalf("UpdateConnectorHealth: %v", err)
-	}
-	csExec(t, s1.DB(), fmt.Sprintf(`PRAGMA user_version = %d`, cs013Version-1))
-	tables := []string{cs013Counts, cs013Limits}
-	before := csTakeSnapshot(t, s1.DB(), tables)
-	if err := s1.Close(); err != nil {
-		t.Fatalf("Close s1: %v", err)
-	}
-
-	s2 := openSchemaStoreAt(t, dir)
-	defer s2.Close()
-	if v, want := csUserVersion(t, s2.DB()), latestMigrationVersion(t); v != want {
+	db = rawOpenMigratedTo(t, dir, cs013Version)
+	if v, want := csUserVersion(t, db), cs013Version; v != want {
 		t.Fatalf("user_version after the re-run: got %d want %d", v, want)
 	}
-	csAssertPreserved(t, before, csTakeSnapshot(t, s2.DB(), tables))
-	got, err := s2.RequestCounts(ctx, csInstance)
-	if want := []RequestCount{{Method: "test.read", Minute: minute, Count: 3}}; err != nil || !reflect.DeepEqual(got, want) {
-		t.Fatalf("RequestCounts after the re-run = %+v, %v; want %+v", got, err, want)
-	}
-	if h, err := s2.GetConnectorHealth(ctx, csInstance); err != nil || !h.RateLimited {
-		t.Fatalf("health after the re-run = %+v, %v; want rate limited", h, err)
+	after := csTakeSnapshot(t, db, tables)
+	csAssertPreserved(t, before, after)
+	if !reflect.DeepEqual(before, after) {
+		t.Fatal("013 rerun changed schema or rows")
 	}
 }
 
@@ -2804,6 +2800,13 @@ func TestSchema011Onward_HeadersDocumentUnenforcedConstraints(t *testing.T) {
 			"topic_params_json holds only key, into_key, from_key and aliases, as submitted",
 			"message rows have no companion row",
 			"query_log rows are never deleted",
+		}},
+		{"022_connector_credentials.sql", []string{
+			"instance and Credential names (duplicate_of included), poster IDs, Tenant IDs, needed scopes and Credential states are validated before writes, without echoing rejected values",
+			"report replacement is atomic with the instance's cycle health write",
+			"request counts only grow through additive upserts",
+			"creating pending and capturing every then-stored conversation in connector_purge_population is one transaction",
+			"The Cutover Purge is 008's one exception to never deleting memberships/conversations",
 		}},
 	}
 	ms, err := loadMigrations()
@@ -2952,31 +2955,27 @@ func TestSchema014_Constraints(t *testing.T) {
 
 // TestSchema014_RerunIsIdempotent covers a re-run of 014 over its own
 // objects: a database whose user_version was set back to 13 reopens
-// with the table's rows and objects unchanged, and the warning posters
-// read back with the health.
+// at version 14 with all rows and objects unchanged. Later migrations
+// deliberately retire counts and rebuild indexes, so they run separately.
 func TestSchema014_RerunIsIdempotent(t *testing.T) {
 	dir := t.TempDir()
-	ctx := context.Background()
-	s1 := openSchemaStoreAt(t, dir)
-	if err := s1.UpdateConnectorHealth(ctx, csInstance, HealthUpdate{State: "ok", ReplaceListExcluded: true, ListExcluded: []string{csPoster2, csPoster}}); err != nil {
-		t.Fatalf("UpdateConnectorHealth: %v", err)
-	}
-	csExec(t, s1.DB(), fmt.Sprintf(`PRAGMA user_version = %d`, cs014Version-1))
-	tables := []string{cs014Table}
-	before := csTakeSnapshot(t, s1.DB(), tables)
-	if err := s1.Close(); err != nil {
-		t.Fatalf("Close s1: %v", err)
+	db := rawOpenMigratedTo(t, dir, cs014Version)
+	csSeedPreTopics(t, db)
+	csExec(t, db, fmt.Sprintf(`PRAGMA user_version = %d`, cs014Version-1))
+	tables := csTableNames(t, db)
+	before := csTakeSnapshot(t, db, tables)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
 	}
 
-	s2 := openSchemaStoreAt(t, dir)
-	defer s2.Close()
-	if v, want := csUserVersion(t, s2.DB()), latestMigrationVersion(t); v != want {
+	db = rawOpenMigratedTo(t, dir, cs014Version)
+	if v, want := csUserVersion(t, db), cs014Version; v != want {
 		t.Fatalf("user_version after the re-run: got %d want %d", v, want)
 	}
-	csAssertPreserved(t, before, csTakeSnapshot(t, s2.DB(), tables))
-	h, err := s2.GetConnectorHealth(ctx, csInstance)
-	if want := []string{csPoster, csPoster2}; err != nil || !reflect.DeepEqual(h.ListExcluded, want) {
-		t.Fatalf("health after the re-run = %+v, %v; want posters %v", h, err, want)
+	after := csTakeSnapshot(t, db, tables)
+	csAssertPreserved(t, before, after)
+	if !reflect.DeepEqual(before, after) {
+		t.Fatal("014 rerun changed schema or rows")
 	}
 }
 
@@ -3933,7 +3932,7 @@ func csSeedPreTopicQueryLog(t *testing.T, db *sql.DB) {
 // columns, no declared primary key, one foreign key (query_log_id to
 // query_log.id, no ON DELETE or ON UPDATE action), the unique
 // query_log_id as its only index, no trigger and no row; and
-// user_version is the latest.
+// user_version is 16, so later migrations cannot obscure this contract.
 func TestSchema016_FreshMigrate(t *testing.T) {
 	dir := t.TempDir()
 	at15 := rawOpenMigratedTo(t, dir, cs016Version-1)
@@ -3941,9 +3940,7 @@ func TestSchema016_FreshMigrate(t *testing.T) {
 	if err := at15.Close(); err != nil {
 		t.Fatalf("close version-15 db: %v", err)
 	}
-	s := openSchemaStoreAt(t, dir)
-	defer s.Close()
-	db := s.DB()
+	db := rawOpenMigratedTo(t, dir, cs016Version)
 
 	var added []string
 	for key := range csTakeSnapshot(t, db, nil).master {
@@ -3952,7 +3949,7 @@ func TestSchema016_FreshMigrate(t *testing.T) {
 		}
 	}
 	sort.Strings(added)
-	if want := []string{"index pending_work_kind_ready", "index sqlite_autoindex_topic_query_log_1", "index topic_values_by_owner_number", "index topic_values_collapsed_by_state", "index topic_values_failed_by_phase", "index topic_values_failed_by_state", "index topic_values_nonfailed_by_owner_model", "index topic_values_nonfailed_by_owner_model_outcome", "index topic_values_nonfailed_by_topic_model", "index topic_values_removed_by_state", "table " + cs016Table}; !reflect.DeepEqual(added, want) {
+	if want := []string{"index sqlite_autoindex_topic_query_log_1", "table " + cs016Table}; !reflect.DeepEqual(added, want) {
 		t.Errorf("schema objects 016 added %v, want exactly %v", added, want)
 	}
 
@@ -3975,7 +3972,7 @@ func TestSchema016_FreshMigrate(t *testing.T) {
 	if n := roCount(t, db, cs016Table); n != 0 {
 		t.Errorf("%s holds %d rows, want 0", cs016Table, n)
 	}
-	if v, want := csUserVersion(t, db), latestMigrationVersion(t); v != want {
+	if v, want := csUserVersion(t, db), cs016Version; v != want {
 		t.Errorf("user_version after migrate: got %d want %d", v, want)
 	}
 }
@@ -4029,28 +4026,26 @@ func TestSchema016_Constraints(t *testing.T) {
 
 // TestSchema016_RerunIsIdempotent covers a re-run of 016 over its own
 // objects: a database holding a query_log row and its companion row
-// (raw SQL), whose user_version was set back to 15, reopens with both
+// (raw SQL), whose user_version was set back to 15, reopens at 16 with both
 // tables' rows and every sqlite_master entry (same SQL and root page)
 // unchanged, and no object added.
 func TestSchema016_RerunIsIdempotent(t *testing.T) {
 	dir := t.TempDir()
-	s1 := openSchemaStoreAt(t, dir)
-	db := s1.DB()
+	db := rawOpenMigratedTo(t, dir, cs016Version)
 	logID := insertQueryLog(t, db, "req-topic-rerun", "mcp")
 	csExec(t, db, cs016Insert, logID, "topic_alias_add", `{"aliases":["Alpha Alias"],"key":"Schema Topic Alpha"}`)
 	csExec(t, db, fmt.Sprintf(`PRAGMA user_version = %d`, cs016Version-1))
 	tables := []string{"query_log", cs016Table}
 	before := csTakeSnapshot(t, db, tables)
-	if err := s1.Close(); err != nil {
-		t.Fatalf("Close s1: %v", err)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
 	}
 
-	s2 := openSchemaStoreAt(t, dir)
-	defer s2.Close()
-	if v, want := csUserVersion(t, s2.DB()), latestMigrationVersion(t); v != want {
+	db = rawOpenMigratedTo(t, dir, cs016Version)
+	if v, want := csUserVersion(t, db), cs016Version; v != want {
 		t.Fatalf("user_version after the re-run: got %d want %d", v, want)
 	}
-	after := csTakeSnapshot(t, s2.DB(), tables)
+	after := csTakeSnapshot(t, db, tables)
 	csAssertPreserved(t, before, after)
 	for key := range after.master {
 		if _, ok := before.master[key]; !ok {
@@ -4149,9 +4144,7 @@ func TestSchema019_SeekPathsForwardAndIdempotent(t *testing.T) {
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	s := openSchemaStoreAt(t, dir)
-	t.Cleanup(func() { _ = s.Close() })
-	db = s.DB()
+	db = rawOpenMigratedTo(t, dir, 19)
 	after := csTakeSnapshot(t, db, cs015Tables)
 	indexes := cs015ActualIndexes(t, db)
 	for name, want := range cs019Indexes {
@@ -4161,8 +4154,6 @@ func TestSchema019_SeekPathsForwardAndIdempotent(t *testing.T) {
 		delete(before.master, "index "+name)
 		delete(after.master, "index "+name)
 	}
-	delete(after.master, "index topic_values_nonfailed_by_owner_model_outcome")
-	delete(after.master, "index pending_work_kind_ready")
 	csAssertPreserved(t, before, after)
 	if !reflect.DeepEqual(before.master, after.master) {
 		t.Error("019 added unexpected schema objects")
@@ -4189,9 +4180,7 @@ func TestSchema020_EmbedRangesForwardAndIdempotent(t *testing.T) {
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	s := openSchemaStoreAt(t, dir)
-	t.Cleanup(func() { _ = s.Close() })
-	db = s.DB()
+	db = rawOpenMigratedTo(t, dir, 20)
 	after := csTakeSnapshot(t, db, cs015Tables)
 	indexes := cs015ActualIndexes(t, db)
 	for name, want := range cs020Indexes {
@@ -4200,7 +4189,6 @@ func TestSchema020_EmbedRangesForwardAndIdempotent(t *testing.T) {
 		}
 		delete(after.master, "index "+name)
 	}
-	delete(after.master, "index pending_work_kind_ready")
 	csAssertPreserved(t, before, after)
 	if !reflect.DeepEqual(before.master, after.master) {
 		t.Error("020 added unexpected schema objects")
@@ -4217,6 +4205,24 @@ func TestSchema020_EmbedRangesForwardAndIdempotent(t *testing.T) {
 
 // The pending-kind index preserves the queue and its allocation high-water
 // mark, including IDs whose rows were deleted before migration.
+const csPendingHighID = int64(100_000)
+
+// csSeedPendingQueue includes every kind/status and a deleted high ID.
+func csSeedPendingQueue(t *testing.T, db *sql.DB) {
+	t.Helper()
+	for i, kind := range []coretype.PendingKind{
+		coretype.PendingEmbed, coretype.PendingChunk, coretype.PendingSummary,
+		coretype.PendingEditPropagate, coretype.PendingDeletePropagate,
+	} {
+		for j, status := range []string{"pending", "in_progress", "done", "failed"} {
+			csExec(t, db, `INSERT INTO pending_work (kind, payload_json, enqueued_at, status) VALUES (?, ?, ?, ?)`,
+				string(kind), fmt.Sprintf(`{"kind":%q,"status":%q}`, kind, status), 1_700_000_100-i*10-j, status)
+		}
+	}
+	csExec(t, db, `INSERT INTO pending_work (id, kind, payload_json, enqueued_at, status) VALUES (?, 'embed', '{}', 1, 'done')`, csPendingHighID)
+	csExec(t, db, `DELETE FROM pending_work WHERE id = ?`, csPendingHighID)
+}
+
 func TestSchema021_PendingKindForwardAndReopen(t *testing.T) {
 	for _, populated := range []bool{false, true} {
 		name := "fresh"
@@ -4227,35 +4233,22 @@ func TestSchema021_PendingKindForwardAndReopen(t *testing.T) {
 			dir := t.TempDir()
 			var before csSnapshot
 			var tables []string
-			const highID = int64(100_000)
 			if populated {
 				db := rawOpenMigratedTo(t, dir, 20)
 				csSeedPreTopicQueryLog(t, db)
-				for i, kind := range []coretype.PendingKind{
-					coretype.PendingEmbed, coretype.PendingChunk, coretype.PendingSummary,
-					coretype.PendingEditPropagate, coretype.PendingDeletePropagate,
-				} {
-					for j, status := range []string{"pending", "in_progress", "done", "failed"} {
-						csExec(t, db, `INSERT INTO pending_work (kind, payload_json, enqueued_at, status) VALUES (?, ?, ?, ?)`,
-							string(kind), fmt.Sprintf(`{"kind":%q,"status":%q}`, kind, status), 1_700_000_100-i*10-j, status)
-					}
-				}
-				csExec(t, db, `INSERT INTO pending_work (id, kind, payload_json, enqueued_at, status) VALUES (?, 'embed', '{}', 1, 'done')`, highID)
-				csExec(t, db, `DELETE FROM pending_work WHERE id = ?`, highID)
+				csSeedPendingQueue(t, db)
 				tables = csTableNames(t, db)
 				before = csTakeSnapshot(t, db, tables)
-				if got := before.sequence["pending_work"]; got != highID {
-					t.Fatalf("pre-migration queue sequence = %v, want %d", got, highID)
+				if got := before.sequence["pending_work"]; got != csPendingHighID {
+					t.Fatalf("pre-migration queue sequence = %v, want %d", got, csPendingHighID)
 				}
 				if err := db.Close(); err != nil {
 					t.Fatal(err)
 				}
 			}
 
-			s := openSchemaStoreAt(t, dir)
-			t.Cleanup(func() { _ = s.Close() })
-			db := s.DB()
-			if v, want := csUserVersion(t, db), latestMigrationVersion(t); v != want {
+			db := rawOpenMigratedTo(t, dir, 21)
+			if v, want := csUserVersion(t, db), 21; v != want {
 				t.Fatalf("user_version = %d, want %d", v, want)
 			}
 			if table, partial := csIndexOn(t, db, "pending_work_kind_ready"); table != "pending_work" || partial {
@@ -4284,29 +4277,287 @@ func TestSchema021_PendingKindForwardAndReopen(t *testing.T) {
 				}
 				csExec(t, db, string(blob))
 			}
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			reopened := rawOpenMigratedTo(t, dir, 21)
+			after := csTakeSnapshot(t, reopened, tables)
+			csAssertPreserved(t, baseline, after)
+			if !reflect.DeepEqual(baseline, after) {
+				t.Fatal("reopen changed schema, queue rows or sequence counters")
+			}
+			csExec(t, reopened, `INSERT INTO pending_work (kind, payload_json, enqueued_at, status) VALUES ('embed', '{"after":"reopen"}', 2, 'pending')`)
+			wantID := int64(1)
+			if populated {
+				wantID = csPendingHighID + 1
+			}
+			if got := csDumpRows(t, reopened, `SELECT id FROM pending_work WHERE payload_json = '{"after":"reopen"}'`); !reflect.DeepEqual(got, [][]any{{wantID}}) {
+				t.Fatalf("new queue ID = %v, want %d", got, wantID)
+			}
+			csIntegrityOK(t, reopened)
+		})
+	}
+}
+
+// Migration 022: six Credential/Tenant/purge tables replace only 013's
+// instance counts. Test schema constraints here; health atomicity, Tenant
+// immutability and purge transitions belong to their writers' tests.
+const cs022Counts = "connector_credential_request_counts"
+
+var cs022Tables = []string{
+	"connector_credential_request_counts", "connector_credentials",
+	"connector_purge_conversations", "connector_purge_population",
+	"connector_purges", "connector_tenants",
+}
+
+// A complete row per table also defines its expected columns; names and IDs
+// are schema-local placeholders, never Credential values.
+var cs022Rows = map[string]map[string]any{
+	"connector_credentials": {"instance": csInstance, "credential": "reader", "state": "Working",
+		"poster_id": csPoster, "duplicate_of": nil, "needed_scope": nil},
+	cs022Counts:         {"instance": csInstance, "credential": "reader", "method": "test.read", "minute_at": cs013Minute, "count": 3},
+	"connector_tenants": {"instance": csInstance, "tenant_id": "T0SCHEMA01", "bound_at": cs013Minute},
+	"connector_purges": {"instance": csInstance, "state": "pending", "refused_at": cs013Minute,
+		"refused_population_size": 2, "fixed_at": nil, "conversation_count": nil, "completed_at": nil},
+	"connector_purge_population":    {"instance": csInstance, "conversation_ref": csConv},
+	"connector_purge_conversations": {"instance": csInstanceOther, "conversation_ref": csInstanceOther + ":" + csConvNative},
+}
+
+var cs022Keys = map[string][]string{
+	"connector_credentials": {"instance", "credential"},
+	cs022Counts:             {"instance", "credential", "method", "minute_at"},
+	"connector_tenants":     {"instance"}, "connector_purges": {"instance"},
+	"connector_purge_population":    {"instance", "conversation_ref"},
+	"connector_purge_conversations": {"instance", "conversation_ref"},
+}
+
+// Exclude exactly the retired table and its primary-key index. Other
+// connector tables, triggers, rows and sequence counters stay protected.
+func cs022ExcludeRetiredCounts(s *csSnapshot) {
+	delete(s.rows, cs013Counts)
+	delete(s.master, "table "+cs013Counts)
+	delete(s.master, "index sqlite_autoindex_"+cs013Counts+"_1")
+}
+
+func cs022Seed(t *testing.T, db *sql.DB) {
+	t.Helper()
+	for _, row := range []struct{ instance, native string }{
+		{csInstance, "C0SCHEMA02"}, {csInstanceOther, csConvNative}, {csInstanceOther, "C0SCHEMA02"},
+		{csInstance + "x", csConvNative},
+	} {
+		csExec(t, db, `INSERT INTO conversations (ref, instance, native_id, kind, included) VALUES (?, ?, ?, 'public_channel', 0)`,
+			row.instance+":"+row.native, row.instance, row.native)
+	}
+	csExec(t, db, `INSERT INTO connector_purges (instance, state, fixed_at, conversation_count) VALUES (?, 'running', ?, 1)`,
+		csInstanceOther, cs013Minute)
+	// Parents precede the two sets; use the existing row builder and migration
+	// harness rather than a second SQL setup path.
+	for _, table := range []string{"connector_credentials", cs022Counts, "connector_tenants", "connector_purges", "connector_purge_population", "connector_purge_conversations"} {
+		row := cs015Insert("seed", table, cs022Rows[table], nil, "")
+		csExec(t, db, row.stmt, row.args...)
+	}
+	csExec(t, db, `INSERT INTO connector_credentials (instance, credential, state, duplicate_of, needed_scope) VALUES (?, 'reader_other', 'Failing', 'reader', 'channels:history')`, csInstance)
+}
+
+func TestSchema022_FreshAndPopulatedUpgradeRerunReopen(t *testing.T) {
+	for _, populated := range []bool{false, true} {
+		t.Run(fmt.Sprintf("populated_version21=%v", populated), func(t *testing.T) {
+			dir := t.TempDir()
+			var before csSnapshot
+			var oldTables []string
+			if populated {
+				db := rawOpenMigratedTo(t, dir, 21)
+				csSeedPreTopicQueryLog(t, db)
+				logID := insertQueryLog(t, db, "req-credential-migration", "mcp")
+				csExec(t, db, cs016Insert, logID, "topic_list", `{}`)
+				csSeedPendingQueue(t, db)
+				oldTables = csTableNames(t, db)
+				before = csTakeSnapshot(t, db, oldTables)
+				for _, table := range oldTables {
+					if len(before.rows[table]) == 0 {
+						t.Fatalf("precondition: version-21 table %s was not populated", table)
+					}
+				}
+				if got := before.sequence["pending_work"]; got != csPendingHighID {
+					t.Fatalf("precondition: queue sequence = %v, want %d", got, csPendingHighID)
+				}
+				if err := db.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			s := openSchemaStoreAt(t, dir)
+			t.Cleanup(func() { _ = s.Close() })
+			db := s.DB()
+			if got := csUserVersion(t, db); got != latestMigrationVersion(t) || got < 22 {
+				t.Fatalf("user_version = %d, want latest, at least 22", got)
+			}
+			if tableExists(t, db, cs013Counts) {
+				t.Fatal("retired instance request counts still exist")
+			}
+			for _, table := range cs022Tables {
+				if got, want := columnNames(t, db, table), slices.Sorted(maps.Keys(cs022Rows[table])); !slices.Equal(got, want) {
+					t.Errorf("%s columns = %v, want %v", table, got, want)
+				}
+				if n := roCount(t, db, table); n != 0 {
+					t.Errorf("%s has %d rows before any new writes; old counts must not transfer", table, n)
+				}
+				var keys []string
+				for _, r := range csDumpRows(t, db, `SELECT name FROM pragma_table_info('`+table+`') WHERE pk > 0 ORDER BY pk`) {
+					keys = append(keys, r[0].(string))
+				}
+				if !slices.Equal(keys, cs022Keys[table]) {
+					t.Errorf("%s key = %v, want %v", table, keys, cs022Keys[table])
+				}
+				var wantFK [][]any
+				if table == "connector_purge_population" || table == "connector_purge_conversations" {
+					wantFK = [][]any{
+						{"conversation_ref", "conversations", "ref", "NO ACTION", "NO ACTION"},
+						{"instance", "connector_purges", "instance", "NO ACTION", "NO ACTION"},
+					}
+				}
+				if got := csDumpRows(t, db, `SELECT "from", "table", "to", on_update, on_delete FROM pragma_foreign_key_list('`+table+`') ORDER BY "from"`); !reflect.DeepEqual(got, wantFK) {
+					t.Errorf("%s foreign keys = %v, want %v", table, got, wantFK)
+				}
+			}
+			if table, partial := csIndexOn(t, db, "pending_work_kind_ready"); table != "pending_work" || partial {
+				t.Fatalf("pending-work index: table=%q partial=%v", table, partial)
+			}
+			if got, want := csIndexKeys(t, db, "pending_work_kind_ready"), []string{"kind", "status", "enqueued_at", "id"}; !slices.Equal(got, want) {
+				t.Fatalf("pending-work index keys = %v, want %v", got, want)
+			}
+			if populated {
+				wantTables := slices.DeleteFunc(slices.Clone(oldTables), func(s string) bool { return s == cs013Counts })
+				wantTables = append(wantTables, cs022Tables...)
+				slices.Sort(wantTables)
+				if got := csTableNames(t, db); !slices.Equal(got, wantTables) {
+					t.Fatalf("tables after 022 = %v, want %v", got, wantTables)
+				}
+				cs022ExcludeRetiredCounts(&before)
+				after := csTakeSnapshot(t, db, csTableNames(t, db))
+				for _, table := range cs022Tables {
+					delete(after.rows, table)
+					delete(after.master, "table "+table)
+					delete(after.master, "index sqlite_autoindex_"+table+"_1")
+				}
+				csAssertPreserved(t, before, after)
+				if !reflect.DeepEqual(before, after) {
+					t.Fatal("022 changed more than the six new tables and retired counts")
+				}
+			} else {
+				csSeedConnectorRows(t, db)
+			}
+
+			cs022Seed(t, db)
+			tables := csTableNames(t, db)
+			baseline := csTakeSnapshot(t, db, tables)
+			blob, err := fs.ReadFile(migrationsFS, "migrations/022_connector_credentials.sql")
+			if err != nil {
+				t.Fatal(err)
+			}
+			csExec(t, db, string(blob))
+			after := csTakeSnapshot(t, db, tables)
+			csAssertPreserved(t, baseline, after)
+			if !reflect.DeepEqual(baseline, after) {
+				t.Fatal("022 SQL rerun changed populated schema or rows")
+			}
+			csIntegrityOK(t, db)
 			if err := s.Close(); err != nil {
 				t.Fatal(err)
 			}
 			reopened := openSchemaStoreAt(t, dir)
 			t.Cleanup(func() { _ = reopened.Close() })
-			after := csTakeSnapshot(t, reopened.DB(), tables)
+			after = csTakeSnapshot(t, reopened.DB(), tables)
 			csAssertPreserved(t, baseline, after)
 			if !reflect.DeepEqual(baseline, after) {
-				t.Fatal("reopen changed schema, queue rows or sequence counters")
+				t.Fatal("reopen changed schema, populated rows or allocation counters")
 			}
-			if err := reopened.EnqueuePending(t.Context(), PendingWork{
-				Kind: coretype.PendingEmbed, PayloadJSON: `{"after":"reopen"}`, EnqueuedAt: time.Unix(2, 0),
-			}); err != nil {
-				t.Fatal(err)
-			}
-			wantID := int64(1)
 			if populated {
-				wantID = highID + 1
-			}
-			if got := csDumpRows(t, reopened.DB(), `SELECT id FROM pending_work WHERE payload_json = '{"after":"reopen"}'`); !reflect.DeepEqual(got, [][]any{{wantID}}) {
-				t.Fatalf("new queue ID = %v, want %d", got, wantID)
+				if err := reopened.EnqueuePending(t.Context(), PendingWork{Kind: coretype.PendingEmbed, PayloadJSON: `{"after":"022"}`, EnqueuedAt: time.Unix(2, 0)}); err != nil {
+					t.Fatal(err)
+				}
+				if got := csDumpRows(t, reopened.DB(), `SELECT id FROM pending_work WHERE payload_json = '{"after":"022"}'`); !reflect.DeepEqual(got, [][]any{{csPendingHighID + 1}}) {
+					t.Fatalf("new queue ID = %v, want %d", got, csPendingHighID+1)
+				}
 			}
 			csIntegrityOK(t, reopened.DB())
 		})
 	}
+}
+
+func TestSchema022_Constraints(t *testing.T) {
+	db, _ := csSeededStore(t)
+	cs022Seed(t, db)
+	const check = "CHECK constraint failed"
+	const fk = "FOREIGN KEY constraint failed"
+	nullable := map[string][]string{
+		"connector_credentials": {"poster_id", "duplicate_of", "needed_scope"},
+		"connector_purges":      {"refused_at", "refused_population_size", "fixed_at", "conversation_count", "completed_at"},
+	}
+	nonempty := map[string][]string{
+		"connector_credentials":         {"instance", "credential", "state", "poster_id", "duplicate_of", "needed_scope"},
+		cs022Counts:                     {"instance", "credential", "method"},
+		"connector_tenants":             {"instance", "tenant_id"},
+		"connector_purges":              {"instance", "state"},
+		"connector_purge_population":    {"instance", "conversation_ref"},
+		"connector_purge_conversations": {"instance", "conversation_ref"},
+	}
+	for _, table := range cs022Tables {
+		t.Run(table, func(t *testing.T) {
+			cases := []csCase{cs015Insert("duplicate identity", table, cs022Rows[table], nil, "UNIQUE constraint failed")}
+			for _, col := range slices.Sorted(maps.Keys(cs022Rows[table])) {
+				if !slices.Contains(nullable[table], col) {
+					cases = append(cases, csCase{"null " + col, "UPDATE " + table + " SET " + col + " = NULL", nil, "NOT NULL constraint failed: " + table + "." + col})
+				}
+			}
+			for _, col := range nonempty[table] {
+				cases = append(cases, csCase{"empty " + col, "UPDATE " + table + " SET " + col + " = ''", nil, check})
+			}
+			csRunCases(t, db, cases)
+		})
+	}
+	row := func(table, name string, over map[string]any, want string) csCase {
+		return cs015Insert(name, table, cs022Rows[table], over, want)
+	}
+	csRunCases(t, db, []csCase{
+		row("connector_credentials", "same name on another instance", map[string]any{"instance": csInstanceOther}, ""),
+		row("connector_credentials", "another name on same instance", map[string]any{"credential": "reader_next"}, ""),
+		row(cs022Counts, "count on another instance", map[string]any{"instance": csInstanceOther}, ""),
+		row(cs022Counts, "count on another credential", map[string]any{"credential": "reader_other"}, ""),
+		row(cs022Counts, "count on another method", map[string]any{"method": "test.list"}, ""),
+		row(cs022Counts, "count on another minute", map[string]any{"minute_at": cs013Minute + 60}, ""),
+		row(cs022Counts, "fractional minute", map[string]any{"minute_at": cs013Minute + 1}, check),
+		row(cs022Counts, "zero count", map[string]any{"count": 0}, check),
+		row(cs022Counts, "negative count", map[string]any{"count": -1}, check),
+		row("connector_tenants", "another instance tenant", map[string]any{"instance": csInstanceOther}, ""),
+		row("connector_purges", "another instance purge", map[string]any{"instance": csInstance + "x"}, ""),
+		{"null optional reports", `UPDATE connector_credentials SET poster_id = NULL, duplicate_of = NULL, needed_scope = NULL`, nil, ""},
+		{"null optional purge fields", `UPDATE connector_purges SET refused_at = NULL, refused_population_size = NULL, fixed_at = NULL, conversation_count = NULL, completed_at = NULL`, nil, ""},
+		{"refusal lacks size", `UPDATE connector_purges SET refused_at = 1, refused_population_size = NULL`, nil, check},
+		{"refusal lacks time", `UPDATE connector_purges SET refused_at = NULL, refused_population_size = 2`, nil, check},
+		{"refusal has empty population", `UPDATE connector_purges SET refused_at = 1, refused_population_size = 0`, nil, check},
+		{"refusal has negative population", `UPDATE connector_purges SET refused_at = 1, refused_population_size = -1`, nil, check},
+		{"fixed set lacks count", `UPDATE connector_purges SET fixed_at = 1, conversation_count = NULL`, nil, check},
+		{"fixed set lacks time", `UPDATE connector_purges SET fixed_at = NULL, conversation_count = 2`, nil, check},
+		{"fixed set has negative count", `UPDATE connector_purges SET fixed_at = 1, conversation_count = -1`, nil, check},
+		{"empty fixed set is permitted", `UPDATE connector_purges SET state = 'done', fixed_at = 1, conversation_count = 0, completed_at = 1, refused_at = NULL, refused_population_size = NULL`, nil, ""},
+	})
+	for _, table := range []string{"connector_purge_population", "connector_purge_conversations"} {
+		t.Run(table+" references", func(t *testing.T) {
+			instance := cs022Rows[table]["instance"].(string)
+			other := csInstanceOther
+			if instance == other {
+				other = csInstance
+			}
+			csRunCases(t, db, []csCase{
+				row(table, "another conversation in same instance", map[string]any{"conversation_ref": instance + ":C0SCHEMA02"}, ""),
+				row(table, "same native conversation in another instance", map[string]any{"instance": other, "conversation_ref": other + ":" + csConvNative}, ""),
+				row(table, "cross instance conversation", map[string]any{"conversation_ref": other + ":" + csConvNative}, check),
+				row(table, "extended instance prefix", map[string]any{"instance": csInstance, "conversation_ref": csInstance + "x:" + csConvNative}, check),
+				row(table, "missing conversation", map[string]any{"conversation_ref": instance + ":missing"}, fk),
+				row(table, "existing conversation without purge record", map[string]any{"instance": csInstance + "x", "conversation_ref": csInstance + "x:" + csConvNative}, fk),
+			})
+		})
+	}
+	csIntegrityOK(t, db)
 }

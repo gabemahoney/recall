@@ -1,5 +1,5 @@
 // Package ident holds the connector identifier rules: instance
-// names, poster IDs, conversation references, JSONL external IDs and
+// names, Credential names, poster IDs, conversation references, JSONL external IDs and
 // the mapping of a connector item onto the items table's source,
 // scope and author columns.
 //
@@ -57,6 +57,25 @@ var (
 	// ErrNativeColon: a native ID that must compose into an external ID contains ':'.
 	ErrNativeColon = errors.New("native ID contains ':'")
 )
+
+// ValidCredentialName reports whether name is a valid Credential name:
+// an ASCII letter or '_' followed by ASCII letters, digits and '_'.
+// Credentials use secrets-file key names, never their values.
+func ValidCredentialName(name string) bool {
+	if name == "" {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		switch {
+		case c == '_', c >= 'A' && c <= 'Z', c >= 'a' && c <= 'z':
+		case c >= '0' && c <= '9' && i > 0:
+		default:
+			return false
+		}
+	}
+	return true
+}
 
 // ValidateInstanceName reports whether name is a valid connector
 // instance name: 1 to 32 characters from lowercase ASCII

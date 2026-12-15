@@ -1,6 +1,6 @@
 package slackconn_test
 
-// Scope: request accounting (request counts),
+// Scope: request accounting per configured token-key Credential,
 // in-process through the testkit Slack harness against the fake Slack
 // Web API, on the test clock. The fake's per-method counters and its
 // timestamped request log count every request it answers, injected 429s
@@ -56,12 +56,15 @@ type requestFigures struct {
 	BusiestMinute int
 }
 
-// recordedFigures returns the instance's recorded figures per method at
-// the harness clock's time.
+// recordedFigures returns the configured Credential's recorded figures per
+// method at the harness clock's time, rejecting any other count identity.
 func recordedFigures(t *testing.T, s *testkit.SlackHarness) map[string]requestFigures {
 	t.Helper()
 	out := map[string]requestFigures{}
 	for _, c := range s.RequestCounts(t) {
+		if c.Credential != s.Config.Slack.TokenKey {
+			t.Fatal("recorded count does not name the configured token key")
+		}
 		if _, dup := out[c.Method]; dup {
 			t.Errorf("method %s recorded twice: the counts must be one figure per method", c.Method)
 		}
@@ -116,13 +119,27 @@ func wantFiguresEqualTheFake(t *testing.T, s *testkit.SlackHarness, what string)
 			t.Errorf("%s: method %q recorded, which the fake does not serve", what, m)
 		}
 	}
+	status := s.AdminStatus(t)
+	if len(status.Connectors) != 1 || len(status.Connectors[0].Credentials) != 1 || status.Connectors[0].Credentials[0].Key != s.Config.Slack.TokenKey {
+		t.Fatal("admin status must hold exactly the configured Credential")
+	}
+	statusCounts := map[string]requestFigures{}
+	for _, rc := range status.Connectors[0].Credentials[0].RequestCounts {
+		if _, duplicate := statusCounts[rc.Method]; duplicate {
+			t.Fatalf("admin status repeats method %q", rc.Method)
+		}
+		statusCounts[rc.Method] = requestFigures{rc.Last60Minutes, rc.BusiestMinute}
+	}
+	if !maps.Equal(statusCounts, want) {
+		t.Errorf("%s: admin status figures %v; want the fake's %v", what, statusCounts, want)
+	}
 	return got
 }
 
 func TestAccounting_RecordedCountsEqualTheFakesCounters(t *testing.T) {
 	t.Parallel()
 	const mentionsNew fakeslack.MessageKey = "public-posted-accounting-mentions-new"
-	s := loadSlack(t, testkit.SlackOptions{})
+	s := loadSlack(t, testkit.SlackOptions{TokenKey: testkit.SecretsTokenKeyOther})
 	steady := func(what string) connector.CycleReport {
 		t.Helper()
 		s.Clock.Advance(time.Minute)
@@ -270,19 +287,38 @@ func TestAccounting_NeverPerConversation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal admin status: %v", err)
 	}
+	testkit.AssertNoSecrets(t, "admin status", raw, s.FakeToken, s.Secrets.AdminSecret)
 	var st struct {
-		Connectors []struct {
-			RequestCounts []map[string]json.RawMessage `json:"request_counts"`
-		} `json:"connectors"`
+		Connectors    []map[string]json.RawMessage `json:"connectors"`
 		Conversations []map[string]json.RawMessage `json:"conversations"`
 	}
 	if err := json.Unmarshal(raw, &st); err != nil {
 		t.Fatalf("decode admin status: %v", err)
 	}
-	if len(st.Connectors) != 1 || len(st.Connectors[0].RequestCounts) != len(got) {
-		t.Fatalf("admin status connector block %s; want one instance with %d request counts", raw, len(got))
+	if len(st.Connectors) != 1 {
+		t.Fatalf("admin status has %d connectors; want one", len(st.Connectors))
 	}
-	for i, e := range st.Connectors[0].RequestCounts {
+	entry := st.Connectors[0]
+	if keys := slices.Sorted(maps.Keys(entry)); !slices.Equal(keys, slices.Sorted(slices.Values(testkit.ConnectorKeysSlackSucceededAdmin))) {
+		t.Errorf("connector keys %v; want %v (no instance-level request_counts)", keys, testkit.ConnectorKeysSlackSucceededAdmin)
+	}
+	var credentials []map[string]json.RawMessage
+	if err := json.Unmarshal(entry[testkit.ConnectorFieldCredentials], &credentials); err != nil || len(credentials) != 1 {
+		t.Fatalf("admin status needs one Credential: count %d, err %v", len(credentials), err)
+	}
+	credential := credentials[0]
+	if keys := slices.Sorted(maps.Keys(credential)); !slices.Equal(keys, slices.Sorted(slices.Values(testkit.CredentialKeys))) {
+		t.Errorf("Credential keys %v; want %v", keys, testkit.CredentialKeys)
+	}
+	var key string
+	if err := json.Unmarshal(credential[testkit.CredentialFieldKey], &key); err != nil || key != s.Config.Slack.TokenKey {
+		t.Fatal("admin status Credential does not name the configured token key")
+	}
+	var counts []map[string]json.RawMessage
+	if err := json.Unmarshal(credential[testkit.CredentialFieldRequestCounts], &counts); err != nil || len(counts) != len(got) {
+		t.Fatalf("admin Credential request counts: count %d, want %d (err %v)", len(counts), len(got), err)
+	}
+	for i, e := range counts {
 		if keys := slices.Sorted(maps.Keys(e)); !slices.Equal(keys, slices.Sorted(slices.Values(testkit.RequestCountKeys))) {
 			t.Errorf("request count %d keys %v; want %v", i, keys, testkit.RequestCountKeys)
 		}

@@ -972,9 +972,8 @@ func TestAggregateConnectors_BlockEntries(t *testing.T) {
 // TestAggregateConnectors_RateLimitThreadWindowsAndRequestCounts pins
 // the request-accounting fields of the block: the
 // rate-limited flag as recorded; the thread windows as Go durations, and
-// none for a kind without them; the request counts copied (a later
-// change to the record's slice does not reach the block), and none when
-// the record's are empty. Windows and counts do not depend on recorded
+// none for a kind without them; both Credential slice levels copied, and
+// an unrecorded key retaining an empty count list. Windows and counts do not depend on recorded
 // health. The flag alone never makes the ingest path not operational.
 func TestAggregateConnectors_RateLimitThreadWindowsAndRequestCounts(t *testing.T) {
 	t.Parallel()
@@ -983,31 +982,48 @@ func TestAggregateConnectors_RateLimitThreadWindowsAndRequestCounts(t *testing.T
 		{Method: "test.history", Last60Minutes: 40, BusiestMinute: 6},
 		{Method: "test.members", Last60Minutes: 2, BusiestMinute: 1},
 	}
-	empty := []availability.ConnectorRequestCount{}
+	credentials := []availability.ConnectorCredentialStatus{
+		{Key: testkit.SecretsTokenKeyOther, RequestCounts: counts},
+		{Key: testkit.SecretsTokenKey, RequestCounts: []availability.ConnectorRequestCount{}},
+	}
+	expected := func() []availability.ConnectorCredentialStatus {
+		return []availability.ConnectorCredentialStatus{
+			{Key: testkit.SecretsTokenKeyOther, RequestCounts: slices.Clone(counts)},
+			{Key: testkit.SecretsTokenKey, RequestCounts: []availability.ConnectorRequestCount{}},
+		}
+	}
 
 	limited := connRec(instWork, stateRateLimited, time.Minute)
 	limited.RateLimited = true
 	limited.ThreadHorizon, limited.ThreadRereadWindow = 90*24*time.Hour, 30*24*time.Hour
-	limited.RequestCounts = &counts
+	limited.Credentials = &credentials
 	plain := connRec(instHome, availability.ConnectorStateOK, time.Minute)
-	plain.RequestCounts = &empty
 	unrecorded := unrecordedRec(instRenamed)
 	unrecorded.ThreadHorizon, unrecorded.ThreadRereadWindow = 2*time.Hour, 30*time.Minute
-	unrecorded.RequestCounts = &counts
+	unrecorded.Credentials = &credentials
 
 	got := availability.AggregateConnectors(healthyStatus(), connResult(plain, limited, unrecorded))
 	want := []availability.ConnectorStatus{
 		{Name: instHome, State: availability.ConnectorStateOK, LastSuccessfulCycleAt: &lastOK},
 		{Name: instWork, State: stateRateLimited, LastSuccessfulCycleAt: &lastOK, RateLimited: true,
-			ThreadHorizon: "2160h0m0s", ThreadRereadWindow: "720h0m0s", RequestCounts: slices.Clone(counts)},
-		{Name: instRenamed, ThreadHorizon: "2h0m0s", ThreadRereadWindow: "30m0s", RequestCounts: slices.Clone(counts)},
+			ThreadHorizon: "2160h0m0s", ThreadRereadWindow: "720h0m0s", Credentials: expected()},
+		{Name: instRenamed, ThreadHorizon: "2h0m0s", ThreadRereadWindow: "30m0s", Credentials: expected()},
 	}
 	if !reflect.DeepEqual(got.Connectors, want) {
 		t.Fatalf("Connectors =\n %+v\nwant\n %+v", got.Connectors, want)
 	}
-	counts[0].Last60Minutes = 999
-	if got.Connectors[1].RequestCounts[0].Last60Minutes != 40 || got.Connectors[2].RequestCounts[0].Last60Minutes != 40 {
-		t.Fatalf("the block's request counts alias the record's: %+v", got.Connectors)
+	next := availability.AggregateConnectors(healthyStatus(), connResult(plain, limited, unrecorded))
+	// Mutating a returned snapshot must spare the input, its other instance,
+	// and a separately returned snapshot, at both mutable slice levels.
+	got.Connectors[1].Credentials[0].Key = "changed_key"
+	got.Connectors[1].Credentials[0].RequestCounts[0].Last60Minutes = 999
+	if !reflect.DeepEqual(credentials, want[1].Credentials) || !reflect.DeepEqual(got.Connectors[2], want[2]) || !reflect.DeepEqual(next.Connectors, want) {
+		t.Fatal("a returned Credential list or request count aliases another record or snapshot")
+	}
+	credentials[0].Key = "changed_source_key"
+	counts[0].BusiestMinute = 999
+	if !reflect.DeepEqual(next.Connectors, want) {
+		t.Fatalf("snapshot changed with source Credentials: %+v", next.Connectors)
 	}
 
 	// The flag on a recorded, fresh instance leaves the path operational.

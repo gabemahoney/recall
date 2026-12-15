@@ -28,6 +28,7 @@ package acceptance
 
 import (
 	"context"
+	"encoding/json"
 	"maps"
 	"net"
 	"net/url"
@@ -81,8 +82,16 @@ func TestSlackServe_AdminStatusListsTheAllowlistedChannels(t *testing.T) {
 	// wait is for both.
 	deadline := time.Now().Add(connectorWaitTimeout)
 	for {
-		st, err := testkit.RunCLIStatusCaller(ctx, srv.ServeHarness, admin)
-		if err == nil && reflect.DeepEqual(slackServeRows(st), want) && maps.Equal(requestCountsOf(st, testkit.ConnectorsInstanceWork), srv.Fake.Counts()) {
+		raw, err := testkit.RunCLIStatusOutputCaller(ctx, srv.ServeHarness, true, admin)
+		testkit.AssertNoSecrets(t, "admin status wait", raw, srv.FakeToken, srv.Secrets.AdminSecret)
+		if err != nil {
+			t.Fatalf("admin status wait: %v", err)
+		}
+		var st availability.Status
+		if err := json.Unmarshal(raw, &st); err != nil {
+			t.Fatalf("decode admin status wait: %v", err)
+		}
+		if reflect.DeepEqual(slackServeRows(st), want) && maps.Equal(requestCountsOf(t, st, testkit.ConnectorsInstanceWork, testkit.SecretsTokenKey), srv.Fake.Counts()) {
 			break
 		}
 		if time.Now().After(deadline) || ctx.Err() != nil {
@@ -92,11 +101,22 @@ func TestSlackServe_AdminStatusListsTheAllowlistedChannels(t *testing.T) {
 		time.Sleep(connectorPollInterval)
 	}
 
-	statuses, err := statusUntilProbesAnswer(t, ctx, srv.ServeHarness, admin, connectorBlockMissing)
-	if err != nil {
-		t.Fatalf("cross-surface admin status: %v\n--- serve output ---\n%s", err, srv.Output.String())
-	}
-	for surface, st := range statuses {
+	raw := readJSONStatusUntilProbesAnswer(t, ctx, srv.ServeHarness, admin, "admin", srv.FakeToken, srv.Secrets.AdminSecret)
+	statuses := map[string]availability.Status{}
+	for surface, b := range raw {
+		var st availability.Status
+		if err := json.Unmarshal(b, &st); err != nil {
+			t.Fatalf("%s: decode status: %v", surface, err)
+		}
+		statuses[surface] = st
+		var top struct {
+			Connectors []json.RawMessage `json:"connectors"`
+		}
+		if err := json.Unmarshal(b, &top); err != nil || len(top.Connectors) != 1 {
+			t.Fatalf("%s: expected one connector (err %v)", surface, err)
+		}
+		assertJSONKeys(t, surface+" connector", top.Connectors[0], "", testkit.ConnectorKeysSlackSucceededAdmin)
+		assertCredentialJSON(t, surface+" connector", top.Connectors[0], testkit.SecretsTokenKey, true)
 		if got := slackServeRows(st); !reflect.DeepEqual(got, want) {
 			t.Errorf("%s admin status rows = %v, want %v", surface, got, want)
 		}
@@ -106,14 +126,17 @@ func TestSlackServe_AdminStatusListsTheAllowlistedChannels(t *testing.T) {
 		}
 		// Quiescent (the next cycle is minutes away): the counts equal
 		// the fake's counters, every request serve sent included.
-		if got, fake := requestCountsOf(st, testkit.ConnectorsInstanceWork), srv.Fake.Counts(); len(got) == 0 || !maps.Equal(got, fake) {
+		if got, fake := requestCountsOf(t, st, testkit.ConnectorsInstanceWork, testkit.SecretsTokenKey), srv.Fake.Counts(); len(got) == 0 || !maps.Equal(got, fake) {
 			t.Errorf("%s admin request counts %v; want the fake's counters %v", surface, got, fake)
 		}
-		for _, rc := range e.RequestCounts {
+		for _, rc := range e.Credentials[0].RequestCounts {
 			if rc.BusiestMinute < 1 || rc.BusiestMinute > rc.Last60Minutes {
 				t.Errorf("%s %s: busiest minute %d of %d; want within 1..%d", surface, rc.Method, rc.BusiestMinute, rc.Last60Minutes, rc.Last60Minutes)
 			}
 		}
+	}
+	if err := testkit.CheckStatusEquivalence(statuses); err != nil {
+		t.Error(err)
 	}
 
 	if srv.Fake.Count(fakeslack.MethodAuthTest) == 0 || srv.Fake.Count(fakeslack.MethodConversationsInfo) == 0 {
@@ -130,14 +153,27 @@ func TestSlackServe_AdminStatusListsTheAllowlistedChannels(t *testing.T) {
 	testkit.AssertNoSecrets(t, "serve output", []byte(srv.Output.String()), srv.FakeToken, srv.Secrets.AdminSecret)
 }
 
-// requestCountsOf maps the request counts of instance's status entry to
-// each method's requests in the last 60 minutes (none when the entry or
-// its block is absent).
-func requestCountsOf(st availability.Status, instance string) map[string]int {
+// requestCountsOf selects one instance and Credential, never combining keys.
+// Missing entries yield no counts; duplicate keys or methods fail explicitly.
+func requestCountsOf(t *testing.T, st availability.Status, instance, credential string) map[string]int {
+	t.Helper()
 	out := map[string]int{}
 	if e, ok := connectorEntry(st, instance); ok {
-		for _, rc := range e.RequestCounts {
-			out[rc.Method] = rc.Last60Minutes
+		found := false
+		for _, c := range e.Credentials {
+			if c.Key != credential {
+				continue
+			}
+			if found {
+				t.Fatal("status repeats the selected Credential")
+			}
+			found = true
+			for _, rc := range c.RequestCounts {
+				if _, duplicate := out[rc.Method]; duplicate {
+					t.Fatalf("status repeats method %q under the selected Credential", rc.Method)
+				}
+				out[rc.Method] = rc.Last60Minutes
+			}
 		}
 	}
 	return out

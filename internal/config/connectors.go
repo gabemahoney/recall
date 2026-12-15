@@ -272,6 +272,16 @@ type SlackInstanceConfig struct {
 	DMBotsOnly []string
 }
 
+// CredentialNames returns the configured credential names in configuration
+// order. A kind without credentials returns none. Names are secrets-file
+// keys, never credential values.
+func (c ConnectorInstanceConfig) CredentialNames() []string {
+	if c.Slack == nil {
+		return nil
+	}
+	return []string{c.Slack.TokenKey}
+}
+
 // ThreadWindows returns the instance's thread-reply horizon and its
 // per-cycle thread re-read window (D), with ok true, for a kind that
 // tracks thread replies within a horizon; ok is false (and both zero)

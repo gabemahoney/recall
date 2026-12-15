@@ -278,20 +278,21 @@ data.
 
 ### Request accounting
 
-A `RequestCounter` connector's requests are recorded durably per instance and
-method, never per conversation (migration 013):
+A `RequestCounter` connector's requests are recorded durably per instance,
+Credential and method, never per conversation. Persistence and window policy
+are in [ingester-persistence.md §1c](ingester-persistence.md#request-counts-and-the-rate-limited-mark-013-022).
 
 - **When**: at the end of every cycle, waiting cycles included, and when the
-  loop stops; a write after shutdown runs on a detached context bounded to
+  loop stops; a flush after cancellation uses a detached context bounded to
   5 seconds.
-- **What**: counts with a blank method, no minute or below 1 are dropped
-  first (one log line per runner, echoing no value). Only a failed store
-  write keeps counts, added to the next write, minus minutes that left the
-  window.
-- **The window**: the current UTC minute and the 59 before. The 60-minute sum
-  and the busiest minute are computed at read, on the status call's clock,
-  so they age without a write; a minute is the one the request was sent in,
-  on the connector's clock.
+- **What**: counts with a missing or invalid Credential name, blank method,
+  no minute or count below 1 are dropped first. One warning per runner echoes
+  no submitted values; valid peers still flush. Pending merges and retries
+  retain Credential, method and minute identity. Only a failed store write
+  keeps counts for the next flush, minus minutes that left the window.
+- **At read**: the 60-minute sum and busiest minute are computed per
+  Credential and method, on the status call's clock, so they age without a
+  write. A minute is the one the request was sent in, on the connector's clock.
 - **Lag**: mid-cycle figures exclude that cycle's requests, and counts not
   yet written when a loop panics are lost.
 - **Who sees them**: admin only, in status

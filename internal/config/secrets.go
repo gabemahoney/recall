@@ -174,19 +174,7 @@ func SecretsFilePathIn(configHome string) string {
 // ValidSecretsKey reports whether name is a valid secrets-file key: an
 // ASCII letter or '_' followed by ASCII letters, digits and '_'.
 func ValidSecretsKey(name string) bool {
-	if name == "" {
-		return false
-	}
-	for i := 0; i < len(name); i++ {
-		c := name[i]
-		switch {
-		case c == '_', c >= 'A' && c <= 'Z', c >= 'a' && c <= 'z':
-		case c >= '0' && c <= '9' && i > 0:
-		default:
-			return false
-		}
-	}
-	return true
+	return ident.ValidCredentialName(name)
 }
 
 // Secret is one loaded secret value. The zero value holds nothing. Its

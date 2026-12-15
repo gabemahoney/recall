@@ -157,9 +157,9 @@ In a connector deployment, or under a config problem (an invalid
 database holds instance data, or a pair breaking the cross-file rule), status
 adds up to five service-level elements. In open mode none appears. They carry
 no conversation, poster or member identity and no secret, so every caller sees
-the same, apart from the connector request counts and the poster IDs behind a
-DM-list warning, which only admin sees. Status writes no disabled-mode warning
-on stderr; it carries it in its output.
+the same, apart from each connector's Credential names and request counts and
+the poster IDs behind a DM-list warning, which only admin sees. Status carries
+the disabled-mode warning in its output, never on stderr.
 
 | Element | When | Table line |
 |---------|------|------------|
@@ -243,27 +243,36 @@ work       rate_limited  -     2026-10-05T11:59:30Z   720h0m0s        168h0m0s  
 ```
 
 Admin's view adds, after the connector table and before the caller line, one
-row per instance and method, and in the entry, after `rescan_period`, the
-`request_counts`:
+row per instance, Credential and method. In JSON, each instance with Credentials
+gains `credentials`, with the counts under each key. This Slack instance uses
+`token_key: slack_work_token`:
 
 ```
-CONNECTOR  METHOD                 REQUESTS_LAST_60_MINUTES  BUSIEST_MINUTE
-work       conversations.history  64                        6
-work       conversations.info     60                        2
-work       conversations.members  60                        2
-work       conversations.replies  18                        7
-work       users.info             9                         4
+CONNECTOR  KEY               METHOD                 REQUESTS_LAST_60_MINUTES  BUSIEST_MINUTE
+work       slack_work_token  conversations.history  64                        6
+work       slack_work_token  conversations.info     60                        2
+work       slack_work_token  conversations.members  60                        2
+work       slack_work_token  conversations.replies  18                        7
+work       slack_work_token  users.info             9                         4
 ```
 
 ```json
-"request_counts": [
-  {"method": "conversations.history", "last_60_minutes": 64, "busiest_minute": 6},
-  {"method": "conversations.info", "last_60_minutes": 60, "busiest_minute": 2},
-  {"method": "conversations.members", "last_60_minutes": 60, "busiest_minute": 2},
-  {"method": "conversations.replies", "last_60_minutes": 18, "busiest_minute": 7},
-  {"method": "users.info", "last_60_minutes": 9, "busiest_minute": 4}
+"credentials": [
+  {
+    "key": "slack_work_token",
+    "request_counts": [
+      {"method": "conversations.history", "last_60_minutes": 64, "busiest_minute": 6},
+      {"method": "conversations.info", "last_60_minutes": 60, "busiest_minute": 2},
+      {"method": "conversations.members", "last_60_minutes": 60, "busiest_minute": 2},
+      {"method": "conversations.replies", "last_60_minutes": 18, "busiest_minute": 7},
+      {"method": "users.info", "last_60_minutes": 9, "busiest_minute": 4}
+    ]
+  }
 ]
 ```
+
+An empty `request_counts` array contributes no table row; if all are empty,
+the request table is omitted.
 
 When `dm_bots_only` leaves out two bots whose DM with the token owner would
 otherwise be included (`work:U0EXAMPLE04` and `work:U0EXAMPLE05`), every
@@ -353,8 +362,10 @@ The config-problem JSON:
 | `connectors[].thread_horizon` | `kind: slack` only: the configured `thread_horizon` as a Go duration (`720h0m0s` for 30 days); [replies to older threads are not tracked](connector-deployments.md#replies-to-old-threads-are-not-tracked). |
 | `connectors[].thread_reread_window` | `kind: slack` only: D, the newest stretch of history each cycle re-reads for thread activity, as a Go duration; equal to the horizon by default (see [Replies to threads older than D](connector-deployments.md#replies-to-threads-older-than-d)). |
 | `connectors[].rescan_window`, `rescan_period` | An instance that runs a trailing rescan (`kind: slack`): how far back and how often it re-reads messages and replies for source edits and deletes, as Go durations (`168h0m0s` and `15m0s` by default); an edit or delete inside the window shows within about the period plus one `cycle_interval` ([Edits and deletes older than the rescan window](connector-deployments.md#edits-and-deletes-older-than-the-rescan-window)). Absent for `kind: jsonl`; `-` in the table. |
-| `connectors[].request_counts` | Admin only: one entry per source method called in the last 60 minutes (the current UTC minute and the 59 before it), ordered by method, never per conversation. Absent when no request was sent in the window. Recorded at the end of each cycle, so they exclude the running cycle. |
-| `connectors[].request_counts[]` | `method` (for `kind: slack` the Web API method), `last_60_minutes` (every request, whatever its answer) and `busiest_minute` (the most in any one minute of the window). |
+| `connectors[].credentials` | Admin only: configured Credentials in configuration order, even before health or counts are recorded. Stored names no longer configured are excluded. The entire array is absent for every non-admin caller, including disabled mode, and for instances without Credentials, including JSONL. |
+| `connectors[].credentials[].key` | The Credential's configuration name, never its secret value. A Slack instance has one Credential, named by its `token_key`. |
+| `connectors[].credentials[].request_counts` | One entry per source method this Credential called in the last 60 minutes (the current UTC minute and the 59 before it), ordered by method, never per conversation. Always present, `[]` when no counts are recorded in the window, including before the first cycle and after counts age out. Counts are written at cycle end, so the running cycle is not yet included. |
+| `connectors[].credentials[].request_counts[]` | `method` (for `kind: slack` the Web API method), `last_60_minutes` (every attempt: successes, Slack errors, HTTP 429s, server errors, network failures and retries) and `busiest_minute` (the most in any one minute of the window). |
 | `connectors[].dm_list_warning` | `dm_bots_only` leaves out bots whose DM with the token owner would otherwise be included (each in an allowlisted channel or on `dm_bots_add`, with its bot flag true). Every caller sees it, refused, undeclared and disabled-mode callers included. A bot in no allowlisted channel and on no list never counts. Absent when none is left out, including when `dm_bots_only` is unset or `dm_include` is `false`. It is the last successful DM listing's, so a failed listing keeps it and it survives a restart. |
 | `connectors[].dm_list_warning.bot_count` | The number of bots left out, at least 1. |
 | `connectors[].dm_list_warning.poster_ids` | Admin only: the left-out bots' poster IDs, ascending, because naming them would reveal that those DMs exist. |
@@ -410,15 +421,16 @@ Takes no arguments, never refuses, and returns the `availability.Status` struct
 the supervisor block, `query_modes_served`, `semantic_search`, `catch_up`, the
 connector deployment elements, the caller block, conversation rows and Topic block,
 scoped to the caller declared in the `X-Recall-Principal` header exactly as
-the CLI scopes them.
+the CLI scopes them. Both MCP stdio and HTTP use this same scoped result,
+including the admin-only `credentials` array.
 
 Where the two differ, it is because serve reports its own process: the
 [semantic-search switch](surfaces.md#surface-parity), deployment and
 admin-secret state it resolved at start, and the connector
 entries' `thread_horizon`, `thread_reread_window`, `rescan_window`,
-`rescan_period` and the set of enabled instances from its own
-`connectors.yaml`. After an edit without a serve restart, one-shot
+`rescan_period`, configured Credential names and the set of enabled instances
+from its own `connectors.yaml`. After an edit without a serve restart, one-shot
 `recall status` shows the new values while `recall_status` reports the old.
-The supervisor block and connector health are read from durable state, so both
-surfaces return the same for the same state directory; for conversation rows
-see [Caller-scoped status](status-callers.md#caller-scoped-status).
+Both surfaces read the supervisor block and recorded connector health from
+the same durable state; for conversation rows see
+[Caller-scoped status](status-callers.md#caller-scoped-status).

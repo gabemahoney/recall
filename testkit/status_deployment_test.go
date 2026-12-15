@@ -139,7 +139,7 @@ func TestCheckStatusEquivalence_NamesDeploymentFieldPath(t *testing.T) {
 // connectorStatusFixture returns a connector-deployment status whose
 // block has an ok entry and a malformed_source entry with a line, both
 // with a last successful cycle, the second also rate limited with
-// thread windows, the rescan window and period, two request counts and
+// thread windows, the rescan window and period, two Credentials and
 // admin's DM-list warning (its count and two poster IDs), so each entry
 // field the walker names is populated.
 func connectorStatusFixture() availability.Status {
@@ -155,9 +155,14 @@ func connectorStatusFixture() availability.Status {
 				Name: ConnectorsInstanceWork, State: string(ingest.ClassMalformedSource), Line: 4, LastSuccessfulCycleAt: &later,
 				RateLimited: true, ThreadHorizon: (720 * time.Hour).String(), ThreadRereadWindow: (24 * time.Hour).String(),
 				RescanWindow: ConnectorsSlackRescanWindow.String(), RescanPeriod: ConnectorsSlackRescanPeriod.String(),
-				RequestCounts: []availability.ConnectorRequestCount{
-					{Method: fakeslack.MethodAuthTest, Last60Minutes: 2, BusiestMinute: 1},
-					{Method: fakeslack.MethodConversationsHistory, Last60Minutes: 9, BusiestMinute: 4},
+				Credentials: []availability.ConnectorCredentialStatus{
+					{Key: SecretsTokenKeyOther, RequestCounts: []availability.ConnectorRequestCount{
+						{Method: fakeslack.MethodAuthTest, Last60Minutes: 2, BusiestMinute: 1},
+						{Method: fakeslack.MethodConversationsHistory, Last60Minutes: 9, BusiestMinute: 4},
+					}},
+					{Key: SecretsTokenKey, RequestCounts: []availability.ConnectorRequestCount{
+						{Method: fakeslack.MethodConversationsHistory, Last60Minutes: 7, BusiestMinute: 3},
+					}},
 				},
 				DMListWarning: &availability.ConnectorDMListWarning{BotCount: 2, PosterIDs: []string{
 					SlackPosterID(fakeslack.UserDMBotOnlyExcluded), SlackPosterID(fakeslack.UserDMBotRoster),
@@ -173,6 +178,8 @@ func connectorStatusFixture() availability.Status {
 func TestCheckStatusEquivalence_NamesConnectorFieldPath(t *testing.T) {
 	c0 := StatusFieldConnectors + "[0]."
 	c1 := StatusFieldConnectors + "[1]."
+	credentials := StatusFieldConnectors + "[" + ConnectorFieldName + "=" + ConnectorsInstanceWork + "]." + ConnectorFieldCredentials
+	counts := credentials + "[" + CredentialFieldKey + "=" + SecretsTokenKeyOther + "]." + CredentialFieldRequestCounts
 	at := time.Date(2026, 10, 5, 9, 30, 15, 0, time.UTC)
 	other := at.Add(2 * time.Second)
 	// fixturePosterIDs is the fixture's DM-list poster IDs as the
@@ -285,34 +292,68 @@ func TestCheckStatusEquivalence_NamesConnectorFieldPath(t *testing.T) {
 			wantVals: []string{rescanPeriod, `""`},
 		},
 		{
-			name:     "request counts absent on one surface",
-			mutate:   func(s *availability.Status) { s.Connectors[1].RequestCounts = nil },
-			wantPath: c1 + ConnectorFieldRequestCounts,
+			name:     "Credentials absent on one surface",
+			mutate:   func(s *availability.Status) { s.Connectors[1].Credentials = nil },
+			wantPath: credentials,
 			wantVals: []string{"present", "nil"},
 		},
 		{
-			name:     "request counts length",
-			mutate:   func(s *availability.Status) { s.Connectors[1].RequestCounts = s.Connectors[1].RequestCounts[:1] },
-			wantPath: c1 + ConnectorFieldRequestCounts + ".length",
+			name:     "Credentials length",
+			mutate:   func(s *availability.Status) { s.Connectors[1].Credentials = s.Connectors[1].Credentials[:1] },
+			wantPath: credentials + ".length",
 			wantVals: []string{"2", "1"},
 		},
 		{
-			name:     "request count method",
-			mutate:   func(s *availability.Status) { s.Connectors[1].RequestCounts[0].Method = fakeslack.MethodUsersInfo },
-			wantPath: c1 + ConnectorFieldRequestCounts + "[0]." + RequestCountFieldMethod,
+			name:     "Credential key",
+			mutate:   func(s *availability.Status) { s.Connectors[1].Credentials[0].Key = SecretsUnusedKey },
+			wantPath: credentials + "[0]." + CredentialFieldKey,
+			wantVals: []string{`"` + SecretsTokenKeyOther + `"`, `"` + SecretsUnusedKey + `"`},
+		},
+		{
+			name:     "Credential order",
+			mutate:   func(s *availability.Status) { cs := s.Connectors[1].Credentials; cs[0], cs[1] = cs[1], cs[0] },
+			wantPath: credentials + "[0]." + CredentialFieldKey,
+			wantVals: []string{`"` + SecretsTokenKeyOther + `"`, `"` + SecretsTokenKey + `"`},
+		},
+		{
+			name:     "request counts absent on one surface",
+			mutate:   func(s *availability.Status) { s.Connectors[1].Credentials[0].RequestCounts = nil },
+			wantPath: counts,
+			wantVals: []string{"present", "nil"},
+		},
+		{
+			name: "request counts length",
+			mutate: func(s *availability.Status) {
+				s.Connectors[1].Credentials[0].RequestCounts = s.Connectors[1].Credentials[0].RequestCounts[:1]
+			},
+			wantPath: counts + ".length",
+			wantVals: []string{"2", "1"},
+		},
+		{
+			name: "request count method",
+			mutate: func(s *availability.Status) {
+				s.Connectors[1].Credentials[0].RequestCounts[0].Method = fakeslack.MethodUsersInfo
+			},
+			wantPath: counts + "[0]." + RequestCountFieldMethod,
 			wantVals: []string{`"` + fakeslack.MethodAuthTest + `"`, `"` + fakeslack.MethodUsersInfo + `"`},
 		},
 		{
 			name:     "requests in the last 60 minutes",
-			mutate:   func(s *availability.Status) { s.Connectors[1].RequestCounts[1].Last60Minutes = 10 },
-			wantPath: c1 + ConnectorFieldRequestCounts + "[" + RequestCountFieldMethod + "=" + fakeslack.MethodConversationsHistory + "]." + RequestCountFieldLast60Minutes,
+			mutate:   func(s *availability.Status) { s.Connectors[1].Credentials[0].RequestCounts[1].Last60Minutes = 10 },
+			wantPath: counts + "[" + RequestCountFieldMethod + "=" + fakeslack.MethodConversationsHistory + "]." + RequestCountFieldLast60Minutes,
 			wantVals: []string{"9", "10"},
 		},
 		{
 			name:     "busiest minute",
-			mutate:   func(s *availability.Status) { s.Connectors[1].RequestCounts[1].BusiestMinute = 3 },
-			wantPath: c1 + ConnectorFieldRequestCounts + "[" + RequestCountFieldMethod + "=" + fakeslack.MethodConversationsHistory + "]." + RequestCountFieldBusiestMinute,
+			mutate:   func(s *availability.Status) { s.Connectors[1].Credentials[0].RequestCounts[1].BusiestMinute = 3 },
+			wantPath: counts + "[" + RequestCountFieldMethod + "=" + fakeslack.MethodConversationsHistory + "]." + RequestCountFieldBusiestMinute,
 			wantVals: []string{"4", "3"},
+		},
+		{
+			name:     "same method on the second Credential",
+			mutate:   func(s *availability.Status) { s.Connectors[1].Credentials[1].RequestCounts[0].Last60Minutes = 10 },
+			wantPath: credentials + "[" + CredentialFieldKey + "=" + SecretsTokenKey + "]." + CredentialFieldRequestCounts + "[" + RequestCountFieldMethod + "=" + fakeslack.MethodConversationsHistory + "]." + RequestCountFieldLast60Minutes,
+			wantVals: []string{"7", "10"},
 		},
 		{
 			name:     "DM-list warning absent on one surface",

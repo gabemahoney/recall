@@ -24,16 +24,18 @@ type connectorHealthSource struct {
 	store *store.Store
 	// enabled are the enabled instance names, sorted.
 	enabled []string
-	// windows are the configured thread and rescan windows of the
-	// enabled instances, by name.
-	windows map[string]instanceWindows
+	// configured captures the enabled instances' windows and Credential
+	// names once, when the source is built.
+	configured map[string]connectorInstanceView
 }
 
-// instanceWindows are one instance's configured windows, each zero when
-// its kind has none.
-type instanceWindows struct {
+// connectorInstanceView is one enabled instance's configured status view.
+// Windows are zero and credentials empty when its kind has none. Keeping
+// the view here also lets in-package tests supply several configured names.
+type connectorInstanceView struct {
 	horizon, reread time.Duration
 	rescan, period  time.Duration
+	credentials     []string
 }
 
 var _ availability.ConnectorHealthAtSource = connectorHealthSource{}
@@ -49,20 +51,20 @@ func newConnectorHealthSource(s *store.Store, dep core.Deployment) availability.
 	}
 	enabled := dep.Config.Connectors.Enabled()
 	names := make([]string, 0, len(enabled))
-	windows := make(map[string]instanceWindows, len(enabled))
+	configured := make(map[string]connectorInstanceView, len(enabled))
 	for _, in := range enabled {
 		names = append(names, in.Name)
-		var w instanceWindows
+		w := connectorInstanceView{credentials: append([]string(nil), in.CredentialNames()...)}
 		if horizon, reread, ok := in.ThreadWindows(); ok {
 			w.horizon, w.reread = horizon, reread
 		}
 		if rescan, period, ok := in.RescanWindows(); ok {
 			w.rescan, w.period = rescan, period
 		}
-		windows[in.Name] = w
+		configured[in.Name] = w
 	}
 	sort.Strings(names)
-	return connectorHealthSource{store: s, enabled: names, windows: windows}
+	return connectorHealthSource{store: s, enabled: names, configured: configured}
 }
 
 // hasIngestSource reports whether a resolved deployment has an ingest
@@ -83,8 +85,8 @@ func hasIngestSource(dep core.Deployment) bool {
 // text itself is not passed on. Each record also carries the instance's
 // configured thread windows and rescan window and period, when its
 // kind has them (config.ConnectorInstanceConfig.ThreadWindows,
-// RescanWindows), and its per-method
-// request figures over the last 60 minutes at now, from the durable
+// RescanWindows), and its configured Credentials (CredentialNames) with
+// per-method request figures over the last 60 minutes at now, from the durable
 // counts (store.RequestCountSummaries) judged on the wall clock (see
 // ConnectorHealthAt); status scoping keeps those for admin. A recorded
 // instance's record carries the poster IDs behind its DM-list warning
@@ -113,9 +115,13 @@ func (c connectorHealthSource) ConnectorHealthAt(ctx context.Context, now time.T
 	for _, r := range rows {
 		byName[r.Instance] = r
 	}
-	counts := make(map[string][]availability.ConnectorRequestCount)
+	type countKey struct {
+		instance, credential string
+	}
+	counts := make(map[countKey][]availability.ConnectorRequestCount)
 	for _, sum := range sums {
-		counts[sum.Instance] = append(counts[sum.Instance], availability.ConnectorRequestCount{
+		key := countKey{sum.Instance, sum.Credential}
+		counts[key] = append(counts[key], availability.ConnectorRequestCount{
 			Method:        sum.Method,
 			Last60Minutes: sum.Last60Minutes,
 			BusiestMinute: sum.BusiestMinute,
@@ -124,12 +130,21 @@ func (c connectorHealthSource) ConnectorHealthAt(ctx context.Context, now time.T
 	out := make([]availability.ConnectorHealthRecord, 0, len(c.enabled))
 	for _, name := range c.enabled {
 		rec := availability.ConnectorHealthRecord{Name: name}
-		if cs, ok := counts[name]; ok {
-			rec.RequestCounts = &cs
-		}
-		if w, ok := c.windows[name]; ok {
+		if w, ok := c.configured[name]; ok {
 			rec.ThreadHorizon, rec.ThreadRereadWindow = w.horizon, w.reread
 			rec.RescanWindow, rec.RescanPeriod = w.rescan, w.period
+			if len(w.credentials) > 0 {
+				credentials := make([]availability.ConnectorCredentialStatus, 0, len(w.credentials))
+				for _, key := range w.credentials {
+					// Configuration decides membership and order, never stored
+					// names. Summaries already order each Credential's methods.
+					credentials = append(credentials, availability.ConnectorCredentialStatus{
+						Key:           key,
+						RequestCounts: append([]availability.ConnectorRequestCount{}, counts[countKey{name, key}]...),
+					})
+				}
+				rec.Credentials = &credentials
+			}
 		}
 		if r, ok := byName[name]; ok {
 			rec.Recorded = true

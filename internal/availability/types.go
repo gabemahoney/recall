@@ -685,14 +685,11 @@ type ConnectorStatus struct {
 	RescanWindow string `json:"rescan_window,omitempty"`
 	RescanPeriod string `json:"rescan_period,omitempty"`
 
-	// RequestCounts are the instance's requests to its source per
-	// method: the requests in the last 60 minutes and the
-	// busiest single minute among them, one entry per method with at
-	// least one request in that window, ordered by method. Admin-only:
-	// core's status scoping removes it for every other
-	// audience. Absent when the instance sent no request in the window,
-	// or its connector does not count requests.
-	RequestCounts []ConnectorRequestCount `json:"request_counts,omitempty"`
+	// Credentials are the configured Credentials in configuration order,
+	// including those with no recorded health or requests. Admin-only:
+	// core removes the whole field for every other audience. Absent for
+	// an instance whose kind has no Credentials (for example JSONL).
+	Credentials []ConnectorCredentialStatus `json:"credentials,omitempty"`
 
 	// DMListWarning is the instance's DM-list warning: an
 	// operator-configured list leaves out bots whose DM with the token
@@ -716,7 +713,16 @@ type ConnectorDMListWarning struct {
 	PosterIDs []string `json:"poster_ids,omitempty"`
 }
 
-// ConnectorRequestCount is one instance's request figures for one source
+// ConnectorCredentialStatus is one configured Credential's admin-only status.
+// It holds a name, never a credential value.
+type ConnectorCredentialStatus struct {
+	Key string `json:"key"`
+	// RequestCounts has one entry per method with requests in the last
+	// 60 minutes, in method order. An empty list means none in the window.
+	RequestCounts []ConnectorRequestCount `json:"request_counts"`
+}
+
+// ConnectorRequestCount is one Credential's request figures for one source
 // method over the last 60 minutes: the current minute and the
 // 59 before it, on whole UTC minutes.
 type ConnectorRequestCount struct {

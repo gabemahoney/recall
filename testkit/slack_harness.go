@@ -696,10 +696,10 @@ func (s *SlackHarness) deployment(tb testing.TB, ctx context.Context, what strin
 	return d
 }
 
-// RequestCounts returns the instance's recorded request figures per
-// method over the 60 minutes up to the harness clock's time, ordered by
-// method (core.ConnectorInstance.RequestCounts): the durable counts the
-// runner flushed, as admin status reads them.
+// RequestCounts returns the instance's recorded request figures per Credential
+// and method over the 60 minutes up to the harness clock's time, ordered by
+// Credential then method (core.ConnectorInstance.RequestCounts): the durable
+// counts the runner flushed, as admin status reads them.
 func (s *SlackHarness) RequestCounts(tb testing.TB) []core.RequestCountSummary {
 	tb.Helper()
 	counts, err := s.Instance().RequestCounts(context.Background())

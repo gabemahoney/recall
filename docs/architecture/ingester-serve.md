@@ -161,8 +161,8 @@ never reaches another. `RunAll` is not used, because it recovers no panic.
 ### Health is durable state
 
 Each instance's health is the `connector_health` row its cycle or panic
-recovery writes. Status reads the rows on every call and serve holds nothing
-in memory, so serve's `recall_status` and one-shot `recall status` report the
+recovery writes. Status reads the rows on every call without caching health
+in serve, so serve's `recall_status` and one-shot `recall status` report the
 same health for the same directory, even with serve down. The connectors
 block's fields and rendering are in
 [status.md, Connector deployment status](../reference/status.md#connector-deployment-status).
@@ -177,12 +177,18 @@ Its design rules:
   loaded configuration (`ThreadWindows`, `RescanWindows`), not durable state,
   so after an edit without a restart one-shot status shows the new values
   while serve still shows, and runs with, the old ones.
-- Request counts are read from `connector_request_counts` on the status
-  call's clock; the DM-list warning from `connector_list_exclusions` in the
+- Request counts come from `connector_credential_request_counts`, on the
+  status call's clock, joined by instance and Credential to the configured
+  names from `CredentialNames()`. Names appear in configuration order even
+  before any health or count row exists; obsolete stored names are omitted.
+  Slack returns its configured token-key name, JSONL none. Like thread
+  windows, these names are captured at serve startup; one-shot CLI status
+  reloads its own configuration.
+- The DM-list warning comes from `connector_list_exclusions` in the
   same statement as the health row, so one read sees one write.
 - It carries no conversation or member identity, and no poster identity but
   the DM-list warning's poster IDs. Core's caller-scoped status removes the
-  request counts and those poster IDs for every caller but admin
+  whole `credentials` array and those poster IDs for every caller but admin
   ([read-path-visibility.md §9](read-path-visibility.md#9-status)), since
   naming left-out bots would reveal that their DMs with the token owner
   exist.

@@ -32,7 +32,7 @@ package testkit
 //     (ingest.RateLimitObserver) as it is called, SetCondition scripts
 //     the cycle's condition (ingest.ConditionReporter), and
 //     WithFakeRequestCounts counts every contract call as one request of
-//     its method in the clock's minute (ingest.RequestCounter;
+//     its Credential and method in the clock's minute (ingest.RequestCounter;
 //     AddRequests adds more). Unscripted, each is a no-op, so the fake
 //     behaves as a connector without them. FakeReauthConnector adds the
 //     re-authentication hook (ingest.Reauthenticator), whose absence the
@@ -129,9 +129,10 @@ type FakeConnector struct {
 
 	// countClock, when set (WithFakeRequestCounts), dates the requests
 	// counted in requests (taken by TakeRequestCounts) and totals (kept).
-	countClock *TestClock
-	requests   []ingest.RequestCount
-	totals     map[string]int
+	countClock      *TestClock
+	countCredential string
+	requests        []ingest.RequestCount
+	totals          map[string]int
 
 	calls []FakeCall
 }
@@ -168,10 +169,14 @@ func WithFakeExternalIDs(f func(conversationID, messageID string) (string, error
 
 // WithFakeRequestCounts makes the fake count requests
 // (ingest.RequestCounter): every contract call is one request whose
-// method is the call's FakeOp, in the UTC minute clock reads when it is
-// made. Without it the fake counts only what AddRequests adds.
-func WithFakeRequestCounts(clock *TestClock) FakeConnectorOption {
-	return func(f *FakeConnector) { f.countClock = clock }
+// Credential is credential and whose method is the call's FakeOp, in the UTC
+// minute clock reads when it is made. Without it the fake counts only what
+// AddRequests adds. Names are not validated, so tests can script invalid counts.
+func WithFakeRequestCounts(clock *TestClock, credential string) FakeConnectorOption {
+	return func(f *FakeConnector) {
+		f.countClock = clock
+		f.countCredential = credential
+	}
 }
 
 // FakeExternalIDReversed is a composition other than the core's
@@ -302,21 +307,23 @@ func (f *FakeConnector) SetCallHook(hook func(FakeCall)) {
 	f.callHook = hook
 }
 
-// AddRequests counts n more requests of method in the UTC minute of at,
-// as if the connector had sent them.
-func (f *FakeConnector) AddRequests(method string, at time.Time, n int) {
+// AddRequests counts n more requests of credential and method in the UTC
+// minute of at, as if the connector had sent them. An empty or invalid
+// credential is preserved for runner rejection tests.
+func (f *FakeConnector) AddRequests(credential, method string, at time.Time, n int) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.countLocked(method, at, n)
+	f.countLocked(credential, method, at, n)
 }
 
-func (f *FakeConnector) countLocked(method string, at time.Time, n int) {
-	f.requests = append(f.requests, ingest.RequestCount{Method: method, Minute: at.UTC().Truncate(time.Minute), Count: n})
+func (f *FakeConnector) countLocked(credential, method string, at time.Time, n int) {
+	f.requests = append(f.requests, ingest.RequestCount{Credential: credential, Method: method, Minute: at.UTC().Truncate(time.Minute), Count: n})
 	f.totals[method] += n
 }
 
 // CountedRequests returns every request the fake has counted since it
-// was built, by method, whether or not TakeRequestCounts took it.
+// was built, totaled across Credentials by method, whether or not
+// TakeRequestCounts took it. TakeRequestCounts retains Credential identity.
 func (f *FakeConnector) CountedRequests() map[string]int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -494,7 +501,7 @@ func (f *FakeConnector) record(c FakeCall) error {
 	f.mu.Lock()
 	f.calls = append(f.calls, c)
 	if f.countClock != nil {
-		f.countLocked(string(c.Op), f.countClock.Now(), 1)
+		f.countLocked(f.countCredential, string(c.Op), f.countClock.Now(), 1)
 	}
 	k := fakeErrKey{op: c.Op, conversationID: c.ConversationID}
 	err, limit, observer, hook := f.errs[k], f.limits[k], f.observer, f.callHook

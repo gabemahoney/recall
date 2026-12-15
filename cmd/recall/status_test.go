@@ -2292,7 +2292,7 @@ func TestStatusCLI_HelpScopesUpgradeReasonSentence(t *testing.T) {
 // accounting work appended to `recall status --help`.
 const statusHelpConnectorHealthSentence = "For a connector instance that tracks thread replies within a horizon, " +
 	"every caller sees that thread-reply horizon, its per-cycle re-read window and whether it is being rate limited; " +
-	"admin also sees, per instance and per source method, the requests in the last 60 minutes and the busiest single minute."
+	"admin also sees each configured credential key and, per key and source method, the requests in the last 60 minutes and the busiest single minute."
 
 // statusHelpDMListWarningSentence is the sentence the DM-list warning
 // It was appended after the connector-health one.
@@ -2343,7 +2343,8 @@ func TestStatusCLI_HelpAddsRescanSentence(t *testing.T) {
 // flag: the three extra columns for every row ("-" for an instance
 // without windows, the flag as true or false), and, only when an entry
 // carries request counts (admin), the request table right after it, one
-// row per instance and method in block order. When an entry carries a
+// row per instance, Credential key and method in block order. Empty
+// Credentials contribute no request row. When an entry carries a
 // DM-list warning, a last DM_LIST_WARNING_BOTS column holds its
 // bot count ("-" for an instance without one) for every caller, and only
 // when the warning carries poster IDs (admin) does the DM-list table
@@ -2360,6 +2361,7 @@ func TestStatusCLI_ConnectorTableThreadWindowsAndRequestCounts(t *testing.T) {
 	rateLimited := string(ingest.ClassRateLimited)
 	const horizon, reread = "2160h0m0s", "720h0m0s"
 	const rescanWindow, rescanPeriod = "72h0m0s", "10m0s"
+	const firstKey, secondKey = "z_reader", "a_reader"
 	excluded := []string{testkit.JSONLPosterID(testkit.JSONLBotTwo), testkit.JSONLPosterID(testkit.JSONLGoneBot)}
 	entries := func(admin, warned, rescan bool) []availability.ConnectorStatus {
 		conns := []availability.ConnectorStatus{
@@ -2370,9 +2372,15 @@ func TestStatusCLI_ConnectorTableThreadWindowsAndRequestCounts(t *testing.T) {
 			conns[1].RescanWindow, conns[1].RescanPeriod = rescanWindow, rescanPeriod
 		}
 		if admin {
-			conns[1].RequestCounts = []availability.ConnectorRequestCount{
-				{Method: "test.history", Last60Minutes: 120, BusiestMinute: 9},
-				{Method: "test.members", Last60Minutes: 4, BusiestMinute: 2},
+			conns[1].Credentials = []availability.ConnectorCredentialStatus{
+				{Key: firstKey, RequestCounts: []availability.ConnectorRequestCount{
+					{Method: "test.history", Last60Minutes: 120, BusiestMinute: 9},
+					{Method: "test.members", Last60Minutes: 4, BusiestMinute: 2},
+				}},
+				{Key: testkit.SecretsUnusedKey, RequestCounts: []availability.ConnectorRequestCount{}},
+				{Key: secondKey, RequestCounts: []availability.ConnectorRequestCount{
+					{Method: "test.history", Last60Minutes: 7, BusiestMinute: 3},
+				}},
 			}
 		}
 		if warned {
@@ -2395,9 +2403,10 @@ func TestStatusCLI_ConnectorTableThreadWindowsAndRequestCounts(t *testing.T) {
 	rescanWarnedHeader := "CONNECTOR  STATE         LINE  LAST_SUCCESSFUL_CYCLE  THREAD_HORIZON  REREAD_WINDOW  RESCAN_WINDOW  RESCAN_PERIOD  RATE_LIMITED  DM_LIST_WARNING_BOTS\n" +
 		"home       ok            -     2026-10-05T09:30:15Z   -               -              -              -              false         -\n" +
 		"work       rate_limited  -     2026-10-05T09:30:15Z   2160h0m0s       720h0m0s       72h0m0s        10m0s          true          2\n"
-	requests := "CONNECTOR  METHOD        REQUESTS_LAST_60_MINUTES  BUSIEST_MINUTE\n" +
-		"work       test.history  120                       9\n" +
-		"work       test.members  4                         2\n"
+	requests := "CONNECTOR  KEY       METHOD        REQUESTS_LAST_60_MINUTES  BUSIEST_MINUTE\n" +
+		"work       z_reader  test.history  120                       9\n" +
+		"work       z_reader  test.members  4                         2\n" +
+		"work       a_reader  test.history  7                         3\n"
 	dmList := "CONNECTOR  DM_LIST_EXCLUDED_POSTER\n" +
 		"work       " + excluded[0] + "\n" +
 		"work       " + excluded[1] + "\n"
@@ -2455,6 +2464,11 @@ func TestStatusCLI_ConnectorTableThreadWindowsAndRequestCounts(t *testing.T) {
 				t.Fatalf("table differs beyond the connector block\n--- cut ---\n%s\n--- without block ---\n%s", cut, plain.String())
 			}
 			if !tc.admin {
+				for _, key := range []string{firstKey, secondKey, testkit.SecretsUnusedKey, "REQUESTS_LAST_60_MINUTES"} {
+					if strings.Contains(out, key) {
+						t.Fatalf("a non-admin table exposes Credentials or request counts:\n%s", out)
+					}
+				}
 				for _, id := range excluded {
 					if strings.Contains(out, id) {
 						t.Fatalf("a non-admin table names a DM-list poster ID:\n%s", out)

@@ -169,7 +169,7 @@ func TestConnectorHealthSource_EnabledInstancesOnly(t *testing.T) {
 			}
 			for i := range want {
 				g, w := got.Records[i], want[i]
-				if g.Name != w.Name || g.Recorded != w.Recorded || g.State != w.State || g.Line != w.Line || !g.LastSuccessfulCycleAt.Equal(w.LastSuccessfulCycleAt) {
+				if !reflect.DeepEqual(g, w) {
 					t.Errorf("record %d = %+v, want %+v", i, g, w)
 				}
 			}
@@ -302,8 +302,8 @@ func TestIngestSourceConfigured(t *testing.T) {
 // the 60-minute window judged on the probes' clock (the stored minutes
 // are months before the wall clock, so a wall-clock window would show
 // none), each method's last-60-minutes total and busiest minute, a
-// minute before the window left out. An instance with no counts in the
-// window has none, a disabled instance's counts are never read, and a
+// minute before the window left out. A configured key with no counts in the
+// window keeps an empty list, a disabled instance's counts are never read, and a
 // kind without thread windows (jsonl) carries none.
 func TestConnectorHealthSource_RateLimitAndRequestCounts(t *testing.T) {
 	const (
@@ -326,16 +326,29 @@ func TestConnectorHealthSource_RateLimitAndRequestCounts(t *testing.T) {
 			// readHealth judges at healthLastOK + 1 minute: the window
 			// starts 58 minutes before healthLastOK.
 			add(work,
-				store.RequestCount{Method: history, Minute: healthLastOK, Count: 3},
-				store.RequestCount{Method: history, Minute: healthLastOK.Add(-58 * time.Minute), Count: 2},
-				store.RequestCount{Method: members, Minute: healthLastOK.Add(-time.Minute), Count: 1},
-				store.RequestCount{Method: members, Minute: healthLastOK.Add(-59 * time.Minute), Count: 9}, // before the window
+				store.RequestCount{Credential: testkit.SecretsTokenKey, Method: history, Minute: healthLastOK, Count: 3},
+				store.RequestCount{Credential: testkit.SecretsTokenKey, Method: history, Minute: healthLastOK.Add(-58 * time.Minute), Count: 2},
+				store.RequestCount{Credential: testkit.SecretsTokenKey, Method: members, Minute: healthLastOK.Add(-time.Minute), Count: 1},
+				store.RequestCount{Credential: testkit.SecretsTokenKey, Method: members, Minute: healthLastOK.Add(-59 * time.Minute), Count: 9}, // before the window
 			)
-			add(home, store.RequestCount{Method: history, Minute: healthLastOK.Add(-2 * time.Hour), Count: 4}) // before the window
-			add(archive, store.RequestCount{Method: history, Minute: healthLastOK, Count: 7})
-			dep := healthDeployment(healthInstance(work, true), healthInstance(home, true), healthInstance(archive, false))
+			add(home, store.RequestCount{Credential: testkit.SecretsTokenKey, Method: history, Minute: healthLastOK, Count: 4}) // no configured Credential
+			add(archive, store.RequestCount{Credential: testkit.SecretsTokenKey, Method: history, Minute: healthLastOK, Count: 7})
+			fixture := testkit.ConnectorsSlack(
+				testkit.SlackThreadHorizon(testkit.ConnectorsSlackThreadHorizon),
+				testkit.SlackThreadRereadWindow(testkit.ConnectorsSlackRereadWindow),
+			)
+			fixture.Write(t, dir)
+			cfg, err := config.ReadConnectorsConfig(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			dep := healthDeployment(cfg.Instances[0], healthInstance(home, true), healthInstance(archive, false))
 
-			got := readHealth(t, provider(t, s, dir, dep))
+			p := provider(t, s, dir, dep)
+			// Providers capture names and windows once, independently of later
+			// mutations to the deployment used to construct them.
+			dep.Config.Connectors.Instances[0].Slack.TokenKey = testkit.SecretsTokenKeyOther
+			got := readHealth(t, p)
 			if got.Err != nil {
 				t.Fatalf("ProbeConnectors Err = %v", got.Err)
 			}
@@ -343,15 +356,23 @@ func TestConnectorHealthSource_RateLimitAndRequestCounts(t *testing.T) {
 				t.Fatalf("records = %+v, want %s then %s", got.Records, home, work)
 			}
 			h, w := got.Records[0], got.Records[1]
-			if h.RateLimited || (h.RequestCounts != nil && len(*h.RequestCounts) != 0) || h.ThreadHorizon != 0 || h.ThreadRereadWindow != 0 {
-				t.Errorf("%s record = %+v, want not limited, no counts in the window, no thread windows", home, h)
+			if h.RateLimited || h.Credentials != nil || h.ThreadHorizon != 0 || h.ThreadRereadWindow != 0 {
+				t.Errorf("%s record = %+v, want not limited, no Credentials, no thread windows", home, h)
 			}
 			wantCounts := []availability.ConnectorRequestCount{
 				{Method: history, Last60Minutes: 5, BusiestMinute: 3},
 				{Method: members, Last60Minutes: 1, BusiestMinute: 1},
 			}
-			if !w.RateLimited || w.RequestCounts == nil || !reflect.DeepEqual(*w.RequestCounts, wantCounts) || w.ThreadHorizon != 0 {
-				t.Errorf("%s record = %+v (counts %v), want rate limited with %+v and no thread windows", work, w, w.RequestCounts, wantCounts)
+			wantCredentials := []availability.ConnectorCredentialStatus{{Key: testkit.SecretsTokenKey, RequestCounts: wantCounts}}
+			if !w.RateLimited || w.Credentials == nil || !reflect.DeepEqual(*w.Credentials, wantCredentials) || w.ThreadHorizon != testkit.ConnectorsSlackThreadHorizon || w.ThreadRereadWindow != testkit.ConnectorsSlackRereadWindow {
+				t.Errorf("%s record = %+v (Credentials %v), want rate limited with %+v and configured thread windows", work, w, w.Credentials, wantCredentials)
+			}
+			// No new write: ageing is controlled solely by the injected read clock.
+			p = &availability.Probes{Connectors: p.Connectors, Now: func() time.Time { return healthLastOK.Add(time.Hour) }, Timeout: testkit.ProbeBackstopTimeout}
+			aged := p.ProbeConnectors(t.Context())
+			wantEmpty := []availability.ConnectorCredentialStatus{{Key: testkit.SecretsTokenKey, RequestCounts: []availability.ConnectorRequestCount{}}}
+			if aged.Err != nil || len(aged.Records) != 2 || aged.Records[1].Credentials == nil || !reflect.DeepEqual(*aged.Records[1].Credentials, wantEmpty) {
+				t.Fatalf("aged records = %+v (%v), want configured key with no counts", aged.Records, aged.Err)
 			}
 		})
 	}

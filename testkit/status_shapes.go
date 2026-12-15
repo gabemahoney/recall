@@ -467,10 +467,13 @@ const (
 	// a JSONL instance.
 	ConnectorFieldRescanWindow = "rescan_window"
 	ConnectorFieldRescanPeriod = "rescan_period"
-	// ConnectorFieldRequestCounts is the admin-only per-method request
-	// block: one entry per method with a request in
-	// the last 60 minutes, keys RequestCountKeys. Absent for every other
-	// audience and when the instance sent nothing in the window.
+	// ConnectorFieldCredentials is the admin-only configured Credential
+	// list, with CredentialKeys on each entry, even before any request.
+	// Absent for every non-admin audience (disabled mode included) and
+	// for instances without Credentials, including JSONL.
+	ConnectorFieldCredentials = "credentials"
+	// ConnectorFieldRequestCounts names the retired instance-level key,
+	// for absence assertions. Counts now belong to each Credential.
 	ConnectorFieldRequestCounts = "request_counts"
 	// ConnectorFieldDMListWarning is the DM-list warning: present, for every caller, only when an operator's DM
 	// list leaves out at least one bot whose DM would otherwise be
@@ -500,8 +503,19 @@ var DMListWarningKeys = []string{DMListWarningFieldBotCount}
 // and the poster IDs.
 var DMListWarningKeysAdmin = StatusKeysWith(DMListWarningKeys, DMListWarningFieldPosterIDs)
 
-// Request-count entry field names (one entry of
-// ConnectorFieldRequestCounts). Match the json tags on
+// Credential entry field names. Match ConnectorCredentialStatus; the
+// list follows configuration order, never the set of stored names.
+const (
+	CredentialFieldKey           = "key"
+	CredentialFieldRequestCounts = "request_counts"
+)
+
+// CredentialKeys is an admin Credential entry's key set, including an empty
+// request_counts list when it has no requests in the window.
+var CredentialKeys = []string{CredentialFieldKey, CredentialFieldRequestCounts}
+
+// Request-count entry field names (one entry of a Credential's
+// CredentialFieldRequestCounts). Match the json tags on
 // internal/availability.ConnectorRequestCount.
 const (
 	RequestCountFieldMethod        = "method"
@@ -591,23 +605,26 @@ var ConnectorKeysSlackSettings = StatusKeysWith(ConnectorKeysThreadWindows, Conn
 // Slack instance entry key sets, composed from the
 // per-instance sets above. Every caller's set carries the thread
 // windows and the rescan window and period (ConnectorKeysSlackSettings);
-// the Admin variants add the admin-only request block, which every
-// other audience is denied. A Slack instance whose last cycle succeeded
+// the Admin variants add the configured Credentials, which every other
+// audience is denied, even in disabled mode. None has the retired
+// instance-level request_counts key. A Slack instance whose last cycle succeeded
 // (ok, backfilling) or that failed after an earlier success (auth after
 // a revocation) has ConnectorKeysSlackSucceeded; while it is being rate
 // limited, ConnectorKeysSlackRateLimited.
 var (
 	ConnectorKeysSlackSucceeded        = StatusKeysWith(ConnectorKeysSucceeded, ConnectorKeysSlackSettings...)
-	ConnectorKeysSlackSucceededAdmin   = StatusKeysWith(ConnectorKeysSlackSucceeded, ConnectorFieldRequestCounts)
+	ConnectorKeysSlackSucceededAdmin   = StatusKeysWith(ConnectorKeysSlackSucceeded, ConnectorFieldCredentials)
 	ConnectorKeysSlackRateLimited      = StatusKeysWith(ConnectorKeysSlackSucceeded, ConnectorFieldRateLimited)
-	ConnectorKeysSlackRateLimitedAdmin = StatusKeysWith(ConnectorKeysSlackRateLimited, ConnectorFieldRequestCounts)
+	ConnectorKeysSlackRateLimitedAdmin = StatusKeysWith(ConnectorKeysSlackRateLimited, ConnectorFieldCredentials)
+	ConnectorKeysSlackUnrecorded       = StatusKeysWith(ConnectorKeysUnrecorded, ConnectorKeysSlackSettings...)
+	ConnectorKeysSlackUnrecordedAdmin  = StatusKeysWith(ConnectorKeysSlackUnrecorded, ConnectorFieldCredentials)
 
 	// ConnectorKeysSlackDMListWarning is ConnectorKeysSlackSucceeded
 	// with the DM-list warning, which every caller sees (its inner keys
 	// are DMListWarningKeys); ConnectorKeysSlackDMListWarningAdmin adds
-	// the admin-only request block (inner keys DMListWarningKeysAdmin).
+	// Credentials and has DMListWarningKeysAdmin inside the warning.
 	ConnectorKeysSlackDMListWarning      = StatusKeysWith(ConnectorKeysSlackSucceeded, ConnectorFieldDMListWarning)
-	ConnectorKeysSlackDMListWarningAdmin = StatusKeysWith(ConnectorKeysSlackDMListWarning, ConnectorFieldRequestCounts)
+	ConnectorKeysSlackDMListWarningAdmin = StatusKeysWith(ConnectorKeysSlackDMListWarning, ConnectorFieldCredentials)
 )
 
 // Connector ingest-path reasons, matching
@@ -679,8 +696,8 @@ var ConnectorTableColumnsRescan = StatusKeysWith(ConnectorTableColumns,
 
 // ConnectorRequestTableColumns is the header of the admin-only request
 // table that follows the connector table when some entry carries
-// request counts: one row per instance and method.
-var ConnectorRequestTableColumns = []string{"CONNECTOR", "METHOD", "REQUESTS_LAST_60_MINUTES", "BUSIEST_MINUTE"}
+// request counts: one row per instance, Credential and method.
+var ConnectorRequestTableColumns = []string{"CONNECTOR", "KEY", "METHOD", "REQUESTS_LAST_60_MINUTES", "BUSIEST_MINUTE"}
 
 // ConnectorTableColumnsDMListWarning is the connector table header when
 // some entry carries a DM-list warning and no entry a rescan window or

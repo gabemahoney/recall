@@ -62,9 +62,8 @@ conversation and exact poster with no new filter code.
 Connector state lives in
 [`007_posters.sql`](../../internal/store/migrations/007_posters.sql) and
 [`008_connector_state.sql`](../../internal/store/migrations/008_connector_state.sql),
-extended by 011 to 014 below. All are additive: earlier migrations are
-byte-unchanged and no existing table is rebuilt or altered, so an older
-database migrates forward with every row intact. Migrations 009 and 010
+extended by 011 to 014 and 022 below. Existing migrations remain
+byte-unchanged. Migrations 009 and 010
 belong to the read path ([read-path-visibility.md](read-path-visibility.md));
 015 (the Topic store) and 016 (`topic_query_log`) are not connector state,
 and their SHA-256 digests are pinned in `internal/store/schema_test.go`, so a
@@ -149,26 +148,29 @@ this section gives the invariants and reasons.
   thread state only, never an item. Connectors reach it only through
   `ingest.ThreadState`.
 
-### Request counts and the rate-limited mark (013)
+### Request counts and the rate-limited mark (013, 022)
 
-- **`connector_request_counts`**: per (instance, method, UTC minute) with at
-  least one request, the count. The schema refuses a time that is not a
-  whole minute, an empty instance or method, and a count below 1. No column
-  names a conversation.
+- **`connector_credential_request_counts`** (022): one count per (instance,
+  Credential, method, UTC minute). The schema requires nonempty instance,
+  Credential and method, a whole minute and a positive count. A Credential
+  is a configuration name, never its value; no column names a conversation.
 - **`connector_rate_limits`**: one row per instance while it is rate limited,
   holding when the current limit was first recorded; no row means not
   limited. A table of its own, not a `connector_health` column, so 008 is
   unchanged and the migration stays re-runnable.
 - **Why durable**: status reads both on every call, so both surfaces agree,
   even with serve down, and counts survive a restart.
-- **Rules**: a count only grows (the one write path adds a flush's counts).
-  The same write prunes the instance's rows older than the 60-minute window;
-  older rows left between flushes are ignored by readers. A rate-limit row is
-  written only with the instance's health, in the same transaction: inserted
-  at the first limit a cycle meets, never replaced (so it keeps the limit's
-  start), deleted by a cycle that meets none or a successful
-  panic health write ([ingester-serve.md, Isolation and restart](ingester-serve.md#isolation-and-restart)). Every object
-  is created `IF NOT EXISTS`.
+- **Count writes and window**: the store validates the entire batch before
+  inserting or pruning, including instance and Credential names, and never
+  echoes a rejected value. Additive upserts only increase a row's count.
+  The same transaction prunes that instance's rows across all Credentials
+  before the current UTC minute minus 59 minutes; readers ignore older rows
+  between flushes. These write and ageing rules are application-enforced.
+- **Rate-limit writes**: a row is written only with the instance's health,
+  in the same transaction: inserted at the first limit a cycle meets, never
+  replaced (so it keeps the limit's start), deleted by a cycle that meets none
+  or a successful panic health write
+  ([ingester-serve.md, Isolation and restart](ingester-serve.md#isolation-and-restart)).
 
 ### The list warning (014)
 
@@ -189,10 +191,50 @@ this section gives the invariants and reasons.
   without echoing it, and the store rejects, unechoed, an ID not of the
   instance.
 
+### Credential, Tenant and purge schema (022)
+
+[`022_connector_credentials.sql`](../../internal/store/migrations/022_connector_credentials.sql)
+creates the count table above and the five tables below. It drops
+`connector_request_counts` with `IF EXISTS`; the old counts are not carried
+over. It retains `connector_rate_limits` and `connector_list_exclusions`.
+A version-21 upgrade preserves the other schema and rows, including pending
+work and its index. Every new table uses `IF NOT EXISTS`; rerunning 022
+preserves the schema and rows.
+
+| Table | Identity and purpose |
+| ----- | -------------------- |
+| `connector_credentials` | One report per (instance, Credential): state, optional poster ID, duplicate-of name and needed scope. Replacement belongs in the instance's cycle-health transaction. |
+| `connector_tenants` | One Tenant and binding time per instance, inserted once and never changed or deleted. |
+| `connector_purges` | One purge per instance: state, last refusal time and population size, fixed-set time and original count, and completion time. Completion is permanent. |
+| `connector_purge_population` | One row per (instance, conversation reference) in the saved Cutover Population, held while pending and removed when the Purge Set is fixed. |
+| `connector_purge_conversations` | One row per (instance, conversation reference) in the unfinished fixed Purge Set, removed as each conversation's purge completes. |
+
+These five tables reserve schema only: their report, binding and purge
+writers and status integration are not implemented yet.
+
+The schema enforces unique identities, nonempty required strings and
+nonempty optional report strings when present. Refusal time and positive
+population size must appear together, as must fixed-set time and a
+nonnegative count. Both purge child tables reference the purge and
+conversation, and reject conversation references belonging to another
+instance.
+
+The application owns name, ID, scope and state validation, atomic report and
+health writes, immutable Tenant binding and purge transitions. The migration
+header specifies these responsibilities. In particular, the future purge
+writer must capture the population with the pending record before any
+listing, never recapture it on restart, and fix only that population minus
+an eligible complete listing. It must refuse deletion of the whole nonempty
+population. Fixing the set clears the population and refusal atomically;
+each deletion removes the unfinished row and conversation in one transaction.
+
 ### Lifetimes
 
-- Posters, names, memberships and conversations are never deleted, whatever
-  happens to items, configuration or a poster's gone flag.
+- Posters and names are never deleted. Memberships and conversations also
+  survive item deletion, configuration changes, deselection and a poster's
+  gone flag. The schema's sole exception is the explicitly opted-in Cutover
+  Purge, bounded by the saved population above; Credential support alone
+  does not opt in.
 - A name entry is never removed or rewritten: a trigger rejects any change to
   its name, poster, first-seen time and sequence, and a last-seen sequence
   moving backwards. The last-seen time is unchecked, so a clock stepping back

@@ -1340,6 +1340,27 @@ func serConnectorStatus(records ...availability.ConnectorHealthRecord) availabil
 func TestStatusJSON_ConnectorHealthBlockShape(t *testing.T) {
 	malformed := string(ingest.ClassMalformedSource)
 	elsewhere := time.FixedZone("UTC+2", 2*60*60)
+	credentials := []availability.ConnectorCredentialStatus{
+		{Key: testkit.SecretsTokenKeyOther, RequestCounts: []availability.ConnectorRequestCount{
+			{Method: "test.history", Last60Minutes: 7, BusiestMinute: 3},
+			{Method: "test.members", Last60Minutes: 2, BusiestMinute: 1},
+		}},
+		{Key: testkit.SecretsUnusedKey, RequestCounts: []availability.ConnectorRequestCount{}},
+		{Key: testkit.SecretsTokenKey, RequestCounts: []availability.ConnectorRequestCount{
+			{Method: "test.history", Last60Minutes: 11, BusiestMinute: 5},
+		}},
+	}
+	credentialRecord := func(recorded bool) availability.ConnectorHealthRecord {
+		r := availability.ConnectorHealthRecord{
+			Credentials:   &credentials,
+			ThreadHorizon: testkit.ConnectorsSlackThreadHorizon, ThreadRereadWindow: testkit.ConnectorsSlackRereadWindow,
+			RescanWindow: testkit.ConnectorsSlackRescanWindow, RescanPeriod: testkit.ConnectorsSlackRescanPeriod,
+		}
+		if recorded {
+			r.Recorded, r.State, r.LastSuccessfulCycleAt = true, availability.ConnectorStateOK, serConnectorCycleAt
+		}
+		return r
+	}
 	withLine := func(keys []string) []string {
 		return append(append([]string(nil), keys...), testkit.ConnectorFieldLine)
 	}
@@ -1398,6 +1419,16 @@ func TestStatusJSON_ConnectorHealthBlockShape(t *testing.T) {
 			wantKeys: testkit.ConnectorKeysUnrecorded,
 		},
 		{
+			name:     "admin_credentials_with_recorded_health",
+			rec:      credentialRecord(true),
+			wantKeys: testkit.ConnectorKeysSlackSucceededAdmin,
+		},
+		{
+			name:     "admin_credentials_without_recorded_health",
+			rec:      credentialRecord(false),
+			wantKeys: testkit.ConnectorKeysSlackUnrecordedAdmin,
+		},
+		{
 			// A success recorded in another zone is reported in UTC.
 			name:     "last_success_recorded_in_another_zone",
 			rec:      availability.ConnectorHealthRecord{Recorded: true, State: availability.ConnectorStateOK, LastSuccessfulCycleAt: serConnectorCycleAt.In(elsewhere)},
@@ -1437,6 +1468,41 @@ func TestStatusJSON_ConnectorHealthBlockShape(t *testing.T) {
 				t.Fatalf("%s: want JSON object, got %T", label, block[0])
 			}
 			assertKeySet(t, label, e, tc.wantKeys)
+			if _, legacy := e[testkit.ConnectorFieldRequestCounts]; legacy {
+				t.Fatalf("%s has retired instance request_counts: %s", label, raw)
+			}
+			if rec.Credentials != nil {
+				cs := mustList(t, label, e, testkit.ConnectorFieldCredentials)
+				if len(cs) != len(*rec.Credentials) {
+					t.Fatalf("%s Credentials length = %d, want %d", label, len(cs), len(*rec.Credentials))
+				}
+				for j, want := range *rec.Credentials {
+					cl := fmt.Sprintf("%s.%s[%d]", label, testkit.ConnectorFieldCredentials, j)
+					credential, ok := cs[j].(map[string]any)
+					if !ok {
+						t.Fatalf("%s is %T, want object", cl, cs[j])
+					}
+					assertKeySet(t, cl, credential, testkit.CredentialKeys)
+					if key := mustString(t, cl, credential, testkit.CredentialFieldKey); key != want.Key {
+						t.Fatalf("%s key = %q, want %q in configuration order", cl, key, want.Key)
+					}
+					counts := mustList(t, cl, credential, testkit.CredentialFieldRequestCounts)
+					if len(counts) != len(want.RequestCounts) {
+						t.Fatalf("%s counts length = %d, want %d", cl, len(counts), len(want.RequestCounts))
+					}
+					for k, wantCount := range want.RequestCounts {
+						countLabel := fmt.Sprintf("%s.%s[%d]", cl, testkit.CredentialFieldRequestCounts, k)
+						count, ok := counts[k].(map[string]any)
+						if !ok {
+							t.Fatalf("%s is %T, want object", countLabel, counts[k])
+						}
+						assertKeySet(t, countLabel, count, testkit.RequestCountKeys)
+						if count[testkit.RequestCountFieldMethod] != wantCount.Method || count[testkit.RequestCountFieldLast60Minutes] != float64(wantCount.Last60Minutes) || count[testkit.RequestCountFieldBusiestMinute] != float64(wantCount.BusiestMinute) {
+							t.Fatalf("%s = %v, want %+v", countLabel, count, wantCount)
+						}
+					}
+				}
+			}
 			if got := mustString(t, label, e, testkit.ConnectorFieldName); got != rec.Name {
 				t.Fatalf("%s.%s = %q, want %q", label, testkit.ConnectorFieldName, got, rec.Name)
 			}
@@ -1613,13 +1679,24 @@ func TestStatusJSON_ConnectorJSONTagsAndWireValuesMatchTestkit(t *testing.T) {
 		testkit.ConnectorFieldThreadRereadWindow,
 		testkit.ConnectorFieldRescanWindow,
 		testkit.ConnectorFieldRescanPeriod,
-		testkit.ConnectorFieldRequestCounts,
+		testkit.ConnectorFieldCredentials,
 		testkit.ConnectorFieldDMListWarning,
 	}
 	sort.Strings(got)
 	sort.Strings(want)
 	if strings.Join(got, ",") != strings.Join(want, ",") {
 		t.Fatalf("ConnectorStatus json keys = %v, want %v", got, want)
+	}
+	got = nil
+	typ = reflect.TypeOf(availability.ConnectorCredentialStatus{})
+	for i := 0; i < typ.NumField(); i++ {
+		got = append(got, strings.Split(typ.Field(i).Tag.Get("json"), ",")[0])
+	}
+	want = append([]string(nil), testkit.CredentialKeys...)
+	sort.Strings(got)
+	sort.Strings(want)
+	if !slices.Equal(got, want) {
+		t.Fatalf("ConnectorCredentialStatus json keys = %v, want %v", got, want)
 	}
 	// The DM-list warning carries the count and the poster IDs, nothing
 	// else; with the IDs withheld (every audience but admin) its JSON is

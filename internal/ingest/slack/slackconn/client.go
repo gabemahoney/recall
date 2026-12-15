@@ -75,8 +75,8 @@ type ClientConfig struct {
 	// added).
 	BaseURL string
 
-	// TokenKey is the secrets-file key holding the token. It is used
-	// only in error text. Required.
+	// TokenKey is the secrets-file key holding the token, never its value.
+	// It names the Credential in error text and request accounting. Required.
 	TokenKey string
 
 	// Token reads the token. Required.
@@ -227,8 +227,9 @@ func (c *Client) Counts() map[string]int {
 // TakeRequestCounts returns the requests sent since the previous call
 // (or since the client was built), by method and by the UTC minute they
 // were sent in on the client's clock, ordered by method then minute,
-// and forgets them. Every HTTP request counts, whatever its answer, as
-// in Counts. It is the connector's ingest.RequestCounter.
+// and forgets them. Every count names this client's token key, never its
+// value. Every HTTP request counts, whatever its answer, as in Counts.
+// It is the connector's ingest.RequestCounter.
 func (c *Client) TakeRequestCounts() []ingest.RequestCount {
 	c.mu.Lock()
 	pending := c.pending
@@ -237,7 +238,7 @@ func (c *Client) TakeRequestCounts() []ingest.RequestCount {
 	out := make([]ingest.RequestCount, 0, len(pending))
 	for method, byMinute := range pending {
 		for minute, n := range byMinute {
-			out = append(out, ingest.RequestCount{Method: method, Minute: time.Unix(minute, 0).UTC(), Count: n})
+			out = append(out, ingest.RequestCount{Credential: c.tokenKey, Method: method, Minute: time.Unix(minute, 0).UTC(), Count: n})
 		}
 	}
 	sort.Slice(out, func(i, j int) bool {

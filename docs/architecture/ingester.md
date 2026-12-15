@@ -134,7 +134,7 @@ behaves as described.
 | `ingest.RateLimitObserver` | `ObserveRateLimits(report)` | Once, when the runner is built | The connector calls `report` each time the source asks it to slow down, before waiting it out itself. Without it, only a `rate_limited` failure tells the runner |
 | `ingest.ConditionReporter` | `CycleCondition()` | Once per cycle, after `EndCycle` | A health condition that is not a failure, such as one configured conversation unavailable; its detail never names a conversation |
 | `ingest.ListExclusionReporter` | `ListExcluded()` | After `EndCycle`, only in a cycle whose listing succeeded and was recorded | Native poster IDs of partners an operator list left out of the listing whose conversation would otherwise be included (the list warning). Core replaces the stored warning with them; the IDs never reach health detail or a log |
-| `ingest.RequestCounter` | `TakeRequestCounts()` | At the end of every cycle, whatever its outcome, and when the loop stops | Requests sent since the last call (method, UTC minute, count), then forgotten. Never per conversation |
+| `ingest.RequestCounter` | `TakeRequestCounts()` | At the end of every cycle, whatever its outcome, and when the loop stops | Requests sent since the last call (Credential configuration name, method, whole UTC minute, count), then forgotten. No conversation or Credential value |
 
 `EndCycle` keeps its meaning: its failure is instance-wide. A condition goes
 through `CycleCondition`, so it never stops the cycle counting as successful.
@@ -267,8 +267,8 @@ echo the value. Detail:
 
 ## 1c. Connector persistence
 
-Connector state lives in additive migrations 007, 008 and 011 to 014; names,
-memberships and posters are never deleted. Detail:
+Connector state lives in migrations 007, 008, 011 to 014 and 022. Persistence
+and lifetime rules:
 [ingester-persistence.md §1c](ingester-persistence.md#1c-connector-persistence).
 
 ---
@@ -285,8 +285,8 @@ never in a connector. Detail:
 ## 1e. Posters, names and membership
 
 Only poster reports set a current name; names accrue in a durable
-observation order; posters are never merged by name; membership rows are
-never deleted. Detail:
+observation order; posters are never merged by name; leavers keep their
+membership rows. Detail:
 [ingester-posters-jsonl.md §1e](ingester-posters-jsonl.md#1e-posters-names-and-membership).
 
 ---

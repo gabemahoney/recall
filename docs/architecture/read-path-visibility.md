@@ -351,8 +351,8 @@ message reads use ([`audience.go`](../../internal/core/audience.go)). The
 tiers, fields and shapes are in
 [status-callers.md, Caller-scoped status](../reference/status-callers.md#caller-scoped-status).
 
-- **Open mode** is exactly the provider's status: the declaration is ignored
-  and nothing is added or withheld.
+- **Open mode** ignores the declaration; the common admin-only selection
+  below still applies.
 - **Admin is checked first,** so admin sees every row under a config error or
   with `visibility.yaml` missing. Message reads still refuse admin under a
   config error; status never refuses.
@@ -376,15 +376,16 @@ tiers, fields and shapes are in
   the database at the call and reads the rows; `core.Status` applies the
   audience. An accepted caller's rows use the gate's visible set (§2b), and
   `lag` and snapshot age use `Deployment.Clock`.
-- **Admin-only fields are selected in one place,** `withholdAdminOnly`, for
-  every audience but admin and open mode: the upgrade counts (and an
-  upgrade-derived reason, which falls back to `upgrade in progress`), each
-  row's `lag`, each instance's `request_counts`, and
-  `dm_list_warning.poster_ids`, withheld even in disabled mode because it would
-  reveal that the token owner's DMs with those bots exist. The zero audience
-  gets the same withholding. The read gate passes the caller's audience to the
-  query and ingest refusals, so one classification redacts their upgrade
-  counts too.
+- **Admin-only fields are selected in one place,** `withholdAdminOnly`.
+  Every non-admin audience, including disabled mode, open mode and the zero
+  audience, loses each instance's entire `credentials` array, names and
+  counts included ([status reference](../reference/status.md#connector-deployment-status)).
+  Outside open mode, this selection also withholds the upgrade counts (and
+  an upgrade-derived reason, which falls back to `upgrade in progress`),
+  each row's `lag`, and `dm_list_warning.poster_ids`. Those IDs would reveal
+  that the token owner's DMs with those bots exist. Open mode keeps its
+  unrelated fields. The read gate passes the caller's audience to the query
+  and ingest refusals, so one classification redacts their upgrade counts too.
 - **The Topic block is decided by the Topic classification,** not by
   `withholdAdminOnly`: an owner or admin gets it in enforced and disabled modes
   and with `visibility.yaml` missing (beside a `not_recognized` caller block,
