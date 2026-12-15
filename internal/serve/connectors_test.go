@@ -13,6 +13,8 @@ package serve_test
 //     later, and never disturbs another instance's loop;
 //   - repeated panics: record internal health, preserve the last success,
 //     increase restart delays and suppress duplicate stacks;
+//   - real Slack clients wait a full rate window from construction at
+//     startup and after panic recovery, then successfully ingest;
 //   - stop: the loops end when the start context ends or Stop is
 //     called, a restart wait included, and Stop is bounded by its own
 //     context even when a loop ignores cancellation;
@@ -42,9 +44,11 @@ import (
 	"github.com/gabemahoney/recall/internal/connector"
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/ingest"
+	"github.com/gabemahoney/recall/internal/ingest/slack/slackconn"
 	"github.com/gabemahoney/recall/internal/serve"
 	"github.com/gabemahoney/recall/internal/store"
 	"github.com/gabemahoney/recall/testkit"
+	"github.com/gabemahoney/recall/testkit/fakeslack"
 )
 
 // waitBudget is a generous wall-clock backstop for scheduler goroutines;
@@ -502,6 +506,150 @@ func TestNewConnectorRunner_RefusesUnknownKind(t *testing.T) {
 // ---------------------------------------------------------------------
 
 const injectedLoopPanic = "injected connector loop panic"
+
+// slackSchedulerClock parks each real loop/pacer/restart sleep until the
+// test releases it. Time still comes entirely from the harness TestClock.
+type slackSchedulerClock struct {
+	*testkit.TestClock
+	waits chan slackSchedulerWait
+}
+
+type slackSchedulerWait struct {
+	duration time.Duration
+	panicNow chan bool
+}
+
+func (c *slackSchedulerClock) Sleep(ctx context.Context, d time.Duration) {
+	w := slackSchedulerWait{duration: d, panicNow: make(chan bool, 1)}
+	select {
+	case c.waits <- w:
+	case <-ctx.Done():
+		return
+	}
+	select {
+	case injectPanic := <-w.panicNow:
+		if injectPanic {
+			raiseLoopPanic()
+		}
+		c.TestClock.Sleep(ctx, d)
+	case <-ctx.Done():
+	}
+}
+
+func (c *slackSchedulerClock) nextWait(t *testing.T, what string) slackSchedulerWait {
+	t.Helper()
+	select {
+	case w := <-c.waits:
+		return w
+	case <-time.After(waitBudget):
+		t.Fatalf("%s: no clock wait within %s", what, waitBudget)
+		return slackSchedulerWait{}
+	}
+}
+
+// Both generations run NewConnectorRunner and its real Run loop. The first
+// is interrupted only once real traffic has ingested messages; the second
+// must authenticate and ingest newly revealed messages after its own gate.
+func TestConnectorScheduler_SlackStartupAndPanicRebuildWait(t *testing.T) {
+	testkit.SetClosedSidecarEnv(t)
+	h := testkit.Load(t, testkit.Options{Slack: &testkit.SlackOptions{
+		Instance: []testkit.SlackInstanceOption{
+			testkit.SlackChannels(fakeslack.ChannelPublic), testkit.SlackDMInclude(false),
+		},
+	}})
+	sh := h.Slack
+	sh.Secrets.Setenv(t)
+	clk := &slackSchedulerClock{TestClock: sh.Clock, waits: make(chan slackSchedulerWait)}
+	cfg := config.ConnectorsConfig{
+		Instances: []config.ConnectorInstanceConfig{sh.Config}, CycleInterval: testCycle,
+		BackfillBudget: sh.Settings.BackfillBudget, PosterRefreshPeriod: sh.Settings.PosterRefreshPeriod,
+	}
+	rt := &serve.Runtime{Store: h.Store, Deployment: connectorDeployment(cfg)}
+	serve.SetWorkerStopTimeout(rt, waitBudget)
+	rt.SetSinkAvailability(sh.Gate)
+	t.Cleanup(func() {
+		if err := rt.Close(); err != nil {
+			t.Errorf("Runtime.Close: %v", err)
+		}
+	})
+	type construction struct {
+		at       time.Time
+		requests int
+	}
+	constructed := make(chan construction, 2)
+	factory := func(sink *core.IngestSink, s serve.ConnectorInstanceSettings, clock core.Clock, log io.Writer) (serve.ConnectorLoop, error) {
+		constructed <- construction{at: clock.Now(), requests: sh.Fake.Total()}
+		return serve.NewConnectorRunner(sink, s, clock, log)
+	}
+	log := &lockedBuffer{}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	if err := rt.StartConnectors(ctx, log,
+		serve.WithConnectorSchedulerClock(clk), serve.WithConnectorRunnerFactory(factory),
+		serve.WithConnectorBaseURL(sh.Fake.URL())); err != nil {
+		t.Fatalf("StartConnectors: %v", err)
+	}
+	var previousCount int64
+	var panicAt time.Time
+	for generation := 1; generation <= 2; generation++ {
+		var built construction
+		select {
+		case built = <-constructed:
+		case <-time.After(waitBudget):
+			t.Fatalf("generation %d: runner was never constructed", generation)
+		}
+		created, before := built.at, built.requests
+		if generation == 2 && !created.Equal(panicAt.Add(testCycle)) {
+			t.Fatalf("rebuild at %s, want panic at %s plus scheduler backoff %s", created, panicAt, testCycle)
+		}
+		gate := clk.nextWait(t, fmt.Sprintf("generation %d startup", generation))
+		if got := sh.Fake.Total(); got != before || gate.duration != slackconn.RateWindow || !clk.Now().Equal(created) {
+			t.Fatalf("generation %d before eligibility: requests +%d, wait %s, elapsed %s; want no requests and a fresh %s wait",
+				generation, got-before, gate.duration, clk.Now().Sub(created), slackconn.RateWindow)
+		}
+		gate.panicNow <- false
+		// The creation wait makes the first cycle overrun its interval.
+		// The real loop immediately cycles again, then parks at its interval.
+		parked := clk.nextWait(t, fmt.Sprintf("generation %d completed cycles", generation))
+		if parked.duration != testCycle {
+			t.Fatalf("generation %d completed-cycle wait = %s, want %s", generation, parked.duration, testCycle)
+		}
+		requests := sh.Fake.Requests()[before:]
+		if len(requests) == 0 || requests[0].Method != slackconn.MethodAuthTest {
+			t.Fatalf("generation %d: first request must be auth.test", generation)
+		}
+		for _, req := range requests {
+			if req.At.Before(created.Add(slackconn.RateWindow)) {
+				t.Errorf("generation %d: %s at %s precedes creation %s plus %s", generation, req.Method, req.At, created, slackconn.RateWindow)
+			}
+		}
+		if !requests[0].At.Equal(created.Add(slackconn.RateWindow)) {
+			t.Errorf("generation %d: first request at %s, want eligibility %s", generation, requests[0].At, created.Add(slackconn.RateWindow))
+		}
+		count := sh.StoredCount(t, fakeslack.ChannelPublic)
+		if count <= previousCount {
+			t.Fatalf("generation %d stored %d messages, want progress beyond %d", generation, count, previousCount)
+		}
+		health, ok := sh.Health(t)
+		if !ok || health.State != "ok" || health.LastSuccessfulCycleAt.Before(created.Add(slackconn.RateWindow)) {
+			t.Fatalf("generation %d: health = %+v, present = %v; want successful cycle after eligibility", generation, health, ok)
+		}
+		if generation == 1 {
+			previousCount = count
+			sh.Fake.AdvancePhase(t)
+			panicAt = clk.Now()
+			parked.panicNow <- true
+			backoff := clk.nextWait(t, "scheduler panic backoff")
+			if backoff.duration != testCycle || !clk.Now().Equal(panicAt) || !strings.Contains(log.String(), "recovered panic: "+injectedLoopPanic) {
+				t.Fatalf("panic recovery: wait %s at %s, want scheduler backoff %s at %s; log %s", backoff.duration, clk.Now(), testCycle, panicAt, log.String())
+			}
+			backoff.panicNow <- false
+		}
+	}
+	// Cancellation releases the rebuilt real loop from its parked sleep;
+	// runtime cleanup joins it before the harness closes its store and fake.
+	cancel()
+}
 
 // raiseLoopPanic is the named frame the injected panic comes from, so
 // the logged stack can be checked for the panic site.

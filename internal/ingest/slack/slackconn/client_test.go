@@ -10,9 +10,14 @@ package slackconn_test
 //   - the method set: the tier table holds exactly the fake's eight
 //     served methods, and any other method is refused before a request
 //     is sent;
-//   - pacing: a burst on each method, larger than its floor, never puts
-//     more than the floor (read from the exported tier table) into any
-//     rolling minute of the fake's request log, and every call is sent;
+//   - pacing: binding bursts on every method stay within the derived
+//     half-floor cap in rolling half-open windows, including concurrent
+//     dispatch delayed across a window, failures and retries;
+//   - creation: no request or count before creation plus RateWindow,
+//     elapsed time counts, reauthentication does not restart the wait,
+//     and cancelled waits send nothing;
+//   - rate policy: executable package sources derive rates only from
+//     the tier table, without duplicate rate declarations or pacing limits;
 //   - Retry-After: after a 429 no request to that method reaches the fake
 //     before the hold has elapsed on the test clock (the header's value,
 //     or DefaultRetryAfter when the header is missing), the call is
@@ -33,14 +38,20 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"reflect"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gabemahoney/recall/internal/ingest"
@@ -186,8 +197,8 @@ func TestClient_MethodsAreExactlyTheServedEight(t *testing.T) {
 	}
 	for _, m := range want {
 		tier, ok := slackconn.TierOf(m)
-		if !ok || tier.Floor <= 0 || tier.SteadyTarget() != tier.Floor/2 {
-			t.Errorf("TierOf(%q) = %+v, %v; want a positive floor and half of it as the steady target", m, tier, ok)
+		if !ok || tier.Floor <= 0 || tier.Cap() != tier.Floor/2 {
+			t.Errorf("TierOf(%q) = %+v, %v; want a positive floor and half of it as the cap", m, tier, ok)
 		}
 	}
 
@@ -222,7 +233,7 @@ func maxInRollingWindow(times []time.Time, w time.Duration) int {
 	return best
 }
 
-func TestClient_PacingNeverExceedsTheTierFloorInAnyRollingMinute(t *testing.T) {
+func TestClient_PacingNeverExceedsTheTierCapInAnyRollingMinute(t *testing.T) {
 	t.Parallel()
 	for _, method := range slackconn.Methods() {
 		t.Run(method, func(t *testing.T) {
@@ -230,9 +241,10 @@ func TestClient_PacingNeverExceedsTheTierFloorInAnyRollingMinute(t *testing.T) {
 			tier, _ := slackconn.TierOf(method)
 			r := newClientRig(t, nil)
 			r.authenticate(t)
+			// Straddle a UTC minute; bucket counts cannot enforce this window.
+			r.clock.Advance(slackconn.RateWindow / 3)
 			start := r.clock.Now()
-			// auth.test already sent one request on its own method.
-			burst := tier.Floor + tier.Floor/2 + 1
+			burst := 2*tier.Cap() + 1
 			if method == slackconn.MethodAuthTest {
 				burst--
 			}
@@ -255,13 +267,249 @@ func TestClient_PacingNeverExceedsTheTierFloorInAnyRollingMinute(t *testing.T) {
 				times[i] = q.At
 			}
 			sort.Slice(times, func(i, j int) bool { return times[i].Before(times[j]) })
-			if got := maxInRollingWindow(times, slackconn.RateWindow); got > tier.Floor {
-				t.Errorf("%d %s requests in one rolling %s; floor %d", got, method, slackconn.RateWindow, tier.Floor)
+			if got := maxInRollingWindow(times, slackconn.RateWindow); got != tier.Cap() {
+				t.Errorf("%d %s requests in the busiest rolling %s; want binding cap %d", got, method, slackconn.RateWindow, tier.Cap())
+			}
+			// The oldest send leaves [t, t+window) exactly at its boundary.
+			if got, want := times[tier.Cap()], times[0].Add(slackconn.RateWindow); !got.Equal(want) {
+				t.Errorf("first send after a full window = %v, want %v", got, want)
 			}
 			if spent := r.clock.Now().Sub(start); spent < slackconn.RateWindow {
-				t.Errorf("a burst of %d over a floor of %d took %s on the clock; want at least %s (the burst must wait)", burst, tier.Floor, spent, slackconn.RateWindow)
+				t.Errorf("binding burst took %s on the clock; want at least %s", spent, slackconn.RateWindow)
+			}
+			if got := r.client.Counts()[method]; got != wantSent {
+				t.Errorf("client counted %d %s requests, want %d", got, method, wantSent)
 			}
 		})
+	}
+}
+
+// clientSleepClock reuses TestClock but lets a case stop or partially
+// advance a requested wait, without scheduling sleeps.
+type clientSleepClock struct {
+	*testkit.TestClock
+	onSleep func(context.Context, time.Duration)
+}
+
+func (c *clientSleepClock) Sleep(ctx context.Context, d time.Duration) {
+	if c.onSleep != nil {
+		c.onSleep(ctx, d)
+		return
+	}
+	c.TestClock.Sleep(ctx, d)
+}
+
+func TestClient_CreationDeadlineIncludesElapsedTime(t *testing.T) {
+	t.Parallel()
+	for _, elapsed := range []time.Duration{0, slackconn.RateWindow / 3, slackconn.RateWindow, 2 * slackconn.RateWindow} {
+		t.Run(elapsed.String(), func(t *testing.T) {
+			t.Parallel()
+			var clock *clientSleepClock
+			r := newClientRig(t, func(cfg *slackconn.ClientConfig) {
+				clock = &clientSleepClock{TestClock: cfg.Clock.(*testkit.TestClock)}
+				clock.Advance(17*time.Second + time.Millisecond)
+				cfg.Clock = clock
+			})
+			created := clock.Now()
+			deadline := created.Add(slackconn.RateWindow)
+			if r.fake.Total() != 0 || len(r.client.Counts()) != 0 {
+				t.Fatal("construction sent or counted a request")
+			}
+			clock.Advance(elapsed)
+			clock.onSleep = func(ctx context.Context, d time.Duration) {
+				if !clock.Now().Before(deadline) {
+					t.Fatal("an eligible client waited again")
+				}
+				if r.fake.Total() != 0 || len(r.client.Counts()) != 0 {
+					t.Fatal("request sent or counted before the creation deadline")
+				}
+				// Return just before eligibility first; the pacer must recheck.
+				if d > time.Nanosecond {
+					d -= time.Nanosecond
+				}
+				clock.TestClock.Sleep(ctx, d)
+			}
+			r.authenticate(t)
+			wantAt := created.Add(max(elapsed, slackconn.RateWindow))
+			if got := methodRequests(r.fake, slackconn.MethodAuthTest); len(got) != 1 || !got[0].At.Equal(wantAt) {
+				t.Fatalf("first authentication = %+v; want one send at %v", got, wantAt)
+			}
+			if err := r.client.Call(t.Context(), slackconn.MethodConversationsInfo, methodParams(slackconn.MethodConversationsInfo), nil); err != nil {
+				t.Fatalf("ordinary call at eligibility: %v", err)
+			}
+			if got := methodRequests(r.fake, slackconn.MethodConversationsInfo); len(got) != 1 || !got[0].At.Equal(wantAt) {
+				t.Errorf("ordinary call = %+v; want one send at %v", got, wantAt)
+			}
+			clock.Advance(slackconn.RateWindow / 7)
+			reauthAt := clock.Now()
+			r.authenticate(t)
+			if got := methodRequests(r.fake, slackconn.MethodAuthTest); len(got) != 2 || !got[1].At.Equal(reauthAt) {
+				t.Errorf("reauthentication = %+v; want second send at %v", got, reauthAt)
+			}
+			wantCounts := map[string]int{slackconn.MethodAuthTest: 2, slackconn.MethodConversationsInfo: 1}
+			if got := r.client.Counts(); !reflect.DeepEqual(got, wantCounts) || !reflect.DeepEqual(got, r.fake.Counts()) {
+				t.Errorf("counts = %v, fake %v; want %v", got, r.fake.Counts(), wantCounts)
+			}
+		})
+	}
+}
+
+func TestClient_CancelledWaitsSendAndCountNothing(t *testing.T) {
+	t.Parallel()
+	for _, phase := range []string{"creation", "full window", "Retry-After"} {
+		t.Run(phase, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var clock *clientSleepClock
+			r := newClientRig(t, func(cfg *slackconn.ClientConfig) {
+				clock = &clientSleepClock{TestClock: cfg.Clock.(*testkit.TestClock)}
+				cfg.Clock = clock
+			})
+			const method = slackconn.MethodConversationsInfo
+			if phase != "creation" {
+				r.authenticate(t)
+			}
+			if phase == "full window" {
+				tier, _ := slackconn.TierOf(method)
+				for range tier.Cap() {
+					if err := r.client.Call(ctx, method, methodParams(method), nil); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			before := r.client.Counts()
+			fakeBefore := r.fake.Total()
+			at := clock.Now()
+			clock.onSleep = func(context.Context, time.Duration) { cancel() }
+			if phase == "Retry-After" {
+				r.fake.RateLimitNext(t, method, 1, 30)
+				before[method]++ // The 429 reaches transport; its cancelled retry does not.
+				fakeBefore++
+			}
+			var err error
+			if phase == "creation" {
+				_, err = r.client.Authenticate(ctx)
+			} else {
+				err = r.client.Call(ctx, method, methodParams(method), nil)
+			}
+			wantClass := ingest.ClassSourceUnavailable
+			if phase == "Retry-After" {
+				wantClass = ingest.ClassRateLimited
+				var limited *ingest.Error
+				if !errors.As(err, &limited) || limited.RetryAfter != 30*time.Second {
+					t.Errorf("cancelled hold = %v; want remaining RetryAfter 30s", err)
+				}
+			}
+			if !errors.Is(err, context.Canceled) || ingest.ClassOf(err) != wantClass {
+				t.Errorf("cancelled %s = %v; want context.Canceled and %s", phase, err, wantClass)
+			}
+			if got := r.client.Counts(); !reflect.DeepEqual(got, before) || r.fake.Total() != fakeBefore || !clock.Now().Equal(at) {
+				t.Errorf("cancelled %s: counts %v, fake total %d, at %v; want %v, %d, %v", phase, got, r.fake.Total(), clock.Now(), before, fakeBefore, at)
+			}
+		})
+	}
+}
+
+// dispatchContext pauses http.Client after admission, before transport
+// entry. Its channels are durable synctest waits; the clock can move while
+// every reserved request is still unsent.
+type dispatchContext struct {
+	context.Context
+	once    sync.Once
+	arrived chan<- struct{}
+	release <-chan struct{}
+}
+
+func (c *dispatchContext) Deadline() (time.Time, bool) {
+	c.once.Do(func() {
+		c.arrived <- struct{}{}
+		select {
+		case <-c.release:
+		case <-c.Done():
+		}
+	})
+	return c.Context.Deadline()
+}
+
+func TestClient_ConcurrentAdmissionsDoNotAgeBeforeTransport(t *testing.T) {
+	t.Parallel()
+	const method = slackconn.MethodConversationsInfo
+	var mu sync.Mutex
+	var observed []time.Time
+	rt := &recordingTransport{}
+	clock := testkit.NewTestClock(time.Time{})
+	token := testkit.NewSlackUserToken(t)
+	var client *slackconn.Client
+	tier, _ := slackconn.TierOf(method)
+	n := tier.Cap() + 1
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		// Build inside the bubble so the pacer's notification channels are
+		// durable waits. The recording transport needs no network server.
+		var err error
+		client, err = slackconn.NewClient(slackconn.ClientConfig{
+			TokenKey:  testkit.SecretsTokenKey,
+			Token:     func() (string, bool, error) { return token.Reveal(), true, nil },
+			Clock:     clock,
+			Transport: rt,
+			OnRequest: func(m string, at time.Time) {
+				if m == method {
+					mu.Lock()
+					observed = append(observed, at)
+					mu.Unlock()
+				}
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := client.Authenticate(ctx); err != nil {
+			t.Fatal(err)
+		}
+		clock.Advance(slackconn.RateWindow / 3)
+		arrived := make(chan struct{}, n)
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		defer releaseOnce.Do(func() { close(release) })
+		errs := make(chan error, n)
+		call := func() {
+			gated := &dispatchContext{Context: ctx, arrived: arrived, release: release}
+			errs <- client.Call(gated, method, nil, nil)
+		}
+		for range tier.Cap() {
+			go call()
+		}
+		synctest.Wait()
+		if got := len(arrived); got != tier.Cap() {
+			t.Fatalf("%d admitted calls reached dispatch, want %d", got, tier.Cap())
+		}
+		clock.Advance(slackconn.RateWindow)
+		go call()
+		synctest.Wait()
+		if got := len(arrived); got != tier.Cap() || client.Counts()[method] != 0 {
+			t.Fatalf("delayed dispatch admitted %d, counted %d; want %d still-unsent reservations", got, client.Counts()[method], tier.Cap())
+		}
+		releaseOnce.Do(func() { close(release) })
+		synctest.Wait()
+		if len(errs) != n {
+			t.Fatalf("completed %d calls, want %d", len(errs), n)
+		}
+		for range n {
+			if err := <-errs; err != nil {
+				t.Fatal(err)
+			}
+		}
+	})
+	mu.Lock()
+	defer mu.Unlock()
+	sort.Slice(observed, func(i, j int) bool { return observed[i].Before(observed[j]) })
+	if len(observed) != n || len(rt.recorded()) != n+1 || client.Counts()[method] != n {
+		t.Fatalf("observed %d, transported %d, counts %v; want %d method calls plus authentication", len(observed), len(rt.recorded()), client.Counts(), n)
+	}
+	if got := maxInRollingWindow(observed, slackconn.RateWindow); got > tier.Cap() {
+		t.Errorf("%d transport observations in one window after delayed concurrent dispatch; cap %d", got, tier.Cap())
 	}
 }
 
@@ -380,6 +628,115 @@ func (f faultTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		Body:       io.NopCloser(strings.NewReader("<html>not json</html>")),
 		Request:    req,
 	}, nil
+}
+
+func TestClient_FailedAttemptsConsumeTheCap(t *testing.T) {
+	t.Parallel()
+	const method = slackconn.MethodConversationsInfo
+	for _, outcome := range []string{"transport failure", "undecodable answer", "HTTP 503", "Slack error"} {
+		t.Run(outcome, func(t *testing.T) {
+			t.Parallel()
+			var observed []time.Time
+			r := newClientRig(t, func(cfg *slackconn.ClientConfig) {
+				switch outcome {
+				case "transport failure", "undecodable answer":
+					cfg.Transport = faultTransport{method: method, fail: outcome == "transport failure"}
+				}
+				cfg.OnRequest = func(m string, at time.Time) {
+					if m == method {
+						observed = append(observed, at)
+					}
+				}
+			})
+			r.authenticate(t)
+			r.clock.Advance(slackconn.RateWindow / 3)
+			start := r.clock.Now()
+			tier, _ := slackconn.TierOf(method)
+			wantClass := ingest.ClassSourceUnavailable
+			switch outcome {
+			case "HTTP 503":
+				r.fake.FailNext(t, method, tier.Cap()+1, http.StatusServiceUnavailable)
+			case "Slack error":
+				r.fake.SetConversationError(t, method, fakeslack.ChannelPublic, fakeslack.ErrNotInChannel)
+				wantClass = ingest.ClassConversationUnavailable
+			case "undecodable answer":
+				wantClass = ingest.ClassMalformedSource
+			}
+			for range tier.Cap() + 1 {
+				if err := r.client.Call(t.Context(), method, methodParams(method), nil); ingest.ClassOf(err) != wantClass {
+					t.Fatalf("faulted call = %v; want %s", err, wantClass)
+				}
+			}
+			if len(observed) != tier.Cap()+1 || r.client.Counts()[method] != len(observed) {
+				t.Fatalf("observed %d, counted %d; want %d failed attempts", len(observed), r.client.Counts()[method], tier.Cap()+1)
+			}
+			for i, at := range observed {
+				wantAt := start.Add(time.Duration(i/tier.Cap()) * slackconn.RateWindow)
+				if !at.Equal(wantAt) {
+					t.Errorf("failed attempt %d at %v; want %v", i, at, wantAt)
+				}
+			}
+		})
+	}
+}
+
+func TestClient_RetryAfterKeepsHistoryAndRetriesConsumeTheCap(t *testing.T) {
+	t.Parallel()
+	const method = slackconn.MethodConversationsInfo
+	var r *clientRig
+	var reports []*ingest.Error
+	var otherErr error
+	r = newClientRig(t, func(cfg *slackconn.ClientConfig) {
+		cfg.OnRateLimited = func(e *ingest.Error) {
+			reports = append(reports, e)
+			if len(reports) == 1 {
+				otherErr = r.client.Call(t.Context(), slackconn.MethodUsersInfo, methodParams(slackconn.MethodUsersInfo), nil)
+			}
+		}
+	})
+	r.authenticate(t)
+	r.clock.Advance(slackconn.RateWindow / 3)
+	start := r.clock.Now()
+	tier, _ := slackconn.TierOf(method)
+	for range tier.Cap() - 1 {
+		if err := r.client.Call(t.Context(), method, methodParams(method), nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r.fake.RateLimitNext(t, method, 2, 1)
+	if err := r.client.Call(t.Context(), method, methodParams(method), nil); err != nil {
+		t.Fatalf("call through two 429s: %v", err)
+	}
+	if otherErr != nil {
+		t.Fatalf("unrelated method during hold: %v", otherErr)
+	}
+	if len(reports) != 2 {
+		t.Fatalf("rate-limit reports = %d, want 2", len(reports))
+	}
+	for _, report := range reports {
+		if report.Class != ingest.ClassRateLimited || report.RetryAfter != time.Second {
+			t.Errorf("rate-limit report = %+v; want rate_limited with 1s hold", report)
+		}
+	}
+	reqs := methodRequests(r.fake, method)
+	if len(reqs) != tier.Cap()+2 || r.client.Counts()[method] != len(reqs) {
+		t.Fatalf("received %d, counted %d; want %d including both 429s", len(reqs), r.client.Counts()[method], tier.Cap()+2)
+	}
+	var times []time.Time
+	for _, req := range reqs {
+		times = append(times, req.At)
+	}
+	if got := maxInRollingWindow(times, slackconn.RateWindow); got > tier.Cap() {
+		t.Errorf("%d attempts in one window including retries; cap %d", got, tier.Cap())
+	}
+	if reqs[tier.Cap()-1].Status != http.StatusTooManyRequests || reqs[tier.Cap()].Status != http.StatusTooManyRequests ||
+		!reqs[tier.Cap()].At.Equal(start.Add(slackconn.RateWindow)) ||
+		!reqs[tier.Cap()+1].At.Equal(start.Add(slackconn.RateWindow+time.Second)) || reqs[tier.Cap()+1].Error != "" {
+		t.Errorf("429s/retry = %+v; want the full cap to survive the first hold, then the second hold honored", reqs[tier.Cap()-1:])
+	}
+	if users := methodRequests(r.fake, slackconn.MethodUsersInfo); len(users) != 1 || !users[0].At.Equal(start) {
+		t.Errorf("unrelated method = %+v; want one request immediately during the hold", users)
+	}
 }
 
 func TestClient_ErrorsMapToTheirClass(t *testing.T) {
@@ -537,5 +894,112 @@ func TestClient_CountsEqualTheFakesIncludingFaultedRequests(t *testing.T) {
 	defer mu.Unlock()
 	if !reflect.DeepEqual(hooked, want) {
 		t.Errorf("OnRequest counts = %v, want %v", hooked, want)
+	}
+}
+
+// This is a source-policy guard: rates belong in the tier table, not in a
+// second rate declaration/table or a pacing argument. Other numbers (page
+// sizes, response sizes, HTTP statuses and timeouts) are deliberately legal.
+func TestClient_RatesComeOnlyFromTheTierTable(t *testing.T) {
+	t.Parallel()
+	fset := token.NewFileSet()
+	pkgs, err := parser.ParseDir(fset, ".", func(info os.FileInfo) bool {
+		return !strings.HasSuffix(info.Name(), "_test.go")
+	}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	methodKey := func(expr ast.Expr) bool {
+		switch expr := expr.(type) {
+		case *ast.Ident:
+			return strings.HasPrefix(expr.Name, "Method")
+		case *ast.BasicLit:
+			if expr.Kind == token.STRING {
+				value, err := strconv.Unquote(expr.Value)
+				for _, method := range slackconn.Methods() {
+					if err == nil && value == method {
+						return true
+					}
+				}
+			}
+		}
+		return false
+	}
+	rateName := func(name string) bool {
+		for _, word := range strings.Split(name, "_") {
+			switch strings.ToLower(word) {
+			case "floor", "floors", "cap", "caps", "rate", "rates", "perminute":
+				return true
+			}
+		}
+		return strings.Contains(name, "Floor") || strings.Contains(name, "Rate") ||
+			strings.HasPrefix(name, "rate") || strings.HasSuffix(name, "Cap") ||
+			strings.HasSuffix(name, "Caps") || strings.Contains(name, "PerMinute")
+	}
+	hasNumber := func(node ast.Node) bool {
+		found := false
+		ast.Inspect(node, func(n ast.Node) bool {
+			if lit, ok := n.(*ast.BasicLit); ok && (lit.Kind == token.INT || lit.Kind == token.FLOAT) {
+				found = true
+			}
+			return !found
+		})
+		return found
+	}
+	for name, file := range pkgs["slackconn"].Files {
+		ast.Inspect(file, func(node ast.Node) bool {
+			bad := false
+			switch n := node.(type) {
+			case *ast.ValueSpec:
+				if name == "tiers.go" && len(n.Names) == 1 && n.Names[0].Name == "tiers" {
+					return false // The single rate table.
+				}
+				for _, id := range n.Names {
+					for _, value := range n.Values {
+						bad = bad || rateName(id.Name) && hasNumber(value)
+					}
+				}
+			case *ast.AssignStmt:
+				for _, left := range n.Lhs {
+					id, ok := left.(*ast.Ident)
+					if ok && rateName(id.Name) {
+						for _, right := range n.Rhs {
+							bad = bad || hasNumber(right)
+						}
+					}
+				}
+			case *ast.FuncDecl:
+				if name == "tiers.go" && n.Name.Name == "Cap" && n.Recv != nil {
+					return false // The sole floor-to-cap derivation.
+				}
+				bad = rateName(n.Name.Name) && n.Body != nil && hasNumber(n.Body)
+			case *ast.SelectorExpr:
+				bad = n.Sel.Name == "Floor" && name != "tiers.go"
+			case *ast.KeyValueExpr:
+				id, _ := n.Key.(*ast.Ident)
+				bad = (methodKey(n.Key) || id != nil && id.Name == "Floor") && hasNumber(n.Value)
+			case *ast.CompositeLit:
+				id, _ := n.Type.(*ast.Ident)
+				bad = id != nil && id.Name == "Tier" && hasNumber(n)
+			case *ast.CallExpr:
+				if sel, ok := n.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "wait" {
+					// A replacement constant/table or literal cannot substitute
+					// for the accessor at the send boundary.
+					bad = true
+					if len(n.Args) == 3 {
+						if call, ok := n.Args[2].(*ast.CallExpr); ok && len(call.Args) == 0 {
+							if accessor, ok := call.Fun.(*ast.SelectorExpr); ok && accessor.Sel.Name == "Cap" {
+								bad = false
+							}
+						}
+					}
+				}
+			}
+			if bad {
+				t.Errorf("%s: independent rate or pacing limit; derive from tiers and Tier.Cap()", fset.Position(node.Pos()))
+				return false
+			}
+			return true
+		})
 	}
 }

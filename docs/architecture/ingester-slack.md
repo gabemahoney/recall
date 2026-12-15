@@ -112,18 +112,38 @@ exact by construction.
   (success, Slack error, 429, 5xx, network failure), retries and `auth.test`
   included, never per conversation, kept by UTC minute and handed to the
   runner (`ingest.RequestCounter`). Status shows them to admin only.
-- **The budget rule.** At steady state each method should use at most half
-  its floor over 60 minutes: a target the operator measures
-  ([slack-connector.md, The request budget](../operator/slack-connector.md#the-request-budget)),
-  not something the client enforces. The client enforces the floor: each
-  method is paced to at most its floor in any one-minute window on the
-  injected clock, so a burst waits rather than exceeds it and a cycle may
-  stretch; cycles never overlap.
+- **The enforced cap** is half the tier floor, derived from that table by
+  `Tier.Cap()`, per method and token/client in every rolling window
+  `[t, t+1m)` on the injected client clock. Every sent attempt uses room,
+  including backfill, poster refreshes, rescans, authentication and retries.
+  A burst waits for room, so a cycle may stretch; cycles never overlap.
+  UTC-minute counts and hourly totals are observations, not the cap's
+  definition or proof
+  ([slack-connector.md, The request budget](../operator/slack-connector.md#the-request-budget)).
+- **The creation deadline** blocks every request, including `auth.test`,
+  until one `RateWindow` (one minute) after client construction on that
+  clock. It covers serve start and recovered-panic connector rebuilds.
+  Elapsed time before the first call counts; ordinary reauthentication
+  does not restart the wait. There is no bypass setting.
 - **`Retry-After` is honoured per method.** An HTTP 429 holds that method
   only, for its `Retry-After` (a minute when missing or unusable), then the
-  call is retried, never skipped. Each 429 is reported to the runner
-  (`ingest.RateLimitObserver`) before the wait, so status shows the limit
-  while it lasts, and the cycle still succeeds when the retry does.
+  call is retried, never skipped, still subject to the cap and its retained
+  request history. Waiting for the local cap alone is not a 429. Each 429 is
+  reported to the runner (`ingest.RateLimitObserver`) before the wait, so
+  status shows the limit while it lasts, and the cycle still succeeds when
+  the retry does.
+
+#### Cycle timing
+
+`cycle_interval` schedules starts, not a maximum cycle duration. After an
+overrun the next cycle starts at once. Cap waits or a large whole-thread
+`Fetch` can delay the next membership refresh, polling and rescans: the
+backfill budget is checked only between Fetch calls, and one thread's reply
+pages finish without yielding. Nominal latency figures assume cycles fit
+the interval. Passing the interval/max-age configuration rule alone does
+not guarantee fresh membership; actual snapshot age controls
+[visibility](read-path-visibility.md#the-visible-set), so a stretched cycle
+can leave conversation data [admin-only](read-path-visibility.md#admin-only).
 
 ### Errors map to the closed classes
 
@@ -235,9 +255,10 @@ Nothing is persisted; the full refresh after a restart refills it.
 **Refreshes and their cost.** No method in scope lists a workspace's
 posters, so a full refresh reports the posters `recall` knows. A **full
 refresh**, once per `poster_refresh_period` (30 minutes by default), looks
-every requested ID up again, paced at the tier floors; it is the only path by
-which a rename arrives. An **observed refresh** answers from the directory,
-so at steady state a lookup is made only for an ID new to it.
+every requested ID up again, subject to the
+[cap](#one-client-counted-and-paced); it is the only path by which a rename
+arrives. An **observed refresh** answers from the directory, so at steady
+state a lookup is made only for an ID new to it.
 
 **Failed lookups.** Two kinds:
 

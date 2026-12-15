@@ -43,12 +43,13 @@
 //     again only through Reauthenticate (ingest.Reauthenticator), which
 //     the cycle runner calls at most once every 5 minutes after an auth
 //     failure. No error or health detail carries the token.
-//   - Pacing: each method is paced to at most its tier floor
-//     (Tier.Floor) in any one-minute window [t, t+1m) on the injectable
-//     clock. A burst waits rather than exceeds the floor, so a cycle may
-//     stretch; cycles never overlap. The steady-state target of half the
-//     floor (Tier.SteadyTarget) is a measured budget, not something the
-//     pacer enforces.
+//   - Pacing: each method is paced to at most half its tier floor
+//     (Tier.Cap) in any one-minute window [t, t+1m) on the injectable
+//     clock. A burst waits for room under the cap, so a cycle may stretch;
+//     cycles never overlap. Every new client waits one RateWindow from
+//     construction before sending any request, including auth.test.
+//     Time elapsed before the first call counts toward that wait;
+//     ordinary reauthentication does not restart it.
 //   - Retry-After: an HTTP 429 holds that method, and only that method,
 //     until its Retry-After has elapsed on the clock; the limited call is
 //     then retried, never skipped. Each 429 is reported to

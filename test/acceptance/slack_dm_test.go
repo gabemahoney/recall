@@ -76,6 +76,7 @@ import (
 	"github.com/gabemahoney/recall/internal/connector"
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/coretype"
+	"github.com/gabemahoney/recall/internal/ingest/slack/slackconn"
 	"github.com/gabemahoney/recall/testkit"
 	"github.com/gabemahoney/recall/testkit/fakeslack"
 )
@@ -86,8 +87,8 @@ const (
 	slackDMCycleStep = config.DefaultConnectorCycleInterval
 
 	// slackDMServedMaxAge is the served deployment's membership_max_age:
-	// longer than the prepared span, so every snapshot the preparation
-	// took is fresh when serve reads it.
+	// longer than the prepared span. Snapshot freshness is also checked
+	// against wall time before serving.
 	slackDMServedMaxAge = time.Hour
 
 	// slackDMPageK is the page size of every served read: larger than
@@ -139,7 +140,7 @@ type slackDMDeployment struct {
 }
 
 // prepareSlackDMDeployment prepares the roster deployment in process on
-// a clock that ends one cycle step before the wall clock: cycles one
+// a clock that ends at least one cycle step before the wall clock: cycles one
 // cycle_interval apart over a full poster-refresh period (a full refresh
 // at the start and one at its end), the queues drained; then serves the
 // state. Cycle times are stored to the second, so the step left before
@@ -149,7 +150,9 @@ func prepareSlackDMDeployment(t *testing.T) *slackDMDeployment {
 	t.Helper()
 	refresh := testkit.SlackDefaultSettings.PosterRefreshPeriod
 	span := refresh + slackDMCycleStep
-	clock := testkit.SlackPrepareClock(span + slackDMCycleStep)
+	// Allow the initial creation wait and a final cap wait in addition
+	// to the refresh span and the cycle-step margin before wall time.
+	clock := testkit.SlackPrepareClock(span + 2*slackconn.RateWindow + slackDMCycleStep)
 	start := clock.Now()
 	vis := testkit.SlackDMVisibility(slackDMServedMaxAge)
 	h := testkit.Load(t, testkit.Options{
@@ -162,6 +165,7 @@ func prepareSlackDMDeployment(t *testing.T) *slackDMDeployment {
 		},
 	})
 	sh := h.Slack
+	refreshAt := clock.Now()
 	// Each DM family DM holds one message, and a single item is never a
 	// chunk: two follow-ups by the partner, a microsecond apart, give each
 	// roster DM a chunk for the chunk legs.
@@ -176,8 +180,10 @@ func prepareSlackDMDeployment(t *testing.T) *slackDMDeployment {
 				Text: testkit.SlackDMToken(dm) + " " + fakeslack.MessageToken(key)})
 		}
 	}
-	for clock.Now().Before(start.Add(span)) {
-		clock.Advance(slackDMCycleStep)
+	// Schedule from the completed initial refresh. Pacing sleeps count
+	// toward elapsed time rather than accumulating on top of each step.
+	for next := refreshAt.Add(slackDMCycleStep); !next.After(refreshAt.Add(span)); next = next.Add(slackDMCycleStep) {
+		clock.Advance(max(0, next.Sub(clock.Now())))
 		sh.Cycle(t)
 	}
 	fullAfterPeriod := false
@@ -185,7 +191,7 @@ func prepareSlackDMDeployment(t *testing.T) *slackDMDeployment {
 		if rep.InstanceError != nil {
 			t.Fatalf("premise: cycle at %s failed: %v", rep.Started, rep.InstanceError)
 		}
-		if rep.PosterRefresh == connector.PosterRefreshFull && !rep.Started.Before(start.Add(refresh)) {
+		if rep.PosterRefresh == connector.PosterRefreshFull && !rep.Started.Before(refreshAt.Add(refresh)) {
 			fullAfterPeriod = true
 		}
 	}
@@ -216,6 +222,16 @@ func prepareSlackDMDeployment(t *testing.T) *slackDMDeployment {
 	}
 
 	d.prepared, _ = sh.Health(t)
+	if margin := time.Since(clock.Now()); margin < slackDMCycleStep {
+		t.Fatalf("premise: prepared clock leaves %s before wall time; want at least one cycle step %s", margin, slackDMCycleStep)
+	}
+	for _, conv := range testkit.SlackDMRosterConversations() {
+		snap, ok, err := sh.Instance().MembershipSnapshot(t.Context(), conv)
+		if err != nil || !ok || !snap.LastAttemptOK || !snap.Complete || time.Since(snap.LastSuccessfulAt) >= slackDMServedMaxAge {
+			t.Fatalf("premise: %s membership is not complete and fresh at wall time: %+v, present %v, err %v", conv, snap, ok, err)
+		}
+	}
+	t.Logf("prepared roster advanced %s including pacing; wall-clock margin %s", clock.Now().Sub(start), time.Since(clock.Now()))
 	srv, err := sh.ServeState(t, testkit.ServeOptions{Env: connectorServeEnv(t)})
 	if err != nil {
 		t.Fatalf("SlackHarness.ServeState: %v", err)
@@ -254,23 +270,23 @@ func TestSlackDM_ServedRoster(t *testing.T) {
 	})
 }
 
-// waitSlackDMServedCycle waits, up to connectorWaitTimeout, until serve
+// waitSlackDMServedCycle waits, up to slackCycleWaitTimeout, until serve
 // has completed its own first cycle over the prepared state, with a full
 // poster refresh (a new process's first): the instance's recorded last
 // successful cycle and last full poster refresh both pass the
 // preparation's.
 func waitSlackDMServedCycle(t *testing.T, d *slackDMDeployment) {
 	t.Helper()
-	deadline := time.Now().Add(connectorWaitTimeout)
+	deadline := time.Now().Add(slackCycleWaitTimeout)
 	for {
 		h, ok := d.sh.Health(t)
 		if ok && h.LastSuccessfulCycleAt.After(d.prepared.LastSuccessfulCycleAt) &&
 			h.LastFullPosterRefreshAt.After(d.prepared.LastFullPosterRefreshAt) {
 			return
 		}
-		if time.Now().After(deadline) {
+		if time.Now().After(deadline) || t.Context().Err() != nil {
 			t.Fatalf("premise: serve completed no cycle with a full poster refresh within %s; health %+v, prepared %+v\n--- serve output ---\n%s",
-				connectorWaitTimeout, h, d.prepared, d.srv.Output.String())
+				slackCycleWaitTimeout, h, d.prepared, d.srv.Output.String())
 		}
 		time.Sleep(connectorPollInterval)
 	}

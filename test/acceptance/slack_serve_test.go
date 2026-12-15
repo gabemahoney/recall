@@ -56,9 +56,6 @@ type slackServeRow struct {
 func TestSlackServe_AdminStatusListsTheAllowlistedChannels(t *testing.T) {
 	t.Parallel()
 	env := connectorServeEnv(t)
-	ctx, cancel := context.WithTimeout(context.Background(), connectorServeTimeout)
-	defer cancel()
-
 	srv, err := testkit.StartSlackServe(t, testkit.SlackServeOptions{Serve: testkit.ServeOptions{Env: env}})
 	if err != nil {
 		t.Fatalf("testkit.StartSlackServe: %v", err)
@@ -79,7 +76,9 @@ func TestSlackServe_AdminStatusListsTheAllowlistedChannels(t *testing.T) {
 
 	// The cycle records its request counts after its health, so the
 	// wait is for both.
-	deadline := time.Now().Add(connectorWaitTimeout)
+	ctx, cancel := context.WithTimeout(t.Context(), slackCycleWaitTimeout)
+	defer cancel()
+	deadline := time.Now().Add(slackCycleWaitTimeout)
 	for {
 		st, err := testkit.RunCLIStatusCaller(ctx, srv.ServeHarness, admin)
 		if err == nil && reflect.DeepEqual(slackServeRows(st), want) && maps.Equal(requestCountsOf(st, testkit.ConnectorsInstanceWork), srv.Fake.Counts()) {
@@ -87,12 +86,14 @@ func TestSlackServe_AdminStatusListsTheAllowlistedChannels(t *testing.T) {
 		}
 		if time.Now().After(deadline) || ctx.Err() != nil {
 			t.Fatalf("admin status never listed the allowlisted channels within %s; last rows %v (err %v)\n--- serve output ---\n%s",
-				connectorWaitTimeout, slackServeRows(st), err, srv.Output.String())
+				slackCycleWaitTimeout, slackServeRows(st), err, srv.Output.String())
 		}
 		time.Sleep(connectorPollInterval)
 	}
 
-	statuses, err := statusUntilProbesAnswer(t, ctx, srv.ServeHarness, admin, connectorBlockMissing)
+	readCtx, readCancel := context.WithTimeout(t.Context(), connectorServeTimeout)
+	defer readCancel()
+	statuses, err := statusUntilProbesAnswer(t, readCtx, srv.ServeHarness, admin, connectorBlockMissing)
 	if err != nil {
 		t.Fatalf("cross-surface admin status: %v\n--- serve output ---\n%s", err, srv.Output.String())
 	}

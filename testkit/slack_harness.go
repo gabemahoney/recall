@@ -38,11 +38,12 @@ package testkit
 // build it, so the connector block shows the instance's health, thread
 // windows and (admin only) request counts.
 //
-// The harness clock moves only when the test moves it. Requests do not
-// move it unless SlackOptions.RequestClockStep is set: each Web API
-// request then advances it by that step as it is sent, so a cycle takes
-// clock time and the runner's backfill budget can end it early (a
-// multi-cycle backfill).
+// The harness clock moves when the test moves it and when the client
+// sleeps on it: its creation wait, cap waits and Retry-After holds
+// advance it without wall-clock waiting. SlackOptions.RequestClockStep
+// adds a per-request step: each Web API request then advances the clock
+// by that step as it is sent, so a cycle's requests take clock time and
+// the runner's backfill budget can end it early (a multi-cycle backfill).
 //
 // # Served: StartSlackServe
 //
@@ -176,8 +177,9 @@ type SlackOptions struct {
 	// RequestClockStep, when positive, advances Clock by this step as
 	// each Web API request is sent (wrapping the client's Transport,
 	// after Client has run), so a cycle's requests take clock time and
-	// Settings.BackfillBudget can end a backfill cycle early. Zero
-	// leaves the clock still during a cycle. Must not be negative.
+	// Settings.BackfillBudget can end a backfill cycle early. Zero adds
+	// no per-request step; the client's own waits still advance the
+	// clock. Must not be negative.
 	RequestClockStep time.Duration
 
 	// NoRescan builds the connector with no trailing rescan (its

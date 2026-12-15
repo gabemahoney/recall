@@ -124,10 +124,12 @@ again: an edit replaces the searchable text, and a message deleted in Slack
 is deleted from recall. A conversation is rescanned only once its backfill
 is complete.
 
-- **The bound.** An edit or delete inside the window shows within the
-  rescan period plus one cycle: about 17 minutes at the defaults (`15m` plus
-  a `cycle_interval` of `2m`). A shorter `rescan_period` or `cycle_interval`
-  shortens the bound and costs more requests per hour; a longer
+- **Expected timing.** When cycles fit `cycle_interval`, an edit or delete
+  inside the window normally shows within the rescan period plus one
+  interval: about 17 minutes at the defaults (`15m` plus `2m`). See
+  [cycle timing](../architecture/ingester-slack.md#cycle-timing) for delays.
+  A shorter `rescan_period` or `cycle_interval` reduces this nominal latency
+  and costs more requests per hour; a longer
   `rescan_window` reaches older edits and deletes and costs more requests
   per rescan.
 - **The cost.** Each rescan reads `conversations.history` over the window
@@ -175,9 +177,11 @@ counts show that the per-cycle re-read does not fit the budget.
    ```
 
    Coverage does not change: the part of the horizon older than D is
-   re-read once per `rescan_period`, so a reply to a thread older than D but
-   inside the horizon lands within the rescan period plus one cycle, about
-   17 minutes at the defaults, instead of within a cycle
+   re-read once per `rescan_period`. When
+   [cycles fit their interval](../architecture/ingester-slack.md#cycle-timing),
+   a reply to a thread older than D but inside the horizon normally lands
+   within the rescan period plus one interval, about 17 minutes at the
+   defaults, instead of within an interval
    ([Replies to threads older than D](../reference/connector-deployments.md#replies-to-threads-older-than-d)).
 3. **Restart serve.** The new D applies only after
    `recall supervise restart serve`.
@@ -205,41 +209,47 @@ relies on these tiers, re-verified on 2026-10-07 against Slack's rate-limits
 page, the May-2025 rate-limit change for apps not approved for the Slack
 Marketplace, and each method's reference page:
 
-| Method | Slack tier | Floor (requests per minute) | Steady-state limit (requests per 60 minutes) |
-|--------|-----------|-----------------------------|-----------------------------------------------|
-| `auth.test` | Special | 100 | 3000 |
-| `bots.info` | Tier 3 | 50 | 1500 |
-| `conversations.history` | Tier 3 | 50 | 1500 |
-| `conversations.info` | Tier 3 | 50 | 1500 |
-| `conversations.members` | Tier 4 | 100 | 3000 |
-| `conversations.replies` | Tier 3 | 50 | 1500 |
-| `users.conversations` | Tier 3 | 50 | 1500 |
-| `users.info` | Tier 4 | 100 | 3000 |
+| Method | Slack tier | Floor (requests per minute) | Enforced cap (requests per rolling minute) | 60-minute comparison (derived) |
+|--------|-----------|-----------------------------|-------------------------------------------|-------------------------------|
+| `auth.test` | Special | 100 | 50 | 3000 |
+| `bots.info` | Tier 3 | 50 | 25 | 1500 |
+| `conversations.history` | Tier 3 | 50 | 25 | 1500 |
+| `conversations.info` | Tier 3 | 50 | 25 | 1500 |
+| `conversations.members` | Tier 4 | 100 | 50 | 3000 |
+| `conversations.replies` | Tier 3 | 50 | 25 | 1500 |
+| `users.conversations` | Tier 3 | 50 | 25 | 1500 |
+| `users.info` | Tier 4 | 100 | 50 | 3000 |
 
 The connector app is an internal app, so it is exempt from the May-2025 cut,
 which limits `conversations.history` and `conversations.replies` to one
 request per minute only for commercially distributed apps not approved for
 the Marketplace. Slack states `auth.test` as "hundreds of requests per
-minute"; recall uses the Tier 4 floor for it. The connector paces every
-method to at most its floor in any one minute: a burst waits rather than
-exceeds the floor, so a cycle may stretch.
+minute"; recall uses the Tier 4 floor for it.
+
+recall enforces half the floor per method and token/client in every rolling
+one-minute window. Backfill, full poster refreshes, rescans, authentication
+attempts and retries all use this cap. Every sent attempt consumes room,
+including Slack errors, HTTP 429s, server errors and network failures. A
+request waits for room, so bursts can stretch a cycle; cycles never overlap.
+The hourly figures are derived comparisons: 60 times the minute cap.
+Status's UTC-minute counts and hourly totals are observations; they neither
+define nor prove the rolling cap.
+
+**The first request waits until one minute after client creation.** This
+includes `auth.test`, at serve start and after a recovered-panic connector
+rebuild. Time elapsed before the first call counts toward that minute;
+ordinary reauthentication does not restart it. There is no bypass setting.
 
 ## The request budget
 
-- **Steady state:** each method stays at or below half its tier floor,
-  judged on its count over the last 60 minutes: `last_60_minutes` at or
-  below the steady-state limit in the table, which is 30 times the floor.
-- **Bursts:** the backfill and the full poster refresh may reach the floor
-  in a single minute (`busiest_minute`), never more. The full refresh runs
-  every `poster_refresh_period` (default `30m`) and costs one `users.info`
-  per known user poster and one `bots.info` per known bot-ID poster. If
-  `users.info` or `bots.info` stays above its steady-state limit because
-  many posters are known, raise `poster_refresh_period`
-  ([Cycle settings](connectors.md#cycle-settings)). This also delays
-  renames: the full refresh is the only way a poster's new name reaches
-  recall.
-- **Every request counts:** successes, Slack errors, HTTP 429s, server
-  errors, network failures and retries alike.
+The [cap](#rate-limits) applies during backfill and refreshes as well as
+steady state. The full poster refresh runs every `poster_refresh_period`
+(default `30m`) and costs one `users.info` per known user poster and one
+`bots.info` per known bot-ID poster. Many known posters can stretch the
+cycle while these calls wait for room. Raising `poster_refresh_period`
+reduces their hourly cost ([Cycle settings](connectors.md#cycle-settings))
+but delays renames: the full refresh is the only way a poster's new name
+reaches recall.
 
 What a steady-state cycle costs, per included channel: one
 `conversations.info`; one `conversations.history` per 200 top-level messages
@@ -251,10 +261,10 @@ only when recall does not yet know the name. `auth.test` is called once when
 the instance first authenticates and once per authentication retry. Once per
 `rescan_period`, each included conversation also costs its rescan's requests
 and, with D shorter than the horizon, the re-read of the horizon older than
-D. To compare these costs with the 60-minute limits, multiply a per-cycle
-cost by the cycles per hour (30 at the default `cycle_interval` of `2m`) and
-a per-period cost by the periods per hour (4 at the default `rescan_period`
-of `15m`). This is arithmetic on the defaults, not a measurement.
+D. To compare these costs with the derived 60-minute figures, multiply a
+per-cycle cost by the cycles per hour (30 at the default `cycle_interval` of
+`2m`) and a per-period cost by the periods per hour (4 at the default
+`rescan_period` of `15m`). This is arithmetic on the defaults, not a measurement.
 
 ## Reading the request counts
 
@@ -277,8 +287,10 @@ in progress is not yet included. Every field is described in
   `"rate_limited": true`) until a cycle meets no limit or a successful
   panic health write
   ([ingester-serve.md, Isolation and restart](../architecture/ingester-serve.md#isolation-and-restart))
-  clears it. The connector already holds each method to its floor, so
-  repeated 429s on a method whose counts are within the budget mean Slack's
+  clears it. Waiting for room under the local [cap](#rate-limits) alone
+  does not set `rate_limited`. The Retry-After hold applies only to that
+  method on this client, and retries still need room under the cap; the hold
+  does not clear earlier requests. Repeated 429s can mean Slack's
   real limit is lower than the documented tier, or something else shares
   the app's limit; re-check the tiers ([Rate limits](#rate-limits)).
 - **`auth`:** Slack refused the token, or the secrets file has no valid
@@ -304,8 +316,8 @@ in progress is not yet included. Every field is described in
 Once every included conversation's backfill is `complete` in the
 [admin status check](health-checks.md#admin-status-check), let the instance
 run for at least 60 minutes, then read the request counts as admin. For each
-method, compare `last_60_minutes` with its steady-state limit and
-`busiest_minute` with its floor ([Rate limits](#rate-limits)). A 60-minute
+method, compare `last_60_minutes` with the derived 60-minute comparison and
+`busiest_minute` with its enforced half-floor cap ([Rate limits](#rate-limits)). A 60-minute
 window that contains a full poster refresh is part of steady state. Record
 the counts and the comparison in the rollout notes, never in the repo. When
 the per-cycle thread re-read does not fit, lower D

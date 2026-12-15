@@ -191,8 +191,8 @@ import (
 
 const (
 	// neverExposedTimeout bounds one step of the serve test on one
-	// context (neverExposedContext): a deployment's serve work (the Slack
-	// token part restarts its own three times) or one battery step, and
+	// context (neverExposedContext): a deployment's serve work or one
+	// battery step (including each Slack token phase's reads), and
 	// their surface calls. The membership reads' serve bounds each of its
 	// steps with its own membershipStepCtx.
 	neverExposedTimeout = 5 * time.Minute
@@ -2542,7 +2542,7 @@ func sweepSlackPhase(t *testing.T, ctx context.Context, sw *neverExposedSweep, v
 // (sweepSlackPhase) once its state shows, and finally the state
 // directory and the log tables. The sweep looks for every token, the
 // deployment's admin secret and every value of the test.
-func driveSlackToken(t *testing.T, ctx context.Context, sw *neverExposedSweep, v neverExposedValues, env []string) {
+func driveSlackToken(t *testing.T, sw *neverExposedSweep, v neverExposedValues, env []string) {
 	t.Helper()
 	wrong := testkit.NewSlackWrongShapeToken(t, testkit.SlackTokenBot)
 	fresh := testkit.NewSlackUserToken(t)
@@ -2562,8 +2562,11 @@ func driveSlackToken(t *testing.T, ctx context.Context, sw *neverExposedSweep, v
 	phase := func(name, state string, token testkit.TestSecret, last bool) {
 		t.Helper()
 		positiveControl(t, name+" secrets file", srv.Secrets.Path, token)
-		waitSlackEntry(t, ctx, srv, admin, name+": state "+state, func(e availability.ConnectorStatus) bool { return e.State == state })
-		sweepSlackPhase(t, ctx, ssw, v, srv, name, last)
+		// Each valid-token generation waits a real RateWindow. Neither
+		// earlier phases nor restart/build work spend this cycle's budget;
+		// the read battery then gets an independent operation context.
+		waitSlackEntry(t, t.Context(), srv, admin, name+": state "+state, func(e availability.ConnectorStatus) bool { return e.State == state })
+		sweepSlackPhase(t, neverExposedContext(t), ssw, v, srv, name, last)
 	}
 
 	phase("wrong-prefix token", string(ingest.ClassAuth), wrong, false)
@@ -2582,7 +2585,7 @@ func driveSlackToken(t *testing.T, ctx context.Context, sw *neverExposedSweep, v
 	phase("rotated token", testkit.ConnectorStateOK, fresh, true)
 
 	ssw.tree(t, "slack token state directory", srv.StateDir)
-	q, r, res, inv := ssw.logTables(t, ctx, srv.StateDir)
+	q, r, res, inv := ssw.logTables(t, neverExposedContext(t), srv.StateDir)
 	if q == 0 || r == 0 || res == 0 || inv == 0 {
 		t.Errorf("slack token: query_log %d rows (%d refused), query_results %d, invocation_log %d; want each non-zero so the table sweep is not vacuous", q, r, res, inv)
 	}
@@ -2751,7 +2754,7 @@ func TestSecretsNeverExposed_ServeAndSurfaces(t *testing.T) {
 
 	t.Run("slack token", func(t *testing.T) {
 		t.Parallel()
-		driveSlackToken(t, neverExposedContext(t), sw, v, env)
+		driveSlackToken(t, sw, v, env)
 	})
 
 	t.Run("membership reads", func(t *testing.T) {

@@ -24,6 +24,9 @@ package slackconn_test
 //   - a thread Slack no longer has (thread_not_found on its replies) is
 //     dropped: the backfill completes with no error and its replies are
 //     neither stored nor counted.
+//   - sustained capped traffic, including whole multi-page threads,
+//     full poster refreshes, retries and a rescan, preserves membership
+//     freshness at every injected-time boundary within the cycle budget.
 //
 // Expected sets derive from the fake's scenario (fakeslack constants),
 // never pinned numbers.
@@ -43,6 +46,7 @@ import (
 	"time"
 
 	"github.com/gabemahoney/recall/internal/availability"
+	"github.com/gabemahoney/recall/internal/config"
 	"github.com/gabemahoney/recall/internal/connector"
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/coretype"
@@ -442,4 +446,222 @@ func TestBackfill_ThreadSlackNoLongerHasIsDropped(t *testing.T) {
 	}
 	wantFetchedEqualsStored(t, s, fakeslack.ChannelPrivate, wantStored(t, s, fakeslack.ChannelPrivate, 0, fakeslack.MsgPrivateReply))
 	wantFetchedEqualsStored(t, s, fakeslack.ChannelPublic, wantStored(t, s, fakeslack.ChannelPublic, 0))
+}
+
+func TestBackfill_CappedLoadKeepsMembershipFresh(t *testing.T) {
+	t.Parallel()
+	historyTier, _ := slackconn.TierOf(slackconn.MethodConversationsHistory)
+	replyTier, _ := slackconn.TierOf(slackconn.MethodConversationsReplies)
+	replyPages := 2*replyTier.Cap() + 1
+	sc := fakeslack.RateScenario(historyTier.Cap()+1, replyPages)
+	channels := append(append([]string{}, allowlisted...), fakeslack.RateChannels...)
+	sort.Strings(channels)
+	o := multiCycleOptions()
+	o.Fake.Scenario = &sc
+	o.Instance = []testkit.SlackInstanceOption{testkit.SlackChannels(channels...)}
+	o.Settings.BackfillBudget = slackconn.RateWindow
+	o.Settings.PosterRefreshPeriod = 0 // include full directory work in every cycle
+	s := loadSlack(t, o)
+	// Establish real successful snapshots before measuring age. Gating only
+	// message emission leaves all history to backfill under observation.
+	s.Gate.Close()
+	initial := s.Cycle(t)
+	if !initial.Gated || !reflect.DeepEqual(initial.MembershipRefreshed, channels) {
+		t.Fatalf("initial snapshot setup: gated %v, refreshed %v", initial.Gated, initial.MembershipRefreshed)
+	}
+	s.Gate.Open()
+	s.Fake.AdvancePhase(t)
+	s.Fake.RateLimitNext(t, slackconn.MethodConversationsHistory, 1, 1)
+	s.Fake.RateLimitNext(t, slackconn.MethodConversationsReplies, 1, 1)
+
+	// Cycle budget arithmetic: T <= membership/poster/poll work + backfill
+	// budget + one in-flight Fetch. One thread remains one whole Fetch.
+	// Allow all reply pages' request work and a window per cap-sized batch,
+	// plus one retry/hold; steady polling may include the same full rescan.
+	fetchBound := time.Duration((replyPages+replyTier.Cap()-1)/replyTier.Cap())*slackconn.RateWindow +
+		time.Duration(replyPages+2)*o.RequestClockStep + time.Second
+	otherWorkBound := fetchBound + 2*slackconn.RateWindow
+	cycleBound := otherWorkBound + o.Settings.BackfillBudget + fetchBound
+	if max(config.DefaultConnectorCycleInterval, cycleBound) >= s.Settings.MembershipMaxAge {
+		t.Fatalf("workload exceeds freshness envelope: interval %v, cycle bound %v, max age %v",
+			config.DefaultConnectorCycleInterval, cycleBound, s.Settings.MembershipMaxAge)
+	}
+	lastStamp := map[string]time.Time{}
+	refreshes := map[string][]time.Time{}
+	for _, ch := range channels {
+		lastStamp[ch] = snapshot(t, s, ch).LastSuccessfulAt
+	}
+	samples, maxAge := 0, time.Duration(0)
+	observe := func(now time.Time) {
+		for _, ch := range channels {
+			snap := snapshot(t, s, ch)
+			age := now.Sub(snap.LastSuccessfulAt)
+			if !snap.Complete || !snap.LastAttemptOK || snap.LastSuccessfulAt.IsZero() || age < 0 || age >= s.Settings.MembershipMaxAge {
+				t.Fatalf("%s: snapshot %+v at %v, age %v; want fresh throughout backfill", ch, snap, now, age)
+			}
+			maxAge = max(maxAge, age)
+			if snap.LastSuccessfulAt != lastStamp[ch] {
+				refreshes[ch] = append(refreshes[ch], snap.LastSuccessfulAt)
+				lastStamp[ch] = snap.LastSuccessfulAt
+			}
+		}
+		samples++
+	}
+	s.Clock.ObserveAdvances(observe)
+	defer s.Clock.ObserveAdvances(nil)
+	observe(s.Clock.Now())
+
+	deadline := time.Now().Add(testkit.ProbeBackstopTimeout)
+	var measured []connector.CycleReport
+	lastStart := initial.Started
+	runCycle := func() []fakeslack.Request {
+		// Match Runner.Run's start-to-start schedule, including overruns.
+		if wait := lastStart.Add(config.DefaultConnectorCycleInterval).Sub(s.Clock.Now()); wait > 0 {
+			s.Clock.Advance(wait)
+		}
+		before := len(s.Fake.Requests())
+		rep := s.Cycle(t)
+		lastStart = rep.Started
+		measured = append(measured, rep)
+		observe(s.Clock.Now())
+		if rep.InstanceError != nil || len(rep.ConversationErrors) != 0 || rep.Aborted {
+			t.Fatalf("cycle failed: instance %v, conversations %v, aborted %v", rep.InstanceError, rep.ConversationErrors, rep.Aborted)
+		}
+		if !reflect.DeepEqual(rep.MembershipRefreshed, channels) || rep.PosterRefresh != connector.PosterRefreshFull {
+			t.Fatalf("cycle omitted membership/full posters: refreshed %v, posters %q", rep.MembershipRefreshed, rep.PosterRefresh)
+		}
+		spent := s.Clock.Now().Sub(rep.Started)
+		if spent > cycleBound || spent-rep.BackfillSpent > otherWorkBound || rep.BackfillSpent > o.Settings.BackfillBudget+fetchBound {
+			t.Fatalf("cycle outside stated budget: total %v, backfill %v, bounds total %v, other %v, in-flight %v",
+				spent, rep.BackfillSpent, cycleBound, otherWorkBound, fetchBound)
+		}
+		reqs := s.Fake.Requests()[before:]
+		lastMembers := map[string]fakeslack.Request{}
+		for _, q := range reqs {
+			if q.Method == slackconn.MethodConversationsMembers {
+				lastMembers[q.Channel] = q
+			}
+		}
+		for _, ch := range channels {
+			q, ok := lastMembers[ch]
+			stamps := refreshes[ch]
+			if !ok || len(stamps) != len(measured) || !stamps[len(stamps)-1].Equal(q.At) {
+				t.Fatalf("%s: persisted refreshes %v do not match completed membership request at %v", ch, stamps, q.At)
+			}
+			for _, later := range reqs {
+				switch later.Method {
+				case slackconn.MethodUsersInfo, slackconn.MethodBotsInfo, slackconn.MethodConversationsHistory, slackconn.MethodConversationsReplies:
+					if later.Seq <= q.Seq {
+						t.Fatalf("%s: %s ran before all membership snapshots completed", ch, later.Method)
+					}
+				}
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for capped backfill/rescan progress")
+		}
+		return reqs
+	}
+	for {
+		runCycle()
+		done := true
+		for _, ch := range channels {
+			st, ok := s.IngestState(t, ch)
+			done = done && ok && st.BackfillComplete
+		}
+		if done {
+			break
+		}
+	}
+	backfillCycles := len(measured)
+	if backfillCycles < 3 || samples <= backfillCycles || maxAge < slackconn.RateWindow {
+		t.Fatalf("insufficient sustained/freshness pressure: cycles %d, observations %d, max age %v", backfillCycles, samples, maxAge)
+	}
+	// Compare exact scenario-derived sets before and after a real rescan.
+	checkStored := func(deleted bool) {
+		for _, ch := range channels {
+			want := map[string]fakeslack.Message{}
+			for _, m := range sc.Messages {
+				if m.Channel != ch || m.Phase > 1 || namedSkipped[m.Key] || deleted && m.Key == fakeslack.RateRescanTarget {
+					continue
+				}
+				want[extID(ch, s.Fake.MustTS(t, m.Key))] = m
+			}
+			wantFetchedEqualsStored(t, s, ch, want)
+		}
+	}
+	checkStored(false)
+	runCycle() // first steady pass completes the initial rescan
+	s.Fake.DeleteMessage(t, fakeslack.RateRescanTarget)
+	for {
+		runCycle()
+		if measured[len(measured)-1].PresenceDeleted > 0 {
+			break
+		}
+	}
+	s.DrainQueues(t)
+	checkStored(true)
+	deleted := 0
+	for _, rep := range measured {
+		deleted += rep.PresenceDeleted
+	}
+	if deleted != 1 || !measured[0].RateLimited {
+		t.Fatalf("missing workload paths: presence deletes %d, first cycle rate-limited %v", deleted, measured[0].RateLimited)
+	}
+
+	reqs := s.Fake.Requests()
+	byMethod := map[string][]time.Time{}
+	failures := map[string]int{}
+	for i, q := range reqs {
+		byMethod[q.Method] = append(byMethod[q.Method], q.At)
+		if q.Status == 429 {
+			failures[q.Method]++
+			if i+1 >= len(reqs) || reqs[i+1].Method != q.Method || reqs[i+1].Status != 200 || reqs[i+1].Channel != q.Channel || reqs[i+1].TS != q.TS || reqs[i+1].Cursor != q.Cursor {
+				t.Fatalf("%s: injected 429 was not followed by its successful retry", q.Method)
+			}
+		}
+	}
+	for method, times := range byMethod {
+		tier, ok := slackconn.TierOf(method)
+		if !ok || maxInRollingWindow(times, slackconn.RateWindow) > tier.Cap() {
+			t.Errorf("%s: maximum rolling count %d exceeds derived cap %d", method, maxInRollingWindow(times, slackconn.RateWindow), tier.Cap())
+		}
+	}
+	for _, method := range []string{slackconn.MethodConversationsHistory, slackconn.MethodConversationsReplies} {
+		tier, _ := slackconn.TierOf(method)
+		times := byMethod[method]
+		// Count disjoint saturated windows anchored at actual requests.
+		saturated, end := 0, time.Time{}
+		for i, at := range times {
+			if !at.Before(end) && i+tier.Cap() <= len(times) && times[i+tier.Cap()-1].Before(at.Add(slackconn.RateWindow)) {
+				saturated++
+				end = at.Add(slackconn.RateWindow)
+			}
+		}
+		if failures[method] != 1 || saturated < 3 {
+			t.Errorf("%s: want retry and binding cap across several windows; requests %d, 429s %d, saturated windows %d, cap %d",
+				method, len(times), failures[method], saturated, tier.Cap())
+		}
+		t.Logf("%s: %d attempts, %d saturated disjoint windows at derived cap %d", method, len(times), saturated, tier.Cap())
+	}
+	// The long thread's first read stays contiguous across all reply pages
+	// and crosses a cap wait; membership cannot run in the middle of Fetch.
+	root := s.Fake.MustTS(t, fakeslack.RateLongThread)
+	var thread []fakeslack.Request
+	for _, q := range reqs {
+		if q.Method == slackconn.MethodConversationsReplies && q.TS == root && q.Channel == fakeslack.RateChannels[0] {
+			if len(thread) > 0 && q.Cursor == "" && thread[len(thread)-1].Status == 200 {
+				break
+			}
+			thread = append(thread, q)
+		}
+	}
+	if len(thread) < replyPages || thread[len(thread)-1].At.Sub(thread[0].At) < 2*slackconn.RateWindow {
+		t.Fatalf("long new-reply Fetch did not span the intended cap windows: %d pages", len(thread))
+	}
+	if thread[len(thread)-1].Seq-thread[0].Seq+1 != len(thread) {
+		t.Fatal("other requests interleaved with the long thread Fetch")
+	}
+	t.Logf("backfill cycles %d; time-boundary observations %d; maximum membership age %v; cycle bound %v < max age %v",
+		backfillCycles, samples, maxAge, cycleBound, s.Settings.MembershipMaxAge)
 }

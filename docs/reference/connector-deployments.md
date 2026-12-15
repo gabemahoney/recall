@@ -219,9 +219,10 @@ For a `kind: slack` instance, edits and deletes of messages older than the
 rescan window are never picked up. A trailing rescan re-reads each
 conversation's last `rescan_window` (7 days by default), messages and thread
 replies, once per `rescan_period` (15 minutes by default): an edit replaces the
-searchable text, and a message deleted at the source is deleted from recall,
-within the rescan period plus one `cycle_interval`, about 17 minutes at the
-defaults. Status shows both settings per instance.
+searchable text, and a message deleted at the source is deleted from recall.
+When [cycles fit their interval](../architecture/ingester-slack.md#cycle-timing),
+this normally takes the rescan period plus one `cycle_interval`, about
+17 minutes at the defaults. Status shows both settings per instance.
 
 ### Replies to threads older than D
 
@@ -230,6 +231,8 @@ picks up new replies in threads whose parent lies inside the newest D. D is
 never longer than the horizon and equals it by default. Under the
 older band fallback
 ([ingester-slack-history.md, Older band fallback](../architecture/ingester-slack-history.md#older-band-fallback)) D is
-shorter, and a reply to a thread older than D is findable within the rescan
-period plus one cycle, about 17 minutes at the defaults, because the rest of
-the horizon is re-read once per `rescan_period`. Status shows D per instance.
+shorter, and the rest of the horizon is re-read once per `rescan_period`.
+When [cycles fit their interval](../architecture/ingester-slack.md#cycle-timing),
+a reply to a thread older than D but inside the horizon is normally findable
+within the rescan period plus one `cycle_interval`, about 17 minutes at the
+defaults. Status shows D per instance.

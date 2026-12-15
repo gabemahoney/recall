@@ -516,7 +516,9 @@ func TestDMSelection_OwnDMMembershipDoesNotCount(t *testing.T) {
 		t.Fatalf("precondition: %s not listed", fakeslack.DMBotAdd)
 	}
 	cur, _ := currentMembers(t, s, fakeslack.DMBotAdd)
-	if snap := snapshot(t, s, fakeslack.DMBotAdd); !snap.LastSuccessfulAt.Equal(s.Clock.Now().Truncate(time.Second)) ||
+	snap := snapshot(t, s, fakeslack.DMBotAdd)
+	age := s.Clock.Now().Sub(snap.LastSuccessfulAt)
+	if !snap.Complete || !snap.LastAttemptOK || snap.LastSuccessfulAt.IsZero() || age < 0 || age >= s.Settings.MembershipMaxAge ||
 		!slices.Contains(cur, pid(t, fakeslack.UserDMBotAdd)) {
 		t.Fatalf("precondition: DM membership %v, snapshot %+v at %v; want fresh with the bot current", cur, snap, s.Clock.Now())
 	}

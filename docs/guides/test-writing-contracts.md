@@ -181,9 +181,11 @@ The rules the tests check are in
   - A served test reaches the fake only through
     `ServeOptions.ConnectorBaseURL`; `HermeticRecallEnv` strips
     `RECALL_CONNECTOR_BASE_URL` from every other serve.
-  - The harness clock moves only when the test moves it. A backfill spread
-    over several cycles sets `SlackOptions.RequestClockStep` so the budget
-    bites, rather than a hand-written clock-advancing `Transport`.
+  - The harness clock never waits on the wall clock. It moves when the
+    test moves it and when the Slack client sleeps on it: its creation
+    wait, cap waits and `Retry-After` holds. A backfill spread over several
+    cycles sets `SlackOptions.RequestClockStep` so the budget bites, rather
+    than a hand-written clock-advancing `Transport`.
   - The trailing rescan runs by default, as in serve; a test that pins the
     per-cycle path alone sets `SlackOptions.NoRescan`. An in-window rescan
     case also runs with `NoRescan` and asserts nothing reflected, so it

@@ -61,6 +61,7 @@ import (
 	"github.com/gabemahoney/recall/internal/ident"
 	"github.com/gabemahoney/recall/internal/ingest"
 	"github.com/gabemahoney/recall/internal/ingest/jsonl"
+	"github.com/gabemahoney/recall/internal/ingest/slack/slackconn"
 	"github.com/gabemahoney/recall/internal/store"
 	"github.com/gabemahoney/recall/testkit"
 )
@@ -179,6 +180,11 @@ const (
 
 	// connectorWaitTimeout bounds one wait for a status or store state.
 	connectorWaitTimeout = 45 * time.Second
+
+	// slackCycleWaitTimeout covers a real client's creation wait and a
+	// generous margin for its cycle, persistence and status polling.
+	// Ordinary JSONL waits retain connectorWaitTimeout.
+	slackCycleWaitTimeout = slackconn.RateWindow + 2*time.Minute
 
 	// connectorPollInterval is the pause between two polls.
 	connectorPollInterval = 100 * time.Millisecond

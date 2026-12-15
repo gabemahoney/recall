@@ -4,9 +4,10 @@ package slackconn_test
 // Slack thread keys, the emission rule), in-process through the testkit Slack
 // harness against the fake
 // Slack Web API's default scenario. Each test backfills in one cycle
-// (the clock stands still during it), then moves the clock by the
-// default cycle interval before every later cycle, so "within five
-// minutes" reads as "after the next default cycle":
+// (no per-request clock step; only the client's own waits advance the
+// clock), then moves the clock by the default cycle interval before every
+// later cycle, so "within five minutes" reads as "after the next default
+// cycle":
 //
 //   - replies arriving after the backfill (the fake's phase 1, and a
 //     reply posted later still) to parents inside D, one older than
