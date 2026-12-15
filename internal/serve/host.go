@@ -46,6 +46,9 @@ const DefaultShutdownTimeout = 10 * time.Second
 type Host struct {
 	servers         []Server
 	shutdownTimeout time.Duration
+
+	// Tests can hold a watcher's notification after its server signals ready.
+	beforeReadyNotify func()
 }
 
 // NewHost builds a Host over a fixed server set. The slice order
@@ -113,6 +116,7 @@ func (h *Host) Run(ctx context.Context) error {
 	exits := make(chan exit, n)
 	readyIdx := make(chan int, n)
 	readyState := make([]bool, n)
+	readyChans := make([]chan struct{}, n)
 
 	// Spawn one goroutine per server for Start and a lightweight
 	// watcher that translates a readiness-channel close into an
@@ -122,11 +126,15 @@ func (h *Host) Run(ctx context.Context) error {
 	for i, srv := range h.servers {
 		i, srv := i, srv
 		readyCh := make(chan struct{})
+		readyChans[i] = readyCh
 		go func() {
 			select {
 			case <-readyCh:
 			case <-runCtx.Done():
 				return
+			}
+			if h.beforeReadyNotify != nil {
+				h.beforeReadyNotify()
 			}
 			select {
 			case readyIdx <- i:
@@ -141,6 +149,18 @@ func (h *Host) Run(ctx context.Context) error {
 	drainRemaining := func(alreadyReceived int) {
 		for k := alreadyReceived; k < n; k++ {
 			<-exits
+		}
+	}
+	// A readiness close can precede an abort even when its watcher
+	// has not delivered the index yet. Read the source channels before
+	// compensating so those servers still receive Shutdown.
+	refreshReady := func() {
+		for i, readyCh := range readyChans {
+			select {
+			case <-readyCh:
+				readyState[i] = true
+			default:
+			}
 		}
 	}
 
@@ -159,6 +179,7 @@ func (h *Host) Run(ctx context.Context) error {
 			// ready (Shutdown-fan), then wait for the remaining
 			// Start goroutines to return via ctx cancel.
 			cancelAll()
+			refreshReady()
 			h.shutdownReady(readyState, r.idx)
 			drainRemaining(1)
 			if r.err == nil {
@@ -167,6 +188,7 @@ func (h *Host) Run(ctx context.Context) error {
 			return fmt.Errorf("serve.Host: startup: %s: %w", h.servers[r.idx].Name(), r.err)
 		case <-ctx.Done():
 			cancelAll()
+			refreshReady()
 			h.shutdownReady(readyState, -1)
 			drainRemaining(0)
 			if errors.Is(ctx.Err(), context.Canceled) {
