@@ -858,7 +858,9 @@ func TestCheck_Processes(t *testing.T) {
 		{
 			name: "the recorded supervisor's identity does not match",
 			mutate: func(t *testing.T, d *processDeployment) {
-				d.record.StartIdentity = gone.Identity
+				// Appending a digit changes the recorded start tick; another
+				// process can have the same tick as this live supervisor.
+				d.record.StartIdentity = sup.Identity + "0"
 			},
 			want: with(merge(
 				pair(exposure.LocationLoopArgs, exposure.LocationLoopEnv, notSearched(exposure.ReasonNoSupervisorForLoop)),

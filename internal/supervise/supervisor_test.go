@@ -633,15 +633,9 @@ func TestSupervisorNeverSignalsRecordedPIDNowHeldByStranger(t *testing.T) {
 	h := testkit.NewSupervisorHarness(t)
 	stranger := h.StartForeignFake(0)
 
-	// A recorded serve whose PID now names the stranger: the identity is a
-	// real one, but of another process (this test process).
-	otherIdentity, err := supervise.ProcessIdentity(os.Getpid())
-	if err != nil {
-		t.Fatalf("read this process's identity: %v", err)
-	}
-	if otherIdentity == stranger.Identity {
-		t.Fatalf("identities of two live processes are equal: %q", otherIdentity)
-	}
+	// A recorded serve whose PID now names the stranger. Appending a digit
+	// changes its start tick even if other processes started in the same tick.
+	otherIdentity := stranger.Identity + "0"
 	recorded := time.Now().Add(-time.Hour)
 	if err := supervise.WriteState(h.StateDir, supervise.State{
 		Heartbeat: supervise.Heartbeat{BeatAt: recorded, StartedAt: recorded},
@@ -1005,11 +999,9 @@ func TestSupervisorRestartServeRefusedWithoutSupervisor(t *testing.T) {
 					rec.SupervisorPID, rec.StartIdentity = gone.PID, gone.Identity
 				case staleReused:
 					stranger = h.StartForeignFake(0)
-					otherIdentity, err := supervise.ProcessIdentity(os.Getpid())
-					if err != nil {
-						t.Fatalf("read this process's identity: %v", err)
-					}
-					rec.SupervisorPID, rec.StartIdentity = stranger.PID, otherIdentity
+					// A different start tick must accompany the live PID;
+					// another process's identity could share its tick.
+					rec.SupervisorPID, rec.StartIdentity = stranger.PID, stranger.Identity+"0"
 				}
 				if err := os.MkdirAll(h.ControlDir, 0o700); err != nil {
 					t.Fatalf("create control dir: %v", err)
