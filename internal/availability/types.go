@@ -636,8 +636,8 @@ type AdminSecretStatus struct {
 }
 
 // ConnectorStatus is one enabled connector instance's health as status
-// reports it. It is a pure function of the instance's durable
-// health, so the CLI and MCP surfaces report the same entry for the
+// reports it. It is a pure function of the instance's durable records and
+// configured settings, so the CLI and MCP surfaces report the same entry for the
 // same state. It carries no conversation identity and no free-text
 // detail.
 type ConnectorStatus struct {
@@ -696,6 +696,11 @@ type ConnectorStatus struct {
 	// core removes the whole field for every other audience. Absent for
 	// an instance whose kind has no Credentials (for example JSONL).
 	Credentials []ConnectorCredentialStatus `json:"credentials,omitempty"`
+
+	// TenantID is the instance's durably bound native Tenant. Admin-only,
+	// even before the first health record and without configured Credentials.
+	// Absent while unbound and for every non-admin audience.
+	TenantID string `json:"tenant_id,omitempty"`
 
 	// DMListWarning is the instance's DM-list warning: an
 	// operator-configured list leaves out bots whose DM with the token

@@ -67,7 +67,11 @@ package acceptance
 //     zero-visible warning exactly at 0; rows exactly the visible
 //     conversations (admin: every included one), each row's stored
 //     count that conversation's own items, lag on admin's rows only, the
-//     same block and rows on both surfaces.
+//     same block and rows on CLI, raw HTTP and raw stdio (both MCP forms).
+//     The instance is bound through core before serve starts: only admin
+//     gets its Tenant key/value or CLI table. After the other reads finish,
+//     each group repeats its status rows in disabled mode, keeping the same
+//     roster identities and visibility fixtures. Other JSONL tests stay unbound.
 //   - Undeclared, unknown, malformed, unconfigured-instance, gone,
 //     bot-flag-unknown and non-allowlisted human callers, and a grant
 //     to an unknown or gone poster, get their fixed text on every
@@ -130,7 +134,7 @@ package acceptance
 //
 // Not covered here: the in-process read path x caller state table
 // (internal/core), status shapes per tier, wrong-secret status bytes,
-// disabled-mode status rows and status under config problems
+// status under config problems
 // (cross_surface_status_test.go), membership parity and paging
 // (poster_surface_parity_test.go), the
 // query_log rows of "caller identity missing" and of a wrong secret and
@@ -1199,7 +1203,12 @@ func TestVisibilityMatrix_Roster(t *testing.T) {
 			t.Parallel()
 			opts := rg.Options()
 			opts.QueryLog = true
+			opts.NoStart = true
 			d := testkit.StartVisibilityMatrix(t, opts)
+			testkit.PrepareStatusTenant(t, d.StateDir, testkit.JSONLInstance, testkit.StatusTenantID)
+			// One initial cycle, then no cycle writes between the status reads.
+			d.SetConnectors(t, testkit.ConnectorsSingleCycle(d.SourcePath, dmListWarningCycleInterval))
+			d.Start(t)
 			g := newMatrixRosterGroup(t, matrixContext(t), d)
 			entries := rg.Entries
 			if rg.Membership == testkit.MatrixMembershipStale {
@@ -1244,6 +1253,17 @@ func TestVisibilityMatrix_Roster(t *testing.T) {
 			}
 			t.Run("no_declared_value_or_secret_in_query_log_invocation_log_or_serve_log", func(t *testing.T) {
 				assertNothingDeclaredLogged(t, matrixContext(t), d, declared)
+			})
+			d.Stop(t)
+			d.SetVisibility(t, testkit.StatusDisabledVisibility(t, rg.Visibility))
+			d.Start(t)
+			t.Run("disabled_status_rows", func(t *testing.T) {
+				for _, e := range entries {
+					t.Run(e.Name, func(t *testing.T) {
+						t.Parallel()
+						runStatusRows(t, matrixContext(t), d, e, true)
+					})
+				}
 			})
 		})
 	}
@@ -1317,7 +1337,7 @@ func runAcceptedRow(t *testing.T, g *matrixRosterGroup, e testkit.CallerRosterEn
 		t.Run("annotate", func(t *testing.T) { runAnnotateRows(t, g, e) })
 	}
 	t.Run("membership_reads", func(t *testing.T) { runMembershipRows(t, d, e, testkit.MatrixMemberships()) })
-	t.Run("status_rows", func(t *testing.T) { runStatusRows(t, matrixContext(t), d, e) })
+	t.Run("status_rows", func(t *testing.T) { runStatusRows(t, matrixContext(t), d, e, false) })
 	if e.Name == testkit.RosterBotFresh.Name {
 		t.Run("AC2_paste", func(t *testing.T) { logMembershipAC2(t, matrixContext(t), d, c) })
 	}
@@ -1584,7 +1604,7 @@ func runRefusedRow(t *testing.T, g *matrixRosterGroup, e testkit.CallerRosterEnt
 		}
 	})
 	t.Run("membership_reads", func(t *testing.T) { runRefusedMembership(t, g, e) })
-	t.Run("status_rows", func(t *testing.T) { runStatusRows(t, matrixContext(t), d, e) })
+	t.Run("status_rows", func(t *testing.T) { runStatusRows(t, matrixContext(t), d, e, false) })
 }
 
 // assertNothingDeclaredLogged checks that no declared value and neither
@@ -1834,7 +1854,11 @@ func mainFixtureConversations() []string {
 // caller block and rows (their times aside) the same on both surfaces.
 func assertStatusRows(t *testing.T, ctx context.Context, d *testkit.MatrixDeployment, c testkit.SurfaceCaller, state availability.CallerState, poster string, wantRows []string) {
 	t.Helper()
-	sts := d.Status(t, ctx, c)
+	assertStatusRowValues(t, d, d.Status(t, ctx, c), state, poster, wantRows)
+}
+
+func assertStatusRowValues(t *testing.T, d *testkit.MatrixDeployment, sts map[string]availability.Status, state availability.CallerState, poster string, wantRows []string) {
+	t.Helper()
 	for s, st := range sts {
 		if st.Caller == nil || st.Caller.State != state {
 			t.Fatalf("%s caller block %+v; want state %q", s, st.Caller, state)
@@ -1872,22 +1896,140 @@ func assertStatusRows(t *testing.T, ctx context.Context, d *testkit.MatrixDeploy
 	}
 }
 
-// runStatusRows checks e's status (assertStatusRows): admin's rows are
+// runStatusRows checks e's status: admin's rows are
 // every included conversation, an accepted caller's its visible
 // conversations, a refused caller's none, its block missing (nothing
-// declared) or not_recognized.
-func runStatusRows(t *testing.T, ctx context.Context, d *testkit.MatrixDeployment, e testkit.CallerRosterEntry) {
+// declared) or not_recognized. Disabled mode exposes all conversation rows
+// but keeps the same caller identity and admin-only Tenant boundary.
+func runStatusRows(t *testing.T, ctx context.Context, d *testkit.MatrixDeployment, e testkit.CallerRosterEntry, disabled bool) {
 	t.Helper()
+	sts := readRosterTenantStatus(t, ctx, d, e)
+	state, poster, rows := availability.CallerNotRecognized, "", []string{}
 	switch {
 	case e.Admin():
-		assertStatusRows(t, ctx, d, d.Caller(e), availability.CallerAdmin, "", matrixRowRefs(mainFixtureConversations()))
+		state, rows = availability.CallerAdmin, matrixRowRefs(mainFixtureConversations())
 	case e.Accepted():
-		assertStatusRows(t, ctx, d, d.Caller(e), availability.CallerAccepted, e.Poster, matrixRowRefs(e.VisibleConversations()))
+		state, poster, rows = availability.CallerAccepted, e.Poster, matrixRowRefs(e.VisibleConversations())
 	case e.Declares == testkit.RosterDeclaresNothing:
-		assertStatusRows(t, ctx, d, d.Caller(e), availability.CallerMissing, "", []string{})
-	default:
-		assertStatusRows(t, ctx, d, d.Caller(e), availability.CallerNotRecognized, "", []string{})
+		state = availability.CallerMissing
 	}
+	if disabled {
+		rows = matrixRowRefs(mainFixtureConversations())
+	}
+	wantMode := availability.ModeEnforced
+	if disabled {
+		wantMode = availability.ModeDisabled
+	}
+	for surface, st := range sts {
+		if st.Mode != wantMode {
+			t.Errorf("%s mode %s, want %s", surface, st.Mode, wantMode)
+		}
+	}
+	assertStatusRowValues(t, d, sts, state, poster, rows)
+}
+
+// readRosterTenantStatus extends the existing roster's status leg through
+// the shared runners and raw bridge. Every sample is checked for Tenant leaks
+// before probe/readiness retries; final values use the shared parity walker.
+func readRosterTenantStatus(t *testing.T, ctx context.Context, d *testkit.MatrixDeployment, e testkit.CallerRosterEntry) map[string]availability.Status {
+	t.Helper()
+	caller := d.Caller(e)
+	secrets := []testkit.TestSecret{d.Secrets.AdminSecret, d.WrongSecretValue()}
+	check := func(form string, raw []byte) {
+		assertStatusTenantSample(t, form, raw, e.Admin(), testkit.StatusTenantID)
+	}
+	raw := readJSONStatusChecked(t, ctx, d.Serve, caller, e.Name, check, secrets...)
+	httpSession, err := testkit.DialMCPHTTPCaller(ctx, d.Serve.MCPURL, caller)
+	if err != nil {
+		t.Fatalf("dial HTTP status: %v", err)
+	}
+	defer func() { _ = httpSession.Close() }()
+	maps.Copy(raw, readRawMCPStatusUntilProbesAnswer(t, ctx, "http", func() (json.RawMessage, error) {
+		return testkit.CallMCPToolRaw(ctx, d.Serve.MCPURL, httpSession, toolStatus, map[string]any{})
+	}, check, secrets...))
+	var declaration bridgeDeclaration
+	switch e.Declares {
+	case testkit.RosterDeclaresAdmin:
+		declaration = declareNamedVar(d.Secrets.AdminSecret.Reveal())
+	case testkit.RosterDeclaresWrongSecret:
+		declaration = declareLiteral(d.WrongSecretValue().Reveal())
+	case testkit.RosterDeclaresPoster:
+		declaration = declareLiteral(e.Poster)
+	case testkit.RosterDeclaresNothing:
+	default:
+		t.Fatalf("unsupported roster declaration %v", e.Declares)
+	}
+	bridge := spawnRawBridge(t, d.StateDir, d.Serve.MCPPort, declaration)
+	defer func() { _ = bridge.conn.Close() }()
+	maps.Copy(raw, readRawMCPStatusUntilProbesAnswer(t, ctx, "stdio", func() (json.RawMessage, error) {
+		return bridge.modernResult(t, "roster Tenant status", "tools/call", map[string]any{"name": toolStatus, "arguments": map[string]any{}}), nil
+	}, check, secrets...))
+	keys := testkit.ConnectorKeysSucceeded
+	if e.Admin() {
+		keys = testkit.ConnectorKeysSucceededTenantAdmin
+	}
+	statuses := map[string]availability.Status{}
+	for form, payload := range raw {
+		var st availability.Status
+		if err := json.Unmarshal(payload, &st); err != nil {
+			t.Fatalf("%s: decode status: %v", form, err)
+		}
+		if len(st.Connectors) != 1 || st.Connectors[0].Name != testkit.JSONLInstance {
+			t.Fatalf("%s: want the configured JSONL connector", form)
+		}
+		var top struct {
+			Connectors []json.RawMessage `json:"connectors"`
+		}
+		if err := json.Unmarshal(payload, &top); err != nil {
+			t.Fatal(err)
+		}
+		assertJSONKeys(t, form+" connector", top.Connectors[0], "", keys)
+		statuses[form] = st
+	}
+	if err := testkit.CheckStatusEquivalence(statuses); err != nil {
+		t.Error(err)
+	}
+	// The table reader waits for the shared work instance, which is also
+	// this matrix's JSONL instance. Check omission on every sample.
+	table, err := slackStatusTableUntilProbesAnswer(t, ctx, d.Serve, caller, func(raw []byte) {
+		testkit.AssertNoSecrets(t, "roster CLI table", raw, secrets...)
+		if !e.Admin() {
+			assertNoneOf(t, "non-admin roster CLI table", string(raw), []string{testkit.StatusTenantID, testkit.ConnectorFieldTenantID})
+			for _, line := range strings.Split(string(raw), "\n") {
+				if slices.Equal(strings.Fields(line), testkit.ConnectorInstanceTableColumns) {
+					t.Fatal("non-admin roster CLI table carries a Tenant header")
+				}
+			}
+		}
+	})
+	if err != nil {
+		t.Fatalf("roster CLI table: %v", err)
+	}
+	var headers int
+	var rows [][]string
+	inTenants := false
+	for _, line := range strings.Split(string(table), "\n") {
+		fields := strings.Fields(line)
+		switch {
+		case slices.Equal(fields, testkit.ConnectorInstanceTableColumns):
+			headers++
+			inTenants = true
+		case strings.HasPrefix(line, testkit.StatusTableCallerPrefix):
+			inTenants = false
+		case inTenants && len(fields) > 0:
+			rows = append(rows, fields)
+		}
+	}
+	wantHeaders := 0
+	var wantRows [][]string
+	if e.Admin() {
+		wantHeaders = 1
+		wantRows = [][]string{{testkit.JSONLInstance, testkit.StatusTenantID}}
+	}
+	if headers != wantHeaders || !reflect.DeepEqual(rows, wantRows) {
+		t.Errorf("roster Tenant table: %d headers, rows %v; want %d, %v", headers, rows, wantHeaders, wantRows)
+	}
+	return statuses
 }
 
 // runRefusedMembership reads both membership operations, fresh and

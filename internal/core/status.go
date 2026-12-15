@@ -175,7 +175,8 @@ func (aud StatusAudience) scope(st availability.Status) availability.Status {
 
 // withholdAdminOnly is the one admin-only field selection: it
 // removes from st every field reserved for admin, for every audience but
-// admin. Open mode keeps its historical fields other than connector Credentials.
+// admin. Open mode keeps its historical fields; connector Credentials and
+// Tenant IDs are withheld in every non-admin mode.
 //
 //   - the upgrade block keeps in_progress and withholds done and total
 //     (availability.UpgradeProgress.CountsWithheld: the keys are absent);
@@ -188,6 +189,8 @@ func (aud StatusAudience) scope(st availability.Status) availability.Status {
 //     (availability.ConnectorStatus.Credentials: the key is
 //     absent), including identities, notes and request counts. Its two
 //     Credential counts, state, rate-limited flag and thread windows stay;
+//   - each connector instance loses its Tenant ID (the key is absent),
+//     independently of whether it has Credentials or recorded health;
 //   - each connector instance's DM-list warning loses its poster IDs
 //     (availability.ConnectorDMListWarning.PosterIDs: the key is
 //     absent). The warning and its bot count stay.
@@ -201,6 +204,7 @@ func withholdAdminOnly(st availability.Status, openMode bool) availability.Statu
 		copy(conns, st.Connectors)
 		for i := range conns {
 			conns[i].Credentials = nil
+			conns[i].TenantID = ""
 			if w := conns[i].DMListWarning; w != nil && !openMode {
 				conns[i].DMListWarning = &availability.ConnectorDMListWarning{BotCount: w.BotCount}
 			}

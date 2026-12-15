@@ -182,6 +182,21 @@ func (ci *ConnectorInstance) Name() string { return ci.name }
 
 func (ci *ConnectorInstance) store() *store.Store { return ci.cc.sink.s }
 
+// BindTenant records this instance's first Tenant and returns its permanent
+// native ID. Every candidate is validated, even after the instance is bound.
+// Failures never include a submitted ID or database diagnostic.
+func (ci *ConnectorInstance) BindTenant(ctx context.Context, tenantID string) (string, error) {
+	if err := ident.ValidateNative(tenantID); err != nil {
+		return "", fmt.Errorf("core: bind tenant: %w", err)
+	}
+	tenant, err := ci.store().BindConnectorTenant(ctx, ci.name, tenantID, ci.cc.clock.Now())
+	if err != nil {
+		// The store returns only fixed validation and persistence errors.
+		return "", fmt.Errorf("core: bind tenant: %w", err)
+	}
+	return tenant.TenantID, nil
+}
+
 // ConversationRef composes the conversation reference of a native
 // conversation ID.
 func (ci *ConnectorInstance) ConversationRef(conversationID string) (string, error) {

@@ -34,6 +34,22 @@ connector, so every connector is driven the same way.
 - **The connector** reads its source and reports the present
   ([ingester.md §1.3](ingester.md#13-report-the-present-recall-keeps-history)).
 
+### Tenant binding
+
+At construction, `NewRunner` hands a `TenantBinder` connector its
+`ConnectorInstance.BindTenant` callback through `UseTenantBinder`, before any
+cycle or reauthentication call. The connector submits a native source-account
+ID; core validates every candidate with `internal/ident` and passes it, the
+instance name and the core clock's time to `store.BindConnectorTenant`.
+The first valid binding is durable; later valid calls return that authoritative
+ID, even when the candidate differs. Validation failure changes nothing and
+never discloses the rejected value. A candidate for one instance never consults
+another's Tenant, so two instances can bind different accounts independently.
+For transaction and lifetime rules, see
+[persistence](ingester-persistence.md#credential-tenant-and-purge-schema-022).
+Connectors without `TenantBinder`, including JSONL, need no adaptation and gain
+no Tenant.
+
 ### The cycle
 
 Each cycle of one instance, in order:
@@ -72,7 +88,8 @@ successful reauthentication runs the full cycle before sampling. Core records
 the reports atomically with that cycle's health, replacing the instance's
 previous reports ([persistence](ingester-persistence.md#credential-tenant-and-purge-schema-022)).
 A cycle that only waits for authentication records health and request counts
-without sampling or replacing reports.
+without sampling or replacing reports. Every cycle health write preserves the
+Tenant.
 
 **No progress.** A page whose cursor equals the cursor it was fetched from
 makes no progress: its messages are stored, and that conversation is fetched
@@ -280,7 +297,7 @@ data.
   (`ConnectorInstance.MarkRateLimited`): the flag is set, `ok` (or no health)
   becomes `rate_limited`, and any other state is kept. If that write fails,
   later reports in the cycle retry it until one succeeds, at most once per
-  cycle. The mark preserves Credential reports and cycle timestamps.
+  cycle. The mark preserves Credential reports, the Tenant and cycle timestamps.
 - **What marks the instance**: an observer report, or any `rate_limited`
   failure, instance-wide or one conversation's (which also stays that
   conversation's error class), since requests are never per conversation.

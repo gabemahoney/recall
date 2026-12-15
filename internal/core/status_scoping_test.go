@@ -529,9 +529,10 @@ func TestStatusScoping_CallerByStateTable(t *testing.T) {
 						expected.Connectors = slices.Clone(prov.st.Connectors)
 						for i := range expected.Connectors {
 							expected.Connectors[i].Credentials = nil
+							expected.Connectors[i].TenantID = ""
 						}
 						if !reflect.DeepEqual(got, expected) {
-							t.Errorf("open-mode status differs beyond Credentials\n got: %s\nwant: %s", statusJSONV(t, got), statusJSONV(t, expected))
+							t.Errorf("open-mode status differs beyond Credentials and Tenant\n got: %s\nwant: %s", statusJSONV(t, got), statusJSONV(t, expected))
 						}
 						return
 					}
@@ -745,6 +746,9 @@ func withConnectorHealthSS(st availability.Status) availability.Status {
 		conns[i].RescanWindow, conns[i].RescanPeriod = "168h0m0s", "15m0s"
 		fixture := testkit.CredentialStatusFixtures()[0].Want
 		conns[i].Credentials = fixture.Credentials
+		if i == 0 {
+			conns[i].TenantID = testkit.StatusTenantID
+		}
 		conns[i].CredentialCount, conns[i].CredentialsFailing = fixture.CredentialCount, fixture.CredentialsFailing
 		conns[i].DMListWarning = &availability.ConnectorDMListWarning{BotCount: 2, PosterIDs: []string{
 			testkit.JSONLPosterID(testkit.JSONLBotTwo), testkit.JSONLPosterID(testkit.JSONLGoneBot),
@@ -761,6 +765,7 @@ func withoutAdminOnlySS(conns []availability.ConnectorStatus) []availability.Con
 	copy(out, conns)
 	for i := range out {
 		out[i].Credentials = nil
+		out[i].TenantID = ""
 		if w := out[i].DMListWarning; w != nil {
 			out[i].DMListWarning = &availability.ConnectorDMListWarning{BotCount: w.BotCount}
 		}
@@ -769,8 +774,8 @@ func withoutAdminOnlySS(conns []availability.ConnectorStatus) []availability.Con
 }
 
 // assertAdminOnlyConnectorFieldsSS checks the connector entries'
-// admin-only Credentials and the existing DM-list scoping. Open mode keeps
-// the DM-list poster IDs, but withholds Credentials like every non-admin.
+// admin-only Credentials and Tenant, and the existing DM-list scoping. Open
+// mode keeps the DM-list poster IDs but withholds Credentials and Tenant.
 func assertAdminOnlyConnectorFieldsSS(t *testing.T, got, prov availability.Status, admin, open bool) {
 	t.Helper()
 	if len(got.Connectors) != len(prov.Connectors) || len(prov.Connectors) == 0 {
@@ -798,10 +803,20 @@ func assertAdminOnlyConnectorFieldsSS(t *testing.T, got, prov availability.Statu
 		if _, present := fields[testkit.ConnectorFieldCredentials]; present != admin {
 			t.Fatalf("connector %s credentials present = %t, admin = %t", c.Name, present, admin)
 		}
+		wantTenant := prov.Connectors[i].TenantID
+		if !admin {
+			wantTenant = ""
+		}
+		if _, present := fields[testkit.ConnectorFieldTenantID]; present != (wantTenant != "") || c.TenantID != wantTenant {
+			t.Fatalf("connector %s Tenant = %q, present = %t; want %q", c.Name, c.TenantID, present, wantTenant)
+		}
 		if string(fields[testkit.ConnectorFieldCredentialCount]) != "3" || string(fields[testkit.ConnectorFieldCredentialsFailing]) != "1" {
 			t.Fatalf("connector %s lost aggregate counts: %s", c.Name, raw)
 		}
 		if !admin {
+			if bytes.Contains(raw, []byte(testkit.StatusTenantID)) {
+				t.Fatal("non-admin connector leaks the Tenant")
+			}
 			for _, credential := range prov.Connectors[i].Credentials {
 				for _, detail := range []string{credential.Key, credential.PosterID, credential.DuplicateOf, credential.NeededScope} {
 					if detail != "" && bytes.Contains(raw, []byte(detail)) {

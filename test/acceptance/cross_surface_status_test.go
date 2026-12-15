@@ -1075,6 +1075,7 @@ func assertScopedView(t *testing.T, what string, raw []byte, st availability.Sta
 		// JSONL has no Credentials, for admin as well as all other tiers.
 		assertCredentialJSON(t, what+" JSONL connector", entry, "", false)
 	}
+	assertStatusTenantSample(t, what, raw, false, "")
 	callerKeys := testkit.CallerKeysStateOnly
 	if v.state == testkit.StatusCallerAccepted {
 		callerKeys = testkit.CallerKeysAccepted
@@ -1400,11 +1401,16 @@ func slackStatusCallers(t *testing.T, srv *testkit.SlackServe) []slackStatusCall
 }
 
 // startSlackStatusServe serves the Slack instance with the test's thread
-// windows under visibility v.
-func startSlackStatusServe(t *testing.T, env []string, v testkit.VisibilityFixture, extra ...testkit.SlackInstanceOption) *testkit.SlackServe {
+// windows under visibility v, optionally over a core-prepared durable Tenant.
+func startSlackStatusServe(t *testing.T, env []string, v testkit.VisibilityFixture, tenant string, extra ...testkit.SlackInstanceOption) *testkit.SlackServe {
 	t.Helper()
+	dir := ""
+	if tenant != "" {
+		dir = t.TempDir()
+		testkit.PrepareStatusTenant(t, dir, testkit.ConnectorsInstanceWork, tenant)
+	}
 	srv, err := testkit.StartSlackServe(t, testkit.SlackServeOptions{
-		Serve: testkit.ServeOptions{Env: env, Visibility: &v},
+		Serve: testkit.ServeOptions{StateDir: dir, Env: env, Visibility: &v},
 		Instance: append([]testkit.SlackInstanceOption{
 			testkit.SlackThreadHorizon(slackStatusHorizon), testkit.SlackThreadRereadWindow(slackStatusReread),
 		}, extra...),
@@ -1452,6 +1458,7 @@ type slackStatusView struct {
 	state       string
 	rateLimited bool
 	keys        []string
+	tenantID    string // stored binding; visible only to admin
 	// horizon and reread are the thread horizon and D the instance
 	// shows.
 	horizon, reread time.Duration
@@ -1629,7 +1636,7 @@ func assertSlackCredentialSample(t *testing.T, what string, raw []byte, admin bo
 
 // readSlackCredentialStdio uses the shared raw MCP status reader on one bridge
 // to the held Slack deployment, checking both forms before retry classification.
-func readSlackCredentialStdio(t *testing.T, ctx context.Context, srv *testkit.SlackServe, c slackStatusCaller) map[string][]byte {
+func readSlackCredentialStdio(t *testing.T, ctx context.Context, srv *testkit.SlackServe, c slackStatusCaller, tenant string) map[string][]byte {
 	t.Helper()
 	bridge := spawnRawBridge(t, srv.StateDir, srv.MCPPort, c.bridge)
 	defer func() { _ = bridge.conn.Close() }()
@@ -1637,7 +1644,39 @@ func readSlackCredentialStdio(t *testing.T, ctx context.Context, srv *testkit.Sl
 		return bridge.modernResult(t, "Credential status", "tools/call", map[string]any{"name": toolStatus, "arguments": map[string]any{}}), nil
 	}, func(form string, raw []byte) {
 		assertSlackCredentialSample(t, form, raw, c.admin)
+		assertStatusTenantSample(t, form, raw, c.admin, tenant)
 	}, srv.FakeToken, srv.Secrets.AdminSecret)
+}
+
+// Inspect raw objects before decoding can turn a forbidden present-but-empty
+// Tenant into the same Go zero value as absence. Check every retried sample.
+func assertStatusTenantSample(t *testing.T, what string, raw []byte, admin bool, tenant string) {
+	t.Helper()
+	var top struct {
+		Connectors []map[string]json.RawMessage `json:"connectors"`
+	}
+	if err := json.Unmarshal(raw, &top); err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range top.Connectors {
+		value, present := entry[testkit.ConnectorFieldTenantID]
+		wantPresent := admin && tenant != ""
+		if present != wantPresent {
+			t.Fatalf("%s: Tenant key present %t, want %t", what, present, wantPresent)
+		}
+		if present {
+			var got string
+			if err := json.Unmarshal(value, &got); err != nil || got != tenant {
+				t.Fatalf("%s: Tenant = %s, want %q (err %v)", what, value, tenant, err)
+			}
+		}
+	}
+	if !admin {
+		assertNoneOf(t, what, string(raw), []string{`"` + testkit.ConnectorFieldTenantID + `"`})
+		if tenant != "" {
+			assertNoneOf(t, what, string(raw), []string{tenant})
+		}
+	}
 }
 
 // slackStatusTableUntilProbesAnswer reads the CLI status table declaring
@@ -1675,8 +1714,9 @@ func assertSlackStatus(t *testing.T, ctx context.Context, srv *testkit.SlackServ
 	t.Helper()
 	raw := readJSONStatusChecked(t, ctx, srv.ServeHarness, c.caller, c.name, func(surface string, raw []byte) {
 		assertSlackCredentialSample(t, surface, raw, c.admin)
+		assertStatusTenantSample(t, surface, raw, c.admin, v.tenantID)
 	}, srv.FakeToken, srv.Secrets.AdminSecret)
-	maps.Copy(raw, readSlackCredentialStdio(t, ctx, srv, c))
+	maps.Copy(raw, readSlackCredentialStdio(t, ctx, srv, c, v.tenantID))
 	statuses := map[string]availability.Status{}
 	for surface, b := range raw {
 		what := fmt.Sprintf("%s status (%s)", surface, c.name)
@@ -1713,6 +1753,14 @@ func assertSlackStatus(t *testing.T, ctx context.Context, srv *testkit.SlackServ
 		testkit.AssertNoSecrets(t, "CLI status table", raw, srv.FakeToken, srv.Secrets.AdminSecret)
 		if !c.admin {
 			assertNoneOf(t, "non-admin CLI table", string(raw), []string{testkit.SecretsTokenKey, "REQUESTS_LAST_60_MINUTES"})
+			if v.tenantID != "" {
+				assertNoneOf(t, "non-admin CLI table", string(raw), []string{v.tenantID})
+			}
+			for _, line := range strings.Split(string(raw), "\n") {
+				if slices.Equal(strings.Fields(line), testkit.ConnectorInstanceTableColumns) {
+					t.Fatal("non-admin CLI table carries a Tenant header")
+				}
+			}
 		}
 	})
 	if err != nil {
@@ -1722,8 +1770,8 @@ func assertSlackStatus(t *testing.T, ctx context.Context, srv *testkit.SlackServ
 	testkit.AssertNoSecrets(t, "serve output", []byte(srv.Output.String()), srv.FakeToken, srv.Secrets.AdminSecret)
 	columns := testkit.ConnectorTableWithCredentials(testkit.ConnectorTableColumnsRescan)
 	cell := func(f []string, column string) string { return f[slices.Index(columns, column)] }
-	var header, rows, requests, readers int
-	var requestRows, readerRows [][]string
+	var header, rows, requests, readers, tenants int
+	var requestRows, readerRows, tenantRows [][]string
 	section := ""
 	for _, line := range strings.Split(string(table), "\n") {
 		f := strings.Fields(line)
@@ -1743,6 +1791,16 @@ func assertSlackStatus(t *testing.T, ctx context.Context, srv *testkit.SlackServ
 				t.Error("request table does not follow Reader table")
 			}
 			section = "requests"
+		case slices.Equal(f, testkit.ConnectorInstanceTableColumns):
+			tenants++
+			if section != "requests" {
+				t.Error("Tenant table does not follow request counts")
+			}
+			section = "tenants"
+		case strings.HasPrefix(line, testkit.StatusTableCallerPrefix):
+			section = ""
+		case section == "tenants" && len(f) == len(testkit.ConnectorInstanceTableColumns):
+			tenantRows = append(tenantRows, f)
 		case section == "readers" && len(f) == len(testkit.ConnectorReaderTableColumns) && f[0] == testkit.ConnectorsInstanceWork:
 			readerRows = append(readerRows, f)
 		case section == "requests" && len(f) == len(testkit.ConnectorRequestTableColumns) && f[0] == testkit.ConnectorsInstanceWork:
@@ -1770,6 +1828,15 @@ func assertSlackStatus(t *testing.T, ctx context.Context, srv *testkit.SlackServ
 	}
 	if !reflect.DeepEqual(readerRows, wantReaders) {
 		t.Errorf("CLI Reader rows = %v, want %v", readerRows, wantReaders)
+	}
+	var wantTenants [][]string
+	wantTenantHeaders := 0
+	if c.admin && v.tenantID != "" {
+		wantTenantHeaders = 1
+		wantTenants = [][]string{{testkit.ConnectorsInstanceWork, v.tenantID}}
+	}
+	if tenants != wantTenantHeaders || !reflect.DeepEqual(tenantRows, wantTenants) {
+		t.Errorf("CLI Tenant table: %d headers, rows %v; want %d, %v", tenants, tenantRows, wantTenantHeaders, wantTenants)
 	}
 	var wantRows [][]string
 	for _, credential := range statuses[testkit.StatusSurfaceCLI].Connectors[0].Credentials {
@@ -1912,7 +1979,7 @@ func TestStatus_CrossSurfaceSlackHealth(t *testing.T) {
 		t.Parallel()
 		ctx, cancel := context.WithTimeout(context.Background(), connectorServeTimeout)
 		t.Cleanup(cancel)
-		srv := startSlackStatusServe(t, env, testkit.VisibilityEmpty(), testkit.SlackCycleInterval(config.MinConnectorCycleInterval))
+		srv := startSlackStatusServe(t, env, testkit.VisibilityEmpty(), "", testkit.SlackCycleInterval(config.MinConnectorCycleInterval))
 		callers := slackStatusCallers(t, srv)
 		admin := callers[0].caller
 		waitSlackEntry(t, ctx, srv, admin, "state ok", func(e availability.ConnectorStatus) bool { return e.State == testkit.ConnectorStateOK })
@@ -1948,7 +2015,7 @@ func TestStatus_CrossSurfaceSlackHealth(t *testing.T) {
 		if testkit.ConnectorsSlackRescanWindow == slackStatusDefaultRescanWindow || testkit.ConnectorsSlackRescanPeriod == slackStatusDefaultRescanPeriod {
 			t.Fatalf("premise: the configured rescan settings %s, %s equal a default", testkit.ConnectorsSlackRescanWindow, testkit.ConnectorsSlackRescanPeriod)
 		}
-		srv := startSlackStatusServe(t, env, testkit.VisibilityDisabled(),
+		srv := startSlackStatusServe(t, env, testkit.VisibilityDisabled(), "",
 			testkit.SlackRescan(testkit.ConnectorsSlackRescanWindow, testkit.ConnectorsSlackRescanPeriod))
 		callers := slackStatusCallers(t, srv)
 		admin := callers[0].caller

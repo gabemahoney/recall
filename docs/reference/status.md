@@ -157,9 +157,9 @@ In a connector deployment, or under a config problem (an invalid
 database holds instance data, or a pair breaking the cross-file rule), status
 adds up to five service-level elements. In open mode none appears. Every caller
 sees the same health and aggregate Credential counts. Only admin sees Credential
-details, which can identify a poster, and the poster IDs behind a DM-list
-warning. No field carries a secret or conversation identity. Status carries
-the disabled-mode warning in its output, never on stderr.
+details, which can identify a poster, the bound Tenant ID, and the poster IDs
+behind a DM-list warning. No field carries a secret or conversation identity.
+Status carries the disabled-mode warning in its output, never on stderr.
 
 | Element | When | Table line |
 |---------|------|------------|
@@ -167,7 +167,7 @@ the disabled-mode warning in its output, never on stderr.
 | **Mode warnings**: the fixed [disabled-mode warning](connector-deployments.md#disabled-mode) | Disabled mode only | `mode warning: <warning>`, after the mode line |
 | **Config problem**: the file, the problem and where it is, never a value from the file | Under a config problem, and without `visibility.yaml` (code `visibility_config_missing`; the mode stays `enforced`) | `config problem: <message>`, after the mode and warning lines |
 | **Admin secret**: `absent`, `rejected`, `insecure` or `present`; admin is enabled only in `present`. Never the secret or anything derived from it. What each state means is in [Secrets file states](../operator/secrets.md#secrets-file-states) | Every connector deployment and, on the CLI, under a config problem | `admin secret: <state>`, after the mode and config-problem lines |
-| **Connector health**: one entry per enabled instance, sorted by name (fields below) | A connector deployment with an enabled instance whose health could be read; omitted under a config problem | A `CONNECTOR` table before the supervisor block (`-` for an absent value), followed for admin by the Reader, request and DM-list tables when applicable |
+| **Connector health**: one entry per enabled instance, sorted by name (fields below) | A connector deployment with an enabled instance whose health could be read; omitted under a config problem | A `CONNECTOR` table before the supervisor block (`-` for an absent value), followed for admin by the Reader, request, Tenant and DM-list tables when applicable |
 
 In a connector deployment the ingest path is also `not_operational` when an
 enabled instance is in `auth` error, has had no successful cycle within 5
@@ -287,12 +287,14 @@ work       slack_work_token  users.info             9                         4
 An empty `request_counts` array contributes no request-table row; if all are
 empty, that table is omitted. The Reader row remains.
 
-For illustration, a generic connector reporting three Credentials, one Failing,
-produces this admin fragment. These reports do not imply multi-Credential Slack
-configuration:
+For illustration, a generic connector with a bound Tenant and three Credentials,
+one Failing, produces this admin fragment. This does not imply multi-Credential
+Slack configuration or Tenant binding by today's Slack connector:
 
 ```json
+"name": "work",
 "state": "degraded",
+"tenant_id": "T0EXAMPLE01",
 "credential_count": 3,
 "credentials_failing": 1,
 "credentials": [
@@ -300,6 +302,15 @@ configuration:
   {"key": "reader_a", "state": "duplicate", "poster_id": "work:U0EXAMPLE01", "duplicate_of": "reader_z", "request_counts": []},
   {"key": "reader_b", "state": "missing_scope", "needed_scope": "channels:history,groups:history", "request_counts": []}
 ]
+```
+
+Admin's Tenant table follows the request table and precedes any DM-list table.
+It has one row per bound enabled instance, in the connector table's order,
+even without Credentials or recorded health. With no eligible rows it is omitted:
+
+```text
+CONNECTOR  TENANT
+work       T0EXAMPLE01
 ```
 
 When `dm_bots_only` leaves out two bots whose DM with the token owner would
@@ -313,7 +324,7 @@ CONNECTOR  STATE  LINE  LAST_SUCCESSFUL_CYCLE  THREAD_HORIZON  REREAD_WINDOW  RE
 work       ok     -     2026-10-05T11:59:30Z   720h0m0s        168h0m0s       168h0m0s       15m0s          false         2                     1            0
 ```
 
-Admin's view adds, after the request table, one row per instance and excluded
+Admin's view adds, after any Tenant table, one row per instance and excluded
 bot, and admin's entry carries the IDs:
 
 ```
@@ -383,7 +394,8 @@ The config-problem JSON:
 | `admin_secret.state` | `absent`, `rejected`, `insecure` or `present`. Present in a connector deployment and under a config problem. The CLI reads the secrets file on every invocation; `recall_status` reports what serve read at start. |
 | `connectors` | Followed only by `caller`, `conversations` and `topics` ([Caller-scoped status](status-callers.md#caller-scoped-status)). |
 | `connectors[].name` | The instance name. |
-| `connectors[].state` | `ok`, `degraded`, `backfilling`, or an error class: `auth`, `rate_limited`, `conversation_unavailable`, `source_unavailable`, `malformed_source` or `internal`. Absent until health is first recorded (a completed cycle, a rate limit, or a recovered factory or loop panic). Precedence: instance-wide failure, `degraded`, `backfilling`, cycle condition, `rate_limited`, `ok`. `degraded` is a successful cycle with partial Credential failure and no detail; connectors without Credential reports never gain it. `conversation_unavailable` is a successful cycle condition: other conversations are still read. A recovered panic records `internal` if its health write succeeds, keeps the last successful cycle and Credential reports, and clears `line` and `rate_limited`. For `auth` recovery and ingest availability, see [Connector health and backfilling](../operator/availability.md#connector-health-and-backfilling). |
+| `connectors[].tenant_id` | Admin only: the recorded native Tenant ID of a bound enabled instance, independent of Credentials or recorded health. Absent for unbound instances and every non-admin caller, including disabled mode. JSONL does not bind a Tenant. |
+| `connectors[].state` | `ok`, `degraded`, `backfilling`, or an error class: `auth`, `rate_limited`, `conversation_unavailable`, `source_unavailable`, `malformed_source` or `internal`. Absent until health is first recorded (a completed cycle, a rate limit, or a recovered factory or loop panic). Precedence: instance-wide failure, `degraded`, `backfilling`, cycle condition, `rate_limited`, `ok`. `degraded` is a successful cycle with partial Credential failure and no detail; connectors without Credential reports never gain it. `conversation_unavailable` is a successful cycle condition: other conversations are still read. A recovered panic records `internal` if its health write succeeds, keeps the last successful cycle, Credential reports and Tenant, and clears `line` and `rate_limited`. For `auth` recovery and ingest availability, see [Connector health and backfilling](../operator/availability.md#connector-health-and-backfilling). |
 | `connectors[].line` | `malformed_source` only: the 1-based line of the bad record. |
 | `connectors[].last_successful_cycle_at` | End of the last successful cycle, UTC, to the second. Absent when none has succeeded. |
 | `connectors[].rate_limited` | `true` from the first rate limit a cycle meets, shown at once while the instance waits it out, until a cycle meets none or panic recovery clears it, whatever `state` is. Absent otherwise. Table: `RATE_LIMITED`, `true` or `false`. |
@@ -456,7 +468,8 @@ the supervisor block, `query_modes_served`, `semantic_search`, `catch_up`, the
 connector deployment elements, the caller block, conversation rows and Topic block,
 scoped to the caller declared in the `X-Recall-Principal` header exactly as
 the CLI scopes them. Both MCP stdio and HTTP use this same scoped result,
-including the public Credential counts and admin-only `credentials` array.
+including the public Credential counts, admin-only `credentials` array and
+`tenant_id`.
 
 Where the two differ, it is because serve reports its own process: the
 [semantic-search switch](surfaces.md#surface-parity), deployment and
@@ -465,6 +478,7 @@ entries' `thread_horizon`, `thread_reread_window`, `rescan_window`,
 `rescan_period`, configured Credential names and the set of enabled instances
 from its own `connectors.yaml`. After an edit without a serve restart, one-shot
 `recall status` shows the new values while `recall_status` reports the old.
-Both surfaces read the supervisor block and recorded connector health and
-Credential reports from the same durable state; for conversation rows see
+Both surfaces read the supervisor block and recorded connector health,
+Credential reports and Tenant bindings from the same durable state through
+core status; for conversation rows see
 [Caller-scoped status](status-callers.md#caller-scoped-status).

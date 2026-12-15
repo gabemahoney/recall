@@ -72,6 +72,7 @@ import (
 	"time"
 
 	"github.com/gabemahoney/recall/internal/availability"
+	"github.com/gabemahoney/recall/internal/config"
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/coretype"
 	"github.com/gabemahoney/recall/internal/ingest"
@@ -89,6 +90,67 @@ type CredentialStatusFixture struct {
 	Want       availability.ConnectorStatus
 	DetailKeys [][]string
 	Now        time.Time
+}
+
+// StatusTenantID and StatusTenantOther are distinct native Tenant identities
+// shared by provider, scoping and surface tests. Neither is a credential.
+const (
+	StatusTenantID    = "T_STATUS_WORK"
+	StatusTenantOther = "T_STATUS_HOME"
+)
+
+// BindStatusTenant seeds a status fixture through the same core API handed to
+// a connector by the runner, including before the first recorded health.
+func BindStatusTenant(tb testing.TB, s *store.Store, instance, tenant string) {
+	tb.Helper()
+	cc, err := core.NewConnectorCore(core.NewIngestSink(s), core.WithConnectorClock(NewTestClock(ContractEpoch)))
+	if err != nil {
+		tb.Fatal(err)
+	}
+	ci, err := cc.Instance(instance)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	if got, err := ci.BindTenant(tb.Context(), tenant); err != nil || got != tenant {
+		tb.Fatalf("bind status Tenant: got %q, want %q (err %v)", got, tenant, err)
+	}
+}
+
+// PrepareStatusTenant persists a binding before a served fixture starts.
+func PrepareStatusTenant(tb testing.TB, stateDir, instance, tenant string) {
+	tb.Helper()
+	s, err := store.Open(stateDir)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	defer func() {
+		if err := s.Close(); err != nil {
+			tb.Error(err)
+		}
+	}()
+	BindStatusTenant(tb, s, instance, tenant)
+}
+
+// StatusDisabledVisibility keeps a roster group's human callers and grants
+// unchanged while disabling enforcement, so the identity tiers stay the same.
+func StatusDisabledVisibility(tb testing.TB, f VisibilityFixture) VisibilityFixture {
+	tb.Helper()
+	v, err := config.ParseVisibilityConfig("visibility.yaml", f.Data)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	spec := VisibilitySpec{Enforce: JSONLBool(false), HumanCallers: v.HumanCallers,
+		MembershipMaxAge: v.MembershipMaxAge.String()}
+	for poster, refs := range v.Grants {
+		spec.Grants = append(spec.Grants, VisibilityEntry{Poster: poster, Refs: refs})
+	}
+	for poster, refs := range v.Denies {
+		spec.Denies = append(spec.Denies, VisibilityEntry{Poster: poster, Refs: refs})
+	}
+	byPoster := func(a, b VisibilityEntry) int { return strings.Compare(a.Poster, b.Poster) }
+	slices.SortFunc(spec.Grants, byPoster)
+	slices.SortFunc(spec.Denies, byPoster)
+	return VisibilityPresent(f.Name+"-disabled", spec)
 }
 
 // CredentialStatusFixtures covers one failing Reader, an unrecorded Reader,
@@ -112,7 +174,7 @@ func CredentialStatusFixtures() []CredentialStatusFixture {
 		{Credential: names[1], State: ingest.CredentialStateDuplicate, NativePosterID: ContractPosterNative, DuplicateOf: names[0]},
 		{Credential: names[2], State: ingest.CredentialStateMissingScope, NeededScope: "channels:history,groups:history"},
 	}
-	want := availability.ConnectorStatus{Name: ConnectorsInstanceWork, State: ConnectorStateDegraded,
+	want := availability.ConnectorStatus{Name: ConnectorsInstanceWork, State: ConnectorStateDegraded, TenantID: StatusTenantID,
 		LastSuccessfulCycleAt: &last, CredentialCount: &count, CredentialsFailing: &failing, Credentials: credentials}
 	keys := [][]string{CredentialKeysWithPoster, StatusKeysWith(CredentialKeysDuplicate, CredentialFieldPosterID), CredentialKeysMissingScope}
 	makeCase := func(name string) CredentialStatusFixture {
@@ -151,6 +213,7 @@ func CredentialStatusFixtures() []CredentialStatusFixture {
 // Repeated writes replace the reports without incrementing the counts.
 func (f CredentialStatusFixture) Write(tb testing.TB, s *store.Store, counts bool) {
 	tb.Helper()
+	BindStatusTenant(tb, s, f.Want.Name, StatusTenantID)
 	cc, err := core.NewConnectorCore(core.NewIngestSink(s), core.WithConnectorClock(NewTestClock(ContractEpoch)))
 	if err != nil {
 		tb.Fatal(err)
@@ -180,6 +243,7 @@ func (f CredentialStatusFixture) Status(admin, disabled bool) availability.Statu
 	work := f.Want
 	if !admin {
 		work.Credentials = nil
+		work.TenantID = ""
 	}
 	mode := availability.ModeEnforced
 	if disabled {

@@ -18,7 +18,7 @@ import (
 	"github.com/gabemahoney/recall/internal/store"
 )
 
-// connectorHealthSource reads durable health and Credential reports in one
+// connectorHealthSource reads durable health, Credential reports and Tenants in one
 // snapshot, plus request counts, and keeps those of the enabled instances.
 type connectorHealthSource struct {
 	store *store.Store
@@ -92,6 +92,8 @@ func hasIngestSource(dep core.Deployment) bool {
 // instance's record carries the poster IDs behind its DM-list warning
 // (store.ConnectorHealth.ListExcluded), whose IDs status scoping also
 // keeps for admin.
+// A durable Tenant is included even before health is recorded or when the
+// instance has no Credentials; core withholds its ID from every non-admin.
 func (c connectorHealthSource) ConnectorHealth(ctx context.Context) ([]availability.ConnectorHealthRecord, error) {
 	return c.ConnectorHealthAt(ctx, time.Now())
 }
@@ -131,6 +133,9 @@ func (c connectorHealthSource) ConnectorHealthAt(ctx context.Context, now time.T
 	for _, name := range c.enabled {
 		rec := availability.ConnectorHealthRecord{Name: name}
 		snapshot := byName[name]
+		if snapshot.Tenant != nil {
+			rec.TenantID = snapshot.Tenant.TenantID
+		}
 		reports := make(map[string]store.ConnectorCredential, len(snapshot.Credentials))
 		for _, report := range snapshot.Credentials {
 			reports[report.Credential] = report

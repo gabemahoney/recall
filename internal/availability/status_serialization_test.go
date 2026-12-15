@@ -1419,6 +1419,16 @@ func TestStatusJSON_ConnectorHealthBlockShape(t *testing.T) {
 			wantKeys: testkit.ConnectorKeysUnrecorded,
 		},
 		{
+			name:     "tenant_without_health_or_credentials",
+			rec:      availability.ConnectorHealthRecord{TenantID: testkit.StatusTenantID},
+			wantKeys: testkit.ConnectorKeysUnrecordedTenantAdmin,
+		},
+		{
+			name:     "tenant_with_health_without_credentials",
+			rec:      availability.ConnectorHealthRecord{Recorded: true, State: availability.ConnectorStateOK, LastSuccessfulCycleAt: serConnectorCycleAt, TenantID: testkit.StatusTenantOther},
+			wantKeys: testkit.ConnectorKeysSucceededTenantAdmin,
+		},
+		{
 			name:     "admin_credentials_with_recorded_health",
 			rec:      credentialRecord(true),
 			wantKeys: testkit.ConnectorKeysSlackSucceededAdmin,
@@ -1468,6 +1478,9 @@ func TestStatusJSON_ConnectorHealthBlockShape(t *testing.T) {
 				t.Fatalf("%s: want JSON object, got %T", label, block[0])
 			}
 			assertKeySet(t, label, e, tc.wantKeys)
+			if rec.TenantID != "" && mustString(t, label, e, testkit.ConnectorFieldTenantID) != rec.TenantID {
+				t.Fatalf("%s: Tenant did not survive aggregation", label)
+			}
 			if _, legacy := e[testkit.ConnectorFieldRequestCounts]; legacy {
 				t.Fatalf("%s has retired instance request_counts: %s", label, raw)
 			}
@@ -1682,6 +1695,7 @@ func TestStatusJSON_ConnectorJSONTagsAndWireValuesMatchTestkit(t *testing.T) {
 		testkit.ConnectorFieldCredentials,
 		testkit.ConnectorFieldCredentialCount,
 		testkit.ConnectorFieldCredentialsFailing,
+		testkit.ConnectorFieldTenantID,
 		testkit.ConnectorFieldDMListWarning,
 	}
 	sort.Strings(got)
@@ -1806,13 +1820,16 @@ func TestStatusJSON_ConnectorCredentialReports(t *testing.T) {
 				assertKeySet(t, "JSONL", home, testkit.ConnectorKeysSucceeded)
 				keys := testkit.StatusKeysWith(testkit.ConnectorKeysSucceeded, testkit.ConnectorKeysCredentialCounts...)
 				if audience.admin {
-					keys = testkit.StatusKeysWith(keys, testkit.ConnectorFieldCredentials)
+					keys = testkit.ConnectorKeysWithTenant(testkit.StatusKeysWith(keys, testkit.ConnectorFieldCredentials))
 				}
 				assertKeySet(t, "Credential instance", work, keys)
 				if work[testkit.ConnectorFieldCredentialCount] != float64(*f.Want.CredentialCount) || work[testkit.ConnectorFieldCredentialsFailing] != float64(*f.Want.CredentialsFailing) {
 					t.Fatalf("aggregate counts lost or not numeric: %s", raw)
 				}
 				if audience.admin {
+					if got := mustString(t, "connector", work, testkit.ConnectorFieldTenantID); got != testkit.StatusTenantID {
+						t.Fatalf("Tenant = %q, want %q", got, testkit.StatusTenantID)
+					}
 					entries := mustList(t, "connector", work, testkit.ConnectorFieldCredentials)
 					if len(entries) != len(f.DetailKeys) {
 						t.Fatalf("%d Credential entries, want %d", len(entries), len(f.DetailKeys))

@@ -367,7 +367,7 @@ tiers, fields and shapes are in
   count is exactly its rows: conversations of its visible set the connector
   currently includes. [Per-instance health](ingester-serve.md#health-is-durable-state)
   carries no conversation identity. Its Credential counts are public;
-  Credential details are admin-only.
+  Credential details and the Tenant ID are admin-only.
 - **Status always answers.** An unresolvable declaration reads
   `not_recognized` with no rows (every row in disabled mode); a failed row read
   gives no rows for everyone. Neither failure ever yields more.
@@ -377,17 +377,19 @@ tiers, fields and shapes are in
   audience. An accepted caller's rows use the gate's visible set (§2b), and
   `lag` and snapshot age use `Deployment.Clock`.
 - **Admin-only fields are selected in one place,** `withholdAdminOnly`.
-  Every non-admin audience, including disabled mode, open mode and the zero
-  audience, loses each instance's entire `credentials` array: names, report
-  states, poster identities, duplicate/scope notes and request counts. The
+  Before CLI or MCP rendering, every non-admin audience, including refused,
+  undeclared, disabled mode, open mode and the zero audience, loses each
+  instance's `tenant_id` and entire `credentials` array: names, report states,
+  poster identities, duplicate/scope notes and request counts. The
   aggregate `credential_count` and `credentials_failing` remain public
-  ([status reference](../reference/status.md#connector-deployment-status)).
+  ([field and table shapes](../reference/status.md#connector-deployment-status)).
   Outside open mode, this selection also withholds the upgrade counts (and
   an upgrade-derived reason, which falls back to `upgrade in progress`),
   each row's `lag`, and `dm_list_warning.poster_ids`. Those IDs would reveal
   that the token owner's DMs with those bots exist. Open mode keeps its
-  unrelated fields. The read gate passes the caller's audience to the query
-  and ingest refusals, so one classification redacts their upgrade counts too.
+  unrelated fields; connector-free responses acquire no Tenant data. The read
+  gate passes the caller's audience to query and ingest refusals, so one
+  classification redacts their upgrade counts too.
 - **The Topic block is decided by the Topic classification,** not by
   `withholdAdminOnly`: an owner or admin gets it in enforced and disabled modes
   and with `visibility.yaml` missing (beside a `not_recognized` caller block,

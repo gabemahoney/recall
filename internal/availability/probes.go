@@ -146,6 +146,10 @@ type ConnectorHealthRecord struct {
 	// keeps the record comparable with ==.
 	Credentials *[]ConnectorCredentialStatus
 
+	// TenantID is the durably bound native Tenant, or empty when unbound.
+	// It does not depend on Recorded or Credentials. Core scopes it to admin.
+	TenantID string
+
 	// DMListExcluded are the poster IDs behind the instance's DM-list
 	// warning, ascending; nil (or empty) when no bot is excluded. Only a
 	// recorded instance has them. A pointer, so the record stays

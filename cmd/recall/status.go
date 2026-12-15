@@ -87,7 +87,8 @@ func newStatusCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			"While semantic Catch-Up has outstanding work and the database and embedder are available, with semantic search on and no upgrade in progress, status shows Catch-Up progress. " +
 			"Admin and open mode see its done and total counts; every other caller in a connector deployment, or under a config problem, sees only that Catch-Up is in progress. " +
 			"Every caller sees the configured and failing credential counts for instances with credentials; a successful cycle with partial credential failure shows degraded. " +
-			"Admin also sees a Reader table with each configured credential key, recorded state, poster ID and duplicate or needed-scope note, before the request table.",
+			"Admin also sees a Reader table with each configured credential key, recorded state, poster ID and duplicate or needed-scope note, before the request table. " +
+			"A Tenant table follows the request table for admin, with each bound instance's recorded Tenant ID.",
 		Args:          cobra.NoArgs,
 		SilenceUsage:  true,
 		SilenceErrors: true,
@@ -396,7 +397,8 @@ func secondsOrDash(n *int64) string {
 // some instance has Credentials, CREDENTIALS and FAILING follow, including
 // zero ("-" for an instance with none). Admin's Reader table immediately
 // follows the health table; when any entry carries request counts, the request table
-// (renderConnectorRequestTable), and, when any warning carries poster
+// (renderConnectorRequestTable), then the per-instance Tenant table when bound
+// (renderConnectorInstanceTable), and, when any warning carries poster
 // IDs (admin), the DM-list table (renderConnectorDMListTable). An empty
 // block writes nothing, so open mode's table is unchanged.
 func renderConnectorTable(w io.Writer, conns []availability.ConnectorStatus) error {
@@ -483,7 +485,39 @@ func renderConnectorTable(w io.Writer, conns []availability.ConnectorStatus) err
 	if err := renderConnectorRequestTable(w, conns); err != nil {
 		return err
 	}
+	if err := renderConnectorInstanceTable(w, conns); err != nil {
+		return err
+	}
 	return renderConnectorDMListTable(w, conns)
+}
+
+// renderConnectorInstanceTable appends admin's per-instance details after the
+// request table. Rows retain the shared status's connector order and include
+// only bound instances. Core has already applied audience selection.
+func renderConnectorInstanceTable(w io.Writer, conns []availability.ConnectorStatus) error {
+	hasRows := false
+	for _, c := range conns {
+		if c.TenantID != "" {
+			hasRows = true
+			break
+		}
+	}
+	if !hasRows {
+		return nil
+	}
+	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+	if _, err := fmt.Fprintln(tw, "CONNECTOR\tTENANT"); err != nil {
+		return err
+	}
+	for _, c := range conns {
+		if c.TenantID == "" {
+			continue
+		}
+		if _, err := fmt.Fprintf(tw, "%s\t%s\n", c.Name, c.TenantID); err != nil {
+			return err
+		}
+	}
+	return tw.Flush()
 }
 
 // renderConnectorReaderTable renders the admin-only configured Credentials,
@@ -520,7 +554,7 @@ func renderConnectorReaderTable(w io.Writer, conns []availability.ConnectorStatu
 }
 
 // renderConnectorDMListTable appends the poster IDs behind each DM-list
-// warning, which only admin's status carries, after the request
+// warning, which only admin's status carries, after the per-instance
 // table: a tab-aligned table with one row per instance and excluded bot,
 // in the block's (instance name, then poster ID) order. No poster IDs
 // write nothing, so every other audience's table carries the warning's

@@ -1,6 +1,6 @@
 package mcp_test
 
-// D-1 Credential statuses through the real in-process recall_status binding.
+// D-1 Credential and Tenant statuses through the in-process recall_status binding.
 // The shared fixture's join and audience rules are checked in serve/core;
 // this file checks ordered fields and redaction survive both MCP renderings.
 
@@ -25,7 +25,7 @@ func TestStatusMCP_CredentialReports(t *testing.T) {
 			name            string
 			admin, disabled bool
 		}{
-			{"admin", true, false}, {"non_admin", false, false}, {"disabled", false, true},
+			{"admin", true, false}, {"non_admin", false, false}, {"disabled", false, true}, {"disabled_admin", true, true},
 		} {
 			t.Run(f.Name+"/"+audience.name, func(t *testing.T) {
 				st := f.Status(audience.admin, audience.disabled)
@@ -91,7 +91,23 @@ func TestStatusMCP_CredentialReports(t *testing.T) {
 					if err := json.Unmarshal(raw, &got); err != nil || !reflect.DeepEqual(got, st) {
 						t.Fatalf("%s changed shared status (err %v): %s", label, err, raw)
 					}
+					var object struct {
+						Connectors []map[string]json.RawMessage `json:"connectors"`
+					}
+					if err := json.Unmarshal(raw, &object); err != nil || len(object.Connectors) != 2 {
+						t.Fatalf("%s: expected two connector objects (err %v)", label, err)
+					}
+					for i, entry := range object.Connectors {
+						tenant, present := entry[testkit.ConnectorFieldTenantID]
+						wantPresent := i == 1 && audience.admin
+						if present != wantPresent || (present && string(tenant) != `"`+testkit.StatusTenantID+`"`) {
+							t.Fatalf("%s connector %d: Tenant %s present %t, want presence %t", label, i, tenant, present, wantPresent)
+						}
+					}
 					if !audience.admin {
+						if strings.Contains(string(raw), testkit.StatusTenantID) {
+							t.Fatalf("%s leaked the Tenant", label)
+						}
 						for _, c := range f.Want.Credentials {
 							for _, detail := range []string{c.Key, c.PosterID, c.DuplicateOf, c.NeededScope} {
 								if detail != "" && strings.Contains(string(raw), detail) {

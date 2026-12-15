@@ -472,6 +472,9 @@ const (
 	// Absent for every non-admin audience (disabled mode included) and
 	// for instances without Credentials, including JSONL.
 	ConnectorFieldCredentials = "credentials"
+	// ConnectorFieldTenantID is the durable native Tenant. Present only for
+	// admin and a bound instance, independently of health and Credentials.
+	ConnectorFieldTenantID = "tenant_id"
 	// These aggregate counts are present for every audience, including zero,
 	// when the instance has configured Credentials; otherwise both are absent.
 	ConnectorFieldCredentialCount    = "credential_count"
@@ -534,11 +537,11 @@ var (
 
 // ConnectorKeysCredentialCounts are the only Credential fields retained for
 // every non-admin audience, disabled mode included. ConnectorAdminOnlyKeys
-// names the denied parent; CredentialDetailKeys names all its nested fields
+// names the denied fields; CredentialDetailKeys names all nested Credential fields
 // for absence checks across shared status, CLI JSON and MCP.
 var (
 	ConnectorKeysCredentialCounts = []string{ConnectorFieldCredentialCount, ConnectorFieldCredentialsFailing}
-	ConnectorAdminOnlyKeys        = []string{ConnectorFieldCredentials}
+	ConnectorAdminOnlyKeys        = []string{ConnectorFieldCredentials, ConnectorFieldTenantID}
 	CredentialDetailKeys          = []string{CredentialFieldKey, CredentialFieldState, CredentialFieldPosterID,
 		CredentialFieldDuplicateOf, CredentialFieldNeededScope, CredentialFieldRequestCounts}
 )
@@ -591,7 +594,7 @@ var StatusTopLevelKeysConnectorHealth = []string{
 	StatusFieldConnectors,
 }
 
-// ConnectorKeysSucceeded is the entry key set of an instance whose last
+// ConnectorKeysSucceeded is the entry key set of an unbound instance whose last
 // cycle succeeded (ok, degraded or backfilling), or that failed after an earlier
 // success with no line to show.
 var ConnectorKeysSucceeded = []string{
@@ -617,11 +620,23 @@ var ConnectorKeysNeverSucceeded = []string{
 	ConnectorFieldState,
 }
 
-// ConnectorKeysUnrecorded is the entry key set of an enabled instance
+// ConnectorKeysUnrecorded is the entry key set of an enabled, unbound instance
 // with no recorded health (no cycle has finished yet): the name alone.
 var ConnectorKeysUnrecorded = []string{
 	ConnectorFieldName,
 }
+
+// ConnectorKeysWithTenant adds the Tenant to an admin key set. The input
+// remains the shape for an unbound admin entry or an audience from which the
+// Tenant is withheld. Credential-free entries can carry a Tenant too.
+func ConnectorKeysWithTenant(adminKeys []string) []string {
+	return StatusKeysWith(adminKeys, ConnectorFieldTenantID)
+}
+
+var (
+	ConnectorKeysUnrecordedTenantAdmin = ConnectorKeysWithTenant(ConnectorKeysUnrecorded)
+	ConnectorKeysSucceededTenantAdmin  = ConnectorKeysWithTenant(ConnectorKeysSucceeded)
+)
 
 // ConnectorKeysThreadWindows are the thread-window keys every caller
 // sees on an instance whose kind tracks threads (a Slack instance),
@@ -649,7 +664,8 @@ var ConnectorKeysSlackSettings = StatusKeysWith(ConnectorKeysThreadWindows, Conn
 // per-instance sets above. Every caller's set carries the thread
 // windows and the rescan window and period (ConnectorKeysSlackSettings);
 // the Admin variants add the configured Credentials, which every other
-// audience is denied, even in disabled mode. None has the retired
+// audience is denied, even in disabled mode. These sets describe unbound
+// instances; use ConnectorKeysWithTenant for a bound admin entry. None has the retired
 // instance-level request_counts key. A Slack instance whose last cycle succeeded
 // (ok, backfilling) or that failed after an earlier success (auth after
 // a revocation) has ConnectorKeysSlackSucceeded; while it is being rate
@@ -732,6 +748,11 @@ func ConnectorTableWithCredentials(columns []string) []string {
 // after connector health and before the request table, in configuration order.
 // Unknown state, poster and note use ConnectorTableEmptyCell.
 var ConnectorReaderTableColumns = []string{"CONNECTOR", "KEY", "STATE", "POSTER", "NOTE"}
+
+// ConnectorInstanceTableColumns is admin's per-instance header after the
+// request table. Each bound instance contributes one row in connector order;
+// no bound instance means no table. Non-admin status has no eligible rows.
+var ConnectorInstanceTableColumns = []string{"CONNECTOR", "TENANT"}
 
 // ConnectorTableColumnsThreadWindows is the connector table header when
 // some entry carries the thread windows or the rate-limited flag and no

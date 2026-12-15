@@ -337,6 +337,9 @@ func NewRunner(cc *core.ConnectorCore, instance string, conn ingest.Connector, s
 	for _, o := range opts {
 		o(r)
 	}
+	if tb, ok := conn.(ingest.TenantBinder); ok {
+		tb.UseTenantBinder(ci.BindTenant)
+	}
 	// A connector that tracks threads reads its per-root thread state
 	// through core; it writes marks only with a page (see page).
 	if tt, ok := conn.(ingest.ThreadTracker); ok {

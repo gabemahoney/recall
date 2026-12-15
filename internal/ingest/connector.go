@@ -643,6 +643,30 @@ type CredentialReporter interface {
 	CredentialReports() []CredentialReport
 }
 
+// TenantBinder is an optional Connector interface for a source account's
+// native identity. The runner supplies the callback once at construction,
+// before any cycle method or Reauthenticate call. It is scoped to this
+// instance alone and uses the context of the connector call that invokes it.
+type TenantBinder interface {
+	// UseTenantBinder installs a callback that validates every candidate,
+	// durably records the first valid Tenant, and returns the recorded ID on
+	// every successful call, including calls with a different valid candidate.
+	// A recorded Tenant never changes. Validation and persistence failures
+	// return an error without exposing the candidate. The connector must check
+	// the returned ID before reading from that account; it must handle errors.
+	UseTenantBinder(bind func(context.Context, string) (string, error))
+}
+
+// ExhaustiveLister is an optional Connector interface whose implementation
+// explicitly opts the instance into Cutover Purge. Reporting Credentials or
+// binding a Tenant alone does not opt in.
+type ExhaustiveLister interface {
+	// ConversationsExhaustive reports whether this cycle's last successful
+	// Conversations call listed every conversation visible through the
+	// instance's source. It is false before a successful listing this cycle.
+	ConversationsExhaustive() bool
+}
+
 // AuthRetryInterval is the minimum interval between authentication retries.
 const AuthRetryInterval = 5 * time.Minute
 

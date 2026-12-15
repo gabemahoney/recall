@@ -129,6 +129,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -2494,7 +2495,7 @@ func TestStatusCLI_CredentialReports(t *testing.T) {
 			name            string
 			admin, disabled bool
 		}{
-			{"admin", true, false}, {"non_admin", false, false}, {"disabled", false, true},
+			{"admin", true, false}, {"non_admin", false, false}, {"disabled", false, true}, {"disabled_admin", true, true},
 		} {
 			t.Run(f.Name+"/"+audience.name, func(t *testing.T) {
 				st := f.Status(audience.admin, audience.disabled)
@@ -2545,15 +2546,19 @@ func TestStatusCLI_CredentialReports(t *testing.T) {
 							want = append(want, []string{f.Want.Name, c.Key, r.Method, fmt.Sprint(r.Last60Minutes), fmt.Sprint(r.BusiestMinute)})
 						}
 					}
+					want = append(want, testkit.ConnectorInstanceTableColumns, []string{f.Want.Name, testkit.StatusTenantID})
 				}
 				var rows [][]string
 				for _, line := range strings.Split(strings.TrimSuffix(table.String(), "\n"), "\n") {
 					rows = append(rows, strings.Fields(line))
 				}
 				if !reflect.DeepEqual(rows, want) {
-					t.Fatalf("connector/Reader/request tables\n got %v\nwant %v", rows, want)
+					t.Fatalf("connector/Reader/request/Tenant tables\n got %v\nwant %v", rows, want)
 				}
 				if !audience.admin {
+					if strings.Contains(js.String(), testkit.StatusTenantID) || strings.Contains(table.String(), testkit.StatusTenantID) {
+						t.Fatal("non-admin CLI output leaked the Tenant")
+					}
 					for _, c := range f.Want.Credentials {
 						for _, detail := range []string{c.Key, c.PosterID, c.DuplicateOf, c.NeededScope} {
 							if detail != "" && (strings.Contains(js.String(), detail) || strings.Contains(table.String(), detail)) {
@@ -2563,6 +2568,62 @@ func TestStatusCLI_CredentialReports(t *testing.T) {
 					}
 				}
 			})
+		}
+	}
+}
+
+// Tenant rows keep the provider's order, omit unbound entries and need no
+// Credentials. The integrated renderer must propagate failures in this table.
+func TestStatusCLI_ConnectorTenantTable(t *testing.T) {
+	conns := []availability.ConnectorStatus{
+		{Name: testkit.ConnectorsInstanceHome, TenantID: testkit.StatusTenantOther},
+		{Name: testkit.ConnectorsInstanceRenamed},
+		{Name: testkit.ConnectorsInstanceWork, TenantID: testkit.StatusTenantID},
+	}
+	for _, tc := range []struct {
+		name  string
+		conns []availability.ConnectorStatus
+		want  [][]string
+	}{
+		{name: "no connectors"},
+		{name: "unbound only", conns: conns[1:2]},
+		{name: "bound without Credentials", conns: conns, want: [][]string{
+			testkit.ConnectorInstanceTableColumns,
+			{testkit.ConnectorsInstanceHome, testkit.StatusTenantOther},
+			{testkit.ConnectorsInstanceWork, testkit.StatusTenantID},
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out bytes.Buffer
+			if err := renderConnectorInstanceTable(&out, tc.conns); err != nil {
+				t.Fatal(err)
+			}
+			var rows [][]string
+			for _, line := range strings.Split(out.String(), "\n") {
+				if line != "" {
+					rows = append(rows, strings.Fields(line))
+				}
+			}
+			if !reflect.DeepEqual(rows, tc.want) {
+				t.Fatalf("Tenant table rows = %v, want %v", rows, tc.want)
+			}
+		})
+	}
+	var all, prefix bytes.Buffer
+	if err := renderConnectorTable(&all, conns); err != nil {
+		t.Fatal(err)
+	}
+	unbound := slices.Clone(conns)
+	for i := range unbound {
+		unbound[i].TenantID = ""
+	}
+	if err := renderConnectorTable(&prefix, unbound); err != nil {
+		t.Fatal(err)
+	}
+	failure := errors.New("Tenant output unavailable")
+	for _, limit := range []int{prefix.Len(), all.Len() - 1} {
+		if err := renderConnectorTable(&fetchFailWriter{remaining: limit, err: failure}, conns); !errors.Is(err, failure) {
+			t.Fatalf("Tenant table write failure at byte %d: %v", limit, err)
 		}
 	}
 }

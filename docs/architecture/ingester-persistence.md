@@ -209,9 +209,7 @@ preserves the schema and rows.
 | `connector_purge_population` | One row per (instance, conversation reference) in the saved Cutover Population, held while pending and removed when the Purge Set is fixed. |
 | `connector_purge_conversations` | One row per (instance, conversation reference) in the unfinished fixed Purge Set, removed as each conversation's purge completes. |
 
-Credential reports are written and read with health. Tenant and purge tables
-reserve schema only; their writers and status integration are not implemented
-yet.
+Only the purge tables reserve schema without writers or status integration.
 
 `UpdateConnectorHealth` replaces all reports for its instance atomically with
 health, timestamps, rate-limit state and any list-warning replacement. In
@@ -228,9 +226,19 @@ Scopes are nonempty comma-separated names using lowercase ASCII letters,
 digits, `:`, `.` and `_`. Validation errors and SQL diagnostics never echo
 submitted values; a failure rolls back the whole health write.
 
-`ListConnectorStatusSnapshots` reads health and Credential rows in one SQLite
-read transaction, so status cannot mix generations. It retains reports without
-a health row. The [serve join](ingester-serve.md#health-is-durable-state) supplies
+`BindConnectorTenant` inserts the first binding and reads the authoritative row
+in one write transaction, returning only after commit. A competing or later
+valid call returns that row without changing its Tenant or first-bound time
+(the core clock's observation time, stored in UTC seconds). There is no update
+or delete path. Each call validates the instance name and native Tenant ID
+with `internal/ident` before mutation, even after binding; core also validates
+the native ID. Rejected values and SQL diagnostics are never echoed. Bindings
+are independent per instance and survive restart.
+
+`ListConnectorStatusSnapshots` reads health, Credential rows and Tenants in one
+SQLite read transaction, so status cannot mix generations. It retains reports
+and bindings without a health row; a Tenant needs neither health nor Credentials.
+The [serve join](ingester-serve.md#health-is-durable-state) supplies
 configured-but-unrecorded entries and their display order.
 
 The schema enforces unique identities, nonempty required strings and
@@ -259,6 +267,7 @@ migration header specifies those responsibilities.
 - Connector item data lives exactly as long as its item.
 - Credential reports survive restarts until the next explicit cycle-health
   replacement; status hides names no longer configured without deleting them.
+- A Tenant and its first-bound time are permanent; all health writes preserve them.
 - A thread-state row lives while its root is inside the horizon; deleting an
   item never removes one.
 - A request-count row lives while its minute is in the 60-minute window,

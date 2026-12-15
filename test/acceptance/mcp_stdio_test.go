@@ -739,9 +739,10 @@ func readRawMCPStatusUntilProbesAnswer(t *testing.T, ctx context.Context, transp
 }
 
 // TestMCPStdio_SlackCredentialStatusParity checks the real bridge's raw
-// text and structured status against HTTP and one-shot CLI for every caller
-// tier, including disabled visibility. The long cycle interval keeps the
-// committed counts still while all surfaces read them.
+// text and structured status against HTTP and one-shot CLI for the Slack
+// callers, including disabled visibility. TestVisibilityMatrix_Roster covers
+// the full shared caller roster. A core-prepared Tenant is persisted
+// before serve starts. The long cycle interval holds counts and binding still.
 func TestMCPStdio_SlackCredentialStatusParity(t *testing.T) {
 	t.Parallel()
 	for _, mode := range []struct {
@@ -755,7 +756,7 @@ func TestMCPStdio_SlackCredentialStatusParity(t *testing.T) {
 			t.Parallel()
 			ctx, cancel := context.WithTimeout(t.Context(), connectorServeTimeout)
 			defer cancel()
-			srv := startSlackStatusServe(t, connectorServeEnv(t), mode.visibility, testkit.SlackCycleInterval(dmListWarningCycleInterval))
+			srv := startSlackStatusServe(t, connectorServeEnv(t), mode.visibility, testkit.StatusTenantID, testkit.SlackCycleInterval(dmListWarningCycleInterval))
 			callers := slackStatusCallers(t, srv)
 			waitSlackEntry(t, ctx, srv, callers[0].caller, "successful cycle with all request counts committed", func(e availability.ConnectorStatus) bool {
 				counts := requestCountsOf(t, availability.Status{Connectors: []availability.ConnectorStatus{e}}, e.Name, testkit.SecretsTokenKey)
@@ -764,10 +765,11 @@ func TestMCPStdio_SlackCredentialStatusParity(t *testing.T) {
 			for _, c := range callers {
 				t.Run(c.name, func(t *testing.T) {
 					view := slackStatusView{state: testkit.ConnectorStateOK, keys: testkit.ConnectorKeysSlackSucceeded,
-						horizon: slackStatusHorizon, reread: slackStatusReread,
+						tenantID: testkit.StatusTenantID,
+						horizon:  slackStatusHorizon, reread: slackStatusReread,
 						rescanWindow: slackStatusDefaultRescanWindow, rescanPeriod: slackStatusDefaultRescanPeriod}
 					if c.admin {
-						view.keys = testkit.ConnectorKeysSlackSucceededAdmin
+						view.keys = testkit.ConnectorKeysWithTenant(testkit.ConnectorKeysSlackSucceededAdmin)
 					}
 					cli := assertSlackStatus(t, ctx, srv, c, view)
 					if c.admin && !maps.Equal(requestCountsOf(t, cli, testkit.ConnectorsInstanceWork, testkit.SecretsTokenKey), srv.Fake.Counts()) {
@@ -785,6 +787,7 @@ func TestMCPStdio_SlackCredentialStatusParity(t *testing.T) {
 						return testkit.CallMCPToolRaw(ctx, srv.MCPURL, httpSession, toolStatus, map[string]any{})
 					}, func(form string, raw []byte) {
 						assertSlackCredentialSample(t, form, raw, c.admin)
+						assertStatusTenantSample(t, form, raw, c.admin, testkit.StatusTenantID)
 					}, srv.FakeToken, srv.Secrets.AdminSecret)
 					statuses := map[string]availability.Status{testkit.StatusSurfaceCLI: cli}
 					for form, raw := range payloads {

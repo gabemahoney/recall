@@ -38,6 +38,9 @@ package testkit
 //     SetCredentialReports script copied reports in configuration order,
 //     observed through FakeOpCredentialReports without counting a request.
 //     Unscripted, reports are empty and sampling leaves the call log unchanged.
+//     WithFakeTenant and SetTenant script a candidate to bind at StartCycle
+//     through the runner's callback. TakeTenantBindings observes results;
+//     unscripted, the fake never binds a Tenant.
 //     FakeReauthConnector adds the
 //     re-authentication hook (ingest.Reauthenticator), whose absence the
 //     runner also tells apart. FakeSelectingConnector adds the selection
@@ -62,6 +65,7 @@ package testkit
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -93,6 +97,8 @@ const (
 	FakeOpUseSelectionView FakeOp = "UseSelectionView"
 	// FakeOpCredentialReports is logged only after reports are scripted.
 	FakeOpCredentialReports FakeOp = "CredentialReports"
+	// FakeOpBindTenant observes a completed callback without counting a request.
+	FakeOpBindTenant FakeOp = "BindTenant"
 )
 
 // FakeCall is one logged contract call.
@@ -104,6 +110,13 @@ type FakeCall struct {
 	Cursor string
 	// Request is the request a Posters call was made with.
 	Request ingest.PosterRequest
+}
+
+// FakeTenantBinding is one callback result. No candidate is copied into the
+// call log; tests already know the candidate they scripted.
+type FakeTenantBinding struct {
+	TenantID string
+	Err      error
 }
 
 // FakePageSize is the most messages one Fetch page holds.
@@ -131,6 +144,10 @@ type FakeConnector struct {
 	// reportCredentials enables report-call observations without changing
 	// the default fake's call log or source request accounting.
 	reportCredentials bool
+	bindTenant        func(context.Context, string) (string, error)
+	tenantCandidate   string
+	tenantScripted    bool
+	tenantBindings    []FakeTenantBinding
 
 	// observer is the runner's rate-limit report (ObserveRateLimits).
 	observer func(*ingest.Error)
@@ -158,6 +175,7 @@ var (
 	_ ingest.ConditionReporter  = (*FakeConnector)(nil)
 	_ ingest.RequestCounter     = (*FakeConnector)(nil)
 	_ ingest.CredentialReporter = (*FakeConnector)(nil)
+	_ ingest.TenantBinder       = (*FakeConnector)(nil)
 )
 
 // FakeConnectorOption tunes NewFakeConnector.
@@ -196,6 +214,13 @@ func WithFakeRequestCounts(clock *TestClock, credential string) FakeConnectorOpt
 // The reauthentication/selection wrappers inherit this option and interface.
 func WithFakeCredentialReports(reports ...ingest.CredentialReport) FakeConnectorOption {
 	return func(f *FakeConnector) { f.SetCredentialReports(reports...) }
+}
+
+// WithFakeTenant scripts a Tenant candidate for every successful StartCycle.
+// Candidates are intentionally not validated here, so tests can exercise the
+// callback's validation. The reauthentication/selection wrappers inherit it.
+func WithFakeTenant(tenantID string) FakeConnectorOption {
+	return func(f *FakeConnector) { f.SetTenant(tenantID) }
 }
 
 // FakeExternalIDReversed is a composition other than the core's
@@ -348,6 +373,59 @@ func (f *FakeConnector) CredentialReports() []ingest.CredentialReport {
 	return append([]ingest.CredentialReport(nil), f.credentials...)
 }
 
+// SetTenant replaces the candidate to bind at StartCycle, even if it is empty
+// or malformed. Before any scripting, StartCycle makes no binding call.
+func (f *FakeConnector) SetTenant(tenantID string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.tenantCandidate = tenantID
+	f.tenantScripted = true
+}
+
+// UseTenantBinder stores the runner's callback without calling it or changing
+// the call log, so an unscripted fake keeps its existing behavior.
+func (f *FakeConnector) UseTenantBinder(bind func(context.Context, string) (string, error)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.bindTenant = bind
+}
+
+// BindTenant invokes the installed callback with ctx and candidate. StartCycle
+// uses it for the scripted candidate; a test may also call it directly to
+// exercise binding before any cycle. Results are recorded before the call hook
+// runs, outside the lock, and binding never counts as a source request.
+func (f *FakeConnector) BindTenant(ctx context.Context, candidate string) (string, error) {
+	f.mu.Lock()
+	bind := f.bindTenant
+	f.mu.Unlock()
+	var result FakeTenantBinding
+	if bind == nil {
+		result.Err = errors.New("fake connector: tenant binder is not installed")
+	} else {
+		result.TenantID, result.Err = bind(ctx, candidate)
+	}
+	c := FakeCall{Op: FakeOpBindTenant}
+	f.mu.Lock()
+	f.tenantBindings = append(f.tenantBindings, result)
+	f.calls = append(f.calls, c)
+	hook := f.callHook
+	f.mu.Unlock()
+	if hook != nil {
+		hook(c)
+	}
+	return result.TenantID, result.Err
+}
+
+// TakeTenantBindings returns the callback results since its previous call,
+// then clears them. The returned slice is independent of the fake.
+func (f *FakeConnector) TakeTenantBindings() []FakeTenantBinding {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := append([]FakeTenantBinding(nil), f.tenantBindings...)
+	f.tenantBindings = nil
+	return out
+}
+
 // SetCallHook makes the fake call hook with each contract call after
 // logging it (and after reporting any scripted rate limit), outside the
 // fake's lock, from the goroutine making the call. Nil removes it.
@@ -410,9 +488,20 @@ func (f *FakeConnector) TakeCalls() []FakeCall {
 // ingest.Connector
 // ---------------------------------------------------------------------
 
-// StartCycle logs the call.
-func (f *FakeConnector) StartCycle(context.Context) error {
-	return f.record(FakeCall{Op: FakeOpStartCycle})
+// StartCycle logs the call and, if scripted, binds its Tenant. A callback
+// failure fails the cycle and is also available through TakeTenantBindings.
+func (f *FakeConnector) StartCycle(ctx context.Context) error {
+	if err := f.record(FakeCall{Op: FakeOpStartCycle}); err != nil {
+		return err
+	}
+	f.mu.Lock()
+	candidate, scripted := f.tenantCandidate, f.tenantScripted
+	f.mu.Unlock()
+	if scripted {
+		_, err := f.BindTenant(ctx, candidate)
+		return err
+	}
+	return nil
 }
 
 // Conversations returns the scripted conversations.

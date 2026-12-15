@@ -510,8 +510,8 @@ func raiseLoopPanic() { panic(injectedLoopPanic) }
 // A repeatedly panicking instance must lose its stale healthy state,
 // retry less often and retain just its first stack. Both recovery entry
 // points use the real scheduler and store with the existing fake clock.
-// Recovery, including a suppressed repeat, must preserve Credential reports
-// and both cycle timestamps on the failed instance and its healthy peer.
+// Recovery, including a suppressed repeat, must preserve Credential reports,
+// Tenant bindings and both cycle timestamps on the failed instance and its peer.
 func TestConnectorScheduler_RepeatedPanicsRecordHealthBackOffAndLimitStacks(t *testing.T) {
 	for _, site := range []string{"loop", "factory"} {
 		t.Run(site, func(t *testing.T) {
@@ -523,6 +523,7 @@ func TestConnectorScheduler_RepeatedPanicsRecordHealthBackOffAndLimitStacks(t *t
 			lastOK := clk.Now().Add(-time.Minute)
 			lastPosters := lastOK.Add(-time.Minute)
 			credentials := make(map[string][]store.ConnectorCredential)
+			tenants := make(map[string]*store.ConnectorTenant)
 			for _, name := range []string{work, home} {
 				credentials[name] = []store.ConnectorCredential{
 					{Credential: testkit.SecretsTokenKey, State: ingest.CredentialStateOK, PosterID: name + ":" + testkit.ContractPosterNative},
@@ -530,19 +531,28 @@ func TestConnectorScheduler_RepeatedPanicsRecordHealthBackOffAndLimitStacks(t *t
 				}
 				writeHealth(t, h.Store, name, store.HealthUpdate{State: "ok", LastSuccessfulCycleAt: lastOK,
 					LastFullPosterRefreshAt: lastPosters, ReplaceCredentials: true, Credentials: credentials[name]})
+				tenants[name] = &store.ConnectorTenant{Instance: name, TenantID: name + "-tenant", BoundAt: lastPosters}
+				if _, err := h.Store.BindConnectorTenant(t.Context(), name, tenants[name].TenantID, tenants[name].BoundAt); err != nil {
+					t.Fatalf("seed Tenant for %s: %v", name, err)
+				}
 			}
-			checkCredentials := func() {
+			checkBindings := func() {
 				snapshots, err := h.Store.ListConnectorStatusSnapshots(context.Background())
 				if err != nil {
 					t.Errorf("panic recovery snapshots: %v", err)
 					return
 				}
 				got := make(map[string][]store.ConnectorCredential)
+				gotTenants := make(map[string]*store.ConnectorTenant)
 				for _, snapshot := range snapshots {
 					got[snapshot.Instance] = snapshot.Credentials
+					gotTenants[snapshot.Instance] = snapshot.Tenant
 				}
 				if !reflect.DeepEqual(got, credentials) {
 					t.Errorf("Credentials after panic: %+v, want %+v", got, credentials)
+				}
+				if !reflect.DeepEqual(gotTenants, tenants) {
+					t.Errorf("Tenants after panic: %+v, want %+v", gotTenants, tenants)
 				}
 			}
 			restarted, other := newParkedLoop(), newParkedLoop()
@@ -552,7 +562,7 @@ func TestConnectorScheduler_RepeatedPanicsRecordHealthBackOffAndLimitStacks(t *t
 					return other, nil
 				}
 				if n == 2 {
-					checkCredentials()
+					checkBindings()
 					// Restore health before the suppressed panic at 20s.
 					if err := h.Store.UpdateConnectorHealth(context.Background(), work, store.HealthUpdate{State: "ok"}); err != nil {
 						t.Errorf("restore health before second panic: %v", err)
@@ -569,7 +579,7 @@ func TestConnectorScheduler_RepeatedPanicsRecordHealthBackOffAndLimitStacks(t *t
 					} else if got.State != string(ingest.ClassInternal) || !got.LastSuccessfulCycleAt.Equal(lastOK) || !got.LastFullPosterRefreshAt.Equal(lastPosters) {
 						t.Errorf("health after suppressed panic: %+v; want internal, last success %v, last poster refresh %v", got, lastOK, lastPosters)
 					}
-					checkCredentials()
+					checkBindings()
 					if got := log.String(); got != firstPanicLog {
 						t.Errorf("suppressed second panic changed diagnostics: before = %q, after = %q", firstPanicLog, got)
 					}
@@ -596,7 +606,7 @@ func TestConnectorScheduler_RepeatedPanicsRecordHealthBackOffAndLimitStacks(t *t
 				recvInterval(t, loop.running, name)
 			}
 			stopScheduler(t, sched)
-			checkCredentials()
+			checkBindings()
 			for _, name := range []string{work, home} {
 				got, err := h.Store.GetConnectorHealth(context.Background(), name)
 				if err != nil {

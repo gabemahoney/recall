@@ -87,14 +87,16 @@ func replaceConnectorCredentials(ctx context.Context, tx *sql.Tx, instance strin
 // ConnectorStatusSnapshot holds an instance's durable status in one read
 // snapshot. Health is nil when no cycle health has been recorded. Credentials
 // are ordered by name; configuration, not these rows, decides status membership
-// and display order. Further durable status belongs in this same snapshot.
+// and display order. Tenant is nil until bound, independently of health or
+// Credentials. Further durable status belongs in this same snapshot.
 type ConnectorStatusSnapshot struct {
 	Instance    string
 	Health      *ConnectorHealth
 	Credentials []ConnectorCredential
+	Tenant      *ConnectorTenant
 }
 
-// ListConnectorStatusSnapshots reads health and Credential rows in one SQLite
+// ListConnectorStatusSnapshots reads health, Credentials and Tenants in one SQLite
 // snapshot, ordered by instance. Instances with no durable record are absent;
 // callers supply configured-but-unrecorded instances from their configuration.
 // The existing Get/ListConnectorHealth APIs retain their health-only behavior.
@@ -137,6 +139,30 @@ func (s *Store) ListConnectorStatusSnapshots(ctx context.Context) ([]ConnectorSt
 	}
 	if err := rows.Err(); err != nil {
 		return nil, errors.New("store.ListConnectorStatusSnapshots: credentials read failed")
+	}
+	if err := rows.Close(); err != nil {
+		return nil, errors.New("store.ListConnectorStatusSnapshots: credentials close failed")
+	}
+	tenants, err := tx.QueryContext(ctx, `
+		SELECT instance, tenant_id, bound_at FROM connector_tenants ORDER BY instance ASC`)
+	if err != nil {
+		return nil, errors.New("store.ListConnectorStatusSnapshots: tenants read failed")
+	}
+	defer tenants.Close()
+	for tenants.Next() {
+		tenant, err := scanConnectorTenant(tenants)
+		if err != nil {
+			return nil, errors.New("store.ListConnectorStatusSnapshots: tenants scan failed")
+		}
+		snapshot := byInstance[tenant.Instance]
+		if snapshot == nil {
+			snapshot = &ConnectorStatusSnapshot{Instance: tenant.Instance}
+			byInstance[tenant.Instance] = snapshot
+		}
+		snapshot.Tenant = &tenant
+	}
+	if err := tenants.Err(); err != nil {
+		return nil, errors.New("store.ListConnectorStatusSnapshots: tenants read failed")
 	}
 	out := make([]ConnectorStatusSnapshot, 0, len(byInstance))
 	for _, snapshot := range byInstance {

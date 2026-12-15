@@ -27,7 +27,7 @@ callers. Status then adds:
 | Declares nothing | `missing` | None | None | Withheld |
 | Declares anything that is not admin or an accepted caller | `not_recognized` | None | None | Withheld |
 | An [accepted caller](connector-deployments.md#the-access-gate) | `accepted`, with its poster ID, current name and visible-conversation count | One per conversation it can see | Its own figures (owner shape), except under a config problem | Withheld |
-| [Admin](connector-deployments.md#admin) | `admin` | Every row, also under a config problem | Totals across every owner (admin shape), also under a config problem | Shown: `lag`, the [upgrade counts](../operator/availability.md#upgrade-counts-are-admin-only), [Catch-Up counts](status.md#catch-up) and each connector instance's [`credentials`](status.md#connector-deployment-status) array and `dm_list_warning.poster_ids` |
+| [Admin](connector-deployments.md#admin) | `admin` | Every row, also under a config problem | Totals across every owner (admin shape), also under a config problem | Shown: `lag`, the [upgrade counts](../operator/availability.md#upgrade-counts-are-admin-only), [Catch-Up counts](status.md#catch-up) and each connector instance's [`credentials` array and `tenant_id`](status.md#connector-deployment-status) and `dm_list_warning.poster_ids` |
 
 Every audience receives `credential_count` and `credentials_failing` for an
 instance with configured Credentials, including zero failures; both are absent
@@ -42,7 +42,8 @@ receive this fragment, including in disabled mode:
 
 Only admin receives `credentials` and its nested names, states, poster identities,
 duplicate/scope notes and request counts. Every non-admin view omits the entire
-array, also when the declaration cannot be resolved. Field and presence rules
+array and `tenant_id`, with no Tenant table, including accepted, refused and
+undeclared callers and disabled mode. Field and presence rules
 are in the [status reference](status.md#connector-deployment-status).
 
 - **Refused or undeclared callers see service-level health only**, with no

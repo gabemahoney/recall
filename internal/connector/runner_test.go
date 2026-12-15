@@ -13,13 +13,14 @@ package connector_test
 // connector's own external-ID composition reaching the late-root re-key,
 // a thread-tracking connector's read side and page marks (recorded
 // only once every message of the page is stored), and the loop entry
-// points.
+// points, and the construction-time, instance-scoped Tenant callback.
 //
 // Not here: what a message does to the store (internal/core/
 // connector_messages_test.go) and the poster and membership rules
 // (internal/core/connector_posters_test.go).
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -85,6 +86,171 @@ func health(t *testing.T, ci *core.ConnectorInstance) core.ConnectorHealth {
 		t.Fatalf("Health: ok=%v err=%v", ok, err)
 	}
 	return h
+}
+
+func recordedTenant(t *testing.T, rig *testkit.ConnectorRig, instance string) *store.ConnectorTenant {
+	t.Helper()
+	snapshots, err := rig.Handle.Store.ListConnectorStatusSnapshots(t.Context())
+	if err != nil {
+		t.Fatalf("ListConnectorStatusSnapshots: %v", err)
+	}
+	for _, snapshot := range snapshots {
+		if snapshot.Instance == instance {
+			return snapshot.Tenant
+		}
+	}
+	return nil
+}
+
+// The callback must work before any cycle, and return this instance's durable
+// binding even when a later cycle offers the other instance's native Tenant.
+func TestNewRunner_TenantBindingIsAuthoritativeAndInstanceScoped(t *testing.T) {
+	rig := testkit.NewConnectorRig(t)
+	names := []string{testkit.ContractInstance, testkit.ContractInstanceOther}
+	fakes := make([]*testkit.FakeConnector, len(names))
+	runners := make([]*connector.Runner, len(names))
+	want := make([]store.ConnectorTenant, len(names))
+	for i, name := range names {
+		want[i] = store.ConnectorTenant{Instance: name, TenantID: name + "-tenant", BoundAt: rig.Clock.Now()}
+		fakes[i] = testkit.NewFakeConnector(testkit.WithFakeTenant(names[1-i] + "-tenant"))
+		runners[i] = newRunner(t, rig, name, fakes[i], connector.Settings{})
+		if calls := fakes[i].TakeCalls(); len(calls) != 0 {
+			t.Fatal("constructing the runner called a connector cycle method")
+		}
+	}
+	for i, fake := range fakes {
+		got, err := fake.BindTenant(t.Context(), want[i].TenantID)
+		if err != nil || got != want[i].TenantID {
+			t.Fatalf("construction-time binding for %s: got %q, error %v", names[i], got, err)
+		}
+		if got := recordedTenant(t, rig, names[i]); !reflect.DeepEqual(got, &want[i]) {
+			t.Fatalf("persisted Tenant = %+v, want %+v", got, want[i])
+		}
+		if i == 0 && recordedTenant(t, rig, names[1]) != nil {
+			t.Fatal("binding one instance also bound its peer")
+		}
+	}
+	// Neither callback may capture the last constructed instance or trust a
+	// new candidate over the already recorded Tenant.
+	rig.Clock.Advance(time.Minute)
+	for i, fake := range fakes {
+		rep := runners[i].Cycle(t.Context())
+		if rep.InstanceError != nil || rep.State != core.ConnectorStateOK {
+			t.Fatalf("scripted binding cycle: state %q, error %v", rep.State, rep.InstanceError)
+		}
+		bindings := fake.TakeTenantBindings()
+		if len(bindings) != 2 {
+			t.Fatalf("callback results = %d, want construction-time and cycle calls", len(bindings))
+		}
+		for _, binding := range bindings {
+			if binding.Err != nil || binding.TenantID != want[i].TenantID {
+				t.Fatal("callback did not return the instance's authoritative Tenant")
+			}
+		}
+	}
+	for i, name := range names {
+		if got := recordedTenant(t, rig, name); !reflect.DeepEqual(got, &want[i]) {
+			t.Fatalf("Tenant after both cycles = %+v, want %+v", got, want[i])
+		}
+	}
+}
+
+// Failures must not claim a binding or leak submitted values/SQL diagnostics.
+// The same callback can recover, retaining any Tenant bound before the failure.
+func TestNewRunner_TenantBindingFailuresAreSafe(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		bound       bool
+		cancelled   bool
+		persistence bool
+	}{
+		{name: "malformed before binding"},
+		{name: "malformed after binding", bound: true},
+		{name: "cancelled callback context", cancelled: true},
+		{name: "persistence refusal", persistence: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rig := testkit.NewConnectorRig(t)
+			fake := testkit.NewFakeConnector()
+			var log bytes.Buffer
+			r := newRunner(t, rig, testkit.ContractInstance, fake, connector.Settings{}, connector.WithLog(&log))
+			var want *store.ConnectorTenant
+			if tc.bound {
+				if _, err := fake.BindTenant(t.Context(), "original-tenant"); err != nil {
+					t.Fatal(err)
+				}
+				want = &store.ConnectorTenant{Instance: testkit.ContractInstance, TenantID: "original-tenant", BoundAt: rig.Clock.Now()}
+			}
+			fake.TakeCalls()
+			fake.TakeTenantBindings()
+			rig.Clock.Advance(time.Minute)
+			private := testkit.NewAdminSecret(t)
+			candidate := private.Reveal() + "\n"
+			if tc.persistence {
+				// A generated, URL-safe diagnostic exercises the real SQL error
+				// boundary without ever printing the statement or driver error.
+				_, err := rig.Handle.Store.DB().ExecContext(t.Context(), `CREATE TRIGGER refuse_tenant_bind
+					BEFORE INSERT ON connector_tenants BEGIN SELECT RAISE(ABORT, '`+private.Reveal()+`'); END`)
+				if err != nil {
+					t.Fatal("install Tenant persistence refusal")
+				}
+				candidate = "candidate-tenant"
+			}
+			if tc.cancelled {
+				ctx, cancel := context.WithCancel(t.Context())
+				cancel()
+				got, err := fake.BindTenant(ctx, "candidate-tenant")
+				if err == nil || got != "" {
+					t.Fatal("cancelled callback claimed a binding")
+				}
+			} else {
+				fake.SetTenant(candidate)
+				rep := r.Cycle(t.Context())
+				if rep.InstanceError == nil || rep.State != string(ingest.ClassInternal) {
+					t.Fatal("failed Tenant binding did not fail the cycle")
+				}
+				testkit.AssertNoSecrets(t, "cycle binding error", []byte(rep.InstanceError.Error()), private)
+				if calls := fake.TakeCalls(); !reflect.DeepEqual(calls, []testkit.FakeCall{callStart, {Op: testkit.FakeOpBindTenant}}) {
+					t.Fatal("failed Tenant binding allowed source reads")
+				}
+			}
+			bindings := fake.TakeTenantBindings()
+			if len(bindings) != 1 || bindings[0].Err == nil || bindings[0].TenantID != "" {
+				t.Fatal("failed callback returned a Tenant or omitted its error")
+			}
+			testkit.AssertNoSecrets(t, "Tenant callback error", []byte(bindings[0].Err.Error()), private)
+			testkit.AssertNoSecrets(t, "Tenant binding log", log.Bytes(), private)
+			snapshots, err := rig.Handle.Store.ListConnectorStatusSnapshots(t.Context())
+			if err != nil {
+				t.Fatal("read status snapshots after refused binding")
+			}
+			encoded, err := json.Marshal(snapshots)
+			if err != nil {
+				t.Fatal("encode status snapshots after refused binding")
+			}
+			testkit.AssertNoSecrets(t, "stored health and Tenant", encoded, private)
+			if got := recordedTenant(t, rig, testkit.ContractInstance); !reflect.DeepEqual(got, want) {
+				t.Fatal("failed binding changed the stored Tenant")
+			}
+			if tc.persistence {
+				execSQL(t, rig, `DROP TRIGGER refuse_tenant_bind`)
+			}
+			fake.SetTenant("recovered-tenant")
+			if rep := r.Cycle(t.Context()); rep.InstanceError != nil || rep.State != core.ConnectorStateOK {
+				t.Fatal("Tenant binding did not recover after refusal")
+			}
+			if want == nil {
+				want = &store.ConnectorTenant{Instance: testkit.ContractInstance, TenantID: "recovered-tenant", BoundAt: rig.Clock.Now()}
+			}
+			bindings = fake.TakeTenantBindings()
+			if len(bindings) != 1 || bindings[0].Err != nil || bindings[0].TenantID != want.TenantID {
+				t.Fatal("recovered callback did not return the authoritative Tenant")
+			}
+			if got := recordedTenant(t, rig, testkit.ContractInstance); !reflect.DeepEqual(got, want) {
+				t.Fatal("recovered callback result does not match the persisted Tenant")
+			}
+		})
+	}
 }
 
 func pendingTotal(t *testing.T, rig *testkit.ConnectorRig, kind coretype.PendingKind) int {
@@ -173,6 +339,9 @@ func TestCycle_OrderMembershipPostersPollingThenBudgetedBackfill(t *testing.T) {
 	}
 	if n := countItems(t, rig, testkit.ContractInstance); n != 8 {
 		t.Fatalf("stored items = %d, want 8", n)
+	}
+	if len(fake.TakeTenantBindings()) != 0 || recordedTenant(t, rig, testkit.ContractInstance) != nil {
+		t.Fatal("unscripted connector bound a Tenant")
 	}
 }
 

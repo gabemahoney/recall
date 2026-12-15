@@ -61,6 +61,19 @@ failing `Fetch`, so a failure alone never deselects a conversation.
 **Optional interfaces.** Each is source-neutral; a connector without one
 behaves as described.
 
+- **`ingest.TenantBinder`**: `UseTenantBinder` receives an instance-scoped core
+  callback, `func(context.Context, string) (string, error)`, at runner
+  construction, before any cycle method or reauthentication. It durably binds
+  the first valid native ID and returns the recorded ID on every later valid
+  call. The connector passes its call's context, handles errors and checks the
+  returned ID before reading that account
+  ([ingester-core.md, Tenant binding](ingester-core.md#tenant-binding)).
+- **`ingest.ExhaustiveLister`**: `ConversationsExhaustive() bool` reports whether
+  this cycle's last successful `Conversations` call listed every conversation
+  visible through the instance's source; false before a successful listing
+  this cycle. Implementing it is the explicit opt-in contract for Cutover Purge;
+  Credential reporting or Tenant binding alone does not opt in. Only the
+  interface is declared: there is no runner caller or connector implementation.
 - **`ingest.PosterChangeReporter`**: `ChangedPosters` returns the native IDs
   of posters whose state changed since `Posters` last reported them. The
   runner calls it once per cycle, after `Membership`, only when the refresh

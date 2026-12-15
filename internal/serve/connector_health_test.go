@@ -6,7 +6,8 @@ package serve_test
 // Scope: what the store-backed health source hands the aggregator (one
 // record per enabled instance, sorted by name; a disabled instance's
 // row ignored, even in auth error; an enabled instance with no row
-// unrecorded; the line of a malformed_source state parsed from the
+// unrecorded; per-instance Tenants even before health or without
+// Credentials; the line of a malformed_source state parsed from the
 // stored detail, its free text never passed on; the rate-limited flag
 // and the per-method request counts over the window on the probes'
 // clock), when there is no
@@ -22,7 +23,7 @@ package serve_test
 // per-probe deadline, so a read slower than serve's deadline on a loaded
 // host still hands over its records.
 //
-// The D-1 Credential fixture also follows durable reports through this source,
+// The D-1 Credential fixture also follows durable reports and Tenant through this source,
 // aggregation and core scoping; renderer packages reuse its expected values.
 // Not here: the aggregation matrix itself
 // (internal/availability/aggregator_test.go), the per-probe deadline
@@ -159,13 +160,22 @@ func TestConnectorHealthSource_EnabledInstancesOnly(t *testing.T) {
 			// File order, not name order; renamed has a row but no entry.
 			dep := healthDeployment(healthInstance(work, true), healthInstance(archive, false), healthInstance(home, true))
 
-			got := readHealth(t, provider(t, s, dir, dep))
+			p := provider(t, s, dir, dep)
+			// Capture configuration before binding. The next read must see the
+			// durable Tenant even without health or configured Credentials.
+			for name, tenant := range map[string]string{
+				work: testkit.StatusTenantID, home: testkit.StatusTenantOther,
+				archive: "T_DISABLED", renamed: "T_UNCONFIGURED",
+			} {
+				testkit.BindStatusTenant(t, s, name, tenant)
+			}
+			got := readHealth(t, p)
 			if got.Err != nil {
 				t.Fatalf("ProbeConnectors Err = %v", got.Err)
 			}
 			want := []availability.ConnectorHealthRecord{
-				{Name: home},
-				{Name: work, Recorded: true, State: malClass, Line: badLine, LastSuccessfulCycleAt: healthLastOK},
+				{Name: home, TenantID: testkit.StatusTenantOther},
+				{Name: work, Recorded: true, State: malClass, Line: badLine, LastSuccessfulCycleAt: healthLastOK, TenantID: testkit.StatusTenantID},
 			}
 			if len(got.Records) != len(want) {
 				t.Fatalf("records = %+v, want %+v", got.Records, want)
@@ -185,10 +195,24 @@ func TestConnectorHealthSource_EnabledInstancesOnly(t *testing.T) {
 			if err != nil {
 				t.Fatalf("marshal status: %v", err)
 			}
-			for _, leak := range []string{testkit.JSONLChannelOne, detail, archive, renamed} {
+			for _, leak := range []string{testkit.JSONLChannelOne, detail, archive, renamed, "T_DISABLED", "T_UNCONFIGURED"} {
 				if strings.Contains(string(body), leak) {
 					t.Errorf("status carries %q:\n%s", leak, body)
 				}
+			}
+			// Tenant withholding must work independently of Credentials too.
+			public := core.Status(t.Context(), credentialHealthStatus{st: status}, core.StatusAudience{})
+			publicRaw, err := json.Marshal(public)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, withheld := range []string{`"` + testkit.ConnectorFieldTenantID + `"`, testkit.StatusTenantID, testkit.StatusTenantOther} {
+				if strings.Contains(string(publicRaw), withheld) {
+					t.Fatal("credential-free non-admin status leaked a Tenant")
+				}
+			}
+			if status.Connectors[0].TenantID != testkit.StatusTenantOther || status.Connectors[1].TenantID != testkit.StatusTenantID {
+				t.Fatal("scoping mutated the credential-free provider's Tenants")
 			}
 		})
 	}
@@ -475,7 +499,7 @@ func TestConnectorHealthSource_CredentialReportsAndScoping(t *testing.T) {
 				}
 			}
 			if !reflect.DeepEqual(provider.st.Connectors, f.Status(true, false).Connectors) {
-				t.Fatal("a non-admin read mutated the provider's Credential details")
+				t.Fatal("a non-admin read mutated the provider's Credential or Tenant details")
 			}
 		})
 	}

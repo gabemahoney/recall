@@ -23,6 +23,7 @@ package connector_test
 //   - a connector's cycle condition, which does not fail the cycle;
 //   - Credential reports sampled after the final connector call, kept
 //     during auth-only waits and mid-cycle marks, and degraded health;
+//     Tenant bindings retained through cycle health writes and marks;
 //   - request counts kept distinct per Credential and method, recorded
 //     at the end of every cycle (auth waits and
 //     ended contexts included) and when Run returns, a refused write kept
@@ -170,6 +171,10 @@ func TestCycle_CredentialReportsFollowTheFinalConnectorCall(t *testing.T) {
 			fake := testkit.NewFakeSelectingConnector(testkit.WithFakeCredentialReports(initial))
 			seedTwoConversations(fake.FakeConnector)
 			r := newRunner(t, rig, testkit.ContractInstance, fake, connector.Settings{BackfillBudget: time.Hour})
+			if _, err := fake.BindTenant(t.Context(), "cycle-tenant"); err != nil {
+				t.Fatal(err)
+			}
+			tenant := &store.ConnectorTenant{Instance: testkit.ContractInstance, TenantID: "cycle-tenant", BoundAt: rig.Clock.Now()}
 			goodAt := caughtUp(t, rig, r, fake.FakeConnector)
 			before := health(t, r.Instance())
 			prior := recordedCredentials(t, rig, testkit.ContractInstance)
@@ -202,6 +207,9 @@ func TestCycle_CredentialReportsFollowTheFinalConnectorCall(t *testing.T) {
 					execSQL(t, rig, `ALTER TABLE memberships_hidden_by_test RENAME TO memberships`)
 				}
 				assertRecordedCredentials(t, rig, prior)
+				if got := recordedTenant(t, rig, testkit.ContractInstance); !reflect.DeepEqual(got, tenant) {
+					t.Fatal("Tenant changed before cycle finalization")
+				}
 				if got := health(t, r.Instance()); !reflect.DeepEqual(got, before) {
 					t.Fatalf("health written before finalization: %+v, want %+v", got, before)
 				}
@@ -209,6 +217,9 @@ func TestCycle_CredentialReportsFollowTheFinalConnectorCall(t *testing.T) {
 			})
 			rep := r.Cycle(context.Background())
 			assertRecordedCredentials(t, rig, want)
+			if got := recordedTenant(t, rig, testkit.ContractInstance); !reflect.DeepEqual(got, tenant) {
+				t.Fatal("cycle health write changed the Tenant")
+			}
 			wantCalls := append(append([]testkit.FakeCall(nil), tc.calls...), callCredentials)
 			if got := fake.TakeCalls(); !reflect.DeepEqual(got, wantCalls) {
 				t.Fatalf("calls = %+v, want %+v", got, wantCalls)
@@ -567,7 +578,8 @@ func TestCycle_AuthRetryWithoutReauthenticatorIsAFullCycle(t *testing.T) {
 // set, the last successful cycle unchanged), so status shows it while
 // the connector waits. The cycle still succeeds and the ingest path
 // stays operational; a cycle that meets a limit again keeps it, and the
-// first cycle with none clears both state and flag.
+// first cycle with none clears both state and flag. Marks keep the prior
+// Credentials and Tenant; final health replaces only the Credentials.
 func TestCycle_RateLimitIsMarkedAtOnceAndClearedByAnUnlimitedCycle(t *testing.T) {
 	ctx := context.Background()
 	rig := testkit.NewConnectorRig(t)
@@ -577,6 +589,10 @@ func TestCycle_RateLimitIsMarkedAtOnceAndClearedByAnUnlimitedCycle(t *testing.T)
 	seedTwoConversations(fake)
 	r := newRunner(t, rig, testkit.ContractInstance, fake, connector.Settings{BackfillBudget: time.Hour})
 	ci := r.Instance()
+	if _, err := fake.BindTenant(t.Context(), "rate-limit-tenant"); err != nil {
+		t.Fatal(err)
+	}
+	tenant := &store.ConnectorTenant{Instance: testkit.ContractInstance, TenantID: "rate-limit-tenant", BoundAt: rig.Clock.Now()}
 	goodAt := caughtUp(t, rig, r, fake)
 
 	limit := &ingest.Error{Class: ingest.ClassRateLimited, RetryAfter: 30 * time.Second}
@@ -586,6 +602,9 @@ func TestCycle_RateLimitIsMarkedAtOnceAndClearedByAnUnlimitedCycle(t *testing.T)
 	fake.SetCallHook(func(c testkit.FakeCall) {
 		if (c.Op == testkit.FakeOpMembership && c.ConversationID == convB) || c.Op == testkit.FakeOpEndCycle {
 			assertRecordedCredentials(t, rig, prior)
+			if got := recordedTenant(t, rig, testkit.ContractInstance); !reflect.DeepEqual(got, tenant) {
+				t.Fatal("mid-cycle rate-limit mark changed the Tenant")
+			}
 			observed++
 		}
 		if c.Op == testkit.FakeOpMembership && c.ConversationID == convB {
@@ -624,6 +643,9 @@ func TestCycle_RateLimitIsMarkedAtOnceAndClearedByAnUnlimitedCycle(t *testing.T)
 			t.Fatalf("%s: report-preservation observations = %d, want after the mark and before finalization", s.name, observed)
 		}
 		assertRecordedCredentials(t, rig, []store.ConnectorCredential{row})
+		if got := recordedTenant(t, rig, testkit.ContractInstance); !reflect.DeepEqual(got, tenant) {
+			t.Fatal("final health after rate-limit mark changed the Tenant")
+		}
 		if s.wantMid != nil {
 			if mid == nil {
 				t.Fatalf("%s: no mid-cycle read", s.name)
@@ -883,6 +905,14 @@ func TestCycle_HealthStatePrecedenceKeepsTheRateLimitFlag(t *testing.T) {
 			}
 			if tc.noReporter && rep.CredentialsTaken {
 				t.Fatal("connector without CredentialReporter had reports sampled")
+			}
+			if tc.noReporter {
+				if _, binds := conn.(ingest.TenantBinder); binds {
+					t.Fatal("legacy connector unexpectedly implements TenantBinder")
+				}
+				if len(fake.TakeTenantBindings()) != 0 || recordedTenant(t, rig, testkit.ContractInstance) != nil {
+					t.Fatal("connector without TenantBinder bound a Tenant")
+				}
 			}
 			if tc.condition != nil && (!errors.Is(rep.Condition, tc.condition) || (tc.failure == nil && rep.InstanceError != nil)) {
 				t.Fatalf("report condition %v, instance error %v; want the condition, not as a failure", rep.Condition, rep.InstanceError)

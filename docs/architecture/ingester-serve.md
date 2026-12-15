@@ -151,9 +151,9 @@ never reaches another. `RunAll` is not used, because it recovers no panic.
   cancels retry waits.
 - **Every recovered panic attempts durable `internal` health** through core,
   even when its log is suppressed. The write keeps the successful-cycle and
-  poster-refresh times, Credential reports and the list warning, and clears
-  the detail and rate-limited flag; panic values and stacks never reach health. Write errors
-  are logged only with an allowed panic diagnostic, as
+  poster-refresh times, Credential reports, the Tenant and the list warning.
+  It clears the detail and rate-limited flag; panic values and stacks never
+  reach health. Write errors are logged only with an allowed panic diagnostic, as
   `recall serve: connector instance "<name>": panic health write: <error>`;
   the runner's own failed health writes as
   `recall connector: instance "<name>": <error>`.
@@ -161,7 +161,7 @@ never reaches another. `RunAll` is not used, because it recovers no panic.
 ### Health is durable state
 
 Each instance's health is the `connector_health` row its cycle or panic
-recovery writes. Status reads health and Credential reports in
+recovery writes. Status reads health, Credential reports and the Tenant in
 [one store snapshot](ingester-persistence.md#credential-tenant-and-purge-schema-022)
 on every call, without caching them in serve. Resident `recall_status` and
 one-shot `recall status` use the same durable state and scoping; the CLI can
@@ -169,8 +169,9 @@ read it while serve is down. The connectors block's fields and rendering are in
 [status.md, Connector deployment status](../reference/status.md#connector-deployment-status).
 Its design rules:
 
-- It lists enabled instances, sorted by name; one with no row yet shows its
-  name and whatever configured or counted values it has.
+- It lists enabled instances, sorted by name; one with no health row yet shows
+  its name and whatever configured, counted or bound values it has. A Tenant
+  bound before the first health write appears even without Credentials.
 - The `malformed_source` line is parsed from the stored detail by
   `ingest.HealthDetailLine`, beside the function that writes it; the detail
   text itself is not shown.
@@ -188,13 +189,10 @@ Its design rules:
   reloads its own configuration.
 - The DM-list warning comes from `connector_list_exclusions` in the
   same statement as the health row, so one read sees one write.
-- It carries no conversation or member identity. Credential reports and the
-  DM-list warning can identify posters. Core's caller-scoped status removes
-  the whole `credentials` array and the warning's poster IDs for every caller
-  but admin, retaining the public Credential counts
-  ([read-path-visibility.md §9](read-path-visibility.md#9-status)), since
-  naming left-out bots would reveal that their DMs with the token owner
-  exist.
+- It carries no conversation identity. Credential reports and the DM-list
+  warning can identify posters; a Tenant identifies the source account.
+  Only core's scoped admin result exposes these details, under the shared
+  [field policy](read-path-visibility.md#9-status).
 - It is omitted in open mode, under a config error (mode `undetermined`),
   with no enabled instance, and when the health read fails.
 

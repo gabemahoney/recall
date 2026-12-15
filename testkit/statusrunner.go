@@ -511,6 +511,7 @@ func (w *statusDiffWalker) connectors(path string, a, b []availability.Connector
 		w.quoted(p+ConnectorFieldThreadRereadWindow, a[i].ThreadRereadWindow, b[i].ThreadRereadWindow)
 		w.quoted(p+ConnectorFieldRescanWindow, a[i].RescanWindow, b[i].RescanWindow)
 		w.quoted(p+ConnectorFieldRescanPeriod, a[i].RescanPeriod, b[i].RescanPeriod)
+		w.quoted(p+ConnectorFieldTenantID, a[i].TenantID, b[i].TenantID)
 		for _, field := range []struct {
 			key  string
 			a, b *int

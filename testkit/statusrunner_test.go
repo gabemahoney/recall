@@ -110,6 +110,33 @@ func assertWalkerCases(t *testing.T, cases []walkerCase) {
 
 func quote(s string) string { return fmt.Sprintf("%q", s) }
 
+func TestCheckStatusEquivalence_NamesTenantFieldPath(t *testing.T) {
+	base := func() availability.Status { return CredentialStatusFixtures()[0].Status(true, false) }
+	assertWalkerCases(t, []walkerCase{
+		{
+			name: "different Tenant", base: base,
+			mutate:   func(s *availability.Status) { s.Connectors[1].TenantID = StatusTenantOther },
+			wantPath: StatusFieldConnectors + "[1]." + ConnectorFieldTenantID,
+			wantVals: [2]string{quote(StatusTenantID), quote(StatusTenantOther)},
+		},
+		{
+			name: "withheld Tenant", base: base,
+			mutate:   func(s *availability.Status) { s.Connectors[1].TenantID = "" },
+			wantPath: StatusFieldConnectors + "[1]." + ConnectorFieldTenantID,
+			wantVals: [2]string{quote(StatusTenantID), quote("")},
+		},
+		{
+			name: "unexpected Tenant on unbound instance", base: base,
+			mutate:   func(s *availability.Status) { s.Connectors[0].TenantID = StatusTenantOther },
+			wantPath: StatusFieldConnectors + "[0]." + ConnectorFieldTenantID,
+			wantVals: [2]string{quote(""), quote(StatusTenantOther)},
+		},
+	})
+	if err := CheckStatusEquivalence(map[string]availability.Status{StatusSurfaceCLI: base(), StatusSurfaceMCP: base()}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestCheckStatusEquivalence_NamesCatchUpFieldPath(t *testing.T) {
 	full := func() availability.Status {
 		s := scopedStatusFixture()
