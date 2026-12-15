@@ -623,8 +623,8 @@ func TestBackfill_CappedLoadKeepsMembershipFresh(t *testing.T) {
 	}
 	for method, times := range byMethod {
 		tier, ok := slackconn.TierOf(method)
-		if !ok || maxInRollingWindow(times, slackconn.RateWindow) > tier.Cap() {
-			t.Errorf("%s: maximum rolling count %d exceeds derived cap %d", method, maxInRollingWindow(times, slackconn.RateWindow), tier.Cap())
+		if !ok || testkit.MaxInRollingWindow(times, slackconn.RateWindow) > tier.Cap() {
+			t.Errorf("%s: maximum rolling count %d exceeds derived cap %d", method, testkit.MaxInRollingWindow(times, slackconn.RateWindow), tier.Cap())
 		}
 	}
 	for _, method := range []string{slackconn.MethodConversationsHistory, slackconn.MethodConversationsReplies} {

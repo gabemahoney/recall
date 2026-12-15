@@ -85,6 +85,11 @@ type ClientConfig struct {
 	// Clock paces requests and times Retry-After. Required.
 	Clock Clock
 
+	// AuthWindow adds a shared auth.test cap to this client's pacing. Serve
+	// supplies its scheduler-owned window on Clock, reused across rebuilds.
+	// Nil keeps only per-client pacing for a standalone client.
+	AuthWindow *AuthWindow
+
 	// Transport carries the HTTP requests; nil means
 	// http.DefaultTransport. Every request through it is counted.
 	Transport http.RoundTripper
@@ -164,7 +169,7 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 		tokenKey:      cfg.TokenKey,
 		provider:      cfg.Token,
 		clock:         cfg.Clock,
-		pacer:         newPacer(cfg.Clock),
+		pacer:         newPacer(cfg.Clock, cfg.AuthWindow),
 		onRateLimited: cfg.OnRateLimited,
 		counts:        map[string]int{},
 		pending:       map[string]map[int64]int{},
@@ -197,7 +202,8 @@ func (t *countingTransport) RoundTrip(req *http.Request) (*http.Response, error)
 	out := req.Clone(req.Context())
 	out.Header.Del(methodHeader)
 	// Commit the reservation at transport entry, rather than aging it
-	// from the earlier admission. Pacing and accounting share this reading.
+	// from the earlier admission. Local/shared pacing and accounting share
+	// this reading; observation releases every lock before callbacks or I/O.
 	at := req.Context().Value(pacerAdmissionKey{}).(*pacerAdmission).observe()
 	minute := at.UTC().Truncate(time.Minute).Unix()
 	t.client.mu.Lock()

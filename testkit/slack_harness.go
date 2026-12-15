@@ -333,6 +333,16 @@ func SlackConversationRequests(f *fakeslack.Server, conversation string) map[str
 	return out
 }
 
+// SameTokenInstance returns another validated instance using this harness's
+// fake and secrets-file token key. It starts no connector; scheduler tests
+// pass it through the production runner factory with the harness BaseURL.
+func (s *SlackHarness) SameTokenInstance(tb testing.TB, name string, opts ...SlackInstanceOption) config.ConnectorInstanceConfig {
+	tb.Helper()
+	opts = append(opts, func(b *connectorsSlackBuild) { b.spec.Name = name })
+	in, _ := slackInstanceConfig(tb, s.Config.Slack.TokenKey, opts)
+	return in
+}
+
 // slackInstanceConfig renders ConnectorsSlack with tokenKey and opts
 // and returns its one instance as config parses it, and the fixture.
 func slackInstanceConfig(tb testing.TB, tokenKey string, opts []SlackInstanceOption) (config.ConnectorInstanceConfig, ConnectorsFixture) {

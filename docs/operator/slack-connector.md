@@ -226,7 +226,7 @@ request per minute only for commercially distributed apps not approved for
 the Marketplace. Slack states `auth.test` as "hundreds of requests per
 minute"; recall uses the Tier 4 floor for it.
 
-recall enforces half the floor per method and token/client in every rolling
+recall enforces half the floor per method on each client in every rolling
 one-minute window. Backfill, full poster refreshes, rescans, authentication
 attempts and retries all use this cap. Every sent attempt consumes room,
 including Slack errors, HTTP 429s, server errors and network failures. A
@@ -234,6 +234,13 @@ request waits for room, so bursts can stretch a cycle; cycles never overlap.
 The hourly figures are derived comparisons: 60 times the minute cap.
 Status's UTC-minute counts and hourly totals are observations; they neither
 define nor prove the rolling cap.
+
+Authentication attempts also share the existing `auth.test` cap across all
+Slack instances in one serve process, regardless of token. An instance can
+wait to authenticate while an already-authenticated peer keeps ingesting
+through eligible non-auth requests. The
+[Slack client design](../architecture/ingester-slack.md#one-client-counted-and-paced)
+describes how the client and shared windows work together.
 
 **The first request waits until one minute after client creation.** This
 includes `auth.test`, at serve start and after a recovered-panic connector
@@ -287,9 +294,9 @@ in progress is not yet included. Every field is described in
   `"rate_limited": true`) until a cycle meets no limit or a successful
   panic health write
   ([ingester-serve.md, Isolation and restart](../architecture/ingester-serve.md#isolation-and-restart))
-  clears it. Waiting for room under the local [cap](#rate-limits) alone
-  does not set `rate_limited`. The Retry-After hold applies only to that
-  method on this client, and retries still need room under the cap; the hold
+  clears it. Waiting for room under the client or shared [cap](#rate-limits)
+  alone does not set `rate_limited`. The Retry-After hold applies only to that
+  method on this client, and retries still need room under the caps; the hold
   does not clear earlier requests. Repeated 429s can mean Slack's
   real limit is lower than the documented tier, or something else shares
   the app's limit; re-check the tiers ([Rate limits](#rate-limits)).
@@ -302,8 +309,9 @@ in progress is not yet included. Every field is described in
   check [Secrets file states](secrets.md#secrets-file-states) for a loading
   problem. Fix the token in the secrets file
   ([Step 2](setup.md#step-2-install-the-app-and-store-the-token)). Polling
-  resumes on its own at the next retry, within 5 minutes plus one
-  `cycle_interval`, with no restart
+  resumes after authentication succeeds, with no restart. The runner retries
+  at most once every 5 minutes; requests still wait for room under the
+  [caps](#rate-limits)
   ([Connector health and backfilling](availability.md#connector-health-and-backfilling)).
   Some `auth` codes concern one channel, such as `ekm_access_denied` and
   `team_access_not_granted`, yet stop the whole instance: clear them by

@@ -50,7 +50,14 @@
 //     construction before sending any request, including auth.test.
 //     Time elapsed before the first call counts toward that wait;
 //     ordinary reauthentication does not restart it.
-//   - Retry-After: an HTTP 429 holds that method, and only that method,
+//   - Shared authentication: serve supplies one AuthWindow to every Slack
+//     client, retained across connector rebuilds. Every auth.test attempt,
+//     including retries and failures, also counts toward this window's
+//     tier-derived cap, regardless of token or returned identity. Admission
+//     reserves both windows together only when the creation deadline and
+//     method hold also permit sending. A cancelled wait consumes neither;
+//     other methods never use the shared window.
+//   - Retry-After: an HTTP 429 holds that method on that client only,
 //     until its Retry-After has elapsed on the clock; the limited call is
 //     then retried, never skipped. Each 429 is reported to
 //     ClientConfig.OnRateLimited as an *ingest.Error of class

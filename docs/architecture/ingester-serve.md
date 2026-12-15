@@ -103,6 +103,12 @@ selection are in [Semantic search switch](semantic-search.md#semantic-search-swi
   `membership_max_age`. **Disabled instances** count toward the deployment
   mode ([read-path-visibility-modes.md, The modes](read-path-visibility-modes.md#the-modes))
   but never run and never show in health.
+- **One shared Slack authentication window.** The scheduler creates it on
+  its final injected clock and passes the same handle to every Slack
+  connector and its client. Its history survives rebuilds after failed
+  starts, loop errors and recovered panics; separate schedulers have
+  independent windows. Only `auth.test` uses it; admission is described in
+  [the Slack client design](ingester-slack.md#one-client-counted-and-paced).
 - **Messages pass the ingest gate**: every loop emits through serve's one
   sink ([ingester.md §2](ingester.md#2-the-upgrade-window)).
 - **Start and stop order.** Serve resolves the deployment, builds the status

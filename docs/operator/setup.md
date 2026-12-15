@@ -290,9 +290,11 @@ read -rs -p 'Slack user token: ' tok && ( umask 077
 recall supervise restart serve
 ```
 
-A token that still works is replaced only when serve restarts; one Slack
-has refused is replaced at the next retry, within 5 minutes
-([When a change takes effect](secrets.md#when-a-change-takes-effect)).
+A token that still works is replaced only when serve restarts; after Slack
+refuses one, the connector reads its replacement at the next authentication
+retry ([When a change takes effect](secrets.md#when-a-change-takes-effect)).
+Pending authentication and [shared-capacity waits](slack-connector.md#rate-limits)
+can delay recovery; polling resumes after authentication succeeds.
 
 ### Step 3: declare the instance
 

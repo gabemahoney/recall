@@ -113,7 +113,7 @@ exact by construction.
   included, never per conversation, kept by UTC minute and handed to the
   runner (`ingest.RequestCounter`). Status shows them to admin only.
 - **The enforced cap** is half the tier floor, derived from that table by
-  `Tier.Cap()`, per method and token/client in every rolling window
+  `Tier.Cap()`, per method on each client in every rolling window
   `[t, t+1m)` on the injected client clock. Every sent attempt uses room,
   including backfill, poster refreshes, rescans, authentication and retries.
   A burst waits for room, so a cycle may stretch; cycles never overlap.
@@ -125,13 +125,27 @@ exact by construction.
   clock. It covers serve start and recovered-panic connector rebuilds.
   Elapsed time before the first call counts; ordinary reauthentication
   does not restart the wait. There is no bypass setting.
-- **`Retry-After` is honoured per method.** An HTTP 429 holds that method
-  only, for its `Retry-After` (a minute when missing or unusable), then the
-  call is retried, never skipped, still subject to the cap and its retained
-  request history. Waiting for the local cap alone is not a 429. Each 429 is
-  reported to the runner (`ingest.RateLimitObserver`) before the wait, so
-  status shows the limit while it lasts, and the cycle still succeeds when
-  the retry does.
+- **Authentication also shares one window** across all Slack clients and
+  instances in the serve process, at the same tier-derived `auth.test` cap.
+  Every sent `auth.test` counts, including startup, retries, reauthentication
+  and unsuccessful attempts, regardless of token or returned identity. The
+  identity is unknown until the response, so the window keeps send times,
+  not a token or identity registry. The
+  [scheduler owns its lifetime](ingester-serve.md#what-serve-runs).
+- **Both auth windows admit together.** A send needs room in the client
+  and shared windows, with the creation deadline and client's method hold
+  satisfied, and counts once in each. Waiting resets no history or hold and
+  consumes no capacity in either window; cancellation while waiting sends
+  nothing. Only `auth.test` uses the shared window: an instance waiting to
+  authenticate leaves eligible non-auth requests in an already-authenticated
+  peer free to continue under their own pacing.
+- **`Retry-After` is honoured per method on each client.** An HTTP 429 holds
+  that client's method only, for its `Retry-After` (a minute when missing or
+  unusable), then the call is retried, never skipped, still subject to the
+  applicable caps and retained request history. Waiting for either cap alone
+  is not a 429. Each 429 is reported to the runner
+  (`ingest.RateLimitObserver`) before the wait, so status shows the limit
+  while it lasts, and the cycle still succeeds when the retry does.
 
 #### Cycle timing
 
