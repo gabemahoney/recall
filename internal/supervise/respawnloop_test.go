@@ -57,6 +57,8 @@ package supervise_test
 //   - the start command refuses arguments, and reports failure (exit 1,
 //     naming lock and log) when the loop it launched never takes the lock
 //     within 5 s;
+//   - the rendered service start/stop actions, ordered graceful shutdown,
+//     harmless duplicate-start cleanup, and next-boot marker clearing;
 //   - the documented restart step, `recall supervise stop &&
 //     recall-supervise-start` as one command line, against a loop in a
 //     long backoff with a slow poll: the old loop exits 0 on the explicit
@@ -374,6 +376,312 @@ func TestRespawnLoopProductionTimingWithoutOverrides(t *testing.T) {
 		t.Errorf("stop marker set = %t (err %v); the loop must never clear it", set, err)
 	}
 	loopRequireLockReleased(t, k)
+}
+
+// TestServiceStopWithoutMainProcessIsNoop covers the ExecStop ownership
+// guard and real stop command with no supervisor. No served child is launched.
+func TestServiceStopWithoutMainProcessIsNoop(t *testing.T) {
+	t.Parallel()
+	h := testkit.NewSupervisorHarness(t)
+	k := testkit.NewRespawnLoopKit(h)
+	res := k.RunServiceStop(supCLIBound, 0)
+	if res.ExitCode != 0 || res.Stdout != "" || res.Stderr != "" {
+		t.Fatalf("stop with no main process: exit=%d, stdout=%q, stderr=%q", res.ExitCode, res.Stdout, res.Stderr)
+	}
+	if set, err := supervise.StopMarkerSet(h.ControlDir); err != nil || set {
+		t.Fatalf("no-op service stop changed the stop marker: set=%t, error=%v", set, err)
+	}
+	// A supplied MAINPID enables the installed recall command. It need not
+	// name a real loop here: no supervisor has ever run in this control dir.
+	res = k.RunServiceStop(supCLIBound, os.Getpid())
+	if res.ExitCode != 0 || !strings.Contains(res.Stdout, "stop marker set") {
+		t.Fatalf("owned service stop: exit=%d, stdout=%q, stderr=%q", res.ExitCode, res.Stdout, res.Stderr)
+	}
+	if set, err := supervise.StopMarkerSet(h.ControlDir); err != nil || !set {
+		t.Fatalf("owned service stop did not set marker: set=%t, error=%v", set, err)
+	}
+}
+
+// The real loop fails before a served child starts; the owned manager models
+// the resulting pending restart. CLI stop must cancel that job, not merely
+// leave a marker that the next service start would clear.
+func TestServiceStopCancelsPendingRestart(t *testing.T) {
+	t.Parallel()
+	h := testkit.NewSupervisorHarness(t)
+	h.BreakConfig(testkit.SupervisorVariantMissing)
+	k := testkit.NewRespawnLoopKit(h)
+	m := k.SetSystemd(testkit.RespawnLoopSystemdOptions{Reachable: true, LoadedUnit: true})
+	loop := k.StartServiceCommand()
+	k.WaitStarted(loop, loopEventBound)
+	k.WaitLog("backoff 2s, next launch", loopEventBound)
+	loop.SignalDirect(t, syscall.SIGKILL)
+	if code := loop.Wait(t, loopEventBound); code != -1 {
+		t.Fatalf("loop exit=%d, want signal failure", code)
+	}
+	m.QueueServiceRestart()
+	res := h.RunCLI(supCLIBound, "supervise", "stop")
+	if res.ExitCode != 0 || res.Stderr != "" || !strings.Contains(res.Stdout, "stop marker set") {
+		t.Fatalf("stop: %+v", res)
+	}
+	if m.ServiceRestartPending() {
+		t.Fatal("CLI stop left the service restart queued")
+	}
+	serviceRequireUnitCalls(t, m, true)
+	if set, err := supervise.StopMarkerSet(h.ControlDir); err != nil || !set {
+		t.Fatalf("stop marker: set=%t error=%v", set, err)
+	}
+	loopRequireLockReleased(t, k)
+	if len(h.FakeRecords()) != 0 {
+		t.Fatal("pending-restart check unexpectedly launched a served child")
+	}
+}
+
+// Execute the installed guarded stop directive with a loaded service. The
+// stand-in accepts only --no-block: waiting on this same stop job from its
+// own ExecStop would deadlock. No real manager or served child runs.
+func TestServiceStopFromExecStopDoesNotWaitForOwnJob(t *testing.T) {
+	t.Parallel()
+	runtimeDir := t.TempDir()
+	bus := "unix:path=" + filepath.Join(runtimeDir, "bus")
+	h := testkit.NewSupervisorHarness(t, testkit.WithSupervisorHarnessEnv(
+		"XDG_RUNTIME_DIR="+runtimeDir, "DBUS_SESSION_BUS_ADDRESS="+bus, "STOP_SENTINEL=test-only"))
+	k := testkit.NewRespawnLoopKit(h)
+	m := k.SetSystemd(testkit.RespawnLoopSystemdOptions{Reachable: true, LoadedUnit: true})
+	res := k.RunServiceStop(supCLIBound, os.Getpid())
+	if res.ExitCode != 0 || res.Stderr != "" || !strings.Contains(res.Stdout, "stop marker set") {
+		t.Fatalf("ExecStop: %+v", res)
+	}
+	serviceRequireUnitCalls(t, m, true)
+	wantEnv := []string{"HOME=" + h.Home, "PATH=" + testkit.RespawnLoopMinimalPath,
+		"LANG=" + testkit.RespawnLoopMinimalLang, "XDG_RUNTIME_DIR=" + runtimeDir,
+		"DBUS_SESSION_BUS_ADDRESS=" + bus, "STOP_SENTINEL="}
+	if got := m.UnitEnvironment(); !slices.Equal(got, wantEnv) {
+		t.Fatalf("manager client environment=%q, want %q", got, wantEnv)
+	}
+}
+
+func TestServiceStopWithoutLoadedUnit(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		opts testkit.RespawnLoopSystemdOptions
+	}{
+		{"unreachable", testkit.RespawnLoopSystemdOptions{LoadedUnit: true}},
+		{"not_installed_or_unloaded", testkit.RespawnLoopSystemdOptions{Reachable: true}},
+		{"not_found", testkit.RespawnLoopSystemdOptions{Reachable: true, UnitLoadState: "not-found"}},
+		{"masked", testkit.RespawnLoopSystemdOptions{Reachable: true, UnitLoadState: "masked"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			h := testkit.NewSupervisorHarness(t)
+			k := testkit.NewRespawnLoopKit(h)
+			m := k.SetSystemd(tc.opts)
+			res := h.RunCLI(supCLIBound, "supervise", "stop")
+			const want = "no supervisor was running\nstop marker set; nothing is relaunched until the next start\n"
+			if res.ExitCode != 0 || res.Stderr != "" || res.Stdout != want {
+				t.Fatalf("stop without loaded unit changed its result: %+v", res)
+			}
+			serviceRequireUnitCalls(t, m, false)
+			if set, err := supervise.StopMarkerSet(h.ControlDir); err != nil || !set {
+				t.Fatalf("stop marker: set=%t error=%v", set, err)
+			}
+		})
+	}
+}
+
+func TestServiceStopWithoutSystemctl(t *testing.T) {
+	t.Parallel()
+	h := testkit.NewSupervisorHarness(t, testkit.WithSupervisorHarnessEnv("PATH="+t.TempDir()))
+	res := h.RunCLI(supCLIBound, "supervise", "stop")
+	const want = "no supervisor was running\nstop marker set; nothing is relaunched until the next start\n"
+	if res.ExitCode != 0 || res.Stdout != want || res.Stderr != "" {
+		t.Fatalf("stop without systemctl changed its result: %+v", res)
+	}
+}
+
+func TestServiceStopManagerRefusalKeepsMarker(t *testing.T) {
+	t.Parallel()
+	h := testkit.NewSupervisorHarness(t)
+	k := testkit.NewRespawnLoopKit(h)
+	m := k.SetSystemd(testkit.RespawnLoopSystemdOptions{Reachable: true, LoadedUnit: true, RefuseStop: true})
+	res := h.RunCLI(supCLIBound, "supervise", "stop")
+	if res.ExitCode == 0 || !strings.Contains(res.Stderr, "recall-supervise.service") {
+		t.Fatalf("manager refusal reported success: %+v", res)
+	}
+	serviceRequireUnitCalls(t, m, true)
+	if set, err := supervise.StopMarkerSet(h.ControlDir); err != nil || !set {
+		t.Fatalf("manager refusal lost stop marker: set=%t error=%v", set, err)
+	}
+}
+
+func serviceRequireUnitCalls(t *testing.T, m *testkit.RespawnLoopSystemd, stopped bool) {
+	t.Helper()
+	want := [][]string{{"--user", "list-units", "--all", "--plain", "--no-legend", "recall-supervise.service"}}
+	if stopped {
+		want = append(want, []string{"--user", "--no-block", "stop", "recall-supervise.service"})
+	}
+	if got := m.UnitCalls(); !slices.EqualFunc(got, want, slices.Equal[[]string]) {
+		t.Fatalf("manager unit calls=%q, want %q", got, want)
+	}
+}
+
+// TestServiceStartupRefusalIsFailure covers both the start command's missing
+// installed binary and the loop's own executable validation. No served child runs.
+func TestServiceStartupRefusalIsFailure(t *testing.T) {
+	t.Parallel()
+	for _, direct := range []bool{false, true} {
+		name := "start_command"
+		if direct {
+			name = "loop"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			h := testkit.NewSupervisorHarness(t)
+			k := testkit.NewRespawnLoopKit(h)
+			var loop *testkit.RespawnLoop
+			if direct {
+				loop = k.StartLoopBinary(filepath.Join(k.BinDir, "missing"), testkit.RespawnLoopTiming{})
+			} else {
+				if err := os.Remove(filepath.Join(k.BinDir, "recall")); err != nil {
+					t.Fatal(err)
+				}
+				loop = k.StartServiceCommand()
+			}
+			if code := loop.Wait(t, loopEventBound); code != testkit.RespawnLoopExitSetup {
+				t.Fatalf("startup refusal exit=%d, want setup failure", code)
+			}
+			if set, err := supervise.StopMarkerSet(h.ControlDir); err != nil || set {
+				t.Fatalf("startup refusal changed marker: set=%t error=%v", set, err)
+			}
+			loopRequireLockReleased(t, k)
+		})
+	}
+}
+
+// TestServiceLoopExitStatuses uses the existing loop/supervisor harness with
+// missing config, so no served child is launched. The actual loop still runs:
+// a real stop must exit 0, trapped signals must exit nonzero, and SIGKILL must
+// retain its signal termination. This tests inputs to the native on-failure
+// policy, not a stand-in implementation of systemd's restart scheduler.
+func TestServiceLoopExitStatuses(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		signal syscall.Signal
+		want   int
+	}{
+		{name: "clean_stop", want: 0},
+		{name: "term", signal: syscall.SIGTERM, want: 143},
+		{name: "int", signal: syscall.SIGINT, want: 130},
+		{name: "hup", signal: syscall.SIGHUP, want: 129},
+		{name: "kill", signal: syscall.SIGKILL, want: -1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			h := testkit.NewSupervisorHarness(t)
+			h.BreakConfig(testkit.SupervisorVariantMissing)
+			k := testkit.NewRespawnLoopKit(h)
+			loop := k.StartServiceCommand()
+			k.WaitStarted(loop, loopEventBound)
+			// Observe a refused supervisor and the loop's live backoff. This
+			// guarantees its traps are installed without launching serve.
+			k.WaitLog("backoff 2s, next launch", loopEventBound)
+			if tc.signal == 0 {
+				if res := h.RunCLI(supCLIBound, "supervise", "stop"); res.ExitCode != 0 {
+					t.Fatalf("clean stop failed: %s %s", res.Stdout, res.Stderr)
+				}
+			} else {
+				loop.SignalDirect(t, tc.signal)
+			}
+			if code := loop.Wait(t, loopEventBound); code != tc.want {
+				t.Fatalf("loop exit=%d, want %d", code, tc.want)
+			}
+			if set, err := supervise.StopMarkerSet(h.ControlDir); err != nil || set != (tc.signal == 0) {
+				t.Fatalf("stop marker set=%t, error=%v", set, err)
+			}
+			loopRequireLockReleased(t, k)
+			if len(h.FakeRecords()) != 0 {
+				t.Fatal("exit-status check unexpectedly launched a served child")
+			}
+		})
+	}
+}
+
+// TestRespawnLoopServiceStopAndNextBoot runs the unit's rendered ExecStart
+// and ExecStop using the existing supervisor harness and fake children.
+// It needs the process/readiness facilities of the scheduler; it never runs
+// a real user manager, production serve, sidecar or shutdown on the host.
+func TestRespawnLoopServiceStopAndNextBoot(t *testing.T) {
+	t.Parallel()
+	h := testkit.NewSupervisorHarness(t)
+	k := testkit.NewRespawnLoopKit(h)
+	for boot := 0; boot < 2; boot++ {
+		if boot > 0 {
+			if set, err := supervise.StopMarkerSet(h.ControlDir); err != nil || !set {
+				t.Fatalf("shutdown marker before next boot: set=%t, error=%v", set, err)
+			}
+		}
+		loop := k.StartServiceCommand()
+		k.WaitStarted(loop, loopEventBound)
+		sup := k.WaitSupervisorLaunch(boot, loopEventBound)
+		supID := k.SupervisorIdentity(sup)
+		running := h.WaitAllRunning(supStartupBound)
+		if set, err := supervise.StopMarkerSet(h.ControlDir); err != nil || set {
+			t.Fatalf("boot start did not clear shutdown marker: set=%t, error=%v", set, err)
+		}
+		duplicate := k.StartServiceCommand()
+		if code := duplicate.Wait(t, loopEventBound); code != 0 {
+			t.Fatalf("duplicate service start exited %d", code)
+		}
+		// systemd runs ExecStop after the duplicate main process exits. Its
+		// MAINPID is absent; that cleanup must not stop the original loop.
+		noop := k.RunServiceStop(supCLIBound, 0)
+		if noop.ExitCode != 0 || !loop.Alive() || !k.SupervisorAlive(sup) || !k.LockHeld() {
+			t.Fatalf("duplicate service cleanup stopped the original loop: %v", noop)
+		}
+		if set, err := supervise.StopMarkerSet(h.ControlDir); err != nil || set {
+			t.Fatalf("duplicate service cleanup set stop marker: set=%t, error=%v", set, err)
+		}
+		// Execute the actual rendered stop directive, rather than signalling
+		// the loop: all children must receive the ordered graceful shutdown.
+		priorLog := len(h.SupervisorLog())
+		res := k.RunServiceStop(supCLIBound, loop.PID)
+		if res.ExitCode != 0 {
+			t.Fatalf("service stop exited %d: %s\n%s", res.ExitCode, res.Stdout, res.Stderr)
+		}
+		if code := loop.Wait(t, loopEventBound); code != testkit.RespawnLoopExitStopped {
+			t.Fatalf("service loop exit=%d, want clean explicit stop", code)
+		}
+		testkit.WaitProcessGone(t, sup, supID, supExitBound)
+		stopped, err := h.ReadState()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if stopped.Heartbeat.StoppedAt == nil {
+			t.Error("service stop did not record a clean supervisor stop")
+		}
+		log := h.SupervisorLog()[priorLog:]
+		last := -1
+		for _, name := range []string{supervise.ChildServe, supervise.ChildChunker, supervise.ChildEmbedder} {
+			cs := running.Children[name]
+			testkit.WaitProcessGone(t, cs.PID, cs.StartIdentity, supExitBound)
+			if !slices.Contains(h.FakeSignalsOf(name, cs.PID), syscall.SIGTERM.String()) {
+				t.Errorf("%s did not receive graceful termination", name)
+			}
+			if stopped.Children[name].State != supervise.ChildStopped || stopped.Children[name].PID != 0 {
+				t.Errorf("%s not recorded stopped after service stop", name)
+			}
+			i := strings.Index(log, fmt.Sprintf("%s: stopping pid %d", name, cs.PID))
+			if i <= last {
+				t.Errorf("%s shutdown missing or out of order: %s", name, log)
+			}
+			last = i
+		}
+		loopRequireLockReleased(t, k)
+	}
+	if calls := k.Systemd.ScopeCalls(); len(calls) != 0 {
+		t.Errorf("service lifecycle created scopes: %v", calls)
+	}
 }
 
 func TestRespawnLoopExplicitStop(t *testing.T) {
@@ -1524,14 +1832,14 @@ func TestRespawnLoopNoticesSupervisorKilledDuringLogRotation(t *testing.T) {
 	}
 }
 
-// TestRespawnLoopStartCommandRefusesArguments: the start command takes no
-// arguments; given one it says so and starts and creates nothing.
+// TestRespawnLoopStartCommandRefusesArguments: the start command refuses
+// unknown arguments and starts and creates nothing.
 func TestRespawnLoopStartCommandRefusesArguments(t *testing.T) {
 	t.Parallel()
 	h := testkit.NewSupervisorHarness(t)
 	k := testkit.NewRespawnLoopKit(h)
 	res := k.RunStartCommandArgs([]string{h.Bins.RecallHook})
-	want := "recall-supervise-start: usage: recall-supervise-start (takes no arguments); nothing started\n"
+	want := "recall-supervise-start: usage: recall-supervise-start [--service]; nothing started\n"
 	if res.ExitCode != 1 || res.Stderr != want || res.Stdout != "" || res.Loop != nil {
 		t.Errorf("start command with an argument: exit %d, stdout %q, stderr %q, loop %v; want exit 1, no stdout, stderr %q, no loop",
 			res.ExitCode, res.Stdout, res.Stderr, res.Loop, want)

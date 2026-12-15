@@ -208,6 +208,7 @@ var installDeployAssets = []struct {
 	{deploy.StartCommandFile, 0o755},
 	{deploy.AutostartEntryFile, 0o644},
 	{deploy.SupervisorConfigTemplateFile, 0o644},
+	{deploy.ServiceUnitFile, 0o644},
 }
 
 var installStateNames = map[InstallState]string{
@@ -798,8 +799,15 @@ func (f *InstallFixture) SnapshotUntouched(t testing.TB) InstallUntouched {
 		TmpDir:     SnapshotDir(t, f.TmpDir),
 		Home:       SnapshotDir(t, f.Home),
 		Autostart:  SnapshotDir(t, f.AutostartDir, deploy.AutostartEntryFile),
-		ConfigHome: SnapshotDir(t, f.ConfigHome, config.ConfigDirName),
+		ConfigHome: SnapshotDir(t, f.ConfigHome, config.ConfigDirName, "systemd/user/"+deploy.ServiceUnitFile, "systemd/user/default.target.wants/"+deploy.ServiceUnitFile),
 		State:      SnapshotDir(t, f.StateDir),
+	}
+	// These directory entries may be created by install. Keep every foreign
+	// file and subtree under them in the snapshot.
+	for _, dir := range []string{"systemd", "systemd/user", "systemd/user/default.target.wants"} {
+		if entry, ok := u.ConfigHome.Entries[dir]; ok && entry.Mode.IsDir() {
+			delete(u.ConfigHome.Entries, dir)
+		}
 	}
 	if f.gitCommonDir != "" {
 		// Includes the linked worktree index and the primary checkout's

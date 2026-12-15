@@ -23,7 +23,8 @@ package testkit
 //     the hook binary runs never falls back to a production sidecar. Every
 //     subprocess gets exactly this environment (Env) plus
 //     WithSupervisorHarnessEnv entries; nothing is inherited from the test
-//     process except PATH;
+//     process except PATH, with systemctl shadowed by an unavailable-manager
+//     stand-in (RespawnLoopKit replaces it with its owned client);
 //   - a sidecar check at every launch of the hook binary: its final
 //     environment must pass CheckSidecarEnv, and the supervisor config it
 //     names must give serve endpoints that pass it too
@@ -335,7 +336,7 @@ func NewSupervisorHarness(tb testing.TB, opts ...SupervisorHarnessOption) *Super
 	}
 	h.env = []string{
 		"HOME=" + h.Home,
-		"PATH=" + os.Getenv("PATH"),
+		"PATH=" + UnavailableSystemdPath(tb, os.Getenv("PATH")),
 		"TMPDIR=" + h.TmpDir,
 		recallCompileCacheEnv(),
 		cfg.Env(),
@@ -562,7 +563,14 @@ func (p *SupervisorProcess) Kill(tb testing.TB) {
 // config it names could reach a live sidecar (see the file comment).
 func (h *SupervisorHarness) start(args ...string) *SupervisorProcess {
 	h.tb.Helper()
-	cmd := exec.Command(h.binary, args...)
+	return h.startBinary(h.binary, args...)
+}
+
+// startBinary also runs a service fixture's rendered shell guard and
+// installed recall symlink, with the same environment checks and cleanup.
+func (h *SupervisorHarness) startBinary(binary string, args ...string) *SupervisorProcess {
+	h.tb.Helper()
+	cmd := exec.Command(binary, args...)
 	cmd.Env = h.Env()
 	if err := errors.Join(CheckSidecarEnv(cmd.Env), checkSupervisedSidecarEnv(cmd.Env)); err != nil {
 		h.tb.Fatalf("start recall %s: %v", strings.Join(args, " "), err)

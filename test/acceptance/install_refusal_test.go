@@ -294,6 +294,7 @@ func TestInstallRefusesBadInstallDir(t *testing.T) {
 // TestInstallRefusesBadSupervisorAssetLocations: on an otherwise clean
 // checkout at main, an autostart directory or supervisor config location
 // (XDG_CONFIG_HOME) that is relative or resolves inside the checkout, a
+// a user-unit or enablement directory symlink into the checkout, a
 // relative state directory, a visibility-step helper binary that is
 // relative or not an executable file (a plain file, a directory), an
 // install directory holding a character the autostart entry's quoted
@@ -314,6 +315,18 @@ func TestInstallRefusesBadSupervisorAssetLocations(t *testing.T) {
 	// badBinDir returns an install directory named name beside fx's.
 	badBinDir := func(fx *testkit.InstallFixture, name string) string {
 		return filepath.Dir(fx.BinDir) + "/" + name
+	}
+	unitSymlink := func(relative string) func(*testing.T, *testkit.InstallFixture, string) {
+		return func(t *testing.T, fx *testkit.InstallFixture, _ string) {
+			t.Helper()
+			link := filepath.Join(fx.ConfigHome, "systemd", "user", relative)
+			if err := os.MkdirAll(filepath.Dir(link), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(fx.Root, link); err != nil {
+				t.Fatal(err)
+			}
+		}
 	}
 	cases := []struct {
 		name   string
@@ -339,6 +352,10 @@ func TestInstallRefusesBadSupervisorAssetLocations(t *testing.T) {
 		{name: "XDG_CONFIG_HOME below the checkout root", adjust: func(t *testing.T, fx *testkit.InstallFixture, _ string) {
 			fx.ConfigHome = filepath.Join(fx.Root, "config-home")
 		}, wantReason: "supervisor config is inside the checkout"},
+		{name: "user unit directory symlink into checkout", adjust: unitSymlink("."),
+			wantReason: "user unit directory is inside the checkout"},
+		{name: "enablement directory symlink into checkout", adjust: unitSymlink("default.target.wants"),
+			wantReason: "user unit directory is inside the checkout"},
 		{name: "relative state dir", adjust: func(t *testing.T, fx *testkit.InstallFixture, _ string) {
 			fx.StateDir = "state"
 		}, wantReason: "state directory is not an absolute path"},
@@ -408,11 +425,12 @@ func TestInstallRefusesBadSupervisorAssetLocations(t *testing.T) {
 			// home is snapshotted too, so no bad location beside them
 			// (or any directory a payload names) may be created.
 			owned := *fx
+			// Establish test-owned symlinks before measuring install effects.
+			tc.adjust(t, fx, sentinel)
 			binBefore := testkit.SnapshotDir(t, owned.BinDir)
 			dirsBefore := testkit.SnapshotDir(t, filepath.Dir(owned.BinDir))
 			before := owned.SnapshotRefusalUntouched(t)
 
-			tc.adjust(t, fx, sentinel)
 			res := fx.RunInstall(t)
 			assertInstallRefused(t, res, tc.wantReason)
 			if line := "install: refused: " + tc.wantReason + fx.BinDir + "\n"; tc.wantBinDirEcho && !strings.Contains(res.Stderr, line) {

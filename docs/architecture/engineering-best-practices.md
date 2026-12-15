@@ -218,12 +218,23 @@ entries the loader lists); the supervisor control directory,
 `$XDG_STATE_HOME/recall/supervisor` (or `~/.local/state/recall/supervisor`);
 and `/proc` (`/proc/<pid>/stat`, `/proc/<pid>/fd`, `/proc/net/tcp` and
 `/proc/net/tcp6`), to check a child's start identity and which process owns a
-port. The sole exception is `deploy/recall-supervise-start`: it may query and
+port. Narrow systemd allowances apply. `deploy/recall-supervise-start`
+may query and
 use the systemd user-manager client, reading `XDG_RUNTIME_DIR` and
 `DBUS_SESSION_BUS_ADDRESS` only for those calls. Neither variable reaches the
 loop, supervisor or serve. This grants no other reads of another program's
 files, directories or environment variables, including the manager's
-environment.
+environment. The installed `deploy/recall-supervise.service` additionally
+uses systemd's `MAINPID` substitution only as its stop-action ownership
+guard. It is a command argument to that action, never an input to the loop,
+supervisor or serve; no process environment is inspected.
+`recall supervise stop` may additionally query whether that one installed
+user unit is loaded and, only on a successful loaded response from a reachable
+manager, issue `systemctl --user --no-block stop recall-supervise.service`
+to cancel pending recovery. It carries only `HOME`, fixed `PATH`/`LANG` and
+the same two connection variables to the bounded client calls. No other
+unit, mutating verb or manager variable is allowed. The nonblocking request
+also permits the unit's own ExecStop to use this path without waiting on itself.
 
 Enforcement:
 

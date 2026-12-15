@@ -35,8 +35,8 @@
 # Client queries and the short scope launcher are each bounded to 5 s
 # (plus 1 s to kill an unresponsive client); the loop has no runtime limit.
 # A scope lasts while any member remains, so signalling only the loop
-# still leaves its supervisor running. This does not enable boot autostart
-# or keep a user manager alive after logout.
+# still leaves its supervisor running. Boot autostart uses the installed
+# user service instead; keeping its manager alive needs operator-enabled linger.
 #
 # Before step 2 it checks that the bash found on the loop's fixed PATH
 # (below) is 5.1 or newer, the version the loop needs; an older or
@@ -46,7 +46,10 @@
 #
 #   recall-supervise-start
 #
-# It takes no arguments.
+# With no arguments it detaches and returns. The installed user service
+# alone uses --service: after the same setup/lock checks, exec the loop in
+# the foreground in the service cgroup, without setsid or systemd clients.
+# It exits with the loop's status. An already-held lock still returns 0.
 #
 # Minimal environment. The loop starts with an environment built from
 # scratch (env -i), never the caller's:
@@ -99,7 +102,7 @@
 #
 # XDG_RUNTIME_DIR and DBUS_SESSION_BUS_ADDRESS are read only for the
 # systemd clients, which get a separate empty-derived environment. Neither
-# they nor any environment added by systemd reaches the loop's env -i.
+# they nor variables outside CARRIED_VARS reach the loop's env -i.
 #
 # Exit codes:
 #
@@ -149,8 +152,11 @@ resolve_tool() {
 	printf '%s\n' "$path"
 }
 
-if (($# > 0)); then
-	fail "usage: $prog (takes no arguments)"
+service_mode=
+if (($# == 1)) && [ "$1" = --service ]; then
+	service_mode=1
+elif (($# > 0)); then
+	fail "usage: $prog [--service]"
 fi
 
 script_dir=${BASH_SOURCE[0]%/*}
@@ -243,6 +249,14 @@ for name in "${CARRIED_VARS[@]}"; do
 		env_args+=("$name=${!name}")
 	fi
 done
+
+# The installed user service already owns the cgroup. Keep the loop in
+# the foreground as its main process, with the same empty-derived env.
+# An explicit mode avoids probing another program's state or environment.
+if [ -n "$service_mode" ]; then
+	cd / || fail "cannot change to /"
+	exec "$env_bin" -i "${env_args[@]}" "$loop_script" "$recall_bin" < /dev/null
+fi
 
 # The connection variables are client-only: never add them to env_args.
 client_env=("HOME=$HOME" "PATH=$MINIMAL_PATH" "LANG=$MINIMAL_LANG")

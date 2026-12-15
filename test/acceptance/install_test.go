@@ -28,6 +28,8 @@ package acceptance
 //     checkout, TMPDIR, HOME, the state directory, and every file in the
 //     autostart directory and config home other than the ones install
 //     owns are snapshot-equal to before (testkit.InstallUntouched).
+//   - The systemd user unit and its relative enablement link, including
+//     byte-equal rendering and atomic reinstall; install never starts it.
 //   - Supervisor assets: the respawn loop and start command beside the
 //     binary and the autostart entry, each the checkout's bytes, with no
 //     temp file left; the autostart entry well formed, its Exec running
@@ -211,6 +213,11 @@ func TestInstallDefaultLocation(t *testing.T) {
 		"HOME: added: .config/autostart/" + deploy.AutostartEntryFile,
 		"HOME: added: .config/recall",
 		"HOME: added: .config/recall/" + deploy.SupervisorConfigTemplateFile,
+		"HOME: added: .config/systemd",
+		"HOME: added: .config/systemd/user",
+		"HOME: added: .config/systemd/user/default.target.wants",
+		"HOME: added: .config/systemd/user/default.target.wants/" + deploy.ServiceUnitFile,
+		"HOME: added: .config/systemd/user/" + deploy.ServiceUnitFile,
 		"HOME: added: .local",
 		"HOME: added: .local/bin",
 		"HOME: added: .local/bin/" + testkit.InstallBinaryName,
@@ -307,8 +314,8 @@ func TestInstallAtomicReplacementAndReinstall(t *testing.T) {
 // fails in an accepted checkout, install exits non-zero, the prior binary is
 // unchanged (same content and inode), no supervisor asset is written and
 // no temp file is left: the autostart directory is unchanged in full,
-// and the config home differs only by the empty recall/ directory install
-// creates (step 2, before the build) for an absent supervisor.yaml.
+// and the config home differs only by the empty recall/ and user-unit
+// directories install creates before building.
 func TestInstallBuildFailureKeepsPriorBinary(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
@@ -355,9 +362,9 @@ func TestInstallBuildFailureKeepsPriorBinary(t *testing.T) {
 			if diffs := autostartBefore.Diff(testkit.SnapshotDir(t, fx.AutostartDir)); len(diffs) > 0 {
 				t.Errorf("autostart dir changed after a failed build:\n  %s", strings.Join(diffs, "\n  "))
 			}
-			wantConfig := []string{"added: " + filepath.Base(filepath.Dir(fx.ConfigPath()))}
+			wantConfig := []string{"added: " + filepath.Base(filepath.Dir(fx.ConfigPath())), "added: systemd", "added: systemd/user", "added: systemd/user/default.target.wants"}
 			if diffs := configBefore.Diff(testkit.SnapshotDir(t, fx.ConfigHome)); strings.Join(diffs, "\n") != strings.Join(wantConfig, "\n") {
-				t.Errorf("config home changes after a failed build = %q, want only the empty config dir %q", diffs, wantConfig)
+				t.Errorf("config home changes after a failed build = %q, want only the empty asset directories %q", diffs, wantConfig)
 			}
 		})
 	}
@@ -546,6 +553,31 @@ func TestInstallSupervisorAssets(t *testing.T) {
 	loopPath := testkit.InstalledLoopPath(fx.BinDir)
 	startPath := testkit.InstalledStartPath(fx.BinDir)
 	entryPath := testkit.InstalledAutostartEntryPath(fx.AutostartDir)
+	unitPath := filepath.Join(fx.ConfigHome, "systemd", "user", deploy.ServiceUnitFile)
+	linkPath := filepath.Join(filepath.Dir(unitPath), "default.target.wants", deploy.ServiceUnitFile)
+	checkUnit := func() {
+		t.Helper()
+		want := bytes.ReplaceAll(deploy.ServiceUnitTemplate(), []byte(deploy.AutostartBinDirPlaceholder), []byte(fx.BinDir))
+		installRequireFile(t, unitPath, want, 0o644)
+		if target, err := os.Readlink(linkPath); err != nil || target != "../"+deploy.ServiceUnitFile {
+			t.Fatalf("user unit enablement target %q, error %v", target, err)
+		}
+	}
+	// Replace an older hand-written unit and an existing enablement link;
+	// keep foreign units and drop-ins covered by the untouched snapshot.
+	if err := os.MkdirAll(filepath.Dir(linkPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(unitPath, []byte("[Service]\nExitType=cgroup\nRestart=on-failure\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../previous.service", linkPath); err != nil {
+		t.Fatal(err)
+	}
+	foreign := filepath.Join(filepath.Dir(unitPath), "other.service")
+	if err := os.WriteFile(foreign, []byte("[Unit]\nDescription=another program\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := os.Lstat(fx.ConfigPath()); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("supervisor config exists before the first install (err %v)", err)
 	}
@@ -559,6 +591,7 @@ func TestInstallSupervisorAssets(t *testing.T) {
 		t.Errorf("install changed files it must not touch:\n  %s", strings.Join(diffs, "\n  "))
 	}
 	assertSupervisorAssets(t, fx, fx.BinDir, fx.AutostartDir, fx.ConfigPath(), template)
+	checkUnit()
 	if info, err := os.Lstat(fx.ConfigPath()); err != nil || info.Mode().Perm() != 0o644 {
 		t.Errorf("created supervisor config mode %v (err %v), want 0644", info.Mode(), err)
 	}
@@ -595,7 +628,7 @@ func TestInstallSupervisorAssets(t *testing.T) {
 	// Reinstall: scripts and entry replaced by rename (new inodes, same
 	// bytes); the config kept as it is.
 	inodes := map[string]uint64{}
-	for _, p := range []string{loopPath, startPath, entryPath, fx.ConfigPath()} {
+	for _, p := range []string{loopPath, startPath, entryPath, unitPath, fx.ConfigPath()} {
 		inodes[p] = installInode(t, p)
 	}
 	before = fx.SnapshotUntouched(t)
@@ -607,7 +640,8 @@ func TestInstallSupervisorAssets(t *testing.T) {
 		t.Errorf("reinstall changed files it must not touch:\n  %s", strings.Join(diffs, "\n  "))
 	}
 	assertSupervisorAssets(t, fx, fx.BinDir, fx.AutostartDir, fx.ConfigPath(), template)
-	for _, p := range []string{loopPath, startPath, entryPath} {
+	checkUnit()
+	for _, p := range []string{loopPath, startPath, entryPath, unitPath} {
 		if installInode(t, p) == inodes[p] {
 			t.Errorf("reinstall kept %s's inode; want a new file renamed into place", p)
 		}

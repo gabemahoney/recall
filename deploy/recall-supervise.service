@@ -1,0 +1,30 @@
+# Installed by make install; enablement is a default.target.wants link.
+[Unit]
+Description=recall respawn loop
+
+[Service]
+Type=simple
+ExecStart="@RECALL_INSTALL_BIN_DIR@/recall-supervise-start" --service
+# systemd also runs ExecStop after a successful main-process exit. Its
+# MAINPID is then absent: do not stop a manual loop after an already-running
+# no-op start. For an active service, stop through the installed recall.
+# Its manager stop request is nonblocking, so ExecStop never waits on itself.
+ExecStop=/bin/sh -c 'if [ -n "$$1" ]; then shift; exec "$$@"; fi' sh "${MAINPID}" "@RECALL_INSTALL_BIN_DIR@/recall" supervise stop
+# Stop waits at most 60s for the supervisor, 10s after escalation, then
+# 3 * (35s grace + 10s kill wait) for recorded children: 205s total,
+# plus at most 12s for the two bounded user-manager client calls.
+# This covers an explicit unit stop with the manager alive. At reboot/logout,
+# the enclosing user manager's own timeout can cut this action short.
+TimeoutStopSec=240s
+Slice=background.slice
+# The manager restarts the loop; only the loop restarts the supervisor. A signal to the loop leaves its
+# children alive for adoption, as with a manual start. Stopping the unit
+# instead runs ExecStop first, including during user-manager shutdown.
+KillMode=process
+Restart=on-failure
+RestartSec=30s
+# A preference only; user-cgroup ownership/version policy may ignore it.
+ManagedOOMPreference=avoid
+
+[Install]
+WantedBy=default.target

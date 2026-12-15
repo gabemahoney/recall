@@ -35,7 +35,10 @@ can do.
 
 - **Pod resume.** The desktop session's
   [autostart](supervisor-operations.md#autostart-at-login) brings everything
-  back. With semantic search on, run the
+  back at graphical login. On headless systemd hosts, enable lingering for
+  [boot autostart without login](supervisor-operations.md#autostart-after-reboot-without-login);
+  install enables the user unit but never changes lingering. With semantic
+  search on, run the
   [post-provisioning check](health-checks.md#post-provisioning-check) and
   the GPU proofs as in
   [After a pod resume](provisioning-gpu.md#after-a-pod-resume). With it off,
@@ -76,7 +79,10 @@ make install
 Install builds `recall` and installs it as `~/.local/bin/recall`, which must
 be on `PATH`, together with the supervisor assets and, when it is safe to,
 an empty `visibility.yaml`. The details, the install directory override and
-every refusal are in [Install](install.md).
+every refusal are in [Install](install.md). For no-login startup on systemd,
+follow [boot autostart](supervisor-operations.md#autostart-after-reboot-without-login):
+the operator enables lingering with `loginctl enable-linger`, after configuring
+the supervisor. Reload an existing manager with `systemctl --user daemon-reload`.
 
 ## Install troubleshooting
 

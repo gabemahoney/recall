@@ -3,7 +3,8 @@ package supervise
 // The operator side of the control protocol: `recall supervise stop` and
 // `recall supervise restart <child>` (see control.go for the protocol).
 // Neither reads supervisor.yaml: everything comes from the control
-// directory and the state directory its control record names.
+// directory and the state directory its control record names. Stop also
+// cancels recovery of recall's installed user unit when loaded/reachable.
 
 import (
 	"context"
@@ -85,15 +86,19 @@ type StoppedChild struct {
 // stops its children), then stops every recorded child that is still
 // alive with its recorded identity (children orphaned by a supervisor
 // that died) and records enabled children stopped. Off children stay off.
-// It signals nothing else.
+// It also queues a nonblocking stop of recall's own installed user unit
+// when reachable and loaded, cancelling a pending service restart.
 // It works with no supervisor running and without supervisor.yaml. clk
 // nil means RealClock.
-func Stop(ctx context.Context, controlDir string, clk Clock) (StopOutcome, error) {
+func Stop(ctx context.Context, controlDir string, clk Clock) (out StopOutcome, retErr error) {
 	clk = clockOrReal(clk)
-	var out StopOutcome
 	if err := SetStopMarker(controlDir, clk.Now()); err != nil {
 		return out, err
 	}
+	managerErr := stopInstalledService(ctx)
+	// Even a manager refusal must not skip the ordinary process cleanup.
+	// Report it so success never claims a pending restart was cancelled.
+	defer func() { retErr = errors.Join(retErr, managerErr) }()
 
 	wait := stopGrace() + killWait + supervisorStopMargin
 	deadline := clk.Now().Add(wait)

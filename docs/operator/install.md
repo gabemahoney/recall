@@ -41,23 +41,47 @@ Alongside the binary, install puts in place everything the
 | `recall-supervise-loop`, the respawn loop | `~/.local/bin/recall-supervise-loop` (beside `recall`) |
 | `recall-supervise-start`, the start command | `~/.local/bin/recall-supervise-start` (beside `recall`) |
 | `recall-supervise.desktop`, recall's autostart entry | `~/.config/autostart/recall-supervise.desktop` |
+| `recall-supervise.service`, the systemd user unit | `~/.config/systemd/user/recall-supervise.service`, enabled by `default.target.wants/recall-supervise.service` |
 | `supervisor.yaml`, from the template `deploy/supervisor.yaml` | `~/.config/recall/supervisor.yaml`, only when absent |
 
-- The two scripts and the autostart entry are each written in full to a
-  temporary file beside the destination and renamed over it, like the
+- The two scripts, the user unit and the autostart entry are each written
+  in full to a temporary file beside the destination and renamed over it, like the
   binary. A running respawn loop keeps running the script it started with,
   so installing while the supervisor runs is safe.
 - The autostart entry's `Exec` line names the installed start command by its
   absolute path.
-- [Cgroup placement](supervisor-operations.md#respawn-loop) is optional and
-  happens at start time; install creates no systemd unit and activates none.
+- The unit's `ExecStart` names the same installed start command with
+  `--service`, which keeps the loop in the service cgroup without a scope.
+  The manager restarts a failed loop with `Restart=on-failure` and a 30 s
+  delay. A deliberate `recall supervise stop` also cancels a pending service
+  restart; it stays stopped until the next start or boot. An already-running
+  no-op exits 0 without recovery. The unit requests
+  `ManagedOOMPreference=avoid`; systemd may ignore it for user-manager
+  cgroups depending on version/configuration and ownership.
+  `ExecStop` runs the installed `recall supervise stop` while the unit has
+  a main process. Its 240 s timeout covers an explicit unit stop while the
+  user manager remains alive. At reboot or logout that stops the manager,
+  the enclosing `user@<uid>.service` stop timeout also applies (120 s on
+  stock systemd); children still running then are killed with the manager,
+  as for any user process. A completed no-op start has no main process and
+  skips that stop action.
+  Install atomically writes its enablement symlink, but calls neither
+  `systemctl` nor `loginctl`. It starts nothing. An existing user manager
+  needs `systemctl --user daemon-reload` after install; the enablement takes
+  effect at its next startup. For boot startup without a login, the operator
+  must run `loginctl enable-linger`; see
+  [boot autostart](supervisor-operations.md#autostart-after-reboot-without-login).
+  The unit and link are installed on hosts without systemd too, as passive
+  assets; desktop autostart remains available.
 - `supervisor.yaml` is created only when nothing is at the config path. An
   existing file is never overwritten:
   install prints `install: kept the existing <path> (never overwritten)`.
 - With `XDG_CONFIG_HOME` set, the autostart entry goes to
   `$XDG_CONFIG_HOME/autostart` and the config to
-  `$XDG_CONFIG_HOME/recall/supervisor.yaml`. To put the autostart entry
-  elsewhere, set `RECALL_INSTALL_AUTOSTART_DIR` to an absolute path outside
+  `$XDG_CONFIG_HOME/recall/supervisor.yaml`; the unit goes to
+  `$XDG_CONFIG_HOME/systemd/user/`. Custom config homes must also be in the
+  manager's unit search path (see boot autostart above). To put the autostart
+  entry elsewhere, set `RECALL_INSTALL_AUTOSTART_DIR` to an absolute path outside
   the checkout.
 
 ## Empty `visibility.yaml`
@@ -230,7 +254,9 @@ scripts they started with. So does each bot's running `recall mcp-stdio`
 bridge: a bot runs the new bridge once its MCP client launches it again, in
 a new session or after a bot restart.
 
-After install, use the start command as in
+After install, run `systemctl --user daemon-reload` if a user manager is
+running. This reloads the installed unit without starting it. Use the start
+command as in
 [release step 5](../release.md#5-install-from-the-tag). Install prints this
 reminder for the directory it installed to:
 

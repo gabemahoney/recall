@@ -71,6 +71,7 @@ func isolateSupervise(t *testing.T) superviseEnv {
 	if want := config.SupervisorControlDirIn(os.Getenv(config.StateHomeEnvVar)); controlDir != want {
 		t.Fatalf("control dir %q is not under isolate's XDG_STATE_HOME (%q)", controlDir, want)
 	}
+	t.Setenv("PATH", testkit.UnavailableSystemdPath(t, os.Getenv("PATH")))
 	guardNvidiaSMI(t)
 	return superviseEnv{controlDir: controlDir, stateDir: stateDir}
 }

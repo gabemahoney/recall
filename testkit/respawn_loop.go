@@ -294,6 +294,18 @@ func (l *RespawnLoop) WaitGone(tb testing.TB, timeout time.Duration) {
 	WaitProcessGone(tb, l.PID, l.Identity, timeout)
 }
 
+// SignalDirect signals an owned direct child through its os/exec Process.
+// Detached loops use the existing identity-checked Kill instead.
+func (l *RespawnLoop) SignalDirect(tb testing.TB, sig syscall.Signal) {
+	tb.Helper()
+	if l.cmd == nil {
+		tb.Fatal("SignalDirect requires an owned direct loop")
+	}
+	if err := l.cmd.Process.Signal(sig); err != nil {
+		tb.Fatalf("signal direct loop: %v", err)
+	}
+}
+
 // Kill SIGKILLs the loop after checking its identity and waits until it
 // is gone. Its children are not signalled.
 func (l *RespawnLoop) Kill(tb testing.TB) {
@@ -351,6 +363,11 @@ func NewRespawnLoopKit(h *SupervisorHarness) *RespawnLoopKit {
 // models systemd 249, before --expand-environment=no; otherwise it models 254.
 type RespawnLoopSystemdOptions struct {
 	Reachable, RefuseScope, Legacy bool
+	// LoadedUnit enables the installed service's stop boundary. RefuseStop
+	// models a reachable manager rejecting that request.
+	LoadedUnit, RefuseStop bool
+	// UnitLoadState models an in-memory unit whose load state is not loaded.
+	UnitLoadState string
 	// MissingClients restricts PATH to required start-command tools only.
 	MissingClients bool
 	// Hangs ignore TERM, exercising the client's timeout and kill grace.
@@ -440,7 +457,21 @@ hang_client() {
 		}
 	}
 	connection := `printf '%s\0' "XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR-}" "DBUS_SESSION_BUS_ADDRESS=${DBUS_SESSION_BUS_ADDRESS-}" > "$dir/connection"` + "\n"
-	probe := header + `printf '%s\0' "$@" '' >> "$dir/probe.argv"
+	probe := header + fmt.Sprintf("reachable=%d\nloaded=%t\nrefuse_stop=%t\nload_state=%s\n", probeExit, o.LoadedUnit, o.RefuseStop, shellQuote(o.UnitLoadState)) + `case "$*" in
+  '--user list-units --all --plain --no-legend recall-supervise.service')
+    printf '%s\0' "$@" '' >> "$dir/unit.argv"
+    printf '%s\0' "HOME=$HOME" "PATH=$PATH" "LANG=${LANG-}" "XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR-}" "DBUS_SESSION_BUS_ADDRESS=${DBUS_SESSION_BUS_ADDRESS-}" "STOP_SENTINEL=${STOP_SENTINEL-}" > "$dir/unit.env"
+    ((reachable == 0)) || exit 1
+    if $loaded; then printf 'recall-supervise.service loaded activating auto-restart recall respawn loop\n'
+    elif [[ -n $load_state ]]; then printf 'recall-supervise.service %s inactive dead recall respawn loop\n' "$load_state"; fi
+    exit 0 ;;
+  '--user --no-block stop recall-supervise.service')
+    printf '%s\0' "$@" '' >> "$dir/unit.argv"
+    if $refuse_stop; then exit 1; fi
+    rm -f -- "$dir/pending-restart"
+    exit 0 ;;
+esac
+printf '%s\0' "$@" '' >> "$dir/probe.argv"
 if [[ "$*" != '--user show --property=Version --value' ]]; then
   printf '%s\n' 'test systemctl: unexpected query' >&2
   exit 97
@@ -507,7 +538,43 @@ done
 	}
 	k.tb.Cleanup(m.reapClients)
 	k.Systemd = m
+	// CLI stop uses the same owned client as start-command runs. Keep the
+	// unit-query log separate from the existing placement-query assertions.
+	basePath, _ := k.h.LookupEnv("PATH")
+	k.h.setEnv("PATH=" + m.dir + string(os.PathListSeparator) + basePath)
 	return m
+}
+
+// UnitCalls returns service-load queries and nonblocking service stops.
+// The stand-in rejects any other stop form, including a blocking self-stop.
+func (m *RespawnLoopSystemd) UnitCalls() [][]string {
+	m.tb.Helper()
+	return m.calls("unit.argv")
+}
+
+// UnitEnvironment returns only the named client-environment test fields.
+func (m *RespawnLoopSystemd) UnitEnvironment() []string {
+	m.tb.Helper()
+	return m.readRecord("unit.env")
+}
+
+// QueueServiceRestart models a manager's queued RestartSec job after a real
+// loop failure. Only the accepted unit stop clears it; no wall timer runs.
+func (m *RespawnLoopSystemd) QueueServiceRestart() {
+	m.tb.Helper()
+	if err := os.WriteFile(filepath.Join(m.dir, "pending-restart"), nil, 0o600); err != nil {
+		m.tb.Fatal(err)
+	}
+}
+
+// ServiceRestartPending reports whether the stand-in still has that job.
+func (m *RespawnLoopSystemd) ServiceRestartPending() bool {
+	m.tb.Helper()
+	_, err := os.Stat(filepath.Join(m.dir, "pending-restart"))
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		m.tb.Fatal(err)
+	}
+	return err == nil
 }
 
 // ScopeCalls returns the exact argv of every attempted scope creation, excluding
@@ -737,7 +804,64 @@ func (k *RespawnLoopKit) StartLoopBinary(bin string, timing RespawnLoopTiming, e
 	return k.startLoop(k.LoopScript, bin, timing, extraEnv)
 }
 
+// serviceCommand reads the unit's limited command form: a quoted executable
+// followed by literal words, or the unit's guarded stop shell. It rejects
+// other systemd syntax and substitutes only the manager-provided main PID.
+func (k *RespawnLoopKit) serviceCommand(key, mainPID string) []string {
+	k.tb.Helper()
+	unit := strings.ReplaceAll(string(deploy.ServiceUnitTemplate()), deploy.AutostartBinDirPlaceholder, k.BinDir)
+	for _, line := range strings.Split(unit, "\n") {
+		value, ok := strings.CutPrefix(line, key+"=")
+		if !ok {
+			continue
+		}
+		if key == "ExecStop" {
+			match := regexp.MustCompile(`^/bin/sh -c '([^']+)' sh "\$\{MAINPID\}" "([^"]+)" supervise stop$`).FindStringSubmatch(value)
+			if match == nil || !filepath.IsAbs(match[2]) {
+				k.tb.Fatalf("unsupported service %s command %q", key, value)
+			}
+			return []string{"/bin/sh", "-c", strings.ReplaceAll(match[1], "$$", "$"), "sh", mainPID, match[2], "supervise", "stop"}
+		}
+		match := regexp.MustCompile(`^"([^"]+)"((?: [a-z-]+)*)$`).FindStringSubmatch(value)
+		if match == nil || !filepath.IsAbs(match[1]) {
+			k.tb.Fatalf("unsupported service %s command %q", key, value)
+		}
+		return append([]string{match[1]}, strings.Fields(match[2])...)
+	}
+	k.tb.Fatalf("service unit has no %s command", key)
+	return nil
+}
+
+// StartServiceCommand runs the rendered unit's ExecStart in the foreground.
+// It uses the real start/loop scripts and the harness's test-only recall,
+// with the usual process cleanup; it never contacts the real user manager.
+func (k *RespawnLoopKit) StartServiceCommand() *RespawnLoop {
+	k.tb.Helper()
+	return k.startLoopCommand(k.LoopScript, filepath.Join(k.BinDir, respawnLoopRecallLink),
+		RespawnLoopTiming{}, nil, k.serviceCommand("ExecStart", ""))
+}
+
+// RunServiceStop runs the rendered unit's ExecStop against its installed
+// recall symlink, with the harness's environment and process ownership.
+func (k *RespawnLoopKit) RunServiceStop(timeout time.Duration, mainPID int) SupervisorCLIResult {
+	k.tb.Helper()
+	var pid string
+	if mainPID > 0 {
+		pid = strconv.Itoa(mainPID)
+	}
+	argv := k.serviceCommand("ExecStop", pid)
+	began := time.Now()
+	p := k.h.startBinary(argv[0], argv[1:]...)
+	code := p.Wait(k.tb, timeout)
+	return SupervisorCLIResult{PID: p.PID, Stdout: p.Stdout(), Stderr: p.Stderr(), ExitCode: code, Elapsed: time.Since(began)}
+}
+
 func (k *RespawnLoopKit) startLoop(script, bin string, timing RespawnLoopTiming, extraEnv []string) *RespawnLoop {
+	k.tb.Helper()
+	return k.startLoopCommand(script, bin, timing, extraEnv, []string{script, bin})
+}
+
+func (k *RespawnLoopKit) startLoopCommand(script, bin string, timing RespawnLoopTiming, extraEnv []string, argv []string) *RespawnLoop {
 	k.tb.Helper()
 	k.mu.Lock()
 	k.scripts[script] = true
@@ -756,7 +880,7 @@ func (k *RespawnLoopKit) startLoop(script, bin string, timing RespawnLoopTiming,
 		k.tb.Fatalf("create loop output file: %v", err)
 	}
 	defer out.Close()
-	cmd := exec.Command(script, bin)
+	cmd := exec.Command(argv[0], argv[1:]...)
 	if hold != nil {
 		cmd.ExtraFiles = []*os.File{hold.reader}
 	}

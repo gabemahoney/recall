@@ -123,7 +123,9 @@ EVAL_LIVE_TEST_PKG ?= ./test/eval/harness/
 # install directories (see the install section below). Override on the make
 # CLI so tests never touch the real ones. install writes the binary and the
 # two supervisor scripts into RECALL_INSTALL_BIN_DIR and recall's autostart
-# entry into RECALL_INSTALL_AUTOSTART_DIR. Into RECALL_INSTALL_STATE_DIR it
+# entry into RECALL_INSTALL_AUTOSTART_DIR. It also installs the systemd
+# user unit and default.target.wants link under the config home, without
+# calling a manager client or enabling linger. Into RECALL_INSTALL_STATE_DIR it
 # writes only an empty visibility.yaml, and only when that file is absent
 # and the state directory is not a connector deployment (the visibility step
 # in the install section below).
@@ -162,9 +164,11 @@ install_supervisor_config = $(or $(value XDG_CONFIG_HOME),$(value HOME)/.config)
 install_loop_script = recall-supervise-loop
 install_start_script = recall-supervise-start
 install_autostart_entry = recall-supervise.desktop
+install_service_unit = recall-supervise.service
+install_systemd_dir = $(or $(value XDG_CONFIG_HOME),$(value HOME)/.config)/systemd/user
 install_supervisor_template = supervisor.yaml
 install_bin_dir_placeholder = @RECALL_INSTALL_BIN_DIR@
-install_deploy_assets = $(install_loop_script) $(install_start_script) $(install_autostart_entry) $(install_supervisor_template)
+install_deploy_assets = $(install_loop_script) $(install_start_script) $(install_autostart_entry) $(install_supervisor_template) $(install_service_unit)
 
 # literal NAME: NAME's text exactly as the caller gave it. A command-line
 # or environment value is read with $(value ...) (no make expansion); a
@@ -199,6 +203,7 @@ install help: export recall_install_autostart_dir := $(call literal,RECALL_INSTA
 install help: export recall_install_state_dir := $(call literal,RECALL_INSTALL_STATE_DIR)
 install help: export recall_install_helper_bin := $(call literal,RECALL_INSTALL_HELPER_BIN)
 install help: export recall_install_config := $(install_supervisor_config)
+install help: export recall_install_systemd_dir := $(install_systemd_dir)
 help release-validate-probe release-validate-run: export recall_tei_endpoint := $(call literal,RECALL_TEI_ENDPOINT)
 help release-validate-probe release-validate-run: export recall_llm_endpoint := $(call literal,RECALL_LLM_ENDPOINT)
 help release-validate-probe: export release_probe_timeout := $(call literal,RELEASE_PROBE_TIMEOUT)
@@ -247,6 +252,9 @@ help:
 	@echo "                           version, recall supervise stop, then the start command."
 	@echo "                           Read back: go version -m <install dir>/recall"
 	@echo ""
+	@echo "User service: recall-supervise.service is installed and enabled for the next"
+	@echo "user-manager start. For headless boot, run loginctl enable-linger yourself."
+	@echo "An existing manager needs systemctl --user daemon-reload. Install starts nothing."
 	@echo "Install directories (override on the make CLI):"
 	@echo "  RECALL_INSTALL_BIN_DIR       default \$$HOME/.local/bin"
 	@printf '%s\n' "                               (now: $$recall_install_bin_dir)"
@@ -451,11 +459,18 @@ fmt-check:
 #                                      its @RECALL_INSTALL_BIN_DIR@
 #                                      placeholder replaced by <bin>, so its
 #                                      Exec runs <bin>/recall-supervise-start
+#   <config home>/systemd/user/recall-supervise.service
+#                                      foreground user unit, enabled by a
+#                                      default.target.wants relative symlink
 #   <config>                           deploy/supervisor.yaml, created only
 #                                      when <config> is absent (no file and
 #                                      no symlink there); an existing one is
 #                                      never overwritten or touched
-# The binary, both scripts and the autostart entry are each written to a
+# The user unit is written to $XDG_CONFIG_HOME/systemd/user (or
+# $HOME/.config/systemd/user) and enabled with a relative symlink in
+# default.target.wants. Install never calls systemctl or loginctl and
+# never enables linger. An existing manager needs an operator daemon-reload.
+# The binary, both scripts, user unit and autostart entry are each written to a
 # temp file beside the destination and renamed over it (a new inode), so a
 # running respawn loop keeps reading the script it started with and a
 # running process keeps the binary it exec'd.
@@ -494,7 +509,8 @@ fmt-check:
 #      - RECALL_INSTALL_STATE_DIR must be an absolute path, and an
 #        overridden RECALL_INSTALL_HELPER_BIN an absolute path to an
 #        executable file.
-#      - RECALL_INSTALL_BIN_DIR, RECALL_INSTALL_AUTOSTART_DIR and <config>
+#      - RECALL_INSTALL_BIN_DIR, RECALL_INSTALL_AUTOSTART_DIR, the user unit
+#        and enablement directories, and <config>
 #        must be absolute paths outside the checkout. Each (for <config>,
 #        its directory) and the checkout root (`git rev-parse
 #        --show-toplevel`) are resolved to physical paths with GNU
@@ -531,13 +547,14 @@ fmt-check:
 #      - Any staged or unstaged change to a tracked file (modification,
 #        addition to the index, deletion, rename, mode change, unmerged
 #        path) refuses and lists the offending paths.
-#      - The four deploy assets above must exist in the checkout.
+#      - The five deploy assets above must exist in the checkout.
 #      - Untracked, non-ignored files only: proceeds, prints the warning
 #        line below listing them, and the build is stamped modified (Go's
 #        own vcs.modified rule). Gitignored files neither refuse, warn nor
 #        mark the build modified.
 #   2. Require local Go 1.26.x (GOTOOLCHAIN=local; never switch toolchains).
-#      Create RECALL_INSTALL_BIN_DIR and RECALL_INSTALL_AUTOSTART_DIR
+#      Create RECALL_INSTALL_BIN_DIR, RECALL_INSTALL_AUTOSTART_DIR, the
+#      user-unit and enablement directories
 #      (mkdir -p), and <config>'s directory only when <config> is absent,
 #      only after the gate passes.
 #   3. `go build -buildvcs=true -o <temp file> ./cmd/recall`. The
@@ -561,10 +578,12 @@ fmt-check:
 #      stamp aborts.
 #   5. chmod 0755 the binary. Write every asset to its own mktemp file
 #      beside its destination (`.<name>.install.XXXXXXXXXX`): the two
-#      scripts (mode 0755), the autostart entry (0644) and, only when
+#      scripts (mode 0755), the autostart entry and user unit (0644),
+#      a temporary enablement symlink and, only when
 #      <config> is absent, the config (0644).
 #   6. Rename into place, each with `mv -f -T` (one rename(2)): the binary,
-#      then the loop script, the start script and the autostart entry. A
+#      then the loop script, start script, autostart entry, user unit and
+#      enablement symlink. A
 #      reader sees the old file or the complete new one, never a partial
 #      file. The config temp is moved with `mv -n -T`, which never replaces
 #      an existing file; if one appeared since step 2 it is kept and the
@@ -667,8 +686,9 @@ fmt-check:
 #     marker. A running respawn loop keeps running the script it started
 #     with; the documented restart step is `recall supervise stop`, then
 #     the start command.
-#   - Writes only the temp files and private source copy, the four installed
-#     files above, <config> when it is absent and <state>/visibility.yaml under the
+#   - Writes only the temp files and private source copy, the installed
+#     files above, the user unit and its default.target.wants link,
+#     <config> when absent and <state>/visibility.yaml under the
 #     rule above (plus the directories holding them, when absent), apart
 #     from the Go toolchain's own build cache and telemetry files; edits no
 #     other file in those directories and no other program's files. It
@@ -676,7 +696,8 @@ fmt-check:
 #     refused install runs no part of the visibility step.
 #   - Idempotent: running it twice in a row is safe; the second run
 #     replaces the binary with an identically stamped one and the scripts
-#     and autostart entry with identical bytes, and keeps <config> and
+#     autostart entry and user unit with identical bytes, enables the
+#     unit again, and keeps <config> and
 #     <state>/visibility.yaml.
 #   - Requires GNU cp (-a, --reflink=auto) for the private copy, GNU mv (-T,
 #     -n) so a directory or a symlink-to-directory at
@@ -687,6 +708,10 @@ install:
 	bindir="$$recall_install_bin_dir"; \
 	autostartdir="$$recall_install_autostart_dir"; \
 	config="$$recall_install_config"; \
+	unitdir="$$recall_install_systemd_dir"; \
+	unit_target="$$unitdir/$(install_service_unit)"; \
+	wantsdir="$$unitdir/default.target.wants"; \
+	unit_link="$$wantsdir/$(install_service_unit)"; \
 	statedir="$$recall_install_state_dir"; \
 	helper="$$recall_install_helper_bin"; \
 	target="$$bindir/recall"; \
@@ -750,6 +775,13 @@ install:
 	case "$$realconfigdir/" in \
 		"$${top%/}"/*) echo "install: refused: supervisor config is inside the checkout: $$config" >&2; exit 1 ;; \
 	esac; \
+	for d in "$$unitdir" "$$wantsdir"; do \
+		realunitdir="$$(realpath -m -- "$$d")" \
+			|| { echo "install: refused: cannot resolve user unit directory: $$d" >&2; exit 1; }; \
+		case "$$realunitdir/" in \
+			"$${top%/}"/*) echo "install: refused: user unit directory is inside the checkout: $$d" >&2; exit 1 ;; \
+		esac; \
+	done; \
 	main="$$(git rev-parse --verify --quiet 'refs/heads/main^{commit}')" || main=""; \
 	head="$$(git rev-parse --verify --quiet 'HEAD^{commit}')" || head=""; \
 	release_tag=""; \
@@ -797,7 +829,9 @@ install:
 		|| { echo "install: aborted: cannot create install directory $$bindir; nothing replaced" >&2; exit 1; }; \
 	mkdir -p -- "$$autostartdir" \
 		|| { echo "install: aborted: cannot create autostart directory $$autostartdir; nothing replaced" >&2; exit 1; }; \
-	for t in "$$target" "$$loop_target" "$$start_target" "$$desktop_target"; do \
+	mkdir -p -- "$$unitdir" "$$wantsdir" \
+		|| { echo "install: aborted: cannot create user unit directory $$unitdir; nothing replaced" >&2; exit 1; }; \
+	for t in "$$target" "$$loop_target" "$$start_target" "$$desktop_target" "$$unit_target" "$$unit_link"; do \
 		if [ -d "$$t" ]; then \
 			echo "install: aborted: $$t is a directory; nothing replaced" >&2; exit 1; \
 		fi; \
@@ -808,7 +842,7 @@ install:
 		mkdir -p -- "$$configdir" \
 			|| { echo "install: aborted: cannot create supervisor config directory $$configdir; nothing replaced" >&2; exit 1; }; \
 	fi; \
-	tmp=""; tmp_loop=""; tmp_start=""; tmp_desktop=""; tmp_config=""; source_copy=""; \
+	tmp=""; tmp_loop=""; tmp_start=""; tmp_desktop=""; tmp_config=""; tmp_unit=""; tmp_link=""; source_copy=""; \
 	cleanup_source() { \
 		if [ -n "$$source_copy" ]; then \
 			chmod -R u+w -- "$$source_copy" && rm -rf -- "$$source_copy" \
@@ -816,7 +850,7 @@ install:
 			source_copy=""; \
 		fi; \
 	}; \
-	trap 'for f in "$$tmp" "$$tmp_loop" "$$tmp_start" "$$tmp_desktop" "$$tmp_config"; do if [ -n "$$f" ]; then rm -f -- "$$f"; fi; done; cleanup_source' EXIT; \
+	trap 'for f in "$$tmp" "$$tmp_loop" "$$tmp_start" "$$tmp_desktop" "$$tmp_config" "$$tmp_unit" "$$tmp_link"; do if [ -n "$$f" ]; then rm -f -- "$$f"; fi; done; cleanup_source' EXIT; \
 	trap 'echo "install: aborted: interrupted; nothing replaced" >&2; exit 130' INT TERM HUP; \
 	tmp="$$(mktemp -- "$$bindir/.recall.install.XXXXXXXXXX")" \
 		|| { tmp=""; echo "install: aborted: cannot create temp file in $$bindir; nothing replaced" >&2; exit 1; }; \
@@ -867,6 +901,16 @@ install:
 		'{ out = ""; while ((i = index($$0, placeholder)) > 0) { out = out substr($$0, 1, i - 1) ENVIRON["RECALL_INSTALL_EXEC_DIR"]; $$0 = substr($$0, i + length(placeholder)) } print out $$0 }' \
 		"deploy/$(install_autostart_entry)" > "$$tmp_desktop" && chmod 0644 "$$tmp_desktop"; } \
 		|| { echo "install: aborted: cannot write $$tmp_desktop; nothing replaced" >&2; exit 1; }; \
+	tmp_unit="$$(mktemp -- "$$unitdir/.$(install_service_unit).install.XXXXXXXXXX")" \
+		|| { tmp_unit=""; echo "install: aborted: cannot create temp file in $$unitdir; nothing replaced" >&2; exit 1; }; \
+	{ RECALL_INSTALL_EXEC_DIR="$$bindir" awk -v placeholder='$(install_bin_dir_placeholder)' \
+		'{ out = ""; while ((i = index($$0, placeholder)) > 0) { out = out substr($$0, 1, i - 1) ENVIRON["RECALL_INSTALL_EXEC_DIR"]; $$0 = substr($$0, i + length(placeholder)) } print out $$0 }' \
+		"deploy/$(install_service_unit)" > "$$tmp_unit" && chmod 0644 "$$tmp_unit"; } \
+		|| { echo "install: aborted: cannot write $$tmp_unit; nothing replaced" >&2; exit 1; }; \
+	tmp_link="$$(mktemp -- "$$wantsdir/.$(install_service_unit).install.XXXXXXXXXX")" \
+		|| { tmp_link=""; echo "install: aborted: cannot create temp link in $$wantsdir; nothing replaced" >&2; exit 1; }; \
+	{ rm -f -- "$$tmp_link" && ln -s -- "../$(install_service_unit)" "$$tmp_link"; } \
+		|| { echo "install: aborted: cannot prepare user unit enablement; nothing replaced" >&2; exit 1; }; \
 	if [ "$$create_config" = true ]; then \
 		tmp_config="$$(mktemp -- "$$configdir/.$(install_supervisor_template).install.XXXXXXXXXX")" \
 			|| { tmp_config=""; echo "install: aborted: cannot create temp file in $$configdir; nothing replaced" >&2; exit 1; }; \
@@ -888,10 +932,17 @@ install:
 	mv -f -T -- "$$tmp_desktop" "$$desktop_target" \
 		|| { echo "install: aborted: rename onto $$desktop_target failed; already replaced: $$replaced" >&2; exit 1; }; \
 	tmp_desktop=""; \
+	replaced="$$replaced $$desktop_target"; \
+	mv -f -T -- "$$tmp_unit" "$$unit_target" \
+		|| { echo "install: aborted: rename onto $$unit_target failed; already replaced: $$replaced" >&2; exit 1; }; \
+	tmp_unit=""; replaced="$$replaced $$unit_target"; \
+	mv -f -T -- "$$tmp_link" "$$unit_link" \
+		|| { echo "install: aborted: enable $$unit_target failed; already replaced: $$replaced" >&2; exit 1; }; \
+	tmp_link=""; replaced="$$replaced $$unit_link"; \
 	config_line="install: kept the existing $$config (never overwritten)"; \
 	if [ -n "$$tmp_config" ]; then \
 		mv -n -T -- "$$tmp_config" "$$config" \
-			|| { echo "install: aborted: cannot create $$config; already replaced: $$replaced $$desktop_target" >&2; exit 1; }; \
+			|| { echo "install: aborted: cannot create $$config; already replaced: $$replaced" >&2; exit 1; }; \
 		if [ -e "$$tmp_config" ]; then \
 			rm -f -- "$$tmp_config"; \
 		else \
@@ -905,8 +956,11 @@ install:
 	echo "install: installed $$loop_target"; \
 	echo "install: installed $$start_target"; \
 	echo "install: installed $$desktop_target"; \
+	echo "install: installed $$unit_target (enabled for the next user-manager start)"; \
+	echo "install: headless boot requires operator-enabled lingering: loginctl enable-linger"; \
+	echo "install: reload an existing manager with systemctl --user daemon-reload"; \
 	echo "$$config_line"; \
 	"$$helper" install visibility-config --state-dir="$$statedir" \
-		|| { echo "install: aborted: visibility.yaml step failed; already replaced: $$replaced $$desktop_target" >&2; exit 1; }; \
+		|| { echo "install: aborted: visibility.yaml step failed; already replaced: $$replaced" >&2; exit 1; }; \
 	echo "install: read back with: go version -m $$target"; \
 	echo "install: restarted nothing; to run the new version: $$target supervise stop && $$start_target"
