@@ -13,7 +13,7 @@ package slackconn
 //
 // This file is in-package (mentionIDs is unexported), so it cannot
 // import testkit: it starts the stdlib-only fake directly with a token
-// generated at run time here, and a still clock.
+// generated at run time here, and a clock that advances on required sleeps.
 //
 // Not here: rendering end to end through core and the store, the
 // rename-is-no-edit rule and lookups that fail a page
@@ -25,6 +25,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -32,12 +33,29 @@ import (
 	"github.com/gabemahoney/recall/testkit/fakeslack"
 )
 
-// stillClock is a clock that never moves; the few requests here stay
-// far below every pacing floor.
-type stillClock struct{ now time.Time }
+// stillClock holds time between sleeps, advancing through client startup
+// and pacing without wall-clock waits. The fake and client share its state.
+type stillClock struct {
+	mu  sync.Mutex
+	now time.Time
+}
 
-func (c stillClock) Now() time.Time                       { return c.now }
-func (c stillClock) Sleep(context.Context, time.Duration) {}
+func (c *stillClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *stillClock) Sleep(ctx context.Context, d time.Duration) {
+	if ctx.Err() != nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if d > 0 {
+		c.now = c.now.Add(d)
+	}
+}
 
 // renderRig is a connector authenticated against a fresh fake.
 type renderRig struct {
@@ -54,7 +72,7 @@ func newRenderRig(t *testing.T) renderRig {
 		t.Fatalf("generate token: %v", err)
 	}
 	token := UserTokenPrefix + hex.EncodeToString(raw)
-	clock := stillClock{now: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
+	clock := &stillClock{now: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
 	fake := fakeslack.Start(t, fakeslack.Options{Token: token, Now: clock.Now})
 	conn, err := New(Config{
 		ThreadHorizon:      fakeslack.Horizon,

@@ -754,14 +754,14 @@ func TestMCPStdio_SlackCredentialStatusParity(t *testing.T) {
 	} {
 		t.Run(mode.name, func(t *testing.T) {
 			t.Parallel()
-			ctx, cancel := context.WithTimeout(t.Context(), connectorServeTimeout)
-			defer cancel()
 			srv := startSlackStatusServe(t, connectorServeEnv(t), mode.visibility, testkit.StatusTenantID, testkit.SlackCycleInterval(dmListWarningCycleInterval))
 			callers := slackStatusCallers(t, srv)
-			waitSlackEntry(t, ctx, srv, callers[0].caller, "successful cycle with all request counts committed", func(e availability.ConnectorStatus) bool {
+			waitSlackEntry(t, t.Context(), srv, callers[0].caller, "successful cycle with all request counts committed", func(e availability.ConnectorStatus) bool {
 				counts := requestCountsOf(t, availability.Status{Connectors: []availability.ConnectorStatus{e}}, e.Name, testkit.SecretsTokenKey)
 				return e.State == testkit.ConnectorStateOK && len(counts) > 0 && maps.Equal(counts, srv.Fake.Counts())
 			})
+			ctx, cancel := context.WithTimeout(t.Context(), connectorServeTimeout)
+			defer cancel()
 			for _, c := range callers {
 				t.Run(c.name, func(t *testing.T) {
 					view := slackStatusView{state: testkit.ConnectorStateOK, keys: testkit.ConnectorKeysSlackSucceeded,

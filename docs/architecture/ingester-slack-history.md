@@ -171,11 +171,12 @@ The rescan re-delivers fetched messages and replies posted inside
   `ratelimited` answer interrupts a step; an HTTP 429 is waited out inside
   the call.
 - **The fetched count** drops once per delete; a re-delivery adds nothing.
-- **When a change is reflected**: within about one `rescan_period` plus one
-  `cycle_interval` (17 minutes at the defaults). The range ends a minute
-  before the rescan began, so a message posted mid-read is never inside a
-  reported range; the per-cycle path fetches it and the next rescan covers
-  it.
+- **When a change is reflected**: normally within about one `rescan_period`
+  plus one `cycle_interval` (17 minutes at the defaults), when
+  [cycles fit their interval](ingester-slack.md#cycle-timing). The range ends
+  a minute before the rescan began, so a message posted mid-read is never
+  inside a reported range; the per-cycle path fetches it and the next rescan
+  covers it.
 - **Counted and gated**: every request goes through the client and its
   counts; messages and reports pass the ingest gate.
 
@@ -197,6 +198,9 @@ of the horizon, the **older band**, is re-read once per `rescan_period`
 ([`slackconn/band.go`](../../internal/ingest/slack/slackconn/band.go)).
 **Lag gives way, never coverage**: every thread inside the horizon stays
 followed; only latency for threads older than D changes.
+
+Expected timings when cycles fit `cycle_interval`; see
+[cycle timing](ingester-slack.md#cycle-timing) for delays.
 
 | A new reply to an already-fetched parent | Becomes findable |
 |---|---|
@@ -230,6 +234,7 @@ followed; only latency for threads older than D changes.
   pass prunes again; core takes the replies as `unchanged`.
 - **Counted** like every request.
 - **Recall never tunes itself.** Nothing changes D, the horizon or the pacing
-  automatically; a configuration over budget still runs, paced to the floor,
+  automatically; a configuration over budget still runs under the
+  [enforced cap](ingester-slack.md#one-client-counted-and-paced),
   and the operator measures the fit from the counts. Status shows the horizon
   and D to every caller; there is no separate flag for the band.

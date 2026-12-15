@@ -162,6 +162,7 @@ import (
 	"github.com/gabemahoney/recall/internal/coretype"
 	"github.com/gabemahoney/recall/internal/ident"
 	"github.com/gabemahoney/recall/internal/ingest"
+	"github.com/gabemahoney/recall/internal/ingest/slack/slackconn"
 	"github.com/gabemahoney/recall/internal/store"
 	"github.com/gabemahoney/recall/internal/supervise"
 	"github.com/gabemahoney/recall/testkit"
@@ -1422,11 +1423,13 @@ func startSlackStatusServe(t *testing.T, env []string, v testkit.VisibilityFixtu
 }
 
 // waitSlackEntry polls admin's CLI status until the instance's entry
-// satisfies ok, for up to connectorWaitTimeout. It fails naming what
+// satisfies ok, for up to slackCycleWaitTimeout. It fails naming what
 // ended the wait: its own timeout, or ctx ending first.
 func waitSlackEntry(t *testing.T, ctx context.Context, srv *testkit.SlackServe, admin testkit.SurfaceCaller, what string, ok func(availability.ConnectorStatus) bool) {
 	t.Helper()
-	deadline := time.Now().Add(connectorWaitTimeout)
+	ctx, cancel := context.WithTimeout(ctx, slackCycleWaitTimeout)
+	defer cancel()
+	deadline := time.Now().Add(slackCycleWaitTimeout)
 	for {
 		raw, err := testkit.RunCLIStatusOutputCaller(ctx, srv.ServeHarness, true, admin)
 		testkit.AssertNoSecrets(t, "Slack status wait", raw, srv.FakeToken, srv.Secrets.AdminSecret)
@@ -1447,7 +1450,7 @@ func waitSlackEntry(t *testing.T, ctx context.Context, srv *testkit.SlackServe, 
 		}
 		if time.Now().After(deadline) {
 			t.Fatalf("waiting for %s: not reached within %s; last entry %+v (err %v)\n--- serve output ---\n%s",
-				what, connectorWaitTimeout, e, err, srv.Output.String())
+				what, slackCycleWaitTimeout, e, err, srv.Output.String())
 		}
 		time.Sleep(connectorPollInterval)
 	}
@@ -1886,7 +1889,7 @@ func bandHistoryRequests(reqs []fakeslack.Request, horizon, reread time.Duration
 	return n
 }
 
-// prepareSlackBandServe prepares in process, on a clock that ends one
+// prepareSlackBandServe prepares in process, on a clock that ends at least one
 // cycle step before the wall clock, an instance whose D
 // (testkit.ConnectorsSlackRereadWindow) is below its horizon
 // (fakeslack.Horizon), with the configured rescan settings: a backfill
@@ -1900,7 +1903,11 @@ func bandHistoryRequests(reqs []fakeslack.Request, horizon, reread time.Duration
 func prepareSlackBandServe(t *testing.T, env []string) (*testkit.SlackServe, time.Time) {
 	t.Helper()
 	horizon, reread := fakeslack.Horizon, testkit.ConnectorsSlackRereadWindow
-	clock := testkit.SlackPrepareClock(3*slackBandCycleStep + testkit.ConnectorsSlackRescanPeriod)
+	// Reserve the cycle-step margin plus one final cap window. Earlier
+	// pacing sleeps count toward the scheduled steps below.
+	clock := testkit.SlackPrepareClock(3*slackBandCycleStep + testkit.ConnectorsSlackRescanPeriod + slackconn.RateWindow)
+	start := clock.Now()
+	next := start
 	h := testkit.Load(t, testkit.Options{Slack: &testkit.SlackOptions{
 		Instance: []testkit.SlackInstanceOption{
 			testkit.SlackThreadHorizon(horizon), testkit.SlackThreadRereadWindow(reread),
@@ -1911,7 +1918,8 @@ func prepareSlackBandServe(t *testing.T, env []string) (*testkit.SlackServe, tim
 	sh := h.Slack
 	var band int
 	for _, step := range []time.Duration{slackBandCycleStep, slackBandCycleStep, testkit.ConnectorsSlackRescanPeriod} {
-		clock.Advance(step)
+		next = next.Add(step)
+		clock.Advance(max(0, next.Sub(clock.Now())))
 		n := len(sh.Fake.Requests())
 		if rep := sh.Cycle(t); rep.InstanceError != nil {
 			t.Fatalf("premise: cycle at %s failed: %v", rep.Started, rep.InstanceError)
@@ -1926,6 +1934,10 @@ func prepareSlackBandServe(t *testing.T, env []string) (*testkit.SlackServe, tim
 	if prepared.State != testkit.ConnectorStateOK || prepared.LastSuccessfulCycleAt == nil {
 		t.Fatalf("premise: the prepared instance is not ok with a successful cycle: %+v", prepared)
 	}
+	if margin := time.Since(clock.Now()); margin < slackBandCycleStep {
+		t.Fatalf("premise: prepared clock leaves %s before wall time; want at least one cycle step %s", margin, slackBandCycleStep)
+	}
+	t.Logf("prepared band advanced %s including pacing; wall-clock margin %s", clock.Now().Sub(start), time.Since(clock.Now()))
 	srv, err := sh.ServeState(t, testkit.ServeOptions{Env: env})
 	if err != nil {
 		t.Fatalf("SlackHarness.ServeState: %v", err)
@@ -1977,18 +1989,18 @@ func TestStatus_CrossSurfaceSlackHealth(t *testing.T) {
 
 	t.Run("rate limited, enforced", func(t *testing.T) {
 		t.Parallel()
-		ctx, cancel := context.WithTimeout(context.Background(), connectorServeTimeout)
-		t.Cleanup(cancel)
 		srv := startSlackStatusServe(t, env, testkit.VisibilityEmpty(), "", testkit.SlackCycleInterval(config.MinConnectorCycleInterval))
 		callers := slackStatusCallers(t, srv)
 		admin := callers[0].caller
-		waitSlackEntry(t, ctx, srv, admin, "state ok", func(e availability.ConnectorStatus) bool { return e.State == testkit.ConnectorStateOK })
+		waitSlackEntry(t, t.Context(), srv, admin, "state ok", func(e availability.ConnectorStatus) bool { return e.State == testkit.ConnectorStateOK })
 		// The next cycle's first request is conversations.info.
 		srv.Fake.RateLimitNext(t, fakeslack.MethodConversationsInfo, 1, slackStatusRetryAfter)
-		waitSlackEntry(t, ctx, srv, admin, "state rate_limited", func(e availability.ConnectorStatus) bool {
+		waitSlackEntry(t, t.Context(), srv, admin, "state rate_limited", func(e availability.ConnectorStatus) bool {
 			return e.State == string(ingest.ClassRateLimited) && e.RateLimited
 		})
 
+		ctx, cancel := context.WithTimeout(t.Context(), connectorServeTimeout)
+		defer cancel()
 		for _, c := range callers {
 			v := slackStatusView{state: string(ingest.ClassRateLimited), rateLimited: true, keys: testkit.ConnectorKeysSlackRateLimited,
 				horizon: slackStatusHorizon, reread: slackStatusReread,
@@ -2010,8 +2022,6 @@ func TestStatus_CrossSurfaceSlackHealth(t *testing.T) {
 
 	t.Run("auth after a revocation, disabled", func(t *testing.T) {
 		t.Parallel()
-		ctx, cancel := context.WithTimeout(context.Background(), connectorServeTimeout)
-		t.Cleanup(cancel)
 		if testkit.ConnectorsSlackRescanWindow == slackStatusDefaultRescanWindow || testkit.ConnectorsSlackRescanPeriod == slackStatusDefaultRescanPeriod {
 			t.Fatalf("premise: the configured rescan settings %s, %s equal a default", testkit.ConnectorsSlackRescanWindow, testkit.ConnectorsSlackRescanPeriod)
 		}
@@ -2019,17 +2029,19 @@ func TestStatus_CrossSurfaceSlackHealth(t *testing.T) {
 			testkit.SlackRescan(testkit.ConnectorsSlackRescanWindow, testkit.ConnectorsSlackRescanPeriod))
 		callers := slackStatusCallers(t, srv)
 		admin := callers[0].caller
-		waitSlackEntry(t, ctx, srv, admin, "state ok", func(e availability.ConnectorStatus) bool { return e.State == testkit.ConnectorStateOK })
+		waitSlackEntry(t, t.Context(), srv, admin, "state ok", func(e availability.ConnectorStatus) bool { return e.State == testkit.ConnectorStateOK })
 		srv.Fake.RevokeToken(t)
 		if err := srv.Restart(t); err != nil {
 			t.Fatalf("restart serve: %v", err)
 		}
 		// The restarted serve authenticates at its first cycle; its
 		// counts are recorded when that cycle ends.
-		waitSlackEntry(t, ctx, srv, admin, "state auth with every request recorded", func(e availability.ConnectorStatus) bool {
+		waitSlackEntry(t, t.Context(), srv, admin, "state auth with every request recorded", func(e availability.ConnectorStatus) bool {
 			return e.State == string(ingest.ClassAuth) && maps.Equal(requestCountsOf(t, availability.Status{Connectors: []availability.ConnectorStatus{e}}, e.Name, testkit.SecretsTokenKey), srv.Fake.Counts())
 		})
 
+		ctx, cancel := context.WithTimeout(t.Context(), connectorServeTimeout)
+		defer cancel()
 		for _, c := range callers {
 			v := slackStatusView{state: string(ingest.ClassAuth), keys: testkit.ConnectorKeysSlackSucceeded,
 				horizon: slackStatusHorizon, reread: slackStatusReread,
@@ -2052,8 +2064,6 @@ func TestStatus_CrossSurfaceSlackHealth(t *testing.T) {
 
 	t.Run("D below the horizon after a rescan period, enforced", func(t *testing.T) {
 		t.Parallel()
-		ctx, cancel := context.WithTimeout(context.Background(), connectorServeTimeout)
-		t.Cleanup(cancel)
 		if testkit.ConnectorsSlackRereadWindow >= fakeslack.Horizon {
 			t.Fatalf("premise: D %s is not below the horizon %s", testkit.ConnectorsSlackRereadWindow, fakeslack.Horizon)
 		}
@@ -2062,10 +2072,12 @@ func TestStatus_CrossSurfaceSlackHealth(t *testing.T) {
 		admin := callers[0].caller
 		// Serve's own cycle re-snapshots the memberships the prepared
 		// clock aged, so the bot member is accepted.
-		waitSlackEntry(t, ctx, srv, admin, "a served cycle after the prepared ones, state ok", func(e availability.ConnectorStatus) bool {
+		waitSlackEntry(t, t.Context(), srv, admin, "a served cycle after the prepared ones, state ok", func(e availability.ConnectorStatus) bool {
 			return e.State == testkit.ConnectorStateOK && e.LastSuccessfulCycleAt != nil && e.LastSuccessfulCycleAt.After(prepared)
 		})
 
+		ctx, cancel := context.WithTimeout(t.Context(), connectorServeTimeout)
+		defer cancel()
 		for _, c := range callers {
 			v := slackStatusView{state: testkit.ConnectorStateOK, keys: testkit.ConnectorKeysSlackSucceeded,
 				horizon: fakeslack.Horizon, reread: testkit.ConnectorsSlackRereadWindow,
@@ -2084,10 +2096,9 @@ func TestStatus_CrossSurfaceSlackHealth(t *testing.T) {
 // DM-list warning on the status surfaces (TestStatus_CrossSurfaceDMListWarning).
 const (
 	// dmListWarningCycles bounds the in-process cycles that prepare the
-	// warning; the clock starts one cycle step more than that before the
-	// wall clock (see prepareDMListWarningServe), inside
-	// membership_max_age, so the prepared memberships are fresh when serve
-	// reads them.
+	// warning; preparation reserves a cycle-step margin and a final cap
+	// window before wall time (see prepareDMListWarningServe), inside
+	// membership_max_age. Snapshot freshness is checked before serving.
 	dmListWarningCycles = 4
 
 	// dmListWarningCycleInterval is the served instance's cycle_interval:
@@ -2126,7 +2137,9 @@ type dmListRead struct {
 // after it.
 func prepareDMListWarningServe(t *testing.T) (*testkit.SlackServe, time.Time) {
 	t.Helper()
-	clock := testkit.SlackPrepareClock((dmListWarningCycles + 1) * slackDMCycleStep)
+	clock := testkit.SlackPrepareClock((dmListWarningCycles+1)*slackDMCycleStep + slackconn.RateWindow)
+	start := clock.Now()
+	next := start
 	vis := testkit.SlackDMVisibility(0)
 	h := testkit.Load(t, testkit.Options{
 		Visibility: &vis,
@@ -2142,7 +2155,8 @@ func prepareDMListWarningServe(t *testing.T) (*testkit.SlackServe, time.Time) {
 		if i == dmListWarningCycles {
 			t.Fatalf("premise: no DM-list warning after %d prepared cycles; admin entry %+v", i, prepared)
 		}
-		clock.Advance(slackDMCycleStep)
+		next = next.Add(slackDMCycleStep)
+		clock.Advance(max(0, next.Sub(clock.Now())))
 		if rep := sh.Cycle(t); rep.InstanceError != nil {
 			t.Fatalf("premise: cycle at %s failed: %v", rep.Started, rep.InstanceError)
 		}
@@ -2151,6 +2165,16 @@ func prepareDMListWarningServe(t *testing.T) (*testkit.SlackServe, time.Time) {
 	if prepared.LastSuccessfulCycleAt == nil {
 		t.Fatalf("premise: the prepared instance recorded no successful cycle: %+v", prepared)
 	}
+	if margin := time.Since(clock.Now()); margin < slackDMCycleStep {
+		t.Fatalf("premise: prepared clock leaves %s before wall time; want at least one cycle step %s", margin, slackDMCycleStep)
+	}
+	for _, conv := range testkit.SlackDMRosterConversations() {
+		snap, ok, err := sh.Instance().MembershipSnapshot(t.Context(), conv)
+		if err != nil || !ok || !snap.LastAttemptOK || !snap.Complete || time.Since(snap.LastSuccessfulAt) >= sh.Settings.MembershipMaxAge {
+			t.Fatalf("premise: %s membership is not complete and fresh at wall time: %+v, present %v, err %v", conv, snap, ok, err)
+		}
+	}
+	t.Logf("prepared DM warning advanced %s including pacing; wall-clock margin %s", clock.Now().Sub(start), time.Since(clock.Now()))
 	srv, err := sh.ServeState(t, testkit.ServeOptions{Env: connectorServeEnv(t)})
 	if err != nil {
 		t.Fatalf("SlackHarness.ServeState: %v", err)
@@ -2327,8 +2351,6 @@ func assertDMListTable(t *testing.T, table []byte, c dmListCaller, warned bool, 
 // tests above.
 func TestStatus_CrossSurfaceDMListWarning(t *testing.T) {
 	t.Parallel()
-	ctx, cancel := context.WithTimeout(context.Background(), connectorServeTimeout)
-	t.Cleanup(cancel)
 	srv, prepared := prepareDMListWarningServe(t)
 	admin := srv.RosterCaller(t, testkit.SlackDMRosterAdmin)
 	wrong := testkit.NewWrongSecret(t, srv.Secrets.AdminSecret)
@@ -2348,6 +2370,8 @@ func TestStatus_CrossSurfaceDMListWarning(t *testing.T) {
 		callers[c.name] = c
 	}
 	readAll := func(t *testing.T, names []string, warned bool) {
+		ctx, cancel := context.WithTimeout(t.Context(), connectorServeTimeout)
+		defer cancel()
 		// Once dm_bots_only is unset the bot's DM is included, so its
 		// row is no longer withheld from disabled mode's non-admin callers.
 		forbidden := forbidden
@@ -2393,7 +2417,7 @@ func TestStatus_CrossSurfaceDMListWarning(t *testing.T) {
 		return baseline
 	}
 
-	waitDMListCycle(t, ctx, srv, admin, prepared, true)
+	waitDMListCycle(t, t.Context(), srv, admin, prepared, true)
 	t.Run("enforced", func(t *testing.T) {
 		readAll(t, []string{"undeclared", "unknown ID", "wrong admin secret", "accepted bot", "admin"}, true)
 	})
@@ -2403,7 +2427,7 @@ func TestStatus_CrossSurfaceDMListWarning(t *testing.T) {
 	if err := srv.Restart(t); err != nil {
 		t.Fatalf("restart serve in disabled mode: %v", err)
 	}
-	waitDMListCycle(t, ctx, srv, admin, baseline, true)
+	waitDMListCycle(t, t.Context(), srv, admin, baseline, true)
 	t.Run("disabled", func(t *testing.T) {
 		readAll(t, []string{"undeclared", "accepted bot", "admin"}, true)
 	})
@@ -2412,7 +2436,7 @@ func TestStatus_CrossSurfaceDMListWarning(t *testing.T) {
 	if err := srv.RestartWithInstance(t, testkit.SlackCycleInterval(dmListWarningCycleInterval)); err != nil {
 		t.Fatalf("restart serve with dm_bots_only unset: %v", err)
 	}
-	waitDMListCycle(t, ctx, srv, admin, baseline, false)
+	waitDMListCycle(t, t.Context(), srv, admin, baseline, false)
 	t.Run("dm_bots_only_unset", func(t *testing.T) {
 		readAll(t, []string{"undeclared", "admin"}, false)
 	})

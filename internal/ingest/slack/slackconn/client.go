@@ -85,6 +85,11 @@ type ClientConfig struct {
 	// Clock paces requests and times Retry-After. Required.
 	Clock Clock
 
+	// AuthWindow adds a shared auth.test cap to this client's pacing. Serve
+	// supplies its scheduler-owned window on Clock, reused across rebuilds.
+	// Nil keeps only per-client pacing for a standalone client.
+	AuthWindow *AuthWindow
+
 	// Transport carries the HTTP requests; nil means
 	// http.DefaultTransport. Every request through it is counted.
 	Transport http.RoundTripper
@@ -128,7 +133,8 @@ type Client struct {
 	teamID  string
 }
 
-// NewClient builds a client. It sends nothing.
+// NewClient builds a client. It sends nothing until one RateWindow after
+// construction on cfg.Clock, including the first authentication request.
 func NewClient(cfg ClientConfig) (*Client, error) {
 	if cfg.TokenKey == "" {
 		return nil, errors.New("slackconn.NewClient: token key is required")
@@ -163,7 +169,7 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 		tokenKey:      cfg.TokenKey,
 		provider:      cfg.Token,
 		clock:         cfg.Clock,
-		pacer:         newPacer(cfg.Clock),
+		pacer:         newPacer(cfg.Clock, cfg.AuthWindow),
 		onRateLimited: cfg.OnRateLimited,
 		counts:        map[string]int{},
 		pending:       map[string]map[int64]int{},
@@ -195,7 +201,10 @@ func (t *countingTransport) RoundTrip(req *http.Request) (*http.Response, error)
 	method := req.Header.Get(methodHeader)
 	out := req.Clone(req.Context())
 	out.Header.Del(methodHeader)
-	at := t.client.clock.Now()
+	// Commit the reservation at transport entry, rather than aging it
+	// from the earlier admission. Local/shared pacing and accounting share
+	// this reading; observation releases every lock before callbacks or I/O.
+	at := req.Context().Value(pacerAdmissionKey{}).(*pacerAdmission).observe()
 	minute := at.UTC().Truncate(time.Minute).Unix()
 	t.client.mu.Lock()
 	t.client.counts[method]++
@@ -363,10 +372,15 @@ func (c *Client) send(ctx context.Context, tok, method string, params url.Values
 		body = params.Encode()
 	}
 	for {
-		if err := c.pacer.wait(ctx, method, tier.Floor); err != nil {
+		admission, err := c.pacer.wait(ctx, method, tier.Cap())
+		if err != nil {
 			return c.contextError(method, err)
 		}
-		retryAfter, limited, err := c.attempt(ctx, tok, method, body, out)
+		retryAfter, limited, err := func() (time.Duration, bool, error) {
+			defer admission.cancel()
+			attemptCtx := context.WithValue(ctx, pacerAdmissionKey{}, admission)
+			return c.attempt(attemptCtx, tok, method, body, out)
+		}()
 		if !limited {
 			return err
 		}

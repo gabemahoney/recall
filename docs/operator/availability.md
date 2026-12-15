@@ -143,10 +143,13 @@ and the bots behind a DM-list warning. The fields and states are in
   once every 5 minutes, reading the secrets file afresh each time, so a
   fixed or rotated token (for a Slack instance, written as in
   [Step 2](setup.md#step-2-install-the-app-and-store-the-token)) is picked
-  up at the next retry (within 5 minutes plus one `cycle_interval`) with no
-  restart, and ingest resumes from where it stopped. Indexed data stays
-  queryable throughout. Membership is not refreshed meanwhile, so once it is
-  older than `membership_max_age` the instance's conversations become
+  up at the next retry with no restart. Slack's `auth.test` also waits for
+  room under the client and process-wide shared
+  [authentication cap](slack-connector.md#rate-limits), so recovery has no
+  fixed deadline. After authentication succeeds, ingest resumes from where
+  it stopped. Indexed data stays queryable throughout. Membership is not
+  refreshed meanwhile, so once it is older than `membership_max_age` the
+  instance's conversations become
   admin-only for message reads until recovery
   ([Admin-only](../architecture/read-path-visibility.md#admin-only)).
 - **A DM-list warning means `dm_bots_only` is hiding bots**, with their

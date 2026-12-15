@@ -28,6 +28,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -40,10 +41,11 @@ type fakeServer struct {
 	name string
 
 	// Behavior knobs (set before Start; read from goroutines).
-	failBeforeReady error         // if non-nil, Start returns this WITHOUT closing readyCh
-	exitAfterReady  error         // if set, Start signals ready then returns this (steady-state exit)
-	readyDelay      time.Duration // artificial delay before signaling ready (or failing)
-	exitDelay       time.Duration // delay between signaling ready and returning exitAfterReady
+	failBeforeReady error           // if non-nil, Start returns this WITHOUT closing readyCh
+	exitAfterReady  error           // if set, Start signals ready then returns this (steady-state exit)
+	beforeStart     <-chan struct{} // gate before signaling ready (or failing)
+	afterReady      func()          // hook after closing readyCh
+	exitDelay       time.Duration   // delay between signaling ready and returning exitAfterReady
 
 	// Recorded state.
 	startCalls    atomic.Int32
@@ -65,9 +67,9 @@ func (f *fakeServer) Name() string { return f.name }
 
 func (f *fakeServer) Start(ctx context.Context, readyCh chan<- struct{}) error {
 	f.startCalls.Add(1)
-	if f.readyDelay > 0 {
+	if f.beforeStart != nil {
 		select {
-		case <-time.After(f.readyDelay):
+		case <-f.beforeStart:
 		case <-ctx.Done():
 			return ctx.Err()
 		}
@@ -75,8 +77,11 @@ func (f *fakeServer) Start(ctx context.Context, readyCh chan<- struct{}) error {
 	if f.failBeforeReady != nil {
 		return f.failBeforeReady
 	}
-	f.signaledReady.Store(true)
 	close(readyCh)
+	f.signaledReady.Store(true)
+	if f.afterReady != nil {
+		f.afterReady()
+	}
 	if f.exitAfterReady != nil {
 		if f.exitDelay > 0 {
 			select {
@@ -157,10 +162,9 @@ func TestHost_StartupFailure(t *testing.T) {
 	good := newFakeServer("good")
 	bad := newFakeServer("bad")
 	bad.failBeforeReady = fatalErr
-	// Delay the failure a hair so the good server reliably reaches
-	// ready first, exercising the compensation path (Shutdown fan
-	// covers only ready peers).
-	bad.readyDelay = 20 * time.Millisecond
+	goodReady := make(chan struct{})
+	good.afterReady = func() { close(goodReady) }
+	bad.beforeStart = goodReady
 
 	host := NewHost(time.Second, good, bad)
 	runErr := make(chan error, 1)
@@ -177,8 +181,8 @@ func TestHost_StartupFailure(t *testing.T) {
 		if !strings.Contains(err.Error(), "bad") {
 			t.Errorf("Run: err=%q, want mention of failing server name 'bad'", err.Error())
 		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("Run did not return within 3s after startup failure")
+	case <-time.After(time.Minute):
+		t.Fatal("Run did not return within a minute after startup failure")
 	}
 
 	if got := good.shutdownCalls.Load(); got != 1 {
@@ -186,6 +190,76 @@ func TestHost_StartupFailure(t *testing.T) {
 	}
 	if got := bad.shutdownCalls.Load(); got != 0 {
 		t.Errorf("bad: Shutdown called %d times, want 0 (own Start return is its unwind)", got)
+	}
+}
+
+// A closed ready channel must count for compensation even while its
+// watcher has not yet delivered the notification to Host's startup loop.
+func TestHost_StartupAbortBeforeReadyNotification(t *testing.T) {
+	t.Parallel()
+	for _, cancelStartup := range []bool{false, true} {
+		name := "peer_failure"
+		if cancelStartup {
+			name = "cancellation"
+		}
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				good := newFakeServer("good")
+				// Keep Start from returning until Host starts draining,
+				// so cancellation must take ctx.Done().
+				releaseStart := make(chan struct{})
+				good.afterReady = func() { <-releaseStart }
+				servers := []Server{good}
+				failPeer := make(chan struct{})
+				fatalErr := errors.New("bind refused")
+				var bad *fakeServer
+				if !cancelStartup {
+					bad = newFakeServer("bad")
+					bad.beforeStart = failPeer
+					bad.failBeforeReady = fatalErr
+					servers = append(servers, bad)
+				}
+				host := NewHost(time.Second, servers...)
+				notificationBlocked := make(chan struct{})
+				releaseNotification := make(chan struct{})
+				host.beforeReadyNotify = func() {
+					close(notificationBlocked)
+					<-releaseNotification
+				}
+				runErr := make(chan error, 1)
+				go func() { runErr <- host.Run(ctx) }()
+				synctest.Wait()
+				<-notificationBlocked // good's ready channel is closed, but Host has not heard.
+
+				if cancelStartup {
+					cancel()
+				} else {
+					close(failPeer)
+				}
+				synctest.Wait()
+				close(releaseStart)
+				close(releaseNotification)
+				synctest.Wait()
+				err := <-runErr
+				if got := good.shutdownCalls.Load(); got != 1 {
+					t.Errorf("good: Shutdown called %d times, want 1", got)
+				}
+				if bad != nil {
+					if got := bad.shutdownCalls.Load(); got != 0 {
+						t.Errorf("bad: Shutdown called %d times, want 0", got)
+					}
+				}
+				if cancelStartup {
+					if err != nil {
+						t.Errorf("Run: unexpected error: %v", err)
+					}
+				} else if !errors.Is(err, fatalErr) {
+					t.Errorf("Run: err=%v, want wrapping %v", err, fatalErr)
+				}
+			})
+		})
 	}
 }
 

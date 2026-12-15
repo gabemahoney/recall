@@ -23,9 +23,10 @@ import (
 // TestClock is a manually driven clock. Safe for concurrent use.
 // Construct with NewTestClock.
 type TestClock struct {
-	mu     sync.Mutex
-	now    time.Time
-	sleeps []time.Duration
+	mu           sync.Mutex
+	now          time.Time
+	sleeps       []time.Duration
+	afterAdvance func(time.Time)
 }
 
 var _ core.Clock = (*TestClock)(nil)
@@ -49,8 +50,22 @@ func (c *TestClock) Now() time.Time {
 // Advance steps the clock forward by d (a negative d steps it back).
 func (c *TestClock) Advance(d time.Duration) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	c.now = c.now.Add(d)
+	now, observe := c.now, c.afterAdvance
+	c.mu.Unlock()
+	if observe != nil {
+		observe(now)
+	}
+}
+
+// ObserveAdvances installs a read-only observer called synchronously after
+// Advance and Sleep move time, outside the clock lock. Nil removes it.
+// The observer must not advance the clock or mutate the system under test.
+// Concurrent advances may invoke it concurrently.
+func (c *TestClock) ObserveAdvances(observe func(time.Time)) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.afterAdvance = observe
 }
 
 // Sleep records d and advances the clock by it, without blocking. When
@@ -61,10 +76,14 @@ func (c *TestClock) Sleep(ctx context.Context, d time.Duration) {
 		return
 	}
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	c.sleeps = append(c.sleeps, d)
 	if d > 0 {
 		c.now = c.now.Add(d)
+	}
+	now, observe := c.now, c.afterAdvance
+	c.mu.Unlock()
+	if observe != nil && d > 0 {
+		observe(now)
 	}
 }
 

@@ -96,10 +96,10 @@ makes no progress: its messages are stored, and that conversation is fetched
 no further this cycle. This stops a connector that keeps returning one
 position from looping within a cycle.
 
-**Why this order.** Membership and poster refresh come first in every cycle,
-so their freshness depends only on the interval, never on backfill. Polling
-precedes backfill, so caught-up conversations stay live while history loads,
-and backfill gets the rest of the cycle within its bound.
+**Why this order.** Membership and poster refresh precede message work, and
+polling precedes backfill. This prioritizes current state over historical
+work; actual refresh spacing still depends on cycle duration
+([Slack cycle timing](ingester-slack.md#cycle-timing)).
 
 ### Selection and deselection
 

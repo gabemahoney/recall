@@ -27,15 +27,13 @@ type Tier struct {
 	// Name is Slack's name for the tier ("Tier 3", "Special").
 	Name string
 	// Floor is the tier's documented floor in requests per RateWindow
-	// ("50+ per minute" is 50). The pacer keeps the method at or below
-	// it in any window.
+	// ("50+ per minute" is 50). The pacer enforces half of it.
 	Floor int
 }
 
-// SteadyTarget is the steady-state budget target, half the floor. It is
-// a measured budget (the operator's budget measurement
-// compares the recorded counts with it); the pacer does not enforce it.
-func (t Tier) SteadyTarget() int { return t.Floor / 2 }
+// Cap is the enforced maximum number of requests in any half-open
+// RateWindow, derived from the tier floor.
+func (t Tier) Cap() int { return t.Floor / 2 }
 
 // TiersVerified is the date Slack's rate-limit documentation was last
 // re-checked for the tier table: the rate-limits page, the

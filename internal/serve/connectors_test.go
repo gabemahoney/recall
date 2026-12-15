@@ -13,6 +13,10 @@ package serve_test
 //     later, and never disturbs another instance's loop;
 //   - repeated panics: record internal health, preserve the last success,
 //     increase restart delays and suppress duplicate stacks;
+//   - real Slack clients wait a full rate window from construction at
+//     startup and after panic recovery, then successfully ingest;
+//   - Slack instances share authentication capacity across rebuilds while
+//     authenticated peers continue ingesting during another client's wait;
 //   - stop: the loops end when the start context ends or Stop is
 //     called, a restart wait included, and Stop is bounded by its own
 //     context even when a loop ignores cancellation;
@@ -31,8 +35,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"path/filepath"
 	"reflect"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -42,9 +48,11 @@ import (
 	"github.com/gabemahoney/recall/internal/connector"
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/ingest"
+	"github.com/gabemahoney/recall/internal/ingest/slack/slackconn"
 	"github.com/gabemahoney/recall/internal/serve"
 	"github.com/gabemahoney/recall/internal/store"
 	"github.com/gabemahoney/recall/testkit"
+	"github.com/gabemahoney/recall/testkit/fakeslack"
 )
 
 // waitBudget is a generous wall-clock backstop for scheduler goroutines;
@@ -502,6 +510,428 @@ func TestNewConnectorRunner_RefusesUnknownKind(t *testing.T) {
 // ---------------------------------------------------------------------
 
 const injectedLoopPanic = "injected connector loop panic"
+
+// slackSchedulerClock parks each real loop/pacer/restart sleep until the
+// test releases it. Time still comes entirely from the harness TestClock.
+type slackSchedulerClock struct {
+	*testkit.TestClock
+	waits chan slackSchedulerWait
+}
+
+type slackSchedulerWait struct {
+	duration time.Duration
+	until    time.Time
+	instance string
+	panicNow chan bool
+}
+
+type slackInstanceContextKey struct{}
+
+func (c *slackSchedulerClock) Sleep(ctx context.Context, d time.Duration) {
+	name, _ := ctx.Value(slackInstanceContextKey{}).(string)
+	w := slackSchedulerWait{duration: d, until: c.Now().Add(d), instance: name, panicNow: make(chan bool, 1)}
+	select {
+	case c.waits <- w:
+	case <-ctx.Done():
+		return
+	}
+	select {
+	case injectPanic := <-w.panicNow:
+		if injectPanic {
+			raiseLoopPanic()
+		}
+		// Another instance may have advanced the shared clock meanwhile.
+		c.TestClock.Sleep(ctx, max(0, w.until.Sub(c.Now())))
+	case <-ctx.Done():
+	}
+}
+
+func (c *slackSchedulerClock) nextWait(t *testing.T, what string) slackSchedulerWait {
+	t.Helper()
+	select {
+	case w := <-c.waits:
+		return w
+	case <-time.After(waitBudget):
+		t.Fatalf("%s: no clock wait within %s", what, waitBudget)
+		return slackSchedulerWait{}
+	}
+}
+
+// Observe real construction without changing its settings, client, or window.
+// The context label only identifies a loop's controlled clock waits.
+func slackProductionFactory(observe func(build)) serve.ConnectorRunnerFactory {
+	return func(sink *core.IngestSink, s serve.ConnectorInstanceSettings, clock core.Clock, log io.Writer) (serve.ConnectorLoop, error) {
+		observe(build{sink: sink, settings: s, clock: clock, log: log})
+		loop, err := serve.NewConnectorRunner(sink, s, clock, log)
+		if err != nil {
+			return nil, err
+		}
+		return loopFunc(func(ctx context.Context, interval time.Duration) error {
+			return loop.Run(context.WithValue(ctx, slackInstanceContextKey{}, s.Instance.Name), interval)
+		}), nil
+	}
+}
+
+func TestConnectorScheduler_SharedAuthHandleSurvivesEveryRebuild(t *testing.T) {
+	for _, failure := range []string{"construction", "returned loop", "panic"} {
+		t.Run(failure, func(t *testing.T) {
+			h := testkit.OpenEmptyStore(t)
+			spec := testkit.ConnectorsSpec{CycleInterval: testCycle.String(), BackfillBudget: "1s", PosterRefreshPeriod: "7m"}
+			for _, name := range []string{testkit.ConnectorsInstanceWork, testkit.ConnectorsInstanceHome} {
+				spec.Instances = append(spec.Instances, (testkit.SlackInstanceSpec{
+					Name: name, Channels: testkit.ConnectorsSlackChannels(), TokenKey: testkit.SecretsTokenKey,
+				}).Entry())
+			}
+			cfg := parseConnectors(t, spec)
+			loops := map[string]*parkedLoop{testkit.ConnectorsInstanceWork: newParkedLoop(), testkit.ConnectorsInstanceHome: newParkedLoop()}
+			f := &recordingFactory{behave: func(name string, n int) (serve.ConnectorLoop, error) {
+				if n > 1 {
+					return loops[name], nil
+				}
+				switch failure {
+				case "construction":
+					return nil, errors.New("injected construction failure")
+				case "returned loop":
+					return loopFunc(func(context.Context, time.Duration) error { return errors.New("injected loop failure") }), nil
+				default:
+					return loopFunc(func(context.Context, time.Duration) error { raiseLoopPanic(); return nil }), nil
+				}
+			}}
+			clock := testkit.NewTestClock(time.Time{})
+			log := &lockedBuffer{}
+			sched := newScheduler(t, h.Sink, cfg,
+				serve.WithConnectorRunnerFactory(f.factory), serve.WithConnectorSchedulerClock(clock),
+				serve.WithConnectorSchedulerLog(log), serve.WithConnectorMembershipMaxAge(5*time.Minute))
+			instances := sched.Instances()
+			window := instances[0].SlackAuthWindow
+			if window == nil || instances[1].SlackAuthWindow != window {
+				t.Fatal("Slack instances do not share a non-nil window")
+			}
+			other := newScheduler(t, h.Sink, cfg, serve.WithConnectorSchedulerClock(clock))
+			if other.Instances()[0].SlackAuthWindow == window {
+				t.Fatal("independent schedulers share auth state")
+			}
+			want := map[string]serve.ConnectorInstanceSettings{}
+			for _, in := range cfg.Enabled() {
+				want[in.Name] = serve.ConnectorInstanceSettings{
+					Instance: in, CycleInterval: testCycle, SlackAuthWindow: window,
+					Settings: connector.Settings{BackfillBudget: time.Second, PosterRefreshPeriod: 7 * time.Minute, MembershipMaxAge: 5 * time.Minute},
+				}
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			t.Cleanup(func() { cancel(); stopScheduler(t, sched) })
+			if err := sched.Start(ctx); err != nil {
+				t.Fatal(err)
+			}
+			for name, l := range loops {
+				recvInterval(t, l.running, name)
+			}
+			stopScheduler(t, sched)
+			if got := f.Builds(); len(got) != 2*len(loops) {
+				t.Fatalf("builds = %d, want %d", len(got), 2*len(loops))
+			}
+			for _, b := range f.Builds() {
+				if b.settings != want[b.settings.Instance.Name] || b.clock != clock || b.sink != h.Sink || b.log != log {
+					t.Errorf("build settings changed across %s: %+v, want %+v", failure, b.settings, want[b.settings.Instance.Name])
+				}
+			}
+		})
+	}
+}
+
+// Both generations run NewConnectorRunner and its real Run loop. The first
+// is interrupted only once real traffic has ingested messages; the second
+// must authenticate and ingest newly revealed messages after its own gate.
+func TestConnectorScheduler_SlackStartupAndPanicRebuildWait(t *testing.T) {
+	testkit.SetClosedSidecarEnv(t)
+	h := testkit.Load(t, testkit.Options{Slack: &testkit.SlackOptions{
+		Instance: []testkit.SlackInstanceOption{
+			testkit.SlackChannels(fakeslack.ChannelPublic), testkit.SlackDMInclude(false),
+		},
+	}})
+	sh := h.Slack
+	sh.Secrets.Setenv(t)
+	clk := &slackSchedulerClock{TestClock: sh.Clock, waits: make(chan slackSchedulerWait)}
+	cfg := config.ConnectorsConfig{
+		Instances: []config.ConnectorInstanceConfig{sh.Config}, CycleInterval: testCycle,
+		BackfillBudget: sh.Settings.BackfillBudget, PosterRefreshPeriod: sh.Settings.PosterRefreshPeriod,
+	}
+	rt := &serve.Runtime{Store: h.Store, Deployment: connectorDeployment(cfg)}
+	serve.SetWorkerStopTimeout(rt, waitBudget)
+	rt.SetSinkAvailability(sh.Gate)
+	t.Cleanup(func() {
+		if err := rt.Close(); err != nil {
+			t.Errorf("Runtime.Close: %v", err)
+		}
+	})
+	type construction struct {
+		at       time.Time
+		requests int
+	}
+	constructed := make(chan construction, 2)
+	factory := slackProductionFactory(func(b build) {
+		constructed <- construction{at: b.clock.Now(), requests: sh.Fake.Total()}
+	})
+	log := &lockedBuffer{}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	if err := rt.StartConnectors(ctx, log,
+		serve.WithConnectorSchedulerClock(clk), serve.WithConnectorRunnerFactory(factory),
+		serve.WithConnectorBaseURL(sh.Fake.URL())); err != nil {
+		t.Fatalf("StartConnectors: %v", err)
+	}
+	var previousCount int64
+	var panicAt time.Time
+	for generation := 1; generation <= 2; generation++ {
+		var built construction
+		select {
+		case built = <-constructed:
+		case <-time.After(waitBudget):
+			t.Fatalf("generation %d: runner was never constructed", generation)
+		}
+		created, before := built.at, built.requests
+		if generation == 2 && !created.Equal(panicAt.Add(testCycle)) {
+			t.Fatalf("rebuild at %s, want panic at %s plus scheduler backoff %s", created, panicAt, testCycle)
+		}
+		gate := clk.nextWait(t, fmt.Sprintf("generation %d startup", generation))
+		if got := sh.Fake.Total(); got != before || gate.duration != slackconn.RateWindow || !clk.Now().Equal(created) {
+			t.Fatalf("generation %d before eligibility: requests +%d, wait %s, elapsed %s; want no requests and a fresh %s wait",
+				generation, got-before, gate.duration, clk.Now().Sub(created), slackconn.RateWindow)
+		}
+		gate.panicNow <- false
+		// The creation wait makes the first cycle overrun its interval.
+		// The real loop immediately cycles again, then parks at its interval.
+		parked := clk.nextWait(t, fmt.Sprintf("generation %d completed cycles", generation))
+		if parked.duration != testCycle {
+			t.Fatalf("generation %d completed-cycle wait = %s, want %s", generation, parked.duration, testCycle)
+		}
+		requests := sh.Fake.Requests()[before:]
+		if len(requests) == 0 || requests[0].Method != slackconn.MethodAuthTest {
+			t.Fatalf("generation %d: first request must be auth.test", generation)
+		}
+		for _, req := range requests {
+			if req.At.Before(created.Add(slackconn.RateWindow)) {
+				t.Errorf("generation %d: %s at %s precedes creation %s plus %s", generation, req.Method, req.At, created, slackconn.RateWindow)
+			}
+		}
+		if !requests[0].At.Equal(created.Add(slackconn.RateWindow)) {
+			t.Errorf("generation %d: first request at %s, want eligibility %s", generation, requests[0].At, created.Add(slackconn.RateWindow))
+		}
+		count := sh.StoredCount(t, fakeslack.ChannelPublic)
+		if count <= previousCount {
+			t.Fatalf("generation %d stored %d messages, want progress beyond %d", generation, count, previousCount)
+		}
+		health, ok := sh.Health(t)
+		if !ok || health.State != "ok" || health.LastSuccessfulCycleAt.Before(created.Add(slackconn.RateWindow)) {
+			t.Fatalf("generation %d: health = %+v, present = %v; want successful cycle after eligibility", generation, health, ok)
+		}
+		if generation == 1 {
+			previousCount = count
+			sh.Fake.AdvancePhase(t)
+			panicAt = clk.Now()
+			parked.panicNow <- true
+			backoff := clk.nextWait(t, "scheduler panic backoff")
+			if backoff.duration != testCycle || !clk.Now().Equal(panicAt) || !strings.Contains(log.String(), "recovered panic: "+injectedLoopPanic) {
+				t.Fatalf("panic recovery: wait %s at %s, want scheduler backoff %s at %s; log %s", backoff.duration, clk.Now(), testCycle, panicAt, log.String())
+			}
+			backoff.panicNow <- false
+		}
+	}
+	// Cancellation releases the rebuilt real loop from its parked sleep;
+	// runtime cleanup joins it before the harness closes its store and fake.
+	cancel()
+}
+
+func TestConnectorScheduler_SharedAuthPressureAndReplacement(t *testing.T) {
+	testkit.SetClosedSidecarEnv(t)
+	opts := []testkit.SlackInstanceOption{testkit.SlackChannels(fakeslack.ChannelPublic), testkit.SlackDMInclude(false)}
+	h := testkit.Load(t, testkit.Options{Slack: &testkit.SlackOptions{
+		Instance: opts,
+		// Auth admission is under pressure here; keep unrelated paging
+		// below its own cap so the peer has eligible ingest work.
+		Fake: fakeslack.Options{PageSize: len(fakeslack.DefaultScenario().Messages)},
+	}})
+	sh := h.Slack
+	sh.Secrets.Setenv(t)
+	sh.Clock.Advance(17*time.Second + time.Millisecond)
+	clk := &slackSchedulerClock{TestClock: sh.Clock, waits: make(chan slackSchedulerWait)}
+	cfg := config.ConnectorsConfig{
+		Instances:     []config.ConnectorInstanceConfig{sh.Config, sh.SameTokenInstance(t, testkit.ConnectorsInstanceHome, opts...)},
+		CycleInterval: testCycle, BackfillBudget: sh.Settings.BackfillBudget, PosterRefreshPeriod: sh.Settings.PosterRefreshPeriod,
+	}
+	rt := &serve.Runtime{Store: h.Store, Deployment: connectorDeployment(cfg)}
+	serve.SetWorkerStopTimeout(rt, waitBudget)
+	rt.SetSinkAvailability(sh.Gate)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	t.Cleanup(func() {
+		cancel()
+		if err := rt.Close(); err != nil {
+			t.Errorf("Runtime.Close: %v", err)
+		}
+	})
+	constructed := make(chan build, 3)
+	log := &lockedBuffer{}
+	if err := rt.StartConnectors(ctx, log,
+		serve.WithConnectorSchedulerClock(testkit.NewTestClock(time.Time{})), // The final option must win.
+		serve.WithConnectorSchedulerClock(clk), serve.WithConnectorBaseURL(sh.Fake.URL()),
+		serve.WithConnectorRunnerFactory(slackProductionFactory(func(b build) { constructed <- b }))); err != nil {
+		t.Fatal(err)
+	}
+	const work, home = testkit.ConnectorsInstanceWork, testkit.ConnectorsInstanceHome
+	initial := map[string]slackSchedulerWait{}
+	for range len(cfg.Instances) {
+		w := clk.nextWait(t, "initial creation gate")
+		if w.duration != slackconn.RateWindow {
+			t.Fatalf("creation wait = %s, want %s", w.duration, slackconn.RateWindow)
+		}
+		initial[w.instance] = w
+	}
+	if len(initial) != 2 || sh.Fake.Total() != 0 {
+		t.Fatal("both real clients must wait before any traffic")
+	}
+	next := func(name string, duration time.Duration) slackSchedulerWait {
+		t.Helper()
+		w := clk.nextWait(t, name)
+		if w.instance != name || w.duration != duration {
+			t.Fatalf("wait = %q %s, want %q %s", w.instance, w.duration, name, duration)
+		}
+		return w
+	}
+	nextUntil := func(name string, until time.Time) slackSchedulerWait {
+		t.Helper()
+		w := clk.nextWait(t, name)
+		if w.instance != name || !w.until.Equal(until) || w.duration != until.Sub(clk.Now()) {
+			t.Fatalf("wait = %q until %v (%s), want %q until %v", w.instance, w.until, w.duration, name, until)
+		}
+		return w
+	}
+	count := func(name string) int64 {
+		t.Helper()
+		n, err := h.Store.CountItems(ctx, store.ListFilter{Source: name, Scope: fakeslack.ChannelPublic})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	initial[work].panicNow <- false
+	workParked := next(work, testCycle)
+	workBefore := count(work)
+	if workBefore == 0 || count(home) != 0 || sh.Fake.Count(slackconn.MethodAuthTest) != 1 {
+		t.Fatal("first instance must authenticate and ingest while the second is still at startup")
+	}
+	first := clk.Now()
+	tier, _ := slackconn.TierOf(slackconn.MethodAuthTest)
+	// The first client's send plus the other's retries fill the shared
+	// window while each individual client remains below its own cap.
+	sh.Fake.RateLimitNext(t, slackconn.MethodAuthTest, tier.Cap()-1, 1)
+	initial[home].panicNow <- false
+	for i := 1; i < tier.Cap()-1; i++ {
+		next(home, time.Second).panicNow <- false
+	}
+	homeWaiting := nextUntil(home, first.Add(slackconn.RateWindow))
+	if sh.Fake.Count(slackconn.MethodAuthTest) != tier.Cap() || count(home) != 0 {
+		t.Fatal("shared auth pressure did not bind before the second instance ingested")
+	}
+	// Publish after the shared wait is observed. This must be new ingest
+	// while the other instance still has no auth room, not old progress.
+	sh.Fake.AdvancePhase(t)
+	clk.Advance(time.Second)
+	beforeNonAuth := sh.Fake.Total() - sh.Fake.Count(slackconn.MethodAuthTest)
+	workParked.panicNow <- false
+	workParked = next(work, testCycle)
+	if count(work) <= workBefore || !clk.Now().Before(homeWaiting.until) || sh.Fake.Count(slackconn.MethodAuthTest) != tier.Cap() || sh.Fake.Total()-sh.Fake.Count(slackconn.MethodAuthTest) <= beforeNonAuth {
+		t.Fatal("authenticated peer did not make new non-auth and durable ingest progress during shared admission waiting")
+	}
+	homeWaiting.panicNow <- false
+	homeParked := next(home, testCycle)
+	if count(home) == 0 || sh.Fake.Count(slackconn.MethodAuthTest) != tier.Cap()+1 {
+		t.Fatal("second instance failed to authenticate and ingest after shared expiry")
+	}
+	// Make work require reauthentication through the real connector's auth
+	// failure handling, then rebuild home while work is still retrying.
+	sh.Fake.SetConversationError(t, slackconn.MethodConversationsInfo, fakeslack.ChannelPublic, fakeslack.ErrInvalidAuth)
+	workParked.panicNow <- false
+	workParked = next(work, testCycle)
+	blockedAt := clk.Now()
+	sh.Fake.ClearConversationError(t, slackconn.MethodConversationsInfo, fakeslack.ChannelPublic)
+	homeParked.panicNow <- true
+	backoff := next("", testCycle)
+	backoff.panicNow <- false
+	replacementStart := next(home, slackconn.RateWindow)
+	// Leave the replacement at its genuine startup wait while the peer
+	// generates still-live history. Merely retaining pre-build timestamps
+	// would prove nothing: the startup delay would expire all of them.
+	clk.Advance(blockedAt.Add(ingest.AuthRetryInterval).Sub(clk.Now()))
+	beforeReauth := sh.Fake.Count(slackconn.MethodAuthTest)
+	reauthAt := clk.Now()
+	sh.Fake.RateLimitNext(t, slackconn.MethodAuthTest, tier.Cap(), 1)
+	workParked.panicNow <- false
+	for i := 1; i < tier.Cap(); i++ {
+		next(work, time.Second).panicNow <- false
+	}
+	workWaiting := nextUntil(work, reauthAt.Add(slackconn.RateWindow))
+	if sh.Fake.Count(slackconn.MethodAuthTest)-beforeReauth != tier.Cap() || clk.Now().Before(replacementStart.until) {
+		t.Fatal("replacement premise: need a full live auth window after its creation deadline")
+	}
+	replacementStart.panicNow <- false
+	replacementWaiting := nextUntil(home, workWaiting.until)
+	if sh.Fake.Count(slackconn.MethodAuthTest)-beforeReauth != tier.Cap() {
+		t.Fatal("replacement reset shared history and sent before expiry")
+	}
+	replacementWaiting.panicNow <- false
+	next(home, testCycle)
+	if count(home) == 0 || sh.Fake.Count(slackconn.MethodAuthTest)-beforeReauth != tier.Cap()+1 {
+		t.Fatal("replacement failed to resume at shared expiry")
+	}
+	workWaiting.panicNow <- false
+	// The replacement used the one expired slot. Work must recheck the
+	// shared gate on wakeup and wait for the next original send to expire.
+	next(work, time.Second).panicNow <- false
+	next(work, testCycle)
+	if count(work) <= workBefore || sh.Fake.Count(slackconn.MethodAuthTest) != 2*tier.Cap()+3 {
+		t.Fatal("peer reauthentication failed to finish with exact attempt accounting")
+	}
+	var window *slackconn.AuthWindow
+	for range 3 {
+		select {
+		case b := <-constructed:
+			if window == nil {
+				window = b.settings.SlackAuthWindow
+			}
+			if window == nil || b.settings.SlackAuthWindow != window || b.clock != clk {
+				t.Fatal("real construction changed the shared handle or final scheduler clock")
+			}
+		case <-time.After(waitBudget):
+			t.Fatal("missing real construction observation")
+		}
+	}
+	var times []time.Time
+	limited, successful := 0, 0
+	for _, req := range sh.Fake.Requests() {
+		if req.Method == slackconn.MethodAuthTest {
+			times = append(times, req.At)
+			switch req.Status {
+			case http.StatusTooManyRequests:
+				limited++
+			case http.StatusOK:
+				successful++
+			default:
+				t.Errorf("unexpected auth response: status %d, error %q", req.Status, req.Error)
+			}
+		}
+	}
+	sort.Slice(times, func(i, j int) bool { return times[i].Before(times[j]) })
+	if got := testkit.MaxInRollingWindow(times, slackconn.RateWindow); got != tier.Cap() || limited != 2*tier.Cap()-1 || successful != 4 || !times[tier.Cap()].Equal(first.Add(slackconn.RateWindow)) {
+		t.Errorf("rolling max %d, limited %d, successful %d, first expiry %v; want %d, %d, 4, %v", got, limited, successful, times[tier.Cap()], tier.Cap(), 2*tier.Cap()-1, first.Add(slackconn.RateWindow))
+	}
+	cancel()
+	if err := rt.Close(); err != nil {
+		t.Fatal(err)
+	}
+	testkit.AssertNoSecrets(t, "scheduler log", []byte(log.String()), sh.FakeToken)
+}
 
 // raiseLoopPanic is the named frame the injected panic comes from, so
 // the logged stack can be checked for the panic site.

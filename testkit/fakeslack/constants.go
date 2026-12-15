@@ -603,6 +603,7 @@ func MentionWithLabel(user, label string) string { return "<@" + user + "|" + la
 // AllIDLiterals enumerates every distinctive fixture ID, for the
 // no-corpus-literals deny-set (testkit's buildDenySet).
 var AllIDLiterals = []string{
+	RateChannels[0], RateChannels[1], RateChannels[2], RateChannels[3], RateChannels[4], RateChannels[5],
 	TeamID,
 	UserOwner, UserDisplay, UserRealOnly, UserUsernameOnly, UserNoName,
 	UserDeleted, UserBot, UserMentionResolved, UserMentionFailing,

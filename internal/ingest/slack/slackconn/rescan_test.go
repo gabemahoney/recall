@@ -3,7 +3,7 @@ package slackconn_test
 // Scope: the trailing rescan end to end, in-process through the testkit Slack harness, core and
 // the store, against the fake's rescan variant (fakeslack.RescanScenario)
 // at the default rescan settings, on the test clock. Every test
-// backfills in one cycle, runs the first steady-state pass (which the
+// completes backfill, runs the first steady-state pass (which the
 // first rescan follows), changes the source just after that rescan, then
 // runs cycles one default cycle interval apart for the configured rescan
 // period plus one cycle and drains the queues:
@@ -97,7 +97,7 @@ var rescanModes = []struct {
 }
 
 // rescanned loads the fake's rescan variant (o.Fake.Scenario unless o
-// sets one), backfills it in one cycle and runs the first steady-state
+// sets one), completes backfill and runs the first steady-state
 // pass, which the first rescan follows: a source change made now is
 // made just after a rescan.
 func rescanned(t *testing.T, o testkit.SlackOptions) *testkit.Handle {
@@ -106,11 +106,24 @@ func rescanned(t *testing.T, o testkit.SlackOptions) *testkit.Handle {
 		sc := fakeslack.RescanScenario()
 		o.Fake.Scenario = &sc
 	}
-	o.Cycles = 1
+	o.Cycles = 0
 	h := loadHandle(t, o)
-	for _, ch := range allowlisted {
-		if st, ok := h.Slack.IngestState(t, ch); !ok || !st.BackfillComplete {
-			t.Fatalf("premise: %s backfill incomplete after one cycle: %+v", ch, st)
+	deadline := time.Now().Add(testkit.ProbeBackstopTimeout)
+	for {
+		rep := h.Slack.Cycle(t)
+		if rep.InstanceError != nil || len(rep.ConversationErrors) != 0 {
+			t.Fatalf("backfill setup failed: instance %v, conversations %v", rep.InstanceError, rep.ConversationErrors)
+		}
+		complete := true
+		for _, ch := range allowlisted {
+			st, ok := h.Slack.IngestState(t, ch)
+			complete = complete && ok && st.BackfillComplete
+		}
+		if complete {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for complete backfill before rescan")
 		}
 	}
 	nextCycle(t, h.Slack)
@@ -123,9 +136,13 @@ func rescanned(t *testing.T, o testkit.SlackOptions) *testkit.Handle {
 func runFor(t *testing.T, s *testkit.SlackHarness, span time.Duration) []connector.CycleReport {
 	t.Helper()
 	var reps []connector.CycleReport
-	for elapsed := time.Duration(0); elapsed+config.DefaultConnectorCycleInterval <= span; elapsed += config.DefaultConnectorCycleInterval {
+	end := s.Clock.Now().Add(span)
+	for !s.Clock.Now().Add(config.DefaultConnectorCycleInterval).After(end) {
 		rep, _ := nextCycle(t, s)
 		reps = append(reps, rep)
+		if s.Clock.Now().After(end) {
+			t.Fatalf("cycle completed at %v, past the elapsed-time bound %v", s.Clock.Now(), end)
+		}
 	}
 	s.DrainQueues(t)
 	return reps

@@ -38,6 +38,8 @@ package serve
 //     loopback-only test override serve resolved at start
 //     (config.ResolveConnectorBaseURL), or its production URL when that
 //     is empty.
+//   - Authentication pacing: one shared auth.test window outlives every
+//     Slack connector build and restart. Other methods use per-client pacing.
 //
 // cmd/recall reaches all of this through Runtime.StartConnectors only:
 // it imports neither internal/connector nor any connector package.
@@ -103,6 +105,10 @@ type ConnectorInstanceSettings struct {
 	// secret (the slack kind's token). Nil means no secret is
 	// available: such a connector reports auth.
 	Secrets SecretStore
+
+	// SlackAuthWindow is the scheduler-owned auth.test window, shared by
+	// every Slack instance and retained through rebuilds. Nil for JSONL.
+	SlackAuthWindow *slackconn.AuthWindow
 }
 
 // ConnectorLoop is one instance's cycle loop. *connector.Runner
@@ -116,7 +122,7 @@ type ConnectorLoop interface {
 // runtime's canonical ingest sink (its gate bound), clock the
 // scheduler's clock and log the scheduler's log. The scheduler calls it
 // at start and again before each restart, so a restarted loop never
-// reuses a panicked one's state.
+// reuses a panicked one's connector state. Its shared auth window survives.
 type ConnectorRunnerFactory func(sink *core.IngestSink, s ConnectorInstanceSettings, clock core.Clock, log io.Writer) (ConnectorLoop, error)
 
 // ConnectorSchedulerOption tunes NewConnectorScheduler.
@@ -223,8 +229,12 @@ func NewConnectorScheduler(sink *core.IngestSink, cfg config.ConnectorsConfig, o
 	for _, o := range opts {
 		o(s)
 	}
+	authWindow, err := slackconn.NewAuthWindow(s.clock)
+	if err != nil {
+		return nil, fmt.Errorf("serve.NewConnectorScheduler: %w", err)
+	}
 	for _, in := range cfg.Enabled() {
-		s.instances = append(s.instances, ConnectorInstanceSettings{
+		inst := ConnectorInstanceSettings{
 			Instance:      in,
 			CycleInterval: cfg.CycleInterval,
 			Settings: connector.Settings{
@@ -234,7 +244,11 @@ func NewConnectorScheduler(sink *core.IngestSink, cfg config.ConnectorsConfig, o
 			},
 			BaseURL: s.baseURL,
 			Secrets: s.secrets,
-		})
+		}
+		if in.Kind == config.ConnectorKindSlack {
+			inst.SlackAuthWindow = authWindow
+		}
+		s.instances = append(s.instances, inst)
 	}
 	return s, nil
 }
@@ -423,6 +437,9 @@ func newConnector(s ConnectorInstanceSettings, clock core.Clock) (ingest.Connect
 		if sc == nil {
 			return nil, errors.New("slack instance without slack settings")
 		}
+		if s.SlackAuthWindow == nil {
+			return nil, errors.New("slack instance without shared auth window")
+		}
 		return slackconn.New(slackconn.Config{
 			Channels:           sc.Channels,
 			ThreadHorizon:      sc.ThreadHorizon,
@@ -433,10 +450,11 @@ func newConnector(s ConnectorInstanceSettings, clock core.Clock) (ingest.Connect
 			DMBotsAdd:          sc.DMBotsAdd,
 			DMBotsOnly:         sc.DMBotsOnly,
 			Client: slackconn.ClientConfig{
-				BaseURL:  s.BaseURL,
-				TokenKey: sc.TokenKey,
-				Token:    secretTokenProvider(s.Secrets, sc.TokenKey),
-				Clock:    clock,
+				BaseURL:    s.BaseURL,
+				TokenKey:   sc.TokenKey,
+				Token:      secretTokenProvider(s.Secrets, sc.TokenKey),
+				Clock:      clock,
+				AuthWindow: s.SlackAuthWindow,
 			},
 		})
 	}

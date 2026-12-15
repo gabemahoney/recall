@@ -75,7 +75,7 @@ func requestsNaming(fake *fakeslack.Server, channel string) []string {
 // wantUnavailableReport asserts the last cycle reported
 // conversation_unavailable with detail as its condition, not as a
 // failure (the cycle succeeded and its health records a successful
-// cycle at the cycle's start), and that neither the condition nor the
+// cycle at its completion), and that neither the condition nor the
 // health detail names any of ids.
 func wantUnavailableReport(t *testing.T, s *testkit.SlackHarness, detail string, ids ...string) {
 	t.Helper()
@@ -91,8 +91,8 @@ func wantUnavailableReport(t *testing.T, s *testkit.SlackHarness, detail string,
 	if !ok || h.State != string(ingest.ClassConversationUnavailable) {
 		t.Errorf("health = %+v (recorded %v); want conversation_unavailable", h, ok)
 	}
-	if want := rep.Started.Truncate(time.Second); !h.LastSuccessfulCycleAt.Equal(want) {
-		t.Errorf("last successful cycle = %v; want the cycle's start %v (the cycle succeeded)", h.LastSuccessfulCycleAt, want)
+	if want := s.Clock.Now().Truncate(time.Second); !h.LastSuccessfulCycleAt.Equal(want) {
+		t.Errorf("last successful cycle = %v; want the cycle's completion %v (the cycle succeeded)", h.LastSuccessfulCycleAt, want)
 	}
 	for _, id := range ids {
 		for where, text := range map[string]string{"cycle condition": rep.Condition.Error(), "health detail": h.ErrorDetail} {

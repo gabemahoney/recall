@@ -66,7 +66,8 @@ type Config struct {
 	// an empty, non-nil list admits no one.
 	DMBotsOnly []string
 
-	// Client configures the Web API client every call goes through.
+	// Client configures the Web API client every call goes through. Its
+	// AuthWindow is shared by pointer, including when observers are wrapped.
 	Client ClientConfig
 }
 
@@ -178,7 +179,7 @@ func New(cfg Config) (*Connector, error) {
 	if cfg.DMBotsOnly != nil {
 		conn.dmBotsOnly = idSet(cfg.DMBotsOnly)
 	}
-	cc := cfg.Client
+	cc := cfg.Client // Preserve the supplied AuthWindow, never copy its state.
 	observer := cc.OnRateLimited
 	cc.OnRateLimited = func(e *ingest.Error) {
 		conn.mu.Lock()
