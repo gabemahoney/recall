@@ -603,6 +603,7 @@ func MentionWithLabel(user, label string) string { return "<@" + user + "|" + la
 // AllIDLiterals enumerates every distinctive fixture ID, for the
 // no-corpus-literals deny-set (testkit's buildDenySet).
 var AllIDLiterals = []string{
+	BotChannelExclusive, BotChannelArchived, BotDMSelf, BotTeamID, BotWorkspaceUser, BotWorkspaceBot, BotWorkspaceChannel,
 	RateChannels[0], RateChannels[1], RateChannels[2], RateChannels[3], RateChannels[4], RateChannels[5],
 	TeamID,
 	UserOwner, UserDisplay, UserRealOnly, UserUsernameOnly, UserNoName,
@@ -627,4 +628,57 @@ var AllIDLiterals = []string{
 var AllTextLiterals = []string{
 	Stem,
 	strings.ToUpper(Stem[:1]) + Stem[1:],
+}
+
+// BotScenario's additional workspace and conversations. Existing DM-family
+// users UserDMBotPublic and UserDMBotPrivate are its primary Readers.
+const (
+	BotChannelExclusive                = "C0EXAMPLE81"
+	BotChannelArchived                 = "C0EXAMPLE82"
+	BotDMSelf                          = "D0EXAMPLE81"
+	BotTeamID                          = "T0EXAMPLE81"
+	BotWorkspaceUser                   = "U0EXAMPLE81"
+	BotWorkspaceBot                    = "B0EXAMPLE81"
+	BotWorkspaceChannel                = "C0EXAMPLE83"
+	BotChannelExclusiveName            = Stem + "-reader-exclusive"
+	BotChannelArchivedName             = Stem + "-reader-archived"
+	BotTeamName                        = Stem + "-second-workspace"
+	BotTeamDomain                      = Stem + "-second"
+	BotWorkspaceUsername               = Stem + "-second-reader"
+	BotWorkspaceBotName                = Stem + "-second-bot"
+	BotWorkspaceChannelName            = Stem + "-second-channel"
+	MsgBotExclusive         MessageKey = "reader-exclusive"
+	MsgBotArchived          MessageKey = "reader-archived"
+	MsgBotSelf              MessageKey = "reader-self"
+	MsgBotWorkspace         MessageKey = "reader-second-workspace"
+)
+
+// BotWorkspaceSharedText distinguishes data under a conversation ID shared
+// by both workspaces; directory IDs also overlap in BotScenario.
+const BotWorkspaceSharedText = Stem + "-workspace-isolation"
+const MsgBotWorkspaceShared MessageKey = "reader-shared-id"
+
+// Scoped Slack error codes used by Reader tests.
+const (
+	ErrMissingScope         = "missing_scope"
+	ErrAccessDenied         = "access_denied"
+	ErrChannelLimitedAccess = "channel_is_limited_access"
+	ErrMethodNotSupported   = "method_not_supported_for_channel_type"
+	ErrEKMAccessDenied      = "ekm_access_denied"
+	ErrTeamAccessNotGranted = "team_access_not_granted"
+)
+
+// BotFirstConversations and BotSecondConversations are the complete
+// all-kind listings for the primary workspace's two Readers in BotScenario.
+var BotFirstConversations = []string{
+	BotChannelExclusive, BotChannelArchived, GroupDMBots, BotDMSelf, DMBotPublic, DMBotToBot, ChannelPrivate, ChannelPublic,
+}
+var BotSecondConversations = []string{
+	BotChannelArchived, GroupDMBots, DMBotPrivate, DMBotToBot, ChannelPrivate, ChannelPublic,
+}
+
+// BotPublicMembers is the complete ChannelPublic roster in BotScenario.
+var BotPublicMembers = []string{
+	UserOwner, UserDisplay, UserRealOnly, UserUsernameOnly, UserNoName, UserBot,
+	UserDMBotPublic, UserDMBotUnknownFlag, UserDMBotOnlyExcluded, UserDMBotRoster, UserDMBotPrivate,
 }

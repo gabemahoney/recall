@@ -23,6 +23,62 @@
 // POST with form or query parameters; the token is read from
 // `Authorization: Bearer …` or the `token` parameter.
 //
+// # Bot tokens and workspaces
+//
+// Options.Tokens accepts Token values: a runtime Value, a unique safe Name,
+// TeamID and bot UserID. Omit Options.Token for bot-only setup, or supply both
+// for mixed tests. The legacy Token follows Scenario.Owner and SetOwner;
+// named bots keep their own identities. Scenario.Workspaces adds independent
+// Scenario data sets keyed by Team.ID; Owner may be empty for bot-only data.
+// IDs may overlap between teams. Nested workspaces are refused.
+//
+// BotScenario is the opt-in multi-bot fixture. Its primary Readers are
+// UserDMBotPublic and UserDMBotPrivate. BotFirstConversations and
+// BotSecondConversations give their complete all-kind sets. BotWorkspaceUser
+// is in a second team, BotTeamID. The variant reuses the DM family and adds
+// shared, exclusive and archived channels and a bot self-DM; DefaultScenario
+// and DMListScenario stay unchanged.
+//
+// auth.test reports the presented token's bot and team. A bot lists only its
+// own memberships, even with a different user parameter; types, archive
+// filtering and paging still apply. Each IM's user is relative to that bot,
+// including the self-DM and the two bots' shared DM. Channel methods require
+// membership: a same-team public channel outside it answers ErrNotInChannel;
+// other inaccessible or unknown conversations answer ErrChannelNotFound.
+// users.info and bots.info see the whole token workspace, never another team.
+//
+// Bot cursors are bound to the exact presented credential, including distinct
+// credentials for the same bot. They contain only method, keyset position and
+// an internal generation, never token bytes. Legacy cursors keep their format.
+// RepeatListingCursor(name, n) repeats the incoming cursor on the next n
+// continuation listing pages; zero clears it, and other tokens are unaffected.
+//
+// AcceptBotToken adds a credential; RevokeNamedToken revokes just that name;
+// RotateToken atomically accepts a fresh value/name and revokes the old one.
+// A replacement may name a different bot or team. Repeating an accepted value
+// for the same bot/team retains its first name and cursor identity. Different
+// values require different names, which remain reserved after revocation.
+// AddMember, RemoveMember and Members accept an optional team ID (the primary
+// team by default). Other scenario-data controls target the primary team.
+//
+// SetTokenFault(name, method, channel, fault) persists a TokenFault;
+// TokenFaultNext adds a finite count, and ClearTokenFault removes that entry.
+// Empty channel matches the whole method, including auth/listing/lookups.
+// Status defaults to 200; Error is the Slack code. RetryAfter nil omits the
+// header, otherwise it supplies the exact header text. Needed accepts any JSON
+// value, including malformed scope lists, for missing_scope tests.
+// Fault order is: unknown method, global 429, global 5xx, authentication,
+// scoped channel fault, scoped method fault, global conversation fault, handler.
+// A consumed global fault leaves scoped counts untouched; a scoped clear leaves
+// peer tokens and global faults alone.
+//
+// TokenCount(name, method) and TokenCounts(name) count every request, including
+// errors and retries. Requests adds TokenName, TeamID and UserID to the existing
+// timestamped log. Revoked credentials retain their identity; unknown ones use
+// UnknownTokenName and no identity. Legacy credentials use OwnerTokenName.
+// Names are test-chosen labels, never credentials; all aggregate observations
+// retain their previous meaning.
+//
 // # Methods
 //
 // Methods lists the eight served methods: auth.test,
@@ -77,7 +133,7 @@
 //     gone whole: its root and replies are not served, and
 //     conversations.replies naming any of them answers
 //     ErrThreadNotFound.
-//   - users.conversations: the conversations `user` (default the token
+//   - users.conversations with a legacy token: the conversations `user` (default the token
 //     owner) is in, filtered by `types` (default public_channel) and
 //     `exclude_archived`, sorted by ID. For another user, a non-public
 //     conversation is listed only when the token owner is a member too
@@ -90,10 +146,10 @@
 //     kind is read from these flags, never from its ID prefix: the
 //     default scenario's private channel is G-prefixed and its group DM
 //     C-prefixed.
-//   - A private channel, 1:1 DM or group DM is visible only while the
+//   - With a legacy token, a private channel, 1:1 DM or group DM is visible only while the
 //     token owner is a member; otherwise every channel method answers
 //     ErrChannelNotFound, as for an unknown ID. A public channel is
-//     always visible.
+//     always visible to a legacy owner token.
 //   - Errors: ErrNotAuthed (no token), ErrInvalidAuth (any other token),
 //     ErrTokenRevoked, ErrChannelNotFound, ErrUserNotFound,
 //     ErrBotNotFound, ErrThreadNotFound, ErrInvalidCursor and the other
@@ -200,7 +256,7 @@
 //     only. method must take a `channel` (conversations.history,.replies, .members, .info); naming auth.test, users.info,
 //     bots.info or users.conversations fails the test.
 //
-// A request is answered in this order: an unknown method, an armed 429,
+// Without scoped faults, a request is answered in this order: unknown method, armed 429,
 // an armed 5xx, the token check, a per-conversation error, the method.
 //
 // # Observation
@@ -247,7 +303,8 @@
 //     in, or a phase above 1.
 //   - New constants: IDs of the C0EXAMPLE01 shape in a block no other
 //     fixture in the repository uses (this family owns 7x and, for
-//     DMListScenario, 9x except C0EXAMPLE90, and 59 for the absent IDs;
+//     DMListScenario, 9x except C0EXAMPLE90; BotScenario owns its 8x
+//     additions; 59 is for absent IDs;
 //     check the others by searching the repository);
 //     names and texts carrying Stem; every new ID in AllIDLiterals.
 //   - A message attribute: add a Message field and render it in wire.

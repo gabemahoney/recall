@@ -92,9 +92,10 @@ type wireMetadata struct {
 }
 
 // authTest answers auth.test: the token owner and the team.
-func (s *Server) authTest(_ *http.Request) (map[string]any, string) {
-	st := s.st
-	u := st.users[st.owner]
+func (s *Server) authTest(r *http.Request) (map[string]any, string) {
+	id := requestIdentity(r)
+	st := id.st
+	u := st.users[id.user]
 	return map[string]any{
 		"url":     "https://" + st.team.Domain + TeamURLSuffix,
 		"team":    st.team.Name,
@@ -105,10 +106,17 @@ func (s *Server) authTest(_ *http.Request) (map[string]any, string) {
 }
 
 // conversation resolves the `channel` parameter to a conversation the
-// token owner can see.
+// caller can see; bots also require public-channel membership.
 func (s *Server) conversation(r *http.Request) (*convState, string) {
-	cs := s.st.convs[r.Form.Get(ParamChannel)]
-	if cs == nil || !s.st.canSee(cs) {
+	id := requestIdentity(r)
+	cs := id.st.convs[r.Form.Get(ParamChannel)]
+	if cs == nil {
+		return nil, ErrChannelNotFound
+	}
+	if !id.legacy && !cs.members[id.user] && cs.Kind == KindPublic {
+		return nil, ErrNotInChannel
+	}
+	if cs.Kind.isPrivateKind() && !cs.members[id.user] {
 		return nil, ErrChannelNotFound
 	}
 	return cs, ""
@@ -187,13 +195,22 @@ func decodeCursor(method, c string) (string, bool) {
 	return key, true
 }
 
+// cursorMethod adds an opaque per-credential generation, never token bytes.
+func cursorMethod(method string, r *http.Request) string {
+	id := requestIdentity(r)
+	if id.legacy {
+		return method
+	}
+	return method + "@" + strconv.Itoa(id.cursorID)
+}
+
 // microsCursor decodes a ts-keyed cursor; "" means the first page.
 func microsCursor(method string, r *http.Request) (int64, bool, string) {
 	c := r.Form.Get(ParamCursor)
 	if c == "" {
 		return 0, false, ""
 	}
-	key, ok := decodeCursor(method, c)
+	key, ok := decodeCursor(cursorMethod(method, r), c)
 	if !ok {
 		return 0, false, ErrInvalidCursor
 	}
@@ -213,7 +230,7 @@ func historyCursor(r *http.Request, forward bool) (int64, bool, string) {
 	if c == "" {
 		return 0, false, ""
 	}
-	key, ok := decodeCursor(MethodConversationsHistory, c)
+	key, ok := decodeCursor(cursorMethod(MethodConversationsHistory, r), c)
 	if !ok {
 		return 0, false, ErrInvalidCursor
 	}
@@ -246,6 +263,7 @@ const forwardKeyPrefix = "fwd"
 // fails here; a connector should send both bounds and never depend on
 // the order.
 func (s *Server) conversationsHistory(r *http.Request) (map[string]any, string) {
+	caller := requestIdentity(r)
 	cs, code := s.conversation(r)
 	if code != "" {
 		return nil, code
@@ -261,7 +279,7 @@ func (s *Server) conversationsHistory(r *http.Request) (map[string]any, string) 
 	}
 	var items []*msgState
 	for _, ms := range cs.msgs {
-		if !s.st.served(cs, ms) || (ms.Parent != "" && !ms.Broadcast) || !b.contains(ms.micros) {
+		if !caller.st.served(cs, ms) || (ms.Parent != "" && !ms.Broadcast) || !b.contains(ms.micros) {
 			continue
 		}
 		if hasCursor && (forward && ms.micros <= after || !forward && ms.micros >= after) {
@@ -278,7 +296,7 @@ func (s *Server) conversationsHistory(r *http.Request) (map[string]any, string) 
 	page, more := pageOf(items, s.limit(r))
 	out := make([]wireMessage, len(page))
 	for i, ms := range page {
-		out[i] = s.wire(cs, ms)
+		out[i] = s.wire(caller.st, cs, ms)
 	}
 	next := ""
 	if more {
@@ -286,7 +304,7 @@ func (s *Server) conversationsHistory(r *http.Request) (map[string]any, string) 
 		if forward {
 			key = forwardKeyPrefix + key
 		}
-		next = encodeCursor(MethodConversationsHistory, key)
+		next = encodeCursor(cursorMethod(MethodConversationsHistory, r), key)
 	}
 	return map[string]any{
 		"messages":          out,
@@ -312,6 +330,7 @@ func (s *Server) conversationsHistory(r *http.Request) (map[string]any, string) 
 // unknown `ts` is thread_not_found ("Value for ts was missing or
 // invalid").
 func (s *Server) conversationsReplies(r *http.Request) (map[string]any, string) {
+	caller := requestIdentity(r)
 	cs, code := s.conversation(r)
 	if code != "" {
 		return nil, code
@@ -320,7 +339,7 @@ func (s *Server) conversationsReplies(r *http.Request) (map[string]any, string) 
 	if !ok {
 		return nil, ErrThreadNotFound
 	}
-	root := s.threadRoot(cs, want)
+	root := s.threadRoot(caller.st, cs, want)
 	if root == nil {
 		return nil, ErrThreadNotFound
 	}
@@ -333,7 +352,7 @@ func (s *Server) conversationsReplies(r *http.Request) (map[string]any, string) 
 		return nil, code
 	}
 	var items []*msgState
-	for _, ms := range s.st.servedReplies(cs, root.Key) {
+	for _, ms := range caller.st.servedReplies(cs, root.Key) {
 		if !b.contains(ms.micros) || (hasCursor && ms.micros <= after) {
 			continue
 		}
@@ -341,13 +360,13 @@ func (s *Server) conversationsReplies(r *http.Request) (map[string]any, string) 
 	}
 	page, more := pageOf(items, s.limit(r))
 	out := make([]wireMessage, 0, len(page)+1)
-	out = append(out, s.wire(cs, root))
+	out = append(out, s.wire(caller.st, cs, root))
 	for _, ms := range page {
-		out = append(out, s.wire(cs, ms))
+		out = append(out, s.wire(caller.st, cs, ms))
 	}
 	next := ""
 	if more {
-		next = encodeCursor(MethodConversationsReplies, strconv.FormatInt(page[len(page)-1].micros, 10))
+		next = encodeCursor(cursorMethod(MethodConversationsReplies, r), strconv.FormatInt(page[len(page)-1].micros, 10))
 	}
 	return map[string]any{
 		"messages":          out,
@@ -361,15 +380,15 @@ func (s *Server) conversationsReplies(r *http.Request) (map[string]any, string) 
 // itself when it is top-level), or nil when cs serves no message at ts:
 // a deleted message, or every message of a deleted thread, is no
 // handle.
-func (s *Server) threadRoot(cs *convState, ts int64) *msgState {
+func (s *Server) threadRoot(st *state, cs *convState, ts int64) *msgState {
 	for _, ms := range cs.msgs {
-		if !s.st.served(cs, ms) || ms.micros != ts {
+		if !st.served(cs, ms) || ms.micros != ts {
 			continue
 		}
 		if ms.Parent == "" {
 			return ms
 		}
-		if root := s.st.msgs[ms.Parent]; root != nil && s.st.served(cs, root) {
+		if root := st.msgs[ms.Parent]; root != nil && st.served(cs, root) {
 			return root
 		}
 	}
@@ -404,16 +423,17 @@ func (s *Server) conversationsInfo(r *http.Request) (map[string]any, string) {
 	if code != "" {
 		return nil, code
 	}
-	return map[string]any{"channel": s.wireConv(cs)}, ""
+	return map[string]any{"channel": s.wireConv(requestIdentity(r).user, cs)}, ""
 }
 
 // usersInfo answers users.info, or the error set for the ID.
 func (s *Server) usersInfo(r *http.Request) (map[string]any, string) {
+	caller := requestIdentity(r)
 	id := r.Form.Get(ParamUser)
-	if code := s.st.lookupErr[id]; code != "" {
+	if code := caller.st.lookupErr[id]; code != "" {
 		return nil, code
 	}
-	u := s.st.users[id]
+	u := caller.st.users[id]
 	if u == nil {
 		return nil, ErrUserNotFound
 	}
@@ -424,7 +444,7 @@ func (s *Server) usersInfo(r *http.Request) (map[string]any, string) {
 	}
 	return map[string]any{"user": wireUser{
 		ID:       u.ID,
-		TeamID:   s.st.team.ID,
+		TeamID:   caller.st.team.ID,
 		Name:     u.Username,
 		Deleted:  u.Deleted,
 		RealName: u.RealName,
@@ -441,11 +461,12 @@ func (s *Server) usersInfo(r *http.Request) (map[string]any, string) {
 
 // botsInfo answers bots.info, or the error set for the ID.
 func (s *Server) botsInfo(r *http.Request) (map[string]any, string) {
+	caller := requestIdentity(r)
 	id := r.Form.Get(ParamBot)
-	if code := s.st.botLookupErr[id]; code != "" {
+	if code := caller.st.botLookupErr[id]; code != "" {
 		return nil, code
 	}
-	b := s.st.bots[id]
+	b := caller.st.bots[id]
 	if b == nil {
 		return nil, ErrBotNotFound
 	}
@@ -458,13 +479,15 @@ func (s *Server) botsInfo(r *http.Request) (map[string]any, string) {
 // cursor-paged. For another user, a non-public conversation is listed
 // only when the token owner is a member too, as Slack documents
 // ("Non-public channels are restricted to those where the calling user
-// shares membership"); for the owner the rule changes nothing.
+// shares membership"); for the owner the rule changes nothing. Bot credentials
+// always list their own memberships, regardless of the user parameter.
 func (s *Server) usersConversations(r *http.Request) (map[string]any, string) {
+	caller := requestIdentity(r)
 	user := r.Form.Get(ParamUser)
-	if user == "" {
-		user = s.st.owner
+	if user == "" || !caller.legacy {
+		user = caller.user
 	}
-	if s.st.users[user] == nil {
+	if caller.st.users[user] == nil {
 		return nil, ErrUserNotFound
 	}
 	want := map[Kind]bool{}
@@ -482,8 +505,8 @@ func (s *Server) usersConversations(r *http.Request) (map[string]any, string) {
 	excludeArchived := r.Form.Get(ParamExcludeArchived) == "true" || r.Form.Get(ParamExcludeArchived) == "1"
 	byID := map[string]*convState{}
 	var ids []string
-	for _, cs := range s.st.sortedConvs() {
-		if !want[cs.Kind] || !cs.members[user] || !s.st.canSee(cs) || (excludeArchived && cs.Archived) {
+	for _, cs := range caller.st.sortedConvs() {
+		if !want[cs.Kind] || !cs.members[user] || (cs.Kind.isPrivateKind() && !cs.members[caller.user]) || (excludeArchived && cs.Archived) {
 			continue
 		}
 		byID[cs.ID] = cs
@@ -495,7 +518,11 @@ func (s *Server) usersConversations(r *http.Request) (map[string]any, string) {
 	}
 	out := make([]wireConversation, len(page))
 	for i, id := range page {
-		out[i] = s.wireConv(byID[id])
+		out[i] = s.wireConv(caller.user, byID[id])
+	}
+	if name := caller.name; !caller.legacy && r.Form.Get(ParamCursor) != "" && s.repeatLists[name] > 0 {
+		s.repeatLists[name]--
+		next = r.Form.Get(ParamCursor)
 	}
 	return map[string]any{
 		"channels":          out,
@@ -516,7 +543,7 @@ func kindByTypeName(name string) (Kind, bool) {
 // idPage pages sorted IDs by a keyset cursor on the ID.
 func idPage(method string, r *http.Request, ids []string, size int) ([]string, string, string) {
 	if c := r.Form.Get(ParamCursor); c != "" {
-		after, ok := decodeCursor(method, c)
+		after, ok := decodeCursor(cursorMethod(method, r), c)
 		if !ok {
 			return nil, "", ErrInvalidCursor
 		}
@@ -529,7 +556,7 @@ func idPage(method string, r *http.Request, ids []string, size int) ([]string, s
 	page, more := pageOf(ids, size)
 	next := ""
 	if more {
-		next = encodeCursor(method, page[len(page)-1])
+		next = encodeCursor(cursorMethod(method, r), page[len(page)-1])
 	}
 	return append([]string{}, page...), next, ""
 }
@@ -543,13 +570,13 @@ func pageOf[T any](items []T, size int) ([]T, bool) {
 }
 
 // wire renders one message as the token owner sees it now.
-func (s *Server) wire(cs *convState, ms *msgState) wireMessage {
-	if s.st.tombstone(cs, ms) {
+func (s *Server) wire(st *state, cs *convState, ms *msgState) wireMessage {
+	if st.tombstone(cs, ms) {
 		// Slack's tombstone of a deleted parent that still has replies:
 		// fixed text, subtype tombstone, hidden, the thread fields kept;
 		// no author, blocks, files, profile or edit (Slack names its own
 		// system user as the author; the fake names none).
-		replies := s.st.replies(cs, ms.Key)
+		replies := st.replies(cs, ms.Key)
 		ts := formatTS(ms.micros)
 		return wireMessage{
 			Type:        "message",
@@ -583,7 +610,7 @@ func (s *Server) wire(cs *convState, ms *msgState) wireMessage {
 		w.Edited = &wireEdited{User: ms.User, TS: formatTS(ms.editedMicros)}
 	}
 	if ms.Parent != "" {
-		root := s.st.msgs[ms.Parent]
+		root := st.msgs[ms.Parent]
 		w.ThreadTS = formatTS(root.micros)
 		w.ParentUserID = root.User
 		if ms.Broadcast && w.Subtype == "" {
@@ -591,7 +618,7 @@ func (s *Server) wire(cs *convState, ms *msgState) wireMessage {
 		}
 		return w
 	}
-	if replies := s.st.replies(cs, ms.Key); len(replies) > 0 {
+	if replies := st.replies(cs, ms.Key); len(replies) > 0 {
 		w.ThreadTS = w.TS
 		w.ReplyCount = len(replies)
 		w.LatestReply = formatTS(replies[len(replies)-1].micros)
@@ -600,12 +627,12 @@ func (s *Server) wire(cs *convState, ms *msgState) wireMessage {
 }
 
 // wireConv renders one conversation as the token owner sees it.
-func (s *Server) wireConv(cs *convState) wireConversation {
+func (s *Server) wireConv(user string, cs *convState) wireConversation {
 	w := wireConversation{
 		ID:         cs.ID,
 		Name:       cs.Name,
 		IsArchived: cs.Archived,
-		IsMember:   cs.members[s.st.owner],
+		IsMember:   cs.members[user],
 	}
 	switch cs.Kind {
 	case KindPublic:
@@ -622,13 +649,13 @@ func (s *Server) wireConv(cs *convState) wireConversation {
 	case KindIM:
 		w.IsIM, w.IsPrivate = true, true
 		for m := range cs.members {
-			if m != s.st.owner {
+			if m != user {
 				w.User = m
 			}
 		}
 		// The owner's self-DM: its one party is the owner.
-		if w.User == "" && len(cs.members) == 1 && cs.members[s.st.owner] {
-			w.User = s.st.owner
+		if w.User == "" && len(cs.members) == 1 && cs.members[user] {
+			w.User = user
 		}
 	}
 	return w

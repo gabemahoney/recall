@@ -1,7 +1,10 @@
 package fakeslack
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"sort"
@@ -14,10 +17,13 @@ import (
 
 // Options configures Start.
 type Options struct {
-	// Token is the one token the fake accepts at start, generated at
+	// Token is the legacy owner credential accepted at start, generated at
 	// run time by the test (testkit.NewSlackUserToken(t).Reveal()).
-	// Required. The fake never logs, records or echoes it.
+	// Optional with Tokens. The fake never logs, records or echoes it.
 	Token string
+
+	// Tokens accepts named bot credentials, independently of the legacy Token.
+	Tokens []Token
 
 	// Now is the fake's clock (in practice testkit.TestClock.Now).
 	// Required. The anchor of every phase-0 timestamp is its reading at
@@ -34,8 +40,18 @@ type Options struct {
 	Scenario *Scenario
 }
 
+// Format hides credentials when setup is included in a diagnostic.
+func (Options) Format(f fmt.State, _ rune) {
+	_, _ = io.WriteString(f, "[credential options]") // fmt owns output errors
+}
+
 // Request is one request-log entry.
 type Request struct {
+	// TokenName is the safe configured name, OwnerTokenName or UnknownTokenName.
+	TokenName string
+	// TeamID and UserID identify a known credential, even after revocation.
+	TeamID string
+	UserID string
 	// Seq is the request's position in the log, from 1.
 	Seq int
 	// Method is the Web API method named by the path, served or not.
@@ -59,15 +75,21 @@ type Request struct {
 	Error string
 }
 
-// Server is a running fake Slack Web API. Safe for concurrent use.
+// Server is a running fake Slack Web API. Safe for concurrent use; do not copy it.
 type Server struct {
 	srv      *httptest.Server
 	now      func() time.Time
 	anchor   time.Time
 	pageSize int
 
-	mu sync.Mutex
-	st *state
+	mu          sync.Mutex
+	st          *state
+	workspaces  map[string]*state
+	tokens      map[string]*identity
+	nextTokenID int
+	tokenCounts map[string]map[string]int
+	tokenFaults map[string]map[faultKey]*tokenFault
+	repeatLists map[string]int
 
 	// Tokens: valid are accepted, revoked answer ErrTokenRevoked, any
 	// other value answers ErrInvalidAuth.
@@ -84,6 +106,11 @@ type Server struct {
 	log        []Request
 	askedUsers map[string]bool
 	unknown    []string
+}
+
+// Format hides credential map keys without reading mutable server state.
+func (*Server) Format(f fmt.State, _ rune) {
+	_, _ = io.WriteString(f, "[fake Slack server]") // fmt owns output errors
 }
 
 // armedFault is an injected response for the next n calls of a method.
@@ -123,13 +150,13 @@ var channelMethods = map[string]bool{
 	MethodConversationsInfo:    true,
 }
 
-// Start starts a fake serving opts.Scenario (DefaultScenario when nil)
-// to the token opts.Token, and registers its Close with tb.Cleanup. It
-// fails tb on a missing token or clock, or an inconsistent scenario.
+// Start serves opts.Scenario (DefaultScenario when nil) to opts.Token and
+// opts.Tokens, and registers Close with tb.Cleanup. It fails tb on missing
+// credentials/clock, inconsistent data or invalid token identities.
 func Start(tb testing.TB, opts Options) *Server {
 	tb.Helper()
-	if opts.Token == "" {
-		tb.Fatalf("fakeslack.Start: Options.Token is empty; generate one at run time")
+	if opts.Token == "" && len(opts.Tokens) == 0 {
+		tb.Fatalf("fakeslack.Start: no tokens; generate tokens at run time")
 	}
 	if opts.Now == nil {
 		tb.Fatalf("fakeslack.Start: Options.Now is nil; pass the test clock")
@@ -150,17 +177,42 @@ func Start(tb testing.TB, opts Options) *Server {
 		tb.Fatalf("fakeslack.Start: scenario: %v", err)
 	}
 	s := &Server{
-		now:        opts.Now,
-		anchor:     anchor,
-		pageSize:   opts.PageSize,
-		st:         st,
-		valid:      map[string]bool{opts.Token: true},
-		revoked:    map[string]bool{},
-		rateLimits: map[string]*armedFault{},
-		serverErrs: map[string]*armedFault{},
-		convErrs:   map[string]map[string]string{},
-		counts:     map[string]int{},
-		askedUsers: map[string]bool{},
+		now:         opts.Now,
+		anchor:      anchor,
+		pageSize:    opts.PageSize,
+		st:          st,
+		valid:       map[string]bool{},
+		workspaces:  map[string]*state{st.team.ID: st},
+		tokens:      map[string]*identity{},
+		tokenCounts: map[string]map[string]int{},
+		tokenFaults: map[string]map[faultKey]*tokenFault{},
+		repeatLists: map[string]int{},
+		revoked:     map[string]bool{},
+		rateLimits:  map[string]*armedFault{},
+		serverErrs:  map[string]*armedFault{},
+		convErrs:    map[string]map[string]string{},
+		counts:      map[string]int{},
+		askedUsers:  map[string]bool{},
+	}
+	for _, workspace := range sc.Workspaces {
+		if len(workspace.Workspaces) != 0 || s.workspaces[workspace.Team.ID] != nil {
+			tb.Fatalf("fakeslack.Start: nested or duplicate workspace")
+		}
+		ws, err := newState(workspace, anchor)
+		if err != nil {
+			tb.Fatalf("fakeslack.Start: workspace: %v", err)
+		}
+		s.workspaces[ws.team.ID] = ws
+	}
+	if opts.Token != "" {
+		if st.users[st.owner] == nil {
+			tb.Fatalf("fakeslack.Start: legacy Token requires Owner")
+		}
+		s.valid[opts.Token] = true
+		s.tokens[opts.Token] = &identity{name: OwnerTokenName, st: st, legacy: true}
+	}
+	for _, token := range opts.Tokens {
+		s.acceptBotToken(tb, token)
 	}
 	s.srv = httptest.NewServer(http.HandlerFunc(s.serveHTTP))
 	tb.Cleanup(s.srv.Close)
@@ -183,8 +235,8 @@ func (s *Server) Anchor() time.Time { return s.anchor }
 func (s *Server) PageSize() int { return s.pageSize }
 
 // serveHTTP counts and logs the request, then answers, in this order:
-// an unknown method; an armed 429; an armed 5xx; the token check; an
-// injected per-conversation error; the method itself.
+// an unknown method; an armed global 429; an armed global 5xx; the token
+// check; a scoped fault; a global conversation error; the method itself.
 func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	parseErr := r.ParseForm()
 	method := strings.TrimPrefix(r.URL.Path, APIPath)
@@ -193,7 +245,12 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.mu.Lock()
+	id, authError := s.identify(r)
+	r = r.WithContext(context.WithValue(r.Context(), identityKey{}, id))
 	entry := Request{
+		TokenName: id.name,
+		TeamID:    id.teamID(),
+		UserID:    id.user,
 		Seq:       len(s.log) + 1,
 		Method:    method,
 		At:        s.now(),
@@ -209,10 +266,14 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		Types:     r.Form.Get(ParamTypes),
 	}
 	s.counts[method]++
+	if s.tokenCounts[id.name] == nil {
+		s.tokenCounts[id.name] = map[string]int{}
+	}
+	s.tokenCounts[id.name][method]++
 	if method == MethodUsersInfo && entry.User != "" {
 		s.askedUsers[entry.User] = true
 	}
-	status, header, body := s.answer(method, r, parseErr, &entry)
+	status, header, body := s.answer(method, r, parseErr, authError, &entry)
 	entry.Status = status
 	s.log = append(s.log, entry)
 	s.mu.Unlock()
@@ -226,7 +287,7 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 // answer decides the response; s.mu is held. It sets entry.Error.
-func (s *Server) answer(method string, r *http.Request, parseErr error, entry *Request) (int, map[string]string, []byte) {
+func (s *Server) answer(method string, r *http.Request, parseErr error, authError string, entry *Request) (int, map[string]string, []byte) {
 	h, served := handlers[method]
 	if !served {
 		s.unknown = append(s.unknown, method)
@@ -241,8 +302,20 @@ func (s *Server) answer(method string, r *http.Request, parseErr error, entry *R
 		f.remaining--
 		return s.errorResponse(f.value, nil, ErrInternal, entry)
 	}
-	if code := s.checkToken(r); code != "" {
-		return s.errorResponse(http.StatusOK, nil, code, entry)
+	if authError != "" {
+		return s.errorResponse(http.StatusOK, nil, authError, entry)
+	}
+	if f := s.scopedFault(requestIdentity(r).name, method, entry.Channel); f != nil {
+		entry.Error = f.Error
+		env := map[string]any{"ok": false, "error": f.Error}
+		if f.Needed != nil {
+			env["needed"] = f.Needed
+		}
+		header := map[string]string{}
+		if f.RetryAfter != nil {
+			header[HeaderRetryAfter] = *f.RetryAfter
+		}
+		return f.Status, header, mustJSON(env)
 	}
 	if parseErr != nil {
 		return s.errorResponse(http.StatusOK, nil, ErrInvalidArguments, entry)
@@ -267,26 +340,92 @@ func (s *Server) errorResponse(status int, header map[string]string, code string
 	return status, header, mustJSON(map[string]any{"ok": false, "error": code})
 }
 
-// checkToken returns "" for an accepted token, else Slack's auth error.
-// The token comes from `Authorization: Bearer …` or the `token`
-// parameter, as Slack accepts both.
-func (s *Server) checkToken(r *http.Request) string {
-	tok := ""
+// Token associates a runtime credential with a safe name and a bot identity.
+// Names must be unique and must never contain a credential. Value is input only.
+type Token struct {
+	Value  string `json:"-"`
+	Name   string
+	TeamID string
+	UserID string
+}
+
+// String and GoString return the fixed credential marker.
+func (Token) String() string   { return "[credential]" }
+func (Token) GoString() string { return "[credential]" }
+
+// Format writes only the fixed marker for every formatting verb and flag,
+// including non-string verbs that bypass String and GoString.
+func (Token) Format(f fmt.State, _ rune) {
+	_, _ = io.WriteString(f, "[credential]") // fmt owns output errors
+}
+
+// Fixed observation names for legacy and unrecognized credentials.
+const (
+	OwnerTokenName   = "owner"
+	UnknownTokenName = "unknown"
+)
+
+type identityKey struct{}
+type identity struct {
+	name     string
+	user     string
+	st       *state
+	legacy   bool
+	cursorID int
+}
+
+func (id *identity) teamID() string {
+	if id.st == nil {
+		return ""
+	}
+	return id.st.team.ID
+}
+func requestIdentity(r *http.Request) *identity {
+	return r.Context().Value(identityKey{}).(*identity)
+}
+
+// identify resolves a credential once, without mutating workspace or owner state.
+func (s *Server) identify(r *http.Request) (*identity, string) {
+	tok := r.Form.Get(ParamToken)
 	if h := r.Header.Get("Authorization"); h != "" {
 		tok = strings.TrimPrefix(h, "Bearer ")
-	} else {
-		tok = r.Form.Get(ParamToken)
+	}
+	id := &identity{name: UnknownTokenName}
+	if known := s.tokens[tok]; known != nil {
+		copy := *known
+		id = &copy
+		if id.legacy {
+			id.user = id.st.owner
+		}
 	}
 	switch {
 	case tok == "":
-		return ErrNotAuthed
+		return id, ErrNotAuthed
 	case s.revoked[tok]:
-		return ErrTokenRevoked
+		return id, ErrTokenRevoked
 	case s.valid[tok]:
-		return ""
+		return id, ""
 	default:
-		return ErrInvalidAuth
+		return id, ErrInvalidAuth
 	}
+}
+
+// TokenCount counts every request presented with the named token, including failures.
+func (s *Server) TokenCount(name, method string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.tokenCounts[name][method]
+}
+
+// TokenCounts returns a copy of the named token's per-method counts.
+func (s *Server) TokenCounts(name string) map[string]int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := map[string]int{}
+	for method, count := range s.tokenCounts[name] {
+		out[method] = count
+	}
+	return out
 }
 
 // mustJSON marshals v, which is always built from JSON-safe values.

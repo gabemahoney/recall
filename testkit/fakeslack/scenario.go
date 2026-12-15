@@ -357,3 +357,57 @@ func AttributionScenario() Scenario {
 	)
 	return sc
 }
+
+// BotScenario extends the default through DMListScenario with two Readers
+// (UserDMBotPublic and UserDMBotPrivate), shared public/private/group-DM
+// memberships, an exclusive public channel, an archived shared channel and
+// a self-DM. DMBotToBot is shared with caller-relative partners. A second
+// workspace has BotWorkspaceUser, BotWorkspaceBot and BotWorkspaceChannel,
+// plus overlapping channel/user/bot IDs with distinct data to check isolation.
+// No default scenario entry changes unless this variant is requested.
+func BotScenario() Scenario {
+	sc := DMListScenario()
+	for i := range sc.Conversations {
+		c := &sc.Conversations[i]
+		switch c.ID {
+		case ChannelPublic:
+			c.Members = append(c.Members, UserDMBotPrivate)
+		case ChannelPrivate:
+			c.Members = append(c.Members, UserDMBotPublic)
+		}
+	}
+	sc.Conversations = append(sc.Conversations,
+		Conversation{ID: BotChannelExclusive, Name: BotChannelExclusiveName, Kind: KindPublic, Members: []string{UserDMBotPublic}},
+		Conversation{ID: BotChannelArchived, Name: BotChannelArchivedName, Kind: KindPublic, Archived: true, Members: []string{UserDMBotPublic, UserDMBotPrivate}},
+		Conversation{ID: BotDMSelf, Kind: KindIM, Members: []string{UserDMBotPublic, UserDMBotPublic}},
+	)
+	for _, entry := range []struct {
+		key     MessageKey
+		channel string
+	}{
+		{MsgBotExclusive, BotChannelExclusive}, {MsgBotArchived, BotChannelArchived}, {MsgBotSelf, BotDMSelf},
+	} {
+		sc.Messages = append(sc.Messages, Message{Key: entry.key, Channel: entry.channel, User: UserDMBotPublic,
+			Offset: -hour, Text: text(TokenPublic, entry.key)})
+	}
+	sc.Workspaces = []Scenario{{
+		Team: Team{ID: BotTeamID, Name: BotTeamName, Domain: BotTeamDomain},
+		Users: []User{
+			{ID: BotWorkspaceUser, Username: BotWorkspaceUsername, IsBot: true, BotID: BotWorkspaceBot},
+			{ID: UserDisplay, Username: BotWorkspaceUsername},
+		},
+		Bots: []Bot{
+			{ID: BotWorkspaceBot, Name: BotWorkspaceBotName, UserID: BotWorkspaceUser},
+			{ID: BotNoUser, Name: BotWorkspaceBotName},
+		},
+		Conversations: []Conversation{
+			{ID: BotWorkspaceChannel, Name: BotWorkspaceChannelName, Kind: KindPublic, Members: []string{BotWorkspaceUser}},
+			{ID: ChannelPublic, Name: BotWorkspaceChannelName, Kind: KindPublic, Members: []string{BotWorkspaceUser}},
+		},
+		Messages: []Message{
+			{Key: MsgBotWorkspace, Channel: BotWorkspaceChannel, User: BotWorkspaceUser, Offset: -hour, Text: text(TokenPublic, MsgBotWorkspace)},
+			{Key: MsgBotWorkspaceShared, Channel: ChannelPublic, User: BotWorkspaceUser, Offset: -hour, Text: BotWorkspaceSharedText},
+		},
+	}}
+	return sc
+}

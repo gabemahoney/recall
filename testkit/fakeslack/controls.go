@@ -1,8 +1,10 @@
 package fakeslack
 
 import (
+	"encoding/json"
 	"net/http"
 	"sort"
+	"strings"
 	"testing"
 )
 
@@ -242,28 +244,31 @@ func (s *Server) SetOwner(tb testing.TB, id string) {
 	s.st.owner = s.user(tb, id).ID
 }
 
-// AddMember adds a user to a conversation's members.
-func (s *Server) AddMember(tb testing.TB, channel, user string) {
+// AddMember adds a user to a conversation's members. An optional team ID
+// selects a workspace; omitting it selects Scenario.Team.
+func (s *Server) AddMember(tb testing.TB, channel, user string, teamID ...string) {
 	tb.Helper()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.conv(tb, channel).members[s.user(tb, user).ID] = true
+	s.workspaceConv(tb, channel, teamID).members[s.workspaceUser(tb, user, teamID).ID] = true
 }
 
-// RemoveMember removes a user from a conversation's members.
-func (s *Server) RemoveMember(tb testing.TB, channel, user string) {
+// RemoveMember removes a user from a conversation's members, optionally
+// selecting a workspace by team ID as in AddMember.
+func (s *Server) RemoveMember(tb testing.TB, channel, user string, teamID ...string) {
 	tb.Helper()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	delete(s.conv(tb, channel).members, s.user(tb, user).ID)
+	delete(s.workspaceConv(tb, channel, teamID).members, s.workspaceUser(tb, user, teamID).ID)
 }
 
-// Members returns a conversation's current members, sorted.
-func (s *Server) Members(tb testing.TB, channel string) []string {
+// Members returns a conversation's current members, sorted, optionally
+// selecting a workspace by team ID as in AddMember.
+func (s *Server) Members(tb testing.TB, channel string, teamID ...string) []string {
 	tb.Helper()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	cs := s.conv(tb, channel)
+	cs := s.workspaceConv(tb, channel, teamID)
 	out := make([]string, 0, len(cs.members))
 	for id := range cs.members {
 		out = append(out, id)
@@ -326,6 +331,7 @@ func (s *Server) AcceptToken(tb testing.TB, token string) {
 		tb.Fatalf("fakeslack.AcceptToken: the token is empty or was revoked")
 	}
 	s.valid[token] = true
+	s.tokens[token] = &identity{name: OwnerTokenName, st: s.st, legacy: true}
 }
 
 // SetConversationError makes method answer the Slack error code (for
@@ -404,4 +410,222 @@ func (s *Server) channelMethod(tb testing.TB, control, method string) {
 	if !channelMethods[method] {
 		tb.Fatalf("fakeslack.%s: %q takes no channel, so a per-conversation error could never fire", control, method)
 	}
+}
+
+// AcceptBotToken accepts a named runtime token. Repeating the same value for
+// the same bot/team retains its original observation name and cursor identity.
+// Distinct values require distinct names, including after revocation.
+func (s *Server) AcceptBotToken(tb testing.TB, token Token) {
+	tb.Helper()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.acceptBotToken(tb, token)
+}
+
+func (s *Server) acceptBotToken(tb testing.TB, token Token) {
+	tb.Helper()
+	st := s.workspaces[token.TeamID]
+	if token.Value == "" || token.Name == "" || token.Name == OwnerTokenName || token.Name == UnknownTokenName ||
+		strings.Contains(token.Name, token.Value) || s.revoked[token.Value] || st == nil || st.users[token.UserID] == nil || !st.users[token.UserID].IsBot {
+		tb.Fatalf("fakeslack.AcceptBotToken: invalid credential, safe name or bot identity")
+	}
+	if old := s.tokens[token.Value]; old != nil {
+		if old.legacy || old.st != st || old.user != token.UserID {
+			tb.Fatalf("fakeslack.AcceptBotToken: credential already has another identity")
+		}
+		return
+	}
+	for value, id := range s.tokens {
+		if id.name == token.Name || strings.Contains(token.Name, value) || strings.Contains(id.name, token.Value) {
+			tb.Fatalf("fakeslack.AcceptBotToken: duplicate or unsafe observation name")
+		}
+	}
+	s.nextTokenID++
+	s.tokens[token.Value] = &identity{name: token.Name, user: token.UserID, st: st, cursorID: s.nextTokenID}
+	s.valid[token.Value] = true
+}
+
+// RevokeNamedToken revokes just name, retaining its identity for failed counts.
+func (s *Server) RevokeNamedToken(tb testing.TB, name string) {
+	tb.Helper()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.revokeNamedToken(tb, name)
+}
+
+func (s *Server) revokeNamedToken(tb testing.TB, name string) {
+	tb.Helper()
+	for value, id := range s.tokens {
+		if id.name == name && !id.legacy {
+			s.revoked[value] = true
+			delete(s.valid, value)
+			return
+		}
+	}
+	tb.Fatalf("fakeslack: unknown named bot token")
+}
+
+// RotateToken accepts replacement then revokes only oldName atomically.
+// The replacement must be a fresh value/name; its bot and workspace may differ.
+func (s *Server) RotateToken(tb testing.TB, oldName string, replacement Token) {
+	tb.Helper()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.namedToken(tb, oldName)
+	if s.tokens[replacement.Value] != nil {
+		tb.Fatalf("fakeslack.RotateToken: replacement must be fresh")
+	}
+	s.acceptBotToken(tb, replacement)
+	s.revokeNamedToken(tb, oldName)
+}
+
+// TokenFault describes a scoped error envelope. Status zero means HTTP 200.
+// RetryAfter nil omits the header; a pointer supplies its exact value, including
+// an empty or unusable value. Needed nil omits the field; other JSON values are
+// served verbatim, allowing malformed scope lists. Supply no secrets here.
+type TokenFault struct {
+	Status     int
+	Error      string
+	RetryAfter *string
+	Needed     any
+}
+
+type faultKey struct{ method, channel string }
+type tokenFault struct {
+	TokenFault
+	remaining int // -1 is persistent
+}
+
+// SetTokenFault sets a persistent fault for name/method and optional channel
+// (empty matches the whole method). Clear it with ClearTokenFault.
+func (s *Server) SetTokenFault(tb testing.TB, name, method, channel string, fault TokenFault) {
+	tb.Helper()
+	s.setTokenFault(tb, name, method, channel, -1, fault)
+}
+
+// TokenFaultNext replaces a scoped fault with exactly n responses; zero clears it.
+func (s *Server) TokenFaultNext(tb testing.TB, name, method, channel string, n int, fault TokenFault) {
+	tb.Helper()
+	if n < 0 {
+		tb.Fatalf("fakeslack.TokenFaultNext: negative count")
+	}
+	if n == 0 {
+		s.ClearTokenFault(tb, name, method, channel)
+		return
+	}
+	s.setTokenFault(tb, name, method, channel, n, fault)
+}
+
+func (s *Server) setTokenFault(tb testing.TB, name, method, channel string, n int, fault TokenFault) {
+	tb.Helper()
+	s.servedMethod(tb, method)
+	if channel != "" {
+		s.channelMethod(tb, "SetTokenFault", method)
+	}
+	if fault.Status == 0 {
+		fault.Status = http.StatusOK
+	}
+	if fault.Status < 200 || fault.Status > 599 || fault.Error == "" {
+		tb.Fatalf("fakeslack.SetTokenFault: invalid status or empty error")
+	}
+	if fault.RetryAfter != nil {
+		value := *fault.RetryAfter
+		fault.RetryAfter = &value
+	}
+	if fault.Needed != nil {
+		data, err := json.Marshal(fault.Needed)
+		if err != nil {
+			tb.Fatalf("fakeslack.SetTokenFault: needed is not JSON")
+		}
+		fault.Needed = json.RawMessage(data)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.namedToken(tb, name)
+	if s.tokenFaults[name] == nil {
+		s.tokenFaults[name] = map[faultKey]*tokenFault{}
+	}
+	s.tokenFaults[name][faultKey{method, channel}] = &tokenFault{TokenFault: fault, remaining: n}
+}
+
+// ClearTokenFault removes only the specified scoped fault, leaving peers alone.
+func (s *Server) ClearTokenFault(tb testing.TB, name, method, channel string) {
+	tb.Helper()
+	s.servedMethod(tb, method)
+	if channel != "" {
+		s.channelMethod(tb, "ClearTokenFault", method)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.namedToken(tb, name)
+	delete(s.tokenFaults[name], faultKey{method, channel})
+}
+
+// RepeatListingCursor makes the next n continuation pages for name repeat their
+// incoming users.conversations cursor. Zero clears it; first pages are unchanged.
+func (s *Server) RepeatListingCursor(tb testing.TB, name string, n int) {
+	tb.Helper()
+	if n < 0 {
+		tb.Fatalf("fakeslack.RepeatListingCursor: negative count")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.namedToken(tb, name)
+	s.repeatLists[name] = n
+}
+
+func (s *Server) namedToken(tb testing.TB, name string) *identity {
+	tb.Helper()
+	for _, id := range s.tokens {
+		if id.name == name && !id.legacy {
+			return id
+		}
+	}
+	tb.Fatalf("fakeslack: unknown named bot token")
+	return nil
+}
+
+// scopedFault consumes channel-specific faults before method-wide ones.
+func (s *Server) scopedFault(name, method, channel string) *TokenFault {
+	keys := []faultKey{{method, channel}}
+	if channel != "" {
+		keys = append(keys, faultKey{method, ""})
+	}
+	for _, key := range keys {
+		f := s.tokenFaults[name][key]
+		if f != nil && f.remaining != 0 {
+			if f.remaining > 0 {
+				f.remaining--
+			}
+			return &f.TokenFault
+		}
+	}
+	return nil
+}
+
+func (s *Server) workspace(tb testing.TB, teamID []string) *state {
+	tb.Helper()
+	if len(teamID) == 0 {
+		return s.st
+	}
+	if len(teamID) != 1 || s.workspaces[teamID[0]] == nil {
+		tb.Fatalf("fakeslack: unknown workspace")
+	}
+	return s.workspaces[teamID[0]]
+}
+func (s *Server) workspaceUser(tb testing.TB, user string, teamID []string) *User {
+	tb.Helper()
+	u := s.workspace(tb, teamID).users[user]
+	if u == nil {
+		tb.Fatalf("fakeslack: unknown workspace user")
+	}
+	return u
+}
+func (s *Server) workspaceConv(tb testing.TB, channel string, teamID []string) *convState {
+	tb.Helper()
+	cs := s.workspace(tb, teamID).convs[channel]
+	if cs == nil {
+		tb.Fatalf("fakeslack: unknown workspace conversation")
+	}
+	return cs
 }

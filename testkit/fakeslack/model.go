@@ -167,8 +167,12 @@ type Message struct {
 // the default scenario data; a test may extend a copy before Start, using
 // constants only.
 type Scenario struct {
-	Team Team
-	// Owner is the token owner's user ID, reported by auth.test.
+	// Workspaces adds independent workspaces; each has its own IDs and data.
+	// Nested Workspaces are not supported.
+	Workspaces []Scenario
+	Team       Team
+	// Owner is the legacy token owner reported by auth.test. It may be empty
+	// for a workspace used only by named bot tokens.
 	Owner         string
 	Users         []User
 	Bots          []Bot
@@ -187,6 +191,10 @@ type Scenario struct {
 // caller.
 func (sc Scenario) clone() Scenario {
 	out := sc
+	out.Workspaces = make([]Scenario, len(sc.Workspaces))
+	for i, workspace := range sc.Workspaces {
+		out.Workspaces[i] = workspace.clone()
+	}
 	out.Users = append([]User(nil), sc.Users...)
 	out.Bots = append([]Bot(nil), sc.Bots...)
 	out.Conversations = make([]Conversation, len(sc.Conversations))
@@ -274,7 +282,7 @@ func newState(sc Scenario, anchor time.Time) (*state, error) {
 		}
 		st.users[u.ID] = &u
 	}
-	if st.users[sc.Owner] == nil {
+	if sc.Owner != "" && st.users[sc.Owner] == nil {
 		return nil, fmt.Errorf("owner %q is not a scenario user", sc.Owner)
 	}
 	for i := range sc.Bots {
@@ -450,12 +458,6 @@ func (st *state) tombstone(cs *convState, ms *msgState) bool {
 // not deleted unless it is a tombstone.
 func (st *state) served(cs *convState, ms *msgState) bool {
 	return ms.revealed && !ms.hidden && (!ms.deleted || st.tombstone(cs, ms))
-}
-
-// canSee reports whether the current token owner can read cs: a public
-// channel always, any other kind only as a member.
-func (st *state) canSee(cs *convState) bool {
-	return !cs.Kind.isPrivateKind() || cs.members[st.owner]
 }
 
 // formatTS renders microseconds since the epoch as a Slack ts.
