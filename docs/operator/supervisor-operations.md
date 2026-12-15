@@ -9,7 +9,9 @@ command reference is
 and the design is in the [supervisor architecture](../architecture/supervisor.md).
 
 Requirements: bash 5.1 or newer as the first `bash` on
-`/usr/local/bin:/usr/bin:/bin`, and `flock` and `setsid` from util-linux.
+`/usr/local/bin:/usr/bin:/bin`, GNU coreutils (including `timeout`), and
+`flock` and `setsid` from util-linux. `systemctl` and `systemd-run` are
+optional; cgroup isolation needs both and a reachable systemd user manager.
 Check the bash version with:
 
 ```
@@ -24,13 +26,25 @@ Start the supervisor with the start command, installed beside `recall`:
 ~/.local/bin/recall-supervise-start
 ```
 
-It clears the stop marker, starts the respawn loop detached in a new session
-with a [minimal environment](#start-command-environment), and returns at
-once, printing
-`recall-supervise-start: started the recall respawn loop in a new session (log: <path>)`.
+It clears the stop marker and starts the respawn loop detached in a new
+session with a [minimal environment](#start-command-environment). Once the
+loop holds its lock, it prints:
+
+```
+recall-supervise-start: started the recall respawn loop in a new session (scope: <unit>; log: <path>)
+```
+
+For placement and its limits, see [Respawn loop](#respawn-loop).
+When cgroup isolation is unavailable, it prints one warning on stderr and
+uses the direct launch, whose success line
+is `recall-supervise-start: started the recall respawn loop in a new session (log: <path>)`.
 The loop runs `recall supervise run`, which launches the
 [children](#children-and-start-order). When a loop is already running, it
 prints that it `keeps running and nothing new was started`, and exits 0.
+That path makes no manager calls, emits no isolation warning and does not
+move the existing loop. A new start waits up to 5 s for the loop's lock;
+each manager query or scope launch has its own 5 s timeout plus 1 s kill
+grace. A placement error exits 1; inspect it as described under [Logs](#logs).
 
 Stop the loop, the supervisor and everything it started:
 
@@ -113,6 +127,21 @@ Start the loop only with the start command, never by running
 `recall-supervise-loop` yourself: the start command clears the stop marker
 and detaches the loop with the minimal environment.
 
+For both manual starts and desktop autostart, a reachable systemd user
+manager places the new loop in a fresh scope under `background.slice`
+before detachment. The loop, supervisor and children then survive a kill
+of the starter's cgroup, including one by systemd-oomd, provided the kill
+does not also target recall's scope or a common ancestor. This adds no
+outer restart policy: a killed loop is not restarted.
+
+If either optional client is missing or the manager query fails or times
+out, stderr contains `warning: cgroup isolation is unavailable`. The start
+command uses `setsid` alone: recall survives terminal hangup, but a kill of
+the starting cgroup also kills recall. If a reachable manager refuses
+placement or its client setup fails, start exits nonzero without attempting
+a direct fallback. A timeout can leave startup unconfirmed; inspect the
+scope and lock state before retrying.
+
 ## Autostart at login
 
 `make install` puts `recall-supervise.desktop` in `~/.config/autostart/`
@@ -120,6 +149,10 @@ and detaches the loop with the minimal environment.
 login. It runs the start command, so a `recall supervise stop` lasts until
 your next login. To keep recall from starting at login, delete the file;
 the next `make install` puts it back.
+
+This is graphical-login autostart only. Scope placement does not enable
+boot or no-login startup, enable lingering, or promise survival across
+user-manager shutdown, logout of all user sessions or reboot.
 
 ## Start command environment
 
@@ -153,6 +186,13 @@ the shell or session that ran the start command. Its environment holds only:
 
 A login start uses the desktop session's environment, not your shell's: set
 what it needs there, and prefer `serve.state_dir` over `RECALL_STATE_DIR`.
+
+Only the start command's systemd clients receive `XDG_RUNTIME_DIR` and
+`DBUS_SESSION_BUS_ADDRESS`, when nonempty, alongside `HOME` and fixed `PATH`
+and `LANG` in a separate environment built from empty. Neither connection
+variable nor any manager-added environment reaches the loop, supervisor or
+serve. The start command neither imports nor changes the manager-wide
+environment.
 
 ## Run in the foreground
 
@@ -379,6 +419,14 @@ The respawn loop's log is `loop.log` in the control directory
 (`${XDG_STATE_HOME:-$HOME/.local/state}/recall/supervisor/loop.log`): the
 loop's starts, relaunch decisions and exits, plus anything the supervisor
 writes to its stdout and stderr, such as a `supervisor.yaml` refusal line.
+
+Start-command warnings and errors go to its stderr. A `cgroup placement
+failed` error names the scope, the failing client operation or exit status,
+whether `loop.lock` is held or startup is unconfirmed, and the loop log.
+Inspect `systemctl --user status <unit>` and that log before another start;
+a client timeout does not prove that no loop started. To diagnose the
+degraded warning, check both clients are on the caller's `PATH` and run
+`systemctl --user show --property=Version --value` in the same session.
 
 Each log rotates at 4 MB into `<name>.log.1` (newest) to `<name>.log.3`
 (oldest), so a log keeps at most four files. All recall-supervised logs

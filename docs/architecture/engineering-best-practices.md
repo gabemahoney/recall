@@ -218,7 +218,12 @@ entries the loader lists); the supervisor control directory,
 `$XDG_STATE_HOME/recall/supervisor` (or `~/.local/state/recall/supervisor`);
 and `/proc` (`/proc/<pid>/stat`, `/proc/<pid>/fd`, `/proc/net/tcp` and
 `/proc/net/tcp6`), to check a child's start identity and which process owns a
-port. It reads no other program's files, directories or environment variables.
+port. The sole exception is `deploy/recall-supervise-start`: it may query and
+use the systemd user-manager client, reading `XDG_RUNTIME_DIR` and
+`DBUS_SESSION_BUS_ADDRESS` only for those calls. Neither variable reaches the
+loop, supervisor or serve. This grants no other reads of another program's
+files, directories or environment variables, including the manager's
+environment.
 
 Enforcement:
 

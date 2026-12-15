@@ -49,6 +49,8 @@ Alongside the binary, install puts in place everything the
   so installing while the supervisor runs is safe.
 - The autostart entry's `Exec` line names the installed start command by its
   absolute path.
+- [Cgroup placement](supervisor-operations.md#respawn-loop) is optional and
+  happens at start time; install creates no systemd unit and activates none.
 - `supervisor.yaml` is created only when nothing is at the config path. An
   existing file is never overwritten:
   install prints `install: kept the existing <path> (never overwritten)`.

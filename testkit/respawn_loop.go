@@ -16,6 +16,9 @@ package testkit
 //     deploy bytes) into a test-owned bin directory, beside a `recall`
 //     symlink to the hook binary, so the start command's documented
 //     no-argument form runs the hook binary;
+//   - injects test-owned systemd clients for start-command runs (reachable
+//     by default), never the developer's user manager; SetSystemd controls
+//     availability, placement refusal and legacy argument handling;
 //   - starts a loop directly (StartLoop, StartLoopScript, StartLoopBinary:
 //     the test's own child, in a new session, with RespawnLoopTiming's
 //     test-only timing overrides) or through the start command
@@ -188,6 +191,9 @@ type RespawnLoopKit struct {
 	tb testing.TB
 	h  *SupervisorHarness
 
+	// Systemd is the start command's test-owned user-manager boundary.
+	Systemd *RespawnLoopSystemd
+
 	// BinDir holds LoopScript, StartCommand and a `recall` symlink to the
 	// harness's hook binary.
 	BinDir, LoopScript, StartCommand string
@@ -336,8 +342,257 @@ func NewRespawnLoopKit(h *SupervisorHarness) *RespawnLoopKit {
 	if err := os.Symlink(h.Bins.RecallHook, filepath.Join(k.BinDir, respawnLoopRecallLink)); err != nil {
 		tb.Fatalf("testkit.NewRespawnLoopKit: %v", err)
 	}
+	k.SetSystemd(RespawnLoopSystemdOptions{Reachable: true})
 	tb.Cleanup(k.reap)
 	return k
+}
+
+// RespawnLoopSystemdOptions controls the optional manager boundary. Legacy
+// models systemd 249, before --expand-environment=no; otherwise it models 254.
+type RespawnLoopSystemdOptions struct {
+	Reachable, RefuseScope, Legacy bool
+	// MissingClients restricts PATH to required start-command tools only.
+	MissingClients bool
+	// Hangs ignore TERM, exercising the client's timeout and kill grace.
+	HangQuery, FailHelp, HangScope bool
+	// LaunchBeforeHang models a timed-out client whose scope already started.
+	LaunchBeforeHang bool
+}
+
+// RespawnLoopSystemd records only client argv and the two connection variables.
+// It never creates a real scope; process ownership stays with RespawnLoopKit.
+type RespawnLoopSystemd struct {
+	tb  testing.TB
+	dir string
+	// onlyPath excludes both optional clients, including the real host's.
+	onlyPath string
+}
+
+// SetSystemd installs stand-ins on the start command's PATH. Call before the
+// first start. A kit defaults to reachable modern systemd, with no real bus.
+func (k *RespawnLoopKit) SetSystemd(o RespawnLoopSystemdOptions) *RespawnLoopSystemd {
+	k.tb.Helper()
+	m := &RespawnLoopSystemd{tb: k.tb, dir: filepath.Join(k.h.Root, "systemd-client")}
+	if err := os.MkdirAll(filepath.Join(m.dir, "runtime"), 0o700); err != nil {
+		k.tb.Fatal(err)
+	}
+	probeExit, scopeExit, version := 1, 0, 254
+	if o.Reachable {
+		probeExit = 0
+	}
+	if o.RefuseScope {
+		scopeExit = 1
+	}
+	if o.Legacy {
+		version = 249
+	}
+	header := "#!/bin/bash\nset -eu\ndir=" + shellQuote(m.dir) + "\n"
+	header += `printf '%s\n' "$BASHPID" >> "$dir/client.pids"
+hang_client() {
+  printf '%s\n' "$1" >> "$dir/hangs"
+  exec 8<> "$dir/hang.fifo"
+  trap '' TERM
+  # A blocking bash builtin creates no sleeper child for timeout to orphan.
+  read -r -t 60 -u 8 unused
+  exit 98
+}
+`
+	if o.HangQuery || o.HangScope {
+		if err := syscall.Mkfifo(filepath.Join(m.dir, "hang.fifo"), 0o600); err != nil {
+			k.tb.Fatal(err)
+		}
+	}
+	setsidPath, err := exec.LookPath("setsid")
+	if err != nil {
+		k.tb.Fatal(err)
+	}
+	setsidPath, err = filepath.Abs(setsidPath)
+	if err != nil {
+		k.tb.Fatal(err)
+	}
+	// Record launch attempts too: loop.lock could hide an exposed second
+	// launch by rejecting it before it ever writes a loop start line.
+	detach := "#!/bin/bash\nset -eu\ndir=" + shellQuote(m.dir) + "\n" +
+		`printf '%s\n' "${RECALL_TEST_SCOPE_ENTERED-direct}" >> "$dir/placements"` + "\nexec " + shellQuote(setsidPath) + " \"$@\"\n"
+	if err := WriteExecutable(filepath.Join(m.dir, "setsid"), []byte(detach), 0o755); err != nil {
+		k.tb.Fatal(err)
+	}
+	if o.MissingClients {
+		m.onlyPath = filepath.Join(m.dir, "required-tools")
+		if err := os.Mkdir(m.onlyPath, 0o700); err != nil {
+			k.tb.Fatal(err)
+		}
+		for _, tool := range []string{"bash", "env", "flock", "setsid", "timeout", "mkdir", "true", "sleep", "rm"} {
+			path, err := exec.LookPath(tool)
+			if err != nil {
+				k.tb.Fatal(err)
+			}
+			path, err = filepath.Abs(path)
+			if err != nil {
+				k.tb.Fatal(err)
+			}
+			if tool == "setsid" {
+				path = filepath.Join(m.dir, "setsid")
+			}
+			if err := os.Symlink(path, filepath.Join(m.onlyPath, tool)); err != nil {
+				k.tb.Fatal(err)
+			}
+		}
+	}
+	connection := `printf '%s\0' "XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR-}" "DBUS_SESSION_BUS_ADDRESS=${DBUS_SESSION_BUS_ADDRESS-}" > "$dir/connection"` + "\n"
+	probe := header + `printf '%s\0' "$@" '' >> "$dir/probe.argv"
+if [[ "$*" != '--user show --property=Version --value' ]]; then
+  printf '%s\n' 'test systemctl: unexpected query' >&2
+  exit 97
+fi
+` + connection
+	if o.HangQuery {
+		probe += "hang_client query\n"
+	}
+	probe += fmt.Sprintf("exit %d\n", probeExit)
+	run := header + fmt.Sprintf("version=%d\nscope_exit=%d\n", version, scopeExit)
+	if o.FailHelp {
+		run += "if [[ ${1-} == --help ]]; then exit 1; fi\n"
+	}
+	run += `case "${1-}" in
+  --version) printf 'systemd %s\n' "$version"; exit 0 ;;
+  --help)
+    if ((version >= 254)); then printf '%s\n' ' --expand-environment=BOOL'; fi
+    exit 0 ;;
+esac
+printf '%s\0' "$@" '' >> "$dir/scope.argv"
+` + connection + `if ((scope_exit)); then
+  printf '%s\n' 'test systemd-run: scope creation refused' >&2
+  exit "$scope_exit"
+fi
+literal=0
+while (($#)); do
+  case "$1" in
+    --expand-environment=no) literal=1; shift ;;
+    --user|--scope|--no-ask-password|--quiet|--collect|--unit=*|--slice=*|--description=*) shift ;;
+    --) shift; break ;;
+    -*) printf '%s\n' 'test systemd-run: unexpected option' >&2; exit 97 ;;
+    *) break ;;
+  esac
+done
+if ((version >= 254 && !literal)); then
+  printf '%s\n' 'test systemd-run: environment expansion was not disabled' >&2
+  exit 97
+fi
+`
+	if o.HangScope {
+		if o.LaunchBeforeHang {
+			run += `RECALL_TEST_SCOPE_ENTERED=scope INVOCATION_ID=test-manager-invocation DISPLAY=:test-manager "$@"
+lock_path=` + shellQuote(k.LockPath) + `
+deadline=$((SECONDS + 30))
+while ((SECONDS < deadline)); do
+  if flock -n -E 75 "$lock_path" true; then
+    sleep 0.02
+  else
+    status=$?
+    if ((status == 75)); then break; fi
+    exit 97
+  fi
+done
+`
+		}
+		run += "hang_client scope\n"
+	}
+	// Model environment a real manager can add. The loop's env -i must drop it.
+	run += "RECALL_TEST_SCOPE_ENTERED=scope INVOCATION_ID=test-manager-invocation DISPLAY=:test-manager exec \"$@\"\n"
+	for name, script := range map[string]string{"systemctl": probe, "systemd-run": run} {
+		if err := WriteExecutable(filepath.Join(m.dir, name), []byte(script), 0o755); err != nil {
+			k.tb.Fatal(err)
+		}
+	}
+	k.tb.Cleanup(m.reapClients)
+	k.Systemd = m
+	return m
+}
+
+// ScopeCalls returns the exact argv of every attempted scope creation, excluding
+// help/version probes. An empty argument terminates each NUL-delimited record.
+func (m *RespawnLoopSystemd) ScopeCalls() [][]string {
+	m.tb.Helper()
+	return m.calls("scope.argv")
+}
+
+// QueryCalls returns the exact argv of every manager reachability query.
+func (m *RespawnLoopSystemd) QueryCalls() [][]string {
+	m.tb.Helper()
+	return m.calls("probe.argv")
+}
+
+// ClientHangs returns which injected waits were reached, without timing guesses.
+func (m *RespawnLoopSystemd) ClientHangs() []string {
+	m.tb.Helper()
+	return strings.Fields(readFileOrEmpty(filepath.Join(m.dir, "hangs")))
+}
+
+// LaunchPlacements reports every setsid attempt, including attempts the loop
+// lock would reject: scope (through the fake manager) or direct (fallback).
+func (m *RespawnLoopSystemd) LaunchPlacements() []string {
+	m.tb.Helper()
+	return strings.Fields(readFileOrEmpty(filepath.Join(m.dir, "placements")))
+}
+
+func (m *RespawnLoopSystemd) calls(name string) [][]string {
+	m.tb.Helper()
+	var calls [][]string
+	var args []string
+	for _, arg := range m.readRecord(name) {
+		if arg == "" {
+			calls = append(calls, args)
+			args = nil
+		} else {
+			args = append(args, arg)
+		}
+	}
+	return calls
+}
+
+// Reap an injected hanging client even if the start-command backstop fires.
+// Validate its script path and start identity before signalling any PID.
+func (m *RespawnLoopSystemd) reapClients() {
+	for _, value := range strings.Fields(readFileOrEmpty(filepath.Join(m.dir, "client.pids"))) {
+		pid, err := strconv.Atoi(value)
+		if err != nil {
+			m.tb.Errorf("invalid systemd fixture client pid: %v", err)
+			continue
+		}
+		id, err := supervise.ProcessIdentity(pid)
+		if err != nil {
+			continue // The short-lived client has already exited.
+		}
+		args, err := ProcessCmdline(pid)
+		if err != nil || (!containsString(args, filepath.Join(m.dir, "systemctl")) && !containsString(args, filepath.Join(m.dir, "systemd-run"))) {
+			continue // A reused PID or a client already exec'd its launch command.
+		}
+		if ProcessMatches(pid, id) {
+			if err := syscall.Kill(pid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
+				m.tb.Errorf("reap systemd fixture client: %v", err)
+			}
+			WaitProcessGone(m.tb, pid, id, supervisorReapWait)
+		}
+	}
+}
+
+// ClientConnection returns the selected connection values seen by the client.
+func (m *RespawnLoopSystemd) ClientConnection() []string {
+	m.tb.Helper()
+	return m.readRecord("connection")
+}
+
+func (m *RespawnLoopSystemd) readRecord(name string) []string {
+	m.tb.Helper()
+	b, err := os.ReadFile(filepath.Join(m.dir, name))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		m.tb.Fatal(err)
+	}
+	return strings.Split(strings.TrimSuffix(string(b), "\x00"), "\x00")
 }
 
 // StartLoop starts the kit's loop script with the harness's hook binary
@@ -633,6 +888,23 @@ func (k *RespawnLoopKit) runStarting(cmd *exec.Cmd, startPath string, extraEnv [
 	}
 
 	cmd.Env = mergeEnv(k.h.Env(), extraEnv)
+	// The harness builds its environment from scratch. Pin manager discovery too,
+	// and always shadow both optional clients, including for installed scripts.
+	var callerPath string
+	for _, entry := range cmd.Env {
+		if value, ok := strings.CutPrefix(entry, "PATH="); ok {
+			callerPath = value
+		}
+	}
+	clientPath := k.Systemd.dir + ":" + callerPath
+	if k.Systemd.onlyPath != "" {
+		clientPath = k.Systemd.onlyPath
+	}
+	cmd.Env = mergeEnv(cmd.Env, []string{
+		"PATH=" + clientPath,
+		"XDG_RUNTIME_DIR=" + filepath.Join(k.Systemd.dir, "runtime"),
+		"DBUS_SESSION_BUS_ADDRESS=unix:path=" + filepath.Join(k.Systemd.dir, "runtime", "bus"),
+	})
 	k.requireSupervisedSidecarEnv(startPath, cmd.Env)
 	cmd.Dir = k.h.Root
 	var stdout, stderr bytes.Buffer

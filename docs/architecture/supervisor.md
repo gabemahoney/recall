@@ -266,7 +266,11 @@ login; the start command starts the respawn loop; the loop keeps
 `recall supervise run` running; the supervisor keeps its children running.
 Each layer restarts only the one below. The loop and start command are
 recall's own bash scripts (`deploy/recall-supervise-loop`,
-`deploy/recall-supervise-start`), depending on no other program's files.
+`deploy/recall-supervise-start`), depending on no other program's files
+except that only `deploy/recall-supervise-start` may query and use the
+systemd user-manager client. It reads `XDG_RUNTIME_DIR` and
+`DBUS_SESSION_BUS_ADDRESS` only for those calls; neither variable reaches
+the loop, supervisor or serve.
 
 - **Single instance.** The loop first takes an exclusive `flock` on
   `loop.lock`, waiting at most half a second (the start command probes the
@@ -303,13 +307,32 @@ recall's own bash scripts (`deploy/recall-supervise-loop`,
 - **Detached start with a minimal environment.** The start command clears
   the marker (first waiting, bounded, for a winding-down loop to release
   `loop.lock`), then starts the loop with `setsid`, stdio on `/dev/null`, and
-  an environment built from empty: a fixed `PATH` and `LANG`, `HOME`, the XDG
-  variables, `RECALL_STATE_DIR`, and exactly the variables the supervisor
-  passes to serve (§10), including the optional SQLite cache path. The
-  supervisor receives the loop's environment unchanged. Rationale: the loop
-  must outlive the session, carry none of its
-  secrets, and resolve the same directories and config as a later `stop` and
-  `status`; so a login start carries only what the desktop session sets.
+  an environment built from empty: a fixed `PATH` and `LANG`, `HOME`,
+  `XDG_STATE_HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `RECALL_STATE_DIR`,
+  and exactly the variables the supervisor passes to serve (§10), including
+  the optional SQLite cache path. The supervisor receives the loop's
+  environment unchanged. This detaches the
+  loop from the terminal without carrying session secrets, while resolving
+  the same directories and config as a later `stop` and `status`.
+- **Optional cgroup placement.** With both systemd clients present and a
+  successful `systemctl --user show --property=Version --value` query, the
+  start command enters a fresh `systemd-run --user --scope` in
+  `background.slice` before `setsid`. This separates the loop and its
+  descendants from the starter's cgroup. No persistent unit or restart
+  policy is installed; the scope lasts while any member remains. The client
+  environment is built from empty with `HOME`, fixed `PATH` and `LANG`, and
+  the two connection variables above when nonempty. The loop's later
+  `env -i` discards that environment and any manager additions. Arguments
+  remain literal: clients advertising `--expand-environment` get
+  `--expand-environment=no`; legacy scope clients receive the same argv
+  without that option. Each client call has a 5 s timeout and 1 s kill grace,
+  never a runtime limit on the loop. Missing clients or an unreachable
+  manager produce a warning and a direct `setsid` launch, which remains
+  exposed to a kill of the starter's cgroup. A reachable manager's setup or
+  placement failure is an error, with no direct fallback. An already-running
+  loop is neither queried for placement nor moved. Placement does not
+  protect against killing recall's own scope or a common ancestor, user
+  manager shutdown, all-user logout or reboot, and enables no boot start.
 - **The autostart entry runs the start command** and does nothing a manual
   start does not, so a login clears a previous stop.
 - **The loop's log** is `loop.log`, the `loop` writer of §11: rotated before

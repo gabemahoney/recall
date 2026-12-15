@@ -8,9 +8,9 @@ binaries. Semantic and hybrid search are unavailable; see the
 
 ## Install
 
-Use local Go 1.26.x, git, make and GNU coreutils, plus bash 5.1 or newer
-and util-linux's `flock` and `setsid` for the supervisor. The MCP check below
-also uses Python 3. Keep `~/.local/bin` on `PATH`.
+Use local Go 1.26.x, git, make and GNU coreutils (including `timeout`), plus
+bash 5.1 or newer and util-linux's `flock` and `setsid` for the supervisor.
+The MCP check below also uses Python 3. Keep `~/.local/bin` on `PATH`.
 
 Start from a clean recall checkout at local `main`'s commit or an annotated
 release tag, following the [install contract](install.md). In that checkout,

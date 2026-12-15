@@ -25,8 +25,9 @@ enable semantic search with an NVIDIA GPU (whole or a MIG slice).
 Choose your GPU-Class row in the [Model Guide](docs/operator/model-guide.md#suggestions)
 for the batch limit and chunker placement used below.
 
-- **Tools:** bash 5.1+, `flock` and `setsid` (util-linux), GNU coreutils, git,
-  make, curl, python3, tar with xz, openssl and `ss` (Ubuntu 22.04 has all).
+- **Tools:** bash 5.1+, `flock` and `setsid` (util-linux), GNU coreutils
+  (including `timeout`), git, make, curl, python3, tar with xz, openssl and
+  `ss` (Ubuntu 22.04 has all).
 - **Local Go 1.26.x** (`go.mod` names 1.26.1), with `~/.local/bin` on `PATH`:
 
   ```
