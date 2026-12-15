@@ -36,7 +36,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/gabemahoney/recall/internal/ingest/slack/slackconn"
 	"github.com/gabemahoney/recall/testkit"
 )
 
@@ -118,9 +117,9 @@ func TestSlackInstallDocs_ViolationsNameOffender(t *testing.T) {
 			[]string{setupDocPath, "names app-level token without ruling it out"}},
 		{"README never names the user token",
 			func(r, s string) (string, string) {
-				return strings.ReplaceAll(r, slackconn.UserTokenPrefix, ""), s
+				return strings.ReplaceAll(r, testkit.SlackUserTokenPrefix, ""), s
 			},
-			[]string{readmeDocPath + " names no " + slackconn.UserTokenPrefix}},
+			[]string{readmeDocPath + " names no " + testkit.SlackUserTokenPrefix}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -146,8 +145,8 @@ func slackInstallDocViolations(readme, setup string) []string {
 	}
 	out = append(out, legacyCredentialViolations(readmeDocPath, 1, readme)...)
 	out = append(out, legacyCredentialViolations(setupDocPath, 1, setup)...)
-	if !strings.Contains(readme, slackconn.UserTokenPrefix) {
-		out = append(out, fmt.Sprintf("%s names no %s; its Slack step must say the %s user token is the only Slack credential", readmeDocPath, slackconn.UserTokenPrefix, slackconn.UserTokenPrefix))
+	if !strings.Contains(readme, testkit.SlackUserTokenPrefix) {
+		out = append(out, fmt.Sprintf("%s names no %s; its Slack step must say the %s user token is the only Slack credential", readmeDocPath, testkit.SlackUserTokenPrefix, testkit.SlackUserTokenPrefix))
 	}
 	return out
 }

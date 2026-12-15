@@ -1,102 +1,20 @@
 package testkit
 
-// The Slack connector harness: one setup for every
-// Slack connector test, in-process and served, against the fake Slack
-// Web API (testkit/fakeslack).
+// The Slack harness shares one fake, test-owned secrets file and clock across
+// ordered Readers and instances. Load drives real runners in process;
+// StartSlackServe exercises the production scheduler. ForInstance selects an
+// instance's health, counts and stored results without flattening attribution.
 //
-// # In-process: Load with Options.Slack
+// Restart models a new process. Rebuild retains the shared auth window.
+// RestartWithInstance replaces the selected instance's Reader configuration;
+// RotateReaderToken changes only one secrets-file entry. ServeState carries
+// all instances and current secrets into serve over prepared timestamps.
 //
-// Load(tb, Options{Slack: &SlackOptions{...}}) builds one slack instance
-// and runs its cycles in-process, through the cycle runner and the real
-// core sink, with no serve process:
-//
-//   - the instance is ConnectorsSlack with the harness's token key and
-//     SlackOptions.Instance applied, parsed by config (so the connector
-//     runs on validated settings with every default filled in);
-//   - the fake is started with a run-time user token (FakeToken) and the
-//     harness clock's Now, so its timestamps and request log are on the
-//     test clock;
-//   - the token is written to a test-owned 0600 secrets file
-//     (WriteSecretsFile) under the token key, and the connector reads it
-//     from that file at every authentication, with every load check, as
-//     serve's secret store does; SlackOptions.Token and NoToken write a
-//     wrong value or none;
-//   - the connector's Web API client points at the fake and paces and
-//     times Retry-After on the harness clock; SlackOptions.Client adjusts
-//     its configuration (a Transport, OnRequest, OnRateLimited) before it
-//     is built.
-//
-// Handle.Slack (a *SlackHarness) then drives further cycles, restarts
-// (testkit.Restart, and a fresh connector that authenticates again),
-// token rotation in the secrets file and queue draining, and reads the
-// stored outcome: health, conversations, ingest states, stored counts,
-// items and a lexical lookup under testkit's explicit open-visibility
-// decision (OpenVisibility), the recorded per-method request counts
-// (RequestCounts), and status (Status for any caller, AdminStatus for
-// the run-time admin secret in the harness's secrets file): core's
-// scoping over serve's own availability probes, as both status surfaces
-// build it, so the connector block shows the instance's health, thread
-// windows and (admin only) request counts.
-//
-// The harness clock moves when the test moves it and when the client
-// sleeps on it: its creation wait, cap waits and Retry-After holds
-// advance it without wall-clock waiting. SlackOptions.RequestClockStep
-// adds a per-request step: each Web API request then advances the clock
-// by that step as it is sent, so a cycle's requests take clock time and
-// the runner's backfill budget can end it early (a multi-cycle backfill).
-//
-// # Served: StartSlackServe
-//
-// StartSlackServe starts the fake on the wall clock and a real recall
-// serve over the same instance (SlackServe.Restart starts it again over
-// the same state, fake and secrets file): it writes connectors.yaml and
-// visibility.yaml into the state directory and the token into a secrets
-// file (ServeOptions.Secrets, which also holds a fresh admin secret for
-// admin status), and points serve at the fake through the connector
-// base-URL override (ServeOptions.ConnectorBaseURL, the fake's loopback
-// URL). Nothing else ever sets that variable for a test-spawned serve:
-// sanitisedServeEnv strips it from the inherited environment.
-//
-// # DMs
-//
-// A DM test runs the fake's DM family (SlackDMListFake as Fake) with the
-// DM keys as SlackInstanceOption values (SlackDMInclude, SlackDMBotsAdd,
-// SlackDMBotsOnly) and, for a short membership_max_age, a visibility.yaml
-// that sets it (Options.Visibility in-process, which also sets the
-// runner's MembershipMaxAge; Serve.Visibility served; SlackDMVisibility
-// is the DM caller roster's). RestartWithInstance, on either harness,
-// restarts with changed DM keys. SlackConversationRequests counts the
-// fake's requests per conversation; the fake's own UsersInfoIDs is the
-// users.info record. LexicalAs reads in-process as a caller.
-//
-// Stale membership is prepared in-process on the harness clock, never by
-// waiting: start the clock with SlackPrepareClock(span), run cycles and
-// advance it (at most span in total), then ServeState starts a real serve
-// over the prepared state directory and the same fake. Serve judges
-// every snapshot on the wall clock, so each keeps the age it reached on
-// the harness clock.
-//
-// # Trailing rescan
-//
-// The instance's rescan_window and rescan_period (defaults 7 days and
-// 15 minutes) reach the connector in-process and served alike; set them
-// with SlackRescan (or SlackRescanWindow, SlackRescanPeriod) in
-// Instance. The first rescan follows the first steady-state pass after
-// Load or Restart; later ones are due once per rescan_period on the
-// harness Clock, so a test advances Clock between cycles to make one
-// due. With thread_reread_window (D) shorter than the horizon
-// (SlackThreadRereadWindow), the older band re-read runs on the same
-// schedule, before each rescan. SlackOptions.NoRescan builds the
-// in-process connector without either, for tests of the per-cycle path
-// alone.
-//
-// # Extending
-//
-// Options are additive. New scenarios add a field to SlackOptions or
-// SlackServeOptions, or a SlackInstanceOption (its connectors.yaml keys:
-// DM lists, rescan settings), or a variant scenario passed through
-// Fake.Scenario, never a second harness. Clock-driven work (a rescan)
-// moves the harness Clock between cycles.
+// Client waits use TestClock.Sleep; no deadline or rate cap is bypassed. Time
+// otherwise moves only by explicit Advance or opt-in RequestClockStep. For
+// stale membership, start at SlackPrepareClock(span) and keep total advances
+// (including client waits) within span, with an extra cycle margin for serve.
+// SlackDMListFake and SlackDMRosterReaders supply the shared DM family.
 
 import (
 	"context"
@@ -129,17 +47,243 @@ var SlackDefaultSettings = connector.Settings{
 	PosterRefreshPeriod: 30 * time.Minute,
 }
 
+// SlackReaderOptions defines a Reader and its fake identity. Token overrides
+// the written value for negative cases; AcceptedToken supplies an existing
+// generated token for alias/duplicate tests. Both default to a fresh bot token.
+// Name defaults to Key and labels only fake observations, never credentials.
+type SlackReaderOptions struct {
+	Key, Name, TeamID, UserID string
+	Token, AcceptedToken      TestSecret
+	NoToken                   bool
+}
+
+// SlackInstanceOptions adds one instance on the shared fake and state directory.
+// Instance supplies timing/disabled options; Readers supplies ordered keys.
+type SlackInstanceOptions struct {
+	Name     string
+	Readers  []SlackReaderOptions
+	Instance []SlackInstanceOption
+}
+
+type slackHarnessGroup struct {
+	instances []*SlackHarness
+	window    *slackconn.AuthWindow
+	fixture   ConnectorsFixture
+}
+
+type slackSetup struct {
+	config   config.ConnectorsConfig
+	fixture  ConnectorsFixture
+	fake     *fakeslack.Server
+	accepted map[string]TestSecret
+	secrets  []SecretsToken
+}
+
+// prepareSlack is the shared in-process/served setup. All tokens are generated
+// here or supplied as TestSecret; fake labels are independent of token bytes.
+func prepareSlack(tb testing.TB, instances []SlackInstanceOptions, readers []SlackReaderOptions, opts []SlackInstanceOption, key string, token TestSecret, noToken bool, fake fakeslack.Options, now func() time.Time) slackSetup {
+	tb.Helper()
+	if len(instances) == 0 {
+		if readers == nil {
+			readers = []SlackReaderOptions{{Key: key, Token: token, NoToken: noToken}}
+		}
+		instances = []SlackInstanceOptions{{Name: ConnectorsInstanceWork, Readers: readers, Instance: opts}}
+	} else if readers != nil || len(opts) != 0 || !token.IsZero() || noToken {
+		tb.Fatalf("testkit: Instances replaces the single-instance Reader options")
+	}
+	setup := slackSetup{accepted: map[string]TestSecret{}}
+	var spec ConnectorsSpec
+	registered := map[string]fakeslack.Token{}
+	fake.Tokens, fake.Now = nil, now
+	for _, instance := range instances {
+		if instance.Name == "" {
+			tb.Fatalf("testkit: a Slack instance needs a name")
+		}
+		var keys []string
+		for _, r := range instance.Readers {
+			if r.Key == "" {
+				r.Key = SecretsTokenKey
+			}
+			if r.Name == "" {
+				r.Name = r.Key
+			}
+			if r.TeamID == "" {
+				r.TeamID = fakeslack.TeamID
+			}
+			if r.UserID == "" {
+				r.UserID = fakeslack.UserBot
+			}
+			accepted := r.AcceptedToken
+			if accepted.IsZero() {
+				accepted = NewSlackBotToken(tb)
+			}
+			entry := fakeslack.Token{Value: accepted.Reveal(), Name: r.Name, TeamID: r.TeamID, UserID: r.UserID}
+			if prior, exists := registered[entry.Value]; exists {
+				if prior.TeamID != entry.TeamID || prior.UserID != entry.UserID {
+					tb.Fatalf("testkit: aliased token has inconsistent fake identity")
+				}
+			} else {
+				registered[entry.Value] = entry
+				fake.Tokens = append(fake.Tokens, entry)
+			}
+			setup.accepted[r.Key] = accepted
+			if !r.NoToken {
+				value := r.Token
+				if value.IsZero() {
+					value = accepted
+				}
+				setup.secrets = append(setup.secrets, SecretsToken{Key: r.Key, Value: value})
+			}
+			keys = append(keys, r.Key)
+		}
+		b := connectorsSlackBuild{spec: SlackInstanceSpec{Name: instance.Name, Readers: keys}}
+		for _, o := range instance.Instance {
+			o(&b)
+		}
+		spec.Instances = append(spec.Instances, b.spec.Entry())
+		if b.cycleInterval > 0 {
+			if spec.CycleInterval != "" && spec.CycleInterval != b.cycleInterval.String() {
+				tb.Fatalf("testkit: instances must share cycle_interval")
+			}
+			spec.CycleInterval = b.cycleInterval.String()
+		}
+	}
+	setup.fixture = connectorsValid("slack-readers", spec)
+	var err error
+	setup.config, err = config.ParseConnectorsConfig(config.ConnectorsConfigFileName, setup.fixture.Data)
+	if err != nil {
+		tb.Fatalf("testkit: Slack configuration: %v", err)
+	}
+	setup.fake = fakeslack.Start(tb, fake)
+	return setup
+}
+
+func (g *slackHarnessGroup) configs() []config.ConnectorInstanceConfig {
+	out := make([]config.ConnectorInstanceConfig, 0, len(g.instances))
+	for _, s := range g.instances {
+		out = append(out, s.Config)
+	}
+	return out
+}
+
+// slackConfigFixture preserves global settings while replacing entries. An
+// explicit cycle override also updates the default budget, as SlackCycleInterval
+// does when creating a fixture.
+func slackConfigFixture(tb testing.TB, instances []config.ConnectorInstanceConfig, previous ConnectorsFixture, cycle time.Duration) ConnectorsFixture {
+	tb.Helper()
+	cfg, err := config.ParseConnectorsConfig(config.ConnectorsConfigFileName, previous.Data)
+	if err != nil {
+		tb.Fatalf("testkit: prior Slack configuration: %v", err)
+	}
+	spec := ConnectorsSpec{CycleInterval: cfg.CycleInterval.String(), BackfillBudget: cfg.BackfillBudget.String(), PosterRefreshPeriod: cfg.PosterRefreshPeriod.String()}
+	if cycle > 0 {
+		spec.CycleInterval = cycle.String()
+		spec.BackfillBudget = config.DefaultBackfillBudget(cycle).String()
+	}
+	for _, in := range instances {
+		sc := in.Slack
+		spec.Instances = append(spec.Instances, (SlackInstanceSpec{Name: in.Name, Disabled: !in.Enabled, Readers: append([]string{}, sc.Readers...), ThreadHorizon: sc.ThreadHorizon.String(), ThreadRereadWindow: sc.ThreadRereadWindow.String(), RescanWindow: sc.RescanWindow.String(), RescanPeriod: sc.RescanPeriod.String()}).Entry())
+	}
+	fixture := connectorsValid("slack-readers", spec)
+	if _, err := config.ParseConnectorsConfig(config.ConnectorsConfigFileName, fixture.Data); err != nil {
+		tb.Fatalf("testkit: changed Slack configuration: %v", err)
+	}
+	return fixture
+}
+
+func (g *slackHarnessGroup) refreshFixture(tb testing.TB, cycle time.Duration) {
+	g.fixture = slackConfigFixture(tb, g.configs(), g.fixture, cycle)
+}
+
+// ForInstance selects a runner and observations on the same shared state.
+func (s *SlackHarness) ForInstance(tb testing.TB, name string) *SlackHarness {
+	tb.Helper()
+	for _, in := range s.group.instances {
+		if in.InstanceName == name {
+			return in
+		}
+	}
+	tb.Fatalf("testkit.SlackHarness.ForInstance: unknown instance")
+	return nil
+}
+
+// CycleAll runs every enabled instance once, in configuration order.
+func (s *SlackHarness) CycleAll(tb testing.TB) map[string]connector.CycleReport {
+	tb.Helper()
+	out := map[string]connector.CycleReport{}
+	for _, in := range s.group.instances {
+		if in.Config.Enabled {
+			out[in.InstanceName] = in.Cycle(tb)
+		}
+	}
+	return out
+}
+
+// Rebuild simulates a same-process connector rebuild, retaining the group's
+// auth window. Other instances and their live clients are unchanged.
+func (s *SlackHarness) Rebuild(tb testing.TB) { tb.Helper(); s.build(tb) }
+
+// RotateReaderToken rewrites only the named key; fake acceptance is controlled
+// independently through AcceptBotToken, RotateToken and RevokeNamedToken.
+func (s *SlackHarness) RotateReaderToken(tb testing.TB, key string, value TestSecret) {
+	tb.Helper()
+	if !slices.Contains(s.Config.Slack.Readers, key) {
+		tb.Fatalf("testkit: Reader key is not configured on this instance")
+	}
+	s.Secrets.RotateToken(tb, key, value)
+}
+
+// RemoveReaderToken removes a file entry without changing configuration.
+func (s *SlackHarness) RemoveReaderToken(tb testing.TB, key string) {
+	tb.Helper()
+	s.Secrets.RemoveToken(tb, key)
+}
+
+// RotateReaderToken rewrites a configured Reader's entry in a served harness.
+func (s *SlackServe) RotateReaderToken(tb testing.TB, key string, value TestSecret) {
+	tb.Helper()
+	for _, in := range s.instances {
+		if slices.Contains(in.Slack.Readers, key) {
+			s.Secrets.RotateToken(tb, key, value)
+			return
+		}
+	}
+	tb.Fatalf("testkit: Reader key is not configured")
+}
+
+// SlackChannelReaders configures the distinct bots joined to both channels by
+// fakeslack.WithChannelReaders. Use it in Readers on either harness, with the
+// decorated scenario in Fake.Scenario. Omitting Readers keeps the concise
+// UserBot Reader, which can also read both channels in that scenario.
+func SlackChannelReaders() []SlackReaderOptions {
+	return []SlackReaderOptions{
+		{Key: SecretsTokenKey, UserID: fakeslack.UserBot},
+		{Key: SecretsTokenKeyOther, UserID: fakeslack.UserDMBotPrivate},
+	}
+}
+
+// SlackTwoWorkspaceInstances is a pair of independently bound instances for
+// fakeslack.BotScenario, shared by in-process and served options.
+func SlackTwoWorkspaceInstances() []SlackInstanceOptions {
+	return []SlackInstanceOptions{
+		{Name: ConnectorsInstanceWork, Readers: []SlackReaderOptions{{Key: SecretsTokenKey, UserID: fakeslack.UserDMBotPublic}}},
+		{Name: ConnectorsInstanceHome, Readers: []SlackReaderOptions{{Key: SecretsTokenKeyOther, UserID: fakeslack.BotWorkspaceUser, TeamID: fakeslack.BotTeamID}}},
+	}
+}
+
 // SlackOptions selects the Slack path of Load (Options.Slack). The zero
-// value is ConnectorsSlack's instance (the fake's public and private
-// channels, token key SecretsTokenKey) holding a token the fake
-// accepts, run for no cycles (Cycles).
+// value is one bot Reader under SecretsTokenKey, run for no cycles.
 type SlackOptions struct {
+	// Readers replaces the concise single-Reader settings below.
+	Readers []SlackReaderOptions
+	// Instances selects several named instances, replacing Readers/Instance.
+	Instances []SlackInstanceOptions
 	// Instance are SlackInstanceOption values applied after the
-	// harness's token key (SlackTokenKey(TokenKey)).
+	// harness's ordered Reader keys.
 	Instance []SlackInstanceOption
 
-	// TokenKey is the instance's token_key and the secrets-file key the
-	// token is written under. Empty means SecretsTokenKey.
+	// TokenKey is the concise single Reader's secrets-file key.
+	// Empty means SecretsTokenKey.
 	TokenKey string
 
 	// Token is the value written under TokenKey. Zero means FakeToken,
@@ -150,8 +294,8 @@ type SlackOptions struct {
 	// ignored).
 	NoToken bool
 
-	// Fake configures the fake (PageSize, Scenario). Token and Now are
-	// the harness's: FakeToken and Clock.Now.
+	// Fake configures the fake (PageSize, Scenario). Tokens and Now
+	// are supplied by the harness's Readers and Clock.Now.
 	Fake fakeslack.Options
 
 	// Cycles is the number of cycles Load runs. Zero runs none, so a
@@ -196,7 +340,10 @@ type SlackOptions struct {
 // SlackHarness drives the Slack connector of a Handle loaded with
 // Options.Slack. Its methods fail tb on any error.
 type SlackHarness struct {
-	h *Handle
+	group *slackHarnessGroup
+	// ReaderTokens contains generated accepted values, indexed by safe Reader key.
+	ReaderTokens map[string]TestSecret
+	h            *Handle
 
 	// InstanceName is the connector instance (ConnectorsInstanceWork).
 	InstanceName string
@@ -208,7 +355,7 @@ type SlackHarness struct {
 	Clock *TestClock
 	// Fake is the fake Slack Web API.
 	Fake *fakeslack.Server
-	// FakeToken is the token the fake accepted at start.
+	// FakeToken is this instance's first Reader token accepted at start.
 	FakeToken TestSecret
 	// Secrets is the secrets file the connector reads its token from.
 	Secrets *WrittenSecrets
@@ -227,9 +374,6 @@ type SlackHarness struct {
 	client      func(*slackconn.ClientConfig)
 	requestStep time.Duration
 	noRescan    bool
-	// connectors is the instance's connectors.yaml, written into the
-	// state directory by AdminStatus.
-	connectors ConnectorsFixture
 }
 
 // loadSlack is Load's Slack path.
@@ -260,9 +404,13 @@ func loadSlack(tb testing.TB, opt Options) *Handle {
 	if stateDir == "" {
 		stateDir = tb.TempDir()
 	}
-	instance, connectors := slackInstanceConfig(tb, so.TokenKey, so.Instance)
-	fake, fakeToken := startSlackFake(tb, so.Fake, so.Clock.Now)
-	secrets := WriteSecretsFile(tb, SecretsFixture{Tokens: slackSecretsTokens(so.TokenKey, so.Token, fakeToken, so.NoToken)})
+	setup := prepareSlack(tb, so.Instances, so.Readers, so.Instance, so.TokenKey, so.Token, so.NoToken, so.Fake, so.Clock.Now)
+	secrets := WriteSecretsFile(tb, SecretsFixture{Tokens: setup.secrets})
+	window, err := slackconn.NewAuthWindow(so.Clock)
+	if err != nil {
+		tb.Fatalf("testkit.Load: auth window: %v", err)
+	}
+	group := &slackHarnessGroup{window: window, fixture: setup.fixture}
 
 	writeLoadVisibility(tb, stateDir, opt.Visibility)
 	settings = withMembershipMaxAge(settings, stateDir)
@@ -274,24 +422,22 @@ func loadSlack(tb testing.TB, opt Options) *Handle {
 	tb.Cleanup(func() { _ = s.Close() })
 
 	h := &Handle{Store: s, Sink: core.NewIngestSink(s), StateDir: stateDir}
-	sh := &SlackHarness{
-		h:            h,
-		InstanceName: instance.Name,
-		Config:       instance,
-		Clock:        so.Clock,
-		Fake:         fake,
-		FakeToken:    fakeToken,
-		Secrets:      secrets,
-		Gate:         &FakeIngestGate{},
-		Settings:     settings,
-		client:       so.Client,
-		requestStep:  so.RequestClockStep,
-		noRescan:     so.NoRescan,
-		connectors:   connectors,
+	gate := &FakeIngestGate{}
+	for _, instance := range setup.config.Instances {
+		sh := &SlackHarness{
+			h: h, group: group, InstanceName: instance.Name, Config: instance,
+			Clock: so.Clock, Fake: setup.fake, FakeToken: setup.accepted[instance.Slack.Readers[0]],
+			ReaderTokens: setup.accepted, Secrets: secrets, Gate: gate, Settings: settings,
+			client: so.Client, requestStep: so.RequestClockStep, noRescan: so.NoRescan,
+		}
+		group.instances = append(group.instances, sh)
+		sh.build(tb)
 	}
+	sh := group.instances[0]
 	h.Slack = sh
-	sh.build(tb)
-	sh.Cycles(tb, so.Cycles)
+	for range so.Cycles {
+		sh.CycleAll(tb)
+	}
 	addAdminOnlyPopulations(tb, h, opt.AdminOnly)
 
 	ctx, cancel := context.WithTimeout(context.Background(), loadIngestTimeout)
@@ -312,8 +458,7 @@ func loadSlack(tb testing.TB, opt Options) *Handle {
 
 // SlackDMListFake is the fake's options running its DM family
 // (fakeslack.DMListScenario), for SlackOptions.Fake or
-// SlackServeOptions.Fake. Its allowlisted channels are ConnectorsSlack's
-// (ChannelPublic and ChannelPrivate).
+// SlackServeOptions.Fake, with SlackDMRosterReaders in Readers.
 func SlackDMListFake() fakeslack.Options {
 	sc := fakeslack.DMListScenario()
 	return fakeslack.Options{Scenario: &sc}
@@ -333,21 +478,17 @@ func SlackConversationRequests(f *fakeslack.Server, conversation string) map[str
 	return out
 }
 
-// SameTokenInstance returns another validated instance using this harness's
-// fake and secrets-file token key. It starts no connector; scheduler tests
-// pass it through the production runner factory with the harness BaseURL.
-func (s *SlackHarness) SameTokenInstance(tb testing.TB, name string, opts ...SlackInstanceOption) config.ConnectorInstanceConfig {
+// slackInstanceConfig renders ConnectorsSlack with the Reader keys and opts,
+// returning its parsed instance and any explicit global cycle override.
+func slackInstanceConfig(tb testing.TB, keys []string, opts []SlackInstanceOption) (config.ConnectorInstanceConfig, time.Duration) {
 	tb.Helper()
-	opts = append(opts, func(b *connectorsSlackBuild) { b.spec.Name = name })
-	in, _ := slackInstanceConfig(tb, s.Config.Slack.TokenKey, opts)
-	return in
-}
-
-// slackInstanceConfig renders ConnectorsSlack with tokenKey and opts
-// and returns its one instance as config parses it, and the fixture.
-func slackInstanceConfig(tb testing.TB, tokenKey string, opts []SlackInstanceOption) (config.ConnectorInstanceConfig, ConnectorsFixture) {
-	tb.Helper()
-	fixture := ConnectorsSlack(append([]SlackInstanceOption{SlackTokenKey(tokenKey)}, opts...)...)
+	var cycle time.Duration
+	fixture := ConnectorsSlack(SlackReaders(keys...), func(b *connectorsSlackBuild) {
+		for _, o := range opts {
+			o(b)
+		}
+		cycle = b.cycleInterval
+	})
 	cfg, err := config.ParseConnectorsConfig(config.ConnectorsConfigFileName, fixture.Data)
 	if err != nil {
 		tb.Fatalf("testkit: Slack instance: %v", err)
@@ -355,29 +496,7 @@ func slackInstanceConfig(tb testing.TB, tokenKey string, opts []SlackInstanceOpt
 	if len(cfg.Instances) != 1 || cfg.Instances[0].Slack == nil {
 		tb.Fatalf("testkit: Slack instance: the fixture holds %d instances, want one slack instance", len(cfg.Instances))
 	}
-	return cfg.Instances[0], fixture
-}
-
-// startSlackFake starts the fake with a fresh run-time user token and
-// the given clock.
-func startSlackFake(tb testing.TB, o fakeslack.Options, now func() time.Time) (*fakeslack.Server, TestSecret) {
-	tb.Helper()
-	token := NewSlackUserToken(tb)
-	o.Token = token.Reveal()
-	o.Now = now
-	return fakeslack.Start(tb, o), token
-}
-
-// slackSecretsTokens is the secrets file's token entry: value under
-// key (fakeToken when value is zero), or none.
-func slackSecretsTokens(key string, value, fakeToken TestSecret, none bool) []SecretsToken {
-	if none {
-		return nil
-	}
-	if value.IsZero() {
-		value = fakeToken
-	}
-	return []SecretsToken{{Key: key, Value: value}}
+	return cfg.Instances[0], cycle
 }
 
 // build wires the sink's gate, the connector core over the clock, the
@@ -392,29 +511,31 @@ func (s *SlackHarness) build(tb testing.TB) {
 	}
 	sc := s.Config.Slack
 	cfg := slackconn.Config{
-		Channels:           sc.Channels,
 		ThreadHorizon:      sc.ThreadHorizon,
 		ThreadRereadWindow: sc.ThreadRereadWindow,
 		RescanWindow:       sc.RescanWindow,
 		RescanPeriod:       sc.RescanPeriod,
-		DMInclude:          sc.DMInclude,
-		DMBotsAdd:          sc.DMBotsAdd,
-		DMBotsOnly:         sc.DMBotsOnly,
 		Client: slackconn.ClientConfig{
-			BaseURL:  s.Fake.URL(),
-			TokenKey: sc.TokenKey,
-			Token:    slackSecretsFileToken(s.Secrets.Path, s.h.StateDir, sc.TokenKey),
-			Clock:    s.Clock,
+			BaseURL:    s.Fake.URL(),
+			Clock:      s.Clock,
+			AuthWindow: s.group.window,
 		},
 	}
 	if s.noRescan {
 		cfg.RescanWindow, cfg.RescanPeriod = 0, 0
 	}
-	if s.client != nil {
-		s.client(&cfg.Client)
-	}
-	if s.requestStep > 0 {
-		cfg.Client.Transport = clockStepTransport{clock: s.Clock, step: s.requestStep, next: cfg.Client.Transport}
+	for _, key := range sc.Readers {
+		cfg.Readers = append(cfg.Readers, slackconn.ReaderConfig{
+			Key: key, Token: slackSecretsFileToken(s.Secrets.Path, s.h.StateDir, key),
+			ConfigureClient: func(cc *slackconn.ClientConfig) {
+				if s.client != nil {
+					s.client(cc)
+				}
+				if s.requestStep > 0 {
+					cc.Transport = clockStepTransport{clock: s.Clock, step: s.requestStep, next: cc.Transport}
+				}
+			},
+		})
 	}
 	conn, err := slackconn.New(cfg)
 	if err != nil {
@@ -467,6 +588,9 @@ func (s *SlackHarness) Instance() *core.ConnectorInstance { return s.Runner.Inst
 // health, not returned (connector.Runner.Cycle).
 func (s *SlackHarness) Cycle(tb testing.TB) connector.CycleReport {
 	tb.Helper()
+	if !s.Config.Enabled {
+		return connector.CycleReport{}
+	}
 	rep := s.Runner.Cycle(context.Background())
 	s.Reports = append(s.Reports, rep)
 	return rep
@@ -490,25 +614,34 @@ func (s *SlackHarness) Cycles(tb testing.TB, n int) []connector.CycleReport {
 func (s *SlackHarness) Restart(tb testing.TB) {
 	tb.Helper()
 	Restart(tb, s.h)
-	s.build(tb)
+	window, err := slackconn.NewAuthWindow(s.Clock)
+	if err != nil {
+		tb.Fatalf("testkit.SlackHarness.Restart: auth window: %v", err)
+	}
+	s.group.window = window
+	for _, instance := range s.group.instances {
+		instance.build(tb)
+	}
 }
 
-// RestartWithInstance is Restart with a changed connectors.yaml (the DM
-// lists, say): the instance is ConnectorsSlack with the harness's token
-// key and opts, which replace the options it was loaded with (pass every
-// option the restarted instance keeps). Config and the connectors.yaml
-// Status writes follow it.
+// RestartWithInstance replaces this instance using its current Reader keys
+// as defaults. SlackReaders can remove, reorder or replace keys; no removed
+// key or secret is restored. Other instances retain their configuration.
 func (s *SlackHarness) RestartWithInstance(tb testing.TB, opts ...SlackInstanceOption) {
 	tb.Helper()
-	s.Config, s.connectors = slackInstanceConfig(tb, s.Config.Slack.TokenKey, opts)
+	var cycle time.Duration
+	s.Config, cycle = slackInstanceConfig(tb, s.Config.Slack.Readers, append([]SlackInstanceOption{SlackInstanceName(s.InstanceName)}, opts...))
+	s.InstanceName = s.Config.Name
+	s.group.refreshFixture(tb, cycle)
 	s.Restart(tb)
 }
 
-// SlackPrepareClock returns a harness clock (SlackOptions.Clock) that
-// starts span before the wall clock, whole seconds. A state prepared on
-// it, advancing it by at most span in total, can be handed to ServeState:
-// serve, on the wall clock, then sees each membership snapshot at the age
-// it reached on the harness clock (fresh ones fresh, stale ones stale).
+// SlackPrepareClock returns a harness clock (SlackOptions.Clock) starting
+// span before the wall clock, in whole seconds. Budget span for all explicit
+// advances and client sleeps, including startup and duplicate-promotion waits.
+// Before ServeState, advance explicitly to the intended age boundary without
+// exceeding span. If the served follow-up waits for another cycle, reserve
+// one extra cycle step in span so second-resolution snapshot times can differ.
 func SlackPrepareClock(span time.Duration) *TestClock {
 	return NewTestClock(time.Now().Add(-span).Truncate(time.Second))
 }
@@ -545,7 +678,7 @@ func (s *SlackHarness) ServeState(tb testing.TB, o ServeOptions) (*SlackServe, e
 			tb.Fatalf("testkit.SlackHarness.ServeState: visibility.yaml: %v", err)
 		}
 	}
-	connectors := s.connectors
+	connectors := s.group.fixture
 	o.Connectors = &connectors
 	o.Secrets = &SecretsFixture{AdminSecret: s.Secrets.AdminSecret, Tokens: sortedSecretsTokens(s.Secrets.Tokens)}
 	o.ConnectorBaseURL = s.Fake.URL()
@@ -553,7 +686,7 @@ func (s *SlackHarness) ServeState(tb testing.TB, o ServeOptions) (*SlackServe, e
 	if err != nil {
 		return nil, err
 	}
-	return &SlackServe{ServeHarness: srv, Fake: s.Fake, FakeToken: s.FakeToken, Connectors: connectors, tokenKey: s.Config.Slack.TokenKey}, nil
+	return &SlackServe{ServeHarness: srv, Fake: s.Fake, FakeToken: s.FakeToken, Connectors: connectors, instances: s.group.configs(), ReaderTokens: s.ReaderTokens}, nil
 }
 
 // sortedSecretsTokens is a secrets file's token entries, by key.
@@ -564,14 +697,6 @@ func sortedSecretsTokens(tokens map[string]TestSecret) []SecretsToken {
 		out = append(out, SecretsToken{Key: k, Value: tokens[k]})
 	}
 	return out
-}
-
-// RotateToken rewrites the secrets file with the token key's entry set
-// to value (WrittenSecrets.RotateToken). The fake's accepted tokens are
-// the test's to change (fakeslack.Server.AcceptToken, RevokeToken).
-func (s *SlackHarness) RotateToken(tb testing.TB, value TestSecret) {
-	tb.Helper()
-	s.Secrets.RotateToken(tb, s.Config.Slack.TokenKey, value)
 }
 
 // Health returns the instance's stored health; ok is false before the
@@ -687,7 +812,7 @@ func (s *SlackHarness) statusProbes(d core.Deployment) *availability.Probes {
 func (s *SlackHarness) deployment(tb testing.TB, ctx context.Context, what string) core.Deployment {
 	tb.Helper()
 	dir := s.h.StateDir
-	s.connectors.Write(tb, dir)
+	s.group.fixture.Write(tb, dir)
 	if _, err := os.Stat(config.VisibilityConfigPath(dir)); errors.Is(err, fs.ErrNotExist) {
 		if err := VisibilityEmpty().WriteTo(dir); err != nil {
 			tb.Fatalf("testkit.SlackHarness.%s: visibility.yaml: %v", what, err)
@@ -779,52 +904,47 @@ func (s *SlackHarness) DrainQueues(tb testing.TB) {
 // ConnectorsSlack's instance with a token the fake accepts, an empty
 // visibility.yaml (enforced mode) and a fresh admin secret.
 type SlackServeOptions struct {
+	Readers   []SlackReaderOptions
+	Instances []SlackInstanceOptions
 	// Serve is passed to StartServe. StateDir empty means a fresh
 	// tb.TempDir(); Connectors, Secrets and ConnectorBaseURL are the
 	// harness's; Visibility nil means VisibilityEmpty().
 	Serve ServeOptions
 
-	// Instance, TokenKey, Token and NoToken are as in SlackOptions.
+	// Instance applies options to the single instance, as in SlackOptions.
 	Instance []SlackInstanceOption
-	TokenKey string
-	Token    TestSecret
-	NoToken  bool
 
-	// Fake configures the fake (PageSize, Scenario). Token is the
-	// harness's FakeToken; Now nil means time.Now, since serve runs on
-	// the wall clock.
+	// Fake configures the fake (PageSize, Scenario). Tokens come
+	// from Readers; Now nil means time.Now, since serve uses the wall clock.
 	Fake fakeslack.Options
 }
 
-// SlackServe is a recall serve over one slack instance pointed at the
-// fake.
+// SlackServe is a recall serve over Slack instances pointed at one fake.
 type SlackServe struct {
 	*ServeHarness
 	// Fake is the fake Slack Web API serve calls.
 	Fake *fakeslack.Server
-	// FakeToken is the token the fake accepted at start.
+	// FakeToken is the initial Reader token used by concise single-Reader tests.
 	FakeToken TestSecret
 	// Connectors is the connectors.yaml written (RestartWithInstance
 	// replaces it).
 	Connectors ConnectorsFixture
 
-	tokenKey string // the instance's token_key
+	instances    []config.ConnectorInstanceConfig
+	ReaderTokens map[string]TestSecret
 }
 
-// StartSlackServe starts the fake and a recall serve over one slack
-// instance whose Web API calls go to it (see the file comment). Errors
+// StartSlackServe starts the fake and a recall serve whose Slack instance
+// calls go to it (see the file comment). Errors
 // are returned, as StartServe's are.
 func StartSlackServe(tb testing.TB, o SlackServeOptions) (*SlackServe, error) {
 	tb.Helper()
-	if o.TokenKey == "" {
-		o.TokenKey = SecretsTokenKey
-	}
 	now := o.Fake.Now
 	if now == nil {
 		now = time.Now
 	}
-	fake, fakeToken := startSlackFake(tb, o.Fake, now)
-	connectors := ConnectorsSlack(append([]SlackInstanceOption{SlackTokenKey(o.TokenKey)}, o.Instance...)...)
+	setup := prepareSlack(tb, o.Instances, o.Readers, o.Instance, SecretsTokenKey, TestSecret{}, false, o.Fake, now)
+	connectors := setup.fixture
 
 	so := o.Serve
 	if so.StateDir == "" {
@@ -835,13 +955,13 @@ func StartSlackServe(tb testing.TB, o SlackServeOptions) (*SlackServe, error) {
 		so.Visibility = &v
 	}
 	so.Connectors = &connectors
-	so.Secrets = &SecretsFixture{Tokens: slackSecretsTokens(o.TokenKey, o.Token, fakeToken, o.NoToken)}
-	so.ConnectorBaseURL = fake.URL()
+	so.Secrets = &SecretsFixture{Tokens: setup.secrets}
+	so.ConnectorBaseURL = setup.fake.URL()
 	srv, err := StartServe(tb, so)
 	if err != nil {
 		return nil, err
 	}
-	return &SlackServe{ServeHarness: srv, Fake: fake, FakeToken: fakeToken, Connectors: connectors, tokenKey: o.TokenKey}, nil
+	return &SlackServe{ServeHarness: srv, Fake: setup.fake, FakeToken: setup.accepted[setup.config.Instances[0].Slack.Readers[0]], Connectors: connectors, instances: setup.config.Instances, ReaderTokens: setup.accepted}, nil
 }
 
 // Restart models a serve restart (a fresh serve authenticates
@@ -856,16 +976,30 @@ func (s *SlackServe) Restart(tb testing.TB) error {
 	return s.restart(tb, nil)
 }
 
-// RestartWithInstance is Restart with a changed connectors.yaml (a bot
-// dropped from dm_bots_only, say): serve is stopped, the state
-// directory's connectors.yaml is replaced by ConnectorsSlack with the
-// instance's token key and opts, which replace the options it was
-// started with (pass every option the restarted instance keeps), and a
-// new serve starts over it. Connectors follows it. Errors are returned,
-// as StartServe's are (an invalid instance makes serve refuse to start).
+// RestartWithInstance replaces the first instance's Reader configuration.
+// Use RestartInstance to select a named instance.
 func (s *SlackServe) RestartWithInstance(tb testing.TB, opts ...SlackInstanceOption) error {
 	tb.Helper()
-	connectors := ConnectorsSlack(append([]SlackInstanceOption{SlackTokenKey(s.tokenKey)}, opts...)...)
+	return s.RestartInstance(tb, s.instances[0].Name, opts...)
+}
+
+// RestartInstance replaces one instance's configuration and restarts serve.
+func (s *SlackServe) RestartInstance(tb testing.TB, name string, opts ...SlackInstanceOption) error {
+	tb.Helper()
+	next := append([]config.ConnectorInstanceConfig(nil), s.instances...)
+	found := false
+	var cycle time.Duration
+	for i, in := range next {
+		if in.Name == name {
+			next[i], cycle = slackInstanceConfig(tb, in.Slack.Readers, append([]SlackInstanceOption{SlackInstanceName(name)}, opts...))
+			found = true
+		}
+	}
+	if !found {
+		tb.Fatalf("testkit.SlackServe.RestartInstance: unknown instance")
+	}
+	connectors := slackConfigFixture(tb, next, s.Connectors, cycle)
+	s.instances = next
 	if err := s.restart(tb, &connectors); err != nil {
 		return err
 	}

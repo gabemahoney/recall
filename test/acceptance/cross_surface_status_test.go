@@ -113,20 +113,9 @@ package acceptance
 // --json and MCP: the fallback never blocks anything and relaxes nothing
 // silently. What the re-read finds is the connector's tests' concern.
 //
-// DM-list warning: one served
-// deployment of the Slack DM caller roster, whose dm_bots_only leaves
-// out one otherwise-qualifying bot, prepared in process and read after
-// serve's own cycle in three phases: enforced (undeclared, an unknown
-// ID, a wrong admin secret, an accepted bot, admin), disabled (the
-// undeclared caller, the accepted bot, admin) and with dm_bots_only
-// unset (undeclared, admin). Every caller sees the warning and its bot
-// count on CLI --json, MCP and the CLI table's count column, equal across
-// the JSON surfaces; admin alone sees the excluded bot's poster ID (in
-// JSON and the admin-only DM-list table); no non-admin output names the
-// bot's poster ID, native ID, names or DM, disabled mode included; with
-// dm_bots_only unset the warning clears and no output carries it. Which
-// bots a list excludes, and when the warning is recorded, are the
-// connector's and runner's tests' concern.
+// Reader health: configured order, safe identity and failure notes, degraded
+// ingest through healthy peers, and removal/restart across the status surfaces.
+// Slack no longer publishes the legacy DM-list warning.
 //
 // Exhaustive fault coverage (chunker down, DB down, upgrade in
 // progress, etc.) is the cross-surface runner responsibility —
@@ -795,7 +784,7 @@ func TestStatus_CrossSurfaceOpenModeIgnoresDeclaration(t *testing.T) {
 			defer cancel()
 			outs := captureStatusOutputsUntilProbesAnswer(ctx, t, h, c.caller)
 			for surface, out := range outs {
-				testkit.AssertNoSecrets(t, surface, out, w.AdminSecret)
+				requireStatusNoSecrets(t, surface, out, w.AdminSecret)
 			}
 			assertStatusGoldens(t, testkit.StatusScenarioHealthy, outs, false)
 			assertJSONKeys(t, "CLI status --json", outs[testkit.StatusGoldenCLIJSON], "", testkit.StatusTopLevelKeysOpenMode)
@@ -1230,7 +1219,7 @@ func TestStatus_CrossSurfaceCallerScoped(t *testing.T) {
 				}
 				for surface, raw := range r.raw {
 					what := fmt.Sprintf("%s status (%s)", surface, c.name)
-					testkit.AssertNoSecrets(t, what, raw, secrets...)
+					requireStatusNoSecrets(t, what, raw, secrets...)
 					assertNoneOf(t, what, string(raw), topicLeaks)
 					assertScopedView(t, what, raw, r.statuses[surface], v)
 					if len(v.rows) == 0 {
@@ -1383,6 +1372,7 @@ type slackStatusCaller struct {
 	bridge   bridgeDeclaration
 	admin    bool
 	accepted bool
+	secret   testkit.TestSecret
 }
 
 // slackStatusCallers are admin, the bot member of the public channel
@@ -1393,11 +1383,30 @@ func slackStatusCallers(t *testing.T, srv *testkit.SlackServe) []slackStatusCall
 	if err != nil {
 		t.Fatalf("ident.PosterID: %v", err)
 	}
+	wrong := testkit.NewWrongSecret(t, srv.Secrets.AdminSecret)
 	return []slackStatusCaller{
 		{name: "admin", caller: testkit.CallerEnv(callerVarName(t), srv.Secrets.AdminSecret.Reveal()), bridge: declareNamedVar(srv.Secrets.AdminSecret.Reveal()), admin: true},
 		{name: "bot member", caller: testkit.CallerLiteral(bot), bridge: declareLiteral(bot), accepted: true},
 		{name: "undeclared"},
 		{name: "unknown ID", caller: testkit.CallerLiteral(testkit.CallerUnknownPosterID), bridge: declareLiteral(testkit.CallerUnknownPosterID)},
+		{name: "wrong admin secret", caller: testkit.CallerLiteral(wrong.Reveal()), bridge: declareLiteral(wrong.Reveal()), secret: wrong},
+	}
+}
+
+func slackStatusSecrets(srv *testkit.SlackServe) []testkit.TestSecret {
+	out := []testkit.TestSecret{srv.Secrets.AdminSecret}
+	for _, token := range srv.ReaderTokens {
+		out = append(out, token)
+	}
+	return out
+}
+
+// Stop before a predicate or diagnostic can print a secret-bearing sample.
+func requireStatusNoSecrets(t *testing.T, location string, data []byte, secrets ...testkit.TestSecret) {
+	t.Helper()
+	if testkit.CountSecretMatches(data, secrets...) != 0 {
+		testkit.AssertNoSecrets(t, location, data, secrets...)
+		t.FailNow()
 	}
 }
 
@@ -1427,30 +1436,42 @@ func startSlackStatusServe(t *testing.T, env []string, v testkit.VisibilityFixtu
 // ended the wait: its own timeout, or ctx ending first.
 func waitSlackEntry(t *testing.T, ctx context.Context, srv *testkit.SlackServe, admin testkit.SurfaceCaller, what string, ok func(availability.ConnectorStatus) bool) {
 	t.Helper()
+	waitSlackEntryWithSecrets(t, ctx, srv, admin, what, ok)
+}
+
+// waitSlackEntryWithSecrets also scans malformed, rotated and other test-owned
+// values absent from ReaderTokens. Every raw sample, runner/decode error and
+// serve-output snapshot is checked before predicate evaluation or diagnostics.
+// what must be a non-secret test label. Failure messages omit observed values.
+func waitSlackEntryWithSecrets(t *testing.T, ctx context.Context, srv *testkit.SlackServe, admin testkit.SurfaceCaller, what string, ok func(availability.ConnectorStatus) bool, extraSecrets ...testkit.TestSecret) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(ctx, slackCycleWaitTimeout)
 	defer cancel()
 	deadline := time.Now().Add(slackCycleWaitTimeout)
 	for {
+		secrets := append(slackStatusSecrets(srv), extraSecrets...)
 		raw, err := testkit.RunCLIStatusOutputCaller(ctx, srv.ServeHarness, true, admin)
-		testkit.AssertNoSecrets(t, "Slack status wait", raw, srv.FakeToken, srv.Secrets.AdminSecret)
+		requireStatusNoSecrets(t, "Slack status wait", raw, secrets...)
+		requireStatusNoSecrets(t, "Slack serve output", []byte(srv.Output.String()), secrets...)
 		if err != nil {
-			t.Fatalf("waiting for %s: read status: %v", what, err)
+			requireStatusNoSecrets(t, "Slack status runner error", []byte(err.Error()), secrets...)
+			t.Fatalf("waiting for %s: read status failed; output and error omitted", what)
 		}
 		var st availability.Status
 		if err := json.Unmarshal(raw, &st); err != nil {
-			t.Fatalf("waiting for %s: decode status: %v", what, err)
+			requireStatusNoSecrets(t, "Slack status decode error", []byte(err.Error()), secrets...)
+			t.Fatalf("waiting for %s: decode status failed; output and error omitted", what)
 		}
 		e, found := connectorEntry(st, testkit.ConnectorsInstanceWork)
 		if found && ok(e) {
 			return
 		}
 		if ctx.Err() != nil {
-			t.Fatalf("waiting for %s: the test's context ended (%v) before it was reached; last entry %+v (err %v)\n--- serve output ---\n%s",
-				what, context.Cause(ctx), e, err, srv.Output.String())
+			requireStatusNoSecrets(t, "Slack status context error", []byte(context.Cause(ctx).Error()), secrets...)
+			t.Fatalf("waiting for %s: the test's context ended before it was reached; observed values omitted", what)
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("waiting for %s: not reached within %s; last entry %+v (err %v)\n--- serve output ---\n%s",
-				what, slackCycleWaitTimeout, e, err, srv.Output.String())
+			t.Fatalf("waiting for %s: not reached within %s; observed values omitted", what, slackCycleWaitTimeout)
 		}
 		time.Sleep(connectorPollInterval)
 	}
@@ -1461,7 +1482,9 @@ type slackStatusView struct {
 	state       string
 	rateLimited bool
 	keys        []string
-	tenantID    string // stored binding; visible only to admin
+	tenantID    string                                   // stored binding; visible only to admin
+	readers     []availability.ConnectorCredentialStatus // nil selects the healthy default Reader
+	failing     int
 	// horizon and reread are the thread horizon and D the instance
 	// shows.
 	horizon, reread time.Duration
@@ -1515,14 +1538,16 @@ func readJSONStatusChecked(t *testing.T, ctx context.Context, h *testkit.ServeHa
 	t.Helper()
 	raw, _ := untilProbesAnswer(t, ctx, func() (map[string][]byte, error) {
 		cli, err := testkit.RunCLIStatusOutputCaller(ctx, h, true, c)
-		testkit.AssertNoSecrets(t, "CLI status ("+name+")", cli, secrets...)
+		requireStatusNoSecrets(t, "CLI status ("+name+")", cli, secrets...)
 		if err != nil {
-			t.Fatalf("recall status --json (%s): %v", name, err)
+			requireStatusNoSecrets(t, "CLI status runner error", []byte(err.Error()), secrets...)
+			t.Fatalf("recall status --json (%s) failed; output and error omitted", name)
 		}
 		text, err := testkit.RunMCPStatusTextCaller(ctx, h, c)
-		testkit.AssertNoSecrets(t, "MCP status ("+name+")", []byte(text), secrets...)
+		requireStatusNoSecrets(t, "MCP status ("+name+")", []byte(text), secrets...)
 		if err != nil {
-			t.Fatalf("recall_status (%s): %v", name, err)
+			requireStatusNoSecrets(t, "MCP status runner error", []byte(err.Error()), secrets...)
+			t.Fatalf("recall_status (%s) failed; output and error omitted", name)
 		}
 		raw := map[string][]byte{testkit.StatusSurfaceCLI: cli, testkit.StatusSurfaceMCP: []byte(text)}
 		for surface, b := range raw {
@@ -1588,7 +1613,11 @@ func assertCredentialJSON(t *testing.T, what string, raw json.RawMessage, key st
 	if err := json.Unmarshal(credentials, &entries); err != nil || len(entries) != 1 {
 		t.Fatalf("%s: expected one configured Credential, got %d (err %v)", what, len(entries), err)
 	}
-	assertJSONKeys(t, what+" Credential", entries[0], "", testkit.CredentialKeys)
+	var reported availability.ConnectorCredentialStatus
+	if err := json.Unmarshal(entries[0], &reported); err != nil {
+		t.Fatal(err)
+	}
+	assertJSONKeys(t, what+" Credential", entries[0], "", slackReaderKeys(reported))
 	var credential struct {
 		Key           string            `json:"key"`
 		RequestCounts []json.RawMessage `json:"request_counts"`
@@ -1616,6 +1645,93 @@ func assertCredentialJSON(t *testing.T, what string, raw json.RawMessage, key st
 	}
 }
 
+func slackReaderKeys(c availability.ConnectorCredentialStatus) []string {
+	keys := testkit.CredentialKeys
+	if c.State != "" {
+		keys = testkit.CredentialKeysRecorded
+	}
+	if c.State == testkit.CredentialStateDuplicate {
+		keys = testkit.CredentialKeysDuplicate
+	}
+	if c.State == testkit.CredentialStateMissingScope {
+		keys = testkit.CredentialKeysMissingScope
+	}
+	if c.PosterID != "" {
+		keys = testkit.StatusKeysWith(keys, testkit.CredentialFieldPosterID)
+	}
+	return keys
+}
+
+// assertSlackReaderSample checks every raw sample against independently chosen
+// Reader expectations; counts are checked against the fake after a settled cycle.
+func assertSlackReaderSample(t *testing.T, what string, raw []byte, admin bool, want []availability.ConnectorCredentialStatus, failing int) {
+	t.Helper()
+	var top struct {
+		Connectors []json.RawMessage `json:"connectors"`
+	}
+	if err := json.Unmarshal(raw, &top); err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range top.Connectors {
+		var e availability.ConnectorStatus
+		if err := json.Unmarshal(entry, &e); err != nil {
+			t.Fatal(err)
+		}
+		if e.CredentialCount == nil || *e.CredentialCount != len(want) || e.CredentialsFailing == nil || *e.CredentialsFailing != failing {
+			t.Fatalf("%s: want %d configured Readers and %d failing", what, len(want), failing)
+		}
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(entry, &fields); err != nil {
+			t.Fatal(err)
+		}
+		if _, exists := fields[testkit.ConnectorFieldRequestCounts]; exists {
+			t.Fatal("retired instance request_counts present")
+		}
+		if !admin {
+			if _, exists := fields[testkit.ConnectorFieldCredentials]; exists {
+				t.Fatalf("%s: non-admin credentials present", what)
+			}
+			for _, c := range want {
+				assertNoneOf(t, what, string(raw), []string{c.Key})
+			}
+			continue
+		}
+		var entries []json.RawMessage
+		if err := json.Unmarshal(fields[testkit.ConnectorFieldCredentials], &entries); err != nil || len(entries) != len(want) {
+			t.Fatalf("%s: wrong Reader list length", what)
+		}
+		for i, expected := range want {
+			assertJSONKeys(t, what+" Reader", entries[i], "", slackReaderKeys(expected))
+			var fields map[string]json.RawMessage
+			if err := json.Unmarshal(entries[i], &fields); err != nil {
+				t.Fatal(err)
+			}
+			var counts []json.RawMessage
+			if err := json.Unmarshal(fields[testkit.CredentialFieldRequestCounts], &counts); err != nil {
+				t.Fatal(err)
+			}
+			for _, count := range counts {
+				assertJSONKeys(t, what+" Reader request count", count, "", testkit.RequestCountKeys)
+			}
+			got := e.Credentials[i]
+			if got.RequestCounts == nil {
+				t.Fatalf("%s: Reader counts must be an array", what)
+			}
+			previous := ""
+			for _, count := range got.RequestCounts {
+				if count.Method <= previous {
+					t.Fatalf("%s: Reader methods must be unique and sorted", what)
+				}
+				previous = count.Method
+			}
+			got.RequestCounts, expected.RequestCounts = nil, nil
+			if !reflect.DeepEqual(got, expected) {
+				t.Fatalf("%s: Reader %d fields differ from expected state/identity/notes", what, i)
+			}
+		}
+	}
+}
+
 // assertSlackCredentialSample checks details even on a sample retried for an
 // unrelated probe timeout. A missing block may be retried by the caller, but a
 // present block cannot leak details or omit its public aggregate counts.
@@ -1639,16 +1755,16 @@ func assertSlackCredentialSample(t *testing.T, what string, raw []byte, admin bo
 
 // readSlackCredentialStdio uses the shared raw MCP status reader on one bridge
 // to the held Slack deployment, checking both forms before retry classification.
-func readSlackCredentialStdio(t *testing.T, ctx context.Context, srv *testkit.SlackServe, c slackStatusCaller, tenant string) map[string][]byte {
+func readSlackCredentialStdio(t *testing.T, ctx context.Context, srv *testkit.SlackServe, c slackStatusCaller, v slackStatusView) map[string][]byte {
 	t.Helper()
 	bridge := spawnRawBridge(t, srv.StateDir, srv.MCPPort, c.bridge)
 	defer func() { _ = bridge.conn.Close() }()
 	return readRawMCPStatusUntilProbesAnswer(t, ctx, "stdio", func() (json.RawMessage, error) {
 		return bridge.modernResult(t, "Credential status", "tools/call", map[string]any{"name": toolStatus, "arguments": map[string]any{}}), nil
 	}, func(form string, raw []byte) {
-		assertSlackCredentialSample(t, form, raw, c.admin)
-		assertStatusTenantSample(t, form, raw, c.admin, tenant)
-	}, srv.FakeToken, srv.Secrets.AdminSecret)
+		assertSlackReaderSample(t, form, raw, c.admin, v.readers, v.failing)
+		assertStatusTenantSample(t, form, raw, c.admin, v.tenantID)
+	}, append(slackStatusSecrets(srv), c.secret)...)
 }
 
 // Inspect raw objects before decoding can turn a forbidden present-but-empty
@@ -1715,11 +1831,16 @@ func slackStatusTableUntilProbesAnswer(t *testing.T, ctx context.Context, h *tes
 // result (readJSONStatusUntilProbesAnswer, slackStatusTableUntilProbesAnswer).
 func assertSlackStatus(t *testing.T, ctx context.Context, srv *testkit.SlackServe, c slackStatusCaller, v slackStatusView) availability.Status {
 	t.Helper()
+	if v.readers == nil {
+		v.readers = []availability.ConnectorCredentialStatus{{Key: testkit.SecretsTokenKey,
+			State: testkit.CredentialStateOK, PosterID: testkit.SlackPosterID(fakeslack.UserBot)}}
+	}
+	secrets := append(slackStatusSecrets(srv), c.secret)
 	raw := readJSONStatusChecked(t, ctx, srv.ServeHarness, c.caller, c.name, func(surface string, raw []byte) {
-		assertSlackCredentialSample(t, surface, raw, c.admin)
+		assertSlackReaderSample(t, surface, raw, c.admin, v.readers, v.failing)
 		assertStatusTenantSample(t, surface, raw, c.admin, v.tenantID)
-	}, srv.FakeToken, srv.Secrets.AdminSecret)
-	maps.Copy(raw, readSlackCredentialStdio(t, ctx, srv, c, v.tenantID))
+	}, secrets...)
+	maps.Copy(raw, readSlackCredentialStdio(t, ctx, srv, c, v))
 	statuses := map[string]availability.Status{}
 	for surface, b := range raw {
 		what := fmt.Sprintf("%s status (%s)", surface, c.name)
@@ -1735,10 +1856,18 @@ func assertSlackStatus(t *testing.T, ctx context.Context, srv *testkit.SlackServ
 			t.Fatalf("%s: connector block %s; want one entry (err %v)", what, b, err)
 		}
 		assertJSONKeys(t, what+" "+testkit.StatusFieldConnectors+"[0]", top.Connectors[0], "", v.keys)
-		assertCredentialJSON(t, what+" connector", top.Connectors[0], testkit.SecretsTokenKey, c.admin)
 		assertSettingsJSON(t, what+" "+testkit.StatusFieldConnectors+"[0]", top.Connectors[0], v)
-		if c.accepted && (st.Caller == nil || st.Caller.State != availability.CallerAccepted) {
-			t.Errorf("%s: caller block %+v; want accepted", what, st.Caller)
+		wantCaller := availability.CallerNotRecognized
+		switch {
+		case c.admin:
+			wantCaller = availability.CallerAdmin
+		case c.accepted:
+			wantCaller = availability.CallerAccepted
+		case c.name == "undeclared":
+			wantCaller = availability.CallerMissing
+		}
+		if st.Caller == nil || st.Caller.State != wantCaller {
+			t.Errorf("%s: caller block %+v; want %s", what, st.Caller, wantCaller)
 		}
 		e := st.Connectors[0]
 		if e.Name != testkit.ConnectorsInstanceWork || e.State != v.state || e.RateLimited != v.rateLimited ||
@@ -1753,9 +1882,12 @@ func assertSlackStatus(t *testing.T, ctx context.Context, srv *testkit.SlackServ
 	}
 
 	table, err := slackStatusTableUntilProbesAnswer(t, ctx, srv.ServeHarness, c.caller, func(raw []byte) {
-		testkit.AssertNoSecrets(t, "CLI status table", raw, srv.FakeToken, srv.Secrets.AdminSecret)
+		requireStatusNoSecrets(t, "CLI status table", raw, secrets...)
 		if !c.admin {
-			assertNoneOf(t, "non-admin CLI table", string(raw), []string{testkit.SecretsTokenKey, "REQUESTS_LAST_60_MINUTES"})
+			assertNoneOf(t, "non-admin CLI table", string(raw), []string{"REQUESTS_LAST_60_MINUTES"})
+			for _, r := range v.readers {
+				assertNoneOf(t, "non-admin CLI table", string(raw), []string{r.Key})
+			}
 			if v.tenantID != "" {
 				assertNoneOf(t, "non-admin CLI table", string(raw), []string{v.tenantID})
 			}
@@ -1767,10 +1899,11 @@ func assertSlackStatus(t *testing.T, ctx context.Context, srv *testkit.SlackServ
 		}
 	})
 	if err != nil {
-		t.Fatalf("recall status (%s): %v", c.name, err)
+		requireStatusNoSecrets(t, "CLI status table runner error", []byte(err.Error()), secrets...)
+		t.Fatalf("recall status (%s) failed; output and error omitted", c.name)
 	}
-	testkit.AssertNoSecrets(t, "CLI status table ("+c.name+")", table, srv.FakeToken, srv.Secrets.AdminSecret)
-	testkit.AssertNoSecrets(t, "serve output", []byte(srv.Output.String()), srv.FakeToken, srv.Secrets.AdminSecret)
+	requireStatusNoSecrets(t, "CLI status table ("+c.name+")", table, secrets...)
+	requireStatusNoSecrets(t, "serve output", []byte(srv.Output.String()), secrets...)
 	columns := testkit.ConnectorTableWithCredentials(testkit.ConnectorTableColumnsRescan)
 	cell := func(f []string, column string) string { return f[slices.Index(columns, column)] }
 	var header, rows, requests, readers, tenants int
@@ -1815,7 +1948,7 @@ func assertSlackStatus(t *testing.T, ctx context.Context, srv *testkit.SlackServ
 				cell(f, testkit.ConnectorTableColumnRescanWindow) != v.rescanWindow.String() ||
 				cell(f, testkit.ConnectorTableColumnRescanPeriod) != v.rescanPeriod.String() ||
 				cell(f, testkit.ConnectorTableColumnRateLimited) != fmt.Sprint(v.rateLimited) ||
-				cell(f, testkit.ConnectorTableColumnCredentials) != "1" || cell(f, testkit.ConnectorTableColumnFailing) != "0" {
+				cell(f, testkit.ConnectorTableColumnCredentials) != strconv.Itoa(len(v.readers)) || cell(f, testkit.ConnectorTableColumnFailing) != strconv.Itoa(v.failing) {
 				t.Errorf("CLI status table (%s): instance row %q; want state %s, windows %s %s, rescan %s %s, rate limited %v",
 					c.name, line, v.state, v.horizon, v.reread, v.rescanWindow, v.rescanPeriod, v.rateLimited)
 			}
@@ -1827,7 +1960,19 @@ func assertSlackStatus(t *testing.T, ctx context.Context, srv *testkit.SlackServ
 	}
 	var wantReaders [][]string
 	if c.admin {
-		wantReaders = [][]string{{testkit.ConnectorsInstanceWork, testkit.SecretsTokenKey, "-", "-", "-"}}
+		cell := func(s string) string {
+			if s == "" {
+				return "-"
+			}
+			return s
+		}
+		for _, r := range v.readers {
+			note := r.DuplicateOf
+			if note == "" {
+				note = r.NeededScope
+			}
+			wantReaders = append(wantReaders, []string{testkit.ConnectorsInstanceWork, r.Key, cell(r.State), cell(r.PosterID), cell(note)})
+		}
 	}
 	if !reflect.DeepEqual(readerRows, wantReaders) {
 		t.Errorf("CLI Reader rows = %v, want %v", readerRows, wantReaders)
@@ -1993,8 +2138,8 @@ func TestStatus_CrossSurfaceSlackHealth(t *testing.T) {
 		callers := slackStatusCallers(t, srv)
 		admin := callers[0].caller
 		waitSlackEntry(t, t.Context(), srv, admin, "state ok", func(e availability.ConnectorStatus) bool { return e.State == testkit.ConnectorStateOK })
-		// The next cycle's first request is conversations.info.
-		srv.Fake.RateLimitNext(t, fakeslack.MethodConversationsInfo, 1, slackStatusRetryAfter)
+		// The next cycle starts with a complete Reader listing.
+		srv.Fake.RateLimitNext(t, fakeslack.MethodUsersConversations, 1, slackStatusRetryAfter)
 		waitSlackEntry(t, t.Context(), srv, admin, "state rate_limited", func(e availability.ConnectorStatus) bool {
 			return e.State == string(ingest.ClassRateLimited) && e.RateLimited
 		})
@@ -2003,17 +2148,17 @@ func TestStatus_CrossSurfaceSlackHealth(t *testing.T) {
 		defer cancel()
 		for _, c := range callers {
 			v := slackStatusView{state: string(ingest.ClassRateLimited), rateLimited: true, keys: testkit.ConnectorKeysSlackRateLimited,
-				horizon: slackStatusHorizon, reread: slackStatusReread,
+				tenantID: fakeslack.TeamID, horizon: slackStatusHorizon, reread: slackStatusReread,
 				rescanWindow: slackStatusDefaultRescanWindow, rescanPeriod: slackStatusDefaultRescanPeriod}
 			if c.admin {
-				v.keys = testkit.ConnectorKeysSlackRateLimitedAdmin
+				v.keys = testkit.ConnectorKeysWithTenant(testkit.ConnectorKeysSlackRateLimitedAdmin)
 			}
 			st := assertSlackStatus(t, ctx, srv, c, v)
 			if !c.admin {
 				continue
 			}
-			want := srv.Fake.Counts()
-			want[fakeslack.MethodConversationsInfo]--
+			want := srv.Fake.TokenCounts(testkit.SecretsTokenKey)
+			want[fakeslack.MethodUsersConversations]--
 			if got := requestCountsOf(t, st, testkit.ConnectorsInstanceWork, testkit.SecretsTokenKey); !maps.Equal(got, want) {
 				t.Errorf("admin request counts %v; want the fake's counters but the waiting 429, %v", got, want)
 			}
@@ -2030,24 +2175,25 @@ func TestStatus_CrossSurfaceSlackHealth(t *testing.T) {
 		callers := slackStatusCallers(t, srv)
 		admin := callers[0].caller
 		waitSlackEntry(t, t.Context(), srv, admin, "state ok", func(e availability.ConnectorStatus) bool { return e.State == testkit.ConnectorStateOK })
-		srv.Fake.RevokeToken(t)
+		srv.Fake.RevokeNamedToken(t, testkit.SecretsTokenKey)
 		if err := srv.Restart(t); err != nil {
 			t.Fatalf("restart serve: %v", err)
 		}
 		// The restarted serve authenticates at its first cycle; its
 		// counts are recorded when that cycle ends.
 		waitSlackEntry(t, t.Context(), srv, admin, "state auth with every request recorded", func(e availability.ConnectorStatus) bool {
-			return e.State == string(ingest.ClassAuth) && maps.Equal(requestCountsOf(t, availability.Status{Connectors: []availability.ConnectorStatus{e}}, e.Name, testkit.SecretsTokenKey), srv.Fake.Counts())
+			return e.State == string(ingest.ClassAuth) && maps.Equal(requestCountsOf(t, availability.Status{Connectors: []availability.ConnectorStatus{e}}, e.Name, testkit.SecretsTokenKey), srv.Fake.TokenCounts(testkit.SecretsTokenKey))
 		})
 
 		ctx, cancel := context.WithTimeout(t.Context(), connectorServeTimeout)
 		defer cancel()
 		for _, c := range callers {
 			v := slackStatusView{state: string(ingest.ClassAuth), keys: testkit.ConnectorKeysSlackSucceeded,
-				horizon: slackStatusHorizon, reread: slackStatusReread,
+				failing: 1, readers: []availability.ConnectorCredentialStatus{{Key: testkit.SecretsTokenKey, State: testkit.CredentialStateAuth}},
+				tenantID: fakeslack.TeamID, horizon: slackStatusHorizon, reread: slackStatusReread,
 				rescanWindow: testkit.ConnectorsSlackRescanWindow, rescanPeriod: testkit.ConnectorsSlackRescanPeriod}
 			if c.admin {
-				v.keys = testkit.ConnectorKeysSlackSucceededAdmin
+				v.keys = testkit.ConnectorKeysWithTenant(testkit.ConnectorKeysSlackSucceededAdmin)
 			}
 			st := assertSlackStatus(t, ctx, srv, c, v)
 			if st.Ingest.State != availability.StateNotOperational || st.Ingest.Reason != testkit.ConnectorReasonAuth(testkit.ConnectorsInstanceWork) {
@@ -2055,7 +2201,7 @@ func TestStatus_CrossSurfaceSlackHealth(t *testing.T) {
 			}
 			assertNoneOf(t, c.name+" ingest reason", st.Ingest.Reason, []string{fakeslack.ChannelPublic, fakeslack.ChannelPrivate})
 			if c.admin {
-				if got, want := requestCountsOf(t, st, testkit.ConnectorsInstanceWork, testkit.SecretsTokenKey), srv.Fake.Counts(); !maps.Equal(got, want) {
+				if got, want := requestCountsOf(t, st, testkit.ConnectorsInstanceWork, testkit.SecretsTokenKey), srv.Fake.TokenCounts(testkit.SecretsTokenKey); !maps.Equal(got, want) {
 					t.Errorf("admin request counts %v; want the fake's counters %v", got, want)
 				}
 			}
@@ -2080,10 +2226,10 @@ func TestStatus_CrossSurfaceSlackHealth(t *testing.T) {
 		defer cancel()
 		for _, c := range callers {
 			v := slackStatusView{state: testkit.ConnectorStateOK, keys: testkit.ConnectorKeysSlackSucceeded,
-				horizon: fakeslack.Horizon, reread: testkit.ConnectorsSlackRereadWindow,
+				tenantID: fakeslack.TeamID, horizon: fakeslack.Horizon, reread: testkit.ConnectorsSlackRereadWindow,
 				rescanWindow: testkit.ConnectorsSlackRescanWindow, rescanPeriod: testkit.ConnectorsSlackRescanPeriod}
 			if c.admin {
-				v.keys = testkit.ConnectorKeysSlackSucceededAdmin
+				v.keys = testkit.ConnectorKeysWithTenant(testkit.ConnectorKeysSlackSucceededAdmin)
 			}
 			st := assertSlackStatus(t, ctx, srv, c, v)
 			if st.Ingest.State != availability.StateOperational || st.Ingest.Reason != "" {
@@ -2093,352 +2239,127 @@ func TestStatus_CrossSurfaceSlackHealth(t *testing.T) {
 	})
 }
 
-// DM-list warning on the status surfaces (TestStatus_CrossSurfaceDMListWarning).
-const (
-	// dmListWarningCycles bounds the in-process cycles that prepare the
-	// warning; preparation reserves a cycle-step margin and a final cap
-	// window before wall time (see prepareDMListWarningServe), inside
-	// membership_max_age. Snapshot freshness is checked before serving.
-	dmListWarningCycles = 4
+// Retained for the shared stdio status case: a long interval keeps reads stable.
+const dmListWarningCycleInterval = 10 * time.Minute
 
-	// dmListWarningCycleInterval is the served instance's cycle_interval:
-	// long enough that serve runs only its first cycle while status is
-	// read, so each read sees one recorded state, and below the default
-	// membership_max_age, as config requires.
-	dmListWarningCycleInterval = 10 * time.Minute
-)
-
-// dmListCaller is one caller of the DM-list warning cases and its caller
-// state.
-type dmListCaller struct {
-	name   string
-	caller testkit.SurfaceCaller
-	state  string
-	admin  bool
-}
-
-// dmListRead is one caller's status on each surface: the raw CLI --json
-// and MCP text, decoded, and the CLI table.
-type dmListRead struct {
-	raw      map[string][]byte
-	statuses map[string]availability.Status
-	table    []byte
-}
-
-// prepareDMListWarningServe prepares, in process on a clock that ends at
-// least one cycle step before the wall clock, the DM caller roster's
-// deployment (dm_bots_only the two partner bots, so the
-// otherwise-qualifying fakeslack.UserDMBotOnlyExcluded is left out) until
-// admin's status carries the DM-list warning, then serves that state. It
-// returns the serve and the last successful cycle the preparation
-// recorded. Cycle times are stored to the second, so the step left before
-// the wall clock, even when the warning needs every cycle, keeps serve's
-// first cycle, which can end within a second of the preparation, recorded
-// after it.
-func prepareDMListWarningServe(t *testing.T) (*testkit.SlackServe, time.Time) {
-	t.Helper()
-	clock := testkit.SlackPrepareClock((dmListWarningCycles+1)*slackDMCycleStep + slackconn.RateWindow)
-	start := clock.Now()
-	next := start
-	vis := testkit.SlackDMVisibility(0)
-	h := testkit.Load(t, testkit.Options{
-		Visibility: &vis,
-		Slack: &testkit.SlackOptions{
-			Fake:     testkit.SlackDMListFake(),
-			Instance: append(testkit.SlackDMRosterInstance(), testkit.SlackCycleInterval(dmListWarningCycleInterval)),
-			Clock:    clock,
+// Reader failures affect ingest health without disclosing credentials. A
+// healthy peer keeps ingesting; after configuration removes it and its duplicate,
+// all remaining Readers fail while query status stays operational.
+func TestStatus_CrossSurfaceSlackReaders(t *testing.T) {
+	t.Parallel()
+	const foreign = "foreign_reader"
+	scenario := fakeslack.BotScenario()
+	vis := testkit.VisibilityEmpty()
+	h := testkit.Load(t, testkit.Options{Visibility: &vis, Slack: &testkit.SlackOptions{
+		Readers: []testkit.SlackReaderOptions{
+			{Key: testkit.SecretsTokenKeyOther, UserID: fakeslack.UserBot},
+			{Key: testkit.SecretsTokenKey, UserID: fakeslack.UserDMBotPrivate},
+			{Key: testkit.SecretsUnusedKey, UserID: fakeslack.UserBot},
+			{Key: foreign, TeamID: fakeslack.BotTeamID, UserID: fakeslack.BotWorkspaceUser},
 		},
-	})
+		Fake:  fakeslack.Options{Scenario: &scenario},
+		Clock: testkit.SlackPrepareClock(dmListWarningCycleInterval + 2*slackconn.RateWindow),
+		Instance: []testkit.SlackInstanceOption{testkit.SlackCycleInterval(dmListWarningCycleInterval),
+			testkit.SlackThreadHorizon(slackStatusHorizon), testkit.SlackThreadRereadWindow(slackStatusReread)},
+	}})
 	sh := h.Slack
-	var prepared availability.ConnectorStatus
-	for i := 0; prepared.DMListWarning == nil; i++ {
-		if i == dmListWarningCycles {
-			t.Fatalf("premise: no DM-list warning after %d prepared cycles; admin entry %+v", i, prepared)
+	// A token-shaped Slack scope field must become the fixed safe fallback.
+	sh.Fake.SetTokenFault(t, testkit.SecretsTokenKey, fakeslack.MethodAuthTest, "",
+		fakeslack.TokenFault{Error: "missing_scope", Needed: sh.ReaderTokens[testkit.SecretsTokenKey].Reveal()})
+	if report := sh.Cycle(t); report.InstanceError != nil || sh.StoredCount(t, fakeslack.ChannelPublic) == 0 {
+		t.Fatal("healthy Reader did not ingest alongside failing Readers")
+	}
+	authCounts := func() map[string]int {
+		out := map[string]int{}
+		for key := range sh.ReaderTokens {
+			out[key] = sh.Fake.TokenCount(key, fakeslack.MethodAuthTest)
 		}
-		next = next.Add(slackDMCycleStep)
-		clock.Advance(max(0, next.Sub(clock.Now())))
-		if rep := sh.Cycle(t); rep.InstanceError != nil {
-			t.Fatalf("premise: cycle at %s failed: %v", rep.Started, rep.InstanceError)
-		}
-		prepared, _ = connectorEntry(sh.AdminStatus(t), testkit.ConnectorsInstanceWork)
+		return out
 	}
-	if prepared.LastSuccessfulCycleAt == nil {
-		t.Fatalf("premise: the prepared instance recorded no successful cycle: %+v", prepared)
-	}
-	if margin := time.Since(clock.Now()); margin < slackDMCycleStep {
-		t.Fatalf("premise: prepared clock leaves %s before wall time; want at least one cycle step %s", margin, slackDMCycleStep)
-	}
-	for _, conv := range testkit.SlackDMRosterConversations() {
-		snap, ok, err := sh.Instance().MembershipSnapshot(t.Context(), conv)
-		if err != nil || !ok || !snap.LastAttemptOK || !snap.Complete || time.Since(snap.LastSuccessfulAt) >= sh.Settings.MembershipMaxAge {
-			t.Fatalf("premise: %s membership is not complete and fresh at wall time: %+v, present %v, err %v", conv, snap, ok, err)
-		}
-	}
-	t.Logf("prepared DM warning advanced %s including pacing; wall-clock margin %s", clock.Now().Sub(start), time.Since(clock.Now()))
+	beforeAuth := authCounts()
 	srv, err := sh.ServeState(t, testkit.ServeOptions{Env: connectorServeEnv(t)})
 	if err != nil {
-		t.Fatalf("SlackHarness.ServeState: %v", err)
+		t.Fatalf("serve prepared Reader state: %v", err)
 	}
-	return srv, *prepared.LastSuccessfulCycleAt
-}
-
-// waitDMListCycle waits for a successful cycle of the running serve
-// recorded after `after`, whose DM-list warning is present when warned
-// (absent otherwise), and returns that cycle's time.
-func waitDMListCycle(t *testing.T, ctx context.Context, srv *testkit.SlackServe, admin testkit.SurfaceCaller, after time.Time, warned bool) time.Time {
-	t.Helper()
-	var at time.Time
-	waitSlackEntry(t, ctx, srv, admin, fmt.Sprintf("a cycle after %s with the DM-list warning present %v", after, warned), func(e availability.ConnectorStatus) bool {
-		if e.LastSuccessfulCycleAt == nil || !e.LastSuccessfulCycleAt.After(after) || (e.DMListWarning != nil) != warned {
-			return false
-		}
-		at = *e.LastSuccessfulCycleAt
-		return true
-	})
-	return at
-}
-
-// readDMListStatus reads status declaring c on CLI --json, MCP and the
-// CLI table, and requires the two JSON surfaces to agree
-// (CheckStatusEquivalence). Every read is taken again while it shows a
-// probe's timeout result (readJSONStatusUntilProbesAnswer,
-// slackStatusTableUntilProbesAnswer).
-func readDMListStatus(t *testing.T, ctx context.Context, srv *testkit.SlackServe, c dmListCaller) dmListRead {
-	t.Helper()
-	r := dmListRead{raw: readJSONStatusChecked(t, ctx, srv.ServeHarness, c.caller, c.name, func(surface string, raw []byte) {
-		assertSlackCredentialSample(t, surface, raw, c.admin)
-	}, srv.FakeToken, srv.Secrets.AdminSecret), statuses: map[string]availability.Status{}}
-	var err error
-	for surface, b := range r.raw {
-		var st availability.Status
-		if err := json.Unmarshal(b, &st); err != nil {
-			t.Fatalf("%s status (%s): decode: %v\n%s", surface, c.name, err, b)
-		}
-		r.statuses[surface] = st
+	callers := slackStatusCallers(t, srv)
+	readers := []availability.ConnectorCredentialStatus{
+		{Key: testkit.SecretsTokenKeyOther, State: testkit.CredentialStateOK, PosterID: testkit.SlackPosterID(fakeslack.UserBot)},
+		{Key: testkit.SecretsTokenKey, State: testkit.CredentialStateMissingScope, NeededScope: "unrecognized"},
+		{Key: testkit.SecretsUnusedKey, State: testkit.CredentialStateDuplicate, PosterID: testkit.SlackPosterID(fakeslack.UserBot), DuplicateOf: testkit.SecretsTokenKeyOther},
+		{Key: foreign, State: testkit.CredentialStateTenantMismatch},
 	}
-	if err := testkit.CheckStatusEquivalence(r.statuses); err != nil {
-		t.Errorf("caller %s: %v", c.name, err)
-	}
-	if r.table, err = slackStatusTableUntilProbesAnswer(t, ctx, srv.ServeHarness, c.caller, func(raw []byte) {
-		testkit.AssertNoSecrets(t, "DM-list CLI table", raw, srv.FakeToken, srv.Secrets.AdminSecret)
-		if !c.admin {
-			assertNoneOf(t, "non-admin CLI table", string(raw), []string{testkit.SecretsTokenKey, "REQUESTS_LAST_60_MINUTES"})
-		}
-	}); err != nil {
-		t.Fatalf("recall status (%s): %v", c.name, err)
-	}
-	return r
-}
-
-// assertDMListJSON checks one JSON surface's status for caller c: the
-// caller state; the instance entry's key set, with the warning present
-// exactly when warned; the warning's inner keys and bot count (one) and,
-// for admin alone, the excluded bot's poster ID. A non-admin output
-// holds none of forbidden, and with no warning no output names the
-// warning key.
-func assertDMListJSON(t *testing.T, what string, raw []byte, st availability.Status, c dmListCaller, warned bool, excluded string, forbidden []string) {
-	t.Helper()
-	if st.Caller == nil || st.Caller.State.String() != c.state {
-		t.Errorf("%s: caller block %+v; want state %q", what, st.Caller, c.state)
-	}
-	var top struct {
-		Connectors []json.RawMessage `json:"connectors"`
-	}
-	if err := json.Unmarshal(raw, &top); err != nil || len(top.Connectors) != 1 || len(st.Connectors) != 1 {
-		t.Fatalf("%s: connector block %s; want one entry (err %v)", what, raw, err)
-	}
-	entry := what + " " + testkit.StatusFieldConnectors + "[0]"
-	keys := map[[2]bool][]string{
-		{false, false}: testkit.ConnectorKeysSlackSucceeded,
-		{false, true}:  testkit.ConnectorKeysSlackSucceededAdmin,
-		{true, false}:  testkit.ConnectorKeysSlackDMListWarning,
-		{true, true}:   testkit.ConnectorKeysSlackDMListWarningAdmin,
-	}[[2]bool{warned, c.admin}]
-	assertJSONKeys(t, entry, top.Connectors[0], "", keys)
-	assertCredentialJSON(t, entry, top.Connectors[0], testkit.SecretsTokenKey, c.admin)
-	if !warned {
-		if strings.Contains(string(raw), testkit.ConnectorFieldDMListWarning) {
-			t.Errorf("%s: names %q with dm_bots_only unset:\n%s", what, testkit.ConnectorFieldDMListWarning, raw)
-		}
-		return
-	}
-	innerKeys, wantIDs := testkit.DMListWarningKeys, []string(nil)
-	if c.admin {
-		innerKeys, wantIDs = testkit.DMListWarningKeysAdmin, []string{excluded}
-	}
-	assertJSONKeys(t, entry, top.Connectors[0], testkit.ConnectorFieldDMListWarning, innerKeys)
-	if w := st.Connectors[0].DMListWarning; w == nil || w.BotCount != 1 || !slices.Equal(w.PosterIDs, wantIDs) {
-		t.Errorf("%s: DM-list warning %+v; want bot count 1 and poster IDs %q", what, w, wantIDs)
-	}
-	if !c.admin {
-		assertNoneOf(t, what, string(raw), forbidden)
-	}
-}
-
-// assertDMListTable checks caller c's CLI table: the connector header
-// with the warning's column exactly when warned, the instance row's bot
-// count, and the DM-list table, naming the excluded bot's poster ID, for
-// admin alone. A non-admin table holds none of forbidden.
-func assertDMListTable(t *testing.T, table []byte, c dmListCaller, warned bool, excluded string, forbidden []string) {
-	t.Helper()
-	columns := testkit.ConnectorTableColumnsRescan
-	if warned {
-		columns = testkit.ConnectorTableColumnsRescanDMListWarning
-	}
-	columns = testkit.ConnectorTableWithCredentials(columns)
-	var header, dmList int
-	var excludedRows []string
-	inDMList := false
-	for _, line := range strings.Split(string(table), "\n") {
-		f := strings.Fields(line)
-		switch {
-		case slices.Equal(f, columns):
-			header++
-		case slices.Equal(f, testkit.ConnectorDMListTableColumns):
-			dmList++
-			inDMList = true
-			continue
-		case len(f) == len(columns) && f[0] == testkit.ConnectorsInstanceWork && warned:
-			if f[slices.Index(columns, testkit.ConnectorTableColumnDMListWarningBots)] != "1" {
-				t.Errorf("CLI status table (%s): instance row %q; want the bot count 1", c.name, line)
+	check := func(t *testing.T, state string, want []availability.ConnectorCredentialStatus, failing int) {
+		t.Helper()
+		// Exact named counters prove the served cycle has finished writing
+		// its reports/counts; the long interval then keeps every surface still.
+		waitSlackEntry(t, t.Context(), srv, callers[0].caller, "settled Reader reports and counts", func(e availability.ConnectorStatus) bool {
+			if e.State != state || len(e.Credentials) != len(want) {
+				return false
 			}
-		}
-		// The DM-list table's rows are the lines after its header that
-		// start with the instance's name.
-		if inDMList {
-			if len(f) == 0 || f[0] != testkit.ConnectorsInstanceWork {
-				inDMList = false
-				continue
-			}
-			excludedRows = append(excludedRows, line)
-			if !slices.Equal(f, []string{testkit.ConnectorsInstanceWork, excluded}) {
-				t.Errorf("CLI status table (%s): DM-list row %q; want %s %s", c.name, line, testkit.ConnectorsInstanceWork, excluded)
-			}
-		}
-	}
-	wantDMList := map[bool]int{true: 1, false: 0}[warned && c.admin]
-	if header != 1 || dmList != wantDMList || len(excludedRows) != wantDMList {
-		t.Errorf("CLI status table (%s): %d connector headers %v, %d DM-list tables with rows %q; want 1, and %d table with one row:\n%s",
-			c.name, header, columns, dmList, excludedRows, wantDMList, table)
-	}
-	if !c.admin {
-		assertNoneOf(t, "CLI status table ("+c.name+")", string(table), forbidden)
-	}
-}
-
-// TestStatus_CrossSurfaceDMListWarning reads the DM-list warning on one
-// served deployment, the DM caller
-// roster's: dm_bots_only names the two partner bots, so the
-// otherwise-qualifying bot fakeslack.UserDMBotOnlyExcluded is left out.
-// The state is prepared in process and served; each phase reads after
-// serve's own cycle, which keeps the state still while status is read:
-//
-//   - enforced: undeclared, an unknown ID, a wrong admin secret, an
-//     accepted bot (a roster DM partner) and admin;
-//   - disabled (visibility.yaml `enforce: false`, serve restarted):
-//     undeclared, the accepted bot and admin;
-//   - dm_bots_only unset (serve restarted with the key removed): the
-//     excluded bot's DM now qualifies and the warning clears; undeclared
-//     and admin.
-//
-// While the warning stands, every caller sees it and its bot count on
-// CLI --json and MCP, equal across the two, and the count in the CLI
-// table's last connector column; admin alone sees the excluded bot's
-// poster ID, in JSON and in the admin-only DM-list table. No non-admin
-// output (JSON or table) names the excluded bot's poster ID, native ID,
-// names or DM. With dm_bots_only unset no output carries a warning
-// element. Open-mode and JSONL-only outputs are pinned unchanged by the
-// tests above.
-func TestStatus_CrossSurfaceDMListWarning(t *testing.T) {
-	t.Parallel()
-	srv, prepared := prepareDMListWarningServe(t)
-	admin := srv.RosterCaller(t, testkit.SlackDMRosterAdmin)
-	wrong := testkit.NewWrongSecret(t, srv.Secrets.AdminSecret)
-	secrets := []testkit.TestSecret{srv.Secrets.AdminSecret, wrong}
-	excluded := testkit.SlackPosterID(fakeslack.UserDMBotOnlyExcluded)
-	forbidden := []string{excluded, fakeslack.UserDMBotOnlyExcluded, fakeslack.DMBotOnlyExcluded,
-		fakeslack.DMBotOnlyExcludedUsername, fakeslack.DMBotOnlyExcludedDisplay}
-
-	callers := map[string]dmListCaller{}
-	for _, c := range []dmListCaller{
-		{name: "undeclared", state: testkit.StatusCallerMissing},
-		{name: "unknown ID", caller: testkit.CallerLiteral(testkit.CallerUnknownPosterID), state: testkit.StatusCallerNotRecognized},
-		{name: "wrong admin secret", caller: testkit.CallerLiteral(wrong.Reveal()), state: testkit.StatusCallerNotRecognized},
-		{name: "accepted bot", caller: srv.RosterCaller(t, testkit.SlackDMRosterBotPublic), state: testkit.StatusCallerAccepted},
-		{name: "admin", caller: admin, state: testkit.StatusCallerAdmin, admin: true},
-	} {
-		callers[c.name] = c
-	}
-	readAll := func(t *testing.T, names []string, warned bool) {
-		ctx, cancel := context.WithTimeout(t.Context(), connectorServeTimeout)
-		defer cancel()
-		// Once dm_bots_only is unset the bot's DM is included, so its
-		// row is no longer withheld from disabled mode's non-admin callers.
-		forbidden := forbidden
-		if !warned {
-			forbidden = nil
-		}
-		for _, name := range names {
-			c := callers[name]
-			t.Run(name, func(t *testing.T) {
-				r := readDMListStatus(t, ctx, srv, c)
-				for _, surface := range []string{testkit.StatusSurfaceCLI, testkit.StatusSurfaceMCP} {
-					t.Run(surface+"_json", func(t *testing.T) {
-						testkit.AssertNoSecrets(t, surface, r.raw[surface], secrets...)
-						assertDMListJSON(t, surface+" status ("+name+")", r.raw[surface], r.statuses[surface], c, warned, excluded, forbidden)
-					})
+			for i, w := range want {
+				if srv.Fake.TokenCount(w.Key, fakeslack.MethodAuthTest) <= beforeAuth[w.Key] {
+					return false
 				}
-				t.Run(testkit.StatusSurfaceCLI+"_table", func(t *testing.T) {
-					testkit.AssertNoSecrets(t, "CLI status table", r.table, secrets...)
-					assertDMListTable(t, r.table, c, warned, excluded, forbidden)
-				})
-				if e, ok := connectorEntry(r.statuses[testkit.StatusSurfaceCLI], testkit.ConnectorsInstanceWork); ok && e.DMListWarning != nil {
-					t.Logf("caller state %s: DM-list warning bot_count %d, %d poster ID(s), equal on CLI and MCP",
-						c.state, e.DMListWarning.BotCount, len(e.DMListWarning.PosterIDs))
-				} else {
-					t.Logf("caller state %s: no DM-list warning", c.state)
+				if e.Credentials[i].Key != w.Key || e.Credentials[i].State != w.State {
+					return false
+				}
+				if !maps.Equal(requestCountsOf(t, availability.Status{Connectors: []availability.ConnectorStatus{e}}, e.Name, w.Key), srv.Fake.TokenCounts(w.Key)) {
+					return false
+				}
+			}
+			return true
+		})
+		for _, c := range callers {
+			t.Run(c.name, func(t *testing.T) {
+				v := slackStatusView{state: state, keys: testkit.ConnectorKeysSlackSucceeded, tenantID: fakeslack.TeamID,
+					readers: want, failing: failing, horizon: slackStatusHorizon, reread: slackStatusReread,
+					rescanWindow: slackStatusDefaultRescanWindow, rescanPeriod: slackStatusDefaultRescanPeriod}
+				if c.admin {
+					v.keys = testkit.ConnectorKeysWithTenant(testkit.ConnectorKeysSlackSucceededAdmin)
+				}
+				st := assertSlackStatus(t, t.Context(), srv, c, v)
+				if c.admin {
+					for _, reader := range want {
+						if counts := requestCountsOf(t, st, testkit.ConnectorsInstanceWork, reader.Key); !maps.Equal(counts, srv.Fake.TokenCounts(reader.Key)) {
+							t.Fatalf("Reader %s counts differ from the named fake counters", reader.Key)
+						}
+					}
+				}
+				if st.Query.State != availability.StateOperational || st.Query.Reason != "" {
+					t.Fatalf("Reader failures blocked query: %+v", st.Query)
+				}
+				wantIngest := availability.PathStatus{State: availability.StateOperational}
+				if state == string(ingest.ClassAuth) {
+					wantIngest = availability.PathStatus{State: availability.StateNotOperational, Reason: testkit.ConnectorReasonAuth(testkit.ConnectorsInstanceWork)}
+				}
+				if st.Ingest != wantIngest {
+					t.Fatalf("ingest = %+v, want %+v", st.Ingest, wantIngest)
 				}
 			})
 		}
 	}
+	t.Run("healthy peer keeps ingest operational", func(t *testing.T) { check(t, testkit.ConnectorStateDegraded, readers, 2) })
 
-	// Success timestamps have whole-second precision. Reset the baseline only
-	// after reaping serve, so even same-second restarts must prove a new cycle.
-	prepareRestart := func() time.Time {
-		t.Helper()
-		if err := srv.Close(); err != nil {
-			t.Fatalf("stop serve before preparing cycle baseline: %v", err)
-		}
-		s := testkit.OpenStateForInspection(t, srv.StateDir)
-		baseline := testkit.PrepareConnectorRestart(t, s, testkit.ConnectorsInstanceWork)
-		if err := s.Close(); err != nil {
-			t.Fatalf("close restart inspection store: %v", err)
-		}
-		return baseline
-	}
-
-	waitDMListCycle(t, t.Context(), srv, admin, prepared, true)
-	t.Run("enforced", func(t *testing.T) {
-		readAll(t, []string{"undeclared", "unknown ID", "wrong admin secret", "accepted bot", "admin"}, true)
-	})
-
+	// Reorder Readers and disable visibility. Reader details remain admin-only,
+	// and configuration order wins over report order after the restart.
 	testkit.VisibilityDisabled().Write(t, srv.StateDir)
-	baseline := prepareRestart()
-	if err := srv.Restart(t); err != nil {
-		t.Fatalf("restart serve in disabled mode: %v", err)
+	beforeAuth = authCounts()
+	if err := srv.RestartWithInstance(t, testkit.SlackReaders(foreign, testkit.SecretsTokenKey, testkit.SecretsTokenKeyOther, testkit.SecretsUnusedKey),
+		testkit.SlackCycleInterval(dmListWarningCycleInterval), testkit.SlackThreadHorizon(slackStatusHorizon), testkit.SlackThreadRereadWindow(slackStatusReread)); err != nil {
+		t.Fatal(err)
 	}
-	waitDMListCycle(t, t.Context(), srv, admin, baseline, true)
-	t.Run("disabled", func(t *testing.T) {
-		readAll(t, []string{"undeclared", "accepted bot", "admin"}, true)
-	})
+	readers = []availability.ConnectorCredentialStatus{readers[3], readers[1], readers[0], readers[2]}
+	t.Run("disabled and reordered", func(t *testing.T) { check(t, testkit.ConnectorStateDegraded, readers, 2) })
 
-	baseline = prepareRestart()
-	if err := srv.RestartWithInstance(t, testkit.SlackCycleInterval(dmListWarningCycleInterval)); err != nil {
-		t.Fatalf("restart serve with dm_bots_only unset: %v", err)
+	// Historical counts and reports for the removed healthy and duplicate keys
+	// cannot add them back to the current configuration's list.
+	beforeAuth = authCounts()
+	if err := srv.RestartWithInstance(t, testkit.SlackReaders(testkit.SecretsTokenKey, foreign),
+		testkit.SlackCycleInterval(dmListWarningCycleInterval), testkit.SlackThreadHorizon(slackStatusHorizon), testkit.SlackThreadRereadWindow(slackStatusReread)); err != nil {
+		t.Fatal(err)
 	}
-	waitDMListCycle(t, t.Context(), srv, admin, baseline, false)
-	t.Run("dm_bots_only_unset", func(t *testing.T) {
-		readAll(t, []string{"undeclared", "admin"}, false)
+	t.Run("all remaining Readers fail", func(t *testing.T) {
+		check(t, string(ingest.ClassAuth), []availability.ConnectorCredentialStatus{readers[1], readers[0]}, 2)
 	})
 }
 

@@ -195,12 +195,12 @@ func microsTime(us int64) time.Time { return time.UnixMicro(us).UTC() }
 // rescanStep runs the next step of the rescan in st (see the file
 // comment) and returns its page. The rescan's last step reports
 // CaughtUp and ends it.
-func (c *Connector) rescanStep(ctx context.Context, conversationID string, st cursorState) (ingest.FetchResult, error) {
+func (c *Connector) rescanStep(ctx context.Context, r *reader, conversationID string, st cursorState) (ingest.FetchResult, error) {
 	rs := st.Rescan
 	var res ingest.FetchResult
 	switch {
 	case !rs.HistoryDone:
-		msgs, report, err := c.rescanHistoryPage(ctx, conversationID, rs)
+		msgs, report, err := c.rescanHistoryPage(ctx, r, conversationID, rs)
 		if err != nil {
 			return ingest.FetchResult{}, err
 		}
@@ -214,7 +214,7 @@ func (c *Connector) rescanStep(ctx context.Context, conversationID string, st cu
 			}
 		}
 	case len(rs.Threads) > 0:
-		msgs, report, err := c.rescanThread(ctx, conversationID, rs, rs.Threads[0])
+		msgs, report, err := c.rescanThread(ctx, r, conversationID, rs, rs.Threads[0])
 		if err != nil {
 			return ingest.FetchResult{}, err
 		}
@@ -247,7 +247,7 @@ func (c *Connector) rescanStep(ctx context.Context, conversationID string, st cu
 // when Slack has no more to send (reported down to From), or when it
 // has more but the page holds no message inside the bounds (nothing
 // reported, see the file comment).
-func (c *Connector) rescanHistoryPage(ctx context.Context, conversationID string, rs *rescanState) ([]ingest.Message, *ingest.PresenceReport, error) {
+func (c *Connector) rescanHistoryPage(ctx context.Context, r *reader, conversationID string, rs *rescanState) ([]ingest.Message, *ingest.PresenceReport, error) {
 	from, before := tsMicros(rs.From), tsMicros(rs.Before)
 	params := url.Values{
 		"channel": {conversationID},
@@ -256,7 +256,7 @@ func (c *Connector) rescanHistoryPage(ctx context.Context, conversationID string
 		"limit":   {strconv.Itoa(historyPageLimit)},
 	}
 	var ans historyAnswer
-	if err := c.client.Call(ctx, MethodConversationsHistory, params, &ans); err != nil {
+	if err := c.callReader(ctx, r, MethodConversationsHistory, params, &ans); err != nil {
 		return nil, nil, err
 	}
 	trackSince := tsMicros(rs.TrackSince)
@@ -383,7 +383,7 @@ func (c *Connector) listRescanThreads(ctx context.Context, conversationID string
 // every reply it does not skip and the thread's presence: nil when the
 // paging ended before the last page. A thread Slack no longer has
 // (thread_not_found) is read whole and empty.
-func (c *Connector) rescanThread(ctx context.Context, conversationID string, rs *rescanState, rootRaw string) ([]ingest.Message, *ingest.PresenceReport, error) {
+func (c *Connector) rescanThread(ctx context.Context, r *reader, conversationID string, rs *rescanState, rootRaw string) ([]ingest.Message, *ingest.PresenceReport, error) {
 	root, ok := parseSlackTS(rootRaw)
 	if !ok {
 		return nil, nil, &ingest.Error{Class: ingest.ClassInternal, Detail: "stored cursor names a malformed thread root"}
@@ -405,7 +405,7 @@ func (c *Connector) rescanThread(ctx context.Context, conversationID string, rs 
 	)
 	for {
 		var ans historyAnswer
-		if err := c.client.Call(ctx, MethodConversationsReplies, params, &ans); err != nil {
+		if err := c.callReader(ctx, r, MethodConversationsReplies, params, &ans); err != nil {
 			var api *APIError
 			if errors.As(err, &api) && api.Code == codeThreadNotFound {
 				out, present, whole = nil, nil, true

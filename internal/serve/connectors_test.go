@@ -17,6 +17,10 @@ package serve_test
 //     startup and after panic recovery, then successfully ingest;
 //   - Slack instances share authentication capacity across rebuilds while
 //     authenticated peers continue ingesting during another client's wait;
+//   - every Reader uses its configured secrets-file key, including reload,
+//     rotation and rejection, and puts the value only in Authorization;
+//   - differently bound instances share auth capacity even for Readers
+//     rejected as tenant_mismatch, with isolated data and request counts;
 //   - stop: the loops end when the start context ends or Stop is
 //     called, a restart wait included, and Stop is bounded by its own
 //     context even when a loop ignores cancellation;
@@ -557,6 +561,16 @@ func (c *slackSchedulerClock) nextWait(t *testing.T, what string) slackScheduler
 	}
 }
 
+// Stop before a later diagnostic can render a secret-bearing observation.
+func requireSchedulerNoSecrets(t *testing.T, location string, value any, secrets ...testkit.TestSecret) {
+	t.Helper()
+	data := []byte(fmt.Sprintf("%+v", value))
+	if testkit.CountSecretMatches(data, secrets...) != 0 {
+		testkit.AssertNoSecrets(t, location, data, secrets...)
+		t.FailNow()
+	}
+}
+
 // Observe real construction without changing its settings, client, or window.
 // The context label only identifies a loop's controlled clock waits.
 func slackProductionFactory(observe func(build)) serve.ConnectorRunnerFactory {
@@ -577,9 +591,9 @@ func TestConnectorScheduler_SharedAuthHandleSurvivesEveryRebuild(t *testing.T) {
 		t.Run(failure, func(t *testing.T) {
 			h := testkit.OpenEmptyStore(t)
 			spec := testkit.ConnectorsSpec{CycleInterval: testCycle.String(), BackfillBudget: "1s", PosterRefreshPeriod: "7m"}
-			for _, name := range []string{testkit.ConnectorsInstanceWork, testkit.ConnectorsInstanceHome} {
+			for i, name := range []string{testkit.ConnectorsInstanceWork, testkit.ConnectorsInstanceHome} {
 				spec.Instances = append(spec.Instances, (testkit.SlackInstanceSpec{
-					Name: name, Channels: testkit.ConnectorsSlackChannels(), TokenKey: testkit.SecretsTokenKey,
+					Name: name, Readers: []string{[]string{testkit.SecretsTokenKey, testkit.SecretsTokenKeyOther}[i]},
 				}).Entry())
 			}
 			cfg := parseConnectors(t, spec)
@@ -632,7 +646,7 @@ func TestConnectorScheduler_SharedAuthHandleSurvivesEveryRebuild(t *testing.T) {
 				t.Fatalf("builds = %d, want %d", len(got), 2*len(loops))
 			}
 			for _, b := range f.Builds() {
-				if b.settings != want[b.settings.Instance.Name] || b.clock != clock || b.sink != h.Sink || b.log != log {
+				if !reflect.DeepEqual(b.settings, want[b.settings.Instance.Name]) || b.clock != clock || b.sink != h.Sink || b.log != log {
 					t.Errorf("build settings changed across %s: %+v, want %+v", failure, b.settings, want[b.settings.Instance.Name])
 				}
 			}
@@ -645,11 +659,7 @@ func TestConnectorScheduler_SharedAuthHandleSurvivesEveryRebuild(t *testing.T) {
 // must authenticate and ingest newly revealed messages after its own gate.
 func TestConnectorScheduler_SlackStartupAndPanicRebuildWait(t *testing.T) {
 	testkit.SetClosedSidecarEnv(t)
-	h := testkit.Load(t, testkit.Options{Slack: &testkit.SlackOptions{
-		Instance: []testkit.SlackInstanceOption{
-			testkit.SlackChannels(fakeslack.ChannelPublic), testkit.SlackDMInclude(false),
-		},
-	}})
+	h := testkit.Load(t, testkit.Options{Slack: &testkit.SlackOptions{}})
 	sh := h.Slack
 	sh.Secrets.Setenv(t)
 	clk := &slackSchedulerClock{TestClock: sh.Clock, waits: make(chan slackSchedulerWait)}
@@ -707,6 +717,7 @@ func TestConnectorScheduler_SlackStartupAndPanicRebuildWait(t *testing.T) {
 			t.Fatalf("generation %d completed-cycle wait = %s, want %s", generation, parked.duration, testCycle)
 		}
 		requests := sh.Fake.Requests()[before:]
+		requireSchedulerNoSecrets(t, "startup requests", requests, sh.FakeToken, sh.Secrets.AdminSecret)
 		if len(requests) == 0 || requests[0].Method != slackconn.MethodAuthTest {
 			t.Fatalf("generation %d: first request must be auth.test", generation)
 		}
@@ -723,6 +734,7 @@ func TestConnectorScheduler_SlackStartupAndPanicRebuildWait(t *testing.T) {
 			t.Fatalf("generation %d stored %d messages, want progress beyond %d", generation, count, previousCount)
 		}
 		health, ok := sh.Health(t)
+		requireSchedulerNoSecrets(t, "startup health", health, sh.FakeToken, sh.Secrets.AdminSecret)
 		if !ok || health.State != "ok" || health.LastSuccessfulCycleAt.Before(created.Add(slackconn.RateWindow)) {
 			t.Fatalf("generation %d: health = %+v, present = %v; want successful cycle after eligibility", generation, health, ok)
 		}
@@ -732,8 +744,10 @@ func TestConnectorScheduler_SlackStartupAndPanicRebuildWait(t *testing.T) {
 			panicAt = clk.Now()
 			parked.panicNow <- true
 			backoff := clk.nextWait(t, "scheduler panic backoff")
-			if backoff.duration != testCycle || !clk.Now().Equal(panicAt) || !strings.Contains(log.String(), "recovered panic: "+injectedLoopPanic) {
-				t.Fatalf("panic recovery: wait %s at %s, want scheduler backoff %s at %s; log %s", backoff.duration, clk.Now(), testCycle, panicAt, log.String())
+			output := log.String()
+			requireSchedulerNoSecrets(t, "startup panic log", output, sh.FakeToken, sh.Secrets.AdminSecret)
+			if backoff.duration != testCycle || !clk.Now().Equal(panicAt) || !strings.Contains(output, "recovered panic: "+injectedLoopPanic) {
+				t.Fatalf("panic recovery: wait %s at %s, want scheduler backoff %s at %s; log %s", backoff.duration, clk.Now(), testCycle, panicAt, output)
 			}
 			backoff.panicNow <- false
 		}
@@ -745,19 +759,21 @@ func TestConnectorScheduler_SlackStartupAndPanicRebuildWait(t *testing.T) {
 
 func TestConnectorScheduler_SharedAuthPressureAndReplacement(t *testing.T) {
 	testkit.SetClosedSidecarEnv(t)
-	opts := []testkit.SlackInstanceOption{testkit.SlackChannels(fakeslack.ChannelPublic), testkit.SlackDMInclude(false)}
+	instances := testkit.SlackTwoWorkspaceInstances()
+	instances[0].Readers[0].UserID = fakeslack.UserBot
+	scenario := fakeslack.BotScenario()
 	h := testkit.Load(t, testkit.Options{Slack: &testkit.SlackOptions{
-		Instance: opts,
+		Instances: instances,
 		// Auth admission is under pressure here; keep unrelated paging
 		// below its own cap so the peer has eligible ingest work.
-		Fake: fakeslack.Options{PageSize: len(fakeslack.DefaultScenario().Messages)},
+		Fake: fakeslack.Options{Scenario: &scenario, PageSize: len(scenario.Messages)},
 	}})
 	sh := h.Slack
 	sh.Secrets.Setenv(t)
 	sh.Clock.Advance(17*time.Second + time.Millisecond)
 	clk := &slackSchedulerClock{TestClock: sh.Clock, waits: make(chan slackSchedulerWait)}
 	cfg := config.ConnectorsConfig{
-		Instances:     []config.ConnectorInstanceConfig{sh.Config, sh.SameTokenInstance(t, testkit.ConnectorsInstanceHome, opts...)},
+		Instances:     []config.ConnectorInstanceConfig{sh.Config, sh.ForInstance(t, testkit.ConnectorsInstanceHome).Config},
 		CycleInterval: testCycle, BackfillBudget: sh.Settings.BackfillBudget, PosterRefreshPeriod: sh.Settings.PosterRefreshPeriod,
 	}
 	rt := &serve.Runtime{Store: h.Store, Deployment: connectorDeployment(cfg)}
@@ -851,11 +867,11 @@ func TestConnectorScheduler_SharedAuthPressureAndReplacement(t *testing.T) {
 	}
 	// Make work require reauthentication through the real connector's auth
 	// failure handling, then rebuild home while work is still retrying.
-	sh.Fake.SetConversationError(t, slackconn.MethodConversationsInfo, fakeslack.ChannelPublic, fakeslack.ErrInvalidAuth)
+	sh.Fake.SetTokenFault(t, testkit.SecretsTokenKey, slackconn.MethodUsersConversations, "", fakeslack.TokenFault{Error: fakeslack.ErrInvalidAuth})
 	workParked.panicNow <- false
 	workParked = next(work, testCycle)
 	blockedAt := clk.Now()
-	sh.Fake.ClearConversationError(t, slackconn.MethodConversationsInfo, fakeslack.ChannelPublic)
+	sh.Fake.ClearTokenFault(t, testkit.SecretsTokenKey, slackconn.MethodUsersConversations, "")
 	homeParked.panicNow <- true
 	backoff := next("", testCycle)
 	backoff.panicNow <- false
@@ -909,7 +925,9 @@ func TestConnectorScheduler_SharedAuthPressureAndReplacement(t *testing.T) {
 	}
 	var times []time.Time
 	limited, successful := 0, 0
-	for _, req := range sh.Fake.Requests() {
+	requests := sh.Fake.Requests()
+	requireSchedulerNoSecrets(t, "shared auth requests", requests, sh.ReaderTokens[testkit.SecretsTokenKey], sh.ReaderTokens[testkit.SecretsTokenKeyOther], sh.Secrets.AdminSecret)
+	for _, req := range requests {
 		if req.Method == slackconn.MethodAuthTest {
 			times = append(times, req.At)
 			switch req.Status {
@@ -930,12 +948,400 @@ func TestConnectorScheduler_SharedAuthPressureAndReplacement(t *testing.T) {
 	if err := rt.Close(); err != nil {
 		t.Fatal(err)
 	}
-	testkit.AssertNoSecrets(t, "scheduler log", []byte(log.String()), sh.FakeToken)
+	testkit.AssertNoSecrets(t, "scheduler log", []byte(log.String()), sh.ReaderTokens[testkit.SecretsTokenKey], sh.ReaderTokens[testkit.SecretsTokenKeyOther], sh.Secrets.AdminSecret)
+}
+
+// More keys for the same bot than the process cap, spread over differently
+// bound instances. Foreign identities still consume auth capacity, but cannot
+// contribute data. Every rebuilt Reader must pass its own creation gate.
+func TestConnectorScheduler_ManyReadersAcrossBoundInstances(t *testing.T) {
+	testkit.SetClosedSidecarEnv(t)
+	tier, _ := slackconn.TierOf(slackconn.MethodAuthTest)
+	const work, home = testkit.ConnectorsInstanceWork, testkit.ConnectorsInstanceHome
+	instances := []testkit.SlackInstanceOptions{
+		{Name: work, Readers: []testkit.SlackReaderOptions{{Key: testkit.SecretsTokenKey, TeamID: fakeslack.BotTeamID, UserID: fakeslack.BotWorkspaceUser}}},
+		{Name: home, Readers: []testkit.SlackReaderOptions{{Key: testkit.SecretsTokenKeyOther, UserID: fakeslack.UserBot}}},
+	}
+	for i := 0; i <= tier.Cap(); i++ {
+		instances[0].Readers = append(instances[0].Readers, testkit.SlackReaderOptions{
+			Key: fmt.Sprintf("%s_%d", testkit.SecretsUnusedKey, i), UserID: fakeslack.UserBot,
+		})
+	}
+	scenario := fakeslack.BotScenario()
+	h := testkit.Load(t, testkit.Options{Slack: &testkit.SlackOptions{
+		Instances: instances, Fake: fakeslack.Options{Scenario: &scenario, PageSize: len(scenario.Messages)},
+	}})
+	sh := h.Slack
+	peer := sh.ForInstance(t, home)
+	sh.Secrets.Setenv(t)
+	for name, tenant := range map[string]string{work: fakeslack.BotTeamID, home: fakeslack.TeamID} {
+		if _, err := h.Store.BindConnectorTenant(t.Context(), name, tenant, sh.Clock.Now()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	clk := &slackSchedulerClock{TestClock: sh.Clock, waits: make(chan slackSchedulerWait)}
+	cfg := config.ConnectorsConfig{
+		Instances: []config.ConnectorInstanceConfig{sh.Config, peer.Config}, CycleInterval: testCycle,
+		BackfillBudget: sh.Settings.BackfillBudget, PosterRefreshPeriod: sh.Settings.PosterRefreshPeriod,
+	}
+	rt := &serve.Runtime{Store: h.Store, Deployment: connectorDeployment(cfg)}
+	serve.SetWorkerStopTimeout(rt, waitBudget)
+	rt.SetSinkAvailability(sh.Gate)
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(func() {
+		cancel()
+		if err := rt.Close(); err != nil {
+			t.Errorf("Runtime.Close: %v", err)
+		}
+	})
+	constructed := make(chan build, 3)
+	log := &lockedBuffer{}
+	if err := rt.StartConnectors(ctx, log, serve.WithConnectorSchedulerClock(clk), serve.WithConnectorBaseURL(sh.Fake.URL()),
+		serve.WithConnectorRunnerFactory(slackProductionFactory(func(b build) { constructed <- b }))); err != nil {
+		t.Fatal(err)
+	}
+	next := func(instance string, duration time.Duration) slackSchedulerWait {
+		t.Helper()
+		w := clk.nextWait(t, instance)
+		if w.instance != instance || w.duration != duration {
+			t.Fatalf("wait = %q %s; want %q %s", w.instance, w.duration, instance, duration)
+		}
+		return w
+	}
+	initial := map[string]slackSchedulerWait{}
+	for range 2 {
+		w := clk.nextWait(t, "initial Reader creation")
+		if w.duration != slackconn.RateWindow {
+			t.Fatalf("initial creation wait = %s", w.duration)
+		}
+		initial[w.instance] = w
+	}
+	if len(initial) != 2 || sh.Fake.Total() != 0 {
+		t.Fatal("both instances must wait without sending any request")
+	}
+	initial[home].panicNow <- false
+	peerWait := next(home, testCycle)
+	peerBefore := peer.StoredCount(t, fakeslack.ChannelPublic)
+	if peerBefore == 0 || sh.Fake.Count(slackconn.MethodAuthTest) != 1 {
+		t.Fatal("correctly bound peer did not authenticate and ingest")
+	}
+	initial[work].panicNow <- false
+	pressure := next(work, slackconn.RateWindow)
+	if sh.Fake.Count(slackconn.MethodAuthTest) != tier.Cap() || sh.StoredCount(t, fakeslack.ChannelPublic) != 0 {
+		t.Fatal("foreign Tenant authentications did not consume the shared process window")
+	}
+	// Home is still eligible while work is blocked on its next Reader.
+	sh.Fake.AdvancePhase(t)
+	peerWait.panicNow <- false
+	next(home, testCycle)
+	if peer.StoredCount(t, fakeslack.ChannelPublic) <= peerBefore || !clk.Now().Before(pressure.until) || sh.Fake.Count(slackconn.MethodAuthTest) != tier.Cap() {
+		t.Fatal("healthy peer did not make new ingest progress during the shared auth wait")
+	}
+	pressure.panicNow <- false
+	workWait := next(work, testCycle)
+	if sh.Fake.Count(slackconn.MethodAuthTest) != tier.Cap()+3 {
+		t.Fatal("the first cycle did not attempt every configured Reader exactly once")
+	}
+	workWait.panicNow <- true
+	next("", testCycle).panicNow <- false
+	creation := next(work, slackconn.RateWindow)
+	before := sh.Fake.Count(slackconn.MethodAuthTest)
+	beforeRequests := sh.Fake.Total()
+	creation.panicNow <- false
+	next(work, slackconn.RateWindow).panicNow <- false
+	next(work, testCycle)
+	if sh.Fake.Count(slackconn.MethodAuthTest)-before != len(instances[0].Readers) {
+		t.Fatal("rebuilt first cycle did not attempt every configured Reader")
+	}
+	var shared *slackconn.AuthWindow
+	for range 3 {
+		select {
+		case b := <-constructed:
+			if shared == nil {
+				shared = b.settings.SlackAuthWindow
+			}
+			if shared == nil || b.settings.SlackAuthWindow != shared || b.clock != clk {
+				t.Fatal("a key, instance or rebuild received a different process auth window")
+			}
+		case <-time.After(waitBudget):
+			t.Fatal("missing production construction")
+		}
+	}
+	secrets := []testkit.TestSecret{sh.Secrets.AdminSecret}
+	for _, token := range sh.ReaderTokens {
+		secrets = append(secrets, token)
+	}
+	snapshots, err := h.Store.ListConnectorStatusSnapshots(ctx)
+	requireSchedulerNoSecrets(t, "snapshot read error", err, secrets...)
+	requireSchedulerNoSecrets(t, "snapshots", snapshots, secrets...)
+	if err != nil || len(snapshots) != 2 {
+		t.Fatalf("snapshots: %d, error %v", len(snapshots), err)
+	}
+	for _, snapshot := range snapshots {
+		wantTenant, wantReaders := fakeslack.TeamID, instances[1].Readers
+		if snapshot.Instance == work {
+			wantTenant, wantReaders = fakeslack.BotTeamID, instances[0].Readers
+		}
+		if snapshot.Tenant == nil || snapshot.Tenant.TenantID != wantTenant || len(snapshot.Credentials) != len(wantReaders) {
+			t.Fatalf("Tenant or Reader attribution changed for %q", snapshot.Instance)
+		}
+		states := map[string]ingest.CredentialState{}
+		for _, credential := range snapshot.Credentials {
+			states[credential.Credential] = credential.State
+			if credential.State == ingest.CredentialStateTenantMismatch && credential.PosterID != "" {
+				t.Fatal("foreign Reader contributed a poster identity")
+			}
+		}
+		for i, reader := range wantReaders {
+			wantState, attempts := ingest.CredentialStateOK, 1
+			if snapshot.Instance == work {
+				attempts = 2
+				if i > 0 {
+					wantState = ingest.CredentialStateTenantMismatch
+				}
+			}
+			if states[reader.Key] != wantState || sh.Fake.TokenCount(reader.Key, slackconn.MethodAuthTest) != attempts {
+				t.Fatalf("Reader %q: state %s or auth attempts differ from %s / %d", reader.Key, states[reader.Key], wantState, attempts)
+			}
+			if i > 0 && sh.Fake.TokenCount(reader.Key, slackconn.MethodUsersConversations) != 0 {
+				t.Fatal("foreign Reader was allowed to list conversations")
+			}
+		}
+	}
+	if sh.StoredCount(t, fakeslack.ChannelPublic) != 1 || sh.StoredCount(t, fakeslack.BotWorkspaceChannel) != 1 || peer.StoredCount(t, fakeslack.BotWorkspaceChannel) != 0 {
+		t.Fatal("workspace data crossed instance boundaries")
+	}
+	var times []time.Time
+	for _, req := range sh.Fake.Requests() {
+		if req.Method == slackconn.MethodAuthTest {
+			times = append(times, req.At)
+			if req.TokenName != testkit.SecretsTokenKeyOther && sh.Fake.TokenCount(req.TokenName, slackconn.MethodAuthTest) != 2 {
+				t.Fatal("rebuilt Reader did not use its own configured key")
+			}
+			if req.Seq > beforeRequests && req.At.Before(creation.until) {
+				t.Fatal("rebuilt Reader sent before its creation deadline")
+			}
+		}
+	}
+	sort.Slice(times, func(i, j int) bool { return times[i].Before(times[j]) })
+	if got := testkit.MaxInRollingWindow(times, slackconn.RateWindow); got != tier.Cap() {
+		t.Fatalf("process auth rolling maximum = %d, want %d", got, tier.Cap())
+	}
+	for _, instance := range []*testkit.SlackHarness{sh, peer} {
+		counts := map[string]map[string]int{}
+		for _, row := range instance.RequestCounts(t) {
+			if counts[row.Credential] == nil {
+				counts[row.Credential] = map[string]int{}
+			}
+			counts[row.Credential][row.Method] = row.Last60Minutes
+		}
+		if len(counts) != len(instance.Config.Slack.Readers) {
+			t.Fatal("durable counts include a missing or foreign Reader key")
+		}
+		for _, key := range instance.Config.Slack.Readers {
+			if !reflect.DeepEqual(counts[key], sh.Fake.TokenCounts(key)) {
+				t.Fatalf("durable per-Reader counts for %q differ from attributed fake requests", key)
+			}
+		}
+	}
+	testkit.AssertNoSecrets(t, "scheduler log", []byte(log.String()), secrets...)
+	testkit.AssertNoSecrets(t, "request counts", []byte(fmt.Sprintf("%+v", sh.Fake.Requests())), secrets...)
 }
 
 // raiseLoopPanic is the named frame the injected panic comes from, so
 // the logged stack can be checked for the panic site.
 func raiseLoopPanic() { panic(injectedLoopPanic) }
+
+type slackRequestObserver struct {
+	base    http.RoundTripper
+	observe func(*http.Request) error
+}
+
+func (o slackRequestObserver) RoundTrip(r *http.Request) (*http.Response, error) {
+	if err := o.observe(r); err != nil {
+		return nil, err
+	}
+	return o.base.RoundTrip(r)
+}
+
+// Serial: the production provider resolves the test-owned secrets environment,
+// and the default transport is observed and restored for this test.
+// Capture its real runner at the scheduler seam, then drive cycles explicitly
+// so retries use injected time and no background cycle races a file change.
+func TestConnectorScheduler_ReaderSecretsReloadByKey(t *testing.T) {
+	testkit.SetClosedSidecarEnv(t)
+	readers := testkit.SlackDMRosterReaders()
+	readers[0].NoToken = true
+	h := testkit.Load(t, testkit.Options{Slack: &testkit.SlackOptions{
+		Readers: readers, Fake: testkit.SlackDMListFake(),
+	}})
+	sh := h.Slack
+	sh.Secrets.Setenv(t)
+	const first, second = testkit.SecretsTokenKey, testkit.SecretsTokenKeyOther
+	secrets := []testkit.TestSecret{sh.ReaderTokens[first], sh.ReaderTokens[second], sh.Secrets.AdminSecret}
+	accepted := []testkit.TestSecret{sh.ReaderTokens[first], sh.ReaderTokens[second]}
+	base := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = base })
+	http.DefaultTransport = slackRequestObserver{base: base, observe: func(r *http.Request) error {
+		if !strings.HasPrefix(r.URL.String(), sh.Fake.URL()) {
+			t.Error("Reader request left the fake Slack API")
+			return errors.New("unexpected Reader request destination")
+		}
+		matched := false
+		for _, token := range accepted {
+			matched = matched || r.Header.Get("Authorization") == "Bearer "+token.Reveal()
+		}
+		if !matched {
+			t.Error("Reader Authorization header does not hold its registered token")
+		}
+		testkit.AssertNoSecrets(t, "request URL", []byte(r.URL.String()), secrets...)
+		testkit.AssertNoSecrets(t, "decoded request query", []byte(fmt.Sprint(r.URL.Query())), secrets...)
+		if r.Body != nil {
+			body, err := io.ReadAll(r.Body)
+			_ = r.Body.Close()
+			if err != nil {
+				return errors.New("cannot inspect Reader request body")
+			}
+			r.Body = io.NopCloser(bytes.NewReader(body))
+			testkit.AssertNoSecrets(t, "request body", body, secrets...)
+		}
+		headers := r.Header.Clone()
+		headers.Del("Authorization")
+		testkit.AssertNoSecrets(t, "other request headers", []byte(fmt.Sprint(headers)), secrets...)
+		return nil
+	}}
+	cfg := config.ConnectorsConfig{
+		Instances: []config.ConnectorInstanceConfig{sh.Config}, CycleInterval: testCycle,
+		BackfillBudget: sh.Settings.BackfillBudget, PosterRefreshPeriod: sh.Settings.PosterRefreshPeriod,
+	}
+	rt := &serve.Runtime{Store: h.Store, Deployment: connectorDeployment(cfg)}
+	serve.SetWorkerStopTimeout(rt, waitBudget)
+	rt.SetSinkAvailability(sh.Gate)
+	t.Cleanup(func() {
+		if err := rt.Close(); err != nil {
+			t.Errorf("Runtime.Close: %v", err)
+		}
+	})
+	ready := make(chan *connector.Runner, 1)
+	log := &lockedBuffer{}
+	err := rt.StartConnectors(t.Context(), log, serve.WithConnectorSchedulerClock(sh.Clock),
+		serve.WithConnectorBaseURL(sh.Fake.URL()),
+		serve.WithConnectorRunnerFactory(func(sink *core.IngestSink, settings serve.ConnectorInstanceSettings, clock core.Clock, log io.Writer) (serve.ConnectorLoop, error) {
+			loop, err := serve.NewConnectorRunner(sink, settings, clock, log)
+			if err != nil {
+				return nil, err
+			}
+			ready <- loop.(*connector.Runner)
+			return loopFunc(func(ctx context.Context, _ time.Duration) error { <-ctx.Done(); return nil }), nil
+		}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var runner *connector.Runner
+	select {
+	case runner = <-ready:
+	case <-time.After(waitBudget):
+		t.Fatal("production runner was never constructed")
+	}
+	cycle := func(t *testing.T) {
+		t.Helper()
+		report := runner.Cycle(t.Context())
+		requireSchedulerNoSecrets(t, "cycle report", report, secrets...)
+		if report.InstanceError != nil || report.Aborted {
+			t.Fatalf("healthy Reader must keep the cycle operational: %+v", report)
+		}
+	}
+	checkStates := func(t *testing.T, wantFirst, wantSecond ingest.CredentialState) {
+		t.Helper()
+		snapshots, err := h.Store.ListConnectorStatusSnapshots(t.Context())
+		requireSchedulerNoSecrets(t, "credential snapshot read error", err, secrets...)
+		requireSchedulerNoSecrets(t, "credential snapshots", snapshots, secrets...)
+		if err != nil || len(snapshots) != 1 {
+			t.Fatalf("credential snapshots: %d entries, error %v", len(snapshots), err)
+		}
+		got := map[string]ingest.CredentialState{}
+		for _, credential := range snapshots[0].Credentials {
+			got[credential.Credential] = credential.State
+		}
+		if want := (map[string]ingest.CredentialState{first: wantFirst, second: wantSecond}); !reflect.DeepEqual(got, want) {
+			t.Fatalf("Reader states = %v, want %v", got, want)
+		}
+		if snapshots[0].Tenant == nil || snapshots[0].Tenant.TenantID != fakeslack.TeamID {
+			t.Fatal("Readers did not retain the instance Tenant")
+		}
+	}
+	cycle(t)
+	checkStates(t, ingest.CredentialStateAuth, ingest.CredentialStateOK)
+	if sh.Fake.TokenCount(first, slackconn.MethodAuthTest) != 0 || sh.Fake.TokenCount(second, slackconn.MethodAuthTest) != 1 || sh.StoredCount(t, fakeslack.ChannelPrivate) == 0 || sh.StoredCount(t, fakeslack.ChannelPublic) != 0 {
+		t.Fatal("missing first key must send nothing while the second Reader ingests its private channel")
+	}
+	for _, variant := range []testkit.SecretsVariant{
+		testkit.SecretsAbsent, testkit.SecretsGroupBits, testkit.SecretsOtherBits,
+		testkit.SecretsDirectory, testkit.SecretsSymlink, testkit.SecretsParseFailure, testkit.SecretsDuplicateKey,
+	} {
+		t.Run(variant.String(), func(t *testing.T) {
+			bad := testkit.WriteSecretsFile(t, testkit.SecretsFixture{Variant: variant, Tokens: []testkit.SecretsToken{
+				{Key: first, Value: sh.ReaderTokens[first]}, {Key: second, Value: sh.ReaderTokens[second]},
+			}})
+			bad.Setenv(t)
+			secrets = append(secrets, bad.AdminSecret)
+			before := sh.Fake.TokenCount(second, slackconn.MethodUsersConversations)
+			sh.Clock.Advance(ingest.AuthRetryInterval)
+			cycle(t)
+			checkStates(t, ingest.CredentialStateAuth, ingest.CredentialStateOK)
+			if sh.Fake.Count(slackconn.MethodAuthTest) != 1 || sh.Fake.TokenCount(second, slackconn.MethodUsersConversations) <= before {
+				t.Fatal("rejected file must send no auth request; the accepted peer must keep listing")
+			}
+		})
+	}
+	wrong := testkit.NewSlackWrongShapeToken(t, testkit.SlackTokenUser)
+	secrets = append(secrets, wrong)
+	sh.RotateReaderToken(t, first, wrong)
+	sh.Clock.Advance(ingest.AuthRetryInterval)
+	cycle(t)
+	checkStates(t, ingest.CredentialStateAuth, ingest.CredentialStateOK)
+	if sh.Fake.Count(slackconn.MethodAuthTest) != 1 {
+		t.Fatal("wrong-shaped first value reached auth.test")
+	}
+	sh.RotateReaderToken(t, first, sh.ReaderTokens[first])
+	sh.Clock.Advance(ingest.AuthRetryInterval)
+	cycle(t)
+	checkStates(t, ingest.CredentialStateOK, ingest.CredentialStateOK)
+	if sh.Fake.TokenCount(first, slackconn.MethodAuthTest) != 1 || sh.Fake.TokenCount(second, slackconn.MethodAuthTest) != 1 || sh.StoredCount(t, fakeslack.ChannelPublic) == 0 {
+		t.Fatal("restored first key did not authenticate independently and ingest its public channel")
+	}
+	rotated := testkit.NewSlackBotToken(t)
+	secrets = append(secrets, rotated)
+	accepted = append(accepted, rotated)
+	const replacement = first + "_rotated"
+	sh.Fake.RotateToken(t, first, fakeslack.Token{Name: replacement, Value: rotated.Reveal(), TeamID: fakeslack.TeamID, UserID: fakeslack.UserDMBotPublic})
+	sh.RotateReaderToken(t, first, rotated)
+	sh.RemoveReaderToken(t, second)
+	// The accepted peer retains its value even after its file entry is removed.
+	cycle(t)
+	checkStates(t, ingest.CredentialStateAuth, ingest.CredentialStateOK)
+	sh.Clock.Advance(ingest.AuthRetryInterval)
+	cycle(t)
+	checkStates(t, ingest.CredentialStateOK, ingest.CredentialStateOK)
+	if sh.Fake.TokenCount(replacement, slackconn.MethodAuthTest) != 1 || sh.Fake.TokenCount(second, slackconn.MethodAuthTest) != 1 {
+		t.Fatal("rotation reloaded the wrong key or reauthenticated the accepted peer")
+	}
+	sh.Fake.RevokeNamedToken(t, second)
+	cycle(t)
+	sh.Clock.Advance(ingest.AuthRetryInterval)
+	cycle(t)
+	checkStates(t, ingest.CredentialStateOK, ingest.CredentialStateAuth)
+	if sh.Fake.Count(slackconn.MethodAuthTest) != 3 {
+		t.Fatal("removed second key sent an authentication request")
+	}
+	for _, req := range sh.Fake.Requests() {
+		if req.TokenName == fakeslack.UnknownTokenName || req.TokenName == fakeslack.OwnerTokenName {
+			t.Fatal("a production Reader used an unregistered credential")
+		}
+	}
+	testkit.AssertNoSecrets(t, "requests", []byte(fmt.Sprintf("%+v", sh.Fake.Requests())), secrets...)
+	testkit.AssertNoSecrets(t, "scheduler log", []byte(log.String()), secrets...)
+}
 
 // A repeatedly panicking instance must lose its stale healthy state,
 // retry less often and retain just its first stack. Both recovery entry

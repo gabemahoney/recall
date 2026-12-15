@@ -167,10 +167,14 @@ func (c *Connector) user(ctx context.Context, id string, force bool) (u UserInfo
 	if (ok && !force) || failed {
 		return u, ok, nil
 	}
-	got, err := c.client.UserInfo(ctx, id)
+	r, err := c.chooseReader(id, false)
+	if err != nil {
+		return UserInfo{}, false, err
+	}
+	got, err := r.client.UserInfo(ctx, id)
 	if err != nil {
 		if abortsLookup(ctx, err) {
-			return UserInfo{}, false, err
+			return UserInfo{}, false, c.readerError(r, err, false)
 		}
 		d.mu.Lock()
 		d.failed[id] = true
@@ -193,10 +197,14 @@ func (c *Connector) bot(ctx context.Context, id string, force bool) (b BotInfo, 
 	if (ok && !force) || failed {
 		return b, ok, nil
 	}
-	got, err := c.client.BotInfo(ctx, id)
+	r, err := c.chooseReader(id, false)
+	if err != nil {
+		return BotInfo{}, false, err
+	}
+	got, err := r.client.BotInfo(ctx, id)
 	if err != nil {
 		if abortsLookup(ctx, err) {
-			return BotInfo{}, false, err
+			return BotInfo{}, false, c.readerError(r, err, false)
 		}
 		d.mu.Lock()
 		d.failed[id] = true
@@ -241,9 +249,8 @@ func (c *Connector) userName(ctx context.Context, id string) (string, error) {
 // flag true, no name and gone unknown: the B prefix is Slack's own
 // type tag, so the bot flag is the source's, and an
 // empty name and unknown gone leave what recall stored as it was.
-// UnattributedAuthor is omitted without a lookup. DM selection's
-// lookups (dms.go) fill the directory too, but a report is made only for
-// a requested ID.
+// UnattributedAuthor is omitted without a lookup. All Readers share this
+// directory; a report is made only for a requested ID.
 //
 // A lookup that fails for a reason that says nothing about the ID
 // (abortsLookup: the token refused, Slack or the network failing, rate
@@ -256,6 +263,12 @@ func (c *Connector) userName(ctx context.Context, id string) (string, error) {
 // that succeeded before the failure are kept in the directory, so the
 // retry answers them without a lookup unless it is a full refresh.
 func (c *Connector) Posters(ctx context.Context, req ingest.PosterRequest) ([]ingest.PosterReport, error) {
+	c.mu.Lock()
+	err := c.allFailedLocked()
+	c.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
 	out := make([]ingest.PosterReport, 0, len(req.IDs))
 	seen := make(map[string]bool, len(req.IDs))
 	for _, id := range req.IDs {
@@ -271,13 +284,7 @@ func (c *Connector) Posters(ctx context.Context, req ingest.PosterRequest) ([]in
 			out = append(out, rep)
 		}
 	}
-	if req.All {
-		// A full refresh answered: DM selection may ask each partner's
-		// bot flag again, once (dms.go).
-		c.mu.Lock()
-		c.epoch++
-		c.mu.Unlock()
-	}
+
 	return out, nil
 }
 

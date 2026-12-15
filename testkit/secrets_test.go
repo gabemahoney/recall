@@ -426,13 +426,13 @@ func TestWriteSecretsFile_Tokens(t *testing.T) {
 	t.Parallel()
 	t.Run("tokens load back under their keys beside the admin secret", func(t *testing.T) {
 		t.Parallel()
-		user, other := NewSlackUserToken(t), NewSlackUserToken(t)
-		w := WriteSecretsFile(t, SecretsFixture{Tokens: []SecretsToken{{SecretsTokenKey, user}, {SecretsTokenKeyOther, other}}})
+		bot, other := NewSlackBotToken(t), NewSlackBotToken(t)
+		w := WriteSecretsFile(t, SecretsFixture{Tokens: []SecretsToken{{SecretsTokenKey, bot}, {SecretsTokenKeyOther, other}}})
 		f := loadSecrets(t, w.Path)
-		assertTokenLoads(t, f, SecretsTokenKey, user.Reveal())
+		assertTokenLoads(t, f, SecretsTokenKey, bot.Reveal())
 		assertTokenLoads(t, f, SecretsTokenKeyOther, other.Reveal())
 		assertTokenLoads(t, f, config.AdminSecretKey, w.AdminSecret.Reveal())
-		if w.Token(t, SecretsTokenKey).Reveal() != user.Reveal() || w.Token(t, SecretsTokenKeyOther).Reveal() != other.Reveal() || len(w.Tokens) != 2 {
+		if w.Token(t, SecretsTokenKey).Reveal() != bot.Reveal() || w.Token(t, SecretsTokenKeyOther).Reveal() != other.Reveal() || len(w.Tokens) != 2 {
 			t.Errorf("WrittenSecrets.Tokens does not record the two tokens written")
 		}
 		info, err := os.Stat(w.Path)
@@ -455,7 +455,7 @@ func TestWriteSecretsFile_Tokens(t *testing.T) {
 	for _, v := range []SecretsVariant{SecretsParseFailure, SecretsDuplicateKey} {
 		t.Run(v.String()+" keeps its bad line", func(t *testing.T) {
 			t.Parallel()
-			w := WriteSecretsFile(t, SecretsFixture{Variant: v, Tokens: []SecretsToken{{SecretsTokenKey, NewSlackUserToken(t)}}})
+			w := WriteSecretsFile(t, SecretsFixture{Variant: v, Tokens: []SecretsToken{{SecretsTokenKey, NewSlackBotToken(t)}}})
 			_, err := config.LoadSecretsFile(w.Path, config.SecretsLoadOptions{})
 			var fe *config.SecretsFileError
 			if !errors.As(err, &fe) || fe.Line != SecretsBadLine || w.BadLine != SecretsBadLine {
@@ -466,7 +466,7 @@ func TestWriteSecretsFile_Tokens(t *testing.T) {
 	for _, v := range []SecretsVariant{SecretsAbsent, SecretsDirectory} {
 		t.Run(v.String()+" writes no file and records no tokens", func(t *testing.T) {
 			t.Parallel()
-			w := WriteSecretsFile(t, SecretsFixture{Variant: v, Tokens: []SecretsToken{{SecretsTokenKey, NewSlackUserToken(t)}}})
+			w := WriteSecretsFile(t, SecretsFixture{Variant: v, Tokens: []SecretsToken{{SecretsTokenKey, NewSlackBotToken(t)}}})
 			if w.Tokens != nil {
 				t.Errorf("WrittenSecrets.Tokens = %d entr(ies), want nil: no file holds them", len(w.Tokens))
 			}
@@ -475,7 +475,7 @@ func TestWriteSecretsFile_Tokens(t *testing.T) {
 			done := make(chan struct{})
 			go func() {
 				defer close(done)
-				w.RotateToken(rec, SecretsTokenKey, NewSlackUserToken(t))
+				w.RotateToken(rec, SecretsTokenKey, NewSlackBotToken(t))
 			}()
 			<-done
 			if !rec.fatal {
@@ -485,7 +485,7 @@ func TestWriteSecretsFile_Tokens(t *testing.T) {
 	}
 	t.Run("symlink variant writes tokens to the target", func(t *testing.T) {
 		t.Parallel()
-		tok := NewSlackUserToken(t)
+		tok := NewSlackBotToken(t)
 		w := WriteSecretsFile(t, SecretsFixture{Variant: SecretsSymlink, Tokens: []SecretsToken{{SecretsTokenKey, tok}}})
 		data, err := os.ReadFile(w.Path)
 		if err != nil || CountSecretMatches(data, tok) != 1 {
@@ -494,7 +494,7 @@ func TestWriteSecretsFile_Tokens(t *testing.T) {
 	})
 	t.Run("invalid token keys are refused", func(t *testing.T) {
 		t.Parallel()
-		tok := NewSlackUserToken(t)
+		tok := NewSlackBotToken(t)
 		for _, tc := range []struct {
 			name   string
 			tokens []SecretsToken
@@ -502,7 +502,7 @@ func TestWriteSecretsFile_Tokens(t *testing.T) {
 			{"the admin key", []SecretsToken{{config.AdminSecretKey, tok}}},
 			{"a key outside the grammar", []SecretsToken{{"0" + SecretsTokenKey, tok}}},
 			{"an empty key", []SecretsToken{{"", tok}}},
-			{"a key given twice", []SecretsToken{{SecretsTokenKey, tok}, {SecretsTokenKey, NewSlackUserToken(t)}}},
+			{"a key given twice", []SecretsToken{{SecretsTokenKey, tok}, {SecretsTokenKey, NewSlackBotToken(t)}}},
 		} {
 			if _, err := writeSecretsFile(t, SecretsFixture{Tokens: tc.tokens}); err == nil {
 				t.Errorf("%s: written, want refused", tc.name)
@@ -535,7 +535,7 @@ func TestWrittenSecrets_RotateToken(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			old, next := NewSlackUserToken(t), NewSlackUserToken(t)
+			old, next := NewSlackBotToken(t), NewSlackBotToken(t)
 			fx := SecretsFixture{Variant: tc.variant}
 			if tc.initial {
 				fx.Tokens = []SecretsToken{{SecretsTokenKey, old}}
@@ -583,7 +583,7 @@ func TestWrittenSecrets_RotateToken(t *testing.T) {
 	t.Run("a parse variant keeps its bad line", func(t *testing.T) {
 		t.Parallel()
 		w := WriteSecretsFile(t, SecretsFixture{Variant: SecretsParseFailure})
-		w.RotateToken(t, SecretsTokenKeyOther, NewSlackUserToken(t))
+		w.RotateToken(t, SecretsTokenKeyOther, NewSlackBotToken(t))
 		_, err := config.LoadSecretsFile(w.Path, config.SecretsLoadOptions{})
 		var fe *config.SecretsFileError
 		if !errors.As(err, &fe) || fe.Line != SecretsBadLine {
@@ -596,14 +596,14 @@ func TestCountSecretMatches_SkipsBlankValues(t *testing.T) {
 	t.Parallel()
 	empty := NewSlackWrongShapeToken(t, SlackTokenEmpty)
 	blank := NewSlackWrongShapeToken(t, SlackTokenWhitespace)
-	user := NewSlackUserToken(t)
+	bot := NewSlackBotToken(t)
 	// The data holds the whitespace value verbatim and is full of the
 	// empty string, so only the skip keeps the count at zero.
 	data := []byte("ordinary output" + blank.Reveal() + "with spaces\n")
 	if n := CountSecretMatches(data, empty, blank); n != 0 {
 		t.Errorf("empty and whitespace-only values counted %d time(s), want 0", n)
 	}
-	if n := CountSecretMatches(append(data, user.Reveal()...), empty, blank, user); n != 1 {
+	if n := CountSecretMatches(append(data, bot.Reveal()...), empty, blank, bot); n != 1 {
 		t.Errorf("count with a real token %d, want 1", n)
 	}
 	rec := &recordingTB{TB: t}

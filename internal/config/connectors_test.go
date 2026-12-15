@@ -25,25 +25,12 @@ package config_test
 //     typed problem kind, the schema key and line, that the text names
 //     the file and the key or line, and that no planted value appears in
 //     the text. Every file-level problem kind has at least one row.
-//   - Slack-kind entries (slack keys), valid: the defaults
-//     (thread_horizon 30 days, thread_reread_window D equal to the
-//     effective horizon), D shorter than or equal to the horizon, a
-//     non-default horizon that D follows, an empty, absent or null
-//     channels list, a repeated channel ID counted once, a disabled
-//     entry, token_key names inside the secrets-file key grammar that
-//     are not the admin key, and a slack entry beside a jsonl one.
-//     CredentialNames returns the configured token key for Slack,
-//     including disabled entries, and no names for JSONL.
-//     Invalid (rows in TestConnectorsConfigInvalid, with the same
-//     assertions as every other row): a missing, empty or non-string
-//     token_key, a token_key outside the secrets-file key grammar or
-//     equal to the admin key name (which is not echoed either), a
-//     channel ID with whitespace, a control or format character, a ':'
-//     or nothing in it, a non-list channels, a malformed, empty or
-//     non-positive horizon or D, D longer than the horizon (default or
-//     explicit; the text names both keys; reported for the right entry
-//     of several), and a slack key on a jsonl entry and path on a slack
-//     entry, both unknown keys.
+//   - Slack Readers: ordered valid keys, detached CredentialNames,
+//     required lists, entry types/grammar, admin exclusion, duplicates
+//     and cross-instance sharing (disabled/otherwise-invalid entries too).
+//     Removed selectors report fixed guidance without exposing values;
+//     kind-specific keys remain unjudged when kind is missing or unknown.
+//     Thread horizon and reread defaults and bounds remain unchanged.
 //   - The slack rescan keys (rescan_window,
 //     rescan_period), valid: neither given (exactly 7 days and 15
 //     minutes), each alone (the other keeps its default), both, and a
@@ -51,20 +38,6 @@ package config_test
 //     cross-key rule). Invalid: a malformed, zero, negative, empty or
 //     non-scalar value of each key, a zero period beside a valid
 //     window, and each key on a jsonl entry, an unknown key there.
-//   - The slack DM keys (dm_include, dm_bots_add,
-//     dm_bots_only), valid: none given (dm_include true, both lists
-//     unset, which is nil and told apart from an empty list), dm_include
-//     true and false, each list alone and both, an empty list of each
-//     (an empty dm_bots_only is set and admits no bot), repeated IDs
-//     counted once in first-seen order, and lists beside dm_include
-//     false. Invalid: a user ID with whitespace, a control or format
-//     character, a ':' or nothing in it, in each list; a wrong type for
-//     each key (a non-boolean dm_include, including 1 and an unquoted
-//     yes, a scalar for either list, a non-string entry); a key with no
-//     value (for dm_bots_only, null is neither unset nor []); and each
-//     DM key on a jsonl entry, an unknown key there. The malformed user
-//     ID kind's precedence (after a malformed channel ID, before a
-//     malformed token_key) has FindingOrder rows.
 //   - Which problem a file with several reports (ParseConnectorsConfig):
 //     the highest-precedence kind, then the lowest line, then the lowest
 //     column, then the first found; an absent required key placed at
@@ -82,6 +55,7 @@ package config_test
 // malformed-name row here proves the loader applies that rule.
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -94,7 +68,6 @@ import (
 	"github.com/gabemahoney/recall/internal/config"
 	"github.com/gabemahoney/recall/internal/ident"
 	"github.com/gabemahoney/recall/testkit"
-	"github.com/gabemahoney/recall/testkit/fakeslack"
 )
 
 // Documented values, pinned here rather than
@@ -111,6 +84,7 @@ const (
 	// documentedPermanenceGuidance is the stable part of the
 	// name-permanence guidance.
 	documentedPermanenceGuidance = "enabled: false"
+	documentedRemovedGuidance    = "use readers: conversations follow the readers' membership"
 )
 
 // Schema keys, for specs that leave a value empty and for the
@@ -124,6 +98,7 @@ const (
 	keyBackfillBudget      = "backfill_budget"
 	keyPosterRefreshPeriod = "poster_refresh_period"
 
+	keyReaders            = "readers"
 	keyChannels           = "channels"
 	keyTokenKey           = "token_key"
 	keyThreadHorizon      = "thread_horizon"
@@ -154,11 +129,13 @@ func workEntry(path string) testkit.ConnectorsInstanceSpec {
 	return testkit.ConnectorsInstanceSpec{Name: testkit.ConnectorsInstanceWork, Kind: config.ConnectorKindJSONL, Path: path}
 }
 
-// slackEntry is a valid slack entry for name: the default allowlist
-// (testkit.ConnectorsSlackChannels) and token key, every other key at
-// its default.
+// slackEntry is a valid Slack entry with a key unique to its instance.
 func slackEntry(name string) testkit.SlackInstanceSpec {
-	return testkit.SlackInstanceSpec{Name: name, Channels: testkit.ConnectorsSlackChannels(), TokenKey: testkit.SecretsTokenKey}
+	key := testkit.SecretsTokenKey
+	if name == testkit.ConnectorsInstanceHome {
+		key = testkit.SecretsTokenKeyOther
+	}
+	return testkit.SlackInstanceSpec{Name: name, Readers: []string{key}}
 }
 
 // quotedField is key: "value".
@@ -351,22 +328,15 @@ func TestConnectorsConfigValid(t *testing.T) {
 // global settings are the generic rows' concern (TestConnectorsConfigValid).
 func TestConnectorsConfigSlackValid(t *testing.T) {
 	work := testkit.ConnectorsInstanceWork
-	pub, priv := testkit.ConnectorsSlackChannels()[0], testkit.ConnectorsSlackChannels()[1]
 	horizon := testkit.ConnectorsSlackThreadHorizon
-	// settings is the minimal instance's decoded settings changed by
-	// edit: the default allowlist and token key, the documented
-	// 30-day horizon and D equal to it, the documented 7-day rescan
-	// window and 15-minute rescan period, dm_include true and both DM
-	// lists unset (nil).
+	// Default windows are pinned independently of the production constants.
 	settings := func(edit func(*config.SlackInstanceConfig)) *config.SlackInstanceConfig {
 		s := config.SlackInstanceConfig{
-			Channels:           []string{pub, priv},
-			TokenKey:           testkit.SecretsTokenKey,
+			Readers:            []string{testkit.SecretsTokenKey},
 			ThreadHorizon:      documentedSlackThreadHorizon,
 			ThreadRereadWindow: documentedSlackThreadHorizon,
 			RescanWindow:       documentedSlackRescanWindow,
 			RescanPeriod:       documentedSlackRescanPeriod,
-			DMInclude:          true,
 		}
 		if edit != nil {
 			edit(&s)
@@ -376,15 +346,8 @@ func TestConnectorsConfigSlackValid(t *testing.T) {
 	slackWork := func(s *config.SlackInstanceConfig) config.ConnectorInstanceConfig {
 		return config.ConnectorInstanceConfig{Name: work, Kind: config.ConnectorKindSlack, Enabled: true, Slack: s}
 	}
-	noChannels := func(s *config.SlackInstanceConfig) { s.Channels = []string{} }
-	withTokenKey := func(key string) func(*config.SlackInstanceConfig) {
-		return func(s *config.SlackInstanceConfig) { s.TokenKey = key }
-	}
-	// botA and botB are bot user IDs for the DM lists.
-	botA, botB := fakeslack.UserDMBotAdd, fakeslack.UserDMBotPublic
-	// withDM sets the decoded DM settings.
-	withDM := func(include bool, add, only []string) func(*config.SlackInstanceConfig) {
-		return func(s *config.SlackInstanceConfig) { s.DMInclude, s.DMBotsAdd, s.DMBotsOnly = include, add, only }
+	withReaders := func(keys ...string) func(*config.SlackInstanceConfig) {
+		return func(s *config.SlackInstanceConfig) { s.Readers = keys }
 	}
 	// withRescan sets the decoded rescan window and period.
 	withRescan := func(window, period time.Duration) func(*config.SlackInstanceConfig) {
@@ -392,19 +355,16 @@ func TestConnectorsConfigSlackValid(t *testing.T) {
 	}
 	rescanWindow, rescanPeriod := testkit.ConnectorsSlackRescanWindow, testkit.ConnectorsSlackRescanPeriod
 	src := filepath.Join(t.TempDir(), "source.jsonl")
-	noChannelsEntry := slackEntry(work)
-	noChannelsEntry.Channels = nil
-	nullChannelsEntry := noChannelsEntry
-	nullChannelsEntry.Extra = []testkit.ConnectorsField{{Key: keyChannels}}
 
 	cases := []struct {
 		name          string
 		fixture       testkit.ConnectorsFixture
 		wantInstances []config.ConnectorInstanceConfig
 		wantEnabled   []string
+		wantCycle     time.Duration
 	}{
 		{
-			name:          "minimal instance takes the 30-day horizon, D equal to it, a 7-day rescan every 15 minutes, dm_include true and no DM list",
+			name:          "minimal Reader instance keeps every window default",
 			fixture:       testkit.ConnectorsSlack(),
 			wantInstances: []config.ConnectorInstanceConfig{slackWork(settings(nil))},
 		},
@@ -435,53 +395,6 @@ func TestConnectorsConfigSlackValid(t *testing.T) {
 			}))},
 		},
 		{
-			name:          "dm_include true is the default",
-			fixture:       testkit.ConnectorsSlack(testkit.SlackDMInclude(true)),
-			wantInstances: []config.ConnectorInstanceConfig{slackWork(settings(nil))},
-		},
-		{
-			name:          "dm_include false is kept",
-			fixture:       testkit.ConnectorsSlack(testkit.SlackDMInclude(false)),
-			wantInstances: []config.ConnectorInstanceConfig{slackWork(settings(withDM(false, nil, nil)))},
-		},
-		{
-			name:          "dm_bots_add alone leaves dm_bots_only unset",
-			fixture:       testkit.ConnectorsSlack(testkit.SlackDMBotsAdd(botA)),
-			wantInstances: []config.ConnectorInstanceConfig{slackWork(settings(withDM(true, []string{botA}, nil)))},
-		},
-		{
-			name:          "dm_bots_only alone leaves dm_bots_add unset",
-			fixture:       testkit.ConnectorsSlack(testkit.SlackDMBotsOnly(botB)),
-			wantInstances: []config.ConnectorInstanceConfig{slackWork(settings(withDM(true, nil, []string{botB})))},
-		},
-		{
-			name:          "both DM lists are kept",
-			fixture:       testkit.ConnectorsSlack(testkit.SlackDMBotsAdd(botA), testkit.SlackDMBotsOnly(botB, botA)),
-			wantInstances: []config.ConnectorInstanceConfig{slackWork(settings(withDM(true, []string{botA}, []string{botB, botA})))},
-		},
-		{
-			name:          "an empty dm_bots_only is set (non-nil) and admits no bot",
-			fixture:       testkit.ConnectorsSlack(testkit.SlackDMBotsOnly()),
-			wantInstances: []config.ConnectorInstanceConfig{slackWork(settings(withDM(true, nil, []string{})))},
-		},
-		{
-			name:          "an empty dm_bots_add is present (non-nil) and adds no bot",
-			fixture:       testkit.ConnectorsSlack(testkit.SlackDMBotsAdd()),
-			wantInstances: []config.ConnectorInstanceConfig{slackWork(settings(withDM(true, []string{}, nil)))},
-		},
-		{
-			name:    "a repeated user ID counts once, in first-seen order, in each DM list",
-			fixture: testkit.ConnectorsSlack(testkit.SlackDMBotsAdd(botB, botA, botB, botA), testkit.SlackDMBotsOnly(botA, botA, botB)),
-			wantInstances: []config.ConnectorInstanceConfig{slackWork(settings(withDM(true,
-				[]string{botB, botA}, []string{botA, botB})))},
-		},
-		{
-			name: "DM lists beside dm_include false are valid and kept",
-			fixture: testkit.ConnectorsSlack(testkit.SlackDMInclude(false),
-				testkit.SlackDMBotsAdd(botA), testkit.SlackDMBotsOnly()),
-			wantInstances: []config.ConnectorInstanceConfig{slackWork(settings(withDM(false, []string{botA}, []string{})))},
-		},
-		{
 			name:    "D shorter than the horizon is kept",
 			fixture: testkit.ConnectorsSlack(testkit.SlackThreadRereadWindow(testkit.ConnectorsSlackRereadWindow)),
 			wantInstances: []config.ConnectorInstanceConfig{slackWork(settings(func(s *config.SlackInstanceConfig) {
@@ -508,26 +421,25 @@ func TestConnectorsConfigSlackValid(t *testing.T) {
 			}))},
 		},
 		{
-			name:          "an empty channels list is an empty allowlist",
-			fixture:       testkit.ConnectorsSlack(testkit.SlackChannels()),
-			wantInstances: []config.ConnectorInstanceConfig{slackWork(settings(noChannels))},
+			name:          "Readers preserve configuration order",
+			fixture:       testkit.ConnectorsSlack(testkit.SlackReaders(testkit.SecretsTokenKeyOther, testkit.SecretsTokenKey)),
+			wantInstances: []config.ConnectorInstanceConfig{slackWork(settings(withReaders(testkit.SecretsTokenKeyOther, testkit.SecretsTokenKey)))},
 		},
 		{
-			name:          "channels absent is an empty allowlist",
-			fixture:       connectorsSpecFixture("slack-no-channels", testkit.ConnectorsSpec{Instances: []testkit.ConnectorsInstanceSpec{noChannelsEntry.Entry()}}),
-			wantInstances: []config.ConnectorInstanceConfig{slackWork(settings(noChannels))},
+			name:          "Reader instance retains the explicit cycle and derived budget",
+			fixture:       testkit.ConnectorsSlack(testkit.SlackCycleInterval(testkit.ConnectorsCycleOnlyInterval)),
+			wantInstances: []config.ConnectorInstanceConfig{slackWork(settings(nil))},
+			wantCycle:     testkit.ConnectorsCycleOnlyInterval,
 		},
 		{
-			name:          "channels with no value is an empty allowlist",
-			fixture:       connectorsSpecFixture("slack-null-channels", testkit.ConnectorsSpec{Instances: []testkit.ConnectorsInstanceSpec{nullChannelsEntry.Entry()}}),
-			wantInstances: []config.ConnectorInstanceConfig{slackWork(settings(noChannels))},
-		},
-		{
-			name:    "a repeated channel ID counts once, in first-seen order",
-			fixture: testkit.ConnectorsSlack(testkit.SlackChannels(priv, pub, priv, pub)),
-			wantInstances: []config.ConnectorInstanceConfig{slackWork(settings(func(s *config.SlackInstanceConfig) {
-				s.Channels = []string{priv, pub}
-			}))},
+			name: "separate instances keep their own Reader keys including disabled entries",
+			fixture: testkit.ConnectorsSlackInstances(slackEntry(work), testkit.SlackInstanceSpec{
+				Name: testkit.ConnectorsInstanceHome, Readers: []string{testkit.SecretsTokenKeyOther}, Disabled: true,
+			}),
+			wantInstances: []config.ConnectorInstanceConfig{
+				slackWork(settings(nil)),
+				{Name: testkit.ConnectorsInstanceHome, Kind: config.ConnectorKindSlack, Slack: settings(withReaders(testkit.SecretsTokenKeyOther))},
+			},
 		},
 		{
 			name:    "a disabled instance is configured but not enabled",
@@ -539,19 +451,19 @@ func TestConnectorsConfigSlackValid(t *testing.T) {
 			}(),
 		},
 		{
-			name:          "token_key may start with '_' and hold digits",
-			fixture:       testkit.ConnectorsSlack(testkit.SlackTokenKey("_" + testkit.SecretsTokenKey + "9")),
-			wantInstances: []config.ConnectorInstanceConfig{slackWork(settings(withTokenKey("_" + testkit.SecretsTokenKey + "9")))},
+			name:          "Reader keys may start with '_' and hold digits",
+			fixture:       testkit.ConnectorsSlack(testkit.SlackReaders("_" + testkit.SecretsTokenKey + "9")),
+			wantInstances: []config.ConnectorInstanceConfig{slackWork(settings(withReaders("_" + testkit.SecretsTokenKey + "9")))},
 		},
 		{
-			name:          "token_key extending the admin key name is a different key",
-			fixture:       testkit.ConnectorsSlack(testkit.SlackTokenKey(config.AdminSecretKey + "_2")),
-			wantInstances: []config.ConnectorInstanceConfig{slackWork(settings(withTokenKey(config.AdminSecretKey + "_2")))},
+			name:          "Reader key extending the admin key name is a different key",
+			fixture:       testkit.ConnectorsSlack(testkit.SlackReaders(config.AdminSecretKey + "_2")),
+			wantInstances: []config.ConnectorInstanceConfig{slackWork(settings(withReaders(config.AdminSecretKey + "_2")))},
 		},
 		{
-			name:          "token_key equal to the admin key name in another case is a different key",
-			fixture:       testkit.ConnectorsSlack(testkit.SlackTokenKey(strings.ToUpper(config.AdminSecretKey))),
-			wantInstances: []config.ConnectorInstanceConfig{slackWork(settings(withTokenKey(strings.ToUpper(config.AdminSecretKey))))},
+			name:          "Reader key equal to the admin key name in another case is a different key",
+			fixture:       testkit.ConnectorsSlack(testkit.SlackReaders(strings.ToUpper(config.AdminSecretKey))),
+			wantInstances: []config.ConnectorInstanceConfig{slackWork(settings(withReaders(strings.ToUpper(config.AdminSecretKey))))},
 		},
 		{
 			name: "a slack entry beside a jsonl entry: only the slack one has slack settings",
@@ -575,14 +487,27 @@ func TestConnectorsConfigSlackValid(t *testing.T) {
 			if !reflect.DeepEqual(cfg.Instances, tc.wantInstances) {
 				t.Fatalf("Instances = %s, want %s", describeInstances(cfg.Instances), describeInstances(tc.wantInstances))
 			}
+			cycle := tc.wantCycle
+			if cycle == 0 {
+				cycle = documentedCycleInterval
+			}
+			if cfg.CycleInterval != cycle || cfg.BackfillBudget != documentedBudget(cycle) || cfg.PosterRefreshPeriod != documentedPosterRefresh {
+				t.Error("Slack Readers changed the effective cycle, budget or poster-refresh defaults")
+			}
 			for i, in := range tc.wantInstances {
 				var want []string
 				if in.Slack != nil {
-					want = []string{in.Slack.TokenKey}
+					want = in.Slack.Readers
 				}
 				got := cfg.Instances[i].CredentialNames()
 				if len(got) != len(want) || (len(want) > 0 && !reflect.DeepEqual(got, want)) {
 					t.Errorf("%s: CredentialNames() = %v, want %v", in.Name, got, want)
+				}
+				if len(got) > 0 {
+					got[0] = "changed_by_caller"
+					if !reflect.DeepEqual(cfg.Instances[i].Slack.Readers, want) || !reflect.DeepEqual(cfg.Instances[i].CredentialNames(), want) {
+						t.Error("CredentialNames exposes a mutable alias to Readers")
+					}
 				}
 			}
 			wantEnabled := tc.wantEnabled
@@ -601,8 +526,7 @@ func TestConnectorsConfigSlackValid(t *testing.T) {
 }
 
 // describeInstances renders instances with their slack settings shown
-// (%+v alone prints the pointer). The slack settings use %#v, which
-// tells a nil DM list from an empty one.
+// (%+v alone prints the pointer).
 func describeInstances(ins []config.ConnectorInstanceConfig) string {
 	parts := make([]string, len(ins))
 	for i, in := range ins {
@@ -612,6 +536,119 @@ func describeInstances(ins []config.ConnectorInstanceConfig) string {
 		}
 	}
 	return "[" + strings.Join(parts, "; ") + "]"
+}
+
+// Removed values are never decoded, whatever their shape. The only value
+// allowed out is the fixed replacement guidance; even error structs are safe.
+func TestConnectorsConfigRemovedSlackKeys(t *testing.T) {
+	secret := testkit.NewSlackBotToken(t)
+	quoted := strconv.Quote(secret.Reveal())
+	for _, key := range []string{keyChannels, keyTokenKey, keyDMInclude, keyDMBotsAdd, keyDMBotsOnly} {
+		for _, value := range []struct{ name, raw string }{
+			{"scalar", quoted}, {"list", "[" + quoted + "]"},
+			{"map", "{" + quoted + ": " + quoted + "}"}, {"null", "null"},
+		} {
+			t.Run(key+"/"+value.name, func(t *testing.T) {
+				f := testkit.ConnectorsInvalidSlackRemovedKey(key, value.raw, config.ConnectorKindSlack)
+				path, _, err := loadConnectors(t, f, nil)
+				if err == nil {
+					t.Fatal("removed Slack key was accepted")
+				}
+				assertConnectorErrorSecrets(t, err, secret)
+				ce := asConnectorsError(t, err)
+				line := lastLineContaining(f.Data, key+":")
+				if ce.Problem != config.ConnectorsConfigRemovedKey || ce.Problem.Code() != "removed_key" || ce.Key != entryKey(0, key) || ce.Line != line || ce.Instance != "" {
+					t.Fatalf("removed-key refusal has wrong kind or location: %+v", ce)
+				}
+				want := fmt.Sprintf("connectors config %q invalid: removed key (key %s, line %d); %s", path, entryKey(0, key), line, documentedRemovedGuidance)
+				if err.Error() != want {
+					t.Fatalf("removed-key refusal = %q, want %q", err.Error(), want)
+				}
+			})
+		}
+	}
+}
+
+// These keys belong only to Slack. Unknown/missing kinds defer judgment,
+// and JSONL reports only the enclosing schema location, never the key value.
+func TestConnectorsConfigSlackKeysOnOtherKinds(t *testing.T) {
+	for _, key := range []string{keyReaders, keyChannels, keyTokenKey, keyDMInclude, keyDMBotsAdd, keyDMBotsOnly} {
+		t.Run(key, func(t *testing.T) {
+			f := testkit.ConnectorsInvalidSlackRemovedKey(key, strconv.Quote(testkit.ConnectorsPlantSlackTokenKey), config.ConnectorKindJSONL)
+			_, _, err := loadConnectors(t, f, nil)
+			ce := asConnectorsError(t, err)
+			if ce.Problem != config.ConnectorsConfigUnknownKey || ce.Key != "instances[0]" || ce.Line != lastLineContaining(f.Data, key+":") {
+				t.Fatalf("JSONL Slack-key refusal = %+v", ce)
+			}
+			for _, planted := range []string{key, testkit.ConnectorsPlantSlackTokenKey, testkit.ConnectorsPlantSourcePath} {
+				// The test-owned path may contain the subtest name.
+				if strings.Contains(strings.ReplaceAll(err.Error(), strconv.Quote(ce.Path), ""), planted) {
+					t.Fatal("JSONL refusal exposes a configured key or value")
+				}
+			}
+			// Removing only the tested field must leave a valid JSONL entry;
+			// an inherited Slack readers field would otherwise mask the case.
+			var baseline []string
+			removed := 0
+			for _, line := range strings.Split(string(f.Data), "\n") {
+				if strings.HasPrefix(strings.TrimSpace(line), key+":") {
+					removed++
+					continue
+				}
+				baseline = append(baseline, line)
+			}
+			if removed != 1 {
+				t.Fatalf("tested JSONL field occurs %d times, want 1", removed)
+			}
+			if _, err := config.ParseConnectorsConfig(ce.Path, []byte(strings.Join(baseline, "\n"))); err != nil {
+				t.Fatalf("JSONL baseline after removing tested field: %v", err)
+			}
+		})
+	}
+	for _, tc := range []struct {
+		name, kind, marker string
+		problem            config.ConnectorsConfigProblem
+	}{
+		{"missing", "", "- ", config.ConnectorsConfigRequiredKeyMissing},
+		{"unknown", testkit.ConnectorsPlantUnknownKind, keyKind + ":", config.ConnectorsConfigUnknownKind},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := testkit.ConnectorsInvalidSlackRemovedKey(keyTokenKey, "{}", tc.kind)
+			_, _, err := loadConnectors(t, f, nil)
+			ce := asConnectorsError(t, err)
+			if ce.Problem != tc.problem || ce.Key != entryKey(0, keyKind) || ce.Line != lastLineContaining(f.Data, tc.marker) {
+				t.Fatalf("kind refusal = %+v", ce)
+			}
+		})
+	}
+}
+
+func TestConnectorsConfigReaderSecretRefusal(t *testing.T) {
+	secret := testkit.NewSlackBotToken(t)
+	f := testkit.ConnectorsSlack(testkit.SlackReaders(testkit.SecretsTokenKey, secret.Reveal()))
+	_, _, err := loadConnectors(t, f, nil)
+	if err == nil {
+		t.Fatal("token value was accepted as a Reader key")
+	}
+	assertConnectorErrorSecrets(t, err, secret)
+	ce := asConnectorsError(t, err)
+	if ce.Problem != config.ConnectorsConfigMalformedReaderKey || ce.Problem.Code() != "malformed_reader_key" || ce.Key != entryKey(0, keyReaders+"[1]") || ce.Line != lastLineContaining(f.Data, keyReaders+":") {
+		t.Fatalf("Reader-key refusal = %+v", ce)
+	}
+}
+
+func assertConnectorErrorSecrets(t *testing.T, err error, secrets ...testkit.TestSecret) {
+	t.Helper()
+	encoded, marshalErr := json.Marshal(err)
+	if marshalErr != nil {
+		t.Fatal("cannot marshal config error")
+	}
+	for _, out := range []string{err.Error(), fmt.Sprintf("%+v %#v", err, err), string(encoded)} {
+		testkit.AssertNoSecrets(t, "config refusal", []byte(out), secrets...)
+	}
+	if t.Failed() {
+		t.FailNow() // Do not let later diagnostics print a leaked value.
+	}
 }
 
 // connectorsInvalidCases is every testkit invalid variant plus the
@@ -637,18 +674,19 @@ func connectorsInvalidCases() []testkit.ConnectorsFixture {
 		// The admin key name is a value from the file too: the testkit
 		// variant leaves it unplanted as not distinctive, but the text
 		// must not name it either.
-		if f.Problem == config.ConnectorsConfigTokenKeyIsAdminKey {
+		if f.Problem == config.ConnectorsConfigReaderKeyIsAdminKey {
 			fixtures[i].Planted = append(append([]string(nil), f.Planted...), config.AdminSecretKey)
 		}
 	}
-	// The DM-key variants, less any already listed above.
+	// Reader variants, less those already in the generic catalogue.
 	listed := map[string]bool{}
 	for _, f := range fixtures {
 		listed[f.Name] = true
 	}
-	for _, f := range testkit.AllConnectorsInvalidSlackDMFixtures() {
-		if !listed[f.Name] {
+	for _, f := range testkit.AllConnectorsInvalidSlackReaderFixtures() {
+		if !listed[f.Name] && !strings.HasSuffix(f.Name, "-mixed") {
 			fixtures = append(fixtures, f)
+			listed[f.Name] = true
 		}
 	}
 	// The rescan-key variants, likewise. The unknown-key one (a
@@ -692,13 +730,14 @@ func connectorsInvalidCases() []testkit.ConnectorsFixture {
 }
 
 // slackInvalidCases are the slack-kind rows the testkit variants do not
-// cover. Each plants the allowlisted channel IDs too.
+// cover. Every configured Reader key is planted too.
 func slackInvalidCases() []testkit.ConnectorsFixture {
 	work := testkit.ConnectorsInstanceWork
-	pub, priv := testkit.ConnectorsSlackChannels()[0], testkit.ConnectorsSlackChannels()[1]
 	tokenKey := testkit.SecretsTokenKey
 	horizon := testkit.ConnectorsSlackThreadHorizon
-	planted := func(values ...string) []string { return append(values, pub, priv) }
+	planted := func(values ...string) []string {
+		return append(values, testkit.SecretsTokenKey, testkit.SecretsTokenKeyOther)
+	}
 	invalid := func(name string, problem config.ConnectorsConfigProblem, key string, entries []testkit.SlackInstanceSpec, values ...string) testkit.ConnectorsFixture {
 		spec := testkit.ConnectorsSpec{}
 		for _, e := range entries {
@@ -712,52 +751,19 @@ func slackInvalidCases() []testkit.ConnectorsFixture {
 		edit(&e)
 		return []testkit.SlackInstanceSpec{e}
 	}
-	tokenKeyIs := func(key string) []testkit.SlackInstanceSpec {
-		return entry(func(e *testkit.SlackInstanceSpec) { e.TokenKey = key })
-	}
-	tokenKeyRaw := func(value string) []testkit.SlackInstanceSpec {
-		return entry(func(e *testkit.SlackInstanceSpec) {
-			e.TokenKey = ""
-			e.Extra = []testkit.ConnectorsField{{Key: keyTokenKey, Value: value}}
-		})
-	}
-	// secondChannel allowlists pub and then id.
-	secondChannel := func(id string) []testkit.SlackInstanceSpec {
-		return entry(func(e *testkit.SlackInstanceSpec) { e.Channels = []string{pub, id} })
-	}
 	durations := func(h, d string) []testkit.SlackInstanceSpec {
 		return entry(func(e *testkit.SlackInstanceSpec) { e.ThreadHorizon, e.ThreadRereadWindow = h, d })
 	}
 	emptyDuration := func(key string) []testkit.SlackInstanceSpec {
 		return entry(func(e *testkit.SlackInstanceSpec) { e.Extra = []testkit.ConnectorsField{{Key: key}} })
 	}
-	tk, ch, hz, rr := entryKey(0, keyTokenKey), entryKey(0, keyChannels+"[1]"), entryKey(0, keyThreadHorizon), entryKey(0, keyThreadRereadWindow)
+	hz, rr := entryKey(0, keyThreadHorizon), entryKey(0, keyThreadRereadWindow)
 	justOver := (horizon + time.Nanosecond).String()
 	overDefault := (documentedSlackThreadHorizon + time.Nanosecond).String()
 	nonPositive := testkit.ConnectorsPlantNonPositiveDuration
 	zero := time.Duration(0).String()
 
 	cases := []testkit.ConnectorsFixture{
-		// token_key.
-		invalid("slack-token-key-empty", config.ConnectorsConfigRequiredKeyMissing, tk, tokenKeyRaw("")),
-		invalid("slack-token-key-blank", config.ConnectorsConfigRequiredKeyMissing, tk, tokenKeyRaw(strconv.Quote(" "))),
-		invalid("slack-token-key-not-string", config.ConnectorsConfigWrongType, tk, tokenKeyRaw("9")),
-		invalid("slack-token-key-leading-digit", config.ConnectorsConfigMalformedTokenKey, tk, tokenKeyIs("9"+tokenKey), "9"+tokenKey),
-		invalid("slack-token-key-space", config.ConnectorsConfigMalformedTokenKey, tk, tokenKeyIs(tokenKey+" "+tokenKey), tokenKey+" "+tokenKey),
-		invalid("slack-token-key-dot", config.ConnectorsConfigMalformedTokenKey, tk, tokenKeyIs(tokenKey+"."+tokenKey), tokenKey+"."+tokenKey),
-		invalid("slack-token-key-non-ascii", config.ConnectorsConfigMalformedTokenKey, tk, tokenKeyIs(tokenKey+"é"), tokenKey+"é"),
-		// channels.
-		invalid("slack-channel-id-space", config.ConnectorsConfigMalformedChannelID, ch, secondChannel(pub+" "+priv), pub+" "+priv),
-		invalid("slack-channel-id-tab", config.ConnectorsConfigMalformedChannelID, ch, secondChannel(priv+"\t"), priv+"\t"),
-		invalid("slack-channel-id-newline", config.ConnectorsConfigMalformedChannelID, ch, secondChannel(priv+"\n"), priv+"\n"),
-		invalid("slack-channel-id-control", config.ConnectorsConfigMalformedChannelID, ch, secondChannel(priv+"\x01"), priv+"\x01"),
-		invalid("slack-channel-id-format-char", config.ConnectorsConfigMalformedChannelID, ch, secondChannel(priv+"​"), priv+"​"),
-		invalid("slack-channel-id-empty", config.ConnectorsConfigMalformedChannelID, ch, secondChannel("")),
-		invalid("slack-channels-not-list", config.ConnectorsConfigWrongType, entryKey(0, keyChannels),
-			entry(func(e *testkit.SlackInstanceSpec) {
-				e.Channels = nil
-				e.Extra = []testkit.ConnectorsField{quotedField(keyChannels, pub)}
-			})),
 		// thread_horizon and thread_reread_window.
 		invalid("slack-horizon-zero", config.ConnectorsConfigNonPositiveDuration, hz, durations(zero, "")),
 		invalid("slack-horizon-negative", config.ConnectorsConfigNonPositiveDuration, hz, durations(nonPositive, ""), nonPositive),
@@ -797,7 +803,23 @@ func slackInvalidCases() []testkit.ConnectorsFixture {
 			Planted: []string{tokenKey, testkit.ConnectorsPlantSourcePath},
 		},
 	}
-	cases = append(cases, slackDMInvalidCases(invalid, entry)...)
+	for _, tc := range []struct {
+		name, value, suffix string
+		problem             config.ConnectorsConfigProblem
+	}{
+		{"map", "{}", "", config.ConnectorsConfigWrongType},
+		{"number", "[9]", "[0]", config.ConnectorsConfigWrongType},
+		{"boolean", "[true]", "[0]", config.ConnectorsConfigWrongType},
+		{"empty-key", "[" + strconv.Quote("") + "]", "[0]", config.ConnectorsConfigMalformedReaderKey},
+		{"space-key", "[" + strconv.Quote(tokenKey+" ") + "]", "[0]", config.ConnectorsConfigMalformedReaderKey},
+		{"digit-key", "[" + strconv.Quote("9"+tokenKey) + "]", "[0]", config.ConnectorsConfigMalformedReaderKey},
+	} {
+		cases = append(cases, invalid("slack-readers-"+tc.name, tc.problem, entryKey(0, keyReaders+tc.suffix),
+			entry(func(e *testkit.SlackInstanceSpec) {
+				e.Readers = nil
+				e.Extra = []testkit.ConnectorsField{{Key: keyReaders, Value: tc.value}}
+			})))
+	}
 	cases = append(cases, slackRescanInvalidCases(invalid, entry)...)
 	return cases
 }
@@ -855,85 +877,6 @@ func slackRescanInvalidCases(
 	}
 }
 
-// slackDMInvalidCases are the DM-key rows the testkit variants do not
-// cover, built with slackInvalidCases' invalid and entry helpers. The
-// ':' form of a malformed user ID is the testkit variants' (one per
-// list).
-func slackDMInvalidCases(
-	invalid func(string, config.ConnectorsConfigProblem, string, []testkit.SlackInstanceSpec, ...string) testkit.ConnectorsFixture,
-	entry func(func(*testkit.SlackInstanceSpec)) []testkit.SlackInstanceSpec,
-) []testkit.ConnectorsFixture {
-	botA, botB := fakeslack.UserDMBotAdd, fakeslack.UserDMBotPublic
-	raw := func(field testkit.ConnectorsField) []testkit.SlackInstanceSpec {
-		return entry(func(e *testkit.SlackInstanceSpec) { e.Extra = []testkit.ConnectorsField{field} })
-	}
-	var cases []testkit.ConnectorsFixture
-
-	// A malformed user ID, second in each list after a valid one. The
-	// valid ID is planted too: no user ID is echoed.
-	malformed := []struct{ form, id string }{
-		{"space", botA + " " + botB},
-		{"tab", botB + "\t"},
-		{"newline", botB + "\n"},
-		{"control", botB + "\x01"},
-		{"format-char", botB + "​"},
-		{"empty", ""},
-	}
-	for _, list := range []string{keyDMBotsAdd, keyDMBotsOnly} {
-		for _, m := range malformed {
-			ids := []string{botA, m.id}
-			planted := []string{botA}
-			if m.id != "" {
-				planted = append(planted, m.id)
-			}
-			cases = append(cases, invalid("slack-"+strings.ReplaceAll(list, "_", "-")+"-user-id-"+m.form,
-				config.ConnectorsConfigMalformedUserID, entryKey(0, list+"[1]"),
-				entry(func(e *testkit.SlackInstanceSpec) {
-					if list == keyDMBotsAdd {
-						e.DMBotsAdd = ids
-					} else {
-						e.DMBotsOnly = ids
-					}
-				}), planted...))
-		}
-	}
-
-	cases = append(cases,
-		// dm_include follows enabled's rules: a YAML boolean only.
-		invalid("slack-dm-include-int", config.ConnectorsConfigWrongType, entryKey(0, keyDMInclude),
-			raw(testkit.ConnectorsField{Key: keyDMInclude, Value: "1"})),
-		invalid("slack-dm-include-yes", config.ConnectorsConfigWrongType, entryKey(0, keyDMInclude),
-			raw(testkit.ConnectorsField{Key: keyDMInclude, Value: "yes"})),
-		invalid("slack-dm-include-empty", config.ConnectorsConfigEmptyValue, entryKey(0, keyDMInclude),
-			raw(testkit.ConnectorsField{Key: keyDMInclude})),
-		// The list keys' other shapes (the testkit variants cover a
-		// scalar dm_bots_only, a nested-list dm_bots_add entry and a null
-		// dm_bots_only).
-		invalid("slack-dm-bots-add-not-list", config.ConnectorsConfigWrongType, entryKey(0, keyDMBotsAdd),
-			raw(quotedField(keyDMBotsAdd, botA)), botA),
-		invalid("slack-dm-bots-add-null", config.ConnectorsConfigEmptyValue, entryKey(0, keyDMBotsAdd),
-			raw(testkit.ConnectorsField{Key: keyDMBotsAdd})),
-	)
-
-	// Each DM key on a jsonl entry is an unknown key, reported at the
-	// entry (the testkit variant covers dm_bots_add).
-	for _, field := range []testkit.ConnectorsField{
-		{Key: keyDMInclude, Value: strconv.FormatBool(false)},
-		quotedField(keyDMBotsOnly, botA),
-	} {
-		cases = append(cases, testkit.ConnectorsFixture{
-			Name: "jsonl-" + strings.ReplaceAll(field.Key, "_", "-") + "-key",
-			Data: testkit.ConnectorsSpec{Instances: []testkit.ConnectorsInstanceSpec{{
-				Name: testkit.ConnectorsInstanceWork, Kind: config.ConnectorKindJSONL, Path: testkit.ConnectorsPlantSourcePath,
-				Extra: []testkit.ConnectorsField{field},
-			}}}.Render(),
-			Problem: config.ConnectorsConfigUnknownKey, Key: keyInstances + "[0]",
-			Planted: []string{field.Key, botA, testkit.ConnectorsPlantSourcePath},
-		})
-	}
-	return cases
-}
-
 // slackOverHorizonCases are the rows whose text must name both keys of
 // the reread cross-check.
 var slackOverHorizonCases = map[string]bool{
@@ -977,27 +920,28 @@ var connectorsLineMarkers = map[string]string{
 	"budget-equal-to-default-cycle":      keyBackfillBudget,
 
 	// Slack-kind rows: the testkit variants, then slackInvalidCases.
-	"slack-token-key-missing":                testkit.ConnectorsPlantSlackNoTokenName, // the entry's first line
-	"slack-channel-id":                       testkit.ConnectorsPlantSlackChannelID,
-	"slack-token-key-malformed":              testkit.ConnectorsPlantSlackTokenKey,
-	"slack-token-key-admin":                  config.AdminSecretKey,
+	"slack-removed-key":                      keyChannels + ":",
+	"slack-readers-map":                      keyReaders + ":",
+	"slack-readers-number":                   keyReaders + ":",
+	"slack-readers-boolean":                  keyReaders + ":",
+	"slack-readers-empty-key":                keyReaders + ":",
+	"slack-readers-space-key":                keyReaders + ":",
+	"slack-readers-digit-key":                keyReaders + ":",
+	"slack-readers-missing":                  testkit.ConnectorsInstanceWork,
+	"slack-readers-null":                     keyReaders + ":",
+	"slack-readers-empty":                    keyReaders + ":",
+	"slack-readers-scalar":                   keyReaders + ":",
+	"slack-readers-entry-type":               keyReaders + ":",
+	"slack-readers-entry-null":               keyReaders + ":",
+	"slack-readers-malformed":                keyReaders + ":",
+	"slack-readers-admin":                    keyReaders + ":",
+	"slack-readers-duplicate":                keyReaders + ":",
+	"slack-readers-shared":                   keyReaders + ":",
+	"slack-readers-shared-disabled":          keyReaders + ":",
+	"slack-readers-shared-invalid":           keyReaders + ":",
 	"slack-horizon-malformed":                testkit.ConnectorsPlantMalformedDuration,
 	"slack-reread-non-positive":              testkit.ConnectorsPlantNonPositiveDuration,
 	"slack-reread-over-horizon":              testkit.ConnectorsPlantSlackRereadOverHorizon, // D's line
-	"slack-token-key-empty":                  keyTokenKey + ":",
-	"slack-token-key-blank":                  keyTokenKey + ":",
-	"slack-token-key-not-string":             keyTokenKey + ":",
-	"slack-token-key-leading-digit":          keyTokenKey + ":",
-	"slack-token-key-space":                  keyTokenKey + ":",
-	"slack-token-key-dot":                    keyTokenKey + ":",
-	"slack-token-key-non-ascii":              keyTokenKey + ":",
-	"slack-channel-id-space":                 keyChannels + ":",
-	"slack-channel-id-tab":                   keyChannels + ":",
-	"slack-channel-id-newline":               keyChannels + ":",
-	"slack-channel-id-control":               keyChannels + ":",
-	"slack-channel-id-format-char":           keyChannels + ":",
-	"slack-channel-id-empty":                 keyChannels + ":",
-	"slack-channels-not-list":                keyChannels + ":",
 	"slack-horizon-zero":                     keyThreadHorizon,
 	"slack-horizon-negative":                 keyThreadHorizon,
 	"slack-horizon-empty":                    keyThreadHorizon,
@@ -1024,34 +968,6 @@ var connectorsLineMarkers = map[string]string{
 	"slack-rescan-period-not-scalar":         keyRescanPeriod,
 	"slack-rescan-period-zero-beside-window": keyRescanPeriod,
 	"jsonl-rescan-period-key":                keyRescanPeriod + ":",
-
-	// DM-key rows: the testkit variants, then slackDMInvalidCases.
-	"slack-dm-bots-add-user-id":              testkit.ConnectorsPlantSlackUserID,
-	"slack-dm-bots-only-user-id":             testkit.ConnectorsPlantSlackUserID,
-	"slack-dm-include-not-bool":              keyDMInclude + ":",
-	"slack-dm-bots-not-list":                 keyDMBotsOnly + ":",
-	"slack-dm-bots-entry-not-string":         keyDMBotsAdd + ":",
-	"slack-dm-bots-only-null":                keyDMBotsOnly + ":",
-	"jsonl-dm-key":                           keyDMBotsAdd + ":",
-	"slack-dm-bots-add-user-id-space":        keyDMBotsAdd + ":",
-	"slack-dm-bots-add-user-id-tab":          keyDMBotsAdd + ":",
-	"slack-dm-bots-add-user-id-newline":      keyDMBotsAdd + ":",
-	"slack-dm-bots-add-user-id-control":      keyDMBotsAdd + ":",
-	"slack-dm-bots-add-user-id-format-char":  keyDMBotsAdd + ":",
-	"slack-dm-bots-add-user-id-empty":        keyDMBotsAdd + ":",
-	"slack-dm-bots-only-user-id-space":       keyDMBotsOnly + ":",
-	"slack-dm-bots-only-user-id-tab":         keyDMBotsOnly + ":",
-	"slack-dm-bots-only-user-id-newline":     keyDMBotsOnly + ":",
-	"slack-dm-bots-only-user-id-control":     keyDMBotsOnly + ":",
-	"slack-dm-bots-only-user-id-format-char": keyDMBotsOnly + ":",
-	"slack-dm-bots-only-user-id-empty":       keyDMBotsOnly + ":",
-	"slack-dm-include-int":                   keyDMInclude + ":",
-	"slack-dm-include-yes":                   keyDMInclude + ":",
-	"slack-dm-include-empty":                 keyDMInclude + ":",
-	"slack-dm-bots-add-not-list":             keyDMBotsAdd + ":",
-	"slack-dm-bots-add-null":                 keyDMBotsAdd + ":",
-	"jsonl-dm-include-key":                   keyDMInclude + ":",
-	"jsonl-dm-bots-only-key":                 keyDMBotsOnly + ":",
 }
 
 // lastLineContaining returns the 1-based number of the last line of
@@ -1130,7 +1046,7 @@ func TestConnectorsConfigInvalid(t *testing.T) {
 			// The file's path is asserted above; it holds the subtest
 			// name (t.TempDir), so it is left out of the echo check.
 			withoutPath := strings.ReplaceAll(msg, strconv.Quote(path), "")
-			for _, p := range f.Planted {
+			for _, p := range append(append([]string(nil), f.Planted...), testkit.SecretsTokenKey, testkit.SecretsTokenKeyOther) {
 				if strings.Contains(withoutPath, p) {
 					t.Errorf("error %q echoes planted value %q", msg, p)
 				}
@@ -1217,57 +1133,9 @@ func TestConnectorsConfigFindingOrder(t *testing.T) {
 			lineMarker:  testkit.ConnectorsPlantRootKey,
 		},
 		{
-			name: "precedence beats position: a later malformed channel ID over an earlier malformed token_key",
-			spec: testkit.ConnectorsSpec{Instances: entries(testkit.SlackInstanceSpec{
-				Name: testkit.ConnectorsInstanceWork,
-				Extra: []testkit.ConnectorsField{
-					quotedField(keyTokenKey, testkit.ConnectorsPlantSlackTokenKey),
-					{Key: keyChannels, Value: "[" + strconv.Quote(testkit.ConnectorsPlantSlackChannelID) + "]"},
-				},
-			}.Entry())},
-			wantProblem: config.ConnectorsConfigMalformedChannelID,
-			wantKey:     entryKey(0, keyChannels+"[0]"),
-			lineMarker:  keyChannels + ":",
-		},
-		{
-			name: "precedence beats position: a later malformed user ID over an earlier malformed token_key",
-			spec: testkit.ConnectorsSpec{Instances: entries(testkit.SlackInstanceSpec{
-				Name:      testkit.ConnectorsInstanceWork,
-				TokenKey:  testkit.ConnectorsPlantSlackTokenKey,
-				DMBotsAdd: []string{testkit.ConnectorsPlantSlackUserID},
-			}.Entry())},
-			wantProblem: config.ConnectorsConfigMalformedUserID,
-			wantKey:     entryKey(0, keyDMBotsAdd+"[0]"),
-			lineMarker:  keyDMBotsAdd + ":",
-		},
-		{
-			name: "precedence beats position: a malformed channel ID in a later entry over a malformed user ID in an earlier one",
-			spec: testkit.ConnectorsSpec{Instances: entries(
-				testkit.SlackInstanceSpec{Name: testkit.ConnectorsInstanceWork, TokenKey: testkit.SecretsTokenKey,
-					DMBotsOnly: []string{testkit.ConnectorsPlantSlackUserID}}.Entry(),
-				testkit.SlackInstanceSpec{Name: testkit.ConnectorsInstanceHome, TokenKey: testkit.SecretsTokenKey,
-					Channels: []string{testkit.ConnectorsPlantSlackChannelID}}.Entry())},
-			wantProblem: config.ConnectorsConfigMalformedChannelID,
-			wantKey:     entryKey(1, keyChannels+"[0]"),
-			lineMarker:  testkit.ConnectorsPlantSlackChannelID,
-		},
-		{
-			name: "precedence beats position: a later admin token_key over an earlier malformed duration",
-			spec: testkit.ConnectorsSpec{Instances: entries(testkit.SlackInstanceSpec{
-				Name: testkit.ConnectorsInstanceWork,
-				Extra: []testkit.ConnectorsField{
-					quotedField(keyThreadHorizon, testkit.ConnectorsPlantMalformedDuration),
-					quotedField(keyTokenKey, config.AdminSecretKey),
-				},
-			}.Entry())},
-			wantProblem: config.ConnectorsConfigTokenKeyIsAdminKey,
-			wantKey:     entryKey(0, keyTokenKey),
-			lineMarker:  keyTokenKey,
-		},
-		{
 			name: "budget not below cycle outranks D over the horizon",
 			spec: func() testkit.ConnectorsSpec {
-				e := testkit.SlackInstanceSpec{Name: testkit.ConnectorsInstanceWork, TokenKey: testkit.SecretsTokenKey,
+				e := testkit.SlackInstanceSpec{Name: testkit.ConnectorsInstanceWork, Readers: []string{testkit.SecretsTokenKey},
 					ThreadHorizon: testkit.ConnectorsSlackRereadWindow.String(), ThreadRereadWindow: testkit.ConnectorsSlackThreadHorizon.String()}
 				cycle := testkit.ConnectorsCycleInterval.String()
 				return testkit.ConnectorsSpec{Instances: entries(e.Entry()), CycleInterval: cycle, BackfillBudget: cycle}
@@ -1280,7 +1148,7 @@ func TestConnectorsConfigFindingOrder(t *testing.T) {
 			name: "of two entries with D over the horizon, the first is reported",
 			spec: func() testkit.ConnectorsSpec {
 				over := func(name string, d time.Duration) testkit.ConnectorsInstanceSpec {
-					return testkit.SlackInstanceSpec{Name: name, TokenKey: testkit.SecretsTokenKey,
+					return testkit.SlackInstanceSpec{Name: name, Readers: slackEntry(name).Readers,
 						ThreadHorizon: testkit.ConnectorsSlackRereadWindow.String(), ThreadRereadWindow: d.String()}.Entry()
 				}
 				return testkit.ConnectorsSpec{Instances: entries(
@@ -1307,6 +1175,75 @@ func TestConnectorsConfigFindingOrder(t *testing.T) {
 			if ce.Problem != tc.wantProblem || ce.Key != tc.wantKey || ce.Line != wantLine {
 				t.Errorf("error = {Problem %v, Key %q, Line %d}, want {%v, %q, %d}",
 					ce.Problem, ce.Key, ce.Line, tc.wantProblem, tc.wantKey, wantLine)
+			}
+		})
+	}
+}
+
+// Adjacent Reader ranks and document positions are checked with competing
+// findings, so collecting keys only from valid instances cannot pass.
+func TestConnectorsConfigReaderFindingOrder(t *testing.T) {
+	key, other := testkit.SecretsTokenKey, testkit.SecretsTokenKeyOther
+	work, home := testkit.ConnectorsInstanceWork, testkit.ConnectorsInstanceHome
+	for _, tc := range []struct {
+		name    string
+		fixture testkit.ConnectorsFixture
+		problem config.ConnectorsConfigProblem
+		at      string
+		line    int
+	}{
+		{"malformed-before-admin", testkit.ConnectorsSlack(testkit.SlackReaders(config.AdminSecretKey, testkit.ConnectorsPlantSlackTokenKey)), config.ConnectorsConfigMalformedReaderKey, "instances[0].readers[1]", 4},
+		{"admin-before-duplicate", testkit.ConnectorsSlack(testkit.SlackReaders(key, key, config.AdminSecretKey)), config.ConnectorsConfigReaderKeyIsAdminKey, "instances[0].readers[2]", 4},
+		{"duplicate-before-sharing", testkit.ConnectorsSlackInstances(
+			testkit.SlackInstanceSpec{Name: work, Readers: []string{key}},
+			testkit.SlackInstanceSpec{Name: home, Readers: []string{key, key}}), config.ConnectorsConfigDuplicateReaderKey, "instances[1].readers[1]", 7},
+		{"duplicate-name-on-invalid-entry", testkit.ConnectorsSlackInstances(
+			testkit.SlackInstanceSpec{Name: work, Readers: []string{testkit.ConnectorsPlantSlackTokenKey}},
+			testkit.SlackInstanceSpec{Name: work, Readers: []string{other}}), config.ConnectorsConfigDuplicateName, "instances[1].name", 5},
+		{"sharing-after-invalid-entry", testkit.ConnectorsInvalidSlackReaders("shared-invalid"), config.ConnectorsConfigReaderKeyShared, "instances[1].readers[0]", 8},
+		{"sharing-at-later-key", testkit.ConnectorsSlackInstances(
+			testkit.SlackInstanceSpec{Name: work, Readers: []string{key}},
+			testkit.SlackInstanceSpec{Name: home, Readers: []string{other, key}}), config.ConnectorsConfigReaderKeyShared, "instances[1].readers[1]", 7},
+		{"first-invalid-entry", testkit.ConnectorsInvalidSlackReaders("mixed"), config.ConnectorsConfigMalformedReaderKey, "instances[0].readers[1]", 4},
+		{"first-invalid-column", testkit.ConnectorsSlack(testkit.SlackReaders(key, "", testkit.ConnectorsPlantSlackTokenKey)), config.ConnectorsConfigMalformedReaderKey, "instances[0].readers[1]", 4},
+		{"first-later-duplicate", testkit.ConnectorsSlack(testkit.SlackReaders(key, other, other, key)), config.ConnectorsConfigDuplicateReaderKey, "instances[0].readers[2]", 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, err := loadConnectors(t, tc.fixture, nil)
+			ce := asConnectorsError(t, err)
+			if ce.Problem != tc.problem || ce.Key != tc.at || ce.Line != tc.line {
+				t.Fatalf("finding = {%v, %s, %d}, want {%v, %s, %d}", ce.Problem, ce.Key, ce.Line, tc.problem, tc.at, tc.line)
+			}
+		})
+	}
+	// Two removed keys share one rank; their document order wins, including
+	// flow mappings where only the column distinguishes their positions.
+	for _, flow := range []bool{false, true} {
+		t.Run(fmt.Sprintf("removed-document-order-flow-%t", flow), func(t *testing.T) {
+			in := slackEntry(work).Entry()
+			in.Flow = flow
+			in.Extra = append(in.Extra, testkit.ConnectorsField{Key: keyDMBotsOnly, Value: "{}"}, testkit.ConnectorsField{Key: keyChannels, Value: "null"})
+			f := connectorsSpecFixture("removed-order", testkit.ConnectorsSpec{Instances: []testkit.ConnectorsInstanceSpec{in}})
+			_, _, err := loadConnectors(t, f, nil)
+			ce := asConnectorsError(t, err)
+			if ce.Problem != config.ConnectorsConfigRemovedKey || ce.Key != entryKey(0, keyDMBotsOnly) || ce.Line != lastLineContaining(f.Data, keyDMBotsOnly+":") {
+				t.Fatalf("first removed key = %+v", ce)
+			}
+		})
+	}
+	for _, duplicate := range []bool{false, true} {
+		t.Run(fmt.Sprintf("removed-rank-unparsable-%t", duplicate), func(t *testing.T) {
+			fields := []testkit.ConnectorsField{{Key: testkit.ConnectorsPlantInstanceKey, Value: "null"}, {Key: keyTokenKey, Value: "null"}}
+			wantProblem, wantKey := config.ConnectorsConfigRemovedKey, entryKey(0, keyTokenKey)
+			if duplicate {
+				fields = append(fields, testkit.ConnectorsField{Key: keyTokenKey, Value: "[]"})
+				wantProblem, wantKey = config.ConnectorsConfigUnparsable, "instances[0]"
+			}
+			f := testkit.ConnectorsSlack(testkit.SlackExtra(fields...))
+			_, _, err := loadConnectors(t, f, nil)
+			ce := asConnectorsError(t, err)
+			if ce.Problem != wantProblem || ce.Key != wantKey || ce.Line != lastLineContaining(f.Data, keyTokenKey+":") {
+				t.Fatalf("removed-key rank = %+v", ce)
 			}
 		})
 	}

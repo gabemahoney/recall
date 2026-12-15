@@ -1,151 +1,66 @@
-// Package slackconn is the Slack connector: an ingest.Connector
-// for one `kind: slack` instance of connectors.yaml, reading Slack only
-// through the Web API with a user token. It maps messages with the
-// helpers of package slack, its parent directory: the closed skip list
-// (slack.IsSkippedMessage), the external ID (slack.ExternalID) and ts
-// parsing (slack.ParseTS). See History and threads.
+// Package slackconn implements one Slack connector instance with ordered bot
+// Readers. Each Reader has a secrets-file key, lazy TokenProvider and Client.
+// The connector reads no file or environment variable itself.
 //
-// # Access
+// # Readers and authentication
 //
-// The token comes from the secrets-file key the instance's token_key
-// names, through a TokenProvider the caller (serve) supplies; this
-// package reads no file and no environment variable. Before any request
-// the token is checked structurally (CheckUserToken: the UserTokenPrefix
-// `xoxp-` and nothing but visible ASCII after it); a missing key or a
-// value of another shape is an `auth` failure whose detail names the key
-// and never the value. Client.Authenticate then calls auth.test, and the
-// owner's user ID it reports is kept in memory (Client.Owner,
-// Connector.Owner) for the DM rule (see DMs). No user ID is ever
-// configured or hard-coded. The token value appears in no error, log,
-// health or status text.
+// CheckBotToken accepts only xoxb- followed by nonempty visible ASCII.
+// Authenticate requires user_id and team_id; the runner's TenantBinder binds
+// the first successful workspace before any non-auth request. A different
+// workspace is tenant_mismatch and its foreign identity is not reported.
+// CredentialReports returns the configured Readers in order, with safe state,
+// identity, duplicate_of and needed_scope metadata. Tokens stay in providers
+// and their own clients' Authorization headers; redirects are refused.
 //
-// # The one path to Slack
+// StartCycle attempts every Reader on startup. Accepted tokens are reused;
+// credential failures retry no sooner than ingest.AuthRetryInterval. Other
+// authentication/listing failures last for the cycle. StartCycle and
+// Reauthenticate select the first usable copy of each identity; later copies
+// stay idle as duplicates. Identity changes and duplicate promotions extend
+// the client's earliest send by RateWindow, preserving all pacing history.
+// A failed Reauthenticate permits transient recovery at its next auth retry
+// boundary, since the auth-blocked runner cannot reach StartCycle meanwhile.
 //
-// Every Slack request goes through one Client, which is what makes the
-// request accounting exact by construction:
+// When every non-duplicate Reader fails, the instance reports auth if all are
+// credential failures, otherwise the first non-credential failure in order.
+// The error is latched through EndCycle. With usable peers, a chosen Reader's
+// credential failure fails that step as conversation_unavailable. Calls do
+// not yet fail over. Conversation-local and failed-ID lookup errors preserve
+// their ordinary meaning.
 //
-//   - Methods: the client calls only the methods of the tier table
-//     (Tiers): auth.test, conversations.history, conversations.replies,
-//     conversations.members, conversations.info, users.info, bots.info
-//     and users.conversations. Any other method is refused before a
-//     request is sent. Polling only: no Socket Mode, no Events API.
-//   - Counting: every HTTP request is counted per method at the
-//     transport, whatever the answer (ok, a Slack error, a 429, a 5xx or
-//     a network failure), retries included (Client.Counts,
-//     ClientConfig.OnRequest). Nothing is counted per conversation. The
-//     client also holds the counts per method and per UTC minute until
-//     they are taken (Client.TakeRequestCounts); the connector hands them
-//     to the cycle runner (ingest.RequestCounter), which records them
-//     durably at least once per cycle and at shutdown.
-//   - Authentication: the token is read through the token provider
-//     (serve's re-reads the secrets file at each read), checked
-//     structurally and confirmed with auth.test at the first cycle, and
-//     again only through Reauthenticate (ingest.Reauthenticator), which
-//     the cycle runner calls at most once every 5 minutes after an auth
-//     failure. No error or health detail carries the token.
-//   - Pacing: each method is paced to at most half its tier floor
-//     (Tier.Cap) in any one-minute window [t, t+1m) on the injectable
-//     clock. A burst waits for room under the cap, so a cycle may stretch;
-//     cycles never overlap. Every new client waits one RateWindow from
-//     construction before sending any request, including auth.test.
-//     Time elapsed before the first call counts toward that wait;
-//     ordinary reauthentication does not restart it.
-//   - Shared authentication: serve supplies one AuthWindow to every Slack
-//     client, retained across connector rebuilds. Every auth.test attempt,
-//     including retries and failures, also counts toward this window's
-//     tier-derived cap, regardless of token or returned identity. Admission
-//     reserves both windows together only when the creation deadline and
-//     method hold also permit sending. A cancelled wait consumes neither;
-//     other methods never use the shared window.
-//   - Retry-After: an HTTP 429 holds that method on that client only,
-//     until its Retry-After has elapsed on the clock; the limited call is
-//     then retried, never skipped. Each 429 is reported to
-//     ClientConfig.OnRateLimited as an *ingest.Error of class
-//     rate_limited carrying the retry hint, and through the connector to
-//     the cycle runner (ingest.RateLimitObserver), which shows the
-//     instance as rate limited at once. A context that ends while a call
-//     waits returns that error.
-//   - Errors: every failure is an *ingest.Error of the closed
-//     classes (ErrorCodeClasses documents the mapping): invalid,
-//     revoked, expired or missing-auth tokens, missing scopes and
-//     inactive accounts are auth; a conversation that is not found, not
-//     joined or not accessible is conversation_unavailable; network
-//     failures and 5xx answers are source_unavailable; an answer that
-//     does not decode is malformed_source; anything else is internal.
-//     The detail names the method and Slack's error code, never source
-//     data.
+// # Requests and pacing
 //
-// The tier table is the one place a rate is written down; see Tiers for
-// the verification date.
+// Every request goes through the selected Reader's Client, counted once at
+// transport entry by Reader key, method and UTC minute. TakeRequestCounts
+// drains all clients. Methods are auth.test, users.conversations,
+// conversations.members, conversations.history, conversations.replies,
+// users.info and bots.info; every other method is refused before sending.
 //
-// # Conversations (channels)
+// Each client's cap is Tier.Cap in every half-open RateWindow. Creation adds
+// one full window before any request. All clients also share the scheduler's
+// AuthWindow for auth.test, including across instances and rebuilds. Admission
+// reserves both windows until transport observation. HTTP 429 waits and
+// retries on that client's method hold and notifies the rate-limit observer.
+// The tier table is the sole source of caps and verification date.
 //
-// The included conversations are exactly the instance's channels
-// allowlist. Each allowlisted ID is described by conversations.info:
-// its current name and its kind, read only from the conversation's kind
-// flags (is_im, is_mpim, is_private, is_channel, is_group), never from
-// its ID prefix. An allowlisted ID that Slack reports as a 1:1 DM or a
-// group DM is never listed and never read further; nor is one Slack
-// reports as unavailable unless it was listed earlier in the process
-// (then it stays listed with its last descriptor, so its own reads
-// fail and its membership ages out). Either is the cycle's condition
-// (CycleCondition, ingest.ConditionReporter): conversation_unavailable
-// with a fixed detail that names no conversation, recorded as the
-// instance's health state without failing the cycle, so the other
-// conversations' ingest and the ingest path are unaffected. EndCycle
-// reports nothing. DMs enter only through the DM rule below, never
-// through the allowlist.
+// # Discovery and routing
 //
-// # DMs
+// Conversations lists all four conversation types, including archived ones,
+// with each usable Reader. Only complete paged listings contribute to the
+// union; repeated cursors fail that Reader's listing. The first listing in
+// configuration order supplies each descriptor, classified by kind flags.
+// Channels carry names; DMs and group DMs do not. Deselection deletes nothing.
 //
-// With dm_include on (Config.DMInclude), Conversations lists, after the
-// allowlisted channels, the token owner's 1:1 DMs that the DM rule
-// selects (dms.go). Discovery is one users.conversations listing per
-// cycle, asking for the 1:1 DM type only (never group DMs), through the
-// Client like every request. A DM is included only when its other
-// party P meets, in this order:
+// Membership and each Fetch step choose among usable Readers whose complete
+// current-cycle listing contains the conversation. Highest 64-bit FNV-1a of
+// subject, one NUL byte and Reader key wins; ties retain configuration order.
+// All pages of a Fetch or membership exchange keep that Reader. A 1:1 DM
+// reports the Reader identity and caller-relative partner without a request,
+// deduplicated for a self-DM. Other memberships are paged to completion.
 //
-//  1. membership, from recall's own data and config, before any lookup
-//     about P: P is a fresh current member of an allowlisted channel in
-//     the runner's selection view (ingest.ConversationSelector; only
-//     allowlisted conversations described as channels count, never a
-//     DM's own membership), or P is on dm_bots_add;
-//  2. dm_bots_only is unset, or P is on it (an empty list admits no
-//     one);
-//  3. P's bot flag is true; an unknown flag is not a bot.
-//
-// The bot flag is the stored one from the view when known; otherwise
-// users.info is asked, and only for a P past condition 1, whatever
-// condition 2 says (so DMBotsOnlyExcluded can name an otherwise
-// qualifying bot that dm_bots_only leaves out). Selection asks about
-// each partner once after each full poster refresh, through the
-// directory of names (so one answer also serves the cycle's later
-// lookups); a failed lookup keeps the last known flag (unknown when
-// none). A selection lookup never becomes a poster report by itself:
-// Posters reports only the IDs the runner requests. A lookup that says nothing about P (abortsLookup) fails
-// Conversations, so no included flag changes that cycle. users.info
-// answers is_bot tri-state (UserInfo.BotFlag): an absent is_bot is
-// unknown, never false.
-//
-// The bots dm_bots_only leaves out whose DM would otherwise be included
-// (DMBotsOnlyExcluded) are the connector's list warning (ListExcluded,
-// ingest.ListExclusionReporter): after each successful listing the
-// runner records them in the instance's health, and status shows their
-// number to every caller and their poster IDs to admin only.
-// They get no descriptor, membership or poster report.
-//
-// The owner's self-DM, group DMs, DMs without the owner and every DM
-// the rule does not select are never listed, so they get no
-// descriptor, membership, message or poster report. An included DM is
-// described as kind dm with no name; its membership is exactly its two
-// parties, reported complete without a request; history, backfill,
-// threads, D, skipped messages, the fetched count, mentions and
-// external IDs follow the channel path. The rule is applied afresh
-// every cycle, so a DM whose partner stops qualifying is no longer
-// listed, and the runner's deselection applies (nothing is deleted).
-// Because the view is built before the cycle's membership refresh, a
-// channel member's DM is first listed from the cycle after the
-// channel's first membership snapshot.
+// Directory lookups use the same ranking by looked-up ID among all usable
+// Readers. All Readers share one directory and per-cycle failed-ID cache.
+// Message mapping and the version-1 cursor remain independent of Reader key.
 //
 // # History and threads
 //
@@ -301,10 +216,11 @@
 //
 // # Membership
 //
-// Membership is read with conversations.members, following its paging
-// cursor to the last page, and reported complete (membership.go). A
-// failure on any page reports nothing: the runner records a failed
-// snapshot attempt with its class and leaves the rows unchanged.
+// Channel and group-DM membership is read with conversations.members,
+// following its paging cursor to the last page, and reported complete
+// (membership.go). A failure on any page reports nothing: the runner records
+// a failed snapshot attempt with its class and leaves the rows unchanged.
+// For 1:1 DMs, see Discovery and routing above.
 //
 // # Package rules
 //

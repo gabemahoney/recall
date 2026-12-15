@@ -1,7 +1,8 @@
 package testkit
 
-// Tests: the run-time Slack token generators in slack_tokens.go: NewSlackUserToken yields a fresh value of the `xoxp-` user
-// token structure; NewSlackWrongShapeToken yields each wrong shape
+// Tests: the run-time Slack token generators in slack_tokens.go:
+// NewSlackBotToken yields a fresh bot-shaped value;
+// NewSlackWrongShapeToken yields each wrong shape
 // SlackWrongShapes lists, for exactly the reason it names; every value
 // renders as the redaction marker.
 //
@@ -27,17 +28,17 @@ func tokenShape(prefix string) *regexp.Regexp {
 	return regexp.MustCompile("^" + regexp.QuoteMeta(prefix) + slackTokenBodyPattern + "$")
 }
 
-func TestNewSlackUserToken_Shape(t *testing.T) {
+func TestNewSlackBotToken_Shape(t *testing.T) {
 	t.Parallel()
-	shape := tokenShape(SlackUserTokenPrefix)
+	shape := tokenShape(SlackBotTokenPrefix)
 	seen := map[string]bool{}
 	for i := 0; i < 20; i++ {
-		tok := NewSlackUserToken(t)
+		tok := NewSlackBotToken(t)
 		if !shape.MatchString(tok.Reveal()) {
-			t.Fatalf("NewSlackUserToken: value is not %s<digits>-<digits>-<digits>-<32 hex>", SlackUserTokenPrefix)
+			t.Fatalf("NewSlackBotToken: value is not %s<digits>-<digits>-<digits>-<32 hex>", SlackBotTokenPrefix)
 		}
 		if seen[tok.Reveal()] {
-			t.Fatalf("NewSlackUserToken returned a value twice")
+			t.Fatalf("NewSlackBotToken returned a value twice")
 		}
 		seen[tok.Reveal()] = true
 		for _, out := range []string{tok.String(), fmt.Sprint(tok), fmt.Sprintf("%+v %q %#v", tok, tok, tok)} {
@@ -51,7 +52,11 @@ func TestNewSlackUserToken_Shape(t *testing.T) {
 func TestNewSlackWrongShapeToken_Shapes(t *testing.T) {
 	t.Parallel()
 	shapes := map[SlackTokenShape]func(v string) bool{
-		SlackTokenBot: tokenShape(SlackBotTokenPrefix).MatchString,
+		SlackTokenUser:     tokenShape(SlackUserTokenPrefix).MatchString,
+		SlackTokenRotating: tokenShape("xoxe.").MatchString,
+		SlackTokenMalformed: func(v string) bool {
+			return strings.HasPrefix(v, SlackBotTokenPrefix) && strings.ContainsAny(v, " \t\r\n")
+		},
 		SlackTokenApp: tokenShape(SlackAppTokenPrefix).MatchString,
 		SlackTokenEmpty: func(v string) bool {
 			return v == ""
@@ -60,9 +65,9 @@ func TestNewSlackWrongShapeToken_Shapes(t *testing.T) {
 			return v != "" && strings.TrimSpace(v) == ""
 		},
 	}
-	if len(shapes) != len(SlackWrongShapes) || len(SlackWrongShapes) != len(slackTokenShapeNames) {
-		t.Fatalf("shape table covers %d shapes, SlackWrongShapes lists %d, names %d",
-			len(shapes), len(SlackWrongShapes), len(slackTokenShapeNames))
+	if len(shapes) != len(SlackWrongShapes) {
+		t.Fatalf("shape table covers %d shapes, SlackWrongShapes lists %d",
+			len(shapes), len(SlackWrongShapes))
 	}
 	names := map[string]bool{}
 	for _, shape := range SlackWrongShapes {
@@ -76,8 +81,8 @@ func TestNewSlackWrongShapeToken_Shapes(t *testing.T) {
 			if !shapes[shape](tok.Reveal()) {
 				t.Fatalf("value does not have the %s shape", shape)
 			}
-			if strings.HasPrefix(tok.Reveal(), SlackUserTokenPrefix) {
-				t.Fatalf("a wrong-shape value carries the user-token prefix")
+			if tokenShape(SlackBotTokenPrefix).MatchString(tok.Reveal()) {
+				t.Fatalf("a wrong-shape value has the accepted bot-token shape")
 			}
 			if fmt.Sprint(tok) != TestSecretMarker {
 				t.Fatalf("value renders as something other than %q", TestSecretMarker)

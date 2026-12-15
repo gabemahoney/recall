@@ -112,6 +112,7 @@ import (
 	"github.com/gabemahoney/recall/internal/coretype"
 	"github.com/gabemahoney/recall/internal/mcp"
 	"github.com/gabemahoney/recall/testkit"
+	"github.com/gabemahoney/recall/testkit/fakeslack"
 )
 
 // Flag literals for the bridge subcommand. Kept as named constants so a
@@ -678,9 +679,10 @@ func readRawMCPStatusUntilProbesAnswer(t *testing.T, ctx context.Context, transp
 	unavailable := errors.New(bridgeUnavailableText)
 	payloads, err := untilProbesAnswer(t, ctx, func() (map[string][]byte, error) {
 		wire, err := read()
-		testkit.AssertNoSecrets(t, transport+" raw status result", wire, secrets...)
+		requireStatusNoSecrets(t, transport+" raw status result", wire, secrets...)
 		if err != nil {
-			return nil, err
+			requireStatusNoSecrets(t, transport+" status runner error", []byte(err.Error()), secrets...)
+			return nil, errors.New("status read failed; error omitted")
 		}
 		var result struct {
 			IsError bool `json:"isError"`
@@ -697,6 +699,7 @@ func readRawMCPStatusUntilProbesAnswer(t *testing.T, ctx context.Context, transp
 			return nil, errors.New("status needs one text content block")
 		}
 		text := result.Content[0].Text
+		requireStatusNoSecrets(t, textKey, []byte(text), secrets...)
 		if result.IsError {
 			if transport == "stdio" && strings.HasPrefix(text, bridgeUnavailableText) {
 				return nil, unavailable
@@ -708,6 +711,7 @@ func readRawMCPStatusUntilProbesAnswer(t *testing.T, ctx context.Context, transp
 		payloads := map[string][]byte{textKey: []byte(text), structuredKey: result.Structured}
 		objects := map[string]map[string]any{}
 		for form, raw := range payloads {
+			requireStatusNoSecrets(t, form, raw, secrets...)
 			var object map[string]any
 			if err := json.Unmarshal(raw, &object); err != nil || object == nil {
 				return nil, fmt.Errorf("status %s must be a JSON object: %v", form, err)
@@ -733,7 +737,8 @@ func readRawMCPStatusUntilProbesAnswer(t *testing.T, ctx context.Context, transp
 		return statusesSign(map[string]availability.Status{transport: st}, connectorBlockMissing)
 	})
 	if err != nil {
-		t.Fatalf("%s status: %v", transport, err)
+		requireStatusNoSecrets(t, transport+" status error", []byte(err.Error()), secrets...)
+		t.Fatalf("%s status failed; output and error omitted", transport)
 	}
 	return payloads
 }
@@ -741,8 +746,9 @@ func readRawMCPStatusUntilProbesAnswer(t *testing.T, ctx context.Context, transp
 // TestMCPStdio_SlackCredentialStatusParity checks the real bridge's raw
 // text and structured status against HTTP and one-shot CLI for the Slack
 // callers, including disabled visibility. TestVisibilityMatrix_Roster covers
-// the full shared caller roster. A core-prepared Tenant is persisted
-// before serve starts. The long cycle interval holds counts and binding still.
+// the full shared caller roster. A core-prepared Tenant matching the fake
+// workspace is persisted before serve starts. The long cycle
+// interval holds counts and binding still.
 func TestMCPStdio_SlackCredentialStatusParity(t *testing.T) {
 	t.Parallel()
 	for _, mode := range []struct {
@@ -754,30 +760,31 @@ func TestMCPStdio_SlackCredentialStatusParity(t *testing.T) {
 	} {
 		t.Run(mode.name, func(t *testing.T) {
 			t.Parallel()
-			srv := startSlackStatusServe(t, connectorServeEnv(t), mode.visibility, testkit.StatusTenantID, testkit.SlackCycleInterval(dmListWarningCycleInterval))
+			srv := startSlackStatusServe(t, connectorServeEnv(t), mode.visibility, fakeslack.TeamID, testkit.SlackCycleInterval(dmListWarningCycleInterval))
 			callers := slackStatusCallers(t, srv)
 			waitSlackEntry(t, t.Context(), srv, callers[0].caller, "successful cycle with all request counts committed", func(e availability.ConnectorStatus) bool {
 				counts := requestCountsOf(t, availability.Status{Connectors: []availability.ConnectorStatus{e}}, e.Name, testkit.SecretsTokenKey)
-				return e.State == testkit.ConnectorStateOK && len(counts) > 0 && maps.Equal(counts, srv.Fake.Counts())
+				return e.State == testkit.ConnectorStateOK && len(counts) > 0 && maps.Equal(counts, srv.Fake.TokenCounts(testkit.SecretsTokenKey))
 			})
 			ctx, cancel := context.WithTimeout(t.Context(), connectorServeTimeout)
 			defer cancel()
 			for _, c := range callers {
 				t.Run(c.name, func(t *testing.T) {
 					view := slackStatusView{state: testkit.ConnectorStateOK, keys: testkit.ConnectorKeysSlackSucceeded,
-						tenantID: testkit.StatusTenantID,
+						tenantID: fakeslack.TeamID,
 						horizon:  slackStatusHorizon, reread: slackStatusReread,
 						rescanWindow: slackStatusDefaultRescanWindow, rescanPeriod: slackStatusDefaultRescanPeriod}
 					if c.admin {
 						view.keys = testkit.ConnectorKeysWithTenant(testkit.ConnectorKeysSlackSucceededAdmin)
 					}
 					cli := assertSlackStatus(t, ctx, srv, c, view)
-					if c.admin && !maps.Equal(requestCountsOf(t, cli, testkit.ConnectorsInstanceWork, testkit.SecretsTokenKey), srv.Fake.Counts()) {
+					if c.admin && !maps.Equal(requestCountsOf(t, cli, testkit.ConnectorsInstanceWork, testkit.SecretsTokenKey), srv.Fake.TokenCounts(testkit.SecretsTokenKey)) {
 						t.Fatal("admin counts differ from the fake's independent request counters")
 					}
 					httpSession, err := testkit.DialMCPHTTPCaller(ctx, srv.MCPURL, c.caller)
 					if err != nil {
-						t.Fatalf("dial HTTP status: %v", err)
+						requireStatusNoSecrets(t, "HTTP status dial error", []byte(err.Error()), append(slackStatusSecrets(srv), c.secret)...)
+						t.Fatal("dial HTTP status failed; error omitted")
 					}
 					defer func() { _ = httpSession.Close() }()
 					// assertSlackStatus already compares raw stdio text/structured
@@ -787,8 +794,8 @@ func TestMCPStdio_SlackCredentialStatusParity(t *testing.T) {
 						return testkit.CallMCPToolRaw(ctx, srv.MCPURL, httpSession, toolStatus, map[string]any{})
 					}, func(form string, raw []byte) {
 						assertSlackCredentialSample(t, form, raw, c.admin)
-						assertStatusTenantSample(t, form, raw, c.admin, testkit.StatusTenantID)
-					}, srv.FakeToken, srv.Secrets.AdminSecret)
+						assertStatusTenantSample(t, form, raw, c.admin, fakeslack.TeamID)
+					}, append(slackStatusSecrets(srv), c.secret)...)
 					statuses := map[string]availability.Status{testkit.StatusSurfaceCLI: cli}
 					for form, raw := range payloads {
 						var st availability.Status
@@ -809,7 +816,7 @@ func TestMCPStdio_SlackCredentialStatusParity(t *testing.T) {
 					}
 				})
 			}
-			testkit.AssertNoSecrets(t, "serve output", []byte(srv.Output.String()), srv.FakeToken, srv.Secrets.AdminSecret)
+			requireStatusNoSecrets(t, "serve output", []byte(srv.Output.String()), slackStatusSecrets(srv)...)
 		})
 	}
 }

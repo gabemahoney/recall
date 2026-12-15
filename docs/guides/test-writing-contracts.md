@@ -163,40 +163,74 @@ The rules the tests check are in
   connector test, in process or served, talks to `testkit/fakeslack`, never
   real Slack or the network, and is set up through the Slack harness
   (`testkit.Load` with `Options.Slack`, or `testkit.StartSlackServe`), not
-  by wiring the fake, secrets file and connector by hand. The fake's package
-  comment (`testkit/fakeslack/doc.go`) is the reference for its scenario,
-  controls, fault injection and the Slack behaviours it mirrors, and says
-  how to extend it; `testkit/doc.go` covers the harness.
+  by wiring the fake, secrets file and connector by hand. The
+  [fake's package comment](../../testkit/fakeslack/doc.go) describes scenarios,
+  controls and fault injection; [testkit's inventory](../../testkit/doc.go)
+  covers the harness APIs.
+
   - Extend the harness with additive options and the fake with variant
     scenarios built from `fakeslack.DefaultScenario()`, never a second
     harness or fake. The default scenario gains only what no existing
     assertion enumerates.
+  - Set ordered `SlackReaderOptions` in `SlackOptions.Readers` or
+    `SlackServeOptions.Readers`; each key defaults to a generated bot token.
+    Use `Instances` with `SlackInstanceOptions` for several instances;
+    `SlackTwoWorkspaceInstances()` pairs with `fakeslack.BotScenario()` for
+    two teams. For channel/history variants, compose the completed scenario
+    with `fakeslack.WithChannelReaders` and use `SlackChannelReaders()` for
+    two distinct bots joined to both channels.
+  - Build configuration with `ConnectorsSlack`/`SlackReaders` or
+    `ConnectorsSlackInstances`, and refusal cases with
+    `ConnectorsInvalidSlackReaders`/`ConnectorsInvalidSlackRemovedKey`,
+    following the [configuration fixture rules](#fixtures-and-literals).
+    Change a key's file value with `RotateReaderToken`; fake acceptance is
+    separate. Use `RestartWithInstance` with `SlackReaders` to change Reader
+    configuration, or served `RestartInstance` to select an instance;
+    peer configurations are preserved.
   - The fake's IDs, names and texts are in the deny-set; tests name them
-    only through its constants. Tokens follow the secrets rules above
-    (`testkit.NewSlackUserToken` and the secrets-file fixtures).
+    only through its constants. Successful tokens use `NewSlackBotToken`;
+    negative cases use `NewSlackWrongShapeToken`. Follow the
+    [secrets rules](#secrets-are-generated-at-run-time-and-never-shown): token
+    values and substrings stay out of literals, examples, logs, fake responses,
+    assertion diagnostics and subtest names. Recall's per-Reader counts use
+    Reader Keys; fake per-token observations use safe names, never token text.
   - Connector code always sends explicit bounds and never depends on the
     page order of history or replies, and classifies a conversation by the
-    `conversations.info` flags, never its ID prefix; the fake's order and
-    IDs are chosen to catch code that does.
+    flags in complete `users.conversations` listings, never its ID prefix;
+    the fake's order and IDs are chosen to catch code that does.
   - A served test reaches the fake only through
     `ServeOptions.ConnectorBaseURL`; `HermeticRecallEnv` strips
     `RECALL_CONNECTOR_BASE_URL` from every other serve.
-  - The harness clock never waits on the wall clock. It moves when the
-    test moves it and when the Slack client sleeps on it: its creation
-    wait, cap waits and `Retry-After` holds. A backfill spread over several
-    cycles sets `SlackOptions.RequestClockStep` so the budget bites, rather
-    than a hand-written clock-advancing `Transport`.
+  - The in-process `TestClock` holds still on observation. It advances only
+    through explicit test actions or client sleeps: creation/start waits,
+    cap waits and `Retry-After` holds. Keep those waits and caps; add no
+    bypass or silent preparation padding. All Readers across instances and
+    same-process `Rebuild` calls share one `auth.test` window; `Restart`
+    creates a new process window. A backfill spread over several cycles sets
+    `SlackOptions.RequestClockStep` so the budget bites, rather than a
+    hand-written clock-advancing `Transport`.
   - The trailing rescan runs by default, as in serve; a test that pins the
     per-cycle path alone sets `SlackOptions.NoRescan`. An in-window rescan
     case also runs with `NoRescan` and asserts nothing reflected, so it
     fails without the rescan.
-  - DM tests reuse the fake's DM family and the DM caller roster. A "never
-    looked up" assertion reads the fake's `users.info` record next to a
-    premise that some lookup did happen. DM visibility is prepared on the
-    injected clock (`testkit.SlackPrepareClock`), never by waiting; a test
-    that then waits for a served cycle gives the preparation one cycle
-    step more span than it advances, because cycle times are stored to the
-    second.
+  - DM tests use `SlackDMListFake` (`fakeslack.DMListScenario`) with
+    `SlackDMRosterReaders`, `SlackDMVisibility` and `SlackDMRoster`. Reuse the
+    [existing per-path runners](../../test/acceptance/slack_dm_test.go) for
+    Reader/person, Reader/Reader and group DMs; derive expectations from
+    fixture memberships, the gate and roster. A "never looked up" assertion
+    reads the fake's `users.info` record next to a premise that some lookup
+    did happen.
+  - Fail a Reader with named fake faults or `RevokeNamedToken`; heal it with
+    fault clearing or `AcceptBotToken` plus `RotateReaderToken`, advancing
+    through the auth retry interval. `RemoveReaderToken` removes a file
+    entry; configured removal uses `RestartWithInstance`/`SlackReaders`.
+    Drive joined memberships and freshness with the injected clock, checking
+    that a healthy peer keeps shared DMs fresh. Start at
+    `SlackPrepareClock(span)`; all explicit advances and client sleeps,
+    including startup/restart and promotion waits, must fit within span.
+    A test that then waits for a served cycle leaves one extra cycle step,
+    because cycle times are stored to the second. Never wait on wall time
+    for membership expiry.
 
 ## Processes, files and temp dirs
 

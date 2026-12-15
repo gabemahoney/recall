@@ -224,3 +224,13 @@ func (p *pacer) hold(method string, d time.Duration) {
 		p.holdUntil[method] = until
 	}
 }
+
+// deferStart adds an identity-change/promotion delay without discarding sends.
+func (p *pacer) deferStart() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	until := p.clock.Now().Add(RateWindow)
+	if until.After(p.startAfter) {
+		p.startAfter = until
+	}
+}

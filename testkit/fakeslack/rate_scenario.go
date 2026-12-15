@@ -8,7 +8,7 @@ import (
 	"time"
 )
 
-// RateChannels are the extra allowlisted conversations in RateScenario.
+// RateChannels are the extra conversations in RateScenario.
 var RateChannels = []string{
 	"C1RATEXAMPLE71", "C1RATEXAMPLE72", "C1RATEXAMPLE73",
 	"C1RATEXAMPLE74", "C1RATEXAMPLE75", "C1RATEXAMPLE76",

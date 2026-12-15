@@ -82,8 +82,8 @@ type wireConversation struct {
 	IsPrivate  bool   `json:"is_private"`
 	IsArchived bool   `json:"is_archived"`
 	IsMember   bool   `json:"is_member"`
-	// User is a 1:1 DM's other party, seen from the token owner (the
-	// owner itself for the owner's self-DM).
+	// User is a 1:1 DM's other party, seen from the caller (the
+	// caller itself for a self-DM).
 	User string `json:"user,omitempty"`
 }
 
@@ -91,7 +91,7 @@ type wireMetadata struct {
 	NextCursor string `json:"next_cursor"`
 }
 
-// authTest answers auth.test: the token owner and the team.
+// authTest answers auth.test: the credential's bot and team.
 func (s *Server) authTest(r *http.Request) (map[string]any, string) {
 	id := requestIdentity(r)
 	st := id.st
@@ -106,14 +106,14 @@ func (s *Server) authTest(r *http.Request) (map[string]any, string) {
 }
 
 // conversation resolves the `channel` parameter to a conversation the
-// caller can see; bots also require public-channel membership.
+// caller belongs to.
 func (s *Server) conversation(r *http.Request) (*convState, string) {
 	id := requestIdentity(r)
 	cs := id.st.convs[r.Form.Get(ParamChannel)]
 	if cs == nil {
 		return nil, ErrChannelNotFound
 	}
-	if !id.legacy && !cs.members[id.user] && cs.Kind == KindPublic {
+	if !cs.members[id.user] && cs.Kind == KindPublic {
 		return nil, ErrNotInChannel
 	}
 	if cs.Kind.isPrivateKind() && !cs.members[id.user] {
@@ -198,9 +198,6 @@ func decodeCursor(method, c string) (string, bool) {
 // cursorMethod adds an opaque per-credential generation, never token bytes.
 func cursorMethod(method string, r *http.Request) string {
 	id := requestIdentity(r)
-	if id.legacy {
-		return method
-	}
 	return method + "@" + strconv.Itoa(id.cursorID)
 }
 
@@ -417,15 +414,6 @@ func (s *Server) conversationsMembers(r *http.Request) (map[string]any, string) 
 	}, ""
 }
 
-// conversationsInfo answers conversations.info.
-func (s *Server) conversationsInfo(r *http.Request) (map[string]any, string) {
-	cs, code := s.conversation(r)
-	if code != "" {
-		return nil, code
-	}
-	return map[string]any{"channel": s.wireConv(requestIdentity(r).user, cs)}, ""
-}
-
 // usersInfo answers users.info, or the error set for the ID.
 func (s *Server) usersInfo(r *http.Request) (map[string]any, string) {
 	caller := requestIdentity(r)
@@ -473,23 +461,11 @@ func (s *Server) botsInfo(r *http.Request) (map[string]any, string) {
 	return map[string]any{"bot": wireBot{ID: b.ID, Name: b.Name, Deleted: b.Deleted, UserID: b.UserID}}, ""
 }
 
-// usersConversations answers users.conversations: the conversations
-// `user` (default the token owner) is a member of, filtered by `types`
-// (default public_channel) and `exclude_archived`, sorted by ID and
-// cursor-paged. For another user, a non-public conversation is listed
-// only when the token owner is a member too, as Slack documents
-// ("Non-public channels are restricted to those where the calling user
-// shares membership"); for the owner the rule changes nothing. Bot credentials
-// always list their own memberships, regardless of the user parameter.
+// usersConversations lists the caller's memberships, regardless of the user
+// parameter, filtered by types (default public_channel) and exclude_archived,
+// sorted by ID and cursor-paged.
 func (s *Server) usersConversations(r *http.Request) (map[string]any, string) {
 	caller := requestIdentity(r)
-	user := r.Form.Get(ParamUser)
-	if user == "" || !caller.legacy {
-		user = caller.user
-	}
-	if caller.st.users[user] == nil {
-		return nil, ErrUserNotFound
-	}
 	want := map[Kind]bool{}
 	types := r.Form.Get(ParamTypes)
 	if types == "" {
@@ -506,7 +482,7 @@ func (s *Server) usersConversations(r *http.Request) (map[string]any, string) {
 	byID := map[string]*convState{}
 	var ids []string
 	for _, cs := range caller.st.sortedConvs() {
-		if !want[cs.Kind] || !cs.members[user] || (cs.Kind.isPrivateKind() && !cs.members[caller.user]) || (excludeArchived && cs.Archived) {
+		if !want[cs.Kind] || !cs.members[caller.user] || (excludeArchived && cs.Archived) {
 			continue
 		}
 		byID[cs.ID] = cs
@@ -520,7 +496,7 @@ func (s *Server) usersConversations(r *http.Request) (map[string]any, string) {
 	for i, id := range page {
 		out[i] = s.wireConv(caller.user, byID[id])
 	}
-	if name := caller.name; !caller.legacy && r.Form.Get(ParamCursor) != "" && s.repeatLists[name] > 0 {
+	if name := caller.name; r.Form.Get(ParamCursor) != "" && s.repeatLists[name] > 0 {
 		s.repeatLists[name]--
 		next = r.Form.Get(ParamCursor)
 	}
@@ -569,7 +545,7 @@ func pageOf[T any](items []T, size int) ([]T, bool) {
 	return items[:size], true
 }
 
-// wire renders one message as the token owner sees it now.
+// wire renders one message as it is visible now.
 func (s *Server) wire(st *state, cs *convState, ms *msgState) wireMessage {
 	if st.tombstone(cs, ms) {
 		// Slack's tombstone of a deleted parent that still has replies:
@@ -626,7 +602,7 @@ func (s *Server) wire(st *state, cs *convState, ms *msgState) wireMessage {
 	return w
 }
 
-// wireConv renders one conversation as the token owner sees it.
+// wireConv renders one conversation as the caller sees it.
 func (s *Server) wireConv(user string, cs *convState) wireConversation {
 	w := wireConversation{
 		ID:         cs.ID,
@@ -653,7 +629,7 @@ func (s *Server) wireConv(user string, cs *convState) wireConversation {
 				w.User = m
 			}
 		}
-		// The owner's self-DM: its one party is the owner.
+		// A self-DM's one party is the caller.
 		if w.User == "" && len(cs.members) == 1 && cs.members[user] {
 			w.User = user
 		}

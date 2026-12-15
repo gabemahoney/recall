@@ -425,8 +425,8 @@ func NewConnectorRunner(sink *core.IngestSink, s ConnectorInstanceSettings, cloc
 
 // newConnector builds the instance's connector for its kind: a JSONL
 // connector over its source file, or a Slack connector over the Web API
-// (at s.BaseURL, or the production URL) whose token is read through
-// s.Secrets under the instance's token_key on every authentication.
+// (at s.BaseURL, or the production URL) whose Readers each load their
+// configured key through s.Secrets on authentication.
 // Any other kind is refused.
 func newConnector(s ConnectorInstanceSettings, clock core.Clock) (ingest.Connector, error) {
 	switch s.Instance.Kind {
@@ -440,19 +440,18 @@ func newConnector(s ConnectorInstanceSettings, clock core.Clock) (ingest.Connect
 		if s.SlackAuthWindow == nil {
 			return nil, errors.New("slack instance without shared auth window")
 		}
+		readers := make([]slackconn.ReaderConfig, 0, len(sc.Readers))
+		for _, key := range sc.Readers {
+			readers = append(readers, slackconn.ReaderConfig{Key: key, Token: secretTokenProvider(s.Secrets, key)})
+		}
 		return slackconn.New(slackconn.Config{
-			Channels:           sc.Channels,
+			Readers:            readers,
 			ThreadHorizon:      sc.ThreadHorizon,
 			ThreadRereadWindow: sc.ThreadRereadWindow,
 			RescanWindow:       sc.RescanWindow,
 			RescanPeriod:       sc.RescanPeriod,
-			DMInclude:          sc.DMInclude,
-			DMBotsAdd:          sc.DMBotsAdd,
-			DMBotsOnly:         sc.DMBotsOnly,
 			Client: slackconn.ClientConfig{
 				BaseURL:    s.BaseURL,
-				TokenKey:   sc.TokenKey,
-				Token:      secretTokenProvider(s.Secrets, sc.TokenKey),
 				Clock:      clock,
 				AuthWindow: s.SlackAuthWindow,
 			},

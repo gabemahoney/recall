@@ -155,16 +155,20 @@ type historyAnswer struct {
 // the horizon the rescan is preceded by the band re-read (band.go),
 // started with it and run the same way.
 func (c *Connector) Fetch(ctx context.Context, conversationID, cursor string) (ingest.FetchResult, error) {
+	r, err := c.chooseReader(conversationID, true)
+	if err != nil {
+		return ingest.FetchResult{}, err
+	}
 	st, err := decodeCursor(cursor)
 	if err != nil {
 		return ingest.FetchResult{}, err
 	}
-	now := c.client.clock.Now()
+	now := c.clock.Now()
 	if st.Walk == nil && (st.Band != nil || st.Rescan != nil) && c.walkedThisCycle(conversationID) {
 		if st.Band != nil {
-			return c.bandStep(ctx, conversationID, st, now)
+			return c.bandStep(ctx, r, conversationID, st, now)
 		}
-		return c.rescanStep(ctx, conversationID, st)
+		return c.rescanStep(ctx, r, conversationID, st)
 	}
 	if st.Walk == nil {
 		if st.Steady && c.threadState() == nil {
@@ -176,7 +180,7 @@ func (c *Connector) Fetch(ctx context.Context, conversationID, cursor string) (i
 	w := st.Walk
 	switch {
 	case len(w.Pending) > 0:
-		msgs, mark, err := c.fetchThread(ctx, conversationID, w, w.Pending[0], now)
+		msgs, mark, err := c.fetchThread(ctx, r, conversationID, w, w.Pending[0], now)
 		if err != nil {
 			return ingest.FetchResult{}, err
 		}
@@ -186,7 +190,7 @@ func (c *Connector) Fetch(ctx context.Context, conversationID, cursor string) (i
 			res.ThreadMarks = []ingest.ThreadMark{*mark}
 		}
 	case !w.Done:
-		msgs, err := c.historyPage(ctx, conversationID, &st)
+		msgs, err := c.historyPage(ctx, r, conversationID, &st)
 		if err != nil {
 			return ingest.FetchResult{}, err
 		}
@@ -255,7 +259,7 @@ func (c *Connector) startWalk(st cursorState, now time.Time) *walkState {
 // historyPage reads the walk's next history page, maps and returns the
 // messages it emits, queues the threads whose replies it must fetch and
 // moves the walk's bound past the page.
-func (c *Connector) historyPage(ctx context.Context, conversationID string, st *cursorState) ([]ingest.Message, error) {
+func (c *Connector) historyPage(ctx context.Context, r *reader, conversationID string, st *cursorState) ([]ingest.Message, error) {
 	w := st.Walk
 	params := url.Values{
 		"channel": {conversationID},
@@ -264,7 +268,7 @@ func (c *Connector) historyPage(ctx context.Context, conversationID string, st *
 		"limit":   {strconv.Itoa(historyPageLimit)},
 	}
 	var ans historyAnswer
-	if err := c.client.Call(ctx, MethodConversationsHistory, params, &ans); err != nil {
+	if err := c.callReader(ctx, r, MethodConversationsHistory, params, &ans); err != nil {
 		return nil, err
 	}
 	oldest, before := tsMicros(w.Oldest), tsMicros(w.Before)
@@ -416,7 +420,7 @@ func (c *Connector) historyPage(ctx context.Context, conversationID string, st *
 // mark still passes no reply recall could store. A latest_reply after
 // the request's `latest` bound (recall's clock behind Slack's) is not
 // used: replies up to it were not asked for.
-func (c *Connector) fetchThread(ctx context.Context, conversationID string, w *walkState, p pendingThread, now time.Time) ([]ingest.Message, *ingest.ThreadMark, error) {
+func (c *Connector) fetchThread(ctx context.Context, r *reader, conversationID string, w *walkState, p pendingThread, now time.Time) ([]ingest.Message, *ingest.ThreadMark, error) {
 	root, ok := parseSlackTS(p.Root)
 	if !ok {
 		return nil, nil, &ingest.Error{Class: ingest.ClassInternal, Detail: "stored cursor names a malformed thread root"}
@@ -447,7 +451,7 @@ func (c *Connector) fetchThread(ctx context.Context, conversationID string, w *w
 	)
 	for {
 		var ans historyAnswer
-		if err := c.client.Call(ctx, MethodConversationsReplies, params, &ans); err != nil {
+		if err := c.callReader(ctx, r, MethodConversationsReplies, params, &ans); err != nil {
 			var api *APIError
 			if errors.As(err, &api) && api.Code == codeThreadNotFound {
 				out, newest, whole = nil, after, true

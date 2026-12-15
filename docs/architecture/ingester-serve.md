@@ -190,9 +190,9 @@ Its design rules:
   instance and Credential to the configured names from `CredentialNames()`.
   Names appear in configuration order even before any health, report or count
   row exists; obsolete names affect neither details nor aggregate counts.
-  Slack returns its configured token-key name, JSONL none. Like thread
-  windows, these names are captured at serve startup; one-shot CLI status
-  reloads its own configuration.
+  Slack returns all configured Reader Keys in `readers` order, JSONL none.
+  Like thread windows, these names are captured at serve startup; one-shot
+  CLI status reloads its own configuration.
 - The DM-list warning comes from `connector_list_exclusions` in the
   same statement as the health row, so one read sees one write.
 - It carries no conversation identity. Credential reports and the DM-list

@@ -4,7 +4,7 @@ package slackconn_test
 // in-process through the testkit Slack harness against the fake Slack
 // Web API's default scenario, on the test clock:
 //
-//   - every allowlisted channel is backfilled across several history
+//   - every Reader-visible channel is backfilled across several history
 //     pages and several cycles (each request advances the clock, so the
 //     backfill budget ends cycles early), and every thread's replies are
 //     fetched once, whatever the parent's age, beyond the horizon too;
@@ -39,8 +39,11 @@ package slackconn_test
 // store-level thread state and the thread-key index (internal/store).
 
 import (
+	"encoding/json"
 	"errors"
+	"fmt"
 	"reflect"
+	"slices"
 	"sort"
 	"testing"
 	"time"
@@ -57,8 +60,48 @@ import (
 	"github.com/gabemahoney/recall/testkit/fakeslack"
 )
 
-// allowlisted are the default instance's channels.
+// allowlisted names the historical default population, now selected by
+// Reader membership rather than a configuration allowlist.
 var allowlisted = []string{fakeslack.ChannelPublic, fakeslack.ChannelPrivate}
+
+func assertHistoryNoSecrets(t *testing.T, s *testkit.SlackHarness, observations ...any) {
+	t.Helper()
+	secrets := []testkit.TestSecret{s.Secrets.AdminSecret}
+	for _, token := range s.ReaderTokens {
+		secrets = append(secrets, token)
+	}
+	for _, token := range s.Secrets.Tokens {
+		secrets = append(secrets, token)
+	}
+	testkit.AssertNoSecrets(t, "history observations", []byte(fmt.Sprintf("%+v", observations)), secrets...)
+	if t.Failed() {
+		t.FailNow() // Never reach value-bearing diagnostics after a failed scan.
+	}
+}
+
+// wantFetchingReader checks complete observed Fetch sequences without
+// duplicating the selection algorithm. An empty want records the first choice.
+func wantFetchingReader(t *testing.T, s *testkit.SlackHarness, reqs []fakeslack.Request, channel, want string) string {
+	t.Helper()
+	assertHistoryNoSecrets(t, s, reqs)
+	seen := false
+	for _, q := range reqs {
+		if q.Channel != channel || q.Method != fakeslack.MethodConversationsHistory && q.Method != fakeslack.MethodConversationsReplies {
+			continue
+		}
+		seen = true
+		if want == "" {
+			want = q.TokenName
+		}
+		if q.TokenName != want || !slices.Contains(s.Config.Slack.Readers, q.TokenName) {
+			t.Fatalf("%s: %s page used Reader %q, want %q", channel, q.Method, q.TokenName, want)
+		}
+	}
+	if !seen {
+		t.Fatalf("%s: no history or reply request observed", channel)
+	}
+	return want
+}
 
 // namedSkipped are the scenario's skipped messages: the skip-list
 // subtype and the file-only post, top-level and as replies. They are
@@ -165,6 +208,7 @@ func backfillAll(t *testing.T, s *testkit.SlackHarness, max int, between func())
 	t.Helper()
 	for n := 1; n <= max; n++ {
 		rep := s.Cycle(t)
+		assertHistoryNoSecrets(t, s, rep)
 		if rep.InstanceError != nil {
 			t.Fatalf("cycle %d failed: %v", n, rep.InstanceError)
 		}
@@ -232,6 +276,7 @@ func TestBackfill_FullHistoryFetchedEqualsStored(t *testing.T) {
 	o := multiCycleOptions()
 	o.NoRescan = true
 	s := loadSlack(t, o)
+	s.Fake.AddMember(t, fakeslack.ChannelPrivate, fakeslack.UserBot)
 	cycles := backfillAll(t, s, 60, nil)
 	if cycles < 2 {
 		t.Fatalf("premise: the backfill took %d cycle(s); want several, so the budget split it", cycles)
@@ -309,6 +354,7 @@ func TestBackfill_FullHistoryFetchedEqualsStored(t *testing.T) {
 
 	// Admin status: fetched equals stored on every row.
 	st := s.AdminStatus(t)
+	assertHistoryNoSecrets(t, s, st, reqs, s.RequestCounts(t))
 	if st.Caller == nil || st.Caller.State != availability.CallerAdmin {
 		t.Fatalf("status caller = %+v; want admin", st.Caller)
 	}
@@ -339,9 +385,29 @@ func TestBackfill_RestartMidBackfillNoDuplicateNoGap(t *testing.T) {
 	o := multiCycleOptions()
 	o.NoRescan = true
 	s := loadSlack(t, o)
+	s.Fake.AddMember(t, fakeslack.ChannelPrivate, fakeslack.UserBot)
 	restarts := 0
 	backfillAll(t, s, 60, func() {
+		before := make(map[string]string)
+		for _, ch := range allowlisted {
+			st, ok := s.IngestState(t, ch)
+			if !ok {
+				continue
+			}
+			var cursor struct {
+				V int `json:"v"`
+			}
+			if err := json.Unmarshal([]byte(st.Cursor), &cursor); err != nil || cursor.V != 1 {
+				t.Fatalf("%s: expected a version-1 persisted cursor", ch)
+			}
+			before[ch] = st.Cursor
+		}
 		s.Restart(t)
+		for ch, cursor := range before {
+			if st, ok := s.IngestState(t, ch); !ok || st.Cursor != cursor {
+				t.Fatalf("%s: restart changed the persisted cursor", ch)
+			}
+		}
 		restarts++
 	})
 	if restarts == 0 {
@@ -393,8 +459,10 @@ func TestBackfill_RestartMidBackfillNoDuplicateNoGap(t *testing.T) {
 func TestBackfill_ConversationErrorLeavesTheOtherCompleting(t *testing.T) {
 	t.Parallel()
 	s := loadSlack(t, testkit.SlackOptions{})
+	s.Fake.AddMember(t, fakeslack.ChannelPrivate, fakeslack.UserBot)
 	s.Fake.SetConversationError(t, slackconn.MethodConversationsHistory, fakeslack.ChannelPrivate, fakeslack.ErrChannelNotFound)
 	rep := s.Cycle(t)
+	assertHistoryNoSecrets(t, s, rep)
 
 	pub, ok := s.IngestState(t, fakeslack.ChannelPublic)
 	if !ok || !pub.BackfillComplete || pub.LastErrorClass != "" {
@@ -418,7 +486,7 @@ func TestBackfill_ConversationErrorLeavesTheOtherCompleting(t *testing.T) {
 	}
 
 	s.Fake.ClearConversationError(t, slackconn.MethodConversationsHistory, fakeslack.ChannelPrivate)
-	s.Cycle(t)
+	assertHistoryNoSecrets(t, s, s.Cycle(t))
 	priv, _ = s.IngestState(t, fakeslack.ChannelPrivate)
 	if !priv.BackfillComplete {
 		t.Errorf("private channel state = %+v after the error cleared; want backfill complete", priv)
@@ -429,12 +497,13 @@ func TestBackfill_ConversationErrorLeavesTheOtherCompleting(t *testing.T) {
 func TestBackfill_ThreadSlackNoLongerHasIsDropped(t *testing.T) {
 	t.Parallel()
 	s := loadSlack(t, testkit.SlackOptions{})
+	s.Fake.AddMember(t, fakeslack.ChannelPrivate, fakeslack.UserBot)
 	// The thread's root is gone by the time its replies are asked for:
 	// Slack answers thread_not_found. The thread yields nothing and the
 	// walk goes on; it is not a conversation error.
 	s.Fake.SetConversationError(t, slackconn.MethodConversationsReplies, fakeslack.ChannelPrivate, fakeslack.ErrThreadNotFound)
 	before := len(s.Fake.Requests())
-	s.Cycle(t)
+	assertHistoryNoSecrets(t, s, s.Cycle(t))
 
 	parent := s.Fake.MustTS(t, fakeslack.MsgPrivateParent)
 	if n := firstPageReplies(s.Fake.Requests()[before:])[fakeslack.ChannelPrivate][parent]; n != 1 {
@@ -458,14 +527,17 @@ func TestBackfill_CappedLoadKeepsMembershipFresh(t *testing.T) {
 	sort.Strings(channels)
 	o := multiCycleOptions()
 	o.Fake.Scenario = &sc
-	o.Instance = []testkit.SlackInstanceOption{testkit.SlackChannels(channels...)}
 	o.Settings.BackfillBudget = slackconn.RateWindow
 	o.Settings.PosterRefreshPeriod = 0 // include full directory work in every cycle
 	s := loadSlack(t, o)
+	for _, ch := range channels {
+		s.Fake.AddMember(t, ch, fakeslack.UserBot)
+	}
 	// Establish real successful snapshots before measuring age. Gating only
 	// message emission leaves all history to backfill under observation.
 	s.Gate.Close()
 	initial := s.Cycle(t)
+	assertHistoryNoSecrets(t, s, initial)
 	if !initial.Gated || !reflect.DeepEqual(initial.MembershipRefreshed, channels) {
 		t.Fatalf("initial snapshot setup: gated %v, refreshed %v", initial.Gated, initial.MembershipRefreshed)
 	}
@@ -521,6 +593,7 @@ func TestBackfill_CappedLoadKeepsMembershipFresh(t *testing.T) {
 		}
 		before := len(s.Fake.Requests())
 		rep := s.Cycle(t)
+		assertHistoryNoSecrets(t, s, rep)
 		lastStart = rep.Started
 		measured = append(measured, rep)
 		observe(s.Clock.Now())
@@ -610,9 +683,13 @@ func TestBackfill_CappedLoadKeepsMembershipFresh(t *testing.T) {
 	}
 
 	reqs := s.Fake.Requests()
+	assertHistoryNoSecrets(t, s, reqs, s.RequestCounts(t))
 	byMethod := map[string][]time.Time{}
 	failures := map[string]int{}
 	for i, q := range reqs {
+		if q.TokenName != testkit.SecretsTokenKey || q.UserID != fakeslack.UserBot {
+			t.Fatalf("request attributed to %q/%q; want the configured Reader bot", q.TokenName, q.UserID)
+		}
 		byMethod[q.Method] = append(byMethod[q.Method], q.At)
 		if q.Status == 429 {
 			failures[q.Method]++

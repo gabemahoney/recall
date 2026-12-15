@@ -17,12 +17,8 @@ import (
 
 // Options configures Start.
 type Options struct {
-	// Token is the legacy owner credential accepted at start, generated at
-	// run time by the test (testkit.NewSlackUserToken(t).Reveal()).
-	// Optional with Tokens. The fake never logs, records or echoes it.
-	Token string
-
-	// Tokens accepts named bot credentials, independently of the legacy Token.
+	// Tokens accepts named bot credentials generated at run time.
+	// The fake never logs, records or echoes their values.
 	Tokens []Token
 
 	// Now is the fake's clock (in practice testkit.TestClock.Now).
@@ -47,7 +43,7 @@ func (Options) Format(f fmt.State, _ rune) {
 
 // Request is one request-log entry.
 type Request struct {
-	// TokenName is the safe configured name, OwnerTokenName or UnknownTokenName.
+	// TokenName is the safe configured name or UnknownTokenName.
 	TokenName string
 	// TeamID and UserID identify a known credential, even after revocation.
 	TeamID string
@@ -134,7 +130,6 @@ var handlers = map[string]handler{
 	MethodConversationsHistory: (*Server).conversationsHistory,
 	MethodConversationsReplies: (*Server).conversationsReplies,
 	MethodConversationsMembers: (*Server).conversationsMembers,
-	MethodConversationsInfo:    (*Server).conversationsInfo,
 	MethodUsersInfo:            (*Server).usersInfo,
 	MethodBotsInfo:             (*Server).botsInfo,
 	MethodUsersConversations:   (*Server).usersConversations,
@@ -147,15 +142,14 @@ var channelMethods = map[string]bool{
 	MethodConversationsHistory: true,
 	MethodConversationsReplies: true,
 	MethodConversationsMembers: true,
-	MethodConversationsInfo:    true,
 }
 
-// Start serves opts.Scenario (DefaultScenario when nil) to opts.Token and
-// opts.Tokens, and registers Close with tb.Cleanup. It fails tb on missing
+// Start serves opts.Scenario (DefaultScenario when nil) to opts.Tokens,
+// and registers Close with tb.Cleanup. It fails tb on missing
 // credentials/clock, inconsistent data or invalid token identities.
 func Start(tb testing.TB, opts Options) *Server {
 	tb.Helper()
-	if opts.Token == "" && len(opts.Tokens) == 0 {
+	if len(opts.Tokens) == 0 {
 		tb.Fatalf("fakeslack.Start: no tokens; generate tokens at run time")
 	}
 	if opts.Now == nil {
@@ -203,13 +197,6 @@ func Start(tb testing.TB, opts Options) *Server {
 			tb.Fatalf("fakeslack.Start: workspace: %v", err)
 		}
 		s.workspaces[ws.team.ID] = ws
-	}
-	if opts.Token != "" {
-		if st.users[st.owner] == nil {
-			tb.Fatalf("fakeslack.Start: legacy Token requires Owner")
-		}
-		s.valid[opts.Token] = true
-		s.tokens[opts.Token] = &identity{name: OwnerTokenName, st: st, legacy: true}
 	}
 	for _, token := range opts.Tokens {
 		s.acceptBotToken(tb, token)
@@ -359,9 +346,11 @@ func (Token) Format(f fmt.State, _ rune) {
 	_, _ = io.WriteString(f, "[credential]") // fmt owns output errors
 }
 
-// Fixed observation names for legacy and unrecognized credentials.
+// Reserved observation names.
 const (
-	OwnerTokenName   = "owner"
+	// OwnerTokenName is reserved for assertions that no owner request occurs.
+	OwnerTokenName = "owner"
+	// UnknownTokenName identifies an unrecognized credential.
 	UnknownTokenName = "unknown"
 )
 
@@ -370,7 +359,6 @@ type identity struct {
 	name     string
 	user     string
 	st       *state
-	legacy   bool
 	cursorID int
 }
 
@@ -384,7 +372,7 @@ func requestIdentity(r *http.Request) *identity {
 	return r.Context().Value(identityKey{}).(*identity)
 }
 
-// identify resolves a credential once, without mutating workspace or owner state.
+// identify resolves a credential once, without mutating its workspace or identity.
 func (s *Server) identify(r *http.Request) (*identity, string) {
 	tok := r.Form.Get(ParamToken)
 	if h := r.Header.Get("Authorization"); h != "" {
@@ -394,9 +382,6 @@ func (s *Server) identify(r *http.Request) (*identity, string) {
 	if known := s.tokens[tok]; known != nil {
 		copy := *known
 		id = &copy
-		if id.legacy {
-			id.user = id.st.owner
-		}
 	}
 	switch {
 	case tok == "":

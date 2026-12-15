@@ -1,31 +1,17 @@
 package slackconn_test
 
-// Scope: the included conversations (channels), in-process
-// through the testkit Slack harness against the fake Slack Web API:
-//
-//   - the recorded conversations are exactly the allowlisted channels,
-//     each with its name and kind from conversations.info (the private
-//     channel is a legacy G-prefixed one, so its kind comes from the
-//     flags, not the ID);
-//   - a channel the token owner is in but that is not allowlisted is
-//     named by no request and has no conversation record;
-//   - a 1:1 DM ID and a group DM ID on the allowlist get conversations.info
-//     only, never a read, are never recorded, and the cycle reports
-//     conversation_unavailable with the fixed detail, naming no ID, as
-//     its condition: health shows it, the cycle still succeeds;
-//   - an allowlisted ID Slack does not know is never recorded, and a
-//     listed channel that becomes unavailable stays listed with its last
-//     descriptor; both report conversation_unavailable the same way.
-//
-// Not here: the served instance (test/acceptance/slack_serve_test.go);
-// messages (history_*_test.go), membership and posters
-// (posters_test.go); the client
-// (client_test.go) and access (access_test.go).
+// Scope: complete Reader listing unions, atomic paging, descriptor precedence,
+// eligible routing and retired Slack interfaces through the shared fake/harness.
+// DM membership is in dms_test.go; paged membership is in posters_test.go.
+// Failure diagnostics omit observed strings and records, which may contain
+// secrets when the redaction behavior under test regresses.
 
 import (
-	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
 	"reflect"
-	"strings"
+	"slices"
 	"testing"
 	"time"
 
@@ -43,13 +29,6 @@ type convRecord struct {
 	Included bool
 }
 
-// The default allowlist's records. Cycle reports list conversation IDs
-// sorted, and ChannelPublic (C...) sorts before ChannelPrivate (G...).
-var (
-	publicRecord  = convRecord{Name: fakeslack.ChannelPublicName, Kind: ingest.ConversationPublicChannel, Included: true}
-	privateRecord = convRecord{Name: fakeslack.ChannelPrivateName, Kind: ingest.ConversationPrivateChannel, Included: true}
-)
-
 // convRecords maps each conversation record's native ID to its name,
 // kind and included flag.
 func convRecords(convs []core.ConnectorConversation) map[string]convRecord {
@@ -60,8 +39,7 @@ func convRecords(convs []core.ConnectorConversation) map[string]convRecord {
 	return out
 }
 
-// requestsNaming returns the methods of every request naming channel,
-// in order.
+// requestsNaming returns the methods of every request naming channel, in order.
 func requestsNaming(fake *fakeslack.Server, channel string) []string {
 	var out []string
 	for _, q := range fake.Requests() {
@@ -72,103 +50,254 @@ func requestsNaming(fake *fakeslack.Server, channel string) []string {
 	return out
 }
 
-// wantUnavailableReport asserts the last cycle reported
-// conversation_unavailable with detail as its condition, not as a
-// failure (the cycle succeeded and its health records a successful
-// cycle at its completion), and that neither the condition nor the
-// health detail names any of ids.
-func wantUnavailableReport(t *testing.T, s *testkit.SlackHarness, detail string, ids ...string) {
-	t.Helper()
-	rep := s.Reports[len(s.Reports)-1]
-	if rep.InstanceError != nil {
-		t.Errorf("cycle error = %v; want none (an unavailable allowlisted conversation does not fail the cycle)", rep.InstanceError)
+func TestConversations_CompleteReaderUnion(t *testing.T) {
+	t.Parallel()
+	sc := fakeslack.BotScenario()
+	sh := &answerShim{}
+	pages := 0
+	sh.arm(func(method string, form url.Values, _ map[string]any) {
+		if method != fakeslack.MethodUsersConversations {
+			return
+		}
+		pages++
+		want := url.Values{"types": {"public_channel,private_channel,mpim,im"}, "limit": {"200"}, "exclude_archived": {"false"}}
+		if cursor := form.Get("cursor"); cursor != "" {
+			want.Set("cursor", cursor)
+		}
+		if !reflect.DeepEqual(form, want) {
+			t.Error("listing parameters differ from the required types, limit, archive flag and paging cursor")
+		}
+	})
+	s := loadSlack(t, testkit.SlackOptions{Readers: testkit.SlackDMRosterReaders(), Fake: fakeslack.Options{Scenario: &sc, PageSize: 2}, Client: sh.client, Cycles: 1})
+	want := map[string]convRecord{
+		fakeslack.ChannelPublic:       {Name: fakeslack.ChannelPublicName, Kind: ingest.ConversationPublicChannel, Included: true},
+		fakeslack.ChannelPrivate:      {Name: fakeslack.ChannelPrivateName, Kind: ingest.ConversationPrivateChannel, Included: true},
+		fakeslack.BotChannelExclusive: {Name: fakeslack.BotChannelExclusiveName, Kind: ingest.ConversationPublicChannel, Included: true},
+		fakeslack.BotChannelArchived:  {Name: fakeslack.BotChannelArchivedName, Kind: ingest.ConversationPublicChannel, Included: true},
+		fakeslack.GroupDMBots:         {Kind: ingest.ConversationGroupDM, Included: true},
 	}
-	var ie *ingest.Error
-	if !errors.As(rep.Condition, &ie) || ie.Class != ingest.ClassConversationUnavailable || ie.Detail != detail {
-		t.Fatalf("cycle condition = %v; want conversation_unavailable with detail %q", rep.Condition, detail)
+	for _, id := range []string{fakeslack.DMBotPublic, fakeslack.DMBotPrivate, fakeslack.DMNonBot, fakeslack.DMBotToBot, fakeslack.BotDMSelf} {
+		want[id] = convRecord{Kind: ingest.ConversationDM, Included: true}
 	}
-	h, ok := s.Health(t)
-	if !ok || h.State != string(ingest.ClassConversationUnavailable) {
-		t.Errorf("health = %+v (recorded %v); want conversation_unavailable", h, ok)
+	if err := s.Reports[0].InstanceError; err != nil {
+		t.Fatal("listing cycle failed")
 	}
-	if want := s.Clock.Now().Truncate(time.Second); !h.LastSuccessfulCycleAt.Equal(want) {
-		t.Errorf("last successful cycle = %v; want the cycle's completion %v (the cycle succeeded)", h.LastSuccessfulCycleAt, want)
+	if got := convRecords(s.Conversations(t)); !reflect.DeepEqual(got, want) {
+		t.Error("conversation records differ from the expected Reader union")
 	}
-	for _, id := range ids {
-		for where, text := range map[string]string{"cycle condition": rep.Condition.Error(), "health detail": h.ErrorDetail} {
-			if strings.Contains(text, id) {
-				t.Errorf("%s %q names conversation %s", where, text, id)
+	if wantPages := (len(fakeslack.BotFirstConversations)+1)/2 + (len(fakeslack.BotSecondConversations)+1)/2; pages != wantPages {
+		t.Errorf("listing pages = %d; want %d", pages, wantPages)
+	}
+	for _, q := range s.Fake.Requests() {
+		if q.Method == fakeslack.MethodConversationsInfo {
+			t.Error("discovery requested conversations.info")
+		}
+		if q.Channel != "" {
+			if _, ok := want[q.Channel]; !ok {
+				t.Error("a request named an unlisted conversation")
 			}
 		}
 	}
-}
-
-func TestConversations_ExactlyTheAllowlistedChannelsWithNamesAndKinds(t *testing.T) {
-	t.Parallel()
-	s := loadSlack(t, testkit.SlackOptions{Cycles: 2})
-	for i, rep := range s.Reports {
-		if rep.InstanceError != nil {
-			t.Fatalf("cycle %d failed: %v", i+1, rep.InstanceError)
-		}
-	}
-	want := map[string]convRecord{fakeslack.ChannelPublic: publicRecord, fakeslack.ChannelPrivate: privateRecord}
-	if got := convRecords(s.Conversations(t)); !reflect.DeepEqual(got, want) {
-		t.Errorf("conversation records = %+v\nwant %+v", got, want)
-	}
-	if got, want := s.Reports[0].Conversations, []string{fakeslack.ChannelPublic, fakeslack.ChannelPrivate}; !reflect.DeepEqual(got, want) {
-		t.Errorf("cycle conversations = %v, want %v", got, want)
-	}
 	for _, id := range []string{fakeslack.ChannelOffAllowlist, fakeslack.DMOwner, fakeslack.GroupDMOwner} {
-		if got := requestsNaming(s.Fake, id); len(got) != 0 {
-			t.Errorf("conversation %s is not allowlisted but requests named it: %v", id, got)
+		if n := s.StoredCount(t, id); n != 0 {
+			t.Errorf("unjoined conversation %s has %d stored items", id, n)
 		}
 	}
+	testkit.AssertNoSecrets(t, "listing cycle", []byte(fmt.Sprintf("%+v %+v %+v", s.Reports, s.Conversations(t), s.RequestCounts(t))), s.ReaderTokens[testkit.SecretsTokenKey], s.ReaderTokens[testkit.SecretsTokenKeyOther])
 }
 
-func TestConversations_AllowlistedDMsAreNeverRead(t *testing.T) {
+func TestConversations_KindUsesFlags(t *testing.T) {
 	t.Parallel()
-	s := loadSlack(t, testkit.SlackOptions{
-		Instance: []testkit.SlackInstanceOption{testkit.SlackChannels(fakeslack.ChannelPublic, fakeslack.DMOwner, fakeslack.GroupDMOwner)},
-		Cycles:   2,
-	})
-	if got, want := convRecords(s.Conversations(t)), map[string]convRecord{fakeslack.ChannelPublic: publicRecord}; !reflect.DeepEqual(got, want) {
-		t.Errorf("conversation records = %+v\nwant only %+v", got, want)
-	}
-	for _, id := range []string{fakeslack.DMOwner, fakeslack.GroupDMOwner} {
-		want := []string{slackconn.MethodConversationsInfo, slackconn.MethodConversationsInfo}
-		if got := requestsNaming(s.Fake, id); !reflect.DeepEqual(got, want) {
-			t.Errorf("requests naming %s over two cycles = %v; want conversations.info once a cycle and nothing else", id, got)
-		}
-	}
-	wantUnavailableReport(t, s, slackconn.DetailAllowlistedDM, fakeslack.DMOwner, fakeslack.GroupDMOwner)
-}
-
-func TestConversations_UnavailableAllowlistedChannels(t *testing.T) {
-	t.Parallel()
-	t.Run("an unknown ID is never recorded", func(t *testing.T) {
-		t.Parallel()
-		s := loadSlack(t, testkit.SlackOptions{
-			Instance: []testkit.SlackInstanceOption{testkit.SlackChannels(fakeslack.ChannelPublic, fakeslack.ChannelUnknown)},
-			Cycles:   1,
+	for _, tc := range []struct {
+		name string
+		info slackconn.ConversationInfo
+		want ingest.ConversationKind
+	}{
+		{"public with DM prefix", slackconn.ConversationInfo{ID: fakeslack.DMOwner, IsChannel: true}, ingest.ConversationPublicChannel},
+		{"legacy private", slackconn.ConversationInfo{ID: fakeslack.ChannelPrivate, IsGroup: true}, ingest.ConversationPrivateChannel},
+		{"private with public prefix", slackconn.ConversationInfo{ID: fakeslack.ChannelPublic, IsChannel: true, IsPrivate: true}, ingest.ConversationPrivateChannel},
+		{"IM with channel prefix", slackconn.ConversationInfo{ID: fakeslack.ChannelPublic, IsIM: true, IsPrivate: true}, ingest.ConversationDM},
+		{"MPIM with channel prefix", slackconn.ConversationInfo{ID: fakeslack.ChannelPublic, IsMPIM: true, IsGroup: true}, ingest.ConversationGroupDM},
+		{"no kind flags", slackconn.ConversationInfo{ID: fakeslack.ChannelPublic}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := tc.info.Kind()
+			if got != tc.want || ok != (tc.want != "") {
+				t.Errorf("kind = %q, %v; want %q, %v", got, ok, tc.want, tc.want != "")
+			}
 		})
-		if got, want := convRecords(s.Conversations(t)), map[string]convRecord{fakeslack.ChannelPublic: publicRecord}; !reflect.DeepEqual(got, want) {
-			t.Errorf("conversation records = %+v\nwant only %+v", got, want)
+	}
+}
+
+func TestConversations_AtomicReaderListingsAndDescriptorPriority(t *testing.T) {
+	t.Parallel()
+	for _, failure := range []string{"complete", "late error", "repeated cursor", "malformed descriptor"} {
+		t.Run(failure, func(t *testing.T) {
+			t.Parallel()
+			sc := fakeslack.BotScenario()
+			sh := &answerShim{}
+			malicious := testkit.NewSlackBotToken(t)
+			sh.arm(func(method string, form url.Values, ans map[string]any) {
+				if method != fakeslack.MethodUsersConversations {
+					return
+				}
+				if form.Get("cursor") != "" {
+					if failure == "late error" {
+						ans["ok"], ans["error"] = false, malicious.Reveal()
+					}
+					if failure == "malformed descriptor" {
+						ans["channels"] = []any{map[string]any{"id": fakeslack.DMBotPublic, "is_im": true}}
+					}
+					return
+				}
+				for _, value := range ans["channels"].([]any) {
+					info := value.(map[string]any)
+					if info["id"] == fakeslack.ChannelPublic {
+						info["name"] = fakeslack.ChannelPrivateName
+						info["is_channel"], info["is_private"] = false, true
+					}
+				}
+			})
+			s := loadSlack(t, testkit.SlackOptions{
+				Readers: testkit.SlackDMRosterReaders(), Fake: fakeslack.Options{Scenario: &sc, PageSize: 2},
+				Client: func(cc *slackconn.ClientConfig) {
+					if cc.TokenKey == testkit.SecretsTokenKey {
+						sh.client(cc)
+					}
+				},
+			})
+			if failure == "repeated cursor" {
+				s.Fake.RepeatListingCursor(t, testkit.SecretsTokenKey, 1)
+			}
+			rep := s.Cycle(t)
+			testkit.AssertNoSecrets(t, "atomic listing result", []byte(fmt.Sprintf("%+v %+v %+v", rep, s.Connector.CredentialReports(), s.Conversations(t))), malicious, s.ReaderTokens[testkit.SecretsTokenKey], s.ReaderTokens[testkit.SecretsTokenKeyOther])
+			if rep.InstanceError != nil {
+				t.Fatal("healthy Reader did not keep the cycle usable")
+			}
+			wantIDs := slices.Clone(fakeslack.BotSecondConversations)
+			wantDescriptor := convRecord{Name: fakeslack.ChannelPublicName, Kind: ingest.ConversationPublicChannel, Included: true}
+			if failure == "complete" {
+				wantIDs = append(wantIDs, fakeslack.BotFirstConversations...)
+				wantDescriptor.Name, wantDescriptor.Kind = fakeslack.ChannelPrivateName, ingest.ConversationPrivateChannel
+			}
+			slices.Sort(wantIDs)
+			wantIDs = slices.Compact(wantIDs)
+			if !slices.Equal(rep.Conversations, wantIDs) {
+				t.Errorf("listed IDs differ from the expected complete union %v", wantIDs)
+			}
+			if got := convRecords(s.Conversations(t))[fakeslack.ChannelPublic]; got != wantDescriptor {
+				t.Errorf("shared descriptor differs from the first complete Reader's expected descriptor %+v", wantDescriptor)
+			}
+			if got := s.Fake.TokenCount(testkit.SecretsTokenKey, fakeslack.MethodUsersConversations); got < 2 {
+				t.Fatalf("premise: only %d listing pages; need a partial first page", got)
+			}
+			if failure != "complete" {
+				for _, id := range []string{fakeslack.BotChannelExclusive, fakeslack.DMBotPublic} {
+					before := s.Fake.Total()
+					members, err := s.Connector.Membership(t.Context(), id)
+					if ingest.ClassOf(err) != ingest.ClassConversationUnavailable || !reflect.DeepEqual(members, ingest.MembershipReport{}) {
+						t.Error("partial listing membership must be unavailable with no evidence")
+					}
+					if _, err := s.Connector.Fetch(t.Context(), id, ""); ingest.ClassOf(err) != ingest.ClassConversationUnavailable {
+						t.Error("partial listing fetch must be unavailable")
+					}
+					if s.Fake.Total() != before || len(requestsNaming(s.Fake, id)) != 0 || s.StoredCount(t, id) != 0 {
+						t.Errorf("partial-only conversation %s was read or stored", id)
+					}
+					if _, ok, err := s.Instance().MembershipSnapshot(t.Context(), id); err != nil || ok {
+						t.Error("partial-only membership snapshot must be absent without a read error")
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestConversations_AllListingsFailPreservesStoredEvidence(t *testing.T) {
+	t.Parallel()
+	s := loadSlack(t, testkit.SlackOptions{Readers: testkit.SlackDMRosterReaders(), Fake: testkit.SlackDMListFake(), Cycles: 1})
+	before := convRecords(s.Conversations(t))
+	oldSnapshot := snapshot(t, s, fakeslack.DMBotPublic)
+	_, oldMembers := currentMembers(t, s, fakeslack.DMBotPublic)
+	oldItems := s.StoredCount(t, fakeslack.DMBotPublic)
+	if len(before) == 0 || oldItems == 0 {
+		t.Fatal("premise: first cycle stored no listing or DM messages")
+	}
+	s.Fake.RevokeNamedToken(t, testkit.SecretsTokenKey)
+	s.Fake.SetTokenFault(t, testkit.SecretsTokenKeyOther, fakeslack.MethodUsersConversations, "", fakeslack.TokenFault{Status: http.StatusInternalServerError, Error: fakeslack.ErrInternal})
+	s.Clock.Advance(time.Minute)
+	rep := s.Cycle(t)
+	h, ok := s.Health(t)
+	testkit.AssertNoSecrets(t, "failed listing reports", []byte(fmt.Sprintf("%+v %+v %+v", rep, h, s.Connector.CredentialReports())), s.ReaderTokens[testkit.SecretsTokenKey], s.ReaderTokens[testkit.SecretsTokenKeyOther])
+	if ingest.ClassOf(rep.InstanceError) != ingest.ClassSourceUnavailable || !ok || h.State != string(ingest.ClassSourceUnavailable) {
+		t.Fatal("all-failed result and health must select the transient failure ahead of auth")
+	}
+	if got := convRecords(s.Conversations(t)); !reflect.DeepEqual(got, before) {
+		t.Error("failed listing changed stored inclusion/descriptors")
+	}
+	if got := snapshot(t, s, fakeslack.DMBotPublic); got.LastSuccessfulAt != oldSnapshot.LastSuccessfulAt || got.Complete != oldSnapshot.Complete || got.LastAttemptOK || got.LastErrorClass != string(ingest.ClassSourceUnavailable) {
+		t.Error("failed listing snapshot must retain success and record a source-unavailable attempt")
+	}
+	if _, got := currentMembers(t, s, fakeslack.DMBotPublic); !reflect.DeepEqual(got, oldMembers) {
+		t.Error("failed listing changed membership rows")
+	}
+	if got := s.StoredCount(t, fakeslack.DMBotPublic); got != oldItems {
+		t.Errorf("stored DM count = %d; want %d", got, oldItems)
+	}
+}
+
+func TestConversations_ReaderRoutingStableAcrossRebuilds(t *testing.T) {
+	t.Parallel()
+	sc := fakeslack.BotScenario()
+	readers := testkit.SlackDMRosterReaders()
+	slices.Reverse(readers)
+	s := loadSlack(t, testkit.SlackOptions{Readers: readers, Fake: fakeslack.Options{Scenario: &sc, PageSize: 2}})
+	// Independently evaluated FNV-1a scores: public channel, first key
+	// 0x878dd0d942e89ee5 > second key 0x326427bac8494dec; shared DM,
+	// second key 0xf5dc8fa63f94f5f3 > first key 0x102d65aaf31e20c2.
+	want := map[string]string{fakeslack.ChannelPublic: testkit.SecretsTokenKey, fakeslack.DMBotToBot: testkit.SecretsTokenKeyOther}
+	for _, phase := range []string{"first cycle", "next cycle", "rebuilt connector"} {
+		if phase == "rebuilt connector" {
+			s.Rebuild(t)
 		}
-		wantUnavailableReport(t, s, slackconn.DetailAllowlistedUnavailable, fakeslack.ChannelUnknown)
-	})
-	t.Run("a listed channel that becomes unavailable stays listed", func(t *testing.T) {
-		t.Parallel()
-		s := loadSlack(t, testkit.SlackOptions{Cycles: 1})
-		s.Fake.SetConversationError(t, slackconn.MethodConversationsInfo, fakeslack.ChannelPrivate, fakeslack.ErrChannelNotFound)
-		s.Clock.Advance(time.Minute) // so the second cycle's success is told apart from the first's
-		s.Cycle(t)
-		want := map[string]convRecord{fakeslack.ChannelPublic: publicRecord, fakeslack.ChannelPrivate: privateRecord}
-		if got := convRecords(s.Conversations(t)); !reflect.DeepEqual(got, want) {
-			t.Errorf("conversation records = %+v\nwant %+v (the private channel kept with its last descriptor)", got, want)
+		start := len(s.Fake.Requests())
+		if rep := s.Cycle(t); rep.InstanceError != nil {
+			t.Fatalf("%s: cycle failed", phase)
 		}
-		if got, want := s.Reports[1].Conversations, []string{fakeslack.ChannelPublic, fakeslack.ChannelPrivate}; !reflect.DeepEqual(got, want) {
-			t.Errorf("second cycle conversations = %v, want %v", got, want)
+		seen := map[string]bool{}
+		for _, q := range s.Fake.Requests()[start:] {
+			if key, ok := want[q.Channel]; ok {
+				seen[q.Channel] = true
+				if q.TokenName != key {
+					t.Errorf("%s: shared conversation request did not use expected Reader %s", phase, key)
+				}
+			}
 		}
-		wantUnavailableReport(t, s, slackconn.DetailAllowlistedUnavailable, fakeslack.ChannelPrivate)
-	})
+		if len(seen) != len(want) {
+			t.Fatalf("%s: requests must cover both shared channel and DM", phase)
+		}
+	}
+}
+
+func TestConversations_RetiredSlackInterfaces(t *testing.T) {
+	t.Parallel()
+	var c any = (*slackconn.Connector)(nil)
+	if _, ok := c.(ingest.ConditionReporter); ok {
+		t.Error("Slack still implements ConditionReporter")
+	}
+	if _, ok := c.(ingest.ListExclusionReporter); ok {
+		t.Error("Slack still implements ListExclusionReporter")
+	}
+	if _, ok := c.(ingest.ConversationSelector); ok {
+		t.Error("Slack still implements ConversationSelector")
+	}
+}
+
+// This staged assertion is replaced by the positive check when Slack opts
+// into exhaustive discovery; retired-interface checks remain permanent.
+func TestConversations_ExhaustiveListerNotYetImplemented(t *testing.T) {
+	t.Parallel()
+	if _, ok := any((*slackconn.Connector)(nil)).(ingest.ExhaustiveLister); ok {
+		t.Error("Slack implements ExhaustiveLister before its exhaustive-discovery opt-in")
+	}
 }

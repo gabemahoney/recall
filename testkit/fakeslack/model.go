@@ -44,8 +44,8 @@ func (k Kind) String() string {
 	return fmt.Sprintf("Kind(%d)", int(k))
 }
 
-// isPrivateKind reports whether the token owner must be a member to see
-// the conversation at all (every kind but a public channel).
+// isPrivateKind reports whether nonmembership hides the conversation's
+// existence (every kind but a public channel).
 func (k Kind) isPrivateKind() bool { return k != KindPublic }
 
 // Team is the workspace auth.test reports.
@@ -169,11 +169,8 @@ type Message struct {
 type Scenario struct {
 	// Workspaces adds independent workspaces; each has its own IDs and data.
 	// Nested Workspaces are not supported.
-	Workspaces []Scenario
-	Team       Team
-	// Owner is the legacy token owner reported by auth.test. It may be empty
-	// for a workspace used only by named bot tokens.
-	Owner         string
+	Workspaces    []Scenario
+	Team          Team
 	Users         []User
 	Bots          []Bot
 	Conversations []Conversation
@@ -250,7 +247,6 @@ type convState struct {
 // Server.mu.
 type state struct {
 	team      Team
-	owner     string
 	users     map[string]*User
 	bots      map[string]*Bot
 	convs     map[string]*convState
@@ -266,7 +262,6 @@ type state struct {
 func newState(sc Scenario, anchor time.Time) (*state, error) {
 	st := &state{
 		team:      sc.Team,
-		owner:     sc.Owner,
 		users:     map[string]*User{},
 		bots:      map[string]*Bot{},
 		convs:     map[string]*convState{},
@@ -281,9 +276,6 @@ func newState(sc Scenario, anchor time.Time) (*state, error) {
 			return nil, fmt.Errorf("user %d: empty or duplicate ID %q", i, u.ID)
 		}
 		st.users[u.ID] = &u
-	}
-	if sc.Owner != "" && st.users[sc.Owner] == nil {
-		return nil, fmt.Errorf("owner %q is not a scenario user", sc.Owner)
 	}
 	for i := range sc.Bots {
 		b := sc.Bots[i]

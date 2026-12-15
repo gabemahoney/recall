@@ -97,7 +97,7 @@ package testkit
 // entry and any SecretsBadLine entry, so BadLine is unchanged. Keys are
 // testkit constants (SecretsTokenKey, SecretsTokenKeyOther) or any other
 // valid secrets-file key except the admin key, each at most once.
-// Values are run-time TestSecrets (NewSlackUserToken and the
+// Values are run-time TestSecrets (NewSlackBotToken and the
 // wrong-shape generators); a whitespace-only value reads back as empty,
 // because the parser trims values. A file with no Tokens is the
 // "token key missing" case. WrittenSecrets.Tokens records what was
@@ -564,6 +564,35 @@ func (w *WrittenSecrets) RotateToken(tb testing.TB, key string, value TestSecret
 		w.Tokens = map[string]TestSecret{}
 	}
 	w.Tokens[key] = value
+}
+
+// RemoveToken atomically removes one token entry, preserving the admin entry
+// and the file's current permissions. An absent key is a no-op.
+func (w *WrittenSecrets) RemoveToken(tb testing.TB, key string) {
+	tb.Helper()
+	if w.filePath == "" {
+		tb.Fatalf("testkit.WrittenSecrets.RemoveToken: no file")
+	}
+	if err := checkTokenKey(key); err != nil {
+		tb.Fatalf("testkit.WrittenSecrets.RemoveToken: %v", err)
+	}
+	var lines []string
+	for i, line := range w.lines {
+		k, _, ok := strings.Cut(line, "=")
+		if i > 0 && ok && k == key {
+			continue
+		}
+		lines = append(lines, line)
+	}
+	info, err := os.Stat(w.filePath)
+	if err != nil {
+		tb.Fatalf("testkit.WrittenSecrets.RemoveToken: %v", err)
+	}
+	if err := replaceSecretsFile(w.filePath, lines, info.Mode().Perm()); err != nil {
+		tb.Fatalf("testkit.WrittenSecrets.RemoveToken: %v", err)
+	}
+	w.lines = lines
+	delete(w.Tokens, key)
 }
 
 // checkTokenKey refuses a token key that is not a valid secrets-file

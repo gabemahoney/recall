@@ -34,9 +34,8 @@ const (
 )
 
 // Slack instance settings of the Slack-kind variants
-// (connectors_slack_fixture.go). The allowlist and the token key come
-// from the fake Slack Web API's constants (fakeslack.ChannelPublic,
-// fakeslack.ChannelPrivate) and SecretsTokenKey.
+// (connectors_slack_fixture.go). Reader keys use SecretsTokenKey and
+// SecretsTokenKeyOther; conversation memberships live in fakeslack.
 const (
 	// ConnectorsSlackThreadHorizon is a non-default thread_horizon: with
 	// thread_reread_window omitted, D follows it.
@@ -113,21 +112,8 @@ const (
 	ConnectorsPlantNoPathName = connectorsPlantStem + "-nopath"
 	// ConnectorsPlantUnknownKind is an instance kind no connector has.
 	ConnectorsPlantUnknownKind = connectorsPlantStem + "-kind"
-	// ConnectorsPlantSlackNoTokenName names the slack entry that lacks
-	// its required token_key.
-	ConnectorsPlantSlackNoTokenName = connectorsPlantStem + "-notoken"
-	// ConnectorsPlantSlackChannelID is a slack channels entry holding a
-	// ':', so it is not a composable native ID.
-	ConnectorsPlantSlackChannelID = connectorsPlantStem + ":channel"
-	// ConnectorsPlantSlackUserID is a dm_bots_add or dm_bots_only entry
-	// holding a ':', so it is not a composable native ID.
-	ConnectorsPlantSlackUserID = connectorsPlantStem + ":user"
-	// ConnectorsPlantSlackUserScalar is a well-formed user ID planted
-	// where the shape is wrong (a scalar for a list, a nested list for
-	// an entry, a DM key on a jsonl entry).
-	ConnectorsPlantSlackUserScalar = connectorsPlantStem + "-user"
-	// ConnectorsPlantSlackTokenKey is a token_key outside the
-	// secrets-file key grammar (it holds '-').
+	// ConnectorsPlantSlackTokenKey is a Reader key outside the secrets-file
+	// key grammar (it holds '-').
 	ConnectorsPlantSlackTokenKey = connectorsPlantStem + "-token-key"
 	// ConnectorsPlantSlackHorizon and ConnectorsPlantSlackRereadOverHorizon
 	// are a thread_horizon and a thread_reread_window longer than it.

@@ -14,11 +14,13 @@ const (
 	MethodConversationsHistory = "conversations.history"
 	MethodConversationsReplies = "conversations.replies"
 	MethodConversationsMembers = "conversations.members"
-	MethodConversationsInfo    = "conversations.info"
 	MethodUsersInfo            = "users.info"
 	MethodBotsInfo             = "bots.info"
 	MethodUsersConversations   = "users.conversations"
 )
+
+// MethodConversationsInfo names an unserved method for negative assertions.
+const MethodConversationsInfo = "conversations.info"
 
 // Methods lists every served method, in a fixed order.
 var Methods = []string{
@@ -26,7 +28,6 @@ var Methods = []string{
 	MethodConversationsHistory,
 	MethodConversationsReplies,
 	MethodConversationsMembers,
-	MethodConversationsInfo,
 	MethodUsersInfo,
 	MethodBotsInfo,
 	MethodUsersConversations,
@@ -134,7 +135,7 @@ const (
 // Users. The name-precedence users each exercise one step: display
 // name, real name only, username only, none.
 const (
-	// UserOwner is the token owner auth.test reports.
+	// UserOwner is a human fixture member and DM partner.
 	UserOwner = "U0EXAMPLE70"
 	// UserDisplay has a display name, a real name and a username.
 	UserDisplay = "U0EXAMPLE71"
@@ -154,7 +155,7 @@ const (
 	// UserMentionFailing is mentioned, and users.info fails for it
 	// (ErrUserNotFound) until ClearUserLookupError.
 	UserMentionFailing = "U0EXAMPLE78"
-	// UserDMPartner is the token owner's 1:1 DM partner, a human in no
+	// UserDMPartner is UserOwner's 1:1 DM partner, a human in no
 	// channel (only in DMOwner and GroupDMOwner).
 	UserDMPartner = "U0EXAMPLE79"
 	// UserUnknown is in no scenario data: users.info answers
@@ -228,10 +229,9 @@ const (
 
 // DMListScenario's DM family (not in DefaultScenario).
 // Its IDs are in the 9x block (C0EXAMPLE90 is testkit's and unused
-// here). Each partner below except UserDMBotRoster has a 1:1 DM with the
-// token owner (UserOwner) holding one message, authored by the partner,
-// whose text carries the DM's own token. "Allowlisted channels" means
-// ChannelPublic and ChannelPrivate; tests leave ChannelOffAllowlist off.
+// here). The bot DMs pair their named bot with UserOwner; DMNonBot pairs
+// UserDMNonBot with UserDMBotPublic. Each holds one message whose text
+// carries the DM's own lexical token.
 // Every bot user's bot flag is true unless a comment says otherwise.
 // UserDMPartner (DefaultScenario's human in no channel) and its DMOwner
 // are the family's human DM partner and human DM: a human, never a
@@ -253,15 +253,14 @@ const (
 	// for no list. Its DM message is bot-ID-only (subtype
 	// SubtypeBotMessage). With DMBotIntegration.
 	UserDMBotIntegration = "U0EXAMPLE95"
-	// UserDMBotAdd is a bot in no channel, meant for dm_bots_add. With
-	// DMBotAdd.
+	// UserDMBotAdd authors a public-channel message but belongs to no
+	// Reader-visible conversation. With DMBotAdd.
 	UserDMBotAdd = "U0EXAMPLE96"
-	// UserDMNonBot is a human (bot flag false) in no channel, meant for
-	// a list (dm_bots_add or dm_bots_only). With DMNonBot.
+	// UserDMNonBot is a person in no channel, seen only in the public
+	// Reader's DMNonBot.
 	UserDMNonBot = "U0EXAMPLE97"
-	// UserDMBotOnlyExcluded is an otherwise-qualifying bot in
-	// ChannelPublic, meant to be left out of a set dm_bots_only. With
-	// DMBotOnlyExcluded.
+	// UserDMBotOnlyExcluded is a bot in ChannelPublic whose DMBotOnlyExcluded
+	// is outside both Reader listings.
 	UserDMBotOnlyExcluded = "U0EXAMPLE98"
 	// UserDMBotRoster is a bot in ChannelPublic with no DM at all, for a
 	// visibility caller roster.
@@ -298,8 +297,8 @@ const (
 	GroupDMBotsName           = "mpdm-vexmoor.owner--vexmoor.dmbotpublic--vexmoor.dmbotprivate-1"
 )
 
-// DMListScenario's conversations. DM<partner> is the token owner's 1:1
-// DM with User<partner> (members: exactly UserOwner and the partner).
+// DMListScenario's conversations. DMBot<partner> pairs UserOwner with
+// UserDMBot<partner>; DMNonBot pairs the public Reader with a human.
 const (
 	DMBotPublic       = "D0EXAMPLE91"
 	DMBotPrivate      = "D0EXAMPLE92"
@@ -309,18 +308,16 @@ const (
 	DMBotAdd          = "D0EXAMPLE96"
 	DMNonBot          = "D0EXAMPLE97"
 	DMBotOnlyExcluded = "D0EXAMPLE98"
-	// DMSelf is the token owner's self-DM: a 1:1 DM whose two parties
+	// DMSelf is UserOwner's self-DM: a 1:1 DM whose two parties
 	// are both UserOwner (Conversation.Members lists UserOwner twice);
 	// conversations.members answers UserOwner alone and the `user` of
 	// its conversation object is UserOwner.
 	DMSelf = "D0EXAMPLE90"
 	// DMBotToBot is a 1:1 DM between UserDMBotPublic and
-	// UserDMBotPrivate. The token owner is not a party, so it is absent
-	// from the owner's users.conversations and every channel method
-	// answers ErrChannelNotFound for it.
+	// UserDMBotPrivate, visible to both Readers with caller-relative partners.
 	DMBotToBot = "D0EXAMPLE99"
-	// GroupDMBots is a group DM of the token owner with UserDMBotPublic
-	// and UserDMBotPrivate, two bots that otherwise qualify.
+	// GroupDMBots is a group DM of UserOwner with both Readers,
+	// UserDMBotPublic and UserDMBotPrivate.
 	GroupDMBots = "G0EXAMPLE91"
 )
 
@@ -352,21 +349,20 @@ const LegacyPrivatePrefix = "G"
 // classifies a conversation by its ID prefix instead of its kind flags
 // (`is_private`, `is_im`, `is_mpim`) fails against the fake.
 const (
-	// ChannelPublic is the public allowlist candidate.
+	// ChannelPublic is the main public fixture channel.
 	ChannelPublic     = "C0EXAMPLE71"
 	ChannelPublicName = "vexmoor-public"
-	// ChannelPrivate is the private allowlist candidate, with a member
+	// ChannelPrivate is the private fixture channel, with a member
 	// set different from ChannelPublic's. A legacy private channel: a
 	// G-prefixed ID, `is_channel` false, `is_group` true.
 	ChannelPrivate     = "G0EXAMPLE72"
 	ChannelPrivateName = "vexmoor-private"
-	// ChannelOffAllowlist is a channel the token owner is in that tests
-	// leave off the allowlist.
+	// ChannelOffAllowlist holds a separate fixture membership population.
 	ChannelOffAllowlist     = "C0EXAMPLE73"
 	ChannelOffAllowlistName = "vexmoor-offlist"
-	// DMOwner is the token owner's 1:1 DM with UserDMPartner.
+	// DMOwner is UserOwner's 1:1 DM with UserDMPartner.
 	DMOwner = "D0EXAMPLE71"
-	// GroupDMOwner is a group DM of the token owner, C-prefixed.
+	// GroupDMOwner is a group DM of UserOwner, C-prefixed.
 	GroupDMOwner     = "C0EXAMPLE74"
 	GroupDMOwnerName = "mpdm-vexmoor.owner--vexmoor.display--vexmoor.partner-1"
 	// ChannelUnknown is in no scenario data: every channel method
@@ -503,17 +499,18 @@ const (
 	// UserDMBotPublic, GroupDMBots' by UserDMBotPublic) and carrying the
 	// conversation's token. MsgDMBotIntegration is bot-ID-only
 	// (BotDMIntegration, subtype SubtypeBotMessage).
-	MsgDMBotPublic       MessageKey = "dmlist-bot-public"
-	MsgDMBotPrivate      MessageKey = "dmlist-bot-private"
-	MsgDMBotOffAllowlist MessageKey = "dmlist-bot-offlist"
-	MsgDMBotUnknownFlag  MessageKey = "dmlist-bot-unknown-flag"
-	MsgDMBotIntegration  MessageKey = "dmlist-bot-integration"
-	MsgDMBotAdd          MessageKey = "dmlist-bot-add"
-	MsgDMNonBot          MessageKey = "dmlist-non-bot"
-	MsgDMBotOnlyExcluded MessageKey = "dmlist-bot-only-excluded"
-	MsgDMSelf            MessageKey = "dmlist-self"
-	MsgDMBotToBot        MessageKey = "dmlist-bot-to-bot"
-	MsgGroupDMBots       MessageKey = "dmlist-groupdm-bots"
+	MsgDMBotPublic         MessageKey = "dmlist-bot-public"
+	MsgDMBotPrivate        MessageKey = "dmlist-bot-private"
+	MsgDMBotOffAllowlist   MessageKey = "dmlist-bot-offlist"
+	MsgDMBotUnknownFlag    MessageKey = "dmlist-bot-unknown-flag"
+	MsgDMBotIntegration    MessageKey = "dmlist-bot-integration"
+	MsgDMBotAdd            MessageKey = "dmlist-bot-add"
+	MsgDMNonBot            MessageKey = "dmlist-non-bot"
+	MsgDMZeroVisiblePoster MessageKey = "dmlist-zero-visible-poster"
+	MsgDMBotOnlyExcluded   MessageKey = "dmlist-bot-only-excluded"
+	MsgDMSelf              MessageKey = "dmlist-self"
+	MsgDMBotToBot          MessageKey = "dmlist-bot-to-bot"
+	MsgGroupDMBots         MessageKey = "dmlist-groupdm-bots"
 
 	// RescanScenario's ChannelPublic messages (not in
 	// DefaultScenario), by age against RescanWindow. Inside the window,
@@ -671,7 +668,7 @@ const (
 // BotFirstConversations and BotSecondConversations are the complete
 // all-kind listings for the primary workspace's two Readers in BotScenario.
 var BotFirstConversations = []string{
-	BotChannelExclusive, BotChannelArchived, GroupDMBots, BotDMSelf, DMBotPublic, DMBotToBot, ChannelPrivate, ChannelPublic,
+	BotChannelExclusive, BotChannelArchived, GroupDMBots, BotDMSelf, DMBotPublic, DMNonBot, DMBotToBot, ChannelPrivate, ChannelPublic,
 }
 var BotSecondConversations = []string{
 	BotChannelArchived, GroupDMBots, DMBotPrivate, DMBotToBot, ChannelPrivate, ChannelPublic,

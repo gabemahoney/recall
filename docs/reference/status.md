@@ -255,17 +255,17 @@ the caller line. Reader rows follow configuration order; `STATE`, `POSTER` and
 `NOTE` use `-` when unknown. `NOTE` is the duplicated key for `duplicate` or
 the needed scope for `missing_scope`.
 
-This Slack instance uses `token_key: slack_work_token`. Slack currently reports
-request counts but no Credential state or poster identity:
+This Slack instance uses `readers: [slack_work_token]`. Its Reader reports
+state, poster identity and request counts:
 
 ```
-CONNECTOR  KEY               STATE  POSTER  NOTE
-work       slack_work_token  -      -       -
+CONNECTOR  KEY               STATE         POSTER           NOTE
+work       slack_work_token  rate_limited  work:U0EXAMPLE01  -
 CONNECTOR  KEY               METHOD                 REQUESTS_LAST_60_MINUTES  BUSIEST_MINUTE
 work       slack_work_token  conversations.history  64                        6
-work       slack_work_token  conversations.info     60                        2
 work       slack_work_token  conversations.members  60                        2
 work       slack_work_token  conversations.replies  18                        7
+work       slack_work_token  users.conversations    60                        2
 work       slack_work_token  users.info             9                         4
 ```
 
@@ -273,11 +273,13 @@ work       slack_work_token  users.info             9                         4
 "credentials": [
   {
     "key": "slack_work_token",
+    "state": "rate_limited",
+    "poster_id": "work:U0EXAMPLE01",
     "request_counts": [
       {"method": "conversations.history", "last_60_minutes": 64, "busiest_minute": 6},
-      {"method": "conversations.info", "last_60_minutes": 60, "busiest_minute": 2},
       {"method": "conversations.members", "last_60_minutes": 60, "busiest_minute": 2},
       {"method": "conversations.replies", "last_60_minutes": 18, "busiest_minute": 7},
+      {"method": "users.conversations", "last_60_minutes": 60, "busiest_minute": 2},
       {"method": "users.info", "last_60_minutes": 9, "busiest_minute": 4}
     ]
   }
@@ -287,9 +289,8 @@ work       slack_work_token  users.info             9                         4
 An empty `request_counts` array contributes no request-table row; if all are
 empty, that table is omitted. The Reader row remains.
 
-For illustration, a generic connector with a bound Tenant and three Credentials,
-one Failing, produces this admin fragment. This does not imply multi-Credential
-Slack configuration or Tenant binding by today's Slack connector:
+A Slack instance with `readers: [reader_z, reader_a, reader_b]`, a bound
+Tenant and one Failing Reader can report this admin fragment:
 
 ```json
 "name": "work",
@@ -405,7 +406,7 @@ The config-problem JSON:
 | `connectors[].credential_count` | Every caller: number of configured Credentials. Present only for instances with Credentials. |
 | `connectors[].credentials_failing` | Every caller: configured Credentials whose recorded state is Failing, including numeric `0`. An unrecorded Credential is not counted as Failing. Absent, with `credential_count`, for instances without Credentials, including JSONL. |
 | `connectors[].credentials` | Admin only: configured Credentials in configuration order, even before health, reports or counts are recorded. A configured but unrecorded entry has `key` and `request_counts`, with no report fields. Stored names no longer configured affect neither this list nor the aggregate counts. The entire array is absent for every non-admin caller, including disabled mode, and for instances without Credentials, including JSONL. |
-| `connectors[].credentials[].key` | The Credential's configuration name, never its secret value. A Slack instance has one Credential, named by its `token_key`. |
+| `connectors[].credentials[].key` | The Credential's configuration name, never its secret value. A Slack instance has one Credential per configured Reader Key, in `readers` order. |
 | `connectors[].credentials[].state` | Present once recorded. Closed set: `ok`, `rate_limited`, `duplicate`, `auth`, `missing_scope`, `tenant_mismatch`, `source_unavailable`, `malformed_source`, `internal`. All except `ok`, `rate_limited` and `duplicate` are Failing. |
 | `connectors[].credentials[].poster_id` | Once known, the poster ID the Credential reads as, scoped to the instance (`<instance>:<native-poster-id>`). |
 | `connectors[].credentials[].duplicate_of` | For `duplicate` only, the other Credential's configuration key, when known. |

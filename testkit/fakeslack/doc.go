@@ -12,8 +12,8 @@
 // # Starting it
 //
 //	clock := testkit.NewTestClock(time.Time{})
-//	token := testkit.NewSlackUserToken(t)
-//	fake := fakeslack.Start(t, fakeslack.Options{Token: token.Reveal(), Now: clock.Now})
+//	token := testkit.NewSlackBotToken(t)
+//	fake := fakeslack.Start(t, fakeslack.Options{Tokens: []fakeslack.Token{{Value: token.Reveal(), Name: "reader", TeamID: fakeslack.TeamID, UserID: fakeslack.UserBot}}, Now: clock.Now})
 //	// point the connector at fake.URL()
 //
 // Start registers Close with t.Cleanup. The token is generated at run
@@ -26,18 +26,21 @@
 // # Bot tokens and workspaces
 //
 // Options.Tokens accepts Token values: a runtime Value, a unique safe Name,
-// TeamID and bot UserID. Omit Options.Token for bot-only setup, or supply both
-// for mixed tests. The legacy Token follows Scenario.Owner and SetOwner;
-// named bots keep their own identities. Scenario.Workspaces adds independent
-// Scenario data sets keyed by Team.ID; Owner may be empty for bot-only data.
+// TeamID and bot UserID. Each credential keeps its own identity.
+// Scenario.Workspaces adds independent Scenario data sets keyed by Team.ID.
 // IDs may overlap between teams. Nested workspaces are refused.
 //
 // BotScenario is the opt-in multi-bot fixture. Its primary Readers are
 // UserDMBotPublic and UserDMBotPrivate. BotFirstConversations and
 // BotSecondConversations give their complete all-kind sets. BotWorkspaceUser
 // is in a second team, BotTeamID. The variant reuses the DM family and adds
-// shared, exclusive and archived channels and a bot self-DM; DefaultScenario
-// and DMListScenario stay unchanged.
+// shared, exclusive and archived channels and a bot self-DM. DefaultScenario
+// retains its ordinary non-DM populations.
+//
+// WithChannelReaders composes with DefaultScenario and its variants, including
+// RescanScenario: UserBot and UserDMBotPrivate join both fixture channels while
+// messages and timing remain unchanged. Use testkit.SlackChannelReaders for the
+// matching two-Reader harness options, or the concise UserBot setup for one.
 //
 // auth.test reports the presented token's bot and team. A bot lists only its
 // own memberships, even with a different user parameter; types, archive
@@ -49,7 +52,7 @@
 //
 // Bot cursors are bound to the exact presented credential, including distinct
 // credentials for the same bot. They contain only method, keyset position and
-// an internal generation, never token bytes. Legacy cursors keep their format.
+// an internal generation, never token bytes.
 // RepeatListingCursor(name, n) repeats the incoming cursor on the next n
 // continuation listing pages; zero clears it, and other tokens are unaffected.
 //
@@ -75,15 +78,15 @@
 // TokenCount(name, method) and TokenCounts(name) count every request, including
 // errors and retries. Requests adds TokenName, TeamID and UserID to the existing
 // timestamped log. Revoked credentials retain their identity; unknown ones use
-// UnknownTokenName and no identity. Legacy credentials use OwnerTokenName.
+// UnknownTokenName and no identity.
 // Names are test-chosen labels, never credentials; all aggregate observations
 // retain their previous meaning.
 //
 // # Methods
 //
-// Methods lists the eight served methods: auth.test,
+// Methods lists the seven served methods: auth.test,
 // conversations.history, conversations.replies, conversations.members,
-// conversations.info, users.info, bots.info and users.conversations.
+// users.info, bots.info and users.conversations.
 // Responses use Slack's `ok`/`error` envelope, `has_more` and
 // `response_metadata.next_cursor`, and Slack's field names: message
 // `ts`, `thread_ts`, `latest_reply`, `reply_count`, `user`, `bot_id`,
@@ -133,12 +136,8 @@
 //     gone whole: its root and replies are not served, and
 //     conversations.replies naming any of them answers
 //     ErrThreadNotFound.
-//   - users.conversations with a legacy token: the conversations `user` (default the token
-//     owner) is in, filtered by `types` (default public_channel) and
-//     `exclude_archived`, sorted by ID. For another user, a non-public
-//     conversation is listed only when the token owner is a member too
-//     (Slack: "Non-public channels are restricted to those where the
-//     calling user shares membership").
+//   - users.conversations: the caller's memberships, filtered by `types`
+//     (default public_channel) and `exclude_archived`, sorted by ID.
 //   - Kind flags follow Slack's conversation object: a private channel
 //     with a LegacyPrivatePrefix (G) ID has `is_channel` false and
 //     `is_group` true, any other private channel `is_channel` true;
@@ -146,10 +145,6 @@
 //     kind is read from these flags, never from its ID prefix: the
 //     default scenario's private channel is G-prefixed and its group DM
 //     C-prefixed.
-//   - With a legacy token, a private channel, 1:1 DM or group DM is visible only while the
-//     token owner is a member; otherwise every channel method answers
-//     ErrChannelNotFound, as for an unknown ID. A public channel is
-//     always visible to a legacy owner token.
 //   - Errors: ErrNotAuthed (no token), ErrInvalidAuth (any other token),
 //     ErrTokenRevoked, ErrChannelNotFound, ErrUserNotFound,
 //     ErrBotNotFound, ErrThreadNotFound, ErrInvalidCursor and the other
@@ -175,8 +170,8 @@
 // replies), posters (each name-precedence step, a deleted user, a bot
 // user, a bot with and without a user, a message with both `user` and
 // `bot_id`, a stale embedded profile name), member sets larger than a
-// page, a channel tests leave off the allowlist, and a 1:1 DM and a
-// group DM of the owner. Every ID is a placeholder; every name and text carries Stem
+// page, a separate channel population, and a 1:1 DM and a
+// group DM of UserOwner. Every ID is a placeholder; every name and text carries Stem
 // and each message's text its MessageToken, so a lexical lookup finds
 // exactly one message. AllIDLiterals and AllTextLiterals feed the
 // no-corpus-literals deny-set.
@@ -187,21 +182,15 @@
 // `bot_id`. A scenario message must name a user or a bot unless it sets
 // Message.Unattributed, so no message loses its author by mistake.
 //
-// DMListScenario is the DM variant: the default scenario plus
-// the token owner's 1:1 DMs with bots in allowlisted channels, with a
-// bot only in a channel tests leave off the allowlist, with a bot whose
-// bot flag is unknown, with an integration-style bot, with a bot meant
-// for dm_bots_add, with a human meant for a list and with a bot meant
-// to be left out of dm_bots_only; a bot in a channel with no DM (a
-// caller roster); the owner's self-DM; a bot-to-bot DM the owner is not
-// in; and a group DM of the owner with two bots. UserDMPartner and
-// DMOwner are its human DM partner and human DM. A 1:1 DM's
-// conversations.members answers its two parties (the owner alone for
-// the self-DM), and its conversation object's `user` is the party who
-// is not the owner (the owner, for the self-DM). The family is opt-in:
-// only a test passing it as Options.Scenario sees it. Each DM holds one
-// message, and a single item is never chunked, so a test that needs a
-// DM's chunks adds messages with Post.
+// DMListScenario is the shared Reader DM family. UserDMBotPublic and
+// UserDMBotPrivate each join a channel and a DM with UserOwner, and share
+// DMBotToBot and GroupDMBots. DMNonBot connects the public Reader with
+// UserDMNonBot, a person in no channel. UserDMBotAdd authors a message but
+// belongs to no Reader-visible conversation, supplying a known zero-visible
+// caller. Other populations exercise conversations outside Reader listings.
+// IM partners are caller-relative. Each DM holds one message; use Post when
+// a case needs enough items for chunks. Start it through SlackDMListFake and
+// SlackDMRosterReaders in testkit's existing harness.
 //
 // RescanScenario is the rescan variant: the default scenario
 // plus ChannelPublic messages placed against RescanWindow (the default
@@ -237,7 +226,6 @@
 //     succeed for an ID.
 //   - SetBotLookupError, ClearBotLookupError: the same for bots.info
 //     (Scenario.BotLookupErrors sets them from Start).
-//   - SetOwner: change the token owner auth.test reports.
 //   - AddMember, RemoveMember: change a conversation's members.
 //
 // # Fault injection
@@ -248,12 +236,10 @@
 //     answer HTTP 429 with `Retry-After: seconds` (before the token
 //     check); other methods are unaffected.
 //   - FailNext(method, n, status): the next n requests answer a 5xx.
-//   - RevokeToken: every token accepted so far answers ErrTokenRevoked
-//     on every method, for good. AcceptToken accepts a replacement the
-//     test generated at run time.
 //   - SetConversationError(method, channel, code),
 //     ClearConversationError: method answers code for that conversation
-//     only. method must take a `channel` (conversations.history,.replies, .members, .info); naming auth.test, users.info,
+//     only. method must take a `channel` (conversations.history, .replies,
+//     .members); naming auth.test, users.info,
 //     bots.info or users.conversations fails the test.
 //
 // Without scoped faults, a request is answered in this order: unknown method, armed 429,
@@ -273,7 +259,7 @@
 //     record; pair it with a premise that a lookup it should hold did
 //     happen, so an empty record cannot pass for the wrong reason.
 //   - Request.Types is the `types` a users.conversations request sent,
-//     so a test can check that DM discovery asks for 1:1 DMs only.
+//     so a test can check that Reader discovery asks for all four kinds.
 //   - UnknownMethods: every method called that is not served.
 //
 // # Extending
@@ -284,7 +270,7 @@
 // change value or meaning. self-tests and acceptance tests
 // enumerate the default scenario: ChannelPublic's whole history and
 // its phase-1 set, each thread's replies and `reply_count`, the member
-// sets, and users.conversations for UserOwner and UserDMPartner over
+// sets, and every Reader's complete users.conversations listing over
 // every type. So:
 //
 //   - A new scenario puts its data in a variant scenario: an

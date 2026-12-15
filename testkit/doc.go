@@ -116,54 +116,37 @@
 //
 // # The Slack harness
 //
-// slack_harness.go is the one setup of every Slack connector test,
-// against the fake Slack Web API (testkit/fakeslack). Load with
-// Options.Slack (a SlackOptions) builds one slack instance from
-// ConnectorsSlack (SlackOptions.Instance adds SlackInstanceOption
-// values), starts the fake with a run-time user token on the harness
-// TestClock, writes the token (or SlackOptions.Token, or none with
-// NoToken) to a test-owned secrets file under the token key, runs
-// SlackOptions.Cycles in-process cycles through the cycle runner and the
-// real core sink, and sets Handle.Slack to the SlackHarness: Cycle,
-// Cycles, Restart (re-authenticates), RotateToken, DrainQueues, and the
-// reads Health, Conversations, IngestState, StoredCount, Items,
-// Lexical (under OpenVisibility), Status(tb, caller) (core's status
-// scoping over serve's own availability probes, on the harness clock
-// and under a one-minute per-probe deadline rather than serve's, for
-// any caller declaration), AdminStatus (Status for the run-time
-// admin secret) and RequestCounts (the instance's recorded per-Credential,
-// per-method request figures over the last 60 minutes, as admin status reads
-// them under credentials[].request_counts; other audiences have no credentials
-// field); Fake, Connector (its Client's counts and Owner) and Clock are
-// exposed. SlackOptions.Client adjusts the Web API client's
-// configuration, and SlackOptions.RequestClockStep makes each request
-// advance the clock, so the backfill budget can end a cycle.
-// StartSlackServe runs the same instance in a real serve pointed at the
-// fake through ServeOptions.ConnectorBaseURL, the only way a
-// test-spawned serve gets the connector base-URL override
-// (sanitisedServeEnv strips an inherited one); SlackServe.Restart(tb)
-// stops that serve and starts a new one over the same state directory,
-// fake and secrets file. Both take additive options for new scenarios.
+// SlackOptions and SlackServeOptions configure ordered Readers, or several
+// SlackInstanceOptions on one fake and state directory. Tokens come from
+// NewSlackBotToken and test-owned secrets files; SlackReaderOptions supplies
+// fake identity, aliases and missing/wrong values without credential labels.
+// Load drives the real cycle runner and exposes Handle.Slack. ForInstance
+// selects instance-specific health, stored items and per-Credential counts;
+// CycleAll runs the group. Every client retains its pacing and creation wait.
+// Rebuild keeps the process-wide auth window; Restart starts a new process.
+// RotateReaderToken and RemoveReaderToken change one secrets-file entry.
+// SlackOptions also accepts TokenKey, Token and NoToken for concise
+// single-Reader cases; served credential overrides use SlackReaderOptions.
 //
-// DM tests (the file comment's "DMs" section has the details) run the
-// fake's DM family with SlackDMListFake as Fake and the DM keys as
-// SlackInstanceOption values. RestartWithInstance, on either harness,
-// restarts with a replaced instance (a bot dropped from dm_bots_only,
-// say); SlackConversationRequests counts the fake's requests per
-// conversation, to show a DM is or is no longer polled; the fake's
-// UsersInfoIDs is the users.info record; SlackHarness.LexicalAs reads
-// in process as any caller. The DM caller roster (slack_dm_roster.go:
-// SlackDMRoster and its SlackDMRosterEntry values, SlackDMRosterInstance,
-// SlackDMRosterDMs, SlackDMRosterConversations, SlackDMVisibility, which
-// lists the owner in human_callers and sets membership_max_age, and
-// SlackDMToken, SlackPosterID, SlackConversationRef and RosterCaller on
-// both harnesses) computes each caller's expected conversations from
-// the fake's constants. Slack DM visibility is asserted through the
-// per-path runners on SlackServe's ServeHarness. Stale membership
-// is prepared on the injected clock, never by waiting: start the
-// harness on SlackPrepareClock(span), cycle and advance it by at most
-// span in total, then SlackHarness.ServeState serves the prepared state
-// over the same fake, each snapshot keeping the age it reached.
+// History/rescan variants can wrap their completed scenario with
+// fakeslack.WithChannelReaders and use SlackChannelReaders in Readers for two
+// distinct bots sharing both fixture channels. The wrapper preserves messages
+// and timing; its UserBot also supports the concise one-Reader harness setup.
+//
+// StartSlackServe uses production scheduling and the loopback base-URL seam.
+// RestartInstance changes one instance's Readers without replacing its peers.
+// ServeState carries every current instance and secret into serve, preserving
+// prepared timestamps. Start preparation at SlackPrepareClock(span); all
+// explicit clock advances and client sleeps must fit within span, with an
+// extra cycle margin when a served follow-up waits for another snapshot.
+//
+// DM cases use SlackDMListFake and SlackDMRosterReaders. SlackDMRoster covers
+// Readers, their shared DM, a person known only through a Reader DM, group DMs,
+// another bot, a zero-visible bot and admin. SlackDMVisibility authorizes the
+// fixture humans; expectations use fixture memberships and the real gate.
+// SlackDMToken, SlackPosterID, SlackConversationRef and RosterCaller support
+// the same per-path runners in process and served. Reader removal/revocation
+// leaves stored data intact; tests advance the clock to judge membership age.
 //
 // For contract and runner tests that need a scripted source rather
 // than a file, FakeConnector (connector_fake.go) implements the
@@ -195,29 +178,15 @@
 // ConnectorsWithSettings, ConnectorsWithCycleOnly, ConnectorsSingleCycle
 // and ConnectorsMultiCycle (a chosen cycle_interval, such as
 // ConnectorsServeCycleInterval) and ConnectorsRenamed.
-// connectors_slack_fixture.go adds the Slack kind: ConnectorsSlack is
-// one slack instance (ConnectorsInstanceWork, the fake Slack Web API's
-// public and private channels, SecretsTokenKey) changed by additive
-// SlackInstanceOption values (SlackChannels, SlackTokenKey,
-// SlackThreadHorizon, SlackThreadRereadWindow, SlackRescanWindow,
-// SlackRescanPeriod, SlackRescan (both rescan keys), SlackDMInclude,
-// SlackDMBotsAdd, SlackDMBotsOnly (none given renders []: set and
-// empty), SlackDisabled, SlackCycleInterval, and SlackExtra for keys a
-// later scenario adds), and SlackInstanceSpec renders any other slack entry.
-// Every invalid variant is available by name as a ConnectorsInvalid*
-// builder, one per file-level config.ConnectorsConfigProblem kind plus
-// an unknown key inside an entry and one per slack-key rule (no
-// token_key, a malformed channel ID, a malformed or admin token_key, a
-// malformed thread_horizon, a non-positive thread_reread_window, and
-// thread_reread_window longer than thread_horizon, a malformed
-// dm_bots_add entry), and all of them are listed by
-// AllConnectorsInvalidFixtures. Every DM-key invalid variant, one per
-// validation class (ConnectorsInvalidSlackDM*, and
-// ConnectorsInvalidJSONLDMKey for a DM key in a jsonl entry), is listed
-// by AllConnectorsInvalidSlackDMFixtures, and every rescan-key invalid
-// variant (ConnectorsInvalidSlackRescan*, and
-// ConnectorsInvalidJSONLRescanKey for a rescan key in a jsonl entry) by
-// AllConnectorsInvalidSlackRescanFixtures. Each records the
+// ConnectorsSlack defaults to one Reader key. SlackReaders sets its ordered
+// keys, SlackInstanceName names an entry, and SlackInstanceSpec/ConnectorsSlackInstances
+// compose several instances. Existing timing, disabled and extra-field options
+// remain. ConnectorsInvalidSlackReaders covers missing, wrong-shaped, malformed,
+// admin, duplicate and shared keys, including disabled and otherwise-invalid
+// entries. ConnectorsInvalidSlackRemovedKey exercises retired selectors.
+// AllConnectorsInvalidFixtures gives one case per problem kind;
+// AllConnectorsInvalidSlackReaderFixtures and AllConnectorsInvalidSlackRescanFixtures
+// cover the Slack-specific edges. Each fixture records the
 // Problem and schema Key config reports for it and the Planted values
 // no error or status text may contain (registered in the
 // deny-set as AllConnectorsFixtureLiterals). The missing-file-over-
@@ -736,7 +705,7 @@
 // Slack packages' own tests, which cannot import testkit, can use it
 // too. Every Slack connector test talks to it; an untagged test never
 // dials real Slack or the network. fakeslack.Start(tb,
-// fakeslack.Options{Token, Now, PageSize, Scenario}) starts it and
+// fakeslack.Options{Tokens, Now, PageSize, Scenario}) starts it and
 // registers its Close; Now is the test's TestClock.Now, from which
 // every message ts, phase reveal and request-log time is read. The
 // fake's package comment is the reference for its served methods,
@@ -748,15 +717,15 @@
 // tests outside testkit name them only through the fake's constants.
 //
 // Token-shaped values exist only at run time (slack_tokens.go):
-// NewSlackUserToken returns a fresh user token, and
+// NewSlackBotToken returns a fresh bot token, and
 // NewSlackWrongShapeToken one of the shapes in SlackWrongShapes that
 // the connector's structural check rejects; both are TestSecret values.
 // A secrets file carries them through SecretsFixture.Tokens (keys
 // SecretsTokenKey and SecretsTokenKeyOther); WrittenSecrets.Token reads
 // one back and WrittenSecrets.RotateToken replaces one in place, keeping
 // the file's mode. The fake holds no token constant: a test hands it
-// the run-time value with Reveal, and AcceptToken and RevokeToken change
-// what it accepts.
+// the run-time value with Reveal, and named token controls change what it
+// accepts without affecting peer Readers.
 //
 // # Parallel isolation
 //

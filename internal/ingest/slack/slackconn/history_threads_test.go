@@ -32,8 +32,9 @@ package slackconn_test
 //     reply, creates no edit and leaves the stored text unchanged over
 //     several cycles, even when the thread is fetched again for a new
 //     reply;
-//   - after a restart, threads whose latest_reply did not move are not
-//     fetched again;
+//   - overlapping Readers keep one stable fetching Reader for history
+//     and replies across restarts, and threads whose latest_reply did
+//     not move are not fetched again;
 //   - after downtime longer than D, the next cycle reads back to the
 //     high-water mark, so a top-level message posted during the
 //     downtime and now older than D is still stored.
@@ -88,12 +89,15 @@ func backfilled(t *testing.T, opts ...testkit.SlackInstanceOption) *testkit.Slac
 	return backfilledWith(t, testkit.SlackOptions{Instance: opts})
 }
 
-// backfilledWith loads the default instance with o and backfills it in
-// one cycle.
+// backfilledWith preserves the default public/private population through
+// bot membership, applies o, and backfills it in one cycle.
 func backfilledWith(t *testing.T, o testkit.SlackOptions) *testkit.SlackHarness {
 	t.Helper()
-	o.Cycles = 1
+	o.Cycles = 0
 	s := loadSlack(t, o)
+	s.Fake.AddMember(t, fakeslack.ChannelPrivate, fakeslack.UserBot)
+	rep := s.Cycle(t)
+	assertHistoryNoSecrets(t, s, rep)
 	for _, ch := range allowlisted {
 		if st, ok := s.IngestState(t, ch); !ok || !st.BackfillComplete {
 			t.Fatalf("premise: %s backfill incomplete after one cycle: %+v", ch, st)
@@ -109,6 +113,7 @@ func nextCycle(t *testing.T, s *testkit.SlackHarness) (connector.CycleReport, []
 	s.Clock.Advance(config.DefaultConnectorCycleInterval)
 	n := len(s.Fake.Requests())
 	rep := s.Cycle(t)
+	assertHistoryNoSecrets(t, s, rep)
 	if rep.InstanceError != nil {
 		t.Fatalf("cycle failed: %v", rep.InstanceError)
 	}
@@ -471,22 +476,43 @@ func TestThreads_RestartDoesNotRefetchUnmovedThreads(t *testing.T) {
 	t.Parallel()
 	// NoRescan: this test isolates the per-cycle path; the trailing
 	// rescan is covered by its own tests next to rescan.go.
-	s := backfilledWith(t, testkit.SlackOptions{NoRescan: true})
+	scenario := fakeslack.BotScenario()
+	s := backfilledWith(t, testkit.SlackOptions{
+		NoRescan: true, Readers: testkit.SlackDMRosterReaders(),
+		Fake: fakeslack.Options{Scenario: &scenario},
+	})
+	chosen := map[string]string{}
+	for _, ch := range allowlisted {
+		chosen[ch] = wantFetchingReader(t, s, s.Fake.Requests(), ch, "")
+	}
+	checkReaders := func(rep connector.CycleReport, reqs []fakeslack.Request) {
+		t.Helper()
+		if !reflect.DeepEqual(rep.Polled, rep.Conversations) {
+			t.Errorf("polled %v; want each union conversation exactly once: %v", rep.Polled, rep.Conversations)
+		}
+		for _, ch := range allowlisted {
+			wantFetchingReader(t, s, reqs, ch, chosen[ch])
+		}
+	}
 
 	// Marks from the backfill survive a restart.
 	s.Restart(t)
 	rep, reqs := nextCycle(t, s)
+	checkReaders(rep, reqs)
 	if f := threadFetches(reqs); len(f) != 0 || len(rep.Messages) != 0 {
 		t.Errorf("first cycle after restart fetched threads %v, outcomes %v; want none", sortedKeys(f), rep.Messages)
 	}
 
 	// Marks from a steady cycle survive a restart.
 	s.Fake.AdvancePhase(t)
-	if _, reqs = nextCycle(t, s); len(threadFetches(reqs)) == 0 {
+	rep, reqs = nextCycle(t, s)
+	checkReaders(rep, reqs)
+	if len(threadFetches(reqs)) == 0 {
 		t.Fatalf("premise: the phase-1 cycle fetched no thread")
 	}
 	s.Restart(t)
 	rep, reqs = nextCycle(t, s)
+	checkReaders(rep, reqs)
 	if f := threadFetches(reqs); len(f) != 0 || len(rep.Messages) != 0 {
 		t.Errorf("cycle after the second restart fetched threads %v, outcomes %v; want none", sortedKeys(f), rep.Messages)
 	}

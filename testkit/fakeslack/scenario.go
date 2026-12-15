@@ -1,6 +1,7 @@
 package fakeslack
 
 import (
+	"slices"
 	"time"
 )
 
@@ -22,16 +23,16 @@ func text(convToken string, key MessageKey, extra ...string) string {
 
 // DefaultScenario returns a fresh copy of the default workspace:
 //
-//   - users: the token owner; one user per name-precedence step
+//   - users: the human UserOwner; one user per name-precedence step
 //     (display name, real name only, username only, none); a deleted
 //     user; a bot user; a user first known through users.info; a user
-//     whose users.info lookup fails; the owner's 1:1 DM partner;
+//     whose users.info lookup fails; UserOwner's 1:1 DM partner;
 //   - bots: one whose bots.info reports a user, one that reports none;
-//   - conversations: a public and a private allowlist candidate with
+//   - conversations: public and private fixture channels with
 //     different member sets larger than one page (the private one a
-//     legacy G-prefixed channel); a channel the owner is in that tests
-//     leave off the allowlist; a 1:1 DM and a C-prefixed group DM of
-//     the owner;
+//     legacy G-prefixed channel); a separate channel UserOwner is in;
+//     a 1:1 DM and a C-prefixed group DM of
+//     UserOwner;
 //   - ChannelPublic's history: FillerCount old fillers (so the full
 //     history spans several pages), a message with a stale embedded
 //     profile name, threads whose parents lie beyond the horizon,
@@ -140,8 +141,7 @@ func DefaultScenario() Scenario {
 	)
 
 	return Scenario{
-		Team:  Team{ID: TeamID, Name: TeamName, Domain: TeamDomain},
-		Owner: UserOwner,
+		Team: Team{ID: TeamID, Name: TeamName, Domain: TeamDomain},
 		Users: []User{
 			{ID: UserOwner, Username: OwnerUsername, RealName: OwnerRealName, DisplayName: OwnerDisplayName},
 			{ID: UserDisplay, Username: DisplayUserUsername, RealName: DisplayUserRealName, DisplayName: DisplayUserDisplayName},
@@ -174,29 +174,46 @@ func DefaultScenario() Scenario {
 	}
 }
 
-// DMListScenario returns DefaultScenario extended with the DM family, for tests of which of the token owner's 1:1 DMs a
-// connector includes. Allowlisted channels are ChannelPublic and
-// ChannelPrivate; ChannelOffAllowlist is left off.
+// WithChannelReaders adds UserDMBotPrivate to a DefaultScenario-derived
+// scenario and joins it and UserBot to ChannelPublic and ChannelPrivate.
+// Use it after composing RescanScenario, AttributionScenario or a local
+// message/timing variant; it leaves messages, phases and all other memberships
+// unchanged. The concise harness Reader (UserBot) can read both channels;
+// testkit.SlackChannelReaders configures both distinct Readers.
 //
-//   - users (bots unless noted), each with a 1:1 DM with UserOwner
-//     except UserDMBotRoster: UserDMBotPublic (in ChannelPublic),
-//     UserDMBotPrivate (in ChannelPrivate), UserDMBotOffAllowlist (only
-//     in ChannelOffAllowlist), UserDMBotUnknownFlag (in ChannelPublic,
-//     no `is_bot`), UserDMBotIntegration (in no channel, its profile
-//     naming BotDMIntegration), UserDMBotAdd (in no channel),
-//     UserDMNonBot (a human in no channel), UserDMBotOnlyExcluded (in
-//     ChannelPublic), UserDMBotRoster (in ChannelPublic, no DM);
-//   - bot: BotDMIntegration, whose bots.info reports
-//     UserDMBotIntegration;
-//   - conversations: the partners' DMs (DMBotPublic … DMBotOnlyExcluded),
-//     the owner's self-DM DMSelf, the bot-to-bot DM DMBotToBot (the owner
-//     is not a party), and the group DM GroupDMBots (the owner with
-//     UserDMBotPublic and UserDMBotPrivate);
-//   - phase 0: one message in each, MsgDMBotPublic … MsgGroupDMBots,
-//     carrying its conversation's token.
-//
-// DefaultScenario's human DM (DMOwner with UserDMPartner) and group DM
-// (GroupDMOwner) are unchanged. No later phase is added.
+// Repeated application adds no duplicate user or membership. Changed slices
+// are copied so the supplied scenario's users and membership lists stay intact.
+func WithChannelReaders(sc Scenario) Scenario {
+	sc.Users = slices.Clone(sc.Users)
+	if !slices.ContainsFunc(sc.Users, func(u User) bool { return u.ID == UserDMBotPrivate }) {
+		sc.Users = append(sc.Users, User{
+			ID: UserDMBotPrivate, Username: DMBotPrivateUsername,
+			DisplayName: DMBotPrivateDisplayName, IsBot: true,
+		})
+	}
+	sc.Conversations = slices.Clone(sc.Conversations)
+	for i := range sc.Conversations {
+		c := &sc.Conversations[i]
+		if c.ID != ChannelPublic && c.ID != ChannelPrivate {
+			continue
+		}
+		c.Members = slices.Clone(c.Members)
+		for _, id := range []string{UserBot, UserDMBotPrivate} {
+			if !slices.Contains(c.Members, id) {
+				c.Members = append(c.Members, id)
+			}
+		}
+	}
+	return sc
+}
+
+// DMListScenario extends DefaultScenario with the Reader DM family. Readers
+// UserDMBotPublic and UserDMBotPrivate join their respective channels, DMs
+// with UserOwner, the shared DMBotToBot and GroupDMBots. The public Reader
+// also joins DMNonBot with UserDMNonBot, a person in no channel. UserDMBotAdd
+// authors a channel message but belongs to no Reader-visible conversation,
+// supplying a known zero-visible caller. Other DM populations remain available
+// to test that conversations outside every Reader listing are not requested.
 func DMListScenario() Scenario {
 	sc := DefaultScenario()
 	bot := func(id, username, display string) User {
@@ -239,7 +256,7 @@ func DMListScenario() Scenario {
 		dm(DMBotUnknownFlag, UserOwner, UserDMBotUnknownFlag),
 		dm(DMBotIntegration, UserOwner, UserDMBotIntegration),
 		dm(DMBotAdd, UserOwner, UserDMBotAdd),
-		dm(DMNonBot, UserOwner, UserDMNonBot),
+		dm(DMNonBot, UserDMBotPublic, UserDMNonBot),
 		dm(DMBotOnlyExcluded, UserOwner, UserDMBotOnlyExcluded),
 		dm(DMSelf, UserOwner, UserOwner),
 		dm(DMBotToBot, UserDMBotPublic, UserDMBotPrivate),
@@ -260,6 +277,7 @@ func DMListScenario() Scenario {
 		integrationMsg,
 		msg(MsgDMBotAdd, DMBotAdd, TokenDMBotAdd, UserDMBotAdd),
 		msg(MsgDMNonBot, DMNonBot, TokenDMNonBot, UserDMNonBot),
+		msg(MsgDMZeroVisiblePoster, ChannelPublic, TokenPublic, UserDMBotAdd),
 		msg(MsgDMBotOnlyExcluded, DMBotOnlyExcluded, TokenDMBotOnlyExcluded, UserDMBotOnlyExcluded),
 		msg(MsgDMSelf, DMSelf, TokenDMSelf, UserOwner),
 		msg(MsgDMBotToBot, DMBotToBot, TokenDMBotToBot, UserDMBotPublic),

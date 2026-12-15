@@ -6,16 +6,15 @@ package fakeslack_test
 // history walk with only `oldest`, cursors refused across walk
 // directions), the oldest/latest/inclusive bounds, thread fields
 // (`reply_count`, `latest_reply`) across a phase advance, a posted
-// reply and a hidden reply, users.conversations visibility of another user's non-public
-// conversations, run-time timestamps from the test clock, the auth answers and
+// reply and a hidden reply, users.conversations Reader membership,
+// run-time timestamps from the test clock, the auth answers and
 // revocation, 429/5xx injection, per-conversation errors, the
 // observation points (counters, request log, users.info record, unknown
-// methods), the scenario controls, the response shapes of the eight
+// methods), the scenario controls, the response shapes of the Reader
 // methods, the attribution variant (a message with neither user nor bot
 // ID, a deleted bot, a bot whose bots.info fails), the DM variant (the
-// owner's DM listing, each 1:1 DM's two parties, the self-DM, the
-// bot-to-bot DM the owner cannot see, each partner's channels and bot
-// flag, an absent `is_bot` really omitted, the `types` log record), the
+// Reader/person and shared bot DMs, group-DM members, directory bot
+// flags, an absent `is_bot` really omitted, the `types` log record), the
 // bot-flag control, the rescan variant (each message's place against the
 // rescan window, the older band's existing data) and its controls (an
 // `edited` marker with the text kept, deletes of a message, a reply and
@@ -60,6 +59,14 @@ import (
 // httpClient talks to the fake over loopback; the timeout only bounds a
 // hung fake, no assertion depends on it.
 var httpClient = &http.Client{Timeout: 30 * time.Second}
+
+// Only methods used by Readers: transitional fake methods need not survive
+// the owner-token cleanup.
+var readerMethods = []string{
+	fakeslack.MethodAuthTest, fakeslack.MethodUsersConversations,
+	fakeslack.MethodConversationsHistory, fakeslack.MethodConversationsReplies,
+	fakeslack.MethodConversationsMembers, fakeslack.MethodUsersInfo, fakeslack.MethodBotsInfo,
+}
 
 // Wire shapes, decoded the way a Slack client would.
 
@@ -127,7 +134,6 @@ type apiResp struct {
 	HasMore  *bool           `json:"has_more"`
 	Members  []string        `json:"members"`
 	Channels []apiConv       `json:"channels"`
-	Channel  *apiConv        `json:"channel"`
 	// User is auth.test's username string or users.info's user object.
 	User   json.RawMessage `json:"user"`
 	UserID string          `json:"user_id"`
@@ -228,17 +234,20 @@ type rig struct {
 	c     client
 }
 
-// newRig starts a fake on a fresh test clock and token; opts.Token and
-// opts.Now are filled in.
+// newRig starts a fake on a fresh test clock with a named bot Reader.
+// Explicit Tokens replace the default registration.
 func newRig(t *testing.T, opts fakeslack.Options) *rig {
 	t.Helper()
-	r := &rig{clock: testkit.NewTestClock(time.Time{}), token: testkit.NewSlackUserToken(t)}
-	if opts.Token == "" && len(opts.Tokens) == 0 {
-		opts.Token = r.token.Reveal()
+	r := &rig{clock: testkit.NewTestClock(time.Time{}), token: testkit.NewSlackBotToken(t)}
+	if len(opts.Tokens) == 0 {
+		opts.Tokens = []fakeslack.Token{{Value: r.token.Reveal(), Name: "reader", TeamID: fakeslack.TeamID, UserID: fakeslack.UserBot}}
 	}
 	opts.Now = r.clock.Now
 	r.fake = fakeslack.Start(t, opts)
-	r.c = client{tb: t, fake: r.fake, token: r.token.Reveal()}
+	r.c = client{tb: t, fake: r.fake, token: r.token.Reveal(), secrets: []testkit.TestSecret{r.token}}
+	t.Cleanup(func() {
+		testkit.AssertNoSecrets(t, "fake observations", []byte(fmt.Sprint(r.fake.Requests(), r.fake.Counts())), r.token)
+	})
 	return r
 }
 
@@ -330,6 +339,28 @@ func channelIDs(a answer) []string {
 	return out
 }
 
+// listedConversation reads a descriptor through the Reader's complete listing.
+func listedConversation(c client, id string) apiConv {
+	c.tb.Helper()
+	var found *apiConv
+	walk(c, fakeslack.MethodUsersConversations, func(a answer) []string {
+		for _, conv := range a.Channels {
+			if conv.ID == id {
+				if found != nil {
+					c.tb.Fatalf("Reader listing repeats %s", id)
+				}
+				found = &conv
+			}
+		}
+		return channelIDs(a)
+	}, fakeslack.ParamTypes, strings.Join([]string{fakeslack.TypePublicChannel, fakeslack.TypePrivateChannel, fakeslack.TypeIM, fakeslack.TypeMPIM}, ","),
+		fakeslack.ParamExcludeArchived, "false", fakeslack.ParamLimit, "200")
+	if found == nil {
+		c.tb.Fatalf("Reader listing lacks %s", id)
+	}
+	return *found
+}
+
 // walked is a cursor walk's result: every item in order, and the items
 // of each page.
 type walked struct {
@@ -386,7 +417,6 @@ func threadTS(tb testing.TB, fake *fakeslack.Server, root fakeslack.MessageKey) 
 
 func TestPaging_WalkReturnsEveryRecordOnce(t *testing.T) {
 	t.Parallel()
-	allTypes := strings.Join([]string{fakeslack.TypePublicChannel, fakeslack.TypePrivateChannel, fakeslack.TypeIM, fakeslack.TypeMPIM}, ",")
 	publicHistory := func(tb testing.TB, fake *fakeslack.Server) []string {
 		return historyTS(tb, fake, fakeslack.ChannelPublic)
 	}
@@ -466,14 +496,6 @@ func TestPaging_WalkReturnsEveryRecordOnce(t *testing.T) {
 			want: func(testing.TB, *fakeslack.Server) []string {
 				return sortedIDs(fakeslack.UserOwner, fakeslack.UserDisplay, fakeslack.UserRealOnly,
 					fakeslack.UserUsernameOnly, fakeslack.UserNoName, fakeslack.UserBot)
-			},
-		},
-		{
-			name: "users.conversations of every type sorted by ID", method: fakeslack.MethodUsersConversations,
-			args: []string{fakeslack.ParamTypes, allTypes}, items: channelIDs,
-			want: func(testing.TB, *fakeslack.Server) []string {
-				return sortedIDs(fakeslack.ChannelPublic, fakeslack.ChannelPrivate, fakeslack.ChannelOffAllowlist,
-					fakeslack.DMOwner, fakeslack.GroupDMOwner)
 			},
 		},
 	}
@@ -643,7 +665,8 @@ type threadState struct {
 // disagree.
 func rootState(tb testing.TB, r *rig, root fakeslack.MessageKey) threadState {
 	tb.Helper()
-	c := client{tb: tb, fake: r.fake, token: r.token.Reveal()}
+	c := r.c
+	c.tb = tb
 	ts := r.fake.MustTS(tb, root)
 	var fromHistory *apiMsg
 	for _, m := range c.mustOK(fakeslack.MethodConversationsHistory, fakeslack.ParamChannel, fakeslack.ChannelPublic,
@@ -797,61 +820,32 @@ func TestClock_TimestampsComeFromTheTestClock(t *testing.T) {
 
 func TestAuth_TokenAnswers(t *testing.T) {
 	t.Parallel()
-	type send int
-	const (
-		bearer send = iota
-		formParam
-		queryOnGET
-	)
 	cases := []struct {
 		name    string
-		token   func(t *testing.T, r *rig) string
-		send    send
+		token   func(t *testing.T, r *rig) testkit.TestSecret
 		wantErr string
 	}{
-		{name: "bearer header accepted", token: func(_ *testing.T, r *rig) string { return r.token.Reveal() }},
-		{name: "token form parameter accepted", token: func(_ *testing.T, r *rig) string { return r.token.Reveal() }, send: formParam},
-		{name: "token query parameter on GET accepted", token: func(_ *testing.T, r *rig) string { return r.token.Reveal() }, send: queryOnGET},
-		{name: "missing token is not_authed", token: func(*testing.T, *rig) string { return "" }, wantErr: fakeslack.ErrNotAuthed},
-		{name: "another user token is invalid_auth", token: func(t *testing.T, _ *rig) string { return testkit.NewSlackUserToken(t).Reveal() },
-			wantErr: fakeslack.ErrInvalidAuth},
-		{name: "a bot-shaped token is invalid_auth",
-			token: func(t *testing.T, _ *rig) string {
-				return testkit.NewSlackWrongShapeToken(t, testkit.SlackTokenBot).Reveal()
-			},
-			wantErr: fakeslack.ErrInvalidAuth},
+		{"registered Reader", func(_ *testing.T, r *rig) testkit.TestSecret { return r.token }, ""},
+		{"missing token", func(*testing.T, *rig) testkit.TestSecret { return testkit.TestSecret{} }, fakeslack.ErrNotAuthed},
+		{"unregistered bot", func(t *testing.T, _ *rig) testkit.TestSecret { return testkit.NewSlackBotToken(t) }, fakeslack.ErrInvalidAuth},
+		{"user-shaped token", func(t *testing.T, _ *rig) testkit.TestSecret {
+			return testkit.NewSlackWrongShapeToken(t, testkit.SlackTokenUser)
+		}, fakeslack.ErrInvalidAuth},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			r := newRig(t, fakeslack.Options{})
 			tok := tc.token(t, r)
-			var a answer
-			switch tc.send {
-			case bearer:
-				a = client{tb: t, fake: r.fake, token: tok}.call(fakeslack.MethodAuthTest)
-			case formParam:
-				req, err := http.NewRequest(http.MethodPost, r.fake.URL()+fakeslack.MethodAuthTest,
-					strings.NewReader(form(fakeslack.ParamToken, tok).Encode()))
-				if err != nil {
-					t.Fatal(err)
-				}
-				req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-				a = do(t, req)
-			case queryOnGET:
-				req, err := http.NewRequest(http.MethodGet, r.fake.URL()+fakeslack.MethodAuthTest+"?"+form(fakeslack.ParamToken, tok).Encode(), nil)
-				if err != nil {
-					t.Fatal(err)
-				}
-				a = do(t, req)
-			}
+			a := (client{tb: t, fake: r.fake, token: tok.Reveal(), secrets: []testkit.TestSecret{r.token, tok}}).call(fakeslack.MethodAuthTest)
 			if a.status != http.StatusOK || a.OK != (tc.wantErr == "") || a.Error != tc.wantErr {
 				t.Errorf("HTTP %d ok=%v error %q, want ok=%v error %q", a.status, a.OK, a.Error, tc.wantErr == "", tc.wantErr)
 			}
-			if tc.wantErr == "" && a.UserID != fakeslack.UserOwner {
-				t.Errorf("auth.test user_id %q, want the owner", a.UserID)
+			if tc.wantErr == "" && (a.UserID != fakeslack.UserBot || a.TeamID != fakeslack.TeamID) {
+				t.Errorf("auth.test identity %s/%s, want the Reader", a.TeamID, a.UserID)
 			}
 			reqs := r.fake.Requests()
+			testkit.AssertNoSecrets(t, "auth observations", []byte(fmt.Sprint(reqs, r.fake.Counts())), r.token, tok)
 			if r.fake.Count(fakeslack.MethodAuthTest) != 1 || len(reqs) != 1 || reqs[0].Error != tc.wantErr {
 				t.Errorf("count %d, log %+v; want one auth.test logged with error %q", r.fake.Count(fakeslack.MethodAuthTest), reqs, tc.wantErr)
 			}
@@ -863,34 +857,34 @@ func TestAuth_RevocationAndReplacement(t *testing.T) {
 	t.Parallel()
 	r := newRig(t, fakeslack.Options{})
 	r.c.mustOK(fakeslack.MethodAuthTest)
-	r.fake.RevokeToken(t)
+	r.fake.RevokeNamedToken(t, "reader")
 	argsFor := map[string][]string{
 		fakeslack.MethodConversationsHistory: {fakeslack.ParamChannel, fakeslack.ChannelPublic},
 		fakeslack.MethodConversationsReplies: {fakeslack.ParamChannel, fakeslack.ChannelPublic, fakeslack.ParamTS, r.fake.MustTS(t, fakeslack.MsgThreadRecent)},
 		fakeslack.MethodConversationsMembers: {fakeslack.ParamChannel, fakeslack.ChannelPublic},
-		fakeslack.MethodConversationsInfo:    {fakeslack.ParamChannel, fakeslack.ChannelPublic},
 		fakeslack.MethodUsersInfo:            {fakeslack.ParamUser, fakeslack.UserDisplay},
 		fakeslack.MethodBotsInfo:             {fakeslack.ParamBot, fakeslack.BotWithUser},
 	}
-	for _, m := range fakeslack.Methods {
+	for _, m := range readerMethods {
 		if a := r.c.call(m, argsFor[m]...); a.status != http.StatusOK || a.OK || a.Error != fakeslack.ErrTokenRevoked {
 			t.Errorf("%s with the revoked token: HTTP %d error %q, want %q", m, a.status, a.Error, fakeslack.ErrTokenRevoked)
 		}
 	}
-	replacement := testkit.NewSlackUserToken(t)
-	r.fake.AcceptToken(t, replacement.Reveal())
-	repl := client{tb: t, fake: r.fake, token: replacement.Reveal()}
-	for _, m := range fakeslack.Methods {
+	replacement := testkit.NewSlackBotToken(t)
+	r.fake.AcceptBotToken(t, fakeslack.Token{Value: replacement.Reveal(), Name: "replacement", TeamID: fakeslack.TeamID, UserID: fakeslack.UserBot})
+	repl := client{tb: t, fake: r.fake, token: replacement.Reveal(), secrets: []testkit.TestSecret{r.token, replacement}}
+	for _, m := range readerMethods {
 		repl.mustOK(m, argsFor[m]...)
 	}
 	if a := r.c.call(fakeslack.MethodAuthTest); a.Error != fakeslack.ErrTokenRevoked {
 		t.Errorf("old token after a replacement: error %q, want %q", a.Error, fakeslack.ErrTokenRevoked)
 	}
-	if a := (client{tb: t, fake: r.fake, token: testkit.NewSlackUserToken(t).Reveal()}).call(fakeslack.MethodAuthTest); a.Error != fakeslack.ErrInvalidAuth {
+	unknown := testkit.NewSlackBotToken(t)
+	if a := (client{tb: t, fake: r.fake, token: unknown.Reveal(), secrets: []testkit.TestSecret{unknown}}).call(fakeslack.MethodAuthTest); a.Error != fakeslack.ErrInvalidAuth {
 		t.Errorf("unknown token after revocation: error %q, want %q", a.Error, fakeslack.ErrInvalidAuth)
 	}
 	want := map[string]int{fakeslack.MethodAuthTest: 5}
-	for _, m := range fakeslack.Methods[1:] {
+	for _, m := range readerMethods[1:] {
 		want[m] = 2
 	}
 	if got := r.fake.Counts(); !mapsEqual(got, want) {
@@ -898,9 +892,7 @@ func TestAuth_RevocationAndReplacement(t *testing.T) {
 	}
 	// The log and the answers never carry a token.
 	logText := fmt.Sprintf("%+v %#v", r.fake.Requests(), r.fake.Requests())
-	if n := testkit.CountSecretMatches([]byte(logText), r.token, replacement); n != 0 {
-		t.Errorf("request log holds a token: %d match(es)", n)
-	}
+	testkit.AssertNoSecrets(t, "revocation observations", []byte(logText), r.token, replacement, unknown)
 }
 
 func mapsEqual(a, b map[string]int) bool {
@@ -1028,6 +1020,7 @@ func TestFaults_RateLimitAndServerErrors(t *testing.T) {
 func TestFaults_PerConversationError(t *testing.T) {
 	t.Parallel()
 	r := newRig(t, fakeslack.Options{})
+	r.fake.AddMember(t, fakeslack.ChannelPrivate, fakeslack.UserBot)
 	history := fakeslack.MethodConversationsHistory
 	r.fake.SetConversationError(t, history, fakeslack.ChannelPrivate, fakeslack.ErrNotInChannel)
 
@@ -1039,14 +1032,13 @@ func TestFaults_PerConversationError(t *testing.T) {
 		wantErr string
 	}
 	privateRoot := r.fake.MustTS(t, fakeslack.MsgPrivateParent)
-	wrong := client{tb: t, fake: r.fake, token: testkit.NewSlackUserToken(t).Reveal()}
+	unknown := testkit.NewSlackBotToken(t)
+	wrong := client{tb: t, fake: r.fake, token: unknown.Reveal(), secrets: []testkit.TestSecret{unknown}}
 	probes := []probe{
 		{"the chosen method and conversation fail", r.c, history, []string{fakeslack.ParamChannel, fakeslack.ChannelPrivate}, fakeslack.ErrNotInChannel},
 		{"another conversation is unaffected", r.c, history, []string{fakeslack.ParamChannel, fakeslack.ChannelPublic}, ""},
 		{"another method on the conversation is unaffected", r.c, fakeslack.MethodConversationsReplies,
 			[]string{fakeslack.ParamChannel, fakeslack.ChannelPrivate, fakeslack.ParamTS, privateRoot}, ""},
-		{"conversations.info on the conversation is unaffected", r.c, fakeslack.MethodConversationsInfo,
-			[]string{fakeslack.ParamChannel, fakeslack.ChannelPrivate}, ""},
 		{"the token check comes first", wrong, history, []string{fakeslack.ParamChannel, fakeslack.ChannelPrivate}, fakeslack.ErrInvalidAuth},
 	}
 	for _, p := range probes {
@@ -1060,7 +1052,7 @@ func TestFaults_PerConversationError(t *testing.T) {
 		t.Errorf("history count %d, want 4 (failed requests count too)", got)
 	}
 	// Every method that takes a `channel` takes a per-conversation error.
-	for _, m := range []string{history, fakeslack.MethodConversationsReplies, fakeslack.MethodConversationsMembers, fakeslack.MethodConversationsInfo} {
+	for _, m := range []string{history, fakeslack.MethodConversationsReplies, fakeslack.MethodConversationsMembers} {
 		args := []string{fakeslack.ParamChannel, fakeslack.ChannelPrivate, fakeslack.ParamTS, privateRoot}
 		r.fake.SetConversationError(t, m, fakeslack.ChannelPrivate, fakeslack.ErrNotInChannel)
 		if a := r.c.call(m, args...); a.Error != fakeslack.ErrNotInChannel {
@@ -1069,6 +1061,7 @@ func TestFaults_PerConversationError(t *testing.T) {
 		r.fake.ClearConversationError(t, m, fakeslack.ChannelPrivate)
 		r.c.mustOK(m, args...)
 	}
+	testkit.AssertNoSecrets(t, "conversation fault observations", []byte(fmt.Sprint(r.fake.Requests())), r.token, unknown)
 }
 
 func TestObservation_CountersLogAndRecords(t *testing.T) {
@@ -1124,8 +1117,8 @@ func TestObservation_CountersLogAndRecords(t *testing.T) {
 		t.Fatalf("log has %d entries, want %d: %+v", len(got), len(want), got)
 	}
 	for i := range want {
-		want[i].TokenName = fakeslack.OwnerTokenName
-		want[i].TeamID, want[i].UserID = fakeslack.TeamID, fakeslack.UserOwner
+		want[i].TokenName = "reader"
+		want[i].TeamID, want[i].UserID = fakeslack.TeamID, fakeslack.UserBot
 		if i == len(want)-1 {
 			want[i].TokenName, want[i].TeamID, want[i].UserID = fakeslack.UnknownTokenName, "", ""
 		}
@@ -1288,12 +1281,13 @@ func TestControls_VisibleOnTheNextCall(t *testing.T) {
 			}
 			uc := r.c.mustOK(fakeslack.MethodUsersConversations, fakeslack.ParamUser, fakeslack.UserDMPartner)
 			if !slices.Equal(channelIDs(uc), []string{fakeslack.ChannelPublic}) {
-				t.Errorf("users.conversations of the new member: %v, want [%s]", channelIDs(uc), fakeslack.ChannelPublic)
+				t.Errorf("Reader listing with a supplied member: %v, want [%s]", channelIDs(uc), fakeslack.ChannelPublic)
 			}
 		}},
 		{"remove a member", func(t *testing.T, r *rig) {
+			r.fake.AddMember(t, fakeslack.ChannelPrivate, fakeslack.UserBot)
 			r.fake.RemoveMember(t, fakeslack.ChannelPrivate, fakeslack.UserDeleted)
-			want := []string{fakeslack.UserOwner, fakeslack.UserRealOnly, fakeslack.UserUsernameOnly}
+			want := sortedIDs(fakeslack.UserOwner, fakeslack.UserRealOnly, fakeslack.UserUsernameOnly, fakeslack.UserBot)
 			if got := members(r.c, fakeslack.ChannelPrivate); !slices.Equal(got, want) {
 				t.Errorf("members %v, want %v", got, want)
 			}
@@ -1326,25 +1320,13 @@ func TestControls_VisibleOnTheNextCall(t *testing.T) {
 				t.Errorf("after ClearBotLookupError: bot %+v, want %s", b, fakeslack.BotNoUserName)
 			}
 		}},
-		{"change the token owner", func(t *testing.T, r *rig) {
-			r.fake.SetOwner(t, fakeslack.UserDMPartner)
-			if a := r.c.mustOK(fakeslack.MethodAuthTest); a.UserID != fakeslack.UserDMPartner {
-				t.Errorf("auth.test user_id %q, want the new owner", a.UserID)
-			}
-			if a := r.c.call(fakeslack.MethodConversationsHistory, fakeslack.ParamChannel, fakeslack.ChannelPrivate); a.Error != fakeslack.ErrChannelNotFound {
-				t.Errorf("private channel the new owner is not in: error %q, want %q", a.Error, fakeslack.ErrChannelNotFound)
-			}
-			r.c.mustOK(fakeslack.MethodConversationsHistory, fakeslack.ParamChannel, fakeslack.DMOwner)
-			uc := r.c.mustOK(fakeslack.MethodUsersConversations, fakeslack.ParamTypes, fakeslack.TypeIM+","+fakeslack.TypeMPIM)
-			if want := sortedIDs(fakeslack.DMOwner, fakeslack.GroupDMOwner); !slices.Equal(channelIDs(uc), want) {
-				t.Errorf("users.conversations of the new owner %v, want %v", channelIDs(uc), want)
-			}
-		}},
-		{"owner removed from a private channel cannot see it", func(t *testing.T, r *rig) {
-			r.fake.RemoveMember(t, fakeslack.ChannelPrivate, fakeslack.UserOwner)
+		{"Reader removed from a private channel cannot see it", func(t *testing.T, r *rig) {
+			r.fake.AddMember(t, fakeslack.ChannelPrivate, fakeslack.UserBot)
+			r.c.mustOK(fakeslack.MethodConversationsHistory, fakeslack.ParamChannel, fakeslack.ChannelPrivate)
+			r.fake.RemoveMember(t, fakeslack.ChannelPrivate, fakeslack.UserBot)
 			root := r.fake.MustTS(t, fakeslack.MsgPrivateParent)
 			for _, m := range []string{fakeslack.MethodConversationsHistory, fakeslack.MethodConversationsReplies,
-				fakeslack.MethodConversationsMembers, fakeslack.MethodConversationsInfo} {
+				fakeslack.MethodConversationsMembers} {
 				if a := r.c.call(m, fakeslack.ParamChannel, fakeslack.ChannelPrivate, fakeslack.ParamTS, root); a.Error != fakeslack.ErrChannelNotFound {
 					t.Errorf("%s: error %q, want %q", m, a.Error, fakeslack.ErrChannelNotFound)
 				}
@@ -1420,193 +1402,81 @@ func botFlagOf(tb testing.TB, a answer) (present, isBot bool) {
 func TestDMListScenario_ServesTheDMFamily(t *testing.T) {
 	t.Parallel()
 	sc := fakeslack.DMListScenario()
-	r := newRig(t, fakeslack.Options{Scenario: &sc})
-	owner := fakeslack.UserOwner
-	channelTypes := fakeslack.TypePublicChannel + "," + fakeslack.TypePrivateChannel
-
-	// Each partner: its DM, the DM's message and token, the channels it
-	// is in, and its bot flag (present and value).
-	partners := []struct {
-		user, dm, token string
-		msg             fakeslack.MessageKey
-		// author is the message's `user`; "" for the bot-ID-only one.
-		author      string
-		channels    []string
-		flagPresent bool
-		isBot       bool
+	public, private := testkit.NewSlackBotToken(t), testkit.NewSlackBotToken(t)
+	r := newRig(t, fakeslack.Options{PageSize: 1, Scenario: &sc, Tokens: []fakeslack.Token{
+		{Value: public.Reveal(), Name: "public", TeamID: fakeslack.TeamID, UserID: fakeslack.UserDMBotPublic},
+		{Value: private.Reveal(), Name: "private", TeamID: fakeslack.TeamID, UserID: fakeslack.UserDMBotPrivate},
+	}})
+	secrets := []testkit.TestSecret{public, private}
+	pub := client{tb: t, fake: r.fake, token: public.Reveal(), secrets: secrets}
+	priv := client{tb: t, fake: r.fake, token: private.Reveal(), secrets: secrets}
+	allTypes := strings.Join([]string{fakeslack.TypePublicChannel, fakeslack.TypePrivateChannel, fakeslack.TypeIM, fakeslack.TypeMPIM}, ",")
+	for _, tc := range []struct {
+		c    client
+		want []string
 	}{
-		{fakeslack.UserDMBotPublic, fakeslack.DMBotPublic, fakeslack.TokenDMBotPublic, fakeslack.MsgDMBotPublic, fakeslack.UserDMBotPublic,
-			[]string{fakeslack.ChannelPublic}, true, true},
-		{fakeslack.UserDMBotPrivate, fakeslack.DMBotPrivate, fakeslack.TokenDMBotPrivate, fakeslack.MsgDMBotPrivate, fakeslack.UserDMBotPrivate,
-			[]string{fakeslack.ChannelPrivate}, true, true},
-		{fakeslack.UserDMBotOffAllowlist, fakeslack.DMBotOffAllowlist, fakeslack.TokenDMBotOffAllowlist, fakeslack.MsgDMBotOffAllowlist, fakeslack.UserDMBotOffAllowlist,
-			[]string{fakeslack.ChannelOffAllowlist}, true, true},
-		{fakeslack.UserDMBotUnknownFlag, fakeslack.DMBotUnknownFlag, fakeslack.TokenDMBotUnknownFlag, fakeslack.MsgDMBotUnknownFlag, fakeslack.UserDMBotUnknownFlag,
-			[]string{fakeslack.ChannelPublic}, false, false},
-		{fakeslack.UserDMBotIntegration, fakeslack.DMBotIntegration, fakeslack.TokenDMBotIntegration, fakeslack.MsgDMBotIntegration, "",
-			nil, true, true},
-		{fakeslack.UserDMBotAdd, fakeslack.DMBotAdd, fakeslack.TokenDMBotAdd, fakeslack.MsgDMBotAdd, fakeslack.UserDMBotAdd,
-			nil, true, true},
-		{fakeslack.UserDMNonBot, fakeslack.DMNonBot, fakeslack.TokenDMNonBot, fakeslack.MsgDMNonBot, fakeslack.UserDMNonBot,
-			nil, true, false},
-		{fakeslack.UserDMBotOnlyExcluded, fakeslack.DMBotOnlyExcluded, fakeslack.TokenDMBotOnlyExcluded, fakeslack.MsgDMBotOnlyExcluded, fakeslack.UserDMBotOnlyExcluded,
-			[]string{fakeslack.ChannelPublic}, true, true},
-		// The default scenario's human DM partner, in no channel.
-		{fakeslack.UserDMPartner, fakeslack.DMOwner, fakeslack.TokenDM, fakeslack.MsgDMPartner, fakeslack.UserDMPartner,
-			nil, true, false},
-	}
-
-	// The owner's 1:1 DM listing: every partner's DM and the self-DM,
-	// never the bot-to-bot DM.
-	wantIMs := []string{fakeslack.DMSelf}
-	for _, p := range partners {
-		wantIMs = append(wantIMs, p.dm)
-	}
-	if got := walk(r.c, fakeslack.MethodUsersConversations, channelIDs, fakeslack.ParamTypes, fakeslack.TypeIM).items; !slices.Equal(got, sortedIDs(wantIMs...)) {
-		t.Errorf("owner's im listing %v, want %v", got, sortedIDs(wantIMs...))
-	}
-	if got := walk(r.c, fakeslack.MethodUsersConversations, channelIDs, fakeslack.ParamTypes, fakeslack.TypeMPIM).items; !slices.Equal(got, sortedIDs(fakeslack.GroupDMOwner, fakeslack.GroupDMBots)) {
-		t.Errorf("owner's mpim listing %v, want %v", got, sortedIDs(fakeslack.GroupDMOwner, fakeslack.GroupDMBots))
-	}
-
-	for _, p := range partners {
-		t.Run(p.user, func(t *testing.T) {
-			// The DM's members are exactly its two parties.
-			if got := walk(r.c, fakeslack.MethodConversationsMembers, memberIDs, fakeslack.ParamChannel, p.dm).items; !slices.Equal(got, sortedIDs(owner, p.user)) {
-				t.Errorf("members of %s = %v, want exactly %v", p.dm, got, sortedIDs(owner, p.user))
-			}
-			want := apiConv{ID: p.dm, IsIM: true, IsPrivate: true, IsMember: true, User: p.user}
-			if a := r.c.mustOK(fakeslack.MethodConversationsInfo, fakeslack.ParamChannel, p.dm); a.Channel == nil || *a.Channel != want {
-				t.Errorf("info of %s = %+v, want %+v", p.dm, a.Channel, want)
-			}
-			// Its history holds its message, carrying the DM's token.
-			ts := r.fake.MustTS(t, p.msg)
-			hist := r.c.mustOK(fakeslack.MethodConversationsHistory, fakeslack.ParamChannel, p.dm).Messages
-			found := false
-			for _, m := range hist {
-				if !strings.HasPrefix(m.Text, p.token+" ") {
-					t.Errorf("%s message %s text %q lacks the DM token %q", p.dm, m.TS, m.Text, p.token)
-				}
-				if m.TS == ts {
-					found = true
-					if m.User != p.author {
-						t.Errorf("%s: %s has user %q, want %q", p.dm, p.msg, m.User, p.author)
-					}
-				}
-			}
-			if !found {
-				t.Errorf("%s history %+v lacks %s", p.dm, hist, p.msg)
-			}
-			// The channels the partner is in.
-			if got := walk(r.c, fakeslack.MethodUsersConversations, channelIDs, fakeslack.ParamUser, p.user, fakeslack.ParamTypes, channelTypes).items; !slices.Equal(got, sortedIDs(p.channels...)) {
-				t.Errorf("channels of %s = %v, want %v", p.user, got, sortedIDs(p.channels...))
-			}
-			// The bot flag; an unknown one has no `is_bot` key at all.
-			a := r.c.mustOK(fakeslack.MethodUsersInfo, fakeslack.ParamUser, p.user)
-			if present, isBot := botFlagOf(t, a); present != p.flagPresent || isBot != p.isBot {
-				t.Errorf("users.info %s is_bot present %v value %v, want present %v value %v (record %s)",
-					p.user, present, isBot, p.flagPresent, p.isBot, a.raw)
-			}
-		})
-	}
-
-	t.Run("integration-style bot", func(t *testing.T) {
-		m := r.c.mustOK(fakeslack.MethodConversationsHistory, fakeslack.ParamChannel, fakeslack.DMBotIntegration).Messages
-		if len(m) != 1 || m[0].User != "" || m[0].BotID != fakeslack.BotDMIntegration || m[0].Subtype != fakeslack.SubtypeBotMessage {
-			t.Errorf("integration DM history %+v, want one bot-ID-only message of %s", m, fakeslack.BotDMIntegration)
-		}
-		if b := r.c.mustOK(fakeslack.MethodBotsInfo, fakeslack.ParamBot, fakeslack.BotDMIntegration).Bot; b == nil || b.UserID != fakeslack.UserDMBotIntegration || b.Name != fakeslack.BotDMIntegrationName {
-			t.Errorf("bots.info %s = %+v, want user %s", fakeslack.BotDMIntegration, b, fakeslack.UserDMBotIntegration)
-		}
-		if u := r.c.mustOK(fakeslack.MethodUsersInfo, fakeslack.ParamUser, fakeslack.UserDMBotIntegration).userObject(t); u.Profile.BotID != fakeslack.BotDMIntegration {
-			t.Errorf("users.info %s profile.bot_id %q, want %s", fakeslack.UserDMBotIntegration, u.Profile.BotID, fakeslack.BotDMIntegration)
-		}
-	})
-
-	t.Run("roster bot is in a channel and has no DM", func(t *testing.T) {
-		got := walk(r.c, fakeslack.MethodUsersConversations, channelIDs, fakeslack.ParamUser, fakeslack.UserDMBotRoster,
-			fakeslack.ParamTypes, channelTypes+","+fakeslack.TypeIM+","+fakeslack.TypeMPIM).items
-		if !slices.Equal(got, []string{fakeslack.ChannelPublic}) {
-			t.Errorf("conversations of %s = %v, want [%s]", fakeslack.UserDMBotRoster, got, fakeslack.ChannelPublic)
-		}
-		if present, isBot := botFlagOf(t, r.c.mustOK(fakeslack.MethodUsersInfo, fakeslack.ParamUser, fakeslack.UserDMBotRoster)); !present || !isBot {
-			t.Errorf("%s is_bot present %v value %v, want true", fakeslack.UserDMBotRoster, present, isBot)
-		}
-	})
-
-	t.Run("self-DM", func(t *testing.T) {
-		// One party, the owner: members answer it once, and the
-		// conversation's `user` is the owner.
-		if got := walk(r.c, fakeslack.MethodConversationsMembers, memberIDs, fakeslack.ParamChannel, fakeslack.DMSelf).items; !slices.Equal(got, []string{owner}) {
-			t.Errorf("members of the self-DM = %v, want [%s]", got, owner)
-		}
-		want := apiConv{ID: fakeslack.DMSelf, IsIM: true, IsPrivate: true, IsMember: true, User: owner}
-		if a := r.c.mustOK(fakeslack.MethodConversationsInfo, fakeslack.ParamChannel, fakeslack.DMSelf); a.Channel == nil || *a.Channel != want {
-			t.Errorf("info of the self-DM = %+v, want %+v", a.Channel, want)
-		}
-		m := r.c.mustOK(fakeslack.MethodConversationsHistory, fakeslack.ParamChannel, fakeslack.DMSelf).Messages
-		if len(m) != 1 || m[0].User != owner || m[0].TS != r.fake.MustTS(t, fakeslack.MsgDMSelf) || !strings.HasPrefix(m[0].Text, fakeslack.TokenDMSelf+" ") {
-			t.Errorf("self-DM history %+v, want %s by the owner", m, fakeslack.MsgDMSelf)
-		}
-	})
-
-	t.Run("bot-to-bot DM is invisible to the owner", func(t *testing.T) {
-		for _, m := range []string{fakeslack.MethodConversationsHistory, fakeslack.MethodConversationsMembers, fakeslack.MethodConversationsInfo} {
-			if a := r.c.call(m, fakeslack.ParamChannel, fakeslack.DMBotToBot); a.Error != fakeslack.ErrChannelNotFound {
-				t.Errorf("%s of the bot-to-bot DM: error %q, want %q", m, a.Error, fakeslack.ErrChannelNotFound)
-			}
-		}
-		// Not listed for either bot either: the owner shares no
-		// membership in it.
-		for _, u := range []string{fakeslack.UserDMBotPublic, fakeslack.UserDMBotPrivate} {
-			got := walk(r.c, fakeslack.MethodUsersConversations, channelIDs, fakeslack.ParamUser, u, fakeslack.ParamTypes, fakeslack.TypeIM).items
-			if slices.Contains(got, fakeslack.DMBotToBot) {
-				t.Errorf("users.conversations of %s lists the bot-to-bot DM: %v", u, got)
-			}
-		}
-		// The scenario does hold it, with its two bots.
-		if got := r.fake.Members(t, fakeslack.DMBotToBot); !slices.Equal(got, sortedIDs(fakeslack.UserDMBotPublic, fakeslack.UserDMBotPrivate)) {
-			t.Errorf("bot-to-bot DM members %v", got)
-		}
-		if _, ok := r.fake.TS(t, fakeslack.MsgDMBotToBot); !ok {
-			t.Errorf("%s is not revealed", fakeslack.MsgDMBotToBot)
-		}
-	})
-
-	t.Run("group DM with two bots", func(t *testing.T) {
-		want := apiConv{ID: fakeslack.GroupDMBots, Name: fakeslack.GroupDMBotsName, IsMPIM: true, IsPrivate: true, IsMember: true}
-		if a := r.c.mustOK(fakeslack.MethodConversationsInfo, fakeslack.ParamChannel, fakeslack.GroupDMBots); a.Channel == nil || *a.Channel != want {
-			t.Errorf("info of %s = %+v, want %+v", fakeslack.GroupDMBots, a.Channel, want)
-		}
-		if got, w := walk(r.c, fakeslack.MethodConversationsMembers, memberIDs, fakeslack.ParamChannel, fakeslack.GroupDMBots).items,
-			sortedIDs(owner, fakeslack.UserDMBotPublic, fakeslack.UserDMBotPrivate); !slices.Equal(got, w) {
-			t.Errorf("members of %s = %v, want %v", fakeslack.GroupDMBots, got, w)
-		}
-	})
-
-	// The default scenario holds none of the family: none of its users
-	// is a member of any default conversation, and no default user has
-	// an unknown bot flag.
-	def := fakeslack.DefaultScenario()
-	family := map[string]bool{}
-	for _, u := range sc.Users[len(def.Users):] {
-		family[u.ID] = true
-	}
-	if len(family) == 0 || len(sc.Conversations) <= len(def.Conversations) {
-		t.Fatalf("fixture: DMListScenario adds no user or conversation")
-	}
-	for _, u := range def.Users {
-		if family[u.ID] || u.BotFlagAbsent {
-			t.Errorf("DefaultScenario holds DM-family user %s", u.ID)
+		{pub, sortedIDs(fakeslack.ChannelPublic, fakeslack.DMBotPublic, fakeslack.DMNonBot, fakeslack.DMBotToBot, fakeslack.GroupDMBots)},
+		{priv, sortedIDs(fakeslack.ChannelPrivate, fakeslack.DMBotPrivate, fakeslack.DMBotToBot, fakeslack.GroupDMBots)},
+	} {
+		if got := walk(tc.c, fakeslack.MethodUsersConversations, channelIDs, fakeslack.ParamTypes, allTypes).items; !slices.Equal(got, tc.want) {
+			t.Errorf("Reader listing %v, want %v", got, tc.want)
 		}
 	}
-	for _, c := range def.Conversations {
-		for _, m := range c.Members {
-			if family[m] {
-				t.Errorf("DefaultScenario conversation %s holds DM-family member %s", c.ID, m)
-			}
+	for _, tc := range []struct {
+		c                              client
+		reader, partner, dm, textToken string
+		msg                            fakeslack.MessageKey
+		author                         string
+	}{
+		{pub, fakeslack.UserDMBotPublic, fakeslack.UserOwner, fakeslack.DMBotPublic, fakeslack.TokenDMBotPublic, fakeslack.MsgDMBotPublic, fakeslack.UserDMBotPublic},
+		{priv, fakeslack.UserDMBotPrivate, fakeslack.UserOwner, fakeslack.DMBotPrivate, fakeslack.TokenDMBotPrivate, fakeslack.MsgDMBotPrivate, fakeslack.UserDMBotPrivate},
+		{pub, fakeslack.UserDMBotPublic, fakeslack.UserDMNonBot, fakeslack.DMNonBot, fakeslack.TokenDMNonBot, fakeslack.MsgDMNonBot, fakeslack.UserDMNonBot},
+		{pub, fakeslack.UserDMBotPublic, fakeslack.UserDMBotPrivate, fakeslack.DMBotToBot, fakeslack.TokenDMBotToBot, fakeslack.MsgDMBotToBot, fakeslack.UserDMBotPublic},
+		{priv, fakeslack.UserDMBotPrivate, fakeslack.UserDMBotPublic, fakeslack.DMBotToBot, fakeslack.TokenDMBotToBot, fakeslack.MsgDMBotToBot, fakeslack.UserDMBotPublic},
+	} {
+		if got := walk(tc.c, fakeslack.MethodConversationsMembers, memberIDs, fakeslack.ParamChannel, tc.dm).items; !slices.Equal(got, sortedIDs(tc.reader, tc.partner)) {
+			t.Errorf("DM %s members %v, want its two parties", tc.dm, got)
+		}
+		want := apiConv{ID: tc.dm, IsIM: true, IsPrivate: true, IsMember: true, User: tc.partner}
+		if got := listedConversation(tc.c, tc.dm); got != want {
+			t.Errorf("DM %s descriptor %+v, want %+v", tc.dm, got, want)
+		}
+		m := tc.c.mustOK(fakeslack.MethodConversationsHistory, fakeslack.ParamChannel, tc.dm).Messages
+		if len(m) != 1 || m[0].TS != r.fake.MustTS(t, tc.msg) || m[0].User != tc.author || !strings.HasPrefix(m[0].Text, tc.textToken+" ") {
+			t.Errorf("DM %s history %+v, want its fixture message and author", tc.dm, m)
 		}
 	}
+	for _, c := range []client{pub, priv} {
+		want := sortedIDs(fakeslack.UserOwner, fakeslack.UserDMBotPublic, fakeslack.UserDMBotPrivate)
+		if got := walk(c, fakeslack.MethodConversationsMembers, memberIDs, fakeslack.ParamChannel, fakeslack.GroupDMBots).items; !slices.Equal(got, want) {
+			t.Errorf("group-DM members %v, want %v", got, want)
+		}
+	}
+	// Directory lookups remain available even for people/bots outside the Reader listing.
+	for _, tc := range []struct {
+		user         string
+		present, bot bool
+	}{
+		{fakeslack.UserDMBotPublic, true, true},
+		{fakeslack.UserDMBotPrivate, true, true},
+		{fakeslack.UserDMBotUnknownFlag, false, false},
+		{fakeslack.UserDMBotIntegration, true, true},
+		{fakeslack.UserDMBotAdd, true, true},
+		{fakeslack.UserDMNonBot, true, false},
+		{fakeslack.UserDMPartner, true, false},
+		{fakeslack.UserDMBotRoster, true, true},
+	} {
+		if present, bot := botFlagOf(t, pub.mustOK(fakeslack.MethodUsersInfo, fakeslack.ParamUser, tc.user)); present != tc.present || bot != tc.bot {
+			t.Errorf("user %s bot flag present=%v value=%v, want %v/%v", tc.user, present, bot, tc.present, tc.bot)
+		}
+	}
+	if b := pub.mustOK(fakeslack.MethodBotsInfo, fakeslack.ParamBot, fakeslack.BotDMIntegration).Bot; b == nil || b.UserID != fakeslack.UserDMBotIntegration || b.Name != fakeslack.BotDMIntegrationName {
+		t.Errorf("integration bot descriptor %+v", b)
+	}
+	if u := pub.mustOK(fakeslack.MethodUsersInfo, fakeslack.ParamUser, fakeslack.UserDMBotIntegration).userObject(t); u.Profile.BotID != fakeslack.BotDMIntegration {
+		t.Errorf("integration profile bot ID %s", u.Profile.BotID)
+	}
+	testkit.AssertNoSecrets(t, "DM observations", []byte(fmt.Sprint(r.fake.Requests())), secrets...)
 }
 
 func TestObservation_TypesRecordedVerbatim(t *testing.T) {
@@ -1950,84 +1820,30 @@ func TestRescanScenario_PlacesTheFamilyAgainstTheWindow(t *testing.T) {
 	}
 }
 
-func TestUsersConversations_NonPublicListedOnlyWhenTheOwnerIsAMember(t *testing.T) {
-	t.Parallel()
-	allTypes := strings.Join([]string{fakeslack.TypePublicChannel, fakeslack.TypePrivateChannel, fakeslack.TypeIM, fakeslack.TypeMPIM}, ",")
-	cases := []struct {
-		name  string
-		setup func(t *testing.T, f *fakeslack.Server)
-		user  string
-		want  []string
-	}{
-		{
-			name: "another user's private channel the owner shares", setup: func(*testing.T, *fakeslack.Server) {},
-			user: fakeslack.UserRealOnly,
-			want: sortedIDs(fakeslack.ChannelPublic, fakeslack.ChannelOffAllowlist, fakeslack.ChannelPrivate),
-		},
-		{
-			// Public channels stay listed whatever the owner's membership;
-			// the private one drops out.
-			name: "the owner left the private channel and a public one",
-			setup: func(t *testing.T, f *fakeslack.Server) {
-				f.RemoveMember(t, fakeslack.ChannelPrivate, fakeslack.UserOwner)
-				f.RemoveMember(t, fakeslack.ChannelOffAllowlist, fakeslack.UserOwner)
-			},
-			user: fakeslack.UserRealOnly,
-			want: sortedIDs(fakeslack.ChannelPublic, fakeslack.ChannelOffAllowlist),
-		},
-		{
-			// The new owner shares the DM and the group DM with the old
-			// owner, not the private channel.
-			name:  "the previous owner seen by a new owner",
-			setup: func(t *testing.T, f *fakeslack.Server) { f.SetOwner(t, fakeslack.UserDMPartner) },
-			user:  fakeslack.UserOwner,
-			want:  sortedIDs(fakeslack.ChannelPublic, fakeslack.ChannelOffAllowlist, fakeslack.DMOwner, fakeslack.GroupDMOwner),
-		},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			r := newRig(t, fakeslack.Options{})
-			tc.setup(t, r.fake)
-			got := walk(r.c, fakeslack.MethodUsersConversations, channelIDs, fakeslack.ParamUser, tc.user, fakeslack.ParamTypes, allTypes).items
-			if !slices.Equal(got, tc.want) {
-				t.Errorf("users.conversations of %s = %v, want %v", tc.user, got, tc.want)
-			}
-		})
-	}
-}
-
 func TestMethods_ResponseShapes(t *testing.T) {
 	t.Parallel()
 	r := newRig(t, fakeslack.Options{})
 	t.Run("auth.test", func(t *testing.T) {
 		a := r.c.mustOK(fakeslack.MethodAuthTest)
 		var user string
-		if err := json.Unmarshal(a.User, &user); err != nil || user != fakeslack.OwnerUsername || a.UserID != fakeslack.UserOwner || a.TeamID != fakeslack.TeamID {
+		if err := json.Unmarshal(a.User, &user); err != nil || user != fakeslack.BotUserUsername || a.UserID != fakeslack.UserBot || a.TeamID != fakeslack.TeamID {
 			t.Errorf("auth.test user %q user_id %q team_id %q", user, a.UserID, a.TeamID)
 		}
 	})
-	t.Run("conversations.info kind flags", func(t *testing.T) {
-		cases := []struct {
-			id   string
-			want apiConv
-		}{
-			{fakeslack.ChannelPublic, apiConv{ID: fakeslack.ChannelPublic, Name: fakeslack.ChannelPublicName, IsChannel: true, IsMember: true}},
-			// A legacy (G-prefixed) private channel is a group, not a
-			// channel; is_private is the flag to classify by.
-			{fakeslack.ChannelPrivate, apiConv{ID: fakeslack.ChannelPrivate, Name: fakeslack.ChannelPrivateName, IsGroup: true, IsPrivate: true, IsMember: true}},
-			{fakeslack.DMOwner, apiConv{ID: fakeslack.DMOwner, IsIM: true, IsPrivate: true, IsMember: true, User: fakeslack.UserDMPartner}},
-			{fakeslack.GroupDMOwner, apiConv{ID: fakeslack.GroupDMOwner, Name: fakeslack.GroupDMOwnerName, IsMPIM: true, IsPrivate: true, IsMember: true}},
-		}
-		for _, tc := range cases {
-			if a := r.c.mustOK(fakeslack.MethodConversationsInfo, fakeslack.ParamChannel, tc.id); a.Channel == nil || *a.Channel != tc.want {
-				t.Errorf("%s: %+v, want %+v", tc.id, a.Channel, tc.want)
+	t.Run("Reader listing kind flags", func(t *testing.T) {
+		_, clients := newBotRig(t, fakeslack.Options{})
+		for _, want := range []apiConv{
+			{ID: fakeslack.ChannelPublic, Name: fakeslack.ChannelPublicName, IsChannel: true, IsMember: true},
+			{ID: fakeslack.ChannelPrivate, Name: fakeslack.ChannelPrivateName, IsGroup: true, IsPrivate: true, IsMember: true},
+			{ID: fakeslack.DMBotPublic, IsIM: true, IsPrivate: true, IsMember: true, User: fakeslack.UserOwner},
+			{ID: fakeslack.GroupDMBots, Name: fakeslack.GroupDMBotsName, IsMPIM: true, IsPrivate: true, IsMember: true},
+		} {
+			if got := listedConversation(clients["first"], want.ID); got != want {
+				t.Errorf("%s: %+v, want %+v", want.ID, got, want)
 			}
 		}
 	})
 	t.Run("a C-prefixed private channel is a channel, not a group", func(t *testing.T) {
-		// A variant scenario makes the C-prefixed ChannelOffAllowlist
-		// private: a private channel created since March 2021.
 		sc := fakeslack.DefaultScenario()
 		i := slices.IndexFunc(sc.Conversations, func(c fakeslack.Conversation) bool { return c.ID == fakeslack.ChannelOffAllowlist })
 		if i < 0 || strings.HasPrefix(fakeslack.ChannelOffAllowlist, fakeslack.LegacyPrivatePrefix) {
@@ -2035,9 +1851,10 @@ func TestMethods_ResponseShapes(t *testing.T) {
 		}
 		sc.Conversations[i].Kind = fakeslack.KindPrivate
 		v := newRig(t, fakeslack.Options{Scenario: &sc})
+		v.fake.AddMember(t, fakeslack.ChannelOffAllowlist, fakeslack.UserBot)
 		want := apiConv{ID: fakeslack.ChannelOffAllowlist, Name: fakeslack.ChannelOffAllowlistName, IsChannel: true, IsPrivate: true, IsMember: true}
-		if a := v.c.mustOK(fakeslack.MethodConversationsInfo, fakeslack.ParamChannel, fakeslack.ChannelOffAllowlist); a.Channel == nil || *a.Channel != want {
-			t.Errorf("%s: %+v, want %+v", fakeslack.ChannelOffAllowlist, a.Channel, want)
+		if got := listedConversation(v.c, want.ID); got != want {
+			t.Errorf("%s: %+v, want %+v", want.ID, got, want)
 		}
 	})
 	t.Run("users.info name fields", func(t *testing.T) {
@@ -2120,24 +1937,6 @@ func TestMethods_ResponseShapes(t *testing.T) {
 			}
 		}
 	})
-	t.Run("users.conversations types filter", func(t *testing.T) {
-		cases := []struct {
-			args []string
-			want []string
-		}{
-			{nil, []string{fakeslack.ChannelPublic, fakeslack.ChannelOffAllowlist}},
-			{[]string{fakeslack.ParamTypes, fakeslack.TypePrivateChannel}, []string{fakeslack.ChannelPrivate}},
-			{[]string{fakeslack.ParamTypes, fakeslack.TypeIM}, []string{fakeslack.DMOwner}},
-			{[]string{fakeslack.ParamTypes, fakeslack.TypeMPIM}, []string{fakeslack.GroupDMOwner}},
-			{[]string{fakeslack.ParamUser, fakeslack.UserDMPartner, fakeslack.ParamTypes, fakeslack.TypeIM + "," + fakeslack.TypeMPIM},
-				sortedIDs(fakeslack.DMOwner, fakeslack.GroupDMOwner)},
-		}
-		for _, tc := range cases {
-			if got := walk(r.c, fakeslack.MethodUsersConversations, channelIDs, tc.args...).items; !slices.Equal(got, tc.want) {
-				t.Errorf("%v: %v, want %v", tc.args, got, tc.want)
-			}
-		}
-	})
 	t.Run("replies of any ts in a thread is the whole thread", func(t *testing.T) {
 		want := walk(r.c, fakeslack.MethodConversationsReplies, messageTS,
 			fakeslack.ParamChannel, fakeslack.ChannelPublic, fakeslack.ParamTS, r.fake.MustTS(t, fakeslack.MsgThreadRecent)).items
@@ -2199,7 +1998,6 @@ func TestMethods_ResponseShapes(t *testing.T) {
 			want         string
 		}{
 			{"history of an unknown channel", fakeslack.MethodConversationsHistory, []string{fakeslack.ParamChannel, fakeslack.ChannelUnknown}, fakeslack.ErrChannelNotFound},
-			{"info of an unknown channel", fakeslack.MethodConversationsInfo, []string{fakeslack.ParamChannel, fakeslack.ChannelUnknown}, fakeslack.ErrChannelNotFound},
 			{"members of an unknown channel", fakeslack.MethodConversationsMembers, []string{fakeslack.ParamChannel, fakeslack.ChannelUnknown}, fakeslack.ErrChannelNotFound},
 			{"users.info of an unknown user", fakeslack.MethodUsersInfo, []string{fakeslack.ParamUser, fakeslack.UserUnknown}, fakeslack.ErrUserNotFound},
 			{"bots.info of an unknown bot", fakeslack.MethodBotsInfo, []string{fakeslack.ParamBot, fakeslack.BotUnknown}, fakeslack.ErrBotNotFound},
@@ -2215,7 +2013,6 @@ func TestMethods_ResponseShapes(t *testing.T) {
 			{"history forward (only oldest) with a backward cursor", fakeslack.MethodConversationsHistory, []string{fakeslack.ParamChannel, fakeslack.ChannelPublic, fakeslack.ParamOldest, oldestTS, fakeslack.ParamCursor, historyCursor}, fakeslack.ErrInvalidCursor},
 			{"members with a history cursor", fakeslack.MethodConversationsMembers, []string{fakeslack.ParamChannel, fakeslack.ChannelPublic, fakeslack.ParamCursor, historyCursor}, fakeslack.ErrInvalidCursor},
 			{"users.conversations with an unknown type", fakeslack.MethodUsersConversations, []string{fakeslack.ParamTypes, "channels"}, fakeslack.ErrInvalidTypes},
-			{"users.conversations of an unknown user", fakeslack.MethodUsersConversations, []string{fakeslack.ParamUser, fakeslack.UserUnknown}, fakeslack.ErrUserNotFound},
 		}
 		for _, tc := range cases {
 			if a := r.c.call(tc.method, tc.args...); a.status != http.StatusOK || a.OK || a.Error != tc.want {
@@ -2271,10 +2068,10 @@ func TestControls_FailTheTestOnMisuse(t *testing.T) {
 	clock := testkit.NewTestClock(time.Time{})
 	badScenario := fakeslack.DefaultScenario()
 	badScenario.Conversations[0].Members = append(badScenario.Conversations[0].Members, fakeslack.UserUnknown)
-	revoked := r.token.Reveal()
+	credential := fakeslack.Token{Value: r.token.Reveal(), Name: "reader", TeamID: fakeslack.TeamID, UserID: fakeslack.UserBot}
 	const deleted = fakeslack.MsgLateRoot
 	r.fake.DeleteMessage(t, deleted)
-	r.fake.RevokeToken(t)
+	r.fake.RevokeNamedToken(t, "reader")
 	type misuse struct {
 		name string
 		fn   func(tb testing.TB)
@@ -2282,10 +2079,10 @@ func TestControls_FailTheTestOnMisuse(t *testing.T) {
 	cases := []misuse{
 		{"Start without a token", func(tb testing.TB) { fakeslack.Start(tb, fakeslack.Options{Now: clock.Now}) }},
 		{"Start without a clock", func(tb testing.TB) {
-			fakeslack.Start(tb, fakeslack.Options{Token: testkit.NewSlackUserToken(t).Reveal()})
+			fakeslack.Start(tb, fakeslack.Options{Tokens: []fakeslack.Token{credential}})
 		}},
 		{"Start with an inconsistent scenario", func(tb testing.TB) {
-			fakeslack.Start(tb, fakeslack.Options{Token: testkit.NewSlackUserToken(t).Reveal(), Now: clock.Now, Scenario: &badScenario})
+			fakeslack.Start(tb, fakeslack.Options{Tokens: []fakeslack.Token{credential}, Now: clock.Now, Scenario: &badScenario})
 		}},
 		{"TS of an unknown key", func(tb testing.TB) { r.fake.TS(tb, "selftest-no-such-key") }},
 		{"MustTS of an unrevealed message", func(tb testing.TB) { r.fake.MustTS(tb, fakeslack.MsgPhaseTopLevel) }},
@@ -2297,7 +2094,7 @@ func TestControls_FailTheTestOnMisuse(t *testing.T) {
 		{"SetConversationError without a code", func(tb testing.TB) {
 			r.fake.SetConversationError(tb, fakeslack.MethodConversationsHistory, fakeslack.ChannelPublic, "")
 		}},
-		{"AcceptToken of a revoked token", func(tb testing.TB) { r.fake.AcceptToken(tb, revoked) }},
+		{"AcceptBotToken of a revoked token", func(tb testing.TB) { r.fake.AcceptBotToken(tb, credential) }},
 		{"SetConversationError on a method not served", func(tb testing.TB) {
 			r.fake.SetConversationError(tb, "chat.postMessage", fakeslack.ChannelPublic, fakeslack.ErrNotInChannel)
 		}},
@@ -2403,7 +2200,7 @@ func newBotRig(t *testing.T, opts fakeslack.Options) (*rig, map[string]client) {
 	}
 	var secrets []testkit.TestSecret
 	for _, id := range identities {
-		secret := testkit.NewSlackWrongShapeToken(t, testkit.SlackTokenBot)
+		secret := testkit.NewSlackBotToken(t)
 		secrets = append(secrets, secret)
 		opts.Tokens = append(opts.Tokens, fakeslack.Token{Value: secret.Reveal(), Name: id.name, UserID: id.user, TeamID: id.team})
 		token := opts.Tokens[len(opts.Tokens)-1]
@@ -2430,7 +2227,7 @@ func newBotRig(t *testing.T, opts fakeslack.Options) (*rig, map[string]client) {
 
 func TestBotTokens_IdentityListingsAndWorkspaceIsolation(t *testing.T) {
 	t.Parallel()
-	r, clients := newBotRig(t, fakeslack.Options{PageSize: 2})
+	_, clients := newBotRig(t, fakeslack.Options{PageSize: 2})
 	allTypes := strings.Join([]string{fakeslack.TypePublicChannel, fakeslack.TypePrivateChannel, fakeslack.TypeIM, fakeslack.TypeMPIM}, ",")
 	for _, tc := range []struct {
 		name, user, team string
@@ -2472,27 +2269,16 @@ func TestBotTokens_IdentityListingsAndWorkspaceIsolation(t *testing.T) {
 		{"second", fakeslack.DMBotToBot, fakeslack.UserDMBotPublic},
 		{"first", fakeslack.BotDMSelf, fakeslack.UserDMBotPublic},
 	} {
-		a := clients[tc.name].mustOK(fakeslack.MethodConversationsInfo, fakeslack.ParamChannel, tc.channel)
-		if a.Channel == nil || !a.Channel.IsIM || !a.Channel.IsPrivate || !a.Channel.IsMember || a.Channel.User != tc.partner {
-			t.Errorf("%s DM info = %+v, want partner %s", tc.name, a.Channel, tc.partner)
+		got := listedConversation(clients[tc.name], tc.channel)
+		if !got.IsIM || !got.IsPrivate || !got.IsMember || got.User != tc.partner {
+			t.Errorf("%s DM descriptor = %+v, want partner %s", tc.name, got, tc.partner)
 		}
-		walk(clients[tc.name], fakeslack.MethodUsersConversations, func(a answer) []string {
-			for _, conv := range a.Channels {
-				if conv.ID == tc.channel && conv.User != tc.partner {
-					t.Errorf("listed DM partner = %s, want %s", conv.User, tc.partner)
-				}
-			}
-			return channelIDs(a)
-		}, fakeslack.ParamTypes, fakeslack.TypeIM, fakeslack.ParamLimit, "200")
 	}
-	archived := clients["first"].mustOK(fakeslack.MethodConversationsInfo, fakeslack.ParamChannel, fakeslack.BotChannelArchived)
-	if !archived.Channel.IsArchived {
+	if got := walk(clients["first"], fakeslack.MethodConversationsMembers, memberIDs, fakeslack.ParamChannel, fakeslack.BotDMSelf).items; !slices.Equal(got, []string{fakeslack.UserDMBotPublic}) {
+		t.Errorf("self-DM members = %v, want the Reader once", got)
+	}
+	if !listedConversation(clients["first"], fakeslack.BotChannelArchived).IsArchived {
 		t.Error("archived flag absent")
-	}
-	private := clients["first"].mustOK(fakeslack.MethodConversationsInfo, fakeslack.ParamChannel, fakeslack.ChannelPrivate)
-	group := clients["first"].mustOK(fakeslack.MethodConversationsInfo, fakeslack.ParamChannel, fakeslack.GroupDMBots)
-	if !private.Channel.IsGroup || private.Channel.IsChannel || !private.Channel.IsPrivate || !group.Channel.IsMPIM || !group.Channel.IsPrivate {
-		t.Error("private/group kind flags changed")
 	}
 	// A directory lookup needs no shared conversation, but cannot cross a team.
 	for _, name := range []string{"first", "alias", "second"} {
@@ -2528,19 +2314,13 @@ func TestBotTokens_IdentityListingsAndWorkspaceIsolation(t *testing.T) {
 		{"first", fakeslack.BotWorkspaceChannel, fakeslack.ErrChannelNotFound},
 		{"foreign", fakeslack.ChannelPrivate, fakeslack.ErrChannelNotFound},
 	} {
-		for _, method := range []string{fakeslack.MethodConversationsHistory, fakeslack.MethodConversationsReplies, fakeslack.MethodConversationsMembers, fakeslack.MethodConversationsInfo} {
+		for _, method := range []string{fakeslack.MethodConversationsHistory, fakeslack.MethodConversationsReplies, fakeslack.MethodConversationsMembers} {
 			if a := clients[tc.name].call(method, fakeslack.ParamChannel, tc.channel); a.Error != tc.code {
 				t.Errorf("%s %s = %s, want %s", tc.name, method, a.Error, tc.code)
 			}
 		}
 	}
-	// Mixed setup still gives owner tokens public-channel access without membership.
-	r.fake.AcceptToken(t, r.token.Reveal())
-	r.c.mustOK(fakeslack.MethodConversationsHistory, fakeslack.ParamChannel, fakeslack.BotChannelExclusive)
-	r.fake.SetOwner(t, fakeslack.UserDMPartner)
-	if a := clients["first"].mustOK(fakeslack.MethodAuthTest); a.UserID != fakeslack.UserDMBotPublic {
-		t.Error("legacy owner changed bot identity")
-	}
+
 }
 
 func TestBotTokens_PagingCursorBindingAndRuntimeChanges(t *testing.T) {
@@ -2549,8 +2329,10 @@ func TestBotTokens_PagingCursorBindingAndRuntimeChanges(t *testing.T) {
 	if got := walk(clients["first"], fakeslack.MethodConversationsMembers, memberIDs, fakeslack.ParamChannel, fakeslack.ChannelPublic).items; !slices.Equal(got, sortedIDs(fakeslack.BotPublicMembers...)) {
 		t.Errorf("complete channel roster = %v, want %v", got, sortedIDs(fakeslack.BotPublicMembers...))
 	}
+	publicHistory := append(historyTS(t, r.fake, fakeslack.ChannelPublic), r.fake.MustTS(t, fakeslack.MsgDMZeroVisiblePoster))
+	slices.SortFunc(publicHistory, func(a, b string) int { return strings.Compare(b, a) })
 	root := r.fake.MustTS(t, fakeslack.MsgThreadRecent)
-	replacement := testkit.NewSlackWrongShapeToken(t, testkit.SlackTokenBot)
+	replacement := testkit.NewSlackBotToken(t)
 	for _, tc := range []struct {
 		method string
 		items  func(answer) []string
@@ -2558,7 +2340,7 @@ func TestBotTokens_PagingCursorBindingAndRuntimeChanges(t *testing.T) {
 		want   []string
 	}{
 		{fakeslack.MethodUsersConversations, channelIDs, []string{fakeslack.ParamTypes, fakeslack.TypePublicChannel}, sortedIDs(fakeslack.ChannelPublic, fakeslack.BotChannelArchived, fakeslack.BotChannelExclusive)},
-		{fakeslack.MethodConversationsHistory, messageTS, []string{fakeslack.ParamChannel, fakeslack.ChannelPublic}, historyTS(t, r.fake, fakeslack.ChannelPublic)},
+		{fakeslack.MethodConversationsHistory, messageTS, []string{fakeslack.ParamChannel, fakeslack.ChannelPublic}, publicHistory},
 		{fakeslack.MethodConversationsReplies, messageTS, []string{fakeslack.ParamChannel, fakeslack.ChannelPublic, fakeslack.ParamTS, root}, nil},
 		{fakeslack.MethodConversationsMembers, memberIDs, []string{fakeslack.ParamChannel, fakeslack.GroupDMBots}, sortedIDs(fakeslack.UserOwner, fakeslack.UserDMBotPublic, fakeslack.UserDMBotPrivate)},
 	} {
@@ -2601,7 +2383,7 @@ func TestBotTokens_PagingCursorBindingAndRuntimeChanges(t *testing.T) {
 		}
 		// A fresh credential for the same bot never inherits this cursor.
 		name := "replacement-" + tc.method
-		fresh := testkit.NewSlackWrongShapeToken(t, testkit.SlackTokenBot)
+		fresh := testkit.NewSlackBotToken(t)
 		r.fake.AcceptBotToken(t, fakeslack.Token{Value: fresh.Reveal(), Name: name, TeamID: fakeslack.TeamID, UserID: fakeslack.UserDMBotPublic})
 		c := client{tb: t, fake: r.fake, token: fresh.Reveal(), secrets: []testkit.TestSecret{fresh}}
 		if a := c.call(tc.method, args...); a.Error != fakeslack.ErrInvalidCursor {
@@ -2813,7 +2595,7 @@ func TestBotTokens_ConcurrentIdentityAndObservation(t *testing.T) {
 	}
 	wg.Wait()
 	r.clock.Advance(time.Minute)
-	unknown := testkit.NewSlackWrongShapeToken(t, testkit.SlackTokenBot)
+	unknown := testkit.NewSlackBotToken(t)
 	c := client{tb: t, fake: r.fake, token: unknown.Reveal(), secrets: []testkit.TestSecret{unknown}}
 	if a := c.call(fakeslack.MethodAuthTest); a.Error != fakeslack.ErrInvalidAuth {
 		t.Error("unknown token accepted")
@@ -2876,15 +2658,15 @@ func TestBotTokens_ConcurrentIdentityAndObservation(t *testing.T) {
 	}
 }
 
-// Credential-bearing containers must also protect legacy credentials and
+// Credential-bearing containers must protect Reader credentials and
 // authentication map keys when a diagnostic formats the whole setup or server.
 func TestCredentialContainers_Diagnostics(t *testing.T) {
 	t.Parallel()
 	r := newRig(t, fakeslack.Options{})
-	bot := testkit.NewSlackWrongShapeToken(t, testkit.SlackTokenBot)
-	token := fakeslack.Token{Value: bot.Reveal(), Name: "reader", TeamID: fakeslack.TeamID, UserID: fakeslack.UserBot}
+	bot := testkit.NewSlackBotToken(t)
+	token := fakeslack.Token{Value: bot.Reveal(), Name: "other-reader", TeamID: fakeslack.TeamID, UserID: fakeslack.UserBot}
 	r.fake.AcceptBotToken(t, token)
-	opts := fakeslack.Options{Token: r.token.Reveal(), Tokens: []fakeslack.Token{token}}
+	opts := fakeslack.Options{Tokens: []fakeslack.Token{token, {Value: r.token.Reveal(), Name: "reader", TeamID: fakeslack.TeamID, UserID: fakeslack.UserBot}}}
 	for _, value := range []any{opts, &opts, r.fake, []any{opts, r.fake}, struct{ Options fakeslack.Options }{opts}} {
 		for _, format := range []string{"%v", "%+v", "%#v", "%d", "%+020.3d", "%f", "%x", "%q"} {
 			testkit.AssertNoSecrets(t, "credential container diagnostics "+format, []byte(fmt.Sprintf(format, value)), r.token, bot)

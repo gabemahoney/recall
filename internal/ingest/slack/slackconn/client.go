@@ -22,9 +22,9 @@ import (
 // a test (serve's loopback-only override).
 const ProductionBaseURL = "https://slack.com/api/"
 
-// UserTokenPrefix is the prefix of a Slack user token, the only token
+// BotTokenPrefix is the prefix of a Slack bot token, the only token
 // kind the connector accepts.
-const UserTokenPrefix = "xoxp-"
+const BotTokenPrefix = "xoxb-"
 
 // DefaultRequestTimeout bounds one HTTP request when ClientConfig sets
 // no Transport timeout of its own.
@@ -45,18 +45,18 @@ type Clock interface {
 	Sleep(ctx context.Context, d time.Duration)
 }
 
-// TokenProvider returns the instance's current token, read from the
+// TokenProvider returns the Reader's current token, read from the
 // secrets file at call time: found is false when the file or the key is
 // absent, and err is non-nil when the file exists but was not loaded
 // (its load checks failed). Its errors must name no secret value.
 type TokenProvider func() (token string, found bool, err error)
 
-// CheckUserToken reports whether v has the structure of a Slack user
-// token: the UserTokenPrefix followed by at least one character, every
+// CheckBotToken reports whether v has the structure of a Slack bot
+// token: the BotTokenPrefix followed by at least one character, every
 // character visible ASCII (no space, no control character). It checks
 // shape only; Slack decides validity.
-func CheckUserToken(v string) bool {
-	rest, ok := strings.CutPrefix(v, UserTokenPrefix)
+func CheckBotToken(v string) bool {
+	rest, ok := strings.CutPrefix(v, BotTokenPrefix)
 	if !ok || rest == "" {
 		return false
 	}
@@ -127,10 +127,10 @@ type Client struct {
 	// pending holds the requests sent since the last
 	// TakeRequestCounts, by method and by the unix second of the UTC
 	// minute they were sent in.
-	pending map[string]map[int64]int
-	token   string
-	owner   string
-	teamID  string
+	pending  map[string]map[int64]int
+	token    string
+	identity string
+	teamID   string
 }
 
 // NewClient builds a client. It sends nothing until one RateWindow after
@@ -259,12 +259,12 @@ func (c *Client) TakeRequestCounts() []ingest.RequestCount {
 	return out
 }
 
-// Owner returns the token owner's user ID from the last successful
+// Identity returns the Reader user ID from the last successful
 // Authenticate, or "" before one.
-func (c *Client) Owner() string {
+func (c *Client) Identity() string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.owner
+	return c.identity
 }
 
 // TeamID returns the workspace ID from the last successful
@@ -293,26 +293,27 @@ func (c *Client) authError(reason string, cause error) *ingest.Error {
 const (
 	reasonTokenMissing     = "no token (the secrets file or the key is missing)"
 	reasonSecretsNotLoaded = "the secrets file was not loaded"
-	reasonTokenShape       = "the value is not a Slack user token (" + UserTokenPrefix + ")"
+	reasonTokenShape       = "the value is not a Slack bot token (" + BotTokenPrefix + ")"
 	reasonNotAuthenticated = "not authenticated"
 )
 
 // Authenticate reads the token from the provider, checks its shape and
 // calls auth.test. On success the token is kept for later calls and the
-// owner's user ID (Owner) is recorded. A missing key, a secrets file
-// that was not loaded or a value without the user-token structure fails
+// Reader Identity is recorded. A missing key, a secrets file
+// that was not loaded or a value without the bot-token structure fails
 // as auth naming the key, before any request is sent. A refused token
 // fails as auth too, and the client then holds no token.
-func (c *Client) Authenticate(ctx context.Context) (owner string, err error) {
+func (c *Client) Authenticate(ctx context.Context) (identity string, err error) {
+	c.dropToken()
 	tok, found, perr := c.provider()
 	switch {
 	case perr != nil:
 		c.dropToken()
-		return "", c.authError(reasonSecretsNotLoaded, perr)
+		return "", c.authError(reasonSecretsNotLoaded, nil)
 	case !found:
 		c.dropToken()
 		return "", c.authError(reasonTokenMissing, nil)
-	case !CheckUserToken(tok):
+	case !CheckBotToken(tok):
 		c.dropToken()
 		return "", c.authError(reasonTokenShape, nil)
 	}
@@ -326,11 +327,11 @@ func (c *Client) Authenticate(ctx context.Context) (owner string, err error) {
 		}
 		return "", err
 	}
-	if out.UserID == "" {
-		return "", &ingest.Error{Class: ingest.ClassMalformedSource, Detail: MethodAuthTest + ": no user_id"}
+	if out.UserID == "" || out.TeamID == "" {
+		return "", &ingest.Error{Class: ingest.ClassMalformedSource, Detail: MethodAuthTest + ": missing user_id or team_id"}
 	}
 	c.mu.Lock()
-	c.token, c.owner, c.teamID = tok, out.UserID, out.TeamID
+	c.token, c.identity, c.teamID = tok, out.UserID, out.TeamID
 	c.mu.Unlock()
 	return out.UserID, nil
 }
@@ -456,14 +457,15 @@ func (c *Client) attempt(ctx context.Context, tok, method, body string, out any)
 		return 0, false, malformed
 	}
 	var env struct {
-		OK    *bool  `json:"ok"`
-		Error string `json:"error"`
+		OK     *bool           `json:"ok"`
+		Error  string          `json:"error"`
+		Needed json.RawMessage `json:"needed"`
 	}
 	if json.Unmarshal(data, &env) != nil || env.OK == nil {
 		return 0, false, malformed
 	}
 	if !*env.OK {
-		return 0, false, c.codeError(method, resp.StatusCode, env.Error)
+		return 0, false, c.codeError(method, resp.StatusCode, env.Error, env.Needed)
 	}
 	if resp.StatusCode != http.StatusOK {
 		return 0, false, malformed
@@ -483,3 +485,6 @@ func parseRetryAfter(v string) time.Duration {
 	}
 	return time.Duration(n) * time.Second
 }
+
+// Format keeps accepted credentials out of diagnostic formatting.
+func (c *Client) Format(s fmt.State, _ rune) { _, _ = io.WriteString(s, "[Slack client]") }

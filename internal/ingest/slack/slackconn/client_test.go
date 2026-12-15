@@ -7,8 +7,8 @@ package slackconn_test
 //   - the production URL: a client built with no BaseURL sends each
 //     method to slackconn.ProductionBaseURL + method (a recording
 //     transport answers; nothing reaches the network);
-//   - the method set: the tier table holds exactly the fake's eight
-//     served methods, and any other method is refused before a request
+//   - the method set: the tier table holds exactly the specified seven
+//     methods, and any other method is refused before a request
 //     is sent;
 //   - pacing: binding bursts on every method stay within the derived
 //     half-floor cap in rolling half-open windows, including concurrent
@@ -31,7 +31,7 @@ package slackconn_test
 //   - counting: the client's per-method counts equal the fake's,
 //     including 429, 5xx and error answers.
 //
-// Not here: the token's shape and source, the owner and the legacy
+// Not here: the token's shape and source, Reader identity and the legacy
 // variables (access_test.go); conversation listing and the connector's
 // cycle reports (conversations_test.go); the runner's rate_limited health
 // and persisted accounting (later).
@@ -72,14 +72,14 @@ type clientRig struct {
 	window *slackconn.AuthWindow
 }
 
-// newClientRig starts a fake accepting a fresh user token and builds a
+// newClientRig starts a fake accepting a fresh bot token and builds a
 // client over it reading that token; adjust changes the client's
 // configuration before it is built.
 func newClientRig(t *testing.T, adjust func(*slackconn.ClientConfig)) *clientRig {
 	t.Helper()
 	clock := testkit.NewTestClock(time.Time{})
-	token := testkit.NewSlackUserToken(t)
-	fake := fakeslack.Start(t, fakeslack.Options{Token: token.Reveal(), Now: clock.Now})
+	token := testkit.NewSlackBotToken(t)
+	fake := fakeslack.Start(t, fakeslack.Options{Tokens: []fakeslack.Token{{Value: token.Reveal(), Name: testkit.SecretsTokenKey, TeamID: fakeslack.TeamID, UserID: fakeslack.UserBot}}, Now: clock.Now})
 	cfg := slackconn.ClientConfig{
 		BaseURL:  fake.URL(),
 		TokenKey: testkit.SecretsTokenKey,
@@ -121,7 +121,7 @@ func methodRequests(fake *fakeslack.Server, method string) []fakeslack.Request {
 func methodParams(method string) url.Values {
 	switch method {
 	case slackconn.MethodConversationsHistory, slackconn.MethodConversationsReplies,
-		slackconn.MethodConversationsMembers, slackconn.MethodConversationsInfo:
+		slackconn.MethodConversationsMembers:
 		return url.Values{fakeslack.ParamChannel: {fakeslack.ChannelPublic}}
 	case slackconn.MethodUsersInfo:
 		return url.Values{fakeslack.ParamUser: {fakeslack.UserDisplay}}
@@ -134,18 +134,24 @@ func methodParams(method string) url.Values {
 // recordingTransport answers every request itself, never touching the
 // network, and records each request's URL.
 type recordingTransport struct {
-	mu   sync.Mutex
-	urls []string
+	mu      sync.Mutex
+	urls    []string
+	respond func(*http.Request) *http.Response
 }
 
 func (rt *recordingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if req.Body != nil {
-		_ = req.Body.Close()
+		defer req.Body.Close()
 	}
 	rt.mu.Lock()
 	rt.urls = append(rt.urls, req.URL.String())
 	rt.mu.Unlock()
-	body, err := json.Marshal(map[string]any{"ok": true, "user_id": fakeslack.UserOwner, "team_id": fakeslack.TeamID})
+	if rt.respond != nil {
+		if response := rt.respond(req); response != nil {
+			return response, nil
+		}
+	}
+	body, err := json.Marshal(map[string]any{"ok": true, "user_id": fakeslack.UserBot, "team_id": fakeslack.TeamID})
 	if err != nil {
 		return nil, err
 	}
@@ -166,7 +172,7 @@ func (rt *recordingTransport) recorded() []string {
 func TestClient_EmptyBaseURLTargetsTheProductionURL(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	token := testkit.NewSlackUserToken(t)
+	token := testkit.NewSlackBotToken(t)
 	rt := &recordingTransport{}
 	c, err := slackconn.NewClient(slackconn.ClientConfig{
 		TokenKey:  testkit.SecretsTokenKey,
@@ -180,24 +186,78 @@ func TestClient_EmptyBaseURLTargetsTheProductionURL(t *testing.T) {
 	if _, err := c.Authenticate(ctx); err != nil {
 		t.Fatalf("Authenticate: %v", err)
 	}
-	if err := c.Call(ctx, slackconn.MethodConversationsInfo, methodParams(slackconn.MethodConversationsInfo), nil); err != nil {
-		t.Fatalf("Call %s: %v", slackconn.MethodConversationsInfo, err)
+	if err := c.Call(ctx, slackconn.MethodConversationsHistory, methodParams(slackconn.MethodConversationsHistory), nil); err != nil {
+		t.Fatalf("Call %s: %v", slackconn.MethodConversationsHistory, err)
 	}
 	want := []string{
 		slackconn.ProductionBaseURL + slackconn.MethodAuthTest,
-		slackconn.ProductionBaseURL + slackconn.MethodConversationsInfo,
+		slackconn.ProductionBaseURL + slackconn.MethodConversationsHistory,
 	}
 	if got := rt.recorded(); !reflect.DeepEqual(got, want) {
 		t.Errorf("request URLs = %v, want %v", got, want)
 	}
 }
 
-func TestClient_MethodsAreExactlyTheServedEight(t *testing.T) {
+func TestClient_RefusesRedirectBeforeASecondTransportRequest(t *testing.T) {
 	t.Parallel()
-	want := append([]string(nil), fakeslack.Methods...)
+	ctx, cancel := context.WithTimeout(t.Context(), testkit.ProbeBackstopTimeout)
+	defer cancel()
+	var r *clientRig
+	calls := 0
+	rt := &recordingTransport{respond: func(req *http.Request) *http.Response {
+		calls++
+		if calls != 1 {
+			return nil // Answer any followed redirect once; never make a loop.
+		}
+		if values := req.Header.Values("Authorization"); len(values) != 1 || values[0] != "Bearer "+r.token.Reveal() {
+			t.Fatal("initial request must carry the generated token in Authorization")
+		}
+		headers := req.Header.Clone()
+		headers.Del("Authorization")
+		var body []byte
+		if req.Body != nil {
+			var err error
+			body, err = io.ReadAll(req.Body)
+			if err != nil {
+				t.Fatal("read initial request body")
+			}
+		}
+		testkit.AssertNoSecrets(t, "request outside Authorization", []byte(fmt.Sprint(req.Method, req.URL, req.Host, headers, string(body))), r.token)
+		if t.Failed() {
+			t.FailNow()
+		}
+		// The transport owns both endpoints. A same-origin redirect would
+		// normally retain Authorization, but must never make a second send.
+		target := req.URL.ResolveReference(&url.URL{Path: "/redirect-target"})
+		return &http.Response{
+			StatusCode: http.StatusFound,
+			Header:     http.Header{"Location": {target.String()}},
+			Body:       io.NopCloser(strings.NewReader("")),
+			Request:    req,
+		}
+	}}
+	r = newClientRig(t, func(c *slackconn.ClientConfig) { c.Transport = rt })
+	_, err := r.client.Authenticate(ctx)
+	testkit.AssertNoSecrets(t, "redirect refusal", []byte(fmt.Sprint(err)), r.token)
+	if t.Failed() {
+		t.FailNow()
+	}
+	if calls != 1 || len(rt.recorded()) != 1 {
+		t.Fatalf("transport received %d requests; redirect target must receive none", calls)
+	}
+	if err == nil || r.client.Authenticated() {
+		t.Fatal("redirect must not authenticate the client")
+	}
+}
+
+func TestClient_MethodsAreExactlyTheRequiredSeven(t *testing.T) {
+	t.Parallel()
+	want := []string{fakeslack.MethodAuthTest, fakeslack.MethodConversationsHistory,
+		fakeslack.MethodConversationsReplies, fakeslack.MethodConversationsMembers,
+		fakeslack.MethodUsersInfo, fakeslack.MethodBotsInfo, fakeslack.MethodUsersConversations}
 	sort.Strings(want)
 	if got := slackconn.Methods(); !reflect.DeepEqual(got, want) {
-		t.Errorf("slackconn.Methods() = %v, want the fake's served methods %v", got, want)
+		t.Errorf("slackconn.Methods() = %v, want the required methods %v", got, want)
 	}
 	for _, m := range want {
 		tier, ok := slackconn.TierOf(m)
@@ -206,19 +266,28 @@ func TestClient_MethodsAreExactlyTheServedEight(t *testing.T) {
 		}
 	}
 
+	if got := slackconn.Tiers(); len(got) != len(want) {
+		t.Fatalf("tier table has %d methods, want %d", len(got), len(want))
+	}
 	r := newClientRig(t, nil)
 	r.authenticate(t)
 	before := r.fake.Total()
-	const unserved = "chat.postMessage"
-	err := r.client.Call(context.Background(), unserved, nil, nil)
-	if got := ingest.ClassOf(err); got != ingest.ClassInternal {
-		t.Errorf("Call(%q) class = %q (err %v), want %q", unserved, got, err, ingest.ClassInternal)
-	}
-	if r.fake.Total() != before || len(r.fake.UnknownMethods()) != 0 {
-		t.Errorf("Call(%q) reached the fake (%d requests, unknown methods %v); want nothing sent", unserved, r.fake.Total()-before, r.fake.UnknownMethods())
-	}
-	if n := r.client.Counts()[unserved]; n != 0 {
-		t.Errorf("client counted %d requests for %q; want 0", n, unserved)
+	// Include the removed method and malformed spellings: none may reach HTTP.
+	for _, unserved := range []string{fakeslack.MethodConversationsInfo, "chat.postMessage", "", "AUTH.TEST", "auth.test/", "conversations.list"} {
+		err := r.client.Call(t.Context(), unserved, nil, nil)
+		testkit.AssertNoSecrets(t, "unsupported method error", []byte(fmt.Sprint(err)), r.token)
+		if t.Failed() {
+			t.FailNow()
+		}
+		if got := ingest.ClassOf(err); got != ingest.ClassInternal {
+			t.Errorf("Call(%q) class = %q, want %q", unserved, got, ingest.ClassInternal)
+		}
+		if r.fake.Total() != before || len(r.fake.UnknownMethods()) != 0 {
+			t.Errorf("Call(%q) reached the fake; want nothing sent", unserved)
+		}
+		if n := r.client.Counts()[unserved]; n != 0 {
+			t.Errorf("client counted %d requests for %q; want 0", n, unserved)
+		}
 	}
 }
 
@@ -309,10 +378,11 @@ func sharedClientRig(t *testing.T, n int, distinctTokens bool) (*clientRig, []*s
 	clients := []*slackconn.Client{r.client}
 	for i := 1; i < n; i++ {
 		if distinctTokens {
-			token := testkit.NewSlackUserToken(t)
-			r.fake.AcceptToken(t, token.Reveal())
+			token := testkit.NewSlackBotToken(t)
+			r.fake.AcceptBotToken(t, fakeslack.Token{Value: token.Reveal(), Name: fmt.Sprintf("reader-%d", i), TeamID: fakeslack.TeamID, UserID: fakeslack.UserBot})
 			cfg.Token = func() (string, bool, error) { return token.Reveal(), true, nil }
 		}
+		cfg.TokenKey = fmt.Sprintf("reader-%d", i)
 		c, err := slackconn.NewClient(cfg)
 		if err != nil {
 			t.Fatal(err)
@@ -350,7 +420,7 @@ func TestClient_SharedAuthCountsEveryEntryPointAndOutcome(t *testing.T) {
 					wantCounts[i%len(clients)]++ // The retry is another attempt.
 				}
 				var err error
-				if i%2 == 0 {
+				if i%2 == 0 || !c.Authenticated() {
 					_, err = c.Authenticate(ctx)
 				} else {
 					err = c.Call(ctx, slackconn.MethodAuthTest, nil, nil)
@@ -455,7 +525,7 @@ func TestClient_SharedAuthWaitsDoNotTakePeerCapacity(t *testing.T) {
 					}
 					room--
 				}
-				if err := peer.Call(ctx, slackconn.MethodConversationsInfo, methodParams(slackconn.MethodConversationsInfo), nil); err != nil {
+				if err := peer.Call(ctx, slackconn.MethodConversationsHistory, methodParams(slackconn.MethodConversationsHistory), nil); err != nil {
 					t.Fatalf("non-auth while auth waits: %v", err)
 				}
 				// The non-auth send must leave all remaining auth room intact.
@@ -550,10 +620,10 @@ func TestClient_CreationDeadlineIncludesElapsedTime(t *testing.T) {
 			if got := methodRequests(r.fake, slackconn.MethodAuthTest); len(got) != 1 || !got[0].At.Equal(wantAt) {
 				t.Fatalf("first authentication = %+v; want one send at %v", got, wantAt)
 			}
-			if err := r.client.Call(t.Context(), slackconn.MethodConversationsInfo, methodParams(slackconn.MethodConversationsInfo), nil); err != nil {
+			if err := r.client.Call(t.Context(), slackconn.MethodConversationsHistory, methodParams(slackconn.MethodConversationsHistory), nil); err != nil {
 				t.Fatalf("ordinary call at eligibility: %v", err)
 			}
-			if got := methodRequests(r.fake, slackconn.MethodConversationsInfo); len(got) != 1 || !got[0].At.Equal(wantAt) {
+			if got := methodRequests(r.fake, slackconn.MethodConversationsHistory); len(got) != 1 || !got[0].At.Equal(wantAt) {
 				t.Errorf("ordinary call = %+v; want one send at %v", got, wantAt)
 			}
 			clock.Advance(slackconn.RateWindow / 7)
@@ -562,7 +632,7 @@ func TestClient_CreationDeadlineIncludesElapsedTime(t *testing.T) {
 			if got := methodRequests(r.fake, slackconn.MethodAuthTest); len(got) != 2 || !got[1].At.Equal(reauthAt) {
 				t.Errorf("reauthentication = %+v; want second send at %v", got, reauthAt)
 			}
-			wantCounts := map[string]int{slackconn.MethodAuthTest: 2, slackconn.MethodConversationsInfo: 1}
+			wantCounts := map[string]int{slackconn.MethodAuthTest: 2, slackconn.MethodConversationsHistory: 1}
 			if got := r.client.Counts(); !reflect.DeepEqual(got, wantCounts) || !reflect.DeepEqual(got, r.fake.Counts()) {
 				t.Errorf("counts = %v, fake %v; want %v", got, r.fake.Counts(), wantCounts)
 			}
@@ -582,7 +652,7 @@ func TestClient_CancelledWaitsSendAndCountNothing(t *testing.T) {
 				clock = &clientSleepClock{TestClock: cfg.Clock.(*testkit.TestClock)}
 				cfg.Clock = clock
 			})
-			const method = slackconn.MethodConversationsInfo
+			const method = slackconn.MethodConversationsHistory
 			if phase != "creation" {
 				r.authenticate(t)
 			}
@@ -650,12 +720,12 @@ func (c *dispatchContext) Deadline() (time.Time, bool) {
 
 func TestClient_ConcurrentAdmissionsDoNotAgeBeforeTransport(t *testing.T) {
 	t.Parallel()
-	const method = slackconn.MethodConversationsInfo
+	const method = slackconn.MethodConversationsHistory
 	var mu sync.Mutex
 	var observed []time.Time
 	rt := &recordingTransport{}
 	clock := testkit.NewTestClock(time.Time{})
-	token := testkit.NewSlackUserToken(t)
+	token := testkit.NewSlackBotToken(t)
 	var client *slackconn.Client
 	tier, _ := slackconn.TierOf(method)
 	n := tier.Cap() + 1
@@ -733,7 +803,7 @@ func TestClient_ConcurrentAdmissionsDoNotAgeBeforeTransport(t *testing.T) {
 // deterministic. The extra client has local room throughout the shared wait.
 func TestClient_SharedAuthConcurrentDispatchAndCancellation(t *testing.T) {
 	t.Parallel()
-	token := testkit.NewSlackUserToken(t)
+	token := testkit.NewSlackBotToken(t)
 	tier, _ := slackconn.TierOf(slackconn.MethodAuthTest)
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
@@ -825,7 +895,7 @@ func TestClient_SharedAuthReleasesLocksBeforeCallbacksAndHTTP(t *testing.T) {
 	for _, boundary := range []string{"request callback", "HTTP"} {
 		t.Run(boundary, func(t *testing.T) {
 			t.Parallel()
-			token := testkit.NewSlackUserToken(t)
+			token := testkit.NewSlackBotToken(t)
 			synctest.Test(t, func(t *testing.T) {
 				ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 				defer cancel()
@@ -871,7 +941,7 @@ func TestClient_SharedAuthReleasesLocksBeforeCallbacksAndHTTP(t *testing.T) {
 				go func() {
 					_, err := peer.Authenticate(ctx)
 					if err == nil {
-						err = peer.Call(ctx, slackconn.MethodConversationsInfo, nil, nil)
+						err = peer.Call(ctx, slackconn.MethodConversationsHistory, nil, nil)
 					}
 					progress <- err
 				}()
@@ -889,7 +959,7 @@ func TestClient_SharedAuthReleasesLocksBeforeCallbacksAndHTTP(t *testing.T) {
 				if err := <-done; err != nil {
 					t.Fatal(err)
 				}
-				if len(rt.recorded()) != 3 || blocked.Counts()[slackconn.MethodAuthTest] != 1 || !reflect.DeepEqual(peer.Counts(), map[string]int{slackconn.MethodAuthTest: 1, slackconn.MethodConversationsInfo: 1}) {
+				if len(rt.recorded()) != 3 || blocked.Counts()[slackconn.MethodAuthTest] != 1 || !reflect.DeepEqual(peer.Counts(), map[string]int{slackconn.MethodAuthTest: 1, slackconn.MethodConversationsHistory: 1}) {
 					t.Fatalf("transported %d; held counts %v, peer %v", len(rt.recorded()), blocked.Counts(), peer.Counts())
 				}
 			})
@@ -944,17 +1014,17 @@ func TestClient_RetryAfterHoldsOnlyTheLimitedMethodThenRetries(t *testing.T) {
 					once.Do(func() {
 						hookErrs = append(hookErrs,
 							r.client.Call(ctx, slackconn.MethodUsersInfo, methodParams(slackconn.MethodUsersInfo), nil))
-						_, err := r.client.ConversationInfo(ctx, fakeslack.ChannelPrivate)
+						err := r.client.Call(ctx, slackconn.MethodConversationsHistory, methodParams(slackconn.MethodConversationsHistory), nil)
 						hookErrs = append(hookErrs, err)
 					})
 				}
 			})
 			r.authenticate(t)
-			r.fake.RateLimitNext(t, slackconn.MethodConversationsInfo, 1, headerSeconds)
+			r.fake.RateLimitNext(t, slackconn.MethodConversationsHistory, 1, headerSeconds)
 
-			info, err := r.client.ConversationInfo(ctx, fakeslack.ChannelPublic)
-			if err != nil || info.ID != fakeslack.ChannelPublic {
-				t.Fatalf("ConversationInfo after a 429 = %+v, %v; want it retried and answered", info, err)
+			err := r.client.Call(ctx, slackconn.MethodConversationsHistory, methodParams(slackconn.MethodConversationsHistory), nil)
+			if err != nil {
+				t.Fatalf("history after a 429 = %v; want it retried and answered", err)
 			}
 			for i, err := range hookErrs {
 				if err != nil {
@@ -965,25 +1035,25 @@ func TestClient_RetryAfterHoldsOnlyTheLimitedMethodThenRetries(t *testing.T) {
 				t.Fatalf("OnRateLimited reports = %+v; want one rate_limited with RetryAfter %s", reported, tc.wantHold)
 			}
 
-			infos := methodRequests(r.fake, slackconn.MethodConversationsInfo)
-			if len(infos) != 3 || infos[0].Status != http.StatusTooManyRequests {
-				t.Fatalf("conversations.info requests = %+v; want the 429, the held call and the retry", infos)
+			requests := methodRequests(r.fake, slackconn.MethodConversationsHistory)
+			if len(requests) != 3 || requests[0].Status != http.StatusTooManyRequests {
+				t.Fatalf("conversations.history requests = %+v; want the 429, the held call and the retry", requests)
 			}
-			limitedAt := infos[0].At
-			for _, q := range infos[1:] {
+			limitedAt := requests[0].At
+			for _, q := range requests[1:] {
 				if q.At.Before(limitedAt.Add(tc.wantHold)) {
-					t.Errorf("conversations.info (channel %s) reached the fake %s after the 429; want no request before %s", q.Channel, q.At.Sub(limitedAt), tc.wantHold)
+					t.Errorf("conversations.history (channel %s) reached the fake %s after the 429; want no request before %s", q.Channel, q.At.Sub(limitedAt), tc.wantHold)
 				}
 				if q.Status != http.StatusOK || q.Error != "" {
-					t.Errorf("conversations.info after the hold answered %d %q; want ok", q.Status, q.Error)
+					t.Errorf("conversations.history after the hold answered %d %q; want ok", q.Status, q.Error)
 				}
 			}
-			if last := infos[len(infos)-1]; last.Channel != fakeslack.ChannelPublic {
-				t.Errorf("last conversations.info named %s; want the limited call's retry (%s)", last.Channel, fakeslack.ChannelPublic)
+			if last := requests[len(requests)-1]; last.Channel != fakeslack.ChannelPublic {
+				t.Errorf("last conversations.history named %s; want the limited call's retry (%s)", last.Channel, fakeslack.ChannelPublic)
 			}
 			users := methodRequests(r.fake, slackconn.MethodUsersInfo)
 			if len(users) != 1 || !users[0].At.Before(limitedAt.Add(tc.wantHold)) {
-				t.Errorf("users.info requests = %+v; want one sent during the conversations.info hold (before %s)", users, limitedAt.Add(tc.wantHold))
+				t.Errorf("users.info requests = %+v; want one sent during the conversations.history hold (before %s)", users, limitedAt.Add(tc.wantHold))
 			}
 		})
 	}
@@ -1016,7 +1086,7 @@ func (f faultTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 
 func TestClient_FailedAttemptsConsumeTheCap(t *testing.T) {
 	t.Parallel()
-	const method = slackconn.MethodConversationsInfo
+	const method = slackconn.MethodConversationsHistory
 	for _, outcome := range []string{"transport failure", "undecodable answer", "HTTP 503", "Slack error"} {
 		t.Run(outcome, func(t *testing.T) {
 			t.Parallel()
@@ -1066,7 +1136,7 @@ func TestClient_FailedAttemptsConsumeTheCap(t *testing.T) {
 
 func TestClient_RetryAfterKeepsHistoryAndRetriesConsumeTheCap(t *testing.T) {
 	t.Parallel()
-	const method = slackconn.MethodConversationsInfo
+	const method = slackconn.MethodConversationsHistory
 	var r *clientRig
 	var reports []*ingest.Error
 	var otherErr error
@@ -1165,7 +1235,7 @@ func TestClient_ErrorsMapToTheirClass(t *testing.T) {
 		adjust func(*slackconn.ClientConfig)
 		want   ingest.ErrorClass
 	}
-	const method = slackconn.MethodConversationsInfo
+	const method = slackconn.MethodConversationsHistory
 	var cases []errCase
 	for code, class := range codes {
 		code := code
@@ -1197,12 +1267,15 @@ func TestClient_ErrorsMapToTheirClass(t *testing.T) {
 			if tc.inject != nil {
 				tc.inject(t, r)
 			}
-			_, err := r.client.ConversationInfo(context.Background(), fakeslack.ChannelPublic)
+			err := r.client.Call(t.Context(), method, methodParams(method), nil)
+			testkit.AssertNoSecrets(t, "the error text", []byte(fmt.Sprint(err)), r.token)
+			if t.Failed() {
+				t.FailNow()
+			}
 			var ie *ingest.Error
 			if !errors.As(err, &ie) || ie.Class != tc.want {
-				t.Fatalf("ConversationInfo error = %v; want an *ingest.Error of class %q", err, tc.want)
+				t.Fatalf("history error = %v; want an *ingest.Error of class %q", err, tc.want)
 			}
-			testkit.AssertNoSecrets(t, "the error text", []byte(err.Error()), r.token)
 			if tc.want != ingest.ClassAuth {
 				if !r.client.Authenticated() {
 					t.Errorf("a %s answer dropped the token; want it kept", tc.want)
@@ -1217,8 +1290,57 @@ func TestClient_ErrorsMapToTheirClass(t *testing.T) {
 			}
 			before := r.fake.Total()
 			err = r.client.Call(context.Background(), slackconn.MethodUsersInfo, methodParams(slackconn.MethodUsersInfo), nil)
+			testkit.AssertNoSecrets(t, "the unauthenticated call error", []byte(fmt.Sprint(err)), r.token)
+			if t.Failed() {
+				t.FailNow()
+			}
 			if ingest.ClassOf(err) != ingest.ClassAuth || r.fake.Total() != before {
 				t.Errorf("call after the auth answer: err %v, %d requests sent; want auth and nothing sent", err, r.fake.Total()-before)
+			}
+		})
+	}
+}
+
+func TestClient_UntrustedErrorFieldsAreRedacted(t *testing.T) {
+	t.Parallel()
+	for _, field := range []string{"provider error", "Slack error", "needed scope"} {
+		t.Run(field, func(t *testing.T) {
+			t.Parallel()
+			malicious := testkit.NewSlackBotToken(t)
+			r := newClientRig(t, func(c *slackconn.ClientConfig) {
+				if field == "provider error" {
+					c.Token = func() (string, bool, error) { return "", false, errors.New(malicious.Reveal()) }
+				}
+			})
+			var err error
+			wantClass := ingest.ClassAuth
+			if field == "provider error" {
+				_, err = r.client.Authenticate(t.Context())
+				if r.fake.Total() != 0 || len(r.client.Counts()) != 0 {
+					t.Fatal("failed provider sent or counted a request")
+				}
+			} else {
+				r.authenticate(t)
+				fault := fakeslack.TokenFault{Error: "missing_scope", Needed: malicious.Reveal()}
+				if field == "Slack error" {
+					fault = fakeslack.TokenFault{Error: malicious.Reveal()}
+					wantClass = ingest.ClassInternal
+				}
+				r.fake.SetTokenFault(t, testkit.SecretsTokenKey, slackconn.MethodUsersInfo, "", fault)
+				err = r.client.Call(t.Context(), slackconn.MethodUsersInfo, methodParams(slackconn.MethodUsersInfo), nil)
+			}
+			for _, value := range []any{err, r.client, r.client.Counts(), r.client.TakeRequestCounts()} {
+				testkit.AssertNoSecrets(t, "client error and accounting", []byte(fmt.Sprintf("%+v", value)), r.token, malicious)
+				if t.Failed() {
+					t.FailNow()
+				}
+			}
+			if ingest.ClassOf(err) != wantClass {
+				t.Fatalf("error class %s, want %s", ingest.ClassOf(err), wantClass)
+			}
+			var api *slackconn.APIError
+			if field == "needed scope" && (!errors.As(err, &api) || api.NeededScope != "unrecognized") {
+				t.Fatal("unsafe needed scope was not replaced")
 			}
 		})
 	}
@@ -1239,12 +1361,12 @@ func TestClient_CountsEqualTheFakesIncludingFaultedRequests(t *testing.T) {
 		}
 	})
 	r.authenticate(t)
-	r.fake.RateLimitNext(t, slackconn.MethodConversationsInfo, 2, 1)
+	r.fake.RateLimitNext(t, slackconn.MethodConversationsHistory, 2, 1)
 	r.fake.FailNext(t, slackconn.MethodUsersInfo, 1, http.StatusBadGateway)
 	r.fake.SetConversationError(t, slackconn.MethodConversationsMembers, fakeslack.ChannelPublic, fakeslack.ErrNotInChannel)
 
-	if _, err := r.client.ConversationInfo(ctx, fakeslack.ChannelPublic); err != nil {
-		t.Fatalf("ConversationInfo through two 429s: %v", err)
+	if err := r.client.Call(ctx, slackconn.MethodConversationsHistory, methodParams(slackconn.MethodConversationsHistory), nil); err != nil {
+		t.Fatalf("history through two 429s: %v", err)
 	}
 	userParams := methodParams(slackconn.MethodUsersInfo)
 	if err := r.client.Call(ctx, slackconn.MethodUsersInfo, userParams, nil); ingest.ClassOf(err) != ingest.ClassSourceUnavailable {
@@ -1263,10 +1385,9 @@ func TestClient_CountsEqualTheFakesIncludingFaultedRequests(t *testing.T) {
 
 	want := map[string]int{
 		slackconn.MethodAuthTest:             1,
-		slackconn.MethodConversationsInfo:    3,
+		slackconn.MethodConversationsHistory: 4,
 		slackconn.MethodUsersInfo:            2,
 		slackconn.MethodConversationsMembers: 1,
-		slackconn.MethodConversationsHistory: 1,
 	}
 	if got := r.fake.Counts(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("fake counts = %v, want %v", got, want)

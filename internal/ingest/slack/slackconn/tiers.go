@@ -12,7 +12,6 @@ const (
 	MethodConversationsHistory = "conversations.history"
 	MethodConversationsReplies = "conversations.replies"
 	MethodConversationsMembers = "conversations.members"
-	MethodConversationsInfo    = "conversations.info"
 	MethodUsersInfo            = "users.info"
 	MethodBotsInfo             = "bots.info"
 	MethodUsersConversations   = "users.conversations"
@@ -66,7 +65,6 @@ var tiers = map[string]Tier{
 	MethodConversationsHistory: {Name: "Tier 3", Floor: 50},
 	MethodConversationsReplies: {Name: "Tier 3", Floor: 50},
 	MethodConversationsMembers: {Name: "Tier 4", Floor: 100},
-	MethodConversationsInfo:    {Name: "Tier 3", Floor: 50},
 	MethodUsersInfo:            {Name: "Tier 4", Floor: 100},
 	MethodBotsInfo:             {Name: "Tier 3", Floor: 50},
 	MethodUsersConversations:   {Name: "Tier 3", Floor: 50},

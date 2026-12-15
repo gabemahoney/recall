@@ -1054,7 +1054,7 @@ func TestServeStartup_NoLegacySlackPath(t *testing.T) {
 	t.Setenv(config.EmbedderEnvVar, config.EmbedderTierFake)
 	var secrets []testkit.TestSecret
 	for _, name := range testkit.LegacySlackEnvVars {
-		token := testkit.NewSlackUserToken(t)
+		token := testkit.NewSlackWrongShapeToken(t, testkit.SlackTokenUser)
 		t.Setenv(name, token.Reveal())
 		secrets = append(secrets, token)
 	}

@@ -1,6 +1,6 @@
 package slackconn_test
 
-// Scope: request accounting per configured token-key Credential,
+// Scope: request accounting per configured Reader Credential,
 // in-process through the testkit Slack harness against the fake Slack
 // Web API, on the test clock. The fake's per-method counters and its
 // timestamped request log count every request it answers, injected 429s
@@ -28,6 +28,9 @@ package slackconn_test
 //     advanced, which the per-cycle path alone (SlackOptions.NoRescan)
 //     never makes, in both channels, and the recorded figures equal the
 //     fake's counters and log for every method, one figure per method.
+//   - shared conversations retain their Reader across reconstruction;
+//     duplicate Readers share the auth cap and never send reading calls;
+//     counts left outside a cycle are flushed on shutdown.
 //
 // Not here: who may see the counts on the status surfaces
 // (test/acceptance/cross_surface_status_test.go); the runner's flush
@@ -36,9 +39,12 @@ package slackconn_test
 // equality with the fake (test/acceptance/slack_serve_test.go).
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
 	"maps"
 	"net/http"
+	"reflect"
 	"slices"
 	"testing"
 	"time"
@@ -46,6 +52,7 @@ import (
 	"github.com/gabemahoney/recall/internal/connector"
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/ingest"
+	"github.com/gabemahoney/recall/internal/ingest/slack/slackconn"
 	"github.com/gabemahoney/recall/testkit"
 	"github.com/gabemahoney/recall/testkit/fakeslack"
 )
@@ -62,7 +69,7 @@ func recordedFigures(t *testing.T, s *testkit.SlackHarness) map[string]requestFi
 	t.Helper()
 	out := map[string]requestFigures{}
 	for _, c := range s.RequestCounts(t) {
-		if c.Credential != s.Config.Slack.TokenKey {
+		if c.Credential != s.Config.Slack.Readers[0] {
 			t.Fatal("recorded count does not name the configured token key")
 		}
 		if _, dup := out[c.Method]; dup {
@@ -120,7 +127,11 @@ func wantFiguresEqualTheFake(t *testing.T, s *testkit.SlackHarness, what string)
 		}
 	}
 	status := s.AdminStatus(t)
-	if len(status.Connectors) != 1 || len(status.Connectors[0].Credentials) != 1 || status.Connectors[0].Credentials[0].Key != s.Config.Slack.TokenKey {
+	testkit.AssertNoSecrets(t, "single-Reader accounting and status", []byte(fmt.Sprintf("%+v %+v", got, status)), s.FakeToken, s.Secrets.AdminSecret)
+	if t.Failed() {
+		t.FailNow()
+	}
+	if len(status.Connectors) != 1 || len(status.Connectors[0].Credentials) != 1 || status.Connectors[0].Credentials[0].Key != s.Config.Slack.Readers[0] {
 		t.Fatal("admin status must hold exactly the configured Credential")
 	}
 	statusCounts := map[string]requestFigures{}
@@ -136,142 +147,464 @@ func wantFiguresEqualTheFake(t *testing.T, s *testkit.SlackHarness, what string)
 	return got
 }
 
+// requestIdentity keeps method accounting separate even when Readers see the
+// same conversation or authenticate as the same bot.
+type requestIdentity struct{ reader, method string }
+type requestMinute struct {
+	requestIdentity
+	at time.Time
+}
+
+func minuteFigures(now time.Time, minutes map[requestMinute]int) map[requestIdentity]requestFigures {
+	out := map[requestIdentity]requestFigures{}
+	for minute, n := range minutes {
+		if minute.at.Before(core.RequestWindowStart(now)) {
+			continue
+		}
+		f := out[minute.requestIdentity]
+		f.Last60Minutes += n
+		f.BusiestMinute = max(f.BusiestMinute, n)
+		out[minute.requestIdentity] = f
+	}
+	return out
+}
+
+// wantReaderFigures checks durable and admin-status summaries independently
+// against the fake's named requests. names maps rotated safe labels to keys.
+func wantReaderFigures(t *testing.T, s *testkit.SlackHarness, names map[string]string) map[requestIdentity]requestFigures {
+	t.Helper()
+	minutes := map[requestMinute]int{}
+	for _, q := range s.Fake.Requests() {
+		key := q.TokenName
+		if mapped, ok := names[key]; ok {
+			key = mapped
+		}
+		if !slices.Contains(s.Config.Slack.Readers, key) {
+			t.Fatal("fake request names an unconfigured Reader")
+		}
+		minutes[requestMinute{requestIdentity{key, q.Method}, q.At.UTC().Truncate(time.Minute)}]++
+	}
+	return wantReaderCounts(t, s, minuteFigures(s.Clock.Now(), minutes))
+}
+
+// wantReaderCounts compares persisted and status figures with an independent
+// per-key oracle, including when the fake sees one token for several keys.
+func wantReaderCounts(t *testing.T, s *testkit.SlackHarness, want map[requestIdentity]requestFigures) map[requestIdentity]requestFigures {
+	t.Helper()
+	counts, status := s.RequestCounts(t), s.AdminStatus(t)
+	secrets := append(slices.Collect(maps.Values(s.ReaderTokens)), s.Secrets.AdminSecret)
+	for _, key := range s.Config.Slack.Readers {
+		secrets = append(secrets, s.Secrets.Token(t, key))
+	}
+	for _, value := range []any{counts, status, s.Reports, s.Connector.CredentialReports(), s.Fake.Requests()} {
+		testkit.AssertNoSecrets(t, "Reader accounting observations", []byte(fmt.Sprintf("%+v", value)), secrets...)
+		if t.Failed() {
+			t.FailNow()
+		}
+		raw, err := json.Marshal(value)
+		if err != nil {
+			t.Fatal("marshal Reader accounting observations")
+		}
+		testkit.AssertNoSecrets(t, "Reader accounting JSON", raw, secrets...)
+		if t.Failed() {
+			t.FailNow()
+		}
+	}
+	got := map[requestIdentity]requestFigures{}
+	for _, c := range counts {
+		id := requestIdentity{c.Credential, c.Method}
+		if _, dup := got[id]; dup {
+			t.Fatalf("duplicate durable count for %+v", id)
+		}
+		got[id] = requestFigures{c.Last60Minutes, c.BusiestMinute}
+	}
+	if !maps.Equal(got, want) {
+		t.Errorf("Reader durable counts = %v, want fake counts %v", got, want)
+	}
+	if len(status.Connectors) != 1 || len(status.Connectors[0].Credentials) != len(s.Config.Slack.Readers) {
+		t.Fatal("admin status must include every configured Reader exactly once")
+	}
+	statusCounts := map[requestIdentity]requestFigures{}
+	for i, credential := range status.Connectors[0].Credentials {
+		if credential.Key != s.Config.Slack.Readers[i] {
+			t.Fatal("admin Credentials do not follow configured Reader order")
+		}
+		for _, c := range credential.RequestCounts {
+			id := requestIdentity{credential.Key, c.Method}
+			if _, dup := statusCounts[id]; dup {
+				t.Fatalf("duplicate status count for %+v", id)
+			}
+			statusCounts[id] = requestFigures{c.Last60Minutes, c.BusiestMinute}
+		}
+	}
+	if !maps.Equal(statusCounts, want) {
+		t.Errorf("Reader status counts = %v, want fake counts %v", statusCounts, want)
+	}
+	return got
+}
+
 func TestAccounting_RecordedCountsEqualTheFakesCounters(t *testing.T) {
 	t.Parallel()
 	const mentionsNew fakeslack.MessageKey = "public-posted-accounting-mentions-new"
-	s := loadSlack(t, testkit.SlackOptions{TokenKey: testkit.SecretsTokenKeyOther})
+	observed := map[requestMinute]int{}
+	limited := map[string][]*ingest.Error{}
+	readers := testkit.SlackDMRosterReaders()
+	scenario := fakeslack.BotScenario()
+	s := loadSlack(t, testkit.SlackOptions{
+		Readers: readers, Fake: fakeslack.Options{Scenario: &scenario},
+		Client: func(c *slackconn.ClientConfig) {
+			key := c.TokenKey
+			c.OnRequest = func(method string, at time.Time) {
+				observed[requestMinute{requestIdentity{key, method}, at.UTC().Truncate(time.Minute)}]++
+			}
+			c.OnRateLimited = func(e *ingest.Error) { limited[key] = append(limited[key], e) }
+		},
+	})
+	names := map[string]string{}
+	check := func() map[requestIdentity]requestFigures {
+		t.Helper()
+		got := wantReaderFigures(t, s, names)
+		if want := minuteFigures(s.Clock.Now(), observed); !maps.Equal(got, want) {
+			t.Errorf("Reader counts = %v, want independent sent observations %v", got, want)
+		}
+		return got
+	}
 	steady := func(what string) connector.CycleReport {
 		t.Helper()
 		s.Clock.Advance(time.Minute)
 		rep := s.Cycle(t)
+		check()
 		if rep.InstanceError != nil {
 			t.Fatalf("%s: cycle failed: %v", what, rep.InstanceError)
 		}
 		return rep
 	}
-
-	// Backfill with threads, membership and the first full poster
-	// refresh; then new messages and replies.
-	if rep := s.Cycle(t); rep.InstanceError != nil {
-		t.Fatalf("first cycle failed: %v", rep.InstanceError)
-	}
+	steady("backfill")
 	s.Fake.AdvancePhase(t)
 	steady("phase 1")
-	// A user first seen in a mention is looked up at ingest.
 	s.Fake.Post(t, fakeslack.Message{Key: mentionsNew, Channel: fakeslack.ChannelPublic, User: fakeslack.UserDisplay,
 		Text: fakeslack.TokenPublic + " " + fakeslack.MessageToken(mentionsNew) + " " + fakeslack.Mention(fakeslack.UserDMPartner)})
 	steady("mention lookup")
-	// A 429 waited out within the cycle: both the 429 and the retry
-	// count.
-	s.Fake.RateLimitNext(t, fakeslack.MethodConversationsHistory, 1, 30)
+	// Each client's rate observer must be attached, including a peer that
+	// happens not to win any shared conversation in this cycle.
+	retryAfter := "1"
+	for _, reader := range readers {
+		s.Fake.TokenFaultNext(t, reader.Key, fakeslack.MethodUsersConversations, "", 1,
+			fakeslack.TokenFault{Status: http.StatusTooManyRequests, Error: fakeslack.ErrRateLimited, RetryAfter: &retryAfter})
+	}
 	if rep := steady("rate limited"); !rep.RateLimited {
-		t.Errorf("premise: the cycle met no rate limit")
+		t.Fatal("premise: cycle missed the injected rate limits")
 	}
-	// A full poster refresh: users.info for every known poster.
-	s.Clock.Advance(s.Settings.PosterRefreshPeriod)
-	steady("full poster refresh")
-	// A revoked token: the refused request counts; then nothing is sent
-	// until the retry, whose auth.test counts, and the recovery cycle.
-	s.Fake.RevokeToken(t)
-	s.Clock.Advance(time.Minute)
-	if rep := s.Cycle(t); errClass(rep.InstanceError) != ingest.ClassAuth {
-		t.Fatalf("premise: cycle after the revocation: %v; want auth", rep.InstanceError)
-	}
-	fresh := testkit.NewSlackUserToken(t)
-	s.Fake.AcceptToken(t, fresh.Reveal())
-	s.RotateToken(t, fresh)
-	s.Clock.Advance(ingest.AuthRetryInterval)
-	if rep := s.Cycle(t); rep.InstanceError != nil || !rep.AuthRetried {
-		t.Fatalf("premise: retry cycle: error %v, retried %v; want a successful retry", rep.InstanceError, rep.AuthRetried)
-	}
-
-	if first := s.Fake.Requests()[0].At; first.Before(core.RequestWindowStart(s.Clock.Now())) {
-		t.Fatalf("premise: the first request (%v) left the window by %v; the mix must fit in 60 minutes", first, s.Clock.Now())
-	}
-	var limited, refused bool
-	for _, q := range s.Fake.Requests() {
-		limited = limited || q.Status == http.StatusTooManyRequests
-		refused = refused || q.Error == fakeslack.ErrTokenRevoked
-	}
-	if !limited || !refused {
-		t.Fatalf("premise: the fake answered a 429 %v and a revoked token %v; want both counted in the mix", limited, refused)
-	}
-	got := wantFiguresEqualTheFake(t, s, "after the mix")
-	if h := got[fakeslack.MethodConversationsHistory]; h.BusiestMinute >= h.Last60Minutes {
-		t.Errorf("premise: conversations.history %+v; want requests spread over several minutes", h)
-	}
-	for _, m := range []string{fakeslack.MethodAuthTest, fakeslack.MethodConversationsHistory, fakeslack.MethodConversationsReplies,
-		fakeslack.MethodConversationsMembers, fakeslack.MethodConversationsInfo, fakeslack.MethodUsersInfo, fakeslack.MethodBotsInfo} {
-		if got[m].Last60Minutes == 0 {
-			t.Errorf("premise: the mix sent no %s; recorded %v", m, got)
+	for _, reader := range readers {
+		reports := limited[reader.Key]
+		testkit.AssertNoSecrets(t, "Reader rate observations", []byte(fmt.Sprint(reports)), s.ReaderTokens[reader.Key])
+		if t.Failed() {
+			t.FailNow()
+		}
+		if len(reports) != 1 || reports[0].Class != ingest.ClassRateLimited || reports[0].RetryAfter != time.Second {
+			t.Errorf("Reader %s must report one rate limit with the injected retry hint", reader.Key)
 		}
 	}
-	// The figures equal the fake's own counters, which count every
-	// request whatever it answered.
-	for m, f := range got {
-		if n := s.Fake.Count(m); f.Last60Minutes != n {
-			t.Errorf("%s: %d recorded; the fake's counter is %d", m, f.Last60Minutes, n)
+	s.Clock.Advance(s.Settings.PosterRefreshPeriod)
+	steady("full poster refresh")
+	// Both failed listing attempts and a later unsuccessful auth retry must
+	// be flushed before any successful cycle or restart can hide lost counts.
+	for _, reader := range readers {
+		s.Fake.RevokeNamedToken(t, reader.Key)
+	}
+	for _, advance := range []time.Duration{time.Minute, ingest.AuthRetryInterval} {
+		s.Clock.Advance(advance)
+		rep := s.Cycle(t)
+		check()
+		if errClass(rep.InstanceError) != ingest.ClassAuth {
+			t.Fatalf("revoked Readers: error %v, want auth", rep.InstanceError)
+		}
+	}
+	for _, reader := range readers {
+		fresh := testkit.NewSlackBotToken(t)
+		name := reader.Key + "-rotated"
+		s.Fake.AcceptBotToken(t, fakeslack.Token{Value: fresh.Reveal(), Name: name, TeamID: fakeslack.TeamID, UserID: reader.UserID})
+		s.RotateReaderToken(t, reader.Key, fresh)
+		names[name] = reader.Key
+	}
+	s.Clock.Advance(ingest.AuthRetryInterval)
+	steady("recovered Readers")
+	if first := s.Fake.Requests()[0].At; first.Before(core.RequestWindowStart(s.Clock.Now())) {
+		t.Fatalf("premise: the first request left the 60-minute accounting window")
+	}
+	got := check()
+	methodTotals := map[string]int{}
+	for id, figures := range got {
+		methodTotals[id.method] += figures.Last60Minutes
+	}
+	if !maps.Equal(methodTotals, s.Fake.Counts()) {
+		t.Errorf("recorded totals = %v, want fake counters %v", methodTotals, s.Fake.Counts())
+	}
+	for _, method := range slackconn.Methods() {
+		if methodTotals[method] == 0 {
+			t.Errorf("premise: mix sent no %s", method)
+		}
+	}
+	for _, reader := range readers {
+		id := requestIdentity{reader.Key, fakeslack.MethodUsersConversations}
+		if got[id].Last60Minutes <= got[id].BusiestMinute {
+			t.Errorf("premise: Reader %s listing traffic was not spread across UTC minutes", reader.Key)
+		}
+		refusedMethods := map[string]bool{}
+		for _, q := range s.Fake.Requests() {
+			if q.TokenName == reader.Key && q.Error == fakeslack.ErrTokenRevoked {
+				refusedMethods[q.Method] = true
+			}
+		}
+		if !refusedMethods[fakeslack.MethodAuthTest] || !refusedMethods[fakeslack.MethodUsersConversations] {
+			t.Errorf("premise: Reader %s needs refused listing and auth attempts", reader.Key)
 		}
 	}
 }
 
 func TestAccounting_WindowRollsAfter60Minutes(t *testing.T) {
 	t.Parallel()
-	s := loadSlack(t, testkit.SlackOptions{Cycles: 1})
-	first := recordedFigures(t, s)
-	if first[fakeslack.MethodAuthTest].Last60Minutes != 1 {
-		t.Fatalf("premise: first cycle recorded %v; want one auth.test", first)
+	s := loadSlack(t, testkit.SlackOptions{Cycles: 1, Readers: testkit.SlackDMRosterReaders(), Fake: testkit.SlackDMListFake()})
+	first := wantReaderFigures(t, s, nil)
+	for _, key := range s.Config.Slack.Readers {
+		if first[requestIdentity{key, fakeslack.MethodAuthTest}].Last60Minutes != 1 {
+			t.Fatalf("premise: first cycle must record one auth.test per Reader")
+		}
 	}
-
-	// A steady cycle 20 minutes in: no auth.test, no full poster
-	// refresh, but history again.
 	s.Clock.Advance(20 * time.Minute)
 	s.Cycle(t)
-	wantFiguresEqualTheFake(t, s, "20 minutes in")
-
-	// 61 minutes after the first cycle: its minute has left the window.
+	wantReaderFigures(t, s, nil)
 	s.Clock.Advance(41 * time.Minute)
-	got := wantFiguresEqualTheFake(t, s, "61 minutes in")
-	if _, ok := got[fakeslack.MethodAuthTest]; ok {
-		t.Errorf("auth.test, sent only in the first cycle 61 minutes ago, is still recorded: %v", got)
+	got := wantReaderFigures(t, s, nil)
+	for _, key := range s.Config.Slack.Readers {
+		if _, ok := got[requestIdentity{key, fakeslack.MethodAuthTest}]; ok {
+			t.Errorf("Reader %s retains auth.test outside the window", key)
+		}
+		id := requestIdentity{key, fakeslack.MethodUsersConversations}
+		if n := got[id].Last60Minutes; n == 0 || n >= s.Fake.TokenCount(key, id.method) {
+			t.Errorf("Reader %s listing count %d, want only the later cycle", key, n)
+		}
 	}
-	if h, all := got[fakeslack.MethodConversationsHistory], s.Fake.Count(fakeslack.MethodConversationsHistory); h.Last60Minutes == 0 || h.Last60Minutes >= all {
-		t.Errorf("conversations.history %+v 61 minutes in, of %d sent; want only the second cycle's requests", h, all)
-	}
-	// A cycle now prunes the old minutes and adds its own.
 	s.Cycle(t)
-	wantFiguresEqualTheFake(t, s, "a cycle 61 minutes in")
-
-	// Two hours with no traffic: nothing is left.
+	wantReaderFigures(t, s, nil)
 	s.Clock.Advance(2 * time.Hour)
-	if got := recordedFigures(t, s); len(got) != 0 {
+	if got := wantReaderFigures(t, s, nil); len(got) != 0 {
 		t.Errorf("figures two quiet hours later = %v; want none", got)
 	}
 }
 
 func TestAccounting_CountsSurviveARestart(t *testing.T) {
 	t.Parallel()
-	s := loadSlack(t, testkit.SlackOptions{Cycles: 2})
-	before := wantFiguresEqualTheFake(t, s, "before the restart")
+	s := loadSlack(t, testkit.SlackOptions{Cycles: 2, Readers: testkit.SlackDMRosterReaders(), Fake: testkit.SlackDMListFake()})
+	before := wantReaderFigures(t, s, nil)
 	s.Restart(t)
-	if after := recordedFigures(t, s); !maps.Equal(after, before) {
+	if after := wantReaderFigures(t, s, nil); !maps.Equal(after, before) {
 		t.Errorf("figures after the restart = %v; want unchanged %v", after, before)
 	}
-	// The restarted connector authenticates again: its auth.test adds to
-	// the stored count.
 	s.Clock.Advance(time.Minute)
 	s.Cycle(t)
-	got := wantFiguresEqualTheFake(t, s, "a cycle after the restart")
-	if got[fakeslack.MethodAuthTest].Last60Minutes != 2 {
-		t.Errorf("auth.test recorded %d times over two starts; want 2", got[fakeslack.MethodAuthTest].Last60Minutes)
+	got := wantReaderFigures(t, s, nil)
+	for _, key := range s.Config.Slack.Readers {
+		if n := got[requestIdentity{key, fakeslack.MethodAuthTest}].Last60Minutes; n != 2 {
+			t.Errorf("Reader %s auth.test count %d over two starts, want 2", key, n)
+		}
+	}
+}
+
+func TestAccounting_SharedConversationKeepsItsReaderAcrossReconstruction(t *testing.T) {
+	t.Parallel()
+	scenario := fakeslack.BotScenario()
+	s := loadSlack(t, testkit.SlackOptions{Readers: testkit.SlackDMRosterReaders(), Fake: fakeslack.Options{Scenario: &scenario}, NoRescan: true})
+	// The specified descending FNV-1a rank selects this key for the private
+	// fixture channel. Pin the outcome independently of the first observed call.
+	selected := testkit.SecretsTokenKey
+	for _, phase := range []string{"backfill", "repeat", "rebuild", "restart with reordered keys"} {
+		if phase == "rebuild" {
+			s.Rebuild(t)
+		} else if phase == "restart with reordered keys" {
+			s.RestartWithInstance(t, testkit.SlackReaders(testkit.SecretsTokenKeyOther, testkit.SecretsTokenKey))
+		}
+		s.Clock.Advance(time.Minute)
+		before := len(s.Fake.Requests())
+		itemsBefore := s.Items(t)
+		rep := s.Cycle(t)
+		wantReaderFigures(t, s, nil)
+		if rep.InstanceError != nil {
+			t.Fatalf("%s: %v", phase, rep.InstanceError)
+		}
+		pages := 0
+		for _, q := range s.Fake.Requests()[before:] {
+			if q.Method != fakeslack.MethodConversationsHistory || q.Channel != fakeslack.ChannelPrivate {
+				continue
+			}
+			if q.TokenName != selected {
+				t.Errorf("%s: shared channel charged to %s, want stable Reader %s", phase, q.TokenName, selected)
+			}
+			if q.Cursor == "" {
+				pages++
+			}
+		}
+		if pages != 1 || s.StoredCount(t, fakeslack.ChannelPrivate) == 0 {
+			t.Fatalf("%s: shared-channel walks %d; want one walk and stored messages", phase, pages)
+		}
+		if phase != "backfill" && !reflect.DeepEqual(s.Items(t), itemsBefore) {
+			t.Errorf("%s changed stored items without source changes", phase)
+		}
+	}
+	// The exclusive conversation never charges the other Reader.
+	exclusive := 0
+	for _, q := range s.Fake.Requests() {
+		if q.Channel == fakeslack.BotChannelExclusive {
+			exclusive++
+			if q.TokenName != testkit.SecretsTokenKey {
+				t.Errorf("exclusive conversation charged to %s", q.TokenName)
+			}
+		}
+	}
+	if exclusive == 0 || s.StoredCount(t, fakeslack.BotChannelExclusive) == 0 {
+		t.Fatal("premise: the exclusive conversation must be read and stored")
+	}
+}
+
+func TestAccounting_DuplicateReadersShareAuthCapacityAndFlushOnShutdown(t *testing.T) {
+	t.Parallel()
+	for _, alias := range []bool{false, true} {
+		t.Run(fmt.Sprintf("aliased_token=%t", alias), func(t *testing.T) {
+			t.Parallel()
+			authTier, _ := slackconn.TierOf(slackconn.MethodAuthTest)
+			n := authTier.Cap() + 1
+			var shared testkit.TestSecret
+			if alias {
+				n = 2
+				shared = testkit.NewSlackBotToken(t)
+			}
+			readers := make([]testkit.SlackReaderOptions, n)
+			for i := range readers {
+				readers[i] = testkit.SlackReaderOptions{Key: fmt.Sprintf("reader_%02d", i), AcceptedToken: shared}
+			}
+			observed := map[requestMinute]int{}
+			s := loadSlack(t, testkit.SlackOptions{Readers: readers, NoRescan: true,
+				Client: func(c *slackconn.ClientConfig) {
+					key := c.TokenKey
+					c.OnRequest = func(method string, at time.Time) {
+						observed[requestMinute{requestIdentity{key, method}, at.UTC().Truncate(time.Minute)}]++
+					}
+				},
+			})
+			check := func() map[requestIdentity]requestFigures {
+				t.Helper()
+				got := wantReaderCounts(t, s, minuteFigures(s.Clock.Now(), observed))
+				if !alias {
+					wantReaderFigures(t, s, nil)
+					return got
+				}
+				// Identical Authorization bytes have one fake label. Sum the
+				// independently observed keys before comparing its counters.
+				totals := map[string]int{}
+				for minute, count := range observed {
+					totals[minute.method] += count
+				}
+				if !maps.Equal(s.Fake.TokenCounts(readers[0].Key), totals) || !maps.Equal(s.Fake.Counts(), totals) {
+					t.Fatal("aliased-token fake counters do not equal both Readers' sent attempts")
+				}
+				for _, q := range s.Fake.Requests() {
+					if q.TokenName != readers[0].Key {
+						t.Fatal("aliased token acquired a second fake identity")
+					}
+				}
+				return got
+			}
+			retries := 0
+			if !alias {
+				retries = 1
+				retryAfter := "1"
+				s.Fake.TokenFaultNext(t, readers[0].Key, fakeslack.MethodAuthTest, "", 1,
+					fakeslack.TokenFault{Status: http.StatusTooManyRequests, Error: fakeslack.ErrRateLimited, RetryAfter: &retryAfter})
+			}
+			rep := s.Cycle(t)
+			figures := check()
+			if rep.InstanceError != nil || rep.RateLimited != !alias {
+				t.Fatal("duplicate-Reader cycle failed or reported the wrong rate-limit state")
+			}
+			var authTimes []time.Time
+			for _, q := range s.Fake.Requests() {
+				if q.Method == fakeslack.MethodAuthTest {
+					authTimes = append(authTimes, q.At)
+				}
+			}
+			maximum := testkit.MaxInRollingWindow(authTimes, slackconn.RateWindow)
+			if len(authTimes) != len(readers)+retries || maximum > authTier.Cap() || !alias && maximum != authTier.Cap() {
+				t.Fatalf("combined auth attempts %d, rolling maximum %d, cap %d", len(authTimes), maximum, authTier.Cap())
+			}
+			for i, reader := range readers {
+				want := 1
+				if i == 0 {
+					want += retries
+				}
+				if count := figures[requestIdentity{reader.Key, slackconn.MethodAuthTest}].Last60Minutes; count != want {
+					t.Errorf("Reader %s auth attempts %d, want %d", reader.Key, count, want)
+				}
+			}
+			reading := 0
+			for minute, count := range observed {
+				if minute.method == slackconn.MethodAuthTest {
+					continue
+				}
+				if minute.reader != readers[0].Key {
+					t.Fatal("duplicate Reader sent a reading request")
+				}
+				reading += count
+			}
+			if reading == 0 || s.StoredCount(t, fakeslack.ChannelPublic) == 0 {
+				t.Fatal("premise: first Reader must read and store messages")
+			}
+			reports := s.Connector.CredentialReports()
+			if len(reports) != len(readers) {
+				t.Fatal("missing Reader reports")
+			}
+			for i, report := range reports {
+				if i > 0 && (report.Credential != readers[i].Key || report.State != ingest.CredentialStateDuplicate || report.DuplicateOf != readers[0].Key) {
+					t.Fatal("later Reader must be a duplicate of the first configured key")
+				}
+			}
+			// Reading capacity remains local. Sent attempts outside a cycle are
+			// flushed on Run's cancelled exit, without another cycle.
+			method := slackconn.MethodConversationsMembers
+			tier, _ := slackconn.TierOf(method)
+			s.Clock.Advance(slackconn.RateWindow)
+			before := len(s.Fake.Requests())
+			client := s.Connector.ReaderClient(readers[0].Key)
+			for range tier.Cap() + 1 {
+				if err := client.Call(t.Context(), method, methodParams(method), nil); err != nil {
+					t.Fatal("reading-cap request failed")
+				}
+			}
+			var times []time.Time
+			for _, q := range s.Fake.Requests()[before:] {
+				times = append(times, q.At)
+			}
+			if len(times) != tier.Cap()+1 || testkit.MaxInRollingWindow(times, slackconn.RateWindow) != tier.Cap() || !times[tier.Cap()].Equal(times[0].Add(slackconn.RateWindow)) {
+				t.Fatal("reading attempts did not retain the Reader's binding cap")
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+			if err := s.Runner.Run(ctx, time.Minute); err != nil {
+				t.Fatal("cancelled runner failed")
+			}
+			beforeRestart := check()
+			s.Restart(t)
+			if got := check(); !maps.Equal(got, beforeRestart) {
+				t.Fatal("shutdown counts changed on restart")
+			}
+		})
 	}
 }
 
 func TestAccounting_NeverPerConversation(t *testing.T) {
 	t.Parallel()
-	s := loadSlack(t, testkit.SlackOptions{Cycles: 1})
+	s := loadSlack(t, testkit.SlackOptions{Cycles: 1, Readers: testkit.SlackDMRosterReaders()[:1], Fake: testkit.SlackDMListFake()})
 	got := wantFiguresEqualTheFake(t, s, "after one cycle")
-	// Both channels were read: their history requests sum into one
+	// Several conversations were read: their history requests sum into one
 	// figure.
 	perChannel := map[string]int{}
 	for _, q := range s.Fake.Requests() {
@@ -279,7 +612,11 @@ func TestAccounting_NeverPerConversation(t *testing.T) {
 			perChannel[q.Channel]++
 		}
 	}
-	if len(perChannel) != len(allowlisted) || got[fakeslack.MethodConversationsHistory].Last60Minutes != perChannel[fakeslack.ChannelPublic]+perChannel[fakeslack.ChannelPrivate] {
+	total := 0
+	for _, n := range perChannel {
+		total += n
+	}
+	if len(perChannel) < 2 || got[fakeslack.MethodConversationsHistory].Last60Minutes != total {
 		t.Errorf("conversations.history recorded %+v; want one figure summing the channels' %v", got[fakeslack.MethodConversationsHistory], perChannel)
 	}
 
@@ -288,6 +625,9 @@ func TestAccounting_NeverPerConversation(t *testing.T) {
 		t.Fatalf("marshal admin status: %v", err)
 	}
 	testkit.AssertNoSecrets(t, "admin status", raw, s.FakeToken, s.Secrets.AdminSecret)
+	if t.Failed() {
+		t.FailNow()
+	}
 	var st struct {
 		Connectors    []map[string]json.RawMessage `json:"connectors"`
 		Conversations []map[string]json.RawMessage `json:"conversations"`
@@ -299,19 +639,20 @@ func TestAccounting_NeverPerConversation(t *testing.T) {
 		t.Fatalf("admin status has %d connectors; want one", len(st.Connectors))
 	}
 	entry := st.Connectors[0]
-	if keys := slices.Sorted(maps.Keys(entry)); !slices.Equal(keys, slices.Sorted(slices.Values(testkit.ConnectorKeysSlackSucceededAdmin))) {
-		t.Errorf("connector keys %v; want %v (no instance-level request_counts)", keys, testkit.ConnectorKeysSlackSucceededAdmin)
+	wantConnectorKeys := testkit.ConnectorKeysWithTenant(testkit.ConnectorKeysSlackSucceededAdmin)
+	if keys := slices.Sorted(maps.Keys(entry)); !slices.Equal(keys, slices.Sorted(slices.Values(wantConnectorKeys))) {
+		t.Errorf("connector keys %v; want %v (no instance-level request_counts)", keys, wantConnectorKeys)
 	}
 	var credentials []map[string]json.RawMessage
 	if err := json.Unmarshal(entry[testkit.ConnectorFieldCredentials], &credentials); err != nil || len(credentials) != 1 {
 		t.Fatalf("admin status needs one Credential: count %d, err %v", len(credentials), err)
 	}
 	credential := credentials[0]
-	if keys := slices.Sorted(maps.Keys(credential)); !slices.Equal(keys, slices.Sorted(slices.Values(testkit.CredentialKeys))) {
-		t.Errorf("Credential keys %v; want %v", keys, testkit.CredentialKeys)
+	if keys := slices.Sorted(maps.Keys(credential)); !slices.Equal(keys, slices.Sorted(slices.Values(testkit.CredentialKeysWithPoster))) {
+		t.Errorf("Credential keys %v; want %v", keys, testkit.CredentialKeysWithPoster)
 	}
 	var key string
-	if err := json.Unmarshal(credential[testkit.CredentialFieldKey], &key); err != nil || key != s.Config.Slack.TokenKey {
+	if err := json.Unmarshal(credential[testkit.CredentialFieldKey], &key); err != nil || key != s.Config.Slack.Readers[0] {
 		t.Fatal("admin status Credential does not name the configured token key")
 	}
 	var counts []map[string]json.RawMessage
@@ -323,8 +664,8 @@ func TestAccounting_NeverPerConversation(t *testing.T) {
 			t.Errorf("request count %d keys %v; want %v", i, keys, testkit.RequestCountKeys)
 		}
 	}
-	if len(st.Conversations) != len(allowlisted) {
-		t.Fatalf("admin status rows %d; want %d", len(st.Conversations), len(allowlisted))
+	if len(st.Conversations) != len(perChannel) {
+		t.Fatalf("admin status rows %d; want %d", len(st.Conversations), len(perChannel))
 	}
 	for i, row := range st.Conversations {
 		if keys := slices.Sorted(maps.Keys(row)); !slices.Equal(keys, slices.Sorted(slices.Values(testkit.ConversationKeysAdmin))) {
@@ -340,7 +681,8 @@ func TestAccounting_RescanCallsAreCounted(t *testing.T) {
 	// later conversations.replies call is the rescan's.
 	repliesAfterBackfill := func(t *testing.T, noRescan bool) (*testkit.SlackHarness, []fakeslack.Request) {
 		t.Helper()
-		s := loadSlack(t, testkit.SlackOptions{Cycles: 1, NoRescan: noRescan})
+		scenario := fakeslack.BotScenario()
+		s := loadSlack(t, testkit.SlackOptions{Cycles: 1, NoRescan: noRescan, Readers: testkit.SlackDMRosterReaders()[:1], Fake: fakeslack.Options{Scenario: &scenario}})
 		n := len(s.Fake.Requests())
 		// The first steady pass and its rescan, then a rescan period plus
 		// one cycle: a second rescan.

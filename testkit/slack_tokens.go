@@ -8,17 +8,9 @@ package testkit
 // tracked file holds a token-shaped value; only the prefixes appear, and
 // a prefix alone is not a token.
 //
-//   - NewSlackUserToken(tb): a user token with the `xoxp-` structure,
-//     `xoxp-<digits>-<digits>-<digits>-<32 lowercase hex>`, the shape
-//     the connector's structural check accepts.
-//   - NewSlackWrongShapeToken(tb, shape): a value the structural check
-//     rejects for exactly the reason shape names. SlackWrongShapes lists
-//     every shape in a fixed order for table tests; SlackTokenShape.String
-//     is the subtest name. Shapes: SlackTokenBot (the `xoxb-` prefix on
-//     the user-token structure), SlackTokenApp (the `xapp-` prefix),
-//     SlackTokenEmpty (no characters), SlackTokenWhitespace (spaces and a
-//     tab only; written to a secrets file it reads back as empty, because
-//     the parser trims values).
+// NewSlackBotToken supplies accepted bot-shaped values. Wrong-shape values
+// cover user, rotating, app, empty, whitespace and malformed bot tokens.
+// NewSlackUserToken supplies the rejected user-token shape.
 //
 // LegacySlackEnvVars names the variables the removed legacy Slack path
 // read, for tests that prove nothing reads them any more.
@@ -30,8 +22,7 @@ import (
 	"testing"
 )
 
-// Slack token prefixes: a user token's, which the connector accepts, and
-// a bot token's and an app-level token's, which it rejects.
+// Prefixes alone are not credentials. Only bot-shaped values are accepted.
 const (
 	SlackUserTokenPrefix = "xoxp-"
 	SlackBotTokenPrefix  = "xoxb-"
@@ -62,6 +53,12 @@ const (
 
 // slackTokenWhitespace is SlackTokenWhitespace's value.
 const slackTokenWhitespace = "  \t "
+
+// NewSlackBotToken returns a fresh bot-shaped credential.
+func NewSlackBotToken(tb testing.TB) TestSecret {
+	tb.Helper()
+	return newTestSecret(SlackBotTokenPrefix + slackTokenBody(tb))
+}
 
 // NewSlackUserToken returns a fresh user token with the `xoxp-`
 // structure.
@@ -96,20 +93,24 @@ func randomDigits(tb testing.TB, n int) string {
 }
 
 // SlackTokenShape is the one reason a wrong-shape token fails the
-// structural user-token check.
+// structural bot-token check.
 type SlackTokenShape int
 
 // Wrong token shapes; see the file comment.
 const (
-	SlackTokenBot SlackTokenShape = iota + 1
-	SlackTokenApp
+	SlackTokenApp SlackTokenShape = iota + 1
 	SlackTokenEmpty
 	SlackTokenWhitespace
+	SlackTokenUser
+	SlackTokenRotating
+	SlackTokenMalformed
 )
 
 // SlackWrongShapes lists every SlackTokenShape in a fixed order.
 var SlackWrongShapes = []SlackTokenShape{
-	SlackTokenBot,
+	SlackTokenUser,
+	SlackTokenRotating,
+	SlackTokenMalformed,
 	SlackTokenApp,
 	SlackTokenEmpty,
 	SlackTokenWhitespace,
@@ -117,7 +118,9 @@ var SlackWrongShapes = []SlackTokenShape{
 
 // slackTokenShapeNames are the subtest names.
 var slackTokenShapeNames = map[SlackTokenShape]string{
-	SlackTokenBot:        "bot_token_prefix",
+	SlackTokenUser:       "user_token_prefix",
+	SlackTokenRotating:   "rotating_token_prefix",
+	SlackTokenMalformed:  "malformed_bot_token",
 	SlackTokenApp:        "app_token_prefix",
 	SlackTokenEmpty:      "empty",
 	SlackTokenWhitespace: "whitespace_only",
@@ -136,8 +139,12 @@ func (k SlackTokenShape) String() string {
 func NewSlackWrongShapeToken(tb testing.TB, shape SlackTokenShape) TestSecret {
 	tb.Helper()
 	switch shape {
-	case SlackTokenBot:
-		return newTestSecret(SlackBotTokenPrefix + slackTokenBody(tb))
+	case SlackTokenUser:
+		return NewSlackUserToken(tb)
+	case SlackTokenRotating:
+		return newTestSecret("xoxe." + slackTokenBody(tb))
+	case SlackTokenMalformed:
+		return newTestSecret(SlackBotTokenPrefix + slackTokenBody(tb) + " malformed")
 	case SlackTokenApp:
 		return newTestSecret(SlackAppTokenPrefix + slackTokenBody(tb))
 	case SlackTokenEmpty:

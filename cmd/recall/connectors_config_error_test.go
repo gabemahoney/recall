@@ -8,6 +8,9 @@ package main
 //
 //   - two file-content classes with planted values, one reported at a
 //     schema key and line, one at a line alone;
+//   - Reader key and removed-key refusals with generated secrets, exact
+//     positions and fixed replacement guidance; sharing with a disabled
+//     Slack instance;
 //   - an instance omitted from the file while the database holds its
 //     data (the renamed variant over instance data);
 //   - no file while the database holds instance data.
@@ -52,6 +55,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -94,6 +98,8 @@ type configErrorState struct {
 	instance string
 	// problemKeys is the expected config_problem key set in --json.
 	problemKeys []string
+	line        int // zero leaves the existing line-presence assertion in place
+	secrets     []testkit.TestSecret
 }
 
 // fileContentState writes the invalid fixture f into a fresh state
@@ -112,10 +118,29 @@ func fileContentState(f testkit.ConnectorsFixture, problemKeys []string) configE
 	}
 }
 
-func configErrorStates() []configErrorState {
+func configErrorStates(t *testing.T) []configErrorState {
+	secret := testkit.NewSlackBotToken(t)
+	readerFixture := testkit.ConnectorsSlack(testkit.SlackReaders(testkit.SecretsTokenKey, secret.Reveal()))
+	readerFixture.Name = "slack-reader-token-value"
+	readerFixture.Problem = config.ConnectorsConfigMalformedReaderKey
+	readerFixture.Key = "instances[0].readers[1]"
+	readerFixture.Planted = []string{testkit.SecretsTokenKey, testkit.ConnectorsInstanceWork, secret.Reveal()}
+	reader := fileContentState(readerFixture, testkit.ConfigProblemKeysKeyAndLine)
+	reader.line, reader.secrets = 4, []testkit.TestSecret{secret}
+	removedFixture := testkit.ConnectorsInvalidSlackRemovedKey("token_key", strconv.Quote(secret.Reveal()), config.ConnectorKindSlack)
+	removedFixture.Planted = readerFixture.Planted
+	removed := fileContentState(removedFixture, testkit.ConfigProblemKeysKeyAndLine)
+	removed.line, removed.secrets = 5, []testkit.TestSecret{secret}
+	sharedFixture := testkit.ConnectorsInvalidSlackReaders("shared-disabled")
+	sharedFixture.Planted = append(sharedFixture.Planted, testkit.SecretsTokenKey, testkit.ConnectorsInstanceWork, testkit.ConnectorsInstanceHome)
+	shared := fileContentState(sharedFixture, testkit.ConfigProblemKeysKeyAndLine)
+	shared.line = 8
 	return []configErrorState{
 		fileContentState(testkit.ConnectorsInvalidMalformedDuration(), testkit.ConfigProblemKeysKeyAndLine),
 		fileContentState(testkit.ConnectorsInvalidUnknownKey(), testkit.ConfigProblemKeysLineOnly),
+		reader,
+		removed,
+		shared,
 		{
 			name: "instance-omitted-over-data",
 			setup: func(t *testing.T) (string, []string) {
@@ -163,7 +188,7 @@ func assertNothingPlanted(t *testing.T, label, out string, planted []string) {
 	t.Helper()
 	for _, p := range planted {
 		if strings.Contains(out, p) {
-			t.Fatalf("%s echoes planted value %q:\n%s", label, p, out)
+			t.Fatalf("%s echoes a planted value (redacted)", label)
 		}
 	}
 }
@@ -173,11 +198,11 @@ func assertNothingPlanted(t *testing.T, label, out string, planted []string) {
 func statusJSON(t *testing.T, stateDir string, planted []string) (availability.Status, map[string]any) {
 	t.Helper()
 	code, stdout, stderr := run(t, "--state-dir", stateDir, "status", "--json")
+	assertNothingPlanted(t, "status --json stdout", stdout, planted)
+	assertNothingPlanted(t, "status --json stderr", stderr, planted)
 	if code != 0 {
 		t.Fatalf("status --json exit %d, want 0; stderr=%q", code, stderr)
 	}
-	assertNothingPlanted(t, "status --json stdout", stdout, planted)
-	assertNothingPlanted(t, "status --json stderr", stderr, planted)
 	var st availability.Status
 	if err := json.Unmarshal([]byte(stdout), &st); err != nil {
 		t.Fatalf("decode status --json: %v\n%s", err, stdout)
@@ -206,7 +231,7 @@ func sortedCopy(s []string) []string {
 // TestConnectorsConfigError_CLI runs every refused command and both
 // status renders against each config-error state.
 func TestConnectorsConfigError_CLI(t *testing.T) {
-	for _, sc := range configErrorStates() {
+	for _, sc := range configErrorStates(t) {
 		t.Run(sc.name, func(t *testing.T) {
 			isolateConnectorCLI(t)
 			stateDir, planted := sc.setup(t)
@@ -217,6 +242,11 @@ func TestConnectorsConfigError_CLI(t *testing.T) {
 			// Status first: it reports the problem whose message every
 			// refusal must show.
 			st, m := statusJSON(t, stateDir, planted)
+			encoded, err := json.Marshal(m)
+			if err != nil {
+				t.Fatal("cannot marshal status")
+			}
+			testkit.AssertNoSecrets(t, "status JSON", encoded, sc.secrets...)
 			if got, want := sortedKeys(m), sortedCopy(testkit.StatusTopLevelKeysConfigProblemCaller); !reflect.DeepEqual(got, want) {
 				t.Fatalf("status --json top-level keys = %v, want %v", got, want)
 			}
@@ -252,9 +282,18 @@ func TestConnectorsConfigError_CLI(t *testing.T) {
 			if sc.instance == "" && cp.Line <= 0 {
 				t.Fatalf("file-content problem has no line: %+v", *cp)
 			}
+			if sc.line > 0 && cp.Line != sc.line {
+				t.Fatalf("config problem line = %d, want %d", cp.Line, sc.line)
+			}
 			// The message names the file and the problem kind (and the
 			// key or instance where one applies).
 			msg := cp.Message
+			if sc.problem == config.ConnectorsConfigRemovedKey {
+				want := fmt.Sprintf("connectors config %q invalid: removed key (key %s, line %d); use readers: conversations follow the readers' membership", file, sc.key, sc.line)
+				if msg != want {
+					t.Fatalf("removed-key message = %q, want %q", msg, want)
+				}
+			}
 			for _, want := range []string{file, sc.problem.String(), sc.key, sc.instance} {
 				if !strings.Contains(msg, want) {
 					t.Fatalf("config problem message %q does not name %q", msg, want)
@@ -262,11 +301,12 @@ func TestConnectorsConfigError_CLI(t *testing.T) {
 			}
 
 			code, table, stderr := run(t, "--state-dir", stateDir, "status")
+			testkit.AssertNoSecrets(t, "status table", []byte(table+stderr), sc.secrets...)
+			assertNothingPlanted(t, "status stdout", table, planted)
+			assertNothingPlanted(t, "status stderr", stderr, planted)
 			if code != 0 {
 				t.Fatalf("status exit %d, want 0; stderr=%q", code, stderr)
 			}
-			assertNothingPlanted(t, "status stdout", table, planted)
-			assertNothingPlanted(t, "status stderr", stderr, planted)
 			lines := strings.Split(table, "\n")
 			for _, want := range []string{
 				testkit.StatusTableModePrefix + testkit.StatusModeUndetermined,
@@ -285,6 +325,9 @@ func TestConnectorsConfigError_CLI(t *testing.T) {
 			for _, inv := range messageReadInvocations {
 				t.Run(inv.name, func(t *testing.T) {
 					code, stdout, stderr := run(t, append([]string{"--state-dir", stateDir}, inv.args...)...)
+					testkit.AssertNoSecrets(t, "CLI refusal", []byte(stdout+stderr), sc.secrets...)
+					assertNothingPlanted(t, "stdout", stdout, planted)
+					assertNothingPlanted(t, "stderr", stderr, planted)
 					if code == 0 {
 						t.Fatalf("exit 0, want non-zero; stdout=%q", stdout)
 					}
@@ -298,7 +341,6 @@ func TestConnectorsConfigError_CLI(t *testing.T) {
 					if stdout != "" {
 						t.Fatalf("stdout = %q, want empty", stdout)
 					}
-					assertNothingPlanted(t, "stderr", stderr, planted)
 				})
 			}
 		})

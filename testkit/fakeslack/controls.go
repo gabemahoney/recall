@@ -235,15 +235,6 @@ func (s *Server) ClearBotLookupError(tb testing.TB, id string) {
 	delete(s.st.botLookupErr, id)
 }
 
-// SetOwner changes the token owner auth.test reports. Which private
-// conversations the token can see follows the new owner.
-func (s *Server) SetOwner(tb testing.TB, id string) {
-	tb.Helper()
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.st.owner = s.user(tb, id).ID
-}
-
 // AddMember adds a user to a conversation's members. An optional team ID
 // selects a workspace; omitting it selects Scenario.Team.
 func (s *Server) AddMember(tb testing.TB, channel, user string, teamID ...string) {
@@ -308,32 +299,6 @@ func (s *Server) FailNext(tb testing.TB, method string, n, status int) {
 	s.serverErrs[method] = &armedFault{remaining: n, value: status}
 }
 
-// RevokeToken revokes every token accepted so far: from now on each of
-// them answers ErrTokenRevoked on every method, for good.
-func (s *Server) RevokeToken(tb testing.TB) {
-	tb.Helper()
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for tok := range s.valid {
-		s.revoked[tok] = true
-		delete(s.valid, tok)
-	}
-}
-
-// AcceptToken accepts a replacement token the test generated at run
-// time. A revoked token cannot be accepted again.
-func (s *Server) AcceptToken(tb testing.TB, token string) {
-	tb.Helper()
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if token == "" || s.revoked[token] {
-		// Never print the value.
-		tb.Fatalf("fakeslack.AcceptToken: the token is empty or was revoked")
-	}
-	s.valid[token] = true
-	s.tokens[token] = &identity{name: OwnerTokenName, st: s.st, legacy: true}
-}
-
 // SetConversationError makes method answer the Slack error code (for
 // example ErrChannelNotFound or ErrNotInChannel) for requests naming
 // channel, after the token check. Other conversations and methods are
@@ -385,15 +350,6 @@ func (s *Server) user(tb testing.TB, id string) *User {
 	return u
 }
 
-func (s *Server) conv(tb testing.TB, id string) *convState {
-	tb.Helper()
-	cs := s.st.convs[id]
-	if cs == nil {
-		tb.Fatalf("fakeslack: unknown conversation %q", id)
-	}
-	return cs
-}
-
 // servedMethod fails tb unless method is served.
 func (s *Server) servedMethod(tb testing.TB, method string) {
 	tb.Helper()
@@ -430,7 +386,7 @@ func (s *Server) acceptBotToken(tb testing.TB, token Token) {
 		tb.Fatalf("fakeslack.AcceptBotToken: invalid credential, safe name or bot identity")
 	}
 	if old := s.tokens[token.Value]; old != nil {
-		if old.legacy || old.st != st || old.user != token.UserID {
+		if old.st != st || old.user != token.UserID {
 			tb.Fatalf("fakeslack.AcceptBotToken: credential already has another identity")
 		}
 		return
@@ -456,7 +412,7 @@ func (s *Server) RevokeNamedToken(tb testing.TB, name string) {
 func (s *Server) revokeNamedToken(tb testing.TB, name string) {
 	tb.Helper()
 	for value, id := range s.tokens {
-		if id.name == name && !id.legacy {
+		if id.name == name {
 			s.revoked[value] = true
 			delete(s.valid, value)
 			return
@@ -577,7 +533,7 @@ func (s *Server) RepeatListingCursor(tb testing.TB, name string, n int) {
 func (s *Server) namedToken(tb testing.TB, name string) *identity {
 	tb.Helper()
 	for _, id := range s.tokens {
-		if id.name == name && !id.legacy {
+		if id.name == name {
 			return id
 		}
 	}

@@ -202,8 +202,8 @@ type Options struct {
 	// the corpus path unchanged.
 	JSONL *JSONLOptions
 
-	// Slack, when non-nil, loads no corpus: Load builds one slack
-	// connector instance over the fake Slack Web API and runs its cycles
+	// Slack, when non-nil, loads no corpus: Load builds Slack
+	// connector instances over the fake Slack Web API and runs their cycles
 	// in-process through the cycle runner and the real core sink
 	// (slack_harness.go). Handle.Slack then drives further cycles,
 	// restarts, token rotation and queue draining. JSONL, Channels and

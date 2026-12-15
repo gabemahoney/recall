@@ -17,7 +17,11 @@ package slackconn_test
 //     latest_reply;
 //   - a thread queued with its latest_reply when a backfill cycle ends
 //     is fetched after a restart and marked at that latest_reply, so the
-//     next cycle does not fetch it again (the cursor carries it);
+//     next cycle does not fetch it again (the version-1 cursor carries
+//     it), with one stable Reader when both list the conversation;
+//   - a chosen Reader failing on a continuation page commits no partial
+//     replies, cursor or mark and makes no fallback request; a healthy
+//     peer keeps working and recovery rereads the whole thread;
 //   - guards: a fetch that stopped paging early (has_more with an empty
 //     next_cursor) leaves the mark, so the thread is fetched again; a
 //     latest_reply after the request's `latest` bound (Slack's clock
@@ -39,11 +43,14 @@ import (
 	"net/http"
 	"net/url"
 	"path"
+	"reflect"
+	"slices"
 	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/gabemahoney/recall/internal/ingest"
 	"github.com/gabemahoney/recall/internal/ingest/slack/slackconn"
 	"github.com/gabemahoney/recall/testkit"
 	"github.com/gabemahoney/recall/testkit/fakeslack"
@@ -131,13 +138,7 @@ func wantPrivateStored(t *testing.T, s *testkit.SlackHarness, key fakeslack.Mess
 // private thread's mark, which is its one backfilled reply.
 func backfilledMark(t *testing.T, opts testkit.SlackOptions) (*testkit.SlackHarness, string) {
 	t.Helper()
-	opts.Cycles = 1
-	s := loadSlack(t, opts)
-	for _, ch := range allowlisted {
-		if st, ok := s.IngestState(t, ch); !ok || !st.BackfillComplete {
-			t.Fatalf("premise: %s backfill incomplete after one cycle: %+v", ch, st)
-		}
-	}
+	s := backfilledWith(t, opts)
 	mark := privateMark(t, s)
 	if want := s.Fake.MustTS(t, fakeslack.MsgPrivateReply); mark != want {
 		t.Fatalf("premise: backfill mark %q, want the backfilled reply %q", mark, want)
@@ -296,7 +297,11 @@ func TestThreadMarks_QueuedLatestReplySurvivesARestart(t *testing.T) {
 	t.Parallel()
 	// NoRescan: this test isolates the per-cycle path; the trailing
 	// rescan is covered by its own tests next to rescan.go.
-	s := loadSlack(t, testkit.SlackOptions{NoRescan: true})
+	scenario := fakeslack.BotScenario()
+	s := loadSlack(t, testkit.SlackOptions{
+		NoRescan: true, Readers: testkit.SlackDMRosterReaders(),
+		Fake: fakeslack.Options{Scenario: &scenario},
+	})
 	// The thread's only reply is gone while its parent still reports
 	// it, so only latest_reply can mark the thread.
 	gone := s.Fake.MustTS(t, fakeslack.MsgPrivateReply)
@@ -305,15 +310,28 @@ func TestThreadMarks_QueuedLatestReplySurvivesARestart(t *testing.T) {
 
 	// The thread's fetch fails, so the backfill cycle ends with the
 	// thread queued in the stored cursor.
-	s.Fake.SetConversationError(t, fakeslack.MethodConversationsReplies, fakeslack.ChannelPrivate, fakeslack.ErrChannelNotFound)
-	if rep := s.Cycle(t); rep.InstanceError != nil {
+	for _, key := range s.Config.Slack.Readers {
+		s.Fake.SetTokenFault(t, key, fakeslack.MethodConversationsReplies, fakeslack.ChannelPrivate,
+			fakeslack.TokenFault{Error: fakeslack.ErrChannelNotFound})
+	}
+	rep := s.Cycle(t)
+	assertHistoryNoSecrets(t, s, rep)
+	if rep.InstanceError != nil {
 		t.Fatalf("first cycle failed: %v", rep.InstanceError)
 	}
+	wantUnion := append(slices.Clone(fakeslack.BotFirstConversations), fakeslack.BotSecondConversations...)
+	slices.Sort(wantUnion)
+	wantUnion = slices.Compact(wantUnion)
+	if !reflect.DeepEqual(rep.Conversations, wantUnion) || !reflect.DeepEqual(rep.MembershipRefreshed, wantUnion) {
+		t.Fatalf("union listing/membership %v/%v, want %v once", rep.Conversations, rep.MembershipRefreshed, wantUnion)
+	}
+	chosen := wantFetchingReader(t, s, s.Fake.Requests(), fakeslack.ChannelPrivate, "")
 	st, ok := s.IngestState(t, fakeslack.ChannelPrivate)
 	if !ok || st.BackfillComplete {
 		t.Fatalf("premise: private channel state %+v (recorded %v); want a backfill in progress", st, ok)
 	}
 	var cur struct {
+		V    int `json:"v"`
 		Walk *struct {
 			Pending []struct {
 				Root        string `json:"root"`
@@ -324,20 +342,28 @@ func TestThreadMarks_QueuedLatestReplySurvivesARestart(t *testing.T) {
 	if err := json.Unmarshal([]byte(st.Cursor), &cur); err != nil {
 		t.Fatalf("decode cursor: %v", err)
 	}
-	if cur.Walk == nil || len(cur.Walk.Pending) != 1 || cur.Walk.Pending[0].Root != root || cur.Walk.Pending[0].LatestReply != gone {
+	if cur.V != 1 || cur.Walk == nil || len(cur.Walk.Pending) != 1 || cur.Walk.Pending[0].Root != root || cur.Walk.Pending[0].LatestReply != gone {
 		t.Fatalf("stored cursor %s; want the walk to queue thread %s with latest_reply %s", st.Cursor, root, gone)
 	}
 
-	s.Fake.ClearConversationError(t, fakeslack.MethodConversationsReplies, fakeslack.ChannelPrivate)
+	for _, key := range s.Config.Slack.Readers {
+		s.Fake.ClearTokenFault(t, key, fakeslack.MethodConversationsReplies, fakeslack.ChannelPrivate)
+	}
 	s.Restart(t)
+	if restarted, ok := s.IngestState(t, fakeslack.ChannelPrivate); !ok || restarted.Cursor != st.Cursor {
+		t.Fatal("restart changed the queued version-1 cursor")
+	}
 	before := len(s.Fake.Requests())
 	backfillAll(t, s, 10, nil)
+	wantFetchingReader(t, s, s.Fake.Requests()[before:], fakeslack.ChannelPrivate, chosen)
 	if f := privateThreadFetches(s.Fake.Requests()[before:]); len(f) != 1 || f[0].TS != root || f[0].Error != "" {
 		t.Errorf("thread fetches after the restart %+v; want thread %s once, answered", f, root)
 	}
 	if got := privateMark(t, s); got != gone {
 		t.Errorf("mark after the restart = %q, want the queued latest_reply %q", got, gone)
 	}
+	wantFetchedEqualsStored(t, s, fakeslack.ChannelPrivate,
+		wantStored(t, s, fakeslack.ChannelPrivate, 0, fakeslack.MsgPrivateReply))
 	_, reqs := nextCycle(t, s)
 	wantNoFetch(t, "steady cycle after the backfill", reqs)
 }
@@ -376,6 +402,95 @@ func TestThreadMarks_EarlyPagingStopLeavesTheMark(t *testing.T) {
 	}
 	_, reqs = nextCycle(t, s)
 	wantNoFetch(t, "idle cycle", reqs)
+}
+
+// A Reader failure after one successful reply page rolls back that whole
+// Fetch. The healthy peer keeps working, but does not take over its cursor.
+func TestThreadMarks_ReaderFailureDuringPagingLeavesCursorAndMark(t *testing.T) {
+	t.Parallel()
+	shim := &answerShim{}
+	scenario := fakeslack.BotScenario()
+	s := loadSlack(t, testkit.SlackOptions{
+		NoRescan: true, Client: shim.client, Readers: testkit.SlackDMRosterReaders(),
+		Fake: fakeslack.Options{Scenario: &scenario, PageSize: 1},
+	})
+	backfillAll(t, s, 60, nil)
+	backfillMark := privateMark(t, s)
+	if backfillMark != s.Fake.MustTS(t, fakeslack.MsgPrivateReply) {
+		t.Fatal("premise: private thread's backfilled mark is missing")
+	}
+	chosen := wantFetchingReader(t, s, s.Fake.Requests(), fakeslack.ChannelPrivate, "")
+	peer := testkit.SecretsTokenKey
+	if chosen == peer {
+		peer = testkit.SecretsTokenKeyOther
+	}
+	first := postPrivateReply(t, s, privateNewReply)
+	s.Clock.Advance(time.Minute)
+	last := postPrivateReply(t, s, privateNewerReply)
+	var cursorBefore string
+	var fetchedBefore int64
+	shim.arm(func(method string, form url.Values, ans map[string]any) {
+		if method != fakeslack.MethodConversationsReplies || form.Get(fakeslack.ParamChannel) != fakeslack.ChannelPrivate || form.Get(fakeslack.ParamCursor) != "" {
+			return
+		}
+		if more, _ := ans["has_more"].(bool); !more {
+			t.Fatal("premise: the private thread has no continuation page")
+		}
+		st, _ := s.IngestState(t, fakeslack.ChannelPrivate)
+		cursorBefore, fetchedBefore = st.Cursor, st.FetchedCount
+		// A malicious needed field must never escape through diagnostics.
+		s.Fake.SetTokenFault(t, chosen, method, fakeslack.ChannelPrivate,
+			fakeslack.TokenFault{Error: fakeslack.ErrMissingScope, Needed: s.ReaderTokens[chosen].Reveal()})
+		shim.arm(nil)
+	})
+	rep, reqs := nextCycle(t, s)
+	health, ok := s.Health(t)
+	assertHistoryNoSecrets(t, s, rep, health, reqs, s.RequestCounts(t))
+	if !ok || ingest.ClassOf(rep.ConversationErrors[fakeslack.ChannelPrivate]) != ingest.ClassConversationUnavailable {
+		t.Fatalf("paged failure: health present %v, conversation class %s", ok, ingest.ClassOf(rep.ConversationErrors[fakeslack.ChannelPrivate]))
+	}
+	wantFetchingReader(t, s, reqs, fakeslack.ChannelPrivate, chosen)
+	pages := requestsOf(reqs, fakeslack.MethodConversationsReplies, fakeslack.ChannelPrivate)
+	if len(pages) != 2 || pages[0].Cursor != "" || pages[0].Error != "" || pages[1].Cursor == "" || pages[1].Error != fakeslack.ErrMissingScope || pages[1].Seq != pages[0].Seq+1 {
+		t.Fatalf("reply pages %+v; want one successful page then the chosen Reader's failed continuation, without interleaving or fallback", pages)
+	}
+	st, recorded := s.IngestState(t, fakeslack.ChannelPrivate)
+	if cursorBefore == "" || !recorded || st.Cursor != cursorBefore || st.FetchedCount != fetchedBefore || privateMark(t, s) != backfillMark {
+		t.Fatal("failed reply Fetch advanced the cursor, fetched count or thread mark")
+	}
+	wantPrivateStored(t, s, privateNewReply, first, false)
+	wantPrivateStored(t, s, privateNewerReply, last, false)
+	states := map[string]ingest.CredentialReport{}
+	for _, credential := range rep.Credentials {
+		states[credential.Credential] = credential
+	}
+	if states[chosen].State != ingest.CredentialStateMissingScope || states[chosen].NeededScope != "unrecognized" || states[peer].State != ingest.CredentialStateOK {
+		t.Fatal("want chosen Reader missing_scope with redacted metadata and healthy peer")
+	}
+	peerWorked := false
+	for _, q := range reqs {
+		peerWorked = peerWorked || q.TokenName == peer && q.Method == fakeslack.MethodConversationsHistory && q.Error == "" && q.Status == http.StatusOK
+	}
+	if !peerWorked {
+		t.Fatal("healthy peer did not perform its own history work")
+	}
+
+	s.Fake.ClearTokenFault(t, chosen, fakeslack.MethodConversationsReplies, fakeslack.ChannelPrivate)
+	s.Clock.Advance(ingest.AuthRetryInterval)
+	_, reqs = nextCycle(t, s)
+	wantFetchingReader(t, s, reqs, fakeslack.ChannelPrivate, chosen)
+	wantOneFetchFrom(t, s, "recovered Reader", reqs, backfillMark)
+	pages = requestsOf(reqs, fakeslack.MethodConversationsReplies, fakeslack.ChannelPrivate)
+	if len(pages) != 2 || pages[1].Seq != pages[0].Seq+1 || pages[1].Cursor == "" || pages[1].Error != "" {
+		t.Fatalf("recovery pages %+v; want the complete contiguous two-page thread", pages)
+	}
+	wantFoundOnce(t, s, fakeslack.ChannelPrivate, privateNewReply)
+	wantFoundOnce(t, s, fakeslack.ChannelPrivate, privateNewerReply)
+	if privateMark(t, s) != last || s.StoredCount(t, fakeslack.ChannelPrivate) != fetchedBefore+2 {
+		t.Fatal("recovery did not store both replies once and advance the mark")
+	}
+	_, reqs = nextCycle(t, s)
+	wantNoFetch(t, "idle cycle after recovery", reqs)
 }
 
 func TestThreadMarks_LatestReplyAheadOfTheClockLeavesTheMark(t *testing.T) {

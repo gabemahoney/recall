@@ -50,6 +50,7 @@ import (
 	"github.com/gabemahoney/recall/internal/serve"
 	"github.com/gabemahoney/recall/internal/store"
 	"github.com/gabemahoney/recall/testkit"
+	"github.com/gabemahoney/recall/testkit/fakeslack"
 )
 
 // healthLastOK is the last successful cycle the recorded rows carry. It
@@ -342,7 +343,8 @@ func TestConnectorHealthSource_RateLimitAndRequestCounts(t *testing.T) {
 		t.Run(surface, func(t *testing.T) {
 			s, dir := openHealthStore(t)
 			writeHealth(t, s, work, store.HealthUpdate{State: string(ingest.ClassRateLimited), LastSuccessfulCycleAt: healthLastOK,
-				RateLimited: true, At: healthLastOK})
+				RateLimited: true, At: healthLastOK, ReplaceCredentials: true,
+				Credentials: []store.ConnectorCredential{{Credential: testkit.SecretsUnusedKey, State: ingest.CredentialStateAuth}}})
 			writeHealth(t, s, home, store.HealthUpdate{State: availability.ConnectorStateOK, LastSuccessfulCycleAt: healthLastOK})
 			add := func(instance string, counts ...store.RequestCount) {
 				t.Helper()
@@ -353,6 +355,7 @@ func TestConnectorHealthSource_RateLimitAndRequestCounts(t *testing.T) {
 			// readHealth judges at healthLastOK + 1 minute: the window
 			// starts 58 minutes before healthLastOK.
 			add(work,
+				store.RequestCount{Credential: testkit.SecretsUnusedKey, Method: history, Minute: healthLastOK, Count: 99}, // retired Reader
 				store.RequestCount{Credential: testkit.SecretsTokenKey, Method: history, Minute: healthLastOK, Count: 3},
 				store.RequestCount{Credential: testkit.SecretsTokenKey, Method: history, Minute: healthLastOK.Add(-58 * time.Minute), Count: 2},
 				store.RequestCount{Credential: testkit.SecretsTokenKey, Method: members, Minute: healthLastOK.Add(-time.Minute), Count: 1},
@@ -361,6 +364,7 @@ func TestConnectorHealthSource_RateLimitAndRequestCounts(t *testing.T) {
 			add(home, store.RequestCount{Credential: testkit.SecretsTokenKey, Method: history, Minute: healthLastOK, Count: 4}) // no configured Credential
 			add(archive, store.RequestCount{Credential: testkit.SecretsTokenKey, Method: history, Minute: healthLastOK, Count: 7})
 			fixture := testkit.ConnectorsSlack(
+				testkit.SlackReaders(testkit.SecretsTokenKeyOther, testkit.SecretsTokenKey),
 				testkit.SlackThreadHorizon(testkit.ConnectorsSlackThreadHorizon),
 				testkit.SlackThreadRereadWindow(testkit.ConnectorsSlackRereadWindow),
 			)
@@ -374,7 +378,8 @@ func TestConnectorHealthSource_RateLimitAndRequestCounts(t *testing.T) {
 			p := provider(t, s, dir, dep)
 			// Providers capture names and windows once, independently of later
 			// mutations to the deployment used to construct them.
-			dep.Config.Connectors.Instances[0].Slack.TokenKey = testkit.SecretsTokenKeyOther
+			dep.Config.Connectors.Instances[0].Slack.Readers[0] = testkit.SecretsTokenKey
+			dep.Config.Connectors.Instances[0].Slack.Readers = dep.Config.Connectors.Instances[0].Slack.Readers[:1]
 			got := readHealth(t, p)
 			if got.Err != nil {
 				t.Fatalf("ProbeConnectors Err = %v", got.Err)
@@ -390,14 +395,27 @@ func TestConnectorHealthSource_RateLimitAndRequestCounts(t *testing.T) {
 				{Method: history, Last60Minutes: 5, BusiestMinute: 3},
 				{Method: members, Last60Minutes: 1, BusiestMinute: 1},
 			}
-			wantCredentials := []availability.ConnectorCredentialStatus{{Key: testkit.SecretsTokenKey, RequestCounts: wantCounts}}
+			wantCredentials := []availability.ConnectorCredentialStatus{
+				{Key: testkit.SecretsTokenKeyOther, RequestCounts: []availability.ConnectorRequestCount{}},
+				{Key: testkit.SecretsTokenKey, RequestCounts: wantCounts},
+			}
 			if !w.RateLimited || w.Credentials == nil || !reflect.DeepEqual(*w.Credentials, wantCredentials) || w.ThreadHorizon != testkit.ConnectorsSlackThreadHorizon || w.ThreadRereadWindow != testkit.ConnectorsSlackRereadWindow {
 				t.Errorf("%s record = %+v (Credentials %v), want rate limited with %+v and configured thread windows", work, w, w.Credentials, wantCredentials)
+			}
+			// Reopening a provider captures the replacement Reader set. Old
+			// reports/counts must not add either the removed or retired key.
+			reopened := readHealth(t, provider(t, s, dir, dep))
+			if reopened.Err != nil || len(reopened.Records) != 2 || reopened.Records[1].Credentials == nil ||
+				!reflect.DeepEqual(*reopened.Records[1].Credentials, wantCredentials[1:]) {
+				t.Fatalf("reopened provider did not capture the replacement Reader set: %+v", reopened)
 			}
 			// No new write: ageing is controlled solely by the injected read clock.
 			p = &availability.Probes{Connectors: p.Connectors, Now: func() time.Time { return healthLastOK.Add(time.Hour) }, Timeout: testkit.ProbeBackstopTimeout}
 			aged := p.ProbeConnectors(t.Context())
-			wantEmpty := []availability.ConnectorCredentialStatus{{Key: testkit.SecretsTokenKey, RequestCounts: []availability.ConnectorRequestCount{}}}
+			wantEmpty := []availability.ConnectorCredentialStatus{
+				{Key: testkit.SecretsTokenKeyOther, RequestCounts: []availability.ConnectorRequestCount{}},
+				{Key: testkit.SecretsTokenKey, RequestCounts: []availability.ConnectorRequestCount{}},
+			}
 			if aged.Err != nil || len(aged.Records) != 2 || aged.Records[1].Credentials == nil || !reflect.DeepEqual(*aged.Records[1].Credentials, wantEmpty) {
 				t.Fatalf("aged records = %+v (%v), want configured key with no counts", aged.Records, aged.Err)
 			}
@@ -474,11 +492,12 @@ func TestConnectorHealthSource_CredentialReportsAndScoping(t *testing.T) {
 			p := &availability.Probes{Connectors: source, Now: func() time.Time { return f.Now }, Timeout: testkit.ProbeBackstopTimeout}
 			probe := p.ProbeConnectors(t.Context())
 			if probe.Err != nil {
-				t.Fatal(probe.Err)
+				testkit.AssertNoSecrets(t, "credential health probe error", []byte(probe.Err.Error()), secret.AdminSecret)
+				t.Fatal("credential health probe failed; error omitted")
 			}
 			joined := availability.AggregateConnectors(healthBaseStatus(), probe)
 			if want := f.Status(true, false); !reflect.DeepEqual(joined.Connectors, want.Connectors) || joined.Ingest != want.Ingest {
-				t.Fatalf("joined status = %+v, want connectors %+v and ingest %+v", joined, want.Connectors, want.Ingest)
+				t.Fatal("joined status differs from the fixture's connectors or ingest state")
 			}
 			provider := credentialHealthStatus{st: joined}
 			for _, disabled := range []bool{false, true} {
@@ -494,12 +513,78 @@ func TestConnectorHealthSource_CredentialReportsAndScoping(t *testing.T) {
 					got := core.Status(t.Context(), provider, dep.StatusAudience(t.Context(), s, decl))
 					want := f.Status(admin, disabled)
 					if !reflect.DeepEqual(got, want) {
-						t.Fatalf("admin=%t disabled=%t: scoped status = %+v, want %+v", admin, disabled, got, want)
+						t.Fatalf("admin=%t disabled=%t: scoped status differs from the fixture", admin, disabled)
 					}
 				}
 			}
 			if !reflect.DeepEqual(provider.st.Connectors, f.Status(true, false).Connectors) {
 				t.Fatal("a non-admin read mutated the provider's Credential or Tenant details")
+			}
+		})
+	}
+}
+
+// Real Reader cycles bind each instance independently, even when workspace
+// native IDs overlap. Both providers must preserve each key, identity and count.
+func TestConnectorHealthSource_ReaderWorkspaces(t *testing.T) {
+	scenario := fakeslack.BotScenario()
+	h := testkit.Load(t, testkit.Options{Slack: &testkit.SlackOptions{
+		Instances: testkit.SlackTwoWorkspaceInstances(), Fake: fakeslack.Options{Scenario: &scenario},
+	}})
+	sh := h.Slack
+	secrets := []testkit.TestSecret{sh.Secrets.AdminSecret}
+	for _, secret := range sh.ReaderTokens {
+		secrets = append(secrets, secret)
+	}
+	for name, report := range sh.CycleAll(t) {
+		if report.InstanceError != nil {
+			t.Fatalf("%s cycle failed", name)
+		}
+	}
+	work := sh.ForInstance(t, testkit.ConnectorsInstanceWork)
+	home := sh.ForInstance(t, testkit.ConnectorsInstanceHome)
+	dep := healthDeployment(work.Config, home.Config)
+	for surface, provider := range healthProviders {
+		t.Run(surface, func(t *testing.T) {
+			p := provider(t, h.Store, h.StateDir, dep)
+			p.Now, p.Timeout = sh.Clock.Now, testkit.ProbeBackstopTimeout
+			got := p.ProbeConnectors(t.Context())
+			raw, err := json.Marshal(got.Records)
+			if err != nil {
+				t.Fatal("Reader records could not be encoded for the secret scan")
+			}
+			// A redaction regression must stop before record or Credential
+			// mismatch diagnostics can format the observed values below.
+			if testkit.CountSecretMatches(raw, secrets...) != 0 {
+				testkit.AssertNoSecrets(t, surface+" Reader records", raw, secrets...)
+				t.FailNow()
+			}
+			if got.Err != nil {
+				testkit.AssertNoSecrets(t, surface+" Reader probe error", []byte(got.Err.Error()), secrets...)
+				t.Fatal("Reader provider failed; error omitted")
+			}
+			if len(got.Records) != 2 {
+				t.Fatalf("Reader record count = %d, want 2", len(got.Records))
+			}
+			for i, want := range []struct{ name, key, tenant, native string }{
+				{home.InstanceName, testkit.SecretsTokenKeyOther, fakeslack.BotTeamID, fakeslack.BotWorkspaceUser},
+				{work.InstanceName, testkit.SecretsTokenKey, fakeslack.TeamID, fakeslack.UserDMBotPublic},
+			} {
+				r := got.Records[i]
+				if r.Name != want.name || r.TenantID != want.tenant || r.State != testkit.ConnectorStateOK || r.Credentials == nil || len(*r.Credentials) != 1 {
+					t.Fatalf("%s instance record = %+v", want.name, r)
+				}
+				c := (*r.Credentials)[0]
+				if c.Key != want.key || c.State != testkit.CredentialStateOK || c.PosterID != want.name+":"+want.native || c.DuplicateOf != "" || c.NeededScope != "" {
+					t.Fatalf("%s Reader = %+v", want.name, c)
+				}
+				counts := map[string]int{}
+				for _, count := range c.RequestCounts {
+					counts[count.Method] = count.Last60Minutes
+				}
+				if !reflect.DeepEqual(counts, sh.Fake.TokenCounts(want.key)) || len(counts) == 0 {
+					t.Fatalf("%s Reader counts must be nonempty and equal the named fake counts", want.name)
+				}
 			}
 		})
 	}

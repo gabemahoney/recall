@@ -42,6 +42,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"maps"
 	"net/http"
@@ -67,6 +68,20 @@ import (
 func loadHandle(t *testing.T, o testkit.SlackOptions) *testkit.Handle {
 	t.Helper()
 	return testkit.Load(t, testkit.Options{Slack: &o})
+}
+
+// requireDirectoryNoSecrets stops before a diagnostic can print leaked bytes.
+// Scan accepted, current and explicitly injected values without exposing them.
+func requireDirectoryNoSecrets(t *testing.T, s *testkit.SlackHarness, location string, value any, extra ...testkit.TestSecret) {
+	t.Helper()
+	secrets := append([]testkit.TestSecret{s.Secrets.AdminSecret}, extra...)
+	secrets = append(secrets, slices.Collect(maps.Values(s.ReaderTokens))...)
+	secrets = append(secrets, slices.Collect(maps.Values(s.Secrets.Tokens))...)
+	data := []byte(fmt.Sprintf("%+v", value))
+	testkit.AssertNoSecrets(t, location, data, secrets...)
+	if testkit.CountSecretMatches(data, secrets...) != 0 {
+		t.FailNow()
+	}
 }
 
 // attributionOptions loads the fake's attribution variant.
@@ -247,6 +262,7 @@ func errClass(err error) ingest.ErrorClass {
 func TestPosters_ReportedFromUsersAndBotsInfo(t *testing.T) {
 	t.Parallel()
 	s := loadSlack(t, attributionOptions())
+	s.Fake.AddMember(t, fakeslack.ChannelPrivate, fakeslack.UserBot)
 	// Cycle 1's full refresh reports the members; the authors and
 	// mentions it ingests are reported by cycle 2's observed refresh.
 	s.Cycles(t, 2)
@@ -261,7 +277,7 @@ func TestPosters_ReportedFromUsersAndBotsInfo(t *testing.T) {
 		{"real name when no display name", fakeslack.UserRealOnly, fakeslack.RealOnlyRealName, no, no},
 		{"username when nothing else", fakeslack.UserUsernameOnly, fakeslack.UsernameOnlyUsername, no, no},
 		{"no name at all", fakeslack.UserNoName, "", no, no},
-		{"token owner", fakeslack.UserOwner, fakeslack.OwnerDisplayName, no, no},
+		{"human member", fakeslack.UserOwner, fakeslack.OwnerDisplayName, no, no},
 		{"deleted user is gone", fakeslack.UserDeleted, fakeslack.DeletedDisplayName, no, yes},
 		{"bot user has the bot flag", fakeslack.UserBot, fakeslack.BotUserDisplayName, yes, no},
 		{"user known only from a mention", fakeslack.UserMentionResolved, fakeslack.MentionResolvedDisplayName, no, no},
@@ -307,13 +323,13 @@ func TestPosters_LookupsCachedUntilTheFullRefresh(t *testing.T) {
 
 	// Cycle 1: every member (full refresh), then each author, bot and
 	// mentioned user the backfill meets that the directory lacks, each
-	// once: the public and private channels' members, the two users
+	// once: the public channel's members, the two users
 	// known only from mentions (one of which fails), and the two bots
 	// of the bot-ID-only messages.
 	_, reqs := cycleRequests(t, s)
 	users, bots := lookups(reqs)
 	wantUsers := once(fakeslack.UserOwner, fakeslack.UserDisplay, fakeslack.UserRealOnly, fakeslack.UserUsernameOnly,
-		fakeslack.UserNoName, fakeslack.UserBot, fakeslack.UserDeleted, fakeslack.UserMentionResolved, fakeslack.UserMentionFailing)
+		fakeslack.UserNoName, fakeslack.UserBot, fakeslack.UserMentionResolved, fakeslack.UserMentionFailing)
 	if !maps.Equal(users, wantUsers) || !maps.Equal(bots, once(fakeslack.BotWithUser, fakeslack.BotNoUser)) {
 		t.Fatalf("cycle 1 lookups: users.info %v, bots.info %v; want %v and each bot once", users, bots, wantUsers)
 	}
@@ -363,6 +379,7 @@ func TestPosters_LookupsCachedUntilTheFullRefresh(t *testing.T) {
 func TestAttribution_AuthorAndAuthorNameAtIngest(t *testing.T) {
 	t.Parallel()
 	s := loadSlack(t, attributionOptions())
+	s.Fake.AddMember(t, fakeslack.ChannelPrivate, fakeslack.UserBot)
 	rep := s.Cycle(t)
 
 	cases := []struct {
@@ -525,16 +542,27 @@ func snapshot(t *testing.T, s *testkit.SlackHarness, channel string) core.Member
 
 func TestMembership_CursorPagedCompleteSnapshot(t *testing.T) {
 	t.Parallel()
-	s := loadSlack(t, testkit.SlackOptions{})
+	fake := testkit.SlackDMListFake()
+	fake.PageSize = 2 // The three-party group DM must span pages too.
+	s := loadSlack(t, testkit.SlackOptions{Readers: testkit.SlackDMRosterReaders(), Fake: fake})
 	_, reqs := cycleRequests(t, s)
 
-	for _, ch := range allowlisted {
+	// Public and private channels each have only their own Reader; the
+	// shared group DM ranks connector_token_other above connector_token.
+	for ch, reader := range map[string]string{
+		fakeslack.ChannelPublic:  testkit.SecretsTokenKey,
+		fakeslack.ChannelPrivate: testkit.SecretsTokenKeyOther,
+		fakeslack.GroupDMBots:    testkit.SecretsTokenKeyOther,
+	} {
 		pages := requestsOf(reqs, fakeslack.MethodConversationsMembers, ch)
 		n := len(s.Fake.Members(t, ch))
 		if want := (n + s.Fake.PageSize() - 1) / s.Fake.PageSize(); want < 2 || len(pages) != want {
 			t.Errorf("%s: %d conversations.members pages for %d members at page size %d; want %d (at least two)", ch, len(pages), n, s.Fake.PageSize(), want)
 		}
 		for i, q := range pages {
+			if q.TokenName != reader || q.Limit != "200" {
+				t.Errorf("%s page %d Reader %q, limit %s; want %q, 200", ch, i+1, q.TokenName, q.Limit, reader)
+			}
 			if (i == 0) != (q.Cursor == "") {
 				t.Errorf("%s page %d cursor %q; want a cursor on every page but the first", ch, i+1, q.Cursor)
 			}
@@ -568,7 +596,7 @@ func TestMembership_CursorPagedCompleteSnapshot(t *testing.T) {
 func TestMembership_FailureOnPageTwoLeavesRowsUnchanged(t *testing.T) {
 	t.Parallel()
 	ht := &hookTransport{}
-	s := loadSlack(t, testkit.SlackOptions{Client: ht.install, Cycles: 1})
+	s := loadSlack(t, testkit.SlackOptions{Client: ht.install, Readers: testkit.SlackDMRosterReaders(), Fake: testkit.SlackDMListFake(), Cycles: 1})
 	first := snapshot(t, s, fakeslack.ChannelPublic)
 	_, before := currentMembers(t, s, fakeslack.ChannelPublic)
 
@@ -595,7 +623,7 @@ func TestMembership_FailureOnPageTwoLeavesRowsUnchanged(t *testing.T) {
 		t.Errorf("public channel cycle error class %q; want %q", c, ingest.ClassSourceUnavailable)
 	}
 	if slices.Contains(rep.MembershipRefreshed, fakeslack.ChannelPublic) || !slices.Contains(rep.MembershipRefreshed, fakeslack.ChannelPrivate) {
-		t.Errorf("membership refreshed %v; want the private channel only", rep.MembershipRefreshed)
+		t.Errorf("membership refreshed %v; want the private channel and no public channel", rep.MembershipRefreshed)
 	}
 	if _, after := currentMembers(t, s, fakeslack.ChannelPublic); !maps.EqualFunc(after, before, sameRow) {
 		t.Errorf("membership rows changed by a failed snapshot:\n%v\nwant\n%v", after, before)
@@ -826,7 +854,7 @@ func TestPosters_HTTP429IsWaitedOutWithinTheFullRefresh(t *testing.T) {
 	}
 }
 
-func TestPosters_FailedLookupInAFullRefreshOmitsOnlyThatPoster(t *testing.T) {
+func TestPosters_FailedLookupInAFullRefreshPreservesPreviousAnswers(t *testing.T) {
 	t.Parallel()
 	body := func(status int, b string) func() *http.Response {
 		return func() *http.Response {
@@ -836,20 +864,24 @@ func TestPosters_FailedLookupInAFullRefreshOmitsOnlyThatPoster(t *testing.T) {
 		}
 	}
 	other, _ := json.Marshal(map[string]any{"ok": true, "user": map[string]any{"id": fakeslack.UserDisplay, "name": fakeslack.UsernameOnlyUsername}})
+	otherBot, _ := json.Marshal(map[string]any{"ok": true, "bot": map[string]any{"id": fakeslack.BotWithUser, "name": fakeslack.BotWithUserName}})
 	cases := []struct {
-		name   string
-		answer func() *http.Response
+		name, method, param, id string
+		answer                  func() *http.Response
 	}{
-		{"user not found", func() *http.Response { return slackAnswer(http.StatusOK, fakeslack.ErrUserNotFound) }},
-		{"answer does not decode", body(http.StatusOK, "{not json")},
-		{"answer names another user", body(http.StatusOK, string(other))},
+		{"user not found", fakeslack.MethodUsersInfo, fakeslack.ParamUser, fakeslack.UserRealOnly, func() *http.Response { return slackAnswer(http.StatusOK, fakeslack.ErrUserNotFound) }},
+		{"user answer does not decode", fakeslack.MethodUsersInfo, fakeslack.ParamUser, fakeslack.UserRealOnly, body(http.StatusOK, "{not json")},
+		{"answer names another user", fakeslack.MethodUsersInfo, fakeslack.ParamUser, fakeslack.UserRealOnly, body(http.StatusOK, string(other))},
+		{"bot not found", fakeslack.MethodBotsInfo, fakeslack.ParamBot, fakeslack.BotNoUser, func() *http.Response { return slackAnswer(http.StatusOK, fakeslack.ErrBotNotFound) }},
+		{"bot answer does not decode", fakeslack.MethodBotsInfo, fakeslack.ParamBot, fakeslack.BotNoUser, body(http.StatusOK, "{not json")},
+		{"answer names another bot", fakeslack.MethodBotsInfo, fakeslack.ParamBot, fakeslack.BotNoUser, body(http.StatusOK, string(otherBot))},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			ht := &hookTransport{}
-			s := loadSlack(t, testkit.SlackOptions{Client: ht.install, Cycles: 3})
-			before, _ := poster(t, s, fakeslack.UserRealOnly)
+			s := loadSlack(t, testkit.SlackOptions{Client: ht.install, Readers: testkit.SlackDMRosterReaders(), Fake: testkit.SlackDMListFake(), Cycles: 3})
+			before, _ := poster(t, s, tc.id)
 
 			// The full refresh's lookup of one known user fails in a way
 			// that is about that user; another user was renamed.
@@ -857,7 +889,7 @@ func TestPosters_FailedLookupInAFullRefreshOmitsOnlyThatPoster(t *testing.T) {
 			s.Clock.Advance(s.Settings.PosterRefreshPeriod)
 			var asked int
 			ht.set(func(method string, form url.Values) *http.Response {
-				if method == slackconn.MethodUsersInfo && form.Get(fakeslack.ParamUser) == fakeslack.UserRealOnly {
+				if method == tc.method && form.Get(tc.param) == tc.id {
 					asked++
 					return tc.answer()
 				}
@@ -866,31 +898,311 @@ func TestPosters_FailedLookupInAFullRefreshOmitsOnlyThatPoster(t *testing.T) {
 			rep, reqs := cycleRequests(t, s)
 			ht.set(nil)
 
-			// One report per lookup the fake answered ok (the steady
-			// cycle's only lookups are the refresh's): the failed one
-			// is omitted, not reported from the directory.
+			// A failed user lookup is omitted; a failed bot lookup reports
+			// only its type flag. Neither overwrites the previous answer.
 			served := 0
 			for _, q := range reqs {
 				if (q.Method == fakeslack.MethodUsersInfo || q.Method == fakeslack.MethodBotsInfo) && q.Error == "" {
 					served++
 				}
 			}
-			if rep.PosterRefresh != connector.PosterRefreshFull || rep.PostersReported != served || served == 0 || rep.InstanceError != nil {
-				t.Errorf("refresh %q, %d reported of %d lookups served, error %v; want the full refresh counted with one report per served lookup, no instance error",
+			wantReported := served
+			if tc.method == fakeslack.MethodBotsInfo {
+				wantReported++
+			}
+			if rep.PosterRefresh != connector.PosterRefreshFull || rep.PostersReported != wantReported || served == 0 || rep.InstanceError != nil {
+				t.Errorf("refresh %q, %d reported of %d lookups served, error %v; want the full refresh counted without replacing a failed answer, no instance error",
 					rep.PosterRefresh, rep.PostersReported, served, rep.InstanceError)
 			}
 			if asked != 1 {
-				t.Errorf("users.info asked about %s %d times in the cycle; want once (a failed lookup is not repeated)", fakeslack.UserRealOnly, asked)
+				t.Errorf("%s asked about %s %d times in the cycle; want once (a failed lookup is not repeated)", tc.method, tc.id, asked)
 			}
 			if p, _ := poster(t, s, fakeslack.UserDisplay); p.CurrentName != fakeslack.RenamedDisplayName {
 				t.Errorf("renamed poster's current name %q; want %q", p.CurrentName, fakeslack.RenamedDisplayName)
 			}
 			// Omitted, not reported with a made-up name or flag: the
 			// stored poster is unchanged.
-			if p, _ := poster(t, s, fakeslack.UserRealOnly); p.CurrentName != before.CurrentName || flagOf(p.IsBot) != flagOf(before.IsBot) || flagOf(p.Gone) != flagOf(before.Gone) {
+			if p, _ := poster(t, s, tc.id); p.CurrentName != before.CurrentName || flagOf(p.IsBot) != flagOf(before.IsBot) || flagOf(p.Gone) != flagOf(before.Gone) {
 				t.Errorf("poster %s after its failed lookup: name %q bot %v gone %v; want unchanged %q, %v, %v",
 					p.ID, p.CurrentName, flagOf(p.IsBot), flagOf(p.Gone), before.CurrentName, flagOf(before.IsBot), flagOf(before.Gone))
 			}
 		})
+	}
+}
+
+func TestPosters_ReadersShareDirectoryAcrossFetchAndRender(t *testing.T) {
+	t.Parallel()
+	s := loadSlack(t, testkit.SlackOptions{Readers: testkit.SlackDMRosterReaders(), Fake: testkit.SlackDMListFake(), NoRescan: true})
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	if err := s.Connector.StartCycle(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Connector.Conversations(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// Fetch public first, then private. The fixture gives each channel a
+	// different Reader, while both channels contain UserRealOnly.
+	for _, entry := range []struct{ channel, reader string }{
+		{fakeslack.ChannelPublic, testkit.SecretsTokenKey},
+		{fakeslack.ChannelPrivate, testkit.SecretsTokenKeyOther},
+	} {
+		channel, reader := entry.channel, entry.reader
+		cursor := ""
+		for {
+			page, err := s.Connector.Fetch(ctx, channel, cursor)
+			if err != nil {
+				t.Fatalf("Fetch: %v", err)
+			}
+			for _, message := range page.Messages {
+				if _, err := s.Connector.RenderMessage(ctx, message); err != nil {
+					t.Fatalf("RenderMessage: %v", err)
+				}
+			}
+			if page.CaughtUp {
+				break
+			}
+			cursor = page.Cursor
+		}
+		requests := requestsOf(s.Fake.Requests(), fakeslack.MethodConversationsHistory, channel)
+		if len(requests) == 0 {
+			t.Fatal("premise: Fetch sent no history request")
+		}
+		for _, request := range requests {
+			if request.TokenName != reader {
+				t.Errorf("%s fetched by %q; want %q", channel, request.TokenName, reader)
+			}
+		}
+	}
+	// These winners were calculated independently from the fixture IDs and
+	// keys (64-bit FNV-1a of ID, NUL, key). In particular, both bot lookups
+	// and the public-only mention use the Reader outside the public channel.
+	winners := map[string]string{
+		fakeslack.UserDisplay:         testkit.SecretsTokenKey,
+		fakeslack.UserRealOnly:        testkit.SecretsTokenKeyOther,
+		fakeslack.UserMentionResolved: testkit.SecretsTokenKeyOther,
+		fakeslack.UserMentionFailing:  testkit.SecretsTokenKey,
+		fakeslack.BotWithUser:         testkit.SecretsTokenKeyOther,
+		fakeslack.BotNoUser:           testkit.SecretsTokenKeyOther,
+	}
+	seen := map[string]int{}
+	for _, q := range s.Fake.Requests() {
+		id := q.User
+		if q.Method == fakeslack.MethodBotsInfo {
+			id = q.Bot
+		} else if q.Method != fakeslack.MethodUsersInfo {
+			continue
+		}
+		seen[id]++
+		if want, ok := winners[id]; ok && q.TokenName != want {
+			t.Errorf("lookup of %s charged %q; want %q", id, q.TokenName, want)
+		}
+	}
+	for id := range winners {
+		if seen[id] != 1 {
+			t.Errorf("lookup of %s sent %d times across Fetching Readers; want 1", id, seen[id])
+		}
+	}
+
+	users, bots := lookups(s.Fake.Requests())
+	request := ingest.PosterRequest{IDs: []string{fakeslack.UserDisplay, fakeslack.UserRealOnly, fakeslack.BotNoUser, fakeslack.UserDisplay, fakeslack.UserMentionFailing}}
+	want := []ingest.PosterReport{
+		{ID: fakeslack.UserDisplay, Name: fakeslack.DisplayUserDisplayName, IsBot: ingest.FlagFalse, Gone: ingest.FlagFalse},
+		{ID: fakeslack.UserRealOnly, Name: fakeslack.RealOnlyRealName, IsBot: ingest.FlagFalse, Gone: ingest.FlagFalse},
+		{ID: fakeslack.BotNoUser, Name: fakeslack.BotNoUserName, IsBot: ingest.FlagTrue, Gone: ingest.FlagFalse},
+	}
+	got, err := s.Connector.Posters(ctx, request)
+	requireDirectoryNoSecrets(t, s, "shared directory reports", []any{got, err})
+	if err != nil || !slices.Equal(got, want) {
+		t.Fatalf("Posters = %+v, %v; want %+v", got, err, want)
+	}
+	if afterUsers, afterBots := lookups(s.Fake.Requests()); !maps.Equal(afterUsers, users) || !maps.Equal(afterBots, bots) {
+		t.Error("observed refresh repeated an author, mention or failed-ID lookup")
+	}
+	// A full refresh bypasses successful cached answers, but still shares
+	// the failed-ID cache for this cycle.
+	s.Fake.RenameUser(t, fakeslack.UserDisplay, fakeslack.RenamedDisplayName)
+	request.All = true
+	want[0].Name = fakeslack.RenamedDisplayName
+	got, err = s.Connector.Posters(ctx, request)
+	requireDirectoryNoSecrets(t, s, "full directory reports", []any{got, err})
+	if err != nil || !slices.Equal(got, want) {
+		t.Fatalf("full Posters = %+v, %v; want %+v", got, err, want)
+	}
+	afterUsers, afterBots := lookups(s.Fake.Requests())
+	users[fakeslack.UserDisplay]++
+	users[fakeslack.UserRealOnly]++
+	bots[fakeslack.BotNoUser]++
+	if !maps.Equal(afterUsers, users) || !maps.Equal(afterBots, bots) {
+		t.Errorf("full refresh lookups %v / %v; want %v / %v", afterUsers, afterBots, users, bots)
+	}
+}
+
+func TestPosters_ReaderFailureStopsTheStepAndRechecksEligibility(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, code, method, id, key, channel string
+	}{
+		{"credential", fakeslack.ErrInvalidAuth, fakeslack.MethodUsersInfo, fakeslack.UserDisplay, testkit.SecretsTokenKey, fakeslack.ChannelPublic},
+		{"scope", "missing_scope", fakeslack.MethodBotsInfo, fakeslack.BotNoUser, testkit.SecretsTokenKeyOther, fakeslack.ChannelPrivate},
+		{"temporary no_permission mapping", "no_permission", fakeslack.MethodUsersInfo, fakeslack.UserDisplay, testkit.SecretsTokenKey, fakeslack.ChannelPublic},
+		{"temporary ekm_access_denied mapping", "ekm_access_denied", fakeslack.MethodBotsInfo, fakeslack.BotNoUser, testkit.SecretsTokenKeyOther, fakeslack.ChannelPrivate},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			for _, peer := range []bool{true, false} {
+				t.Run(fmt.Sprintf("healthy_peer=%v", peer), func(t *testing.T) {
+					t.Parallel()
+					readers := testkit.SlackDMRosterReaders()
+					if !peer {
+						readers = slices.DeleteFunc(readers, func(r testkit.SlackReaderOptions) bool { return r.Key != tc.key })
+					}
+					s := loadSlack(t, testkit.SlackOptions{Readers: readers, Fake: testkit.SlackDMListFake()})
+					if err := s.Connector.StartCycle(t.Context()); err != nil {
+						t.Fatal(err)
+					}
+					if _, err := s.Connector.Conversations(t.Context()); err != nil {
+						t.Fatal(err)
+					}
+					secret := testkit.NewSlackBotToken(t)
+					s.Fake.SetTokenFault(t, tc.key, tc.method, "", fakeslack.TokenFault{Error: tc.code, Needed: secret.Reveal()})
+					request := ingest.PosterRequest{IDs: []string{tc.id}}
+					got, err := s.Connector.Posters(t.Context(), request)
+					class := ingest.ClassAuth
+					if peer {
+						class = ingest.ClassConversationUnavailable
+					}
+					reports := s.Connector.CredentialReports()
+					requireDirectoryNoSecrets(t, s, "lookup failure and Reader reports", []any{got, err, reports}, secret)
+					if len(got) != 0 || errClass(err) != class || s.Fake.Count(tc.method) != 1 || s.Fake.TokenCount(tc.key, tc.method) != 1 {
+						t.Fatalf("Posters = %+v, %v; requests %v; want zero reports, %s and one attempt by %s", got, err, s.Fake.Counts(), class, tc.key)
+					}
+					for _, report := range reports {
+						want := ingest.CredentialStateOK
+						if report.Credential == tc.key {
+							want = ingest.CredentialStateAuth
+							if tc.code == "missing_scope" {
+								want = ingest.CredentialStateMissingScope
+								if report.NeededScope != "unrecognized" {
+									t.Error("malicious needed scope was not replaced")
+								}
+							}
+						}
+						if report.State != want {
+							t.Errorf("Reader %s state %s; want %s", report.Credential, report.State, want)
+						}
+					}
+					before := s.Fake.Total()
+					members, err := s.Connector.Membership(t.Context(), tc.channel)
+					requireDirectoryNoSecrets(t, s, "membership after Reader failure", []any{members, err}, secret)
+					if !members.IsZero() || errClass(err) != class {
+						t.Errorf("Membership after failed Reader = %+v, %v; want zero, %s", members, err, class)
+					}
+					page, err := s.Connector.Fetch(t.Context(), tc.channel, "")
+					requireDirectoryNoSecrets(t, s, "fetch after Reader failure", []any{page, err}, secret)
+					if len(page.Messages) != 0 || page.Cursor != "" || errClass(err) != class || s.Fake.Total() != before {
+						t.Errorf("Fetch after failed Reader = %+v, %v; want zero, %s and no requests", page, err, class)
+					}
+					got, err = s.Connector.Posters(t.Context(), request)
+					requireDirectoryNoSecrets(t, s, "lookup after Reader failure", []any{got, err}, secret)
+					if peer {
+						if err != nil || len(got) != 1 || got[0].ID != tc.id || s.Fake.Count(tc.method) != 2 {
+							t.Errorf("next step through healthy Reader = %+v, %v; want one successful lookup", got, err)
+						}
+					} else if len(got) != 0 || errClass(err) != ingest.ClassAuth || s.Fake.Total() != before {
+						t.Errorf("all-failed Posters = %+v, %v; want auth and no request", got, err)
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestMembership_DeduplicatesOrDiscardsPagedAnswers(t *testing.T) {
+	t.Parallel()
+	for _, outcome := range []string{"complete", "page error", "repeated cursor"} {
+		t.Run(outcome, func(t *testing.T) {
+			t.Parallel()
+			ht := &hookTransport{}
+			s := loadSlack(t, testkit.SlackOptions{Readers: testkit.SlackDMRosterReaders(), Fake: testkit.SlackDMListFake(), Client: func(c *slackconn.ClientConfig) {
+				if c.TokenKey == testkit.SecretsTokenKeyOther {
+					ht.install(c)
+				}
+			}})
+			if err := s.Connector.StartCycle(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.Connector.Conversations(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			calls := 0
+			ht.set(func(method string, form url.Values) *http.Response {
+				if method != fakeslack.MethodConversationsMembers || form.Get(fakeslack.ParamChannel) != fakeslack.GroupDMBots {
+					return nil
+				}
+				calls++
+				members := []string{fakeslack.UserOwner, "", fakeslack.UserDMBotPublic, fakeslack.UserOwner}
+				next := "second-page"
+				if calls > 1 {
+					if form.Get(fakeslack.ParamCursor) != next {
+						t.Error("membership did not continue the returned cursor")
+					}
+					if outcome == "page error" {
+						return slackAnswer(http.StatusServiceUnavailable, fakeslack.ErrInternal)
+					}
+					members = []string{fakeslack.UserDMBotPublic, fakeslack.UserDMBotPrivate}
+					if outcome == "complete" {
+						next = ""
+					}
+				}
+				body, err := json.Marshal(map[string]any{"ok": true, "members": members, "response_metadata": map[string]string{"next_cursor": next}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				response := slackAnswer(http.StatusOK, "")
+				response.Body = io.NopCloser(bytes.NewReader(body))
+				return response
+			})
+			got, err := s.Connector.Membership(t.Context(), fakeslack.GroupDMBots)
+			requireDirectoryNoSecrets(t, s, "paged membership", []any{got, err})
+			if calls != 2 || s.Fake.Count(fakeslack.MethodConversationsMembers) != 0 {
+				t.Fatalf("selected Reader answered %d pages, fake answered %d; want 2 and 0", calls, s.Fake.Count(fakeslack.MethodConversationsMembers))
+			}
+			if outcome == "complete" {
+				if err != nil || !got.Complete || len(got.NonMembers) != 0 || !slices.Equal(got.Members, []string{fakeslack.UserOwner, fakeslack.UserDMBotPublic, fakeslack.UserDMBotPrivate}) {
+					t.Errorf("Membership = %+v, %v; want all three parties once in source order", got, err)
+				}
+			} else {
+				class := ingest.ClassSourceUnavailable
+				if outcome == "repeated cursor" {
+					class = ingest.ClassMalformedSource
+				}
+				if !got.IsZero() || errClass(err) != class {
+					t.Errorf("Membership = %+v, %v; want zero, %s", got, err, class)
+				}
+			}
+		})
+	}
+}
+
+func TestMembership_PartialReaderListingSuppliesNoProvenance(t *testing.T) {
+	t.Parallel()
+	fake := testkit.SlackDMListFake()
+	fake.PageSize = 1 // Public is the first ID in the public Reader's listing.
+	s := loadSlack(t, testkit.SlackOptions{Readers: testkit.SlackDMRosterReaders(), Fake: fake})
+	if err := s.Connector.StartCycle(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	s.Fake.RepeatListingCursor(t, testkit.SecretsTokenKey, 1)
+	conversations, err := s.Connector.Conversations(t.Context())
+	requireDirectoryNoSecrets(t, s, "partial listing", []any{conversations, err})
+	if err != nil || len(conversations) == 0 || slices.ContainsFunc(conversations, func(c ingest.Conversation) bool { return c.ID == fakeslack.ChannelPublic }) {
+		t.Fatalf("discovery = %+v, %v; want only the healthy Reader's conversations", conversations, err)
+	}
+	before := s.Fake.Total()
+	got, err := s.Connector.Membership(t.Context(), fakeslack.ChannelPublic)
+	requireDirectoryNoSecrets(t, s, "partial-listing membership", []any{got, err})
+	if !got.IsZero() || errClass(err) != ingest.ClassConversationUnavailable || s.Fake.Total() != before {
+		t.Errorf("Membership = %+v, %v; want zero, conversation_unavailable and no request", got, err)
 	}
 }

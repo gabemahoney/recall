@@ -62,7 +62,7 @@ const (
 	// ConnectorsConfigEmptyValue: an optional key present with no value.
 	ConnectorsConfigEmptyValue
 	// ConnectorsConfigRequiredKeyMissing: an instance's name, kind,
-	// (for jsonl) path or (for slack) token_key is absent or empty.
+	// (for jsonl) path or (for slack) readers is absent or empty.
 	ConnectorsConfigRequiredKeyMissing
 	// ConnectorsConfigUnknownKind: an instance kind other than jsonl and
 	// slack.
@@ -93,23 +93,18 @@ const (
 	// ConnectorsConfigInstanceOmitted: the file has no entry for an
 	// instance that holds instance data.
 	ConnectorsConfigInstanceOmitted
-	// ConnectorsConfigMalformedChannelID: a slack channels entry that is
-	// not a well-formed native conversation ID
-	// (ident.ValidateComposableNative).
-	ConnectorsConfigMalformedChannelID
-	// ConnectorsConfigMalformedTokenKey: a slack token_key that is not a
-	// valid secrets-file key name (ValidSecretsKey).
-	ConnectorsConfigMalformedTokenKey
-	// ConnectorsConfigTokenKeyIsAdminKey: a slack token_key naming the
-	// admin secret's key (AdminSecretKey).
-	ConnectorsConfigTokenKeyIsAdminKey
+	_ // retired channel ID kind
+	_ // retired token key kind
+	_ // retired admin token key kind
 	// ConnectorsConfigRereadWindowOverHorizon: a slack
 	// thread_reread_window longer than the effective thread_horizon.
 	ConnectorsConfigRereadWindowOverHorizon
-	// ConnectorsConfigMalformedUserID: a slack dm_bots_add or
-	// dm_bots_only entry that is not a well-formed native user ID
-	// (ident.ValidateComposableNative).
-	ConnectorsConfigMalformedUserID
+	_ // retired user ID kind
+	ConnectorsConfigRemovedKey
+	ConnectorsConfigMalformedReaderKey
+	ConnectorsConfigReaderKeyIsAdminKey
+	ConnectorsConfigDuplicateReaderKey
+	ConnectorsConfigReaderKeyShared
 )
 
 // connectorsProblemInfo is a kind's stable code and fixed label.
@@ -119,6 +114,11 @@ type connectorsProblemInfo struct {
 }
 
 var connectorsProblemInfos = map[ConnectorsConfigProblem]connectorsProblemInfo{
+	ConnectorsConfigRemovedKey:              {"removed_key", "removed key"},
+	ConnectorsConfigMalformedReaderKey:      {"malformed_reader_key", "reader key not a valid secrets-file key name"},
+	ConnectorsConfigReaderKeyIsAdminKey:     {"reader_key_is_admin_key", "reader key names the admin secret's key"},
+	ConnectorsConfigDuplicateReaderKey:      {"duplicate_reader_key", "duplicate reader key"},
+	ConnectorsConfigReaderKeyShared:         {"reader_key_shared", "reader key shared across instances"},
 	ConnectorsConfigFileUnreadable:          {"file_unreadable", "file unreadable"},
 	ConnectorsConfigUnparsable:              {"unparsable", "not parsable as YAML"},
 	ConnectorsConfigUnknownKey:              {"unknown_key", "unknown key"},
@@ -136,11 +136,7 @@ var connectorsProblemInfos = map[ConnectorsConfigProblem]connectorsProblemInfo{
 	ConnectorsConfigBudgetNotBelowCycle:     {"budget_not_below_cycle", "backfill_budget not less than cycle_interval"},
 	ConnectorsConfigMissingWithInstanceData: {"missing_with_instance_data", "file missing while the database holds instance data"},
 	ConnectorsConfigInstanceOmitted:         {"instance_omitted", "no entry for an instance that holds instance data"},
-	ConnectorsConfigMalformedChannelID:      {"malformed_channel_id", "malformed conversation ID"},
-	ConnectorsConfigMalformedTokenKey:       {"malformed_token_key", "token_key not a valid secrets-file key name"},
-	ConnectorsConfigTokenKeyIsAdminKey:      {"token_key_is_admin_key", "token_key names the admin secret's key"},
 	ConnectorsConfigRereadWindowOverHorizon: {"reread_window_over_horizon", "thread_reread_window longer than thread_horizon"},
-	ConnectorsConfigMalformedUserID:         {"malformed_user_id", "malformed user ID"},
 }
 
 // connectorsConfigPrecedence ranks the kinds: when a file has several
@@ -148,6 +144,7 @@ var connectorsProblemInfos = map[ConnectorsConfigProblem]connectorsProblemInfo{
 var connectorsConfigPrecedence = []ConnectorsConfigProblem{
 	ConnectorsConfigFileUnreadable,
 	ConnectorsConfigUnparsable,
+	ConnectorsConfigRemovedKey,
 	ConnectorsConfigUnknownKey,
 	ConnectorsConfigWrongType,
 	ConnectorsConfigEmptyValue,
@@ -157,10 +154,10 @@ var connectorsConfigPrecedence = []ConnectorsConfigProblem{
 	ConnectorsConfigMalformedName,
 	ConnectorsConfigReservedName,
 	ConnectorsConfigDuplicateName,
-	ConnectorsConfigMalformedChannelID,
-	ConnectorsConfigMalformedUserID,
-	ConnectorsConfigMalformedTokenKey,
-	ConnectorsConfigTokenKeyIsAdminKey,
+	ConnectorsConfigMalformedReaderKey,
+	ConnectorsConfigReaderKeyIsAdminKey,
+	ConnectorsConfigDuplicateReaderKey,
+	ConnectorsConfigReaderKeyShared,
 	ConnectorsConfigMalformedDuration,
 	ConnectorsConfigNonPositiveDuration,
 	ConnectorsConfigCycleBelowMinimum,
@@ -250,9 +247,8 @@ func (e *ConnectorsConfigError) Error() string {
 //	connectors config "<path>" invalid: <label>[ (key <key>, line <n>)]
 //	connectors config "<path>" invalid: <label> (instance "<name>"); <guidance>
 //
-// where the guidance, on a name-permanence problem only, tells the
-// operator to set enabled: false instead of removing or renaming the
-// instance.
+// Guidance names the replacement for removed keys or explains how to
+// preserve an instance that already holds data.
 //
 // The path is Go-quoted so the line stays one line whatever it holds.
 // No value from the file appears (see the file comment).
@@ -273,6 +269,8 @@ func FormatConnectorsConfigError(e *ConnectorsConfigError) string {
 		b.WriteString(" (" + strings.Join(where, ", ") + ")")
 	}
 	switch e.Problem {
+	case ConnectorsConfigRemovedKey:
+		b.WriteString("; use readers: conversations follow the readers' membership")
 	case ConnectorsConfigMissingWithInstanceData:
 		b.WriteString("; " + connectorsMissingGuidance)
 	case ConnectorsConfigInstanceOmitted:

@@ -19,6 +19,7 @@ package testkit
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"testing"
 
@@ -40,14 +41,19 @@ import (
 // environment.
 func TestSlackHarnessStatus_SlowConnectorHealthReadKeepsTheBlock(t *testing.T) {
 	t.Parallel()
-	s := Load(t, Options{Slack: &SlackOptions{Cycles: 1}}).Slack
+	s := Load(t, Options{Slack: &SlackOptions{Cycles: 1, Readers: SlackDMRosterReaders(), Fake: SlackDMListFake()}}).Slack
 	admin := core.DeclareCaller(s.Secrets.AdminSecret.Reveal())
+	secrets := []TestSecret{s.Secrets.AdminSecret}
+	for _, token := range s.ReaderTokens {
+		secrets = append(secrets, token)
+	}
 
 	hasEntry := func(st availability.Status) bool {
 		return slices.ContainsFunc(st.Connectors, func(c availability.ConnectorStatus) bool { return c.Name == s.InstanceName })
 	}
 
 	prompt := s.Status(t, admin)
+	AssertNoSecrets(t, "prompt Slack status", []byte(fmt.Sprint(prompt)), secrets...)
 	if !hasEntry(prompt) || prompt.Ingest.Reason == availability.ReasonConnectorHealthUnavailable {
 		t.Fatalf("precondition: prompt read: connector entry for %s %v, ingest %s %q; want the entry and a readable connector health",
 			s.InstanceName, hasEntry(prompt), prompt.Ingest.State, prompt.Ingest.Reason)
@@ -63,6 +69,7 @@ func TestSlackHarnessStatus_SlowConnectorHealthReadKeepsTheBlock(t *testing.T) {
 	p.Connectors = SlowConnectorHealth{Next: next, Delay: 2 * availability.DefaultProbeTimeout}
 	slow := core.Status(ctx, p, d.StatusAudience(ctx, s.h.Store, admin))
 
+	AssertNoSecrets(t, "slow Slack status", []byte(fmt.Sprint(slow)), secrets...)
 	if !hasEntry(slow) {
 		t.Errorf("slow read: admin status has no connector entry for %s (ingest %s %q)", s.InstanceName, slow.Ingest.State, slow.Ingest.Reason)
 	}

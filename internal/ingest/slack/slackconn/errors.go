@@ -1,7 +1,9 @@
 package slackconn
 
 import (
+	"encoding/json"
 	"fmt"
+	"strings"
 
 	"github.com/gabemahoney/recall/internal/ingest"
 )
@@ -77,6 +79,8 @@ type APIError struct {
 	Status int
 	// Code is Slack's error code ("" when none was decoded).
 	Code string
+	// NeededScope is validated scope metadata for missing_scope only.
+	NeededScope string
 }
 
 // Error renders the method, status and code.
@@ -102,12 +106,37 @@ func safeCode(code string) string {
 
 // codeError classifies an ok:false answer. An auth-class failure names
 // the token's secrets-file key.
-func (c *Client) codeError(method string, status int, code string) *ingest.Error {
+func (c *Client) codeError(method string, status int, code string, needed ...json.RawMessage) *ingest.Error {
 	code = safeCode(code)
 	class := classOfCode(code)
 	cause := &APIError{Method: method, Status: status, Code: code}
+	if code == "missing_scope" {
+		cause.NeededScope = "unrecognized"
+		if len(needed) > 0 {
+			cause.NeededScope = safeNeededScope(needed[0])
+		}
+	}
 	if class == ingest.ClassAuth {
 		return &ingest.Error{Class: class, Detail: fmt.Sprintf("Slack refused the token in secrets-file key %q (%s: %s)", c.tokenKey, method, code), Err: cause}
 	}
 	return &ingest.Error{Class: class, Detail: method + ": " + code, Err: cause}
+}
+
+// safeNeededScope never retains arbitrary response content.
+func safeNeededScope(raw json.RawMessage) string {
+	var value string
+	if json.Unmarshal(raw, &value) != nil || value == "" {
+		return "unrecognized"
+	}
+	for _, scope := range strings.Split(value, ",") {
+		if scope == "" {
+			return "unrecognized"
+		}
+		for _, ch := range scope {
+			if !(ch >= 'a' && ch <= 'z' || ch >= '0' && ch <= '9' || ch == ':' || ch == '.' || ch == '_') {
+				return "unrecognized"
+			}
+		}
+	}
+	return value
 }

@@ -21,7 +21,8 @@ package slackconn_test
 //     retries authentication) stores it right; a 429 is waited out
 //     within the cycle.
 //
-// Not here: the render step's own table (mentions_render_test.go);
+// Also here: direct RenderMessage behavior on the same harness. Parsing
+// alone is in mentions_render_test.go. Not here:
 // posters, attribution and membership (posters_test.go); core's
 // render-on-new-or-changed seam and the re-render on a raw-text change
 // (internal/core; the Slack edit path is a later rescan).
@@ -29,6 +30,7 @@ package slackconn_test
 import (
 	"context"
 	"errors"
+	"maps"
 	"net/http"
 	"net/url"
 	"slices"
@@ -227,7 +229,7 @@ func TestMentions_LookupThatSaysNothingFailsThePage(t *testing.T) {
 		postedByNewUser   fakeslack.MessageKey = "public-posted-by-new-user"
 		postedMentionsNew fakeslack.MessageKey = "public-posted-mentions-new"
 	)
-	// The posted messages name UserDMPartner, a user in no allowlisted
+	// The posted messages name UserDMPartner, a user in no Reader-visible
 	// channel and so unknown to the directory until one of them is
 	// ingested.
 	byNewUser := func(t *testing.T, s *testkit.SlackHarness) fakeslack.MessageKey {
@@ -356,5 +358,172 @@ func TestMentions_BotLookupThatSaysNothingFailsThePage(t *testing.T) {
 	s.Cycle(t)
 	if it := item(t, s, fakeslack.ChannelPublic, fakeslack.MsgBotWithUser); it.Author != pid(t, fakeslack.UserBot) {
 		t.Errorf("author %q after recovery; want %q", it.Author, pid(t, fakeslack.UserBot))
+	}
+}
+
+func TestRenderMessage_Table(t *testing.T) {
+	t.Parallel()
+	at := func(name string) string { return "@" + name }
+	channelLink := "<#" + fakeslack.ChannelPublic + "|" + fakeslack.ChannelPublicName + ">"
+	cases := []struct {
+		name string
+		text string
+		// want is the rendered text; "" means no user mention, so core
+		// stores the raw text.
+		want string
+		// ids are the mentioned user IDs, in order of first mention.
+		ids []string
+	}{
+		{"plain mention",
+			"hi " + fakeslack.Mention(fakeslack.UserDisplay) + " there",
+			"hi " + at(fakeslack.DisplayUserDisplayName) + " there",
+			[]string{fakeslack.UserDisplay}},
+		{"labelled mention takes the current name, never the label",
+			fakeslack.MentionWithLabel(fakeslack.UserUsernameOnly, fakeslack.MentionLabel),
+			at(fakeslack.UsernameOnlyUsername),
+			[]string{fakeslack.UserUsernameOnly}},
+		{"several mentions, one repeated with a label",
+			fakeslack.Mention(fakeslack.UserDisplay) + " and " + fakeslack.Mention(fakeslack.UserRealOnly) + ", " +
+				fakeslack.MentionWithLabel(fakeslack.UserDisplay, fakeslack.MentionLabel),
+			at(fakeslack.DisplayUserDisplayName) + " and " + at(fakeslack.RealOnlyRealName) + ", " + at(fakeslack.DisplayUserDisplayName),
+			[]string{fakeslack.UserDisplay, fakeslack.UserRealOnly}},
+		{"failed lookup stays raw, label included",
+			fakeslack.MentionWithLabel(fakeslack.UserMentionFailing, fakeslack.MentionLabel) + " " + fakeslack.Mention(fakeslack.UserDisplay),
+			fakeslack.MentionWithLabel(fakeslack.UserMentionFailing, fakeslack.MentionLabel) + " " + at(fakeslack.DisplayUserDisplayName),
+			[]string{fakeslack.UserMentionFailing, fakeslack.UserDisplay}},
+		{"unknown user stays raw",
+			fakeslack.Mention(fakeslack.UserUnknown),
+			fakeslack.Mention(fakeslack.UserUnknown),
+			[]string{fakeslack.UserUnknown}},
+		{"user with no name stays raw",
+			fakeslack.Mention(fakeslack.UserNoName),
+			fakeslack.Mention(fakeslack.UserNoName),
+			[]string{fakeslack.UserNoName}},
+		{"channel link and special mentions left as they are",
+			channelLink + " <!here> <!channel> " + fakeslack.Mention(fakeslack.UserRealOnly),
+			channelLink + " <!here> <!channel> " + at(fakeslack.RealOnlyRealName),
+			[]string{fakeslack.UserRealOnly}},
+		{"no user mention: a bot ID, a channel link, a special mention",
+			"<@" + fakeslack.BotNoUser + "> " + channelLink + " <!here>",
+			"",
+			nil},
+		{"no mention at all", fakeslack.TokenPublic, "", nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			s := loadSlack(t, testkit.SlackOptions{})
+			if err := s.Connector.StartCycle(t.Context()); err != nil {
+				t.Fatalf("StartCycle: %v", err)
+			}
+			got, err := s.Connector.RenderMessage(t.Context(), ingest.Message{Text: tc.text})
+			requireDirectoryNoSecrets(t, s, "rendered text and error", []any{got, err})
+			if err != nil || got != tc.want {
+				t.Errorf("RenderMessage(%q) = %q, %v; want %q", tc.text, got, err, tc.want)
+			}
+			// Every mentioned user is looked up exactly once.
+			users, _ := lookups(s.Fake.Requests())
+			if !maps.Equal(users, once(tc.ids...)) {
+				t.Errorf("users.info counts %v; want %v", users, once(tc.ids...))
+			}
+			if n := s.Fake.Count(fakeslack.MethodBotsInfo); n != 0 {
+				t.Errorf("bots.info asked %d times; a bot mention is never looked up", n)
+			}
+		})
+	}
+}
+
+func TestRenderMessage_FailedLookupResolvesInALaterCycle(t *testing.T) {
+	t.Parallel()
+	s := loadSlack(t, testkit.SlackOptions{})
+	if err := s.Connector.StartCycle(t.Context()); err != nil {
+		t.Fatalf("StartCycle: %v", err)
+	}
+	text := fakeslack.TokenPublic + " " + fakeslack.Mention(fakeslack.UserMentionFailing)
+	rendered := fakeslack.TokenPublic + " @" + fakeslack.MentionFailingDisplayName
+
+	got, err := s.Connector.RenderMessage(t.Context(), ingest.Message{Text: text})
+	requireDirectoryNoSecrets(t, s, "render while lookup fails", []any{got, err})
+	if err != nil || got != text {
+		t.Fatalf("while the lookup fails: %q, %v; want the raw text", got, err)
+	}
+	// Within the cycle the failed lookup is not repeated, even once the
+	// source would answer.
+	s.Fake.ClearUserLookupError(t, fakeslack.UserMentionFailing)
+	got, err = s.Connector.RenderMessage(t.Context(), ingest.Message{Text: text})
+	requireDirectoryNoSecrets(t, s, "render with cached failed lookup", []any{got, err})
+	if err != nil || got != text {
+		t.Errorf("same cycle, after the source recovered: %q, %v; want the raw text, no retry", got, err)
+	}
+	users, _ := lookups(s.Fake.Requests())
+	if n := users[fakeslack.UserMentionFailing]; n != 1 {
+		t.Errorf("users.info asked %d times within one cycle; want once", n)
+	}
+	// A later cycle (a source edit re-renders there) resolves the name.
+	if err := s.Connector.StartCycle(t.Context()); err != nil {
+		t.Fatalf("StartCycle: %v", err)
+	}
+	got, err = s.Connector.RenderMessage(t.Context(), ingest.Message{Text: text})
+	requireDirectoryNoSecrets(t, s, "render in later cycle", []any{got, err})
+	if err != nil || got != rendered {
+		t.Errorf("later cycle: %q, %v; want %q", got, err, rendered)
+	}
+}
+
+func TestRenderMessage_LookupErrorsAboutNothingFailTheRender(t *testing.T) {
+	t.Parallel()
+	text := fakeslack.Mention(fakeslack.UserMentionResolved)
+	rendered := "@" + fakeslack.MentionResolvedDisplayName
+	cases := []struct {
+		name  string
+		arm   func(t *testing.T, s *testkit.SlackHarness) context.Context
+		class ingest.ErrorClass // "" means only that an error is returned
+		// recovers: the next render, with nothing armed, resolves the
+		// name (the failure was not remembered as a failed lookup).
+		recovers bool
+	}{
+		{"server error", func(t *testing.T, s *testkit.SlackHarness) context.Context {
+			s.Fake.FailNext(t, fakeslack.MethodUsersInfo, 1, 503)
+			return context.Background()
+		}, ingest.ClassSourceUnavailable, true},
+		{"network error", func(t *testing.T, s *testkit.SlackHarness) context.Context {
+			return t.Context()
+		}, ingest.ClassSourceUnavailable, true},
+		{"token revoked", func(t *testing.T, s *testkit.SlackHarness) context.Context {
+			s.Fake.RevokeNamedToken(t, testkit.SecretsTokenKey)
+			return context.Background()
+		}, ingest.ClassAuth, false},
+		{"cancelled", func(t *testing.T, s *testkit.SlackHarness) context.Context {
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			return ctx
+		}, "", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			network := &faultTransport{fail: true}
+			s := loadSlack(t, testkit.SlackOptions{Client: func(c *slackconn.ClientConfig) { c.Transport = network }})
+			if err := s.Connector.StartCycle(t.Context()); err != nil {
+				t.Fatalf("StartCycle: %v", err)
+			}
+			if tc.name == "network error" {
+				network.method = fakeslack.MethodUsersInfo
+			}
+			got, err := s.Connector.RenderMessage(tc.arm(t, s), ingest.Message{Text: text})
+			network.method = ""
+			requireDirectoryNoSecrets(t, s, "render failure", []any{got, err})
+			if err == nil || got != "" || (tc.class != "" && ingest.ClassOf(err) != tc.class) {
+				t.Fatalf("RenderMessage = %q, %v (class %q); want no text and an error of class %q", got, err, ingest.ClassOf(err), tc.class)
+			}
+			if !tc.recovers {
+				return
+			}
+			got, err = s.Connector.RenderMessage(t.Context(), ingest.Message{Text: text})
+			requireDirectoryNoSecrets(t, s, "render after lookup recovery", []any{got, err})
+			if err != nil || got != rendered {
+				t.Errorf("next render = %q, %v; want %q", got, err, rendered)
+			}
+		})
 	}
 }

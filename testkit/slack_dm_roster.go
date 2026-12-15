@@ -1,24 +1,9 @@
 package testkit
 
-// The Slack DM caller roster: the callers of
-// the Slack DM visibility tests over the fake's DM family
-// (SlackDMListFake), each with the conversations it must see in the
-// roster deployment: the token owner (a human, listed in human_callers
-// by SlackDMVisibility), each DM partner bot, a third in-channel bot with
-// no DM, and admin.
-//
-// The roster deployment is ConnectorsSlack (the allowlisted channels
-// ChannelPublic and ChannelPrivate) with SlackDMRosterInstance, which
-// limits the DMs to SlackDMRosterDMs: exactly two DMs, each with a bot
-// in one allowlisted channel. Every expectation is computed here from
-// the fake's constants (its channel members, its DM parties), never read
-// from recall, so a test comparing recall's answer with an entry
-// compares it with the rule:
-//
-//	visible = (allowlisted channels the poster is in ∪ its included DMs) − excluded
-//
-// where excluded is what the test made unreadable (a membership gone
-// stale, a channel the bot left). Every ID is a host-neutral placeholder; the roster adds no literal of its own.
+// The Reader DM roster describes callers over SlackDMListFake. Expectations
+// come from fixture memberships, independently of recall's stored answers.
+// Readers have private and shared DMs, a person only seen in a Reader DM,
+// group DMs, and a known bot with no visible memberships.
 
 import (
 	"slices"
@@ -30,22 +15,26 @@ import (
 	"github.com/gabemahoney/recall/testkit/fakeslack"
 )
 
-// SlackDMRosterDMs are the DMs the roster deployment includes, sorted:
-// the token owner's DMs with the two partner bots.
-var SlackDMRosterDMs = []string{fakeslack.DMBotPublic, fakeslack.DMBotPrivate}
+// SlackDMRosterDMs are the included direct and group DMs, sorted by callers.
+var SlackDMRosterDMs = []string{fakeslack.DMBotPublic, fakeslack.DMBotPrivate, fakeslack.DMNonBot, fakeslack.DMBotToBot, fakeslack.GroupDMBots}
 
-// SlackDMRosterInstance is the roster deployment's instance options:
-// dm_bots_only lists the two partner bots, so of the DM family's
-// otherwise-qualifying DMs exactly SlackDMRosterDMs are included.
-func SlackDMRosterInstance() []SlackInstanceOption {
-	return []SlackInstanceOption{SlackDMBotsOnly(fakeslack.UserDMBotPublic, fakeslack.UserDMBotPrivate)}
+// SlackDMRosterReaders configures the two fixture Readers. Use it in Readers
+// on either harness together with SlackDMListFake.
+func SlackDMRosterReaders() []SlackReaderOptions {
+	return []SlackReaderOptions{
+		{Key: SecretsTokenKey, UserID: fakeslack.UserDMBotPublic},
+		{Key: SecretsTokenKeyOther, UserID: fakeslack.UserDMBotPrivate},
+	}
 }
 
-// SlackDMRosterConversations is every conversation the roster deployment
-// ingests, sorted: the allowlisted channels and SlackDMRosterDMs. Admin
-// sees them all.
+// SlackDMRosterInstance is the Reader roster's configuration-only counterpart.
+func SlackDMRosterInstance() []SlackInstanceOption {
+	return []SlackInstanceOption{SlackReaders(SecretsTokenKey, SecretsTokenKeyOther)}
+}
+
+// SlackDMRosterConversations is the complete included union, seen by admin.
 func SlackDMRosterConversations() []string {
-	return sortedUnion(ConnectorsSlackChannels(), SlackDMRosterDMs)
+	return sortedUnion([]string{fakeslack.ChannelPublic, fakeslack.ChannelPrivate}, SlackDMRosterDMs)
 }
 
 // SlackPosterID is the poster ID of a fake Slack user under the Slack
@@ -61,12 +50,12 @@ func SlackConversationRef(native string) string {
 }
 
 // SlackDMVisibility is the roster deployment's visibility.yaml: enforced,
-// the token owner listed in human_callers, and membership_max_age set to
+// the fixture humans listed in human_callers, and membership_max_age set to
 // maxAge when it is positive (the default otherwise). Use it as
 // Options.Visibility in-process (it then also sets the runner's
 // MembershipMaxAge) and as Serve.Visibility served.
 func SlackDMVisibility(maxAge time.Duration) VisibilityFixture {
-	spec := VisibilitySpec{HumanCallers: []string{SlackPosterID(fakeslack.UserOwner)}}
+	spec := VisibilitySpec{HumanCallers: []string{SlackPosterID(fakeslack.UserOwner), SlackPosterID(fakeslack.UserDMNonBot)}}
 	if maxAge > 0 {
 		spec.MembershipMaxAge = maxAge.String()
 	}
@@ -88,7 +77,7 @@ type SlackDMRosterEntry struct {
 	// HumanCaller: the poster is a human, listed in human_callers.
 	HumanCaller bool
 
-	// Channels are the allowlisted channels the poster is a member of,
+	// Channels are the included channels the poster is a member of,
 	// and DMs the roster DMs it is a party to, each sorted.
 	Channels []string
 	DMs      []string
@@ -111,9 +100,10 @@ func (e SlackDMRosterEntry) PosterID() string {
 // conversation for admin, its Channels and DMs otherwise.
 func (e SlackDMRosterEntry) Visible(excluded ...string) []string {
 	all := SlackDMRosterConversations()
-	if !e.Admin() {
-		all = sortedUnion(e.Channels, e.DMs)
+	if e.Admin() {
+		return all
 	}
+	all = sortedUnion(e.Channels, e.DMs)
 	return slices.DeleteFunc(all, func(c string) bool { return slices.Contains(excluded, c) })
 }
 
@@ -135,45 +125,41 @@ func (e SlackDMRosterEntry) Sees(conversation string, excluded ...string) bool {
 
 // The roster's entries, by role.
 var (
-	// SlackDMRosterOwner is the token owner: a human in both allowlisted
-	// channels and a party to every roster DM, listed in human_callers.
 	SlackDMRosterOwner = SlackDMRosterEntry{
-		Name: "token owner", Native: fakeslack.UserOwner, HumanCaller: true,
-		Channels: ConnectorsSlackChannels(), DMs: SlackDMRosterDMs,
+		Name: "human channel member", Native: fakeslack.UserOwner, HumanCaller: true,
+		Channels: []string{fakeslack.ChannelPublic, fakeslack.ChannelPrivate},
+		DMs:      []string{fakeslack.DMBotPublic, fakeslack.DMBotPrivate, fakeslack.GroupDMBots},
 	}
-	// SlackDMRosterBotPublic is the partner bot of DMBotPublic, a member
-	// of ChannelPublic.
 	SlackDMRosterBotPublic = SlackDMRosterEntry{
-		Name: "public-channel DM partner bot", Native: fakeslack.UserDMBotPublic,
-		Channels: []string{fakeslack.ChannelPublic}, DMs: []string{fakeslack.DMBotPublic},
+		Name: "public Reader", Native: fakeslack.UserDMBotPublic,
+		Channels: []string{fakeslack.ChannelPublic},
+		DMs:      []string{fakeslack.DMBotPublic, fakeslack.DMNonBot, fakeslack.DMBotToBot, fakeslack.GroupDMBots},
 	}
-	// SlackDMRosterBotPrivate is the partner bot of DMBotPrivate, a
-	// member of ChannelPrivate.
 	SlackDMRosterBotPrivate = SlackDMRosterEntry{
-		Name: "private-channel DM partner bot", Native: fakeslack.UserDMBotPrivate,
-		Channels: []string{fakeslack.ChannelPrivate}, DMs: []string{fakeslack.DMBotPrivate},
+		Name: "private Reader", Native: fakeslack.UserDMBotPrivate,
+		Channels: []string{fakeslack.ChannelPrivate},
+		DMs:      []string{fakeslack.DMBotPrivate, fakeslack.DMBotToBot, fakeslack.GroupDMBots},
 	}
-	// SlackDMRosterBotNoDM is the third in-channel bot (UserDMBotRoster,
-	// in ChannelPublic) with no DM.
 	SlackDMRosterBotNoDM = SlackDMRosterEntry{
-		Name: "in-channel bot with no DM", Native: fakeslack.UserDMBotRoster,
+		Name: "other channel bot", Native: fakeslack.UserDMBotRoster,
 		Channels: []string{fakeslack.ChannelPublic},
 	}
-	// SlackDMRosterAdmin declares the run-time admin secret.
+	SlackDMRosterPerson = SlackDMRosterEntry{
+		Name: "person only in a Reader DM", Native: fakeslack.UserDMNonBot, HumanCaller: true,
+		DMs: []string{fakeslack.DMNonBot},
+	}
+	SlackDMRosterZero  = SlackDMRosterEntry{Name: "bot without memberships", Native: fakeslack.UserDMBotAdd}
 	SlackDMRosterAdmin = SlackDMRosterEntry{Name: "admin", Declares: RosterDeclaresAdmin}
 )
 
-// SlackDMRoster is every roster caller.
+// SlackDMRoster covers Readers, humans, other bots, no visibility and admin.
 var SlackDMRoster = []SlackDMRosterEntry{
-	SlackDMRosterOwner,
-	SlackDMRosterBotPublic,
-	SlackDMRosterBotPrivate,
-	SlackDMRosterBotNoDM,
-	SlackDMRosterAdmin,
+	SlackDMRosterOwner, SlackDMRosterBotPublic, SlackDMRosterBotPrivate,
+	SlackDMRosterBotNoDM, SlackDMRosterPerson, SlackDMRosterZero, SlackDMRosterAdmin,
 }
 
 // SlackDMToken is the token every message text of a fake conversation
-// carries (an allowlisted or off-allowlist channel, or any DM of the
+// carries (a channel or any DM of the
 // default and DM families); "" for any other.
 func SlackDMToken(conversation string) string {
 	return map[string]string{

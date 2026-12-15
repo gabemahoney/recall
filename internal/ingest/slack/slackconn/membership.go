@@ -1,6 +1,6 @@
 package slackconn
 
-// Membership from conversations.members.
+// Membership uses conversations.members for channels and group DMs only.
 
 import (
 	"context"
@@ -15,7 +15,7 @@ import (
 // may return fewer).
 const membersPageLimit = 200
 
-// Membership reads one conversation's members with conversations.members,
+// Membership reads channel and group-DM members with conversations.members,
 // following its paging cursor to the last page, and reports them as the
 // complete current set (anyone not listed is not a member). Slack's
 // paging cursor is used only within this one call, never stored.
@@ -28,11 +28,21 @@ const membersPageLimit = 200
 // reported, complete or not. Each member is reported once, in Slack's
 // order.
 //
-// An included DM (dms.go) is not read: its members are exactly its two
-// parties, the token owner and the partner, reported complete.
+// For the 1:1 DM rule, see Discovery and routing in the package documentation.
 func (c *Connector) Membership(ctx context.Context, conversationID string) (ingest.MembershipReport, error) {
-	if rep, ok := c.dmMembership(conversationID); ok {
-		return rep, nil
+	r, err := c.chooseReader(conversationID, true)
+	if err != nil {
+		return ingest.MembershipReport{}, err
+	}
+	c.mu.Lock()
+	info, identity := r.listing[conversationID], r.identity
+	c.mu.Unlock()
+	if info.IsIM {
+		members := []string{identity}
+		if info.User != identity {
+			members = append(members, info.User)
+		}
+		return ingest.MembershipReport{Members: members, Complete: true}, nil
 	}
 	params := url.Values{
 		"channel": {conversationID},
@@ -48,7 +58,7 @@ func (c *Connector) Membership(ctx context.Context, conversationID string) (inge
 				NextCursor string `json:"next_cursor"`
 			} `json:"response_metadata"`
 		}
-		if err := c.client.Call(ctx, MethodConversationsMembers, params, &ans); err != nil {
+		if err := c.callReader(ctx, r, MethodConversationsMembers, params, &ans); err != nil {
 			return ingest.MembershipReport{}, err
 		}
 		for _, id := range ans.Members {

@@ -1,11 +1,11 @@
 package acceptance
 
-// Serve wiring of the Slack connector (channels through a served
+// Serve wiring of the Slack connector (Reader membership through a served
 // instance and the loopback-only base-URL override):
 //
 //   - a real serve over one slack instance pointed at the fake Slack Web
 //     API (testkit.StartSlackServe): admin status, on both surfaces,
-//     lists exactly the two allowlisted channels with their names and
+//     lists exactly the Reader’s public channel and DMs with their names and
 //     kinds from the fake, and every request the fake received is one of
 //     its served methods, authenticated with the secrets-file token;
 //     admin's per-method request counts on both surfaces equal the
@@ -21,7 +21,7 @@ package acceptance
 // at start and the next is minutes away, so the two status reads are
 // quiescent. Every wait is bounded polling on admin status.
 //
-// Not here: in-process listing, DMs on the allowlist and unavailable
+// Not here: in-process Reader listing, routing and unavailable
 // channels (internal/ingest/slack/slackconn); the override's own parsing
 // rules (internal/config); the harness's stripping of an inherited value
 // (testkit).
@@ -29,6 +29,7 @@ package acceptance
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"maps"
 	"net"
 	"net/url"
@@ -54,10 +55,14 @@ type slackServeRow struct {
 	Kind string
 }
 
-func TestSlackServe_AdminStatusListsTheAllowlistedChannels(t *testing.T) {
+func TestSlackServe_AdminStatusListsReaderMembership(t *testing.T) {
 	t.Parallel()
 	env := connectorServeEnv(t)
-	srv, err := testkit.StartSlackServe(t, testkit.SlackServeOptions{Serve: testkit.ServeOptions{Env: env}})
+	srv, err := testkit.StartSlackServe(t, testkit.SlackServeOptions{
+		Readers: []testkit.SlackReaderOptions{testkit.SlackDMRosterReaders()[0]},
+		Fake:    testkit.SlackDMListFake(),
+		Serve:   testkit.ServeOptions{Env: env},
+	})
 	if err != nil {
 		t.Fatalf("testkit.StartSlackServe: %v", err)
 	}
@@ -71,8 +76,11 @@ func TestSlackServe_AdminStatusListsTheAllowlistedChannels(t *testing.T) {
 		return r
 	}
 	want := map[string]slackServeRow{
-		ref(fakeslack.ChannelPublic):  {Name: fakeslack.ChannelPublicName, Kind: string(ingest.ConversationPublicChannel)},
-		ref(fakeslack.ChannelPrivate): {Name: fakeslack.ChannelPrivateName, Kind: string(ingest.ConversationPrivateChannel)},
+		ref(fakeslack.ChannelPublic): {Name: fakeslack.ChannelPublicName, Kind: string(ingest.ConversationPublicChannel)},
+		ref(fakeslack.DMBotPublic):   {Kind: string(ingest.ConversationDM)},
+		ref(fakeslack.DMNonBot):      {Kind: string(ingest.ConversationDM)},
+		ref(fakeslack.DMBotToBot):    {Kind: string(ingest.ConversationDM)},
+		ref(fakeslack.GroupDMBots):   {Kind: string(ingest.ConversationGroupDM)},
 	}
 
 	// The cycle records its request counts after its health, so the
@@ -82,7 +90,8 @@ func TestSlackServe_AdminStatusListsTheAllowlistedChannels(t *testing.T) {
 	deadline := time.Now().Add(slackCycleWaitTimeout)
 	for {
 		raw, err := testkit.RunCLIStatusOutputCaller(ctx, srv.ServeHarness, true, admin)
-		testkit.AssertNoSecrets(t, "admin status wait", raw, srv.FakeToken, srv.Secrets.AdminSecret)
+		requireStatusNoSecrets(t, "admin status wait", raw, srv.FakeToken, srv.Secrets.AdminSecret)
+		requireStatusNoSecrets(t, "admin status wait error", []byte(fmt.Sprint(err)), srv.FakeToken, srv.Secrets.AdminSecret)
 		if err != nil {
 			t.Fatalf("admin status wait: %v", err)
 		}
@@ -90,12 +99,14 @@ func TestSlackServe_AdminStatusListsTheAllowlistedChannels(t *testing.T) {
 		if err := json.Unmarshal(raw, &st); err != nil {
 			t.Fatalf("decode admin status wait: %v", err)
 		}
-		if reflect.DeepEqual(slackServeRows(st), want) && maps.Equal(requestCountsOf(t, st, testkit.ConnectorsInstanceWork, testkit.SecretsTokenKey), srv.Fake.Counts()) {
+		if reflect.DeepEqual(slackServeRows(st), want) && maps.Equal(requestCountsOf(t, st, testkit.ConnectorsInstanceWork, testkit.SecretsTokenKey), srv.Fake.TokenCounts(testkit.SecretsTokenKey)) {
 			break
 		}
 		if time.Now().After(deadline) || ctx.Err() != nil {
-			t.Fatalf("admin status never listed the allowlisted channels within %s; last rows %v (err %v)\n--- serve output ---\n%s",
-				slackCycleWaitTimeout, slackServeRows(st), err, srv.Output.String())
+			output := srv.Output.String()
+			requireStatusNoSecrets(t, "serve output at timeout", []byte(output), srv.FakeToken, srv.Secrets.AdminSecret)
+			t.Fatalf("admin status never listed the Reader membership union within %s; last rows %v (err %v)\n--- serve output ---\n%s",
+				slackCycleWaitTimeout, slackServeRows(st), err, output)
 		}
 		time.Sleep(connectorPollInterval)
 	}
@@ -105,6 +116,7 @@ func TestSlackServe_AdminStatusListsTheAllowlistedChannels(t *testing.T) {
 	raw := readJSONStatusUntilProbesAnswer(t, readCtx, srv.ServeHarness, admin, "admin", srv.FakeToken, srv.Secrets.AdminSecret)
 	statuses := map[string]availability.Status{}
 	for surface, b := range raw {
+		requireStatusNoSecrets(t, surface+" admin status", b, srv.FakeToken, srv.Secrets.AdminSecret)
 		var st availability.Status
 		if err := json.Unmarshal(b, &st); err != nil {
 			t.Fatalf("%s: decode status: %v", surface, err)
@@ -116,7 +128,8 @@ func TestSlackServe_AdminStatusListsTheAllowlistedChannels(t *testing.T) {
 		if err := json.Unmarshal(b, &top); err != nil || len(top.Connectors) != 1 {
 			t.Fatalf("%s: expected one connector (err %v)", surface, err)
 		}
-		assertJSONKeys(t, surface+" connector", top.Connectors[0], "", testkit.ConnectorKeysSlackSucceededAdmin)
+		assertJSONKeys(t, surface+" connector", top.Connectors[0], "", testkit.ConnectorKeysWithTenant(testkit.ConnectorKeysSlackSucceededAdmin))
+		assertStatusTenantSample(t, surface, b, true, fakeslack.TeamID)
 		assertCredentialJSON(t, surface+" connector", top.Connectors[0], testkit.SecretsTokenKey, true)
 		if got := slackServeRows(st); !reflect.DeepEqual(got, want) {
 			t.Errorf("%s admin status rows = %v, want %v", surface, got, want)
@@ -127,7 +140,7 @@ func TestSlackServe_AdminStatusListsTheAllowlistedChannels(t *testing.T) {
 		}
 		// Quiescent (the next cycle is minutes away): the counts equal
 		// the fake's counters, every request serve sent included.
-		if got, fake := requestCountsOf(t, st, testkit.ConnectorsInstanceWork, testkit.SecretsTokenKey), srv.Fake.Counts(); len(got) == 0 || !maps.Equal(got, fake) {
+		if got, fake := requestCountsOf(t, st, testkit.ConnectorsInstanceWork, testkit.SecretsTokenKey), srv.Fake.TokenCounts(testkit.SecretsTokenKey); len(got) == 0 || !maps.Equal(got, fake) {
 			t.Errorf("%s admin request counts %v; want the fake's counters %v", surface, got, fake)
 		}
 		for _, rc := range e.Credentials[0].RequestCounts {
@@ -140,14 +153,16 @@ func TestSlackServe_AdminStatusListsTheAllowlistedChannels(t *testing.T) {
 		t.Error(err)
 	}
 
-	if srv.Fake.Count(fakeslack.MethodAuthTest) == 0 || srv.Fake.Count(fakeslack.MethodConversationsInfo) == 0 {
-		t.Errorf("fake counts = %v; want serve to have authenticated and described the channels through it", srv.Fake.Counts())
+	requests := srv.Fake.Requests()
+	requireStatusNoSecrets(t, "fake requests", []byte(fmt.Sprintf("%+v", requests)), srv.FakeToken, srv.Secrets.AdminSecret)
+	if srv.Fake.Count(fakeslack.MethodAuthTest) == 0 || srv.Fake.Count(fakeslack.MethodUsersConversations) == 0 || srv.Fake.Count(fakeslack.MethodConversationsInfo) != 0 {
+		t.Errorf("fake counts = %v; want serve to have authenticated and listed Reader memberships without conversations.info", srv.Fake.TokenCounts(testkit.SecretsTokenKey))
 	}
 	if got := srv.Fake.UnknownMethods(); len(got) != 0 {
 		t.Errorf("serve called methods the fake does not serve: %v", got)
 	}
-	for _, q := range srv.Fake.Requests() {
-		if !slices.Contains(fakeslack.Methods, q.Method) || q.Error == fakeslack.ErrInvalidAuth || q.Error == fakeslack.ErrNotAuthed {
+	for _, q := range requests {
+		if q.TokenName != testkit.SecretsTokenKey || q.TeamID != fakeslack.TeamID || q.UserID != fakeslack.UserDMBotPublic || !slices.Contains(fakeslack.Methods, q.Method) || q.Error == fakeslack.ErrInvalidAuth || q.Error == fakeslack.ErrNotAuthed {
 			t.Errorf("request %s answered %d %q; want a served method with the secrets-file token", q.Method, q.Status, q.Error)
 		}
 	}
