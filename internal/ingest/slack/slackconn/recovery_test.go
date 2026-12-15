@@ -7,7 +7,7 @@ package slackconn_test
 //   - a token the fake revokes: the instance's state becomes auth (the
 //     ingest path not operational with the fixed reason naming the
 //     instance and no conversation); the cycles that follow send the
-//     fake nothing at all until connector.AuthRetryInterval has passed
+//     fake nothing at all until ingest.AuthRetryInterval has passed
 //     since the failure, then exactly one auth.test; a retry before the
 //     secrets file changes still fails, and a retry after it is rewritten
 //     with a wrong-shaped value fails before any request (the file is
@@ -50,7 +50,6 @@ import (
 
 	"github.com/gabemahoney/recall/internal/availability"
 	"github.com/gabemahoney/recall/internal/config"
-	"github.com/gabemahoney/recall/internal/connector"
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/ingest"
 	"github.com/gabemahoney/recall/internal/ingest/slack/slackconn"
@@ -116,7 +115,7 @@ func TestRecovery_RevokedTokenWaitsAndResumesAfterRotation(t *testing.T) {
 	// passed since the failure; indexed data stays findable; the
 	// snapshot time holds still.
 	counts := s.Fake.Counts()
-	for s.Clock.Now().Sub(failedAt) < connector.AuthRetryInterval-time.Minute {
+	for s.Clock.Now().Sub(failedAt) < ingest.AuthRetryInterval-time.Minute {
 		s.Clock.Advance(time.Minute)
 		rep := s.Cycle(t)
 		if !rep.AuthWaiting || errClass(rep.InstanceError) != ingest.ClassAuth {
@@ -150,7 +149,7 @@ func TestRecovery_RevokedTokenWaitsAndResumesAfterRotation(t *testing.T) {
 	wrong := testkit.NewSlackWrongShapeToken(t, testkit.SlackTokenBot)
 	s.RotateToken(t, wrong)
 	counts = s.Fake.Counts()
-	s.Clock.Advance(connector.AuthRetryInterval)
+	s.Clock.Advance(ingest.AuthRetryInterval)
 	rep = s.Cycle(t)
 	h, _ := s.Health(t)
 	if !rep.AuthRetried || errClass(rep.InstanceError) != ingest.ClassAuth || !strings.Contains(h.ErrorDetail, strconv.Quote(s.Config.Slack.TokenKey)) {
@@ -185,7 +184,7 @@ func TestRecovery_RevokedTokenWaitsAndResumesAfterRotation(t *testing.T) {
 	}
 
 	// The retry succeeds with no restart.
-	if wait := connector.AuthRetryInterval - s.Clock.Now().Sub(lastAttempt); wait > 0 {
+	if wait := ingest.AuthRetryInterval - s.Clock.Now().Sub(lastAttempt); wait > 0 {
 		s.Clock.Advance(wait)
 	}
 	rep, reqs := cycleRequests(t, s)

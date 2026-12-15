@@ -510,6 +510,8 @@ func raiseLoopPanic() { panic(injectedLoopPanic) }
 // A repeatedly panicking instance must lose its stale healthy state,
 // retry less often and retain just its first stack. Both recovery entry
 // points use the real scheduler and store with the existing fake clock.
+// Recovery, including a suppressed repeat, must preserve Credential reports
+// and both cycle timestamps on the failed instance and its healthy peer.
 func TestConnectorScheduler_RepeatedPanicsRecordHealthBackOffAndLimitStacks(t *testing.T) {
 	for _, site := range []string{"loop", "factory"} {
 		t.Run(site, func(t *testing.T) {
@@ -519,8 +521,29 @@ func TestConnectorScheduler_RepeatedPanicsRecordHealthBackOffAndLimitStacks(t *t
 			log := &lockedBuffer{}
 			work, home := testkit.ConnectorsInstanceWork, testkit.ConnectorsInstanceHome
 			lastOK := clk.Now().Add(-time.Minute)
+			lastPosters := lastOK.Add(-time.Minute)
+			credentials := make(map[string][]store.ConnectorCredential)
 			for _, name := range []string{work, home} {
-				writeHealth(t, h.Store, name, store.HealthUpdate{State: "ok", LastSuccessfulCycleAt: lastOK})
+				credentials[name] = []store.ConnectorCredential{
+					{Credential: testkit.SecretsTokenKey, State: ingest.CredentialStateOK, PosterID: name + ":" + testkit.ContractPosterNative},
+					{Credential: testkit.SecretsTokenKeyOther, State: ingest.CredentialStateDuplicate, DuplicateOf: testkit.SecretsTokenKey},
+				}
+				writeHealth(t, h.Store, name, store.HealthUpdate{State: "ok", LastSuccessfulCycleAt: lastOK,
+					LastFullPosterRefreshAt: lastPosters, ReplaceCredentials: true, Credentials: credentials[name]})
+			}
+			checkCredentials := func() {
+				snapshots, err := h.Store.ListConnectorStatusSnapshots(context.Background())
+				if err != nil {
+					t.Errorf("panic recovery snapshots: %v", err)
+					return
+				}
+				got := make(map[string][]store.ConnectorCredential)
+				for _, snapshot := range snapshots {
+					got[snapshot.Instance] = snapshot.Credentials
+				}
+				if !reflect.DeepEqual(got, credentials) {
+					t.Errorf("Credentials after panic: %+v, want %+v", got, credentials)
+				}
 			}
 			restarted, other := newParkedLoop(), newParkedLoop()
 			var firstPanicLog string
@@ -529,6 +552,7 @@ func TestConnectorScheduler_RepeatedPanicsRecordHealthBackOffAndLimitStacks(t *t
 					return other, nil
 				}
 				if n == 2 {
+					checkCredentials()
 					// Restore health before the suppressed panic at 20s.
 					if err := h.Store.UpdateConnectorHealth(context.Background(), work, store.HealthUpdate{State: "ok"}); err != nil {
 						t.Errorf("restore health before second panic: %v", err)
@@ -542,9 +566,10 @@ func TestConnectorScheduler_RepeatedPanicsRecordHealthBackOffAndLimitStacks(t *t
 					got, err := h.Store.GetConnectorHealth(context.Background(), work)
 					if err != nil {
 						t.Errorf("health after suppressed panic: %v", err)
-					} else if got.State != string(ingest.ClassInternal) || !got.LastSuccessfulCycleAt.Equal(lastOK) {
-						t.Errorf("health after suppressed panic: state = %q, last success = %v; want %q, %v", got.State, got.LastSuccessfulCycleAt, ingest.ClassInternal, lastOK)
+					} else if got.State != string(ingest.ClassInternal) || !got.LastSuccessfulCycleAt.Equal(lastOK) || !got.LastFullPosterRefreshAt.Equal(lastPosters) {
+						t.Errorf("health after suppressed panic: %+v; want internal, last success %v, last poster refresh %v", got, lastOK, lastPosters)
 					}
+					checkCredentials()
 					if got := log.String(); got != firstPanicLog {
 						t.Errorf("suppressed second panic changed diagnostics: before = %q, after = %q", firstPanicLog, got)
 					}
@@ -571,6 +596,7 @@ func TestConnectorScheduler_RepeatedPanicsRecordHealthBackOffAndLimitStacks(t *t
 				recvInterval(t, loop.running, name)
 			}
 			stopScheduler(t, sched)
+			checkCredentials()
 			for _, name := range []string{work, home} {
 				got, err := h.Store.GetConnectorHealth(context.Background(), name)
 				if err != nil {
@@ -580,8 +606,8 @@ func TestConnectorScheduler_RepeatedPanicsRecordHealthBackOffAndLimitStacks(t *t
 				if name == work {
 					want = string(ingest.ClassInternal)
 				}
-				if got.State != want || !got.LastSuccessfulCycleAt.Equal(lastOK) {
-					t.Errorf("%s health: state = %q, last success = %v; want %q, %v", name, got.State, got.LastSuccessfulCycleAt, want, lastOK)
+				if got.State != want || !got.LastSuccessfulCycleAt.Equal(lastOK) || !got.LastFullPosterRefreshAt.Equal(lastPosters) {
+					t.Errorf("%s health: %+v; want %s, last success %v, last poster refresh %v", name, got, want, lastOK, lastPosters)
 				}
 			}
 			wantWaits := []time.Duration{20, 40, 80, 160, 300, 300, 300, 300, 300, 300}

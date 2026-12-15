@@ -724,7 +724,7 @@ func TestPosters_LookupOutageFailsTheFullRefresh(t *testing.T) {
 			// that retries authentication, once the retry interval has
 			// passed (recovery_test.go covers the wait itself).
 			if tc.class == ingest.ClassAuth {
-				s.Clock.Advance(connector.AuthRetryInterval)
+				s.Clock.Advance(ingest.AuthRetryInterval)
 			}
 			rep = s.Cycle(t)
 			if rep.PosterRefresh != connector.PosterRefreshFull || rep.PostersReported == 0 || rep.InstanceError != nil {

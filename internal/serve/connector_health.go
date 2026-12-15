@@ -18,8 +18,8 @@ import (
 	"github.com/gabemahoney/recall/internal/store"
 )
 
-// connectorHealthSource reads the durable connector_health rows and
-// request counts, and keeps those of the enabled instances.
+// connectorHealthSource reads durable health and Credential reports in one
+// snapshot, plus request counts, and keeps those of the enabled instances.
 type connectorHealthSource struct {
 	store *store.Store
 	// enabled are the enabled instance names, sorted.
@@ -103,7 +103,7 @@ func (c connectorHealthSource) ConnectorHealthAt(ctx context.Context, now time.T
 	if len(c.enabled) == 0 {
 		return nil, nil
 	}
-	rows, err := c.store.ListConnectorHealth(ctx)
+	rows, err := c.store.ListConnectorStatusSnapshots(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("serve: connector health: %w", err)
 	}
@@ -111,7 +111,7 @@ func (c connectorHealthSource) ConnectorHealthAt(ctx context.Context, now time.T
 	if err != nil {
 		return nil, fmt.Errorf("serve: connector health: %w", err)
 	}
-	byName := make(map[string]store.ConnectorHealth, len(rows))
+	byName := make(map[string]store.ConnectorStatusSnapshot, len(rows))
 	for _, r := range rows {
 		byName[r.Instance] = r
 	}
@@ -130,6 +130,11 @@ func (c connectorHealthSource) ConnectorHealthAt(ctx context.Context, now time.T
 	out := make([]availability.ConnectorHealthRecord, 0, len(c.enabled))
 	for _, name := range c.enabled {
 		rec := availability.ConnectorHealthRecord{Name: name}
+		snapshot := byName[name]
+		reports := make(map[string]store.ConnectorCredential, len(snapshot.Credentials))
+		for _, report := range snapshot.Credentials {
+			reports[report.Credential] = report
+		}
 		if w, ok := c.configured[name]; ok {
 			rec.ThreadHorizon, rec.ThreadRereadWindow = w.horizon, w.reread
 			rec.RescanWindow, rec.RescanPeriod = w.rescan, w.period
@@ -138,15 +143,26 @@ func (c connectorHealthSource) ConnectorHealthAt(ctx context.Context, now time.T
 				for _, key := range w.credentials {
 					// Configuration decides membership and order, never stored
 					// names. Summaries already order each Credential's methods.
-					credentials = append(credentials, availability.ConnectorCredentialStatus{
+					credential := availability.ConnectorCredentialStatus{
 						Key:           key,
 						RequestCounts: append([]availability.ConnectorRequestCount{}, counts[countKey{name, key}]...),
-					})
+					}
+					if report, ok := reports[key]; ok {
+						credential.State = string(report.State)
+						credential.PosterID = report.PosterID
+						switch report.State {
+						case ingest.CredentialStateDuplicate:
+							credential.DuplicateOf = report.DuplicateOf
+						case ingest.CredentialStateMissingScope:
+							credential.NeededScope = report.NeededScope
+						}
+					}
+					credentials = append(credentials, credential)
 				}
 				rec.Credentials = &credentials
 			}
 		}
-		if r, ok := byName[name]; ok {
+		if r := snapshot.Health; r != nil {
 			rec.Recorded = true
 			rec.State = r.State
 			rec.LastSuccessfulCycleAt = r.LastSuccessfulCycleAt

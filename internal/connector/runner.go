@@ -27,6 +27,8 @@
 //     spent (see Settings.BackfillBudget). Backfill and polling share
 //     one path and one cursor.
 //  4. EndCycle, then the instance's health is recorded.
+//     A CredentialReporter is sampled after the last connector call, and its
+//     reports replace the stored set atomically with this health write.
 //
 // A page whose cursor equals the one it was fetched from is no
 // progress, whatever it holds: its messages are stored, and that
@@ -129,7 +131,8 @@
 //
 // The state recorded at the end of a cycle is, in this order of
 // precedence: the cycle's instance-wide failure (its class); then, for
-// a successful cycle, backfilling while any included conversation is
+// a successful cycle, degraded when a Credential report is Failing; then
+// backfilling while any included conversation is
 // still backfilling (while any of an instance's conversations
 // is backfilling, the instance reports backfilling); the connector's
 // cycle condition (its class); rate_limited when the cycle met a rate
@@ -150,12 +153,12 @@
 // methods. Each cycle while it waits records a failed membership
 // snapshot attempt for every included conversation (rows unchanged, so
 // membership ages out) and the instance's health again, and nothing
-// else. Once AuthRetryInterval has passed on the core clock since the
+// else. Once ingest.AuthRetryInterval has passed on the core clock since the
 // last attempt, the cycle retries authentication: through
 // ingest.Reauthenticator when the connector implements it, else by
 // running a full cycle. A retry that succeeds runs the cycle at once,
 // from the stored cursors, so nothing is missed or duplicated; one that
-// fails waits another AuthRetryInterval. Indexed data stays queryable
+// fails waits another ingest.AuthRetryInterval. Indexed data stays queryable
 // throughout: nothing stored is touched.
 //
 // # Rate limits
@@ -204,11 +207,6 @@ import (
 	"github.com/gabemahoney/recall/internal/ident"
 	"github.com/gabemahoney/recall/internal/ingest"
 )
-
-// AuthRetryInterval is the least time between two attempts to
-// authenticate an instance whose credentials the source refused,
-// on the core clock.
-const AuthRetryInterval = 5 * time.Minute
 
 // shutdownFlushTimeout bounds the request-count record written after
 // the cycle's context has ended.
@@ -408,6 +406,11 @@ type CycleReport struct {
 	// kept and ListExcluded is nil.
 	ListExclusionsTaken bool
 	ListExcluded        []string
+	// CredentialsTaken reports that the cycle sampled CredentialReporter
+	// after its last cycle method or Reauthenticate. Authentication-only
+	// waits leave it false, preserving the stored reports.
+	CredentialsTaken bool
+	Credentials      []ingest.CredentialReport
 	// RateLimited reports that the cycle met a rate limit.
 	RateLimited bool
 	// AuthWaiting reports that the cycle did not reach the connector's
@@ -447,7 +450,7 @@ func (r *Runner) Cycle(ctx context.Context) CycleReport {
 	}()
 
 	if r.authBlocked {
-		if clk.Now().Sub(r.lastAuthAttempt) < AuthRetryInterval {
+		if clk.Now().Sub(r.lastAuthAttempt) < ingest.AuthRetryInterval {
 			r.waitAuth(ctx, &rep)
 			return rep
 		}
@@ -456,6 +459,7 @@ func (r *Runner) Cycle(ctx context.Context) CycleReport {
 		if ra, ok := r.conn.(ingest.Reauthenticator); ok {
 			if err := ra.Reauthenticate(ctx); err != nil {
 				r.authErr = err
+				r.takeCredentialReports(&rep)
 				r.waitAuth(ctx, &rep)
 				return rep
 			}
@@ -467,6 +471,7 @@ func (r *Runner) Cycle(ctx context.Context) CycleReport {
 	}
 
 	if err := r.conn.StartCycle(ctx); err != nil {
+		r.takeCredentialReports(&rep)
 		r.abort(ctx, &rep, err)
 		return rep
 	}
@@ -475,8 +480,11 @@ func (r *Runner) Cycle(ctx context.Context) CycleReport {
 		err = r.ci.SyncConversations(ctx, convs)
 	}
 	if err != nil {
-		r.abort(ctx, &rep, err)
+		// Finalize the connector before writing health: EndCycle can
+		// update its reports or discover an authentication failure.
+		r.instanceError(&rep, err)
 		r.endCycle(ctx, &rep, false)
+		r.abort(ctx, &rep, err)
 		return rep
 	}
 	ids := make([]string, 0, len(convs))
@@ -747,11 +755,29 @@ func (r *Runner) endCycle(ctx context.Context, rep *CycleReport, listed bool) {
 		rep.ListExclusionsTaken = true
 		rep.ListExcluded = lr.ListExcluded()
 	}
+	r.takeCredentialReports(rep)
+}
+
+func (r *Runner) takeCredentialReports(rep *CycleReport) {
+	if cr, ok := r.conn.(ingest.CredentialReporter); ok {
+		rep.CredentialsTaken = true
+		rep.Credentials = append([]ingest.CredentialReport(nil), cr.CredentialReports()...)
+	}
+}
+
+func hasFailingCredential(reports []ingest.CredentialReport) bool {
+	for _, report := range reports {
+		if report.State.Failing() {
+			return true
+		}
+	}
+	return false
 }
 
 // recordHealth writes the instance's health (see "Health state" in the
 // package comment): the instance-wide failure's class and detail if
-// any; else backfilling when state is backfilling, with the cycle
+// any; else degraded when a reported Credential is Failing, with no detail;
+// else backfilling when state is backfilling, with the cycle
 // condition's detail when there is one; else the cycle condition's
 // class and detail; else state, or rate_limited in place of ok when the
 // cycle met a rate limit. A cycle with no instance-wide failure is a
@@ -768,11 +794,18 @@ func (r *Runner) recordHealth(ctx context.Context, rep *CycleReport, state strin
 		RateLimited:         limited,
 		ReplaceListExcluded: rep.ListExclusionsTaken,
 		ListExcluded:        rep.ListExcluded,
+		ReplaceCredentials:  rep.CredentialsTaken,
+		Credentials:         rep.Credentials,
 	}
 	switch {
 	case rep.InstanceError != nil:
 		h.State = string(ingest.ClassOf(rep.InstanceError))
 		h.Detail = ingest.HealthDetailOf(rep.InstanceError)
+	case hasFailingCredential(rep.Credentials):
+		// All non-duplicate Credentials failing is the connector's own
+		// instance-wide error, handled above; never infer its class here.
+		h.State = core.ConnectorStateDegraded
+		h.CycleSucceeded = true
 	case state == core.ConnectorStateBackfilling:
 		// Backfilling outranks the cycle condition, whose detail
 		// is kept so the condition stays recorded.

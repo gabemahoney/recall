@@ -180,7 +180,7 @@ func TestAccounting_RecordedCountsEqualTheFakesCounters(t *testing.T) {
 	fresh := testkit.NewSlackUserToken(t)
 	s.Fake.AcceptToken(t, fresh.Reveal())
 	s.RotateToken(t, fresh)
-	s.Clock.Advance(connector.AuthRetryInterval)
+	s.Clock.Advance(ingest.AuthRetryInterval)
 	if rep := s.Cycle(t); rep.InstanceError != nil || !rep.AuthRetried {
 		t.Fatalf("premise: retry cycle: error %v, retried %v; want a successful retry", rep.InstanceError, rep.AuthRetried)
 	}

@@ -54,9 +54,10 @@ type (
 )
 
 // Instance health states besides the error classes. A
-// stored state is one of these two or an ingest.ErrorClass.
+// stored state is one of these or an ingest.ErrorClass.
 const (
 	ConnectorStateOK          = "ok"
+	ConnectorStateDegraded    = "degraded"
 	ConnectorStateBackfilling = "backfilling"
 )
 
@@ -425,12 +426,13 @@ func (ci *ConnectorInstance) observe(ids ...string) {
 
 // HealthReport is one write of an instance's health.
 type HealthReport struct {
-	// State is ConnectorStateOK, ConnectorStateBackfilling or an
+	// State is ConnectorStateOK, ConnectorStateDegraded, ConnectorStateBackfilling or an
 	// ingest.ErrorClass value.
 	State string
 	// Detail is an error state's detail (ingest.Error.HealthDetail), or,
 	// under backfilling, the detail of a cycle condition that
-	// backfilling outranks; empty for none.
+	// backfilling outranks; empty for none. Ignored for degraded, which
+	// records no detail; its Credential reports explain the failures.
 	Detail string
 	// CycleSucceeded stamps the last successful cycle with the clock's
 	// time.
@@ -453,12 +455,23 @@ type HealthReport struct {
 	// native ID that composes no poster ID is left out. Recording them
 	// creates no poster, conversation or membership record.
 	ListExcluded []string
+	// ReplaceCredentials replaces this instance's stored Credential reports
+	// with Credentials, including clearing them when empty. False preserves
+	// them, as required for auth-only waits and writes outside a cycle.
+	ReplaceCredentials bool
+	// Credentials contain native poster IDs; core scopes them to this instance.
+	// Read only when ReplaceCredentials is true. Invalid reports reject the
+	// entire health write without exposing any submitted value.
+	Credentials []ingest.CredentialReport
 }
 
 // RecordHealth writes the instance's health.
 func (ci *ConnectorInstance) RecordHealth(ctx context.Context, h HealthReport) error {
-	if h.State != ConnectorStateOK && h.State != ConnectorStateBackfilling && !ingest.ErrorClass(h.State).Valid() {
-		return fmt.Errorf("core: record health: unknown state %q", h.State)
+	if h.State != ConnectorStateOK && h.State != ConnectorStateDegraded && h.State != ConnectorStateBackfilling && !ingest.ErrorClass(h.State).Valid() {
+		return errors.New("core: record health: unknown state")
+	}
+	if h.State == ConnectorStateDegraded {
+		h.Detail = ""
 	}
 	now := ci.cc.clock.Now()
 	u := store.HealthUpdate{State: h.State, ErrorDetail: h.Detail, RateLimited: h.RateLimited, At: now}
@@ -472,6 +485,26 @@ func (ci *ConnectorInstance) RecordHealth(ctx context.Context, h HealthReport) e
 		u.ReplaceListExcluded = true
 		u.ListExcluded = ci.listExcludedPosterIDs(h.ListExcluded)
 	}
+	if h.ReplaceCredentials {
+		u.ReplaceCredentials = true
+		u.Credentials = make([]store.ConnectorCredential, 0, len(h.Credentials))
+		for _, report := range h.Credentials {
+			var posterID string
+			if report.NativePosterID != "" {
+				var err error
+				posterID, err = ci.PosterID(report.NativePosterID)
+				if err != nil {
+					return errors.New("core: record health: invalid credential poster ID")
+				}
+			}
+			u.Credentials = append(u.Credentials, store.ConnectorCredential{
+				Credential: report.Credential, State: report.State, PosterID: posterID,
+				DuplicateOf: report.DuplicateOf, NeededScope: report.NeededScope,
+			})
+		}
+	}
+	// The store validates report fields and returns fixed validation/SQL
+	// errors, so wrapping here cannot expose a submitted report value.
 	if err := ci.store().UpdateConnectorHealth(ctx, ci.name, u); err != nil {
 		return fmt.Errorf("core: record health: %w", err)
 	}

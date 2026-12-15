@@ -669,6 +669,75 @@ func decodeStatus(t *testing.T, res *sdk.CallToolResult) availability.Status {
 	return s
 }
 
+// readRawMCPStatusUntilProbesAnswer shares HTTP/stdio wire decoding and retries.
+// It scans every result, compares raw text/structured objects and checks both
+// forms before retry classification. Keys include the transport and form.
+func readRawMCPStatusUntilProbesAnswer(t *testing.T, ctx context.Context, transport string, read func() (json.RawMessage, error), check func(string, []byte), secrets ...testkit.TestSecret) map[string][]byte {
+	t.Helper()
+	textKey, structuredKey := transport+" text", transport+" structured"
+	unavailable := errors.New(bridgeUnavailableText)
+	payloads, err := untilProbesAnswer(t, ctx, func() (map[string][]byte, error) {
+		wire, err := read()
+		testkit.AssertNoSecrets(t, transport+" raw status result", wire, secrets...)
+		if err != nil {
+			return nil, err
+		}
+		var result struct {
+			IsError bool `json:"isError"`
+			Content []struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			} `json:"content"`
+			Structured json.RawMessage `json:"structuredContent"`
+		}
+		if err := json.Unmarshal(wire, &result); err != nil {
+			return nil, err
+		}
+		if len(result.Content) != 1 || result.Content[0].Type != "text" {
+			return nil, errors.New("status needs one text content block")
+		}
+		text := result.Content[0].Text
+		if result.IsError {
+			if transport == "stdio" && strings.HasPrefix(text, bridgeUnavailableText) {
+				return nil, unavailable
+			}
+			return nil, errors.New("status returned a tool error")
+		}
+		// Compare raw objects before decoding Status, so an unknown
+		// or retired field cannot disappear in either representation.
+		payloads := map[string][]byte{textKey: []byte(text), structuredKey: result.Structured}
+		objects := map[string]map[string]any{}
+		for form, raw := range payloads {
+			var object map[string]any
+			if err := json.Unmarshal(raw, &object); err != nil || object == nil {
+				return nil, fmt.Errorf("status %s must be a JSON object: %v", form, err)
+			}
+			objects[form] = object
+			check(form, raw)
+		}
+		if !reflect.DeepEqual(objects[textKey], objects[structuredKey]) {
+			return nil, errors.New("status text and structured objects differ")
+		}
+		return payloads, nil
+	}, func(payloads map[string][]byte, err error) string {
+		if errors.Is(err, unavailable) {
+			return bridgeUnavailableText
+		}
+		if err != nil {
+			return ""
+		}
+		var st availability.Status
+		if err := json.Unmarshal(payloads[textKey], &st); err != nil {
+			return ""
+		}
+		return statusesSign(map[string]availability.Status{transport: st}, connectorBlockMissing)
+	})
+	if err != nil {
+		t.Fatalf("%s status: %v", transport, err)
+	}
+	return payloads
+}
+
 // TestMCPStdio_SlackCredentialStatusParity checks the real bridge's raw
 // text and structured status against HTTP and one-shot CLI for every caller
 // tier, including disabled visibility. The long cycle interval keeps the
@@ -709,90 +778,28 @@ func TestMCPStdio_SlackCredentialStatusParity(t *testing.T) {
 						t.Fatalf("dial HTTP status: %v", err)
 					}
 					defer func() { _ = httpSession.Close() }()
-					bridge := spawnRawBridge(t, srv.StateDir, srv.MCPPort, c.bridge)
+					// assertSlackStatus already compares raw stdio text/structured
+					// content with CLI through one bridge. Add raw HTTP parity
+					// against that same CLI baseline without another stdio read.
+					payloads := readRawMCPStatusUntilProbesAnswer(t, ctx, "http", func() (json.RawMessage, error) {
+						return testkit.CallMCPToolRaw(ctx, srv.MCPURL, httpSession, toolStatus, map[string]any{})
+					}, func(form string, raw []byte) {
+						assertSlackCredentialSample(t, form, raw, c.admin)
+					}, srv.FakeToken, srv.Secrets.AdminSecret)
 					statuses := map[string]availability.Status{testkit.StatusSurfaceCLI: cli}
-					unavailable := errors.New(bridgeUnavailableText)
-					for _, transport := range []string{"http", "stdio"} {
-						payloads, err := untilProbesAnswer(t, ctx, func() (map[string][]byte, error) {
-							var wire json.RawMessage
-							if transport == "http" {
-								var err error
-								wire, err = testkit.CallMCPToolRaw(ctx, srv.MCPURL, httpSession, toolStatus, map[string]any{})
-								if err != nil {
-									return nil, err
-								}
-							} else {
-								wire = bridge.modernResult(t, "Credential status", "tools/call", map[string]any{"name": toolStatus, "arguments": map[string]any{}})
-							}
-							testkit.AssertNoSecrets(t, transport+" raw status result", wire, srv.FakeToken, srv.Secrets.AdminSecret)
-							var result struct {
-								IsError bool `json:"isError"`
-								Content []struct {
-									Type string `json:"type"`
-									Text string `json:"text"`
-								} `json:"content"`
-								Structured json.RawMessage `json:"structuredContent"`
-							}
-							if err := json.Unmarshal(wire, &result); err != nil {
-								return nil, err
-							}
-							if len(result.Content) != 1 || result.Content[0].Type != "text" {
-								return nil, errors.New("status needs one text content block")
-							}
-							text := result.Content[0].Text
-							if result.IsError {
-								if transport == "stdio" && strings.HasPrefix(text, bridgeUnavailableText) {
-									return nil, unavailable
-								}
-								return nil, errors.New("status returned a tool error")
-							}
-							// Compare raw objects before decoding Status, so an unknown
-							// or retired field cannot disappear in either representation.
-							payloads := map[string][]byte{"text": []byte(text), "structured": result.Structured}
-							objects := map[string]map[string]any{}
-							for form, raw := range payloads {
-								var object map[string]any
-								if err := json.Unmarshal(raw, &object); err != nil || object == nil {
-									return nil, fmt.Errorf("status %s must be a JSON object: %v", form, err)
-								}
-								objects[form] = object
-							}
-							if !reflect.DeepEqual(objects["text"], objects["structured"]) {
-								return nil, errors.New("status text and structured objects differ")
-							}
-							return payloads, nil
-						}, func(payloads map[string][]byte, err error) string {
-							if errors.Is(err, unavailable) {
-								return bridgeUnavailableText
-							}
-							if err != nil {
-								return ""
-							}
-							var st availability.Status
-							if err := json.Unmarshal(payloads["text"], &st); err != nil {
-								return ""
-							}
-							return statusesSign(map[string]availability.Status{transport: st}, connectorBlockMissing)
-						})
-						if err != nil {
-							t.Fatalf("%s status: %v", transport, err)
+					for form, raw := range payloads {
+						var st availability.Status
+						if err := json.Unmarshal(raw, &st); err != nil {
+							t.Fatalf("%s: decode status: %v", form, err)
 						}
-						for form, raw := range payloads {
-							what := transport + " " + form
-							var st availability.Status
-							if err := json.Unmarshal(raw, &st); err != nil {
-								t.Fatalf("%s: decode status: %v", what, err)
-							}
-							statuses[what] = st
-							var top struct {
-								Connectors []json.RawMessage `json:"connectors"`
-							}
-							if err := json.Unmarshal(raw, &top); err != nil || len(top.Connectors) != 1 {
-								t.Fatalf("%s: want one connector (err %v)", what, err)
-							}
-							assertJSONKeys(t, what+" connector", top.Connectors[0], "", view.keys)
-							assertCredentialJSON(t, what+" connector", top.Connectors[0], testkit.SecretsTokenKey, c.admin)
+						statuses[form] = st
+						var top struct {
+							Connectors []json.RawMessage `json:"connectors"`
 						}
+						if err := json.Unmarshal(raw, &top); err != nil || len(top.Connectors) != 1 {
+							t.Fatalf("%s: want one connector (err %v)", form, err)
+						}
+						assertJSONKeys(t, form+" connector", top.Connectors[0], "", view.keys)
 					}
 					if err := testkit.CheckStatusEquivalence(statuses); err != nil {
 						t.Error(err)

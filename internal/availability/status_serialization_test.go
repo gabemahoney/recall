@@ -1680,6 +1680,8 @@ func TestStatusJSON_ConnectorJSONTagsAndWireValuesMatchTestkit(t *testing.T) {
 		testkit.ConnectorFieldRescanWindow,
 		testkit.ConnectorFieldRescanPeriod,
 		testkit.ConnectorFieldCredentials,
+		testkit.ConnectorFieldCredentialCount,
+		testkit.ConnectorFieldCredentialsFailing,
 		testkit.ConnectorFieldDMListWarning,
 	}
 	sort.Strings(got)
@@ -1692,7 +1694,7 @@ func TestStatusJSON_ConnectorJSONTagsAndWireValuesMatchTestkit(t *testing.T) {
 	for i := 0; i < typ.NumField(); i++ {
 		got = append(got, strings.Split(typ.Field(i).Tag.Get("json"), ",")[0])
 	}
-	want = append([]string(nil), testkit.CredentialKeys...)
+	want = append([]string(nil), testkit.CredentialDetailKeys...)
 	sort.Strings(got)
 	sort.Strings(want)
 	if !slices.Equal(got, want) {
@@ -1747,10 +1749,29 @@ func TestStatusJSON_ConnectorJSONTagsAndWireValuesMatchTestkit(t *testing.T) {
 	for _, c := range []struct{ name, availability, recorded, testkit string }{
 		{"ok", availability.ConnectorStateOK, core.ConnectorStateOK, testkit.ConnectorStateOK},
 		{"backfilling", availability.ConnectorStateBackfilling, core.ConnectorStateBackfilling, testkit.ConnectorStateBackfilling},
+		{"degraded", availability.ConnectorStateDegraded, core.ConnectorStateDegraded, testkit.ConnectorStateDegraded},
 		{"auth", availability.ConnectorStateAuth, string(ingest.ClassAuth), string(ingest.ClassAuth)},
 	} {
 		if c.availability != c.recorded || c.availability != c.testkit {
 			t.Fatalf("state %s: availability %q, recorded %q, testkit %q", c.name, c.availability, c.recorded, c.testkit)
+		}
+	}
+	for _, c := range []struct {
+		got  ingest.CredentialState
+		want string
+	}{
+		{ingest.CredentialStateOK, testkit.CredentialStateOK},
+		{ingest.CredentialStateRateLimited, testkit.CredentialStateRateLimited},
+		{ingest.CredentialStateDuplicate, testkit.CredentialStateDuplicate},
+		{ingest.CredentialStateAuth, testkit.CredentialStateAuth},
+		{ingest.CredentialStateMissingScope, testkit.CredentialStateMissingScope},
+		{ingest.CredentialStateTenantMismatch, testkit.CredentialStateTenantMismatch},
+		{ingest.CredentialStateSourceUnavailable, testkit.CredentialStateSourceUnavailable},
+		{ingest.CredentialStateMalformedSource, testkit.CredentialStateMalformedSource},
+		{ingest.CredentialStateInternal, testkit.CredentialStateInternal},
+	} {
+		if string(c.got) != c.want {
+			t.Errorf("Credential state = %q, testkit %q", c.got, c.want)
 		}
 	}
 
@@ -1763,6 +1784,45 @@ func TestStatusJSON_ConnectorJSONTagsAndWireValuesMatchTestkit(t *testing.T) {
 	} {
 		if c.got != c.want {
 			t.Fatalf("reason %s = %q, testkit %q", c.name, c.got, c.want)
+		}
+	}
+}
+
+// The shared D-1 cases pin optional fields and numeric zero on raw JSON;
+// the credential-free neighbour must retain precisely the old shape.
+func TestStatusJSON_ConnectorCredentialReports(t *testing.T) {
+	for _, f := range testkit.CredentialStatusFixtures() {
+		for _, audience := range []struct {
+			name            string
+			admin, disabled bool
+		}{
+			{"admin", true, false}, {"non_admin", false, false}, {"disabled", false, true},
+		} {
+			t.Run(f.Name+"/"+audience.name, func(t *testing.T) {
+				st := f.Status(audience.admin, audience.disabled)
+				raw, m := decode(t, st)
+				block := mustList(t, "Status", m, testkit.StatusFieldConnectors)
+				home, work := block[0].(map[string]any), block[1].(map[string]any)
+				assertKeySet(t, "JSONL", home, testkit.ConnectorKeysSucceeded)
+				keys := testkit.StatusKeysWith(testkit.ConnectorKeysSucceeded, testkit.ConnectorKeysCredentialCounts...)
+				if audience.admin {
+					keys = testkit.StatusKeysWith(keys, testkit.ConnectorFieldCredentials)
+				}
+				assertKeySet(t, "Credential instance", work, keys)
+				if work[testkit.ConnectorFieldCredentialCount] != float64(*f.Want.CredentialCount) || work[testkit.ConnectorFieldCredentialsFailing] != float64(*f.Want.CredentialsFailing) {
+					t.Fatalf("aggregate counts lost or not numeric: %s", raw)
+				}
+				if audience.admin {
+					entries := mustList(t, "connector", work, testkit.ConnectorFieldCredentials)
+					if len(entries) != len(f.DetailKeys) {
+						t.Fatalf("%d Credential entries, want %d", len(entries), len(f.DetailKeys))
+					}
+					for i, entry := range entries {
+						assertKeySet(t, "Credential", entry.(map[string]any), f.DetailKeys[i])
+					}
+				}
+				assertStatusRoundTrips(t, st, raw)
+			})
 		}
 	}
 }

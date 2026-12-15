@@ -6,7 +6,8 @@ package store
 //
 // Values from closed sets (conversation kinds, error classes, health
 // states) are validated by the caller (internal/core), as the 008
-// header records; the store persists them verbatim.
+// header records; the store persists them verbatim. Credential reports
+// (022), including their closed state set, are validated here in the store.
 //
 // Nothing here deletes a conversation or a membership.
 
@@ -867,7 +868,7 @@ func (s *Store) listMemberships(ctx context.Context, op, q string, arg string) (
 // ConnectorHealth is one instance's stored health.
 type ConnectorHealth struct {
 	Instance string
-	// State is ok, backfilling or an error class.
+	// State is ok, degraded, backfilling or an error class.
 	State string
 	// ErrorDetail is the detail of an error state (for example
 	// "line 12"), or under backfilling the detail of a condition that
@@ -916,6 +917,12 @@ type HealthUpdate struct {
 	// At is when the update is made, recorded as the start of a rate
 	// limit that begins with it; zero means the wall clock.
 	At time.Time
+	// ReplaceCredentials replaces this instance's reports with Credentials;
+	// an empty slice clears them. False keeps the stored reports.
+	ReplaceCredentials bool
+	// Credentials are read only when ReplaceCredentials is true. Every
+	// field is validated before any part of the health write is applied.
+	Credentials []ConnectorCredential
 }
 
 // Now returns u.At, or the wall clock when it is zero.
@@ -926,9 +933,9 @@ func (u HealthUpdate) Now() time.Time {
 	return u.At
 }
 
-// UpdateConnectorHealth writes an instance's health. A list-excluded
-// poster ID that is not one of the instance's poster IDs rejects the
-// whole write (the error does not echo it).
+// UpdateConnectorHealth writes health and its explicitly replaced adjuncts
+// atomically. An invalid list-excluded poster ID or Credential report rejects
+// the entire write. Validation and SQL errors never echo submitted values.
 func (s *Store) UpdateConnectorHealth(ctx context.Context, instance string, u HealthUpdate) error {
 	if strings.TrimSpace(u.State) == "" {
 		return fmt.Errorf("store.UpdateConnectorHealth: state is required")
@@ -943,9 +950,14 @@ func (s *Store) UpdateConnectorHealth(ctx context.Context, instance string, u He
 			}
 		}
 	}
+	if u.ReplaceCredentials {
+		if err := validateConnectorCredentials(instance, u.Credentials); err != nil {
+			return fmt.Errorf("store.UpdateConnectorHealth: %w", err)
+		}
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return fmt.Errorf("store.UpdateConnectorHealth: begin: %w", err)
+		return errors.New("store.UpdateConnectorHealth: begin failed")
 	}
 	defer func() { _ = tx.Rollback() }()
 	if _, err := tx.ExecContext(ctx, `
@@ -960,7 +972,7 @@ func (s *Store) UpdateConnectorHealth(ctx context.Context, instance string, u He
 		instance, u.State, nullString(u.ErrorDetail),
 		nullUnix(u.LastSuccessfulCycleAt), nullUnix(u.LastFullPosterRefreshAt),
 	); err != nil {
-		return fmt.Errorf("store.UpdateConnectorHealth: %w", err)
+		return errors.New("store.UpdateConnectorHealth: health write failed")
 	}
 	// The rate-limited mark (013): a row while limited, kept with its
 	// first time; none otherwise.
@@ -972,24 +984,29 @@ func (s *Store) UpdateConnectorHealth(ctx context.Context, instance string, u He
 		_, err = tx.ExecContext(ctx, `DELETE FROM connector_rate_limits WHERE instance = ?`, instance)
 	}
 	if err != nil {
-		return fmt.Errorf("store.UpdateConnectorHealth: rate limit: %w", err)
+		return errors.New("store.UpdateConnectorHealth: rate limit write failed")
 	}
 	// The list warning's posters (014): replaced as a whole, only when
 	// the update carries them.
 	if u.ReplaceListExcluded {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM connector_list_exclusions WHERE instance = ?`, instance); err != nil {
-			return fmt.Errorf("store.UpdateConnectorHealth: list exclusions: %w", err)
+			return errors.New("store.UpdateConnectorHealth: list exclusions write failed")
 		}
 		for _, id := range u.ListExcluded {
 			if _, err := tx.ExecContext(ctx, `
 				INSERT INTO connector_list_exclusions (instance, poster_id) VALUES (?, ?)
 				ON CONFLICT(instance, poster_id) DO NOTHING`, instance, id); err != nil {
-				return fmt.Errorf("store.UpdateConnectorHealth: list exclusions: %w", err)
+				return errors.New("store.UpdateConnectorHealth: list exclusions write failed")
 			}
 		}
 	}
+	if u.ReplaceCredentials {
+		if err := replaceConnectorCredentials(ctx, tx, instance, u.Credentials); err != nil {
+			return errors.New("store.UpdateConnectorHealth: credentials write failed")
+		}
+	}
 	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("store.UpdateConnectorHealth: commit: %w", err)
+		return errors.New("store.UpdateConnectorHealth: commit failed")
 	}
 	return nil
 }
@@ -1015,7 +1032,11 @@ func (s *Store) GetConnectorHealth(ctx context.Context, instance string) (Connec
 // ListConnectorHealth returns every instance's health, ordered by
 // instance name.
 func (s *Store) ListConnectorHealth(ctx context.Context) ([]ConnectorHealth, error) {
-	rows, err := s.db.QueryContext(ctx, `
+	return listConnectorHealth(ctx, s.db)
+}
+
+func listConnectorHealth(ctx context.Context, q queryer) ([]ConnectorHealth, error) {
+	rows, err := q.QueryContext(ctx, `
 		SELECT h.instance, h.state, h.error_detail, h.last_successful_cycle_at, h.last_full_poster_refresh_at,
 			r.instance IS NOT NULL, `+listExcludedColumn+`
 		FROM connector_health h LEFT JOIN connector_rate_limits r ON r.instance = h.instance

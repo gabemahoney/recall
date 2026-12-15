@@ -511,6 +511,17 @@ func (w *statusDiffWalker) connectors(path string, a, b []availability.Connector
 		w.quoted(p+ConnectorFieldThreadRereadWindow, a[i].ThreadRereadWindow, b[i].ThreadRereadWindow)
 		w.quoted(p+ConnectorFieldRescanWindow, a[i].RescanWindow, b[i].RescanWindow)
 		w.quoted(p+ConnectorFieldRescanPeriod, a[i].RescanPeriod, b[i].RescanPeriod)
+		for _, field := range []struct {
+			key  string
+			a, b *int
+		}{
+			{ConnectorFieldCredentialCount, a[i].CredentialCount, b[i].CredentialCount},
+			{ConnectorFieldCredentialsFailing, a[i].CredentialsFailing, b[i].CredentialsFailing},
+		} {
+			if w.presence(p+field.key, field.a != nil, field.b != nil) {
+				w.str(p+field.key, fmt.Sprint(*field.a), fmt.Sprint(*field.b))
+			}
+		}
 		w.credentials(fmt.Sprintf("%s[%s=%s].%s", path, ConnectorFieldName, a[i].Name, ConnectorFieldCredentials), a[i].Credentials, b[i].Credentials)
 		if w.presence(p+ConnectorFieldDMListWarning, a[i].DMListWarning != nil, b[i].DMListWarning != nil) {
 			d := p + ConnectorFieldDMListWarning + "."
@@ -520,8 +531,8 @@ func (w *statusDiffWalker) connectors(path string, a, b []availability.Connector
 	}
 }
 
-// credentials compares configured order and names before walking each
-// Credential's counts. Diagnostic paths retain all three identities.
+// credentials compares configured order, names, state, identity and notes
+// before each Credential's counts. Diagnostic paths retain all identities.
 func (w *statusDiffWalker) credentials(path string, a, b []availability.ConnectorCredentialStatus) {
 	if !w.presence(path, a != nil, b != nil) {
 		return
@@ -532,8 +543,12 @@ func (w *statusDiffWalker) credentials(path string, a, b []availability.Connecto
 			return
 		}
 		w.quoted(fmt.Sprintf("%s[%d].%s", path, i, CredentialFieldKey), a[i].Key, b[i].Key)
-		p := fmt.Sprintf("%s[%s=%s].%s", path, CredentialFieldKey, a[i].Key, CredentialFieldRequestCounts)
-		w.requestCounts(p, a[i].RequestCounts, b[i].RequestCounts)
+		p := fmt.Sprintf("%s[%s=%s].", path, CredentialFieldKey, a[i].Key)
+		w.quoted(p+CredentialFieldState, a[i].State, b[i].State)
+		w.quoted(p+CredentialFieldPosterID, a[i].PosterID, b[i].PosterID)
+		w.quoted(p+CredentialFieldDuplicateOf, a[i].DuplicateOf, b[i].DuplicateOf)
+		w.quoted(p+CredentialFieldNeededScope, a[i].NeededScope, b[i].NeededScope)
+		w.requestCounts(p+CredentialFieldRequestCounts, a[i].RequestCounts, b[i].RequestCounts)
 	}
 }
 

@@ -497,7 +497,7 @@ func TestStatusScoping_CallerByStateTable(t *testing.T) {
 					prov := &visStatusProviderV{st: withConnectorHealthSS(up.st())}
 					got := core.Status(ctx, prov, d.StatusAudience(ctx, fx.h.Store, c.declare(sec)))
 					want := fx.expectSS(st, c)
-					if prov.st.CatchUp != nil && !want.admin && !want.open {
+					if !want.admin && !want.open {
 						// Reuse this exact provider after redaction, including in
 						// config-problem states where admin classification wins.
 						admin := core.Status(ctx, prov, st.d.StatusAudience(ctx, fx.h.Store, core.DeclareCaller(sec.strong.AdminSecret.Reveal())))
@@ -743,16 +743,9 @@ func withConnectorHealthSS(st availability.Status) availability.Status {
 		conns[i].RateLimited = true
 		conns[i].ThreadHorizon, conns[i].ThreadRereadWindow = "2160h0m0s", "720h0m0s"
 		conns[i].RescanWindow, conns[i].RescanPeriod = "168h0m0s", "15m0s"
-		conns[i].Credentials = []availability.ConnectorCredentialStatus{
-			{Key: testkit.SecretsTokenKeyOther, RequestCounts: []availability.ConnectorRequestCount{
-				{Method: "test.history", Last60Minutes: 7, BusiestMinute: 3},
-				{Method: "test.members", Last60Minutes: 1, BusiestMinute: 1},
-			}},
-			{Key: testkit.SecretsTokenKey, RequestCounts: []availability.ConnectorRequestCount{
-				{Method: "test.history", Last60Minutes: 11, BusiestMinute: 5},
-			}},
-			{Key: testkit.SecretsUnusedKey, RequestCounts: []availability.ConnectorRequestCount{}},
-		}
+		fixture := testkit.CredentialStatusFixtures()[0].Want
+		conns[i].Credentials = fixture.Credentials
+		conns[i].CredentialCount, conns[i].CredentialsFailing = fixture.CredentialCount, fixture.CredentialsFailing
 		conns[i].DMListWarning = &availability.ConnectorDMListWarning{BotCount: 2, PosterIDs: []string{
 			testkit.JSONLPosterID(testkit.JSONLBotTwo), testkit.JSONLPosterID(testkit.JSONLGoneBot),
 		}}
@@ -805,10 +798,15 @@ func assertAdminOnlyConnectorFieldsSS(t *testing.T, got, prov availability.Statu
 		if _, present := fields[testkit.ConnectorFieldCredentials]; present != admin {
 			t.Fatalf("connector %s credentials present = %t, admin = %t", c.Name, present, admin)
 		}
+		if string(fields[testkit.ConnectorFieldCredentialCount]) != "3" || string(fields[testkit.ConnectorFieldCredentialsFailing]) != "1" {
+			t.Fatalf("connector %s lost aggregate counts: %s", c.Name, raw)
+		}
 		if !admin {
 			for _, credential := range prov.Connectors[i].Credentials {
-				if bytes.Contains(raw, []byte(credential.Key)) {
-					t.Fatalf("non-admin connector %s leaks a Credential name", c.Name)
+				for _, detail := range []string{credential.Key, credential.PosterID, credential.DuplicateOf, credential.NeededScope} {
+					if detail != "" && bytes.Contains(raw, []byte(detail)) {
+						t.Fatalf("non-admin connector %s leaks a Credential detail", c.Name)
+					}
 				}
 			}
 			if bytes.Contains(raw, []byte(testkit.CredentialFieldRequestCounts)) {

@@ -1053,6 +1053,8 @@ const annotateToolDescription = "Attach tags and key/value entries to an item id
 
 const statusToolDescription = "Report the availability of the query and ingest paths as observed from the recall service. " +
 	"Two independent binary path states plus optional upgrade or semantic Catch-Up progress. " +
+	"For connector instances with credentials, every caller sees configured and failing credential counts; admin also sees each credential's recorded state, poster identity, duplicate or needed-scope note and request counts. " +
+	"A successful cycle with partial credential failure is degraded; a recent successful degraded cycle keeps ingest operational. " +
 	"Catch-Up is shown while work remains, semantic search is on, the database and embedder are available, and no upgrade is in progress. " +
 	"Admin and open mode see progress counts; every other caller in a connector deployment, or under a config problem, sees only the in-progress flag. " +
 	"The result is the shared availability.Status struct. Takes no arguments. " +

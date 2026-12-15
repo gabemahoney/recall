@@ -416,8 +416,8 @@ type MessageRenderer interface {
 // refresh is not a full one), Posters, Fetch (polling, then backfill;
 // for a connector that implements MessageRenderer, core calls
 // RenderMessage while it stores each page's messages), and EndCycle
-// (then CycleCondition, ListExcluded and TakeRequestCounts, for a
-// connector that implements ConditionReporter, ListExclusionReporter or
+// (then CycleCondition, ListExcluded, CredentialReports and TakeRequestCounts, for a
+// connector that implements ConditionReporter, ListExclusionReporter, CredentialReporter or
 // RequestCounter; ListExcluded only when Conversations succeeded and
 // core recorded its listing). A ClassAuth failure ends the cycle's
 // remaining work (no further Membership, Posters or Fetch), but that
@@ -427,7 +427,9 @@ type MessageRenderer interface {
 // runner calls none of StartCycle through EndCycle (nor CycleCondition
 // or ListExcluded) for the instance, retries authentication at most once
 // per auth retry interval (see Reauthenticator) and resumes once a retry
-// succeeds; it still takes the request counts every cycle.
+// succeeds; it still takes the request counts every cycle. CredentialReports
+// is also sampled after a failed StartCycle or Reauthenticate, but not while
+// merely waiting to retry authentication.
 //
 // # A read that fails part-way
 //
@@ -577,12 +579,79 @@ type RequestCounter interface {
 	TakeRequestCounts() []RequestCount
 }
 
+// CredentialState is one of the closed set of per-Credential health states.
+type CredentialState string
+
+const (
+	CredentialStateOK                CredentialState = "ok"
+	CredentialStateRateLimited       CredentialState = "rate_limited"
+	CredentialStateDuplicate         CredentialState = "duplicate"
+	CredentialStateAuth              CredentialState = "auth"
+	CredentialStateMissingScope      CredentialState = "missing_scope"
+	CredentialStateTenantMismatch    CredentialState = "tenant_mismatch"
+	CredentialStateSourceUnavailable CredentialState = "source_unavailable"
+	CredentialStateMalformedSource   CredentialState = "malformed_source"
+	CredentialStateInternal          CredentialState = "internal"
+)
+
+// Valid reports whether s belongs to the closed state set.
+func (s CredentialState) Valid() bool {
+	switch s {
+	case CredentialStateOK, CredentialStateRateLimited, CredentialStateDuplicate:
+		return true
+	default:
+		return s.Failing()
+	}
+}
+
+// Failing reports whether s stops a Credential from reading. Invalid states
+// are not classified; callers accepting reports must also check Valid.
+func (s CredentialState) Failing() bool {
+	switch s {
+	case CredentialStateAuth, CredentialStateMissingScope, CredentialStateTenantMismatch,
+		CredentialStateSourceUnavailable, CredentialStateMalformedSource, CredentialStateInternal:
+		return true
+	}
+	return false
+}
+
+// CredentialReport describes one configured Credential. Fields carry only
+// configuration names, source identities and scope names, never credential
+// values. Empty optional fields mean unknown, replacing any previous value.
+type CredentialReport struct {
+	// Credential is its configured secrets-file key name. Required.
+	Credential string
+	State      CredentialState
+	// NativePosterID is the source's native identity, before instance scoping.
+	NativePosterID string
+	// DuplicateOf names another Credential, only for the duplicate state.
+	DuplicateOf string
+	// NeededScope is a comma-separated list of nonempty scope names, only for
+	// missing_scope. Names contain lowercase ASCII letters, digits, ':', '.'
+	// and '_'; unrecognized is the fallback for an unrecognized source value.
+	NeededScope string
+}
+
+// CredentialReporter is an optional Connector interface. The runner samples
+// it after the cycle's last cycle method or Reauthenticate call and records
+// the reports atomically with that cycle's health. Authentication-only waits
+// do not sample it. When every non-duplicate Credential is Failing, the
+// connector must return the corresponding instance-wide error itself.
+type CredentialReporter interface {
+	// CredentialReports returns one report per configured Credential, in
+	// configuration order. It cannot fail and carries no credential values.
+	CredentialReports() []CredentialReport
+}
+
+// AuthRetryInterval is the minimum interval between authentication retries.
+const AuthRetryInterval = 5 * time.Minute
+
 // Reauthenticator is an optional interface for a Connector whose source
 // can refuse its credentials. Once any call of a cycle fails
 // with ClassAuth, from the next cycle on the runner calls none of the
 // connector's cycle methods for the instance (see Connector for what the
 // failing cycle still calls), and at most once per the runner's auth
-// retry interval it calls Reauthenticate instead; when that succeeds the
+// retry interval (AuthRetryInterval) it calls Reauthenticate instead; when that succeeds the
 // runner runs a full cycle at once, which resumes from the stored
 // cursors. A connector without this interface gets a full cycle as its
 // retry, at the same pace.

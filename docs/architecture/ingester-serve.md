@@ -151,8 +151,8 @@ never reaches another. `RunAll` is not used, because it recovers no panic.
   cancels retry waits.
 - **Every recovered panic attempts durable `internal` health** through core,
   even when its log is suppressed. The write keeps the successful-cycle and
-  poster-refresh times and the list warning, and clears the detail and the
-  rate-limited flag; panic values and stacks never reach health. Write errors
+  poster-refresh times, Credential reports and the list warning, and clears
+  the detail and rate-limited flag; panic values and stacks never reach health. Write errors
   are logged only with an allowed panic diagnostic, as
   `recall serve: connector instance "<name>": panic health write: <error>`;
   the runner's own failed health writes as
@@ -161,10 +161,11 @@ never reaches another. `RunAll` is not used, because it recovers no panic.
 ### Health is durable state
 
 Each instance's health is the `connector_health` row its cycle or panic
-recovery writes. Status reads the rows on every call without caching health
-in serve, so serve's `recall_status` and one-shot `recall status` report the
-same health for the same directory, even with serve down. The connectors
-block's fields and rendering are in
+recovery writes. Status reads health and Credential reports in
+[one store snapshot](ingester-persistence.md#credential-tenant-and-purge-schema-022)
+on every call, without caching them in serve. Resident `recall_status` and
+one-shot `recall status` use the same durable state and scoping; the CLI can
+read it while serve is down. The connectors block's fields and rendering are in
 [status.md, Connector deployment status](../reference/status.md#connector-deployment-status).
 Its design rules:
 
@@ -177,18 +178,20 @@ Its design rules:
   loaded configuration (`ThreadWindows`, `RescanWindows`), not durable state,
   so after an edit without a restart one-shot status shows the new values
   while serve still shows, and runs with, the old ones.
-- Request counts come from `connector_credential_request_counts`, on the
-  status call's clock, joined by instance and Credential to the configured
-  names from `CredentialNames()`. Names appear in configuration order even
-  before any health or count row exists; obsolete stored names are omitted.
+- Credential reports from the snapshot and request counts from
+  `connector_credential_request_counts` (on the status call's clock) join by
+  instance and Credential to the configured names from `CredentialNames()`.
+  Names appear in configuration order even before any health, report or count
+  row exists; obsolete names affect neither details nor aggregate counts.
   Slack returns its configured token-key name, JSONL none. Like thread
   windows, these names are captured at serve startup; one-shot CLI status
   reloads its own configuration.
 - The DM-list warning comes from `connector_list_exclusions` in the
   same statement as the health row, so one read sees one write.
-- It carries no conversation or member identity, and no poster identity but
-  the DM-list warning's poster IDs. Core's caller-scoped status removes the
-  whole `credentials` array and those poster IDs for every caller but admin
+- It carries no conversation or member identity. Credential reports and the
+  DM-list warning can identify posters. Core's caller-scoped status removes
+  the whole `credentials` array and the warning's poster IDs for every caller
+  but admin, retaining the public Credential counts
   ([read-path-visibility.md §9](read-path-visibility.md#9-status)), since
   naming left-out bots would reveal that their DMs with the token owner
   exist.
@@ -231,8 +234,9 @@ when an enabled instance:
   `connector instance "<name>": no successful cycle within 5 minutes`, with
   ` (state <state>)` when a row exists.
 
-Backfill, `rate_limited` and a cycle condition never count by themselves.
-Disabled instances are ignored.
+`degraded`, backfill, `rate_limited` and a cycle condition never count by
+themselves: a recent degraded success leaves ingest operational. Disabled
+instances are ignored.
 
 - **Choosing the reason.** The existing conditions (upgrade window,
   database, embedder, chunker, no ingest source) take precedence; then the

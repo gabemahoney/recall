@@ -155,10 +155,10 @@ accounting, including the cancelled-upgrade limit, see
 In a connector deployment, or under a config problem (an invalid
 `connectors.yaml` or `visibility.yaml`, a missing `connectors.yaml` while the
 database holds instance data, or a pair breaking the cross-file rule), status
-adds up to five service-level elements. In open mode none appears. They carry
-no conversation, poster or member identity and no secret, so every caller sees
-the same, apart from each connector's Credential names and request counts and
-the poster IDs behind a DM-list warning, which only admin sees. Status carries
+adds up to five service-level elements. In open mode none appears. Every caller
+sees the same health and aggregate Credential counts. Only admin sees Credential
+details, which can identify a poster, and the poster IDs behind a DM-list
+warning. No field carries a secret or conversation identity. Status carries
 the disabled-mode warning in its output, never on stderr.
 
 | Element | When | Table line |
@@ -167,13 +167,15 @@ the disabled-mode warning in its output, never on stderr.
 | **Mode warnings**: the fixed [disabled-mode warning](connector-deployments.md#disabled-mode) | Disabled mode only | `mode warning: <warning>`, after the mode line |
 | **Config problem**: the file, the problem and where it is, never a value from the file | Under a config problem, and without `visibility.yaml` (code `visibility_config_missing`; the mode stays `enforced`) | `config problem: <message>`, after the mode and warning lines |
 | **Admin secret**: `absent`, `rejected`, `insecure` or `present`; admin is enabled only in `present`. Never the secret or anything derived from it. What each state means is in [Secrets file states](../operator/secrets.md#secrets-file-states) | Every connector deployment and, on the CLI, under a config problem | `admin secret: <state>`, after the mode and config-problem lines |
-| **Connector health**: one entry per enabled instance, sorted by name (fields below) | A connector deployment with an enabled instance whose health could be read; omitted under a config problem | A `CONNECTOR` table before the supervisor block (`-` for an absent value), followed for admin by the request table and the DM-list table |
+| **Connector health**: one entry per enabled instance, sorted by name (fields below) | A connector deployment with an enabled instance whose health could be read; omitted under a config problem | A `CONNECTOR` table before the supervisor block (`-` for an absent value), followed for admin by the Reader, request and DM-list tables when applicable |
 
 In a connector deployment the ingest path is also `not_operational` when an
 enabled instance is in `auth` error, has had no successful cycle within 5
-minutes, or its health cannot be read. A backfilling instance with a recent
-successful cycle is healthy, and so is one that is rate limited or reports
-`conversation_unavailable` for a conversation. The texts are in
+minutes, or its health cannot be read. A recent successful cycle keeps ingest
+operational under `degraded`, `backfilling`, `rate_limited` or
+`conversation_unavailable`. `degraded` means some Credentials are Failing while
+usable ones continue: the cycle succeeds and records no detail. Total Credential
+failure remains an instance-wide failure. The texts are in
 [Reason strings](../operator/availability.md#reason-strings).
 
 Instance `work` stopped at a malformed line 8 for more than 5 minutes, for a
@@ -221,12 +223,15 @@ A `kind: slack` instance with a 30-day horizon, a 7-day re-read window and the
 default rescan settings (7 days every 15 minutes), rate limited after a recent
 successful cycle. `THREAD_HORIZON`, `REREAD_WINDOW` and `RATE_LIMITED` appear
 whenever an instance has thread windows or is rate limited; `RESCAN_WINDOW` and
-`RESCAN_PERIOD` whenever one has a rescan window or period. A table of JSONL
-instances only keeps the first four columns:
+`RESCAN_PERIOD` whenever one has a rescan window or period. `CREDENTIALS` and
+`FAILING` appear at the end when any instance has Credentials; counts include
+literal `0`, and an instance without Credentials shows `-`. Here `home` is
+JSONL; a table of JSONL instances only keeps the first four columns:
 
 ```
-CONNECTOR  STATE         LINE  LAST_SUCCESSFUL_CYCLE  THREAD_HORIZON  REREAD_WINDOW  RESCAN_WINDOW  RESCAN_PERIOD  RATE_LIMITED
-work       rate_limited  -     2026-10-05T11:59:30Z   720h0m0s        168h0m0s       168h0m0s       15m0s          true
+CONNECTOR  STATE         LINE  LAST_SUCCESSFUL_CYCLE  THREAD_HORIZON  REREAD_WINDOW  RESCAN_WINDOW  RESCAN_PERIOD  RATE_LIMITED  CREDENTIALS  FAILING
+home       ok            -     2026-10-05T11:59:30Z   -               -              -              -              false         -            -
+work       rate_limited  -     2026-10-05T11:59:30Z   720h0m0s        168h0m0s       168h0m0s       15m0s          true          1            0
 ```
 
 ```json
@@ -238,16 +243,24 @@ work       rate_limited  -     2026-10-05T11:59:30Z   720h0m0s        168h0m0s  
   "thread_horizon": "720h0m0s",
   "thread_reread_window": "168h0m0s",
   "rescan_window": "168h0m0s",
-  "rescan_period": "15m0s"
+  "rescan_period": "15m0s",
+  "credential_count": 1,
+  "credentials_failing": 0
 }
 ```
 
-Admin's view adds, after the connector table and before the caller line, one
-row per instance, Credential and method. In JSON, each instance with Credentials
-gains `credentials`, with the counts under each key. This Slack instance uses
-`token_key: slack_work_token`:
+Admin's view adds a Reader table immediately after connector health, then the
+request table with one row per instance, Credential and method. Both precede
+the caller line. Reader rows follow configuration order; `STATE`, `POSTER` and
+`NOTE` use `-` when unknown. `NOTE` is the duplicated key for `duplicate` or
+the needed scope for `missing_scope`.
+
+This Slack instance uses `token_key: slack_work_token`. Slack currently reports
+request counts but no Credential state or poster identity:
 
 ```
+CONNECTOR  KEY               STATE  POSTER  NOTE
+work       slack_work_token  -      -       -
 CONNECTOR  KEY               METHOD                 REQUESTS_LAST_60_MINUTES  BUSIEST_MINUTE
 work       slack_work_token  conversations.history  64                        6
 work       slack_work_token  conversations.info     60                        2
@@ -271,18 +284,33 @@ work       slack_work_token  users.info             9                         4
 ]
 ```
 
-An empty `request_counts` array contributes no table row; if all are empty,
-the request table is omitted.
+An empty `request_counts` array contributes no request-table row; if all are
+empty, that table is omitted. The Reader row remains.
+
+For illustration, a generic connector reporting three Credentials, one Failing,
+produces this admin fragment. These reports do not imply multi-Credential Slack
+configuration:
+
+```json
+"state": "degraded",
+"credential_count": 3,
+"credentials_failing": 1,
+"credentials": [
+  {"key": "reader_z", "state": "ok", "poster_id": "work:U0EXAMPLE01", "request_counts": []},
+  {"key": "reader_a", "state": "duplicate", "poster_id": "work:U0EXAMPLE01", "duplicate_of": "reader_z", "request_counts": []},
+  {"key": "reader_b", "state": "missing_scope", "needed_scope": "channels:history,groups:history", "request_counts": []}
+]
+```
 
 When `dm_bots_only` leaves out two bots whose DM with the token owner would
 otherwise be included (`work:U0EXAMPLE04` and `work:U0EXAMPLE05`), every
-caller's table gains a last column with the bot count (`-` for an instance
-without a warning), present only when some instance has a warning, and every
-caller's entry ends with `"dm_list_warning": {"bot_count": 2}`:
+caller's table gains a bot-count column before the Credential counts (`-` for
+an instance without a warning), present only when some instance has a warning.
+Every caller's entry also carries `"dm_list_warning": {"bot_count": 2}`:
 
 ```
-CONNECTOR  STATE  LINE  LAST_SUCCESSFUL_CYCLE  THREAD_HORIZON  REREAD_WINDOW  RESCAN_WINDOW  RESCAN_PERIOD  RATE_LIMITED  DM_LIST_WARNING_BOTS
-work       ok     -     2026-10-05T11:59:30Z   720h0m0s        168h0m0s       168h0m0s       15m0s          false         2
+CONNECTOR  STATE  LINE  LAST_SUCCESSFUL_CYCLE  THREAD_HORIZON  REREAD_WINDOW  RESCAN_WINDOW  RESCAN_PERIOD  RATE_LIMITED  DM_LIST_WARNING_BOTS  CREDENTIALS  FAILING
+work       ok     -     2026-10-05T11:59:30Z   720h0m0s        168h0m0s       168h0m0s       15m0s          false         2                     1            0
 ```
 
 Admin's view adds, after the request table, one row per instance and excluded
@@ -355,15 +383,21 @@ The config-problem JSON:
 | `admin_secret.state` | `absent`, `rejected`, `insecure` or `present`. Present in a connector deployment and under a config problem. The CLI reads the secrets file on every invocation; `recall_status` reports what serve read at start. |
 | `connectors` | Followed only by `caller`, `conversations` and `topics` ([Caller-scoped status](status-callers.md#caller-scoped-status)). |
 | `connectors[].name` | The instance name. |
-| `connectors[].state` | `ok`, `backfilling`, or an error class: `auth`, `rate_limited`, `conversation_unavailable`, `source_unavailable`, `malformed_source` or `internal`. Absent until health is first recorded (a completed cycle, a rate limit, or a recovered factory or loop panic). A recovered panic records `internal` if its health write succeeds, keeps the last successful cycle and clears `line` and `rate_limited`. `auth`: the source refused the credentials; the instance stops reading, retries at most every 5 minutes and recovers once they are fixed ([Connector health and backfilling](../operator/availability.md#connector-health-and-backfilling)). `conversation_unavailable`: a configured conversation could not be read; the others are read and the cycle succeeds. While any conversation is backfilling, `backfilling` outranks `conversation_unavailable` and `rate_limited`; only a whole-instance failure such as `auth` outranks it. |
+| `connectors[].state` | `ok`, `degraded`, `backfilling`, or an error class: `auth`, `rate_limited`, `conversation_unavailable`, `source_unavailable`, `malformed_source` or `internal`. Absent until health is first recorded (a completed cycle, a rate limit, or a recovered factory or loop panic). Precedence: instance-wide failure, `degraded`, `backfilling`, cycle condition, `rate_limited`, `ok`. `degraded` is a successful cycle with partial Credential failure and no detail; connectors without Credential reports never gain it. `conversation_unavailable` is a successful cycle condition: other conversations are still read. A recovered panic records `internal` if its health write succeeds, keeps the last successful cycle and Credential reports, and clears `line` and `rate_limited`. For `auth` recovery and ingest availability, see [Connector health and backfilling](../operator/availability.md#connector-health-and-backfilling). |
 | `connectors[].line` | `malformed_source` only: the 1-based line of the bad record. |
 | `connectors[].last_successful_cycle_at` | End of the last successful cycle, UTC, to the second. Absent when none has succeeded. |
 | `connectors[].rate_limited` | `true` from the first rate limit a cycle meets, shown at once while the instance waits it out, until a cycle meets none or panic recovery clears it, whatever `state` is. Absent otherwise. Table: `RATE_LIMITED`, `true` or `false`. |
 | `connectors[].thread_horizon` | `kind: slack` only: the configured `thread_horizon` as a Go duration (`720h0m0s` for 30 days); [replies to older threads are not tracked](connector-deployments.md#replies-to-old-threads-are-not-tracked). |
 | `connectors[].thread_reread_window` | `kind: slack` only: D, the newest stretch of history each cycle re-reads for thread activity, as a Go duration; equal to the horizon by default (see [Replies to threads older than D](connector-deployments.md#replies-to-threads-older-than-d)). |
 | `connectors[].rescan_window`, `rescan_period` | An instance that runs a trailing rescan (`kind: slack`): how far back and how often it re-reads messages and replies for source edits and deletes, as Go durations (`168h0m0s` and `15m0s` by default); an edit or delete inside the window shows within about the period plus one `cycle_interval` ([Edits and deletes older than the rescan window](connector-deployments.md#edits-and-deletes-older-than-the-rescan-window)). Absent for `kind: jsonl`; `-` in the table. |
-| `connectors[].credentials` | Admin only: configured Credentials in configuration order, even before health or counts are recorded. Stored names no longer configured are excluded. The entire array is absent for every non-admin caller, including disabled mode, and for instances without Credentials, including JSONL. |
+| `connectors[].credential_count` | Every caller: number of configured Credentials. Present only for instances with Credentials. |
+| `connectors[].credentials_failing` | Every caller: configured Credentials whose recorded state is Failing, including numeric `0`. An unrecorded Credential is not counted as Failing. Absent, with `credential_count`, for instances without Credentials, including JSONL. |
+| `connectors[].credentials` | Admin only: configured Credentials in configuration order, even before health, reports or counts are recorded. A configured but unrecorded entry has `key` and `request_counts`, with no report fields. Stored names no longer configured affect neither this list nor the aggregate counts. The entire array is absent for every non-admin caller, including disabled mode, and for instances without Credentials, including JSONL. |
 | `connectors[].credentials[].key` | The Credential's configuration name, never its secret value. A Slack instance has one Credential, named by its `token_key`. |
+| `connectors[].credentials[].state` | Present once recorded. Closed set: `ok`, `rate_limited`, `duplicate`, `auth`, `missing_scope`, `tenant_mismatch`, `source_unavailable`, `malformed_source`, `internal`. All except `ok`, `rate_limited` and `duplicate` are Failing. |
+| `connectors[].credentials[].poster_id` | Once known, the poster ID the Credential reads as, scoped to the instance (`<instance>:<native-poster-id>`). |
+| `connectors[].credentials[].duplicate_of` | For `duplicate` only, the other Credential's configuration key, when known. |
+| `connectors[].credentials[].needed_scope` | For `missing_scope` only, the needed scope or comma-separated scopes, when known; `unrecognized` is the fallback for an unrecognized source value. |
 | `connectors[].credentials[].request_counts` | One entry per source method this Credential called in the last 60 minutes (the current UTC minute and the 59 before it), ordered by method, never per conversation. Always present, `[]` when no counts are recorded in the window, including before the first cycle and after counts age out. Counts are written at cycle end, so the running cycle is not yet included. |
 | `connectors[].credentials[].request_counts[]` | `method` (for `kind: slack` the Web API method), `last_60_minutes` (every attempt: successes, Slack errors, HTTP 429s, server errors, network failures and retries) and `busiest_minute` (the most in any one minute of the window). |
 | `connectors[].dm_list_warning` | `dm_bots_only` leaves out bots whose DM with the token owner would otherwise be included (each in an allowlisted channel or on `dm_bots_add`, with its bot flag true). Every caller sees it, refused, undeclared and disabled-mode callers included. A bot in no allowlisted channel and on no list never counts. Absent when none is left out, including when `dm_bots_only` is unset or `dm_include` is `false`. It is the last successful DM listing's, so a failed listing keeps it and it survives a restart. |
@@ -422,7 +456,7 @@ the supervisor block, `query_modes_served`, `semantic_search`, `catch_up`, the
 connector deployment elements, the caller block, conversation rows and Topic block,
 scoped to the caller declared in the `X-Recall-Principal` header exactly as
 the CLI scopes them. Both MCP stdio and HTTP use this same scoped result,
-including the admin-only `credentials` array.
+including the public Credential counts and admin-only `credentials` array.
 
 Where the two differ, it is because serve reports its own process: the
 [semantic-search switch](surfaces.md#surface-parity), deployment and
@@ -431,6 +465,6 @@ entries' `thread_horizon`, `thread_reread_window`, `rescan_window`,
 `rescan_period`, configured Credential names and the set of enabled instances
 from its own `connectors.yaml`. After an edit without a serve restart, one-shot
 `recall status` shows the new values while `recall_status` reports the old.
-Both surfaces read the supervisor block and recorded connector health from
-the same durable state; for conversation rows see
+Both surfaces read the supervisor block and recorded connector health and
+Credential reports from the same durable state; for conversation rows see
 [Caller-scoped status](status-callers.md#caller-scoped-status).

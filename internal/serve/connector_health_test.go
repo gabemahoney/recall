@@ -22,7 +22,9 @@ package serve_test
 // per-probe deadline, so a read slower than serve's deadline on a loaded
 // host still hands over its records.
 //
-// Not here: the aggregation rules themselves
+// The D-1 Credential fixture also follows durable reports through this source,
+// aggregation and core scoping; renderer packages reuse its expected values.
+// Not here: the aggregation matrix itself
 // (internal/availability/aggregator_test.go), the per-probe deadline
 // itself (internal/availability/probes_test.go), the slow source the
 // slow-read case wraps around a provider's
@@ -35,6 +37,7 @@ import (
 	"encoding/json"
 	"io"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -411,6 +414,68 @@ func TestConnectorHealthSource_SlowReadKeepsTheRecords(t *testing.T) {
 			}
 			if !reflect.DeepEqual(slow.Records, prompt.Records) {
 				t.Errorf("slow read records = %+v, want the prompt read's %+v", slow.Records, prompt.Records)
+			}
+		})
+	}
+}
+
+// credentialHealthStatus supplies the already-aggregated source result to
+// core.Status. No query or ingest gate is called by this status-only test.
+type credentialHealthStatus struct {
+	core.StatusProvider
+	st availability.Status
+}
+
+func (p credentialHealthStatus) Status(context.Context) availability.Status { return p.st }
+
+func TestConnectorHealthSource_CredentialReportsAndScoping(t *testing.T) {
+	s, dir := openHealthStore(t)
+	secret := testkit.WriteSecretsFile(t, testkit.SecretsFixture{Variant: testkit.SecretsValid})
+	secret.Setenv(t)
+	fixtures := testkit.CredentialStatusFixtures()
+	fullSource := serve.ConnectorHealthWithCredentials(s, map[string][]string{
+		fixtures[0].Want.Name: fixtures[0].Names, testkit.ConnectorsInstanceHome: nil,
+	})
+	writeHealth(t, s, testkit.ConnectorsInstanceHome, store.HealthUpdate{
+		State: testkit.ConnectorStateOK, LastSuccessfulCycleAt: *fixtures[0].Want.LastSuccessfulCycleAt})
+	for i, f := range fixtures {
+		t.Run(f.Name, func(t *testing.T) {
+			f.Write(t, s, i == 0)
+			source := fullSource
+			if !slices.Equal(f.Names, fixtures[0].Names) {
+				source = serve.ConnectorHealthWithCredentials(s, map[string][]string{
+					f.Want.Name: f.Names, testkit.ConnectorsInstanceHome: nil,
+				})
+			}
+			p := &availability.Probes{Connectors: source, Now: func() time.Time { return f.Now }, Timeout: testkit.ProbeBackstopTimeout}
+			probe := p.ProbeConnectors(t.Context())
+			if probe.Err != nil {
+				t.Fatal(probe.Err)
+			}
+			joined := availability.AggregateConnectors(healthBaseStatus(), probe)
+			if want := f.Status(true, false); !reflect.DeepEqual(joined.Connectors, want.Connectors) || joined.Ingest != want.Ingest {
+				t.Fatalf("joined status = %+v, want connectors %+v and ingest %+v", joined, want.Connectors, want.Ingest)
+			}
+			provider := credentialHealthStatus{st: joined}
+			for _, disabled := range []bool{false, true} {
+				dep := healthDeployment(healthInstance(f.Want.Name, true), healthInstance(testkit.ConnectorsInstanceHome, true))
+				dep.Config.Visibility = config.VisibilityConfig{Present: true, Enforce: !disabled}
+				dep.Clock = testkit.NewTestClock(f.Now)
+				dep = dep.LoadAdminSecret(dir)
+				for _, admin := range []bool{false, true} {
+					decl := core.CallerDeclaration{}
+					if admin {
+						decl = core.DeclareCaller(secret.AdminSecret.Reveal())
+					}
+					got := core.Status(t.Context(), provider, dep.StatusAudience(t.Context(), s, decl))
+					want := f.Status(admin, disabled)
+					if !reflect.DeepEqual(got, want) {
+						t.Fatalf("admin=%t disabled=%t: scoped status = %+v, want %+v", admin, disabled, got, want)
+					}
+				}
+			}
+			if !reflect.DeepEqual(provider.st.Connectors, f.Status(true, false).Connectors) {
+				t.Fatal("a non-admin read mutated the provider's Credential details")
 			}
 		})
 	}

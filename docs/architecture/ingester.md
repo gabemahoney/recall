@@ -126,6 +126,7 @@ behaves as described.
   cycle (ingester-core.md:
   [Authentication failures](ingester-core.md#authentication-failures),
   [Rate limits](ingester-core.md#rate-limits),
+  [Credential health](ingester-core.md#errors-and-isolation),
   [Request accounting](ingester-core.md#request-accounting)):
 
 | Interface | Method | When the runner calls it | What it is for |
@@ -134,7 +135,19 @@ behaves as described.
 | `ingest.RateLimitObserver` | `ObserveRateLimits(report)` | Once, when the runner is built | The connector calls `report` each time the source asks it to slow down, before waiting it out itself. Without it, only a `rate_limited` failure tells the runner |
 | `ingest.ConditionReporter` | `CycleCondition()` | Once per cycle, after `EndCycle` | A health condition that is not a failure, such as one configured conversation unavailable; its detail never names a conversation |
 | `ingest.ListExclusionReporter` | `ListExcluded()` | After `EndCycle`, only in a cycle whose listing succeeded and was recorded | Native poster IDs of partners an operator list left out of the listing whose conversation would otherwise be included (the list warning). Core replaces the stored warning with them; the IDs never reach health detail or a log |
+| `ingest.CredentialReporter` | `CredentialReports() []ingest.CredentialReport` | After the last cycle method or `Reauthenticate`, including failed cycles; never during an auth-only wait | One report per configured Credential, in configuration order; cannot fail and contains no Credential values |
 | `ingest.RequestCounter` | `TakeRequestCounts()` | At the end of every cycle, whatever its outcome, and when the loop stops | Requests sent since the last call (Credential configuration name, method, whole UTC minute, count), then forgotten. No conversation or Credential value |
+
+`CredentialReport` carries `Credential` (its configuration name), `State`, and
+optional `NativePosterID`, `DuplicateOf` and `NeededScope`. `CredentialState`
+has the [nine-state closed set](../reference/status.md#connector-deployment-status):
+`ok`, `rate_limited` and `duplicate` are non-Failing; the other six are Failing.
+Empty optional fields replace earlier values. Core scopes native poster IDs
+before [atomic persistence with health](ingester-persistence.md#credential-tenant-and-purge-schema-022).
+
+The five-minute auth retry interval is defined once as
+`ingest.AuthRetryInterval`, used by the generic runner. Slack's own retry timing
+has not yet switched to that constant.
 
 `EndCycle` keeps its meaning: its failure is instance-wide. A condition goes
 through `CycleCondition`, so it never stops the cycle counting as successful.

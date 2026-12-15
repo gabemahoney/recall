@@ -36,7 +36,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gabemahoney/recall/internal/connector"
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/coretype"
 	"github.com/gabemahoney/recall/internal/ingest"
@@ -308,7 +307,7 @@ func TestMentions_LookupThatSaysNothingFailsThePage(t *testing.T) {
 				// credentials stop polling until authentication is
 				// retried, once the retry interval has passed.
 				if tc.class == ingest.ClassAuth {
-					s.Clock.Advance(connector.AuthRetryInterval)
+					s.Clock.Advance(ingest.AuthRetryInterval)
 				}
 				s.Cycle(t)
 			}

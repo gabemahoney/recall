@@ -645,7 +645,7 @@ type ConnectorStatus struct {
 	Name string `json:"name"`
 
 	// State is the recorded health state: ConnectorStateOK,
-	// ConnectorStateBackfilling or a connector error class (auth,
+	// ConnectorStateDegraded, ConnectorStateBackfilling or a connector error class (auth,
 	// rate_limited, conversation_unavailable, source_unavailable,
 	// malformed_source, internal). Absent while the instance has no
 	// recorded health (no cycle has finished yet).
@@ -685,6 +685,12 @@ type ConnectorStatus struct {
 	RescanWindow string `json:"rescan_window,omitempty"`
 	RescanPeriod string `json:"rescan_period,omitempty"`
 
+	// CredentialCount and CredentialsFailing are the configured Credential
+	// count and the count whose recorded state is Failing. Every audience sees
+	// them, including numeric zero; nil means the instance has no Credentials.
+	CredentialCount    *int `json:"credential_count,omitempty"`
+	CredentialsFailing *int `json:"credentials_failing,omitempty"`
+
 	// Credentials are the configured Credentials in configuration order,
 	// including those with no recorded health or requests. Admin-only:
 	// core removes the whole field for every other audience. Absent for
@@ -717,6 +723,12 @@ type ConnectorDMListWarning struct {
 // It holds a name, never a credential value.
 type ConnectorCredentialStatus struct {
 	Key string `json:"key"`
+	// State is absent until recorded. PosterID is absent while unknown.
+	State    string `json:"state,omitempty"`
+	PosterID string `json:"poster_id,omitempty"`
+	// Notes are present only in their corresponding state and when known.
+	DuplicateOf string `json:"duplicate_of,omitempty"`
+	NeededScope string `json:"needed_scope,omitempty"`
 	// RequestCounts has one entry per method with requests in the last
 	// 60 minutes, in method order. An empty list means none in the window.
 	RequestCounts []ConnectorRequestCount `json:"request_counts"`
@@ -738,10 +750,11 @@ type ConnectorRequestCount struct {
 }
 
 // Connector health states besides the error classes. They
-// match internal/core's ConnectorStateOK and ConnectorStateBackfilling,
+// match internal/core's ConnectorStateOK, ConnectorStateDegraded and ConnectorStateBackfilling,
 // the values the cycle runner records.
 const (
 	ConnectorStateOK          = "ok"
+	ConnectorStateDegraded    = "degraded"
 	ConnectorStateBackfilling = "backfilling"
 
 	// ConnectorStateAuth is the auth error class (ingest.ClassAuth). An

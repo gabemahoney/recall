@@ -6,6 +6,9 @@ package testkit
 // and read through the real CLI and MCP. It is a MatrixDeployment
 // (visibility_matrix_harness.go), so every runner, caller and restart
 // helper of the matrix applies to it unchanged.
+// CredentialStatusFixtures supplies the separate in-process D-1 report,
+// configured-name and expected scoped-status cases shared by provider,
+// scoping and renderer tests.
 //
 // # The prepared state
 //
@@ -69,10 +72,135 @@ import (
 	"time"
 
 	"github.com/gabemahoney/recall/internal/availability"
+	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/coretype"
 	"github.com/gabemahoney/recall/internal/ingest"
 	"github.com/gabemahoney/recall/internal/store"
 )
+
+// CredentialStatusFixture is the in-process three-Credential scenario. Its
+// configured order deliberately differs from storage's name order. Reports
+// and expected output are independent values; consumers must not infer the
+// expected join from the reports. No production multi-reader config is needed.
+type CredentialStatusFixture struct {
+	Name       string
+	Names      []string
+	Reports    []ingest.CredentialReport
+	Want       availability.ConnectorStatus
+	DetailKeys [][]string
+	Now        time.Time
+}
+
+// CredentialStatusFixtures covers one failing Reader, an unrecorded Reader,
+// a retired failing Reader, and recovery that clears identities and notes.
+// Each call owns its slices, so tests can use the cases concurrently.
+func CredentialStatusFixtures() []CredentialStatusFixture {
+	last := ContractEpoch
+	count, failing, zero, two := 3, 1, 0, 2
+	names := []string{SecretsTokenKeyOther, SecretsUnusedKey, SecretsTokenKey}
+	poster := ConnectorsInstanceWork + ":" + ContractPosterNative
+	credentials := []availability.ConnectorCredentialStatus{
+		{Key: names[0], State: CredentialStateOK, PosterID: poster,
+			RequestCounts: []availability.ConnectorRequestCount{{Method: "test.history", Last60Minutes: 7, BusiestMinute: 7}}},
+		{Key: names[1], State: CredentialStateDuplicate, PosterID: poster, DuplicateOf: names[0],
+			RequestCounts: []availability.ConnectorRequestCount{}},
+		{Key: names[2], State: CredentialStateMissingScope, NeededScope: "channels:history,groups:history",
+			RequestCounts: []availability.ConnectorRequestCount{{Method: "test.members", Last60Minutes: 2, BusiestMinute: 2}}},
+	}
+	reports := []ingest.CredentialReport{
+		{Credential: names[0], State: ingest.CredentialStateOK, NativePosterID: ContractPosterNative},
+		{Credential: names[1], State: ingest.CredentialStateDuplicate, NativePosterID: ContractPosterNative, DuplicateOf: names[0]},
+		{Credential: names[2], State: ingest.CredentialStateMissingScope, NeededScope: "channels:history,groups:history"},
+	}
+	want := availability.ConnectorStatus{Name: ConnectorsInstanceWork, State: ConnectorStateDegraded,
+		LastSuccessfulCycleAt: &last, CredentialCount: &count, CredentialsFailing: &failing, Credentials: credentials}
+	keys := [][]string{CredentialKeysWithPoster, StatusKeysWith(CredentialKeysDuplicate, CredentialFieldPosterID), CredentialKeysMissingScope}
+	makeCase := func(name string) CredentialStatusFixture {
+		w := want
+		w.Credentials = slices.Clone(credentials)
+		for i := range w.Credentials {
+			w.Credentials[i].RequestCounts = slices.Clone(credentials[i].RequestCounts)
+		}
+		return CredentialStatusFixture{Name: name, Names: slices.Clone(names), Reports: slices.Clone(reports),
+			Want: w, DetailKeys: slices.Clone(keys), Now: last.Add(time.Minute)}
+	}
+	initial := makeCase("three_recorded_one_failing")
+	unrecorded := makeCase("configured_unrecorded")
+	unrecorded.Reports = unrecorded.Reports[:2]
+	unrecorded.Want.State, unrecorded.Want.CredentialsFailing = ConnectorStateOK, &zero
+	unrecorded.Want.Credentials[2] = availability.ConnectorCredentialStatus{Key: names[2], RequestCounts: unrecorded.Want.Credentials[2].RequestCounts}
+	unrecorded.DetailKeys[2] = CredentialKeys
+	retired := makeCase("retired_failing_report")
+	retired.Names = retired.Names[:2]
+	retired.Want.CredentialCount, retired.Want.CredentialsFailing = &two, &zero
+	retired.Want.Credentials, retired.DetailKeys = retired.Want.Credentials[:2], retired.DetailKeys[:2]
+	recovered := makeCase("recovered_optional_fields_cleared")
+	recovered.Want.State, recovered.Want.CredentialsFailing = ConnectorStateOK, &zero
+	for i := range recovered.Reports {
+		// Retain old notes in the stored reports to prove status only emits
+		// notes applicable to the current state, even on an older writer's row.
+		recovered.Reports[i].State, recovered.Reports[i].NativePosterID = ingest.CredentialStateOK, ""
+		recovered.Want.Credentials[i] = availability.ConnectorCredentialStatus{
+			Key: names[i], State: CredentialStateOK, RequestCounts: recovered.Want.Credentials[i].RequestCounts}
+		recovered.DetailKeys[i] = CredentialKeysRecorded
+	}
+	return []CredentialStatusFixture{initial, unrecorded, retired, recovered}
+}
+
+// Write records a cycle through core, plus representative per-key counts.
+// Repeated writes replace the reports without incrementing the counts.
+func (f CredentialStatusFixture) Write(tb testing.TB, s *store.Store, counts bool) {
+	tb.Helper()
+	cc, err := core.NewConnectorCore(core.NewIngestSink(s), core.WithConnectorClock(NewTestClock(ContractEpoch)))
+	if err != nil {
+		tb.Fatal(err)
+	}
+	ci, err := cc.Instance(f.Want.Name)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	if err := ci.RecordHealth(tb.Context(), core.HealthReport{State: f.Want.State, CycleSucceeded: true,
+		ReplaceCredentials: true, Credentials: f.Reports}); err != nil {
+		tb.Fatal(err)
+	}
+	if counts {
+		if err := s.AddRequestCounts(tb.Context(), f.Want.Name, []store.RequestCount{
+			{Credential: SecretsTokenKeyOther, Method: "test.history", Minute: ContractEpoch, Count: 7},
+			{Credential: SecretsTokenKey, Method: "test.members", Minute: ContractEpoch, Count: 2},
+		}, time.Time{}); err != nil {
+			tb.Fatal(err)
+		}
+	}
+}
+
+// Status is the expected shared status after core audience selection. The
+// credential-free neighbour retains the pre-Credential JSONL shape. Caller
+// classification itself is exercised by the core deployment/roster matrix.
+func (f CredentialStatusFixture) Status(admin, disabled bool) availability.Status {
+	work := f.Want
+	if !admin {
+		work.Credentials = nil
+	}
+	mode := availability.ModeEnforced
+	if disabled {
+		mode = availability.ModeDisabled
+	}
+	up := availability.PathStatus{State: availability.StateOperational}
+	st := availability.Status{Query: up, Ingest: up, Mode: mode,
+		AdminSecret: &availability.AdminSecretStatus{State: availability.AdminSecretPresent},
+		Caller:      &availability.CallerStatus{State: availability.CallerMissing},
+		Connectors: []availability.ConnectorStatus{
+			{Name: ConnectorsInstanceHome, State: ConnectorStateOK, LastSuccessfulCycleAt: work.LastSuccessfulCycleAt}, work,
+		}}
+	if admin {
+		st.Caller.State = availability.CallerAdmin
+		st.Topics = &availability.TopicsStatus{Admin: &availability.TopicsAdminStatus{}}
+	}
+	if disabled {
+		st.ModeWarnings = []string{core.DisabledModeWarning}
+	}
+	return st
+}
 
 // The status fixture's included conversation with no stored items.
 const (

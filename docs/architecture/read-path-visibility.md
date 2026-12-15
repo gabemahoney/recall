@@ -365,9 +365,9 @@ tiers, fields and shapes are in
   store restriction (§5): unrestricted for admin and disabled mode, the visible
   set for an accepted caller, no read for a refused one. An accepted caller's
   count is exactly its rows: conversations of its visible set the connector
-  currently includes. Per-instance health carries no conversation identity
-  ([ingester-serve.md, Health is durable state](ingester-serve.md#health-is-durable-state)),
-  so it is the same for every caller apart from its admin-only fields.
+  currently includes. [Per-instance health](ingester-serve.md#health-is-durable-state)
+  carries no conversation identity. Its Credential counts are public;
+  Credential details are admin-only.
 - **Status always answers.** An unresolvable declaration reads
   `not_recognized` with no rows (every row in disabled mode); a failed row read
   gives no rows for everyone. Neither failure ever yields more.
@@ -378,8 +378,10 @@ tiers, fields and shapes are in
   `lag` and snapshot age use `Deployment.Clock`.
 - **Admin-only fields are selected in one place,** `withholdAdminOnly`.
   Every non-admin audience, including disabled mode, open mode and the zero
-  audience, loses each instance's entire `credentials` array, names and
-  counts included ([status reference](../reference/status.md#connector-deployment-status)).
+  audience, loses each instance's entire `credentials` array: names, report
+  states, poster identities, duplicate/scope notes and request counts. The
+  aggregate `credential_count` and `credentials_failing` remain public
+  ([status reference](../reference/status.md#connector-deployment-status)).
   Outside open mode, this selection also withholds the upgrade counts (and
   an upgrade-derived reason, which falls back to `upgrade in progress`),
   each row's `lag`, and `dm_list_warning.poster_ids`. Those IDs would reveal

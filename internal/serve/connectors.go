@@ -381,6 +381,8 @@ func (s *ConnectorScheduler) recordPanicHealth(ctx context.Context, name string)
 	if err != nil {
 		return err
 	}
+	// The default replacement flags keep Credential reports and the list
+	// warning, as the unset cycle timestamps keep the last completed cycle.
 	return ci.RecordHealth(ctx, core.HealthReport{State: string(ingest.ClassInternal)})
 }
 

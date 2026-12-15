@@ -4,7 +4,7 @@ package ingest_test
 // MembershipReport.IsZero, which tells a failed Membership read with no
 // report from a partial one, the health detail an *Error records, and
 // HealthDetailLine, its reader (the line status shows for a
-// malformed_source instance).
+// malformed_source instance), and Credential-state classification.
 //
 // Not here: how the runner acts on either (internal/connector/
 // runner_test.go) and the legacy ingester seam (ingester_test.go).
@@ -16,6 +16,36 @@ import (
 	"github.com/gabemahoney/recall/internal/ingest"
 	"github.com/gabemahoney/recall/testkit"
 )
+
+func TestCredentialState_ClosedSetAndFailingClassification(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		state        ingest.CredentialState
+		valid, fails bool
+	}{
+		{"ok", ingest.CredentialStateOK, true, false},
+		{"rate limited", ingest.CredentialStateRateLimited, true, false},
+		{"duplicate", ingest.CredentialStateDuplicate, true, false},
+		{"auth", ingest.CredentialStateAuth, true, true},
+		{"missing scope", ingest.CredentialStateMissingScope, true, true},
+		{"tenant mismatch", ingest.CredentialStateTenantMismatch, true, true},
+		{"source unavailable", ingest.CredentialStateSourceUnavailable, true, true},
+		{"malformed source", ingest.CredentialStateMalformedSource, true, true},
+		{"internal", ingest.CredentialStateInternal, true, true},
+		{"empty", "", false, false},
+		{"instance state", "backfilling", false, false},
+		{"unsupported", ingest.CredentialState(testkit.NewAdminSecret(t).Reveal()), false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.state.Valid(); got != tc.valid {
+				t.Errorf("Valid = %v, want %v", got, tc.valid)
+			}
+			if got := tc.state.Failing(); got != tc.fails {
+				t.Errorf("Failing = %v, want %v", got, tc.fails)
+			}
+		})
+	}
+}
 
 func TestMembershipReport_IsZeroOnlyForNoReport(t *testing.T) {
 	member := []string{testkit.ContractPosterNative}

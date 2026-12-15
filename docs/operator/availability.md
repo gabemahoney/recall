@@ -94,22 +94,28 @@ fields are in
 ## Connector health and backfilling
 
 In a connector deployment, status shows each enabled instance's health: its
-state (`ok`, `backfilling`, or an error class such as `auth` or
+state (`ok`, `degraded`, `backfilling`, or an error class such as `auth` or
 `rate_limited`), the end of its last successful cycle, whether it is being
 rate limited and, for a Slack instance, its thread horizon and re-read
 window, its rescan window and rescan period, and its DM-list warning when it
-has one. Health is per instance and names no conversation, so every caller
-sees the same, except the `credentials` list with its key names and per-method
-request counts, and the bots behind a DM-list warning, which only admin sees.
-The fields are in
+has one. Every caller sees `credential_count` (configured Credentials) and
+`credentials_failing` (those with a recorded Failing state), including zero
+failures. Instances without Credentials omit both. Only admin sees the
+`credentials` details, including poster identities and per-method request counts,
+and the bots behind a DM-list warning. The fields and states are in
 [Connector deployment status](../reference/status.md#connector-deployment-status).
 
+- **Partial Credential failure is `degraded`.** Usable Credentials keep
+  reading; the cycle succeeds with no health detail, and admin's Credential
+  reports explain the failures. Total Credential failure remains an
+  instance-wide failure. A recent degraded success keeps ingest operational.
+  This connector state is separate from [degraded query modes](#connector-deployments-degraded-query-modes)
+  and serve's [`started_degraded` startup flag](../reference/surfaces.md#supervisor-block).
 - **Backfilling is healthy.** An instance reports `backfilling` while any of
-  its conversations is still backfilling, unless the instance failed as a
-  whole (`auth`, for example), which it reports instead. `backfilling`
-  outranks `conversation_unavailable` and `rate_limited`: an unavailable
-  conversation shows as the state only once no conversation is backfilling,
-  and `"rate_limited": true` shows whatever the state. Backfill alone never
+  its conversations is still backfilling, unless an instance-wide failure
+  (`auth`, for example) or `degraded` takes precedence. `backfilling`
+  outranks `conversation_unavailable` and `rate_limited`;
+  `"rate_limited": true` shows whatever the state. Backfill alone never
   makes the ingest path `not_operational`: an instance with a recent
   successful cycle is healthy whatever its backfill state.
 - **Per-conversation progress is in the rows.** Each conversation a caller

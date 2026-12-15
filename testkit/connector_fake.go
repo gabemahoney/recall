@@ -34,7 +34,11 @@ package testkit
 //     WithFakeRequestCounts counts every contract call as one request of
 //     its Credential and method in the clock's minute (ingest.RequestCounter;
 //     AddRequests adds more). Unscripted, each is a no-op, so the fake
-//     behaves as a connector without them. FakeReauthConnector adds the
+//     behaves as a connector without them. WithFakeCredentialReports and
+//     SetCredentialReports script copied reports in configuration order,
+//     observed through FakeOpCredentialReports without counting a request.
+//     Unscripted, reports are empty and sampling leaves the call log unchanged.
+//     FakeReauthConnector adds the
 //     re-authentication hook (ingest.Reauthenticator), whose absence the
 //     runner also tells apart. FakeSelectingConnector adds the selection
 //     view hook (ingest.ConversationSelector): it logs each hand-over
@@ -87,6 +91,8 @@ const (
 	// FakeOpUseSelectionView is FakeSelectingConnector's
 	// UseSelectionView.
 	FakeOpUseSelectionView FakeOp = "UseSelectionView"
+	// FakeOpCredentialReports is logged only after reports are scripted.
+	FakeOpCredentialReports FakeOp = "CredentialReports"
 )
 
 // FakeCall is one logged contract call.
@@ -121,6 +127,10 @@ type FakeConnector struct {
 	errs          map[fakeErrKey]error
 	limits        map[fakeErrKey]*ingest.Error
 	condition     *ingest.Error
+	credentials   []ingest.CredentialReport
+	// reportCredentials enables report-call observations without changing
+	// the default fake's call log or source request accounting.
+	reportCredentials bool
 
 	// observer is the runner's rate-limit report (ObserveRateLimits).
 	observer func(*ingest.Error)
@@ -143,10 +153,11 @@ type fakeErrKey struct {
 }
 
 var (
-	_ ingest.Connector         = (*FakeConnector)(nil)
-	_ ingest.RateLimitObserver = (*FakeConnector)(nil)
-	_ ingest.ConditionReporter = (*FakeConnector)(nil)
-	_ ingest.RequestCounter    = (*FakeConnector)(nil)
+	_ ingest.Connector          = (*FakeConnector)(nil)
+	_ ingest.RateLimitObserver  = (*FakeConnector)(nil)
+	_ ingest.ConditionReporter  = (*FakeConnector)(nil)
+	_ ingest.RequestCounter     = (*FakeConnector)(nil)
+	_ ingest.CredentialReporter = (*FakeConnector)(nil)
 )
 
 // FakeConnectorOption tunes NewFakeConnector.
@@ -177,6 +188,14 @@ func WithFakeRequestCounts(clock *TestClock, credential string) FakeConnectorOpt
 		f.countClock = clock
 		f.countCredential = credential
 	}
+}
+
+// WithFakeCredentialReports scripts reports in supplied configuration order.
+// It copies reports and enables FakeOpCredentialReports in the call log and
+// call hook. Sampling is not a source request, so it adds no request count.
+// The reauthentication/selection wrappers inherit this option and interface.
+func WithFakeCredentialReports(reports ...ingest.CredentialReport) FakeConnectorOption {
+	return func(f *FakeConnector) { f.SetCredentialReports(reports...) }
 }
 
 // FakeExternalIDReversed is a composition other than the core's
@@ -296,6 +315,37 @@ func (f *FakeConnector) SetCondition(c *ingest.Error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.condition = c
+}
+
+// SetCredentialReports replaces the reports, preserving their supplied order.
+// A call hook can use it at EndCycle or Reauthenticate to test final sampling.
+// Inputs are intentionally not validated, to exercise the persistence boundary.
+func (f *FakeConnector) SetCredentialReports(reports ...ingest.CredentialReport) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.reportCredentials = true
+	f.credentials = append([]ingest.CredentialReport(nil), reports...)
+}
+
+// CredentialReports returns a copy of the script. Unscripted it returns nil
+// without logging a call, preserving existing fake behavior. When scripted,
+// the hook runs outside the lock, as for other observed calls.
+func (f *FakeConnector) CredentialReports() []ingest.CredentialReport {
+	c := FakeCall{Op: FakeOpCredentialReports}
+	f.mu.Lock()
+	if !f.reportCredentials {
+		f.mu.Unlock()
+		return nil
+	}
+	f.calls = append(f.calls, c)
+	hook := f.callHook
+	f.mu.Unlock()
+	if hook != nil {
+		hook(c)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]ingest.CredentialReport(nil), f.credentials...)
 }
 
 // SetCallHook makes the fake call hook with each contract call after

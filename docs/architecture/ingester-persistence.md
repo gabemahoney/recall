@@ -114,9 +114,9 @@ this section gives the invariants and reasons.
   memberships unchanged unless it returned a partial report, whose rows are
   applied while the attempt is still recorded as failed. After an incomplete
   report, a poster neither listed nor confirmed absent is not current.
-- **`connector_health`**: per instance, its state (`ok`, `backfilling` or an
-  error class), optional detail, last successful cycle and last full poster
-  refresh.
+- **`connector_health`**: per instance, its state (`ok`, `degraded`, `backfilling`
+  or an error class), optional detail, last successful cycle and last full
+  poster refresh.
 
 ### The thread-key index (011)
 
@@ -203,14 +203,35 @@ preserves the schema and rows.
 
 | Table | Identity and purpose |
 | ----- | -------------------- |
-| `connector_credentials` | One report per (instance, Credential): state, optional poster ID, duplicate-of name and needed scope. Replacement belongs in the instance's cycle-health transaction. |
+| `connector_credentials` | One report per (instance, Credential): state, optional poster ID, duplicate-of name and needed scope, replaced with cycle health. |
 | `connector_tenants` | One Tenant and binding time per instance, inserted once and never changed or deleted. |
 | `connector_purges` | One purge per instance: state, last refusal time and population size, fixed-set time and original count, and completion time. Completion is permanent. |
 | `connector_purge_population` | One row per (instance, conversation reference) in the saved Cutover Population, held while pending and removed when the Purge Set is fixed. |
 | `connector_purge_conversations` | One row per (instance, conversation reference) in the unfinished fixed Purge Set, removed as each conversation's purge completes. |
 
-These five tables reserve schema only: their report, binding and purge
-writers and status integration are not implemented yet.
+Credential reports are written and read with health. Tenant and purge tables
+reserve schema only; their writers and status integration are not implemented
+yet.
+
+`UpdateConnectorHealth` replaces all reports for its instance atomically with
+health, timestamps, rate-limit state and any list-warning replacement. In
+`core.HealthReport` and `store.HealthUpdate`, `ReplaceCredentials: true` with
+an empty `Credentials` slice clears the reports; false preserves them. Replacing
+one instance never changes another's rows. Empty optional fields clear prior
+values. Auth-only waits, mid-cycle rate-limit marks and recovered-panic writes
+preserve reports.
+
+The store validates the entire replacement before mutation: instance and
+Credential names (including `duplicate_of`), unique Credential names,
+instance-scoped poster IDs, the closed Credential state set, and needed scopes.
+Scopes are nonempty comma-separated names using lowercase ASCII letters,
+digits, `:`, `.` and `_`. Validation errors and SQL diagnostics never echo
+submitted values; a failure rolls back the whole health write.
+
+`ListConnectorStatusSnapshots` reads health and Credential rows in one SQLite
+read transaction, so status cannot mix generations. It retains reports without
+a health row. The [serve join](ingester-serve.md#health-is-durable-state) supplies
+configured-but-unrecorded entries and their display order.
 
 The schema enforces unique identities, nonempty required strings and
 nonempty optional report strings when present. Refusal time and positive
@@ -219,14 +240,8 @@ nonnegative count. Both purge child tables reference the purge and
 conversation, and reject conversation references belonging to another
 instance.
 
-The application owns name, ID, scope and state validation, atomic report and
-health writes, immutable Tenant binding and purge transitions. The migration
-header specifies these responsibilities. In particular, the future purge
-writer must capture the population with the pending record before any
-listing, never recapture it on restart, and fix only that population minus
-an eligible complete listing. It must refuse deletion of the whole nonempty
-population. Fixing the set clears the population and refusal atomically;
-each deletion removes the unfinished row and conversation in one transaction.
+The application also owns immutable Tenant binding and purge transitions; the
+migration header specifies those responsibilities.
 
 ### Lifetimes
 
@@ -242,6 +257,8 @@ each deletion removes the unfinished row and conversation in one transaction.
   a normalization change can rewrite it.
 - A leaver keeps its membership row with the current flag false.
 - Connector item data lives exactly as long as its item.
+- Credential reports survive restarts until the next explicit cycle-health
+  replacement; status hides names no longer configured without deleting them.
 - A thread-state row lives while its root is inside the horizon; deleting an
   item never removes one.
 - A request-count row lives while its minute is in the 60-minute window,

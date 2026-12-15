@@ -114,7 +114,7 @@ type ConnectorHealthRecord struct {
 	Recorded bool
 
 	// State is the recorded state: ConnectorStateOK,
-	// ConnectorStateBackfilling or an error class.
+	// ConnectorStateDegraded, ConnectorStateBackfilling or an error class.
 	State string
 
 	// Line is the source line of a malformed_source state, or 0.
@@ -139,7 +139,9 @@ type ConnectorHealthRecord struct {
 	RescanPeriod time.Duration
 
 	// Credentials are the configured names in configuration order, with
-	// their per-method request figures. They do not depend on Recorded.
+	// their recorded reports and per-method request figures. They do not
+	// depend on Recorded. Aggregation derives the all-audience configured
+	// and failing counts from this list before core applies admin scoping.
 	// Nil (or empty) means the instance has no Credentials. A pointer
 	// keeps the record comparable with ==.
 	Credentials *[]ConnectorCredentialStatus

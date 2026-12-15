@@ -4,6 +4,8 @@ import (
 	"context"
 	"sync"
 	"time"
+
+	"github.com/gabemahoney/recall/internal/ingest"
 )
 
 // Aggregate turns the probe outcomes and semantic-search choice into a Status,
@@ -124,7 +126,7 @@ func catchUpProgressOf(db, embedder ProbeResult, upgrade UpgradeProbeResult, cat
 //     within ConnectorStaleAfter of r.Now, none recorded included
 //     (FormatConnectorStaleReason), makes the ingest path not
 //     operational. Within one instance auth is named first. Backfilling
-//     alone never does.
+//     or degraded alone never does.
 //   - A probe error leaves the block out and, unless an existing
 //     condition already holds, reports the ingest path not operational
 //     with ReasonConnectorHealthUnavailable.
@@ -179,9 +181,14 @@ func connectorStatusOf(rec ConnectorHealthRecord) ConnectorStatus {
 	}
 	if rec.Credentials != nil && len(*rec.Credentials) > 0 {
 		cs.Credentials = append([]ConnectorCredentialStatus(nil), *rec.Credentials...)
+		count, failing := len(cs.Credentials), 0
 		for i := range cs.Credentials {
 			cs.Credentials[i].RequestCounts = append([]ConnectorRequestCount{}, cs.Credentials[i].RequestCounts...)
+			if ingest.CredentialState(cs.Credentials[i].State).Failing() {
+				failing++
+			}
 		}
+		cs.CredentialCount, cs.CredentialsFailing = &count, &failing
 	}
 	if !rec.Recorded {
 		return cs

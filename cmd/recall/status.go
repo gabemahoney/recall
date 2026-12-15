@@ -85,7 +85,9 @@ func newStatusCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			"For a connector instance that runs a trailing rescan, every caller also sees its rescan window and period. " +
 			"An accepted Topic owner, or admin, also sees a topics line: an owner sees its own Topic figures (Topics, values and bytes used, not yet searchable, awaiting re-embedding), and admin sees the pending, failed and awaiting re-embedding totals across every owner, with no limits shown. During a Topic re-embed phase, admin also sees its progress (re-embedded and awaiting). Open mode and a refused caller see none. " +
 			"While semantic Catch-Up has outstanding work and the database and embedder are available, with semantic search on and no upgrade in progress, status shows Catch-Up progress. " +
-			"Admin and open mode see its done and total counts; every other caller in a connector deployment, or under a config problem, sees only that Catch-Up is in progress.",
+			"Admin and open mode see its done and total counts; every other caller in a connector deployment, or under a config problem, sees only that Catch-Up is in progress. " +
+			"Every caller sees the configured and failing credential counts for instances with credentials; a successful cycle with partial credential failure shows degraded. " +
+			"Admin also sees a Reader table with each configured credential key, recorded state, poster ID and duplicate or needed-scope note, before the request table.",
 		Args:          cobra.NoArgs,
 		SilenceUsage:  true,
 		SilenceErrors: true,
@@ -391,7 +393,9 @@ func secondsOrDash(n *int64) string {
 // the four columns, so a JSONL-only table is unchanged. When any entry carries a DM-list warning, a last column
 // follows: DM_LIST_WARNING_BOTS, the warning's bot count ("-" for an
 // entry with none); a block with no warning keeps its columns. Then, when
-// any entry carries request counts (admin), the request table
+// some instance has Credentials, CREDENTIALS and FAILING follow, including
+// zero ("-" for an instance with none). Admin's Reader table immediately
+// follows the health table; when any entry carries request counts, the request table
 // (renderConnectorRequestTable), and, when any warning carries poster
 // IDs (admin), the DM-list table (renderConnectorDMListTable). An empty
 // block writes nothing, so open mode's table is unchanged.
@@ -399,7 +403,7 @@ func renderConnectorTable(w io.Writer, conns []availability.ConnectorStatus) err
 	if len(conns) == 0 {
 		return nil
 	}
-	extended, rescans, warned := false, false, false
+	extended, rescans, warned, credentials := false, false, false, false
 	for _, c := range conns {
 		if c.ThreadHorizon != "" || c.ThreadRereadWindow != "" || c.RateLimited {
 			extended = true
@@ -409,6 +413,9 @@ func renderConnectorTable(w io.Writer, conns []availability.ConnectorStatus) err
 		}
 		if c.DMListWarning != nil {
 			warned = true
+		}
+		if c.CredentialCount != nil {
+			credentials = true
 		}
 	}
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
@@ -422,6 +429,9 @@ func renderConnectorTable(w io.Writer, conns []availability.ConnectorStatus) err
 	}
 	if warned {
 		header += "\tDM_LIST_WARNING_BOTS"
+	}
+	if credentials {
+		header += "\tCREDENTIALS\tFAILING"
 	}
 	if _, err := fmt.Fprintln(tw, header); err != nil {
 		return err
@@ -450,6 +460,16 @@ func renderConnectorTable(w io.Writer, conns []availability.ConnectorStatus) err
 			}
 			row += "\t" + bots
 		}
+		if credentials {
+			count, failing := "-", "-"
+			if c.CredentialCount != nil {
+				count = fmt.Sprint(*c.CredentialCount)
+			}
+			if c.CredentialsFailing != nil {
+				failing = fmt.Sprint(*c.CredentialsFailing)
+			}
+			row += "\t" + count + "\t" + failing
+		}
 		if _, err := fmt.Fprintln(tw, row); err != nil {
 			return err
 		}
@@ -457,10 +477,46 @@ func renderConnectorTable(w io.Writer, conns []availability.ConnectorStatus) err
 	if err := tw.Flush(); err != nil {
 		return err
 	}
+	if err := renderConnectorReaderTable(w, conns); err != nil {
+		return err
+	}
 	if err := renderConnectorRequestTable(w, conns); err != nil {
 		return err
 	}
 	return renderConnectorDMListTable(w, conns)
+}
+
+// renderConnectorReaderTable renders the admin-only configured Credentials,
+// in configuration order within each instance, immediately after its health
+// table. The shared status has already applied all audience selection.
+func renderConnectorReaderTable(w io.Writer, conns []availability.ConnectorStatus) error {
+	hasCredentials := false
+	for _, c := range conns {
+		if len(c.Credentials) > 0 {
+			hasCredentials = true
+			break
+		}
+	}
+	if !hasCredentials {
+		return nil
+	}
+	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+	if _, err := fmt.Fprintln(tw, "CONNECTOR\tKEY\tSTATE\tPOSTER\tNOTE"); err != nil {
+		return err
+	}
+	for _, c := range conns {
+		for _, credential := range c.Credentials {
+			note := credential.DuplicateOf
+			if note == "" {
+				note = credential.NeededScope
+			}
+			if _, err := fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", c.Name, credential.Key,
+				dashIfEmpty(credential.State), dashIfEmpty(credential.PosterID), dashIfEmpty(note)); err != nil {
+				return err
+			}
+		}
+	}
+	return tw.Flush()
 }
 
 // renderConnectorDMListTable appends the poster IDs behind each DM-list
@@ -498,7 +554,7 @@ func renderConnectorDMListTable(w io.Writer, conns []availability.ConnectorStatu
 }
 
 // renderConnectorRequestTable appends the per-method request counts,
-// which only admin's status carries, after the connector
+// which only admin's status carries, after the Reader
 // table: a tab-aligned table with one row per instance, Credential and method,
 // in the block's order (instance name, configured Credential, then method),
 // giving the requests in the last 60 minutes and the busiest single minute. No

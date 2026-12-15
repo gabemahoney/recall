@@ -5,7 +5,8 @@ package store_test
 // name rows and the observation sequence, conversations and the
 // included set, ingest state, memberships and snapshots (including a
 // partial report recorded as a failed attempt), per-item connector data
-// and connector health. Each is pinned as a round-trip that survives a real close
+// and connector health, including Credential replacement, validation and
+// coherent snapshots. Each is pinned as a round-trip that survives a real close
 // and reopen of the same state directory (testkit.Restart), plus the
 // The lifetime rule for the store's item delete path.
 //
@@ -17,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -26,6 +28,7 @@ import (
 	"github.com/gabemahoney/recall/internal/namenorm"
 	"github.com/gabemahoney/recall/internal/store"
 	"github.com/gabemahoney/recall/testkit"
+	"github.com/ncruces/go-sqlite3"
 )
 
 func must(t *testing.T, err error, what string) {
@@ -371,6 +374,305 @@ func TestConnectorState_RoundTripsSurviveReopen(t *testing.T) {
 	after := readConnectorSnapshot(t, h.Store, item.ID)
 	if !reflect.DeepEqual(after, want) {
 		t.Fatalf("state changed across reopen\n got: %+v\nwant: %+v", after, want)
+	}
+}
+
+func readCredentialStatus(t *testing.T, s *store.Store) []store.ConnectorStatusSnapshot {
+	t.Helper()
+	got, err := s.ListConnectorStatusSnapshots(t.Context())
+	must(t, err, "ListConnectorStatusSnapshots")
+	return got
+}
+
+func TestConnectorCredentials_ReplacementPreservationAndReopen(t *testing.T) {
+	ctx := t.Context()
+	h := testkit.OpenEmptyStore(t)
+	clock := testkit.NewTestClock(testkit.ContractEpoch)
+	if got := readCredentialStatus(t, h.Store); len(got) != 0 {
+		t.Fatal("empty store has a status snapshot")
+	}
+	first := clock.Now()
+	reports := []store.ConnectorCredential{
+		{Credential: testkit.SecretsTokenKey, State: ingest.CredentialStateOK, PosterID: testkit.ContractPosterID},
+		{Credential: testkit.SecretsTokenKeyOther, State: ingest.CredentialStateDuplicate, PosterID: testkit.ContractPosterID, DuplicateOf: testkit.SecretsTokenKey},
+		{Credential: testkit.SecretsUnusedKey, State: ingest.CredentialStateMissingScope, NeededScope: "users:read,team.meta_2"},
+	}
+	must(t, h.Store.UpdateConnectorHealth(ctx, testkit.ContractInstance, store.HealthUpdate{
+		State: core.ConnectorStateDegraded, LastSuccessfulCycleAt: first, LastFullPosterRefreshAt: first,
+		RateLimited: true, At: first, ReplaceListExcluded: true, ListExcluded: []string{testkit.ContractPosterIDOther},
+		ReplaceCredentials: true, Credentials: []store.ConnectorCredential{reports[2], reports[1], reports[0]},
+	}), "seed reports in reverse name order")
+	otherReports := []store.ConnectorCredential{{
+		Credential: testkit.SecretsTokenKey, State: ingest.CredentialStateMissingScope, NeededScope: "unrecognized",
+		PosterID: testkit.ContractInstanceOther + ":" + testkit.ContractPosterNative,
+	}}
+	must(t, h.Store.UpdateConnectorHealth(ctx, testkit.ContractInstanceOther, store.HealthUpdate{
+		State: string(ingest.ClassAuth), ReplaceCredentials: true, Credentials: otherReports,
+	}), "seed other instance")
+	health := store.ConnectorHealth{
+		Instance: testkit.ContractInstance, State: core.ConnectorStateDegraded,
+		LastSuccessfulCycleAt: first, LastFullPosterRefreshAt: first,
+		RateLimited: true, ListExcluded: []string{testkit.ContractPosterIDOther},
+	}
+	want := []store.ConnectorStatusSnapshot{
+		{Instance: testkit.ContractInstanceOther, Health: &store.ConnectorHealth{Instance: testkit.ContractInstanceOther, State: string(ingest.ClassAuth)}, Credentials: otherReports},
+		{Instance: testkit.ContractInstance, Health: &health, Credentials: reports},
+	}
+	check := func() {
+		t.Helper()
+		if got := readCredentialStatus(t, h.Store); !reflect.DeepEqual(got, want) {
+			t.Fatal("health/report snapshots differ from the expected complete instance states")
+		}
+	}
+	check()
+	testkit.Restart(t, h)
+	check()
+	var posters int
+	must(t, h.Store.DB().QueryRowContext(ctx, `SELECT count(*) FROM posters`).Scan(&posters), "count posters")
+	if posters != 0 {
+		t.Fatal("Credential reports created poster rows")
+	}
+
+	clock.Advance(time.Minute)
+	// Omission keeps reports, even if an ignored payload would be invalid.
+	must(t, h.Store.UpdateConnectorHealth(ctx, testkit.ContractInstance, store.HealthUpdate{
+		State: string(ingest.ClassSourceUnavailable), ErrorDetail: "retry later", RateLimited: true, At: clock.Now(),
+		Credentials: []store.ConnectorCredential{{}},
+	}), "preserve reports")
+	health.State, health.ErrorDetail = string(ingest.ClassSourceUnavailable), "retry later"
+	check()
+	var limitedSince int64
+	must(t, h.Store.DB().QueryRowContext(ctx, `SELECT limited_since FROM connector_rate_limits WHERE instance=?`, testkit.ContractInstance).Scan(&limitedSince), "rate-limit start")
+	if limitedSince != first.Unix() {
+		t.Fatal("health update moved the beginning of an existing rate limit")
+	}
+
+	// Retained names lose their old identity, duplicate and scope notes;
+	// the omitted name retires.
+	replacement := []store.ConnectorCredential{
+		{Credential: testkit.SecretsTokenKeyOther, State: ingest.CredentialStateOK},
+		{Credential: testkit.SecretsUnusedKey, State: ingest.CredentialStateOK},
+	}
+	must(t, h.Store.UpdateConnectorHealth(ctx, testkit.ContractInstance, store.HealthUpdate{
+		State: core.ConnectorStateOK, LastSuccessfulCycleAt: clock.Now(), ReplaceCredentials: true, Credentials: replacement,
+	}), "replace reports")
+	health.State, health.ErrorDetail, health.RateLimited = core.ConnectorStateOK, "", false
+	health.LastSuccessfulCycleAt = clock.Now()
+	want[1].Credentials = replacement
+	check()
+	var optionalValues int
+	must(t, h.Store.DB().QueryRowContext(ctx, `SELECT count(*) FROM connector_credentials WHERE instance=?
+		AND (poster_id IS NOT NULL OR duplicate_of IS NOT NULL OR needed_scope IS NOT NULL)`, testkit.ContractInstance).
+		Scan(&optionalValues), "optional fields")
+	if optionalValues != 0 {
+		t.Fatal("empty optional report fields were not stored as NULL")
+	}
+	must(t, h.Store.UpdateConnectorHealth(ctx, testkit.ContractInstance, store.HealthUpdate{
+		State: core.ConnectorStateOK, ReplaceCredentials: true, ReplaceListExcluded: true,
+	}), "clear reports and list warning")
+	want[1].Credentials, health.ListExcluded = nil, nil
+	check()
+	testkit.Restart(t, h)
+	check()
+}
+
+// credentialUpdate exercises every adjunct a failed replacement must roll back.
+func credentialUpdate(at time.Time, reports ...store.ConnectorCredential) store.HealthUpdate {
+	return store.HealthUpdate{
+		State: core.ConnectorStateDegraded, ErrorDetail: "new generation",
+		LastSuccessfulCycleAt: at, LastFullPosterRefreshAt: at,
+		ReplaceListExcluded: true, ListExcluded: []string{testkit.ContractPosterIDOther},
+		ReplaceCredentials: true, Credentials: reports,
+	}
+}
+
+func seedCredentialHealth(t *testing.T, s *store.Store) {
+	t.Helper()
+	must(t, s.UpdateConnectorHealth(t.Context(), testkit.ContractInstance, store.HealthUpdate{
+		State: core.ConnectorStateOK, LastSuccessfulCycleAt: testkit.ContractEpoch, LastFullPosterRefreshAt: testkit.ContractEpoch,
+		RateLimited: true, At: testkit.ContractEpoch,
+		ReplaceListExcluded: true, ListExcluded: []string{testkit.ContractPosterID},
+		ReplaceCredentials: true, Credentials: []store.ConnectorCredential{{
+			Credential: testkit.SecretsUnusedKey, State: ingest.CredentialStateOK, PosterID: testkit.ContractPosterID,
+		}},
+	}), "seed complete health")
+}
+
+func TestConnectorCredentials_InvalidReplacementLeavesWholeState(t *testing.T) {
+	h := testkit.OpenEmptyStore(t)
+	seedCredentialHealth(t, h.Store)
+	before := readCredentialStatus(t, h.Store)
+	secret := testkit.NewAdminSecret(t)
+	for _, tc := range []struct {
+		name, field, value, diagnostic string
+	}{
+		{"empty instance", "instance", "", "instance name"},
+		{"reserved instance", "instance", "slack", "instance name"},
+		{"instance length", "instance", secret.Reveal(), "instance name"},
+		{"instance characters", "instance", "bad:instance", "instance name"},
+		{"empty key", "credential", "", "invalid credential name"},
+		{"key initial digit", "credential", "9" + secret.Reveal(), "invalid credential name"},
+		{"key punctuation", "credential", "reader-key", "invalid credential name"},
+		{"key non-ASCII", "credential", "readeré", "invalid credential name"},
+		{"repeated key", "credential", testkit.SecretsTokenKey, "duplicate credential report"},
+		{"duplicate key grammar", "duplicate", "!" + secret.Reveal(), "invalid duplicate credential name"},
+		{"native ID alone", "poster", testkit.ContractPosterNative, "credential poster ID"},
+		{"empty native ID", "poster", testkit.ContractInstance + ":", "credential poster ID"},
+		{"wrong instance", "poster", testkit.ContractInstanceOther + ":" + testkit.ContractPosterNative, "credential poster ID"},
+		{"poster whitespace", "poster", testkit.ContractInstance + ":" + secret.Reveal() + " ", "credential poster ID"},
+		{"scope empty component", "scope", "users:read,,team:read", "invalid credential needed scope"},
+		{"scope trailing comma", "scope", "users:read,", "invalid credential needed scope"},
+		{"scope uppercase", "scope", "Users:read", "invalid credential needed scope"},
+		{"scope punctuation", "scope", "users-read", "invalid credential needed scope"},
+		{"scope whitespace", "scope", secret.Reveal() + "\n", "invalid credential needed scope"},
+		{"empty state", "state", "", "invalid credential state"},
+		{"unknown state", "state", secret.Reveal(), "invalid credential state"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			instance := testkit.ContractInstance
+			later := store.ConnectorCredential{Credential: testkit.SecretsTokenKeyOther, State: ingest.CredentialStateOK}
+			switch tc.field {
+			case "instance":
+				instance = tc.value
+			case "credential":
+				later.Credential = tc.value
+			case "duplicate":
+				later.State, later.DuplicateOf = ingest.CredentialStateDuplicate, tc.value
+			case "poster":
+				later.PosterID = tc.value
+			case "scope":
+				later.State, later.NeededScope = ingest.CredentialStateMissingScope, tc.value
+			case "state":
+				later.State = ingest.CredentialState(tc.value)
+			}
+			u := credentialUpdate(testkit.ContractEpoch.Add(time.Minute),
+				store.ConnectorCredential{Credential: testkit.SecretsTokenKey, State: ingest.CredentialStateAuth}, later)
+			err := h.Store.UpdateConnectorHealth(t.Context(), instance, u)
+			if err == nil {
+				t.Fatal("invalid replacement accepted")
+			}
+			testkit.AssertNoSecrets(t, "Credential validation error", []byte(err.Error()), secret)
+			if !strings.Contains(err.Error(), tc.diagnostic) {
+				t.Fatal("invalid replacement returned a different diagnostic category")
+			}
+			if tc.value != "" && strings.Contains(err.Error(), tc.value) {
+				t.Fatal("validation diagnostic echoed the rejected value")
+			}
+			if got := readCredentialStatus(t, h.Store); !reflect.DeepEqual(got, before) {
+				t.Fatal("invalid replacement changed health, reports, timestamps, rate limits or list exclusions")
+			}
+		})
+	}
+}
+
+func TestConnectorCredentials_SQLFailureRollsBackReplacement(t *testing.T) {
+	h := testkit.OpenEmptyStore(t)
+	seedCredentialHealth(t, h.Store)
+	before := readCredentialStatus(t, h.Store)
+	secret := testkit.NewAdminSecret(t)
+	// The second INSERT fails only after the old reports have been deleted,
+	// the first new report inserted and the health/list/rate rows changed.
+	trigger := `CREATE TRIGGER fail_credential_replacement BEFORE INSERT ON connector_credentials
+		WHEN NEW.credential = '` + testkit.SecretsTokenKeyOther + `'
+		AND EXISTS (SELECT 1 FROM connector_credentials WHERE instance=NEW.instance AND credential='` + testkit.SecretsTokenKey + `')
+		BEGIN SELECT RAISE(ABORT, '` + secret.Reveal() + `'); END`
+	_, err := h.Store.DB().ExecContext(t.Context(), trigger)
+	if err != nil {
+		testkit.AssertNoSecrets(t, "trigger setup", []byte(err.Error()), secret)
+		t.Fatal("could not install Credential failure trigger")
+	}
+	u := credentialUpdate(testkit.ContractEpoch.Add(time.Minute),
+		store.ConnectorCredential{Credential: testkit.SecretsTokenKey, State: ingest.CredentialStateAuth},
+		store.ConnectorCredential{Credential: testkit.SecretsTokenKeyOther, State: ingest.CredentialStateOK})
+	err = h.Store.UpdateConnectorHealth(t.Context(), testkit.ContractInstance, u)
+	if err == nil {
+		t.Fatal("replacement did not reach the failing second insert")
+	}
+	testkit.AssertNoSecrets(t, "Credential SQL error", []byte(err.Error()), secret)
+	if !strings.Contains(err.Error(), "credentials write failed") {
+		t.Fatal("SQL failure did not return the fixed Credential-write diagnostic")
+	}
+	if got := readCredentialStatus(t, h.Store); !reflect.DeepEqual(got, before) {
+		t.Fatal("failed replacement left a partially updated status")
+	}
+	var limitedSince int64
+	must(t, h.Store.DB().QueryRowContext(t.Context(), `SELECT limited_since FROM connector_rate_limits WHERE instance=?`, testkit.ContractInstance).Scan(&limitedSince), "rolled-back rate limit")
+	if limitedSince != testkit.ContractEpoch.Unix() {
+		t.Fatal("failed replacement changed rate-limit start")
+	}
+	testkit.Restart(t, h)
+	if got := readCredentialStatus(t, h.Store); !reflect.DeepEqual(got, before) {
+		t.Fatal("rollback did not survive reopen")
+	}
+	_, err = h.Store.DB().ExecContext(t.Context(), `DROP TRIGGER fail_credential_replacement`)
+	must(t, err, "remove Credential failure trigger")
+	must(t, h.Store.UpdateConnectorHealth(t.Context(), testkit.ContractInstance, u), "retry replacement")
+	wantHealth := store.ConnectorHealth{
+		Instance: testkit.ContractInstance, State: u.State, ErrorDetail: u.ErrorDetail,
+		LastSuccessfulCycleAt: u.LastSuccessfulCycleAt, LastFullPosterRefreshAt: u.LastFullPosterRefreshAt,
+		ListExcluded: u.ListExcluded,
+	}
+	want := []store.ConnectorStatusSnapshot{{Instance: testkit.ContractInstance, Health: &wantHealth, Credentials: u.Credentials}}
+	if got := readCredentialStatus(t, h.Store); !reflect.DeepEqual(got, want) {
+		t.Fatal("retry did not replace the whole generation")
+	}
+}
+
+func TestConnectorCredentials_SnapshotKeepsOneGenerationDuringCommit(t *testing.T) {
+	h := testkit.OpenEmptyStore(t)
+	seedCredentialHealth(t, h.Store)
+	before := readCredentialStatus(t, h.Store)
+	writer, err := store.Open(h.StateDir)
+	must(t, err, "open concurrent writer")
+	t.Cleanup(func() { _ = writer.Close() })
+	u := credentialUpdate(testkit.ContractEpoch.Add(time.Minute),
+		store.ConnectorCredential{Credential: testkit.SecretsTokenKey, State: ingest.CredentialStateAuth})
+	wrote := false
+	var writeErr error
+	// The authorizer runs before the Credential SELECT, after the health
+	// SELECT established its snapshot. Commit through another connection
+	// right here: two independent reads would splice old health/new reports.
+	tpAuthorizer(t, h.Store, func(action sqlite3.AuthorizerActionCode, table, _, _, _ string) sqlite3.AuthorizerReturnCode {
+		if action == sqlite3.AUTH_READ && table == "connector_credentials" && !wrote {
+			wrote = true
+			writeErr = writer.UpdateConnectorHealth(t.Context(), testkit.ContractInstance, u)
+			if writeErr != nil {
+				return sqlite3.AUTH_DENY
+			}
+		}
+		return sqlite3.AUTH_OK
+	})
+	got, readErr := h.Store.ListConnectorStatusSnapshots(t.Context())
+	tpAuthorizer(t, h.Store, nil)
+	must(t, writeErr, "commit between snapshot components")
+	must(t, readErr, "snapshot during concurrent commit")
+	if !wrote {
+		t.Fatal("snapshot did not reach the controlled writer interleaving")
+	}
+	if !reflect.DeepEqual(got, before) {
+		t.Fatal("snapshot mixed health and Credential generations")
+	}
+	wantHealth := store.ConnectorHealth{
+		Instance: testkit.ContractInstance, State: u.State, ErrorDetail: u.ErrorDetail,
+		LastSuccessfulCycleAt: u.LastSuccessfulCycleAt, LastFullPosterRefreshAt: u.LastFullPosterRefreshAt,
+		ListExcluded: u.ListExcluded,
+	}
+	want := []store.ConnectorStatusSnapshot{{Instance: testkit.ContractInstance, Health: &wantHealth, Credentials: u.Credentials}}
+	if fresh := readCredentialStatus(t, h.Store); !reflect.DeepEqual(fresh, want) {
+		t.Fatal("next snapshot did not see the committed generation")
+	}
+}
+
+func TestConnectorCredentials_SnapshotIncludesReportsWithoutHealth(t *testing.T) {
+	h := testkit.OpenEmptyStore(t)
+	seedCredentialHealth(t, h.Store)
+	want := readCredentialStatus(t, h.Store)
+	// No foreign key requires a health row; preserve diagnostics if it is absent.
+	_, err := h.Store.DB().ExecContext(t.Context(), `DELETE FROM connector_health WHERE instance=?`, testkit.ContractInstance)
+	must(t, err, "remove health row")
+	want[0].Health = nil
+	if got := readCredentialStatus(t, h.Store); !reflect.DeepEqual(got, want) {
+		t.Fatal("snapshot dropped reports that have no health row")
 	}
 }
 

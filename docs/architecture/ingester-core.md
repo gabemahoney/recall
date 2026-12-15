@@ -60,10 +60,19 @@ Each cycle of one instance, in order:
    progress, or the budget is spent. A conversation with no state starts at
    an empty cursor and is backfill-complete at its first `CaughtUp`, polled
    from the next cycle.
-4. **End.** `EndCycle`, the cycle condition, the instance's health, then the
-   request counts. A cycle stopped by `auth` still runs this step (`EndCycle`
-   and the condition too, unless `StartCycle` was refused); a cycle waiting
-   to retry authentication records only health and counts.
+4. **End.** `EndCycle`, the cycle condition and eligible list exclusions,
+   Credential reports, then health and request counts. A cycle stopped by
+   `auth` still finalizes (`EndCycle` and the condition too, unless
+   `StartCycle` was refused). Listing and selection failures also finalize
+   before the health write.
+
+For a `CredentialReporter`, sampling follows the last cycle method, even on
+failure. Failed `StartCycle` or `Reauthenticate` is sampled immediately;
+successful reauthentication runs the full cycle before sampling. Core records
+the reports atomically with that cycle's health, replacing the instance's
+previous reports ([persistence](ingester-persistence.md#credential-tenant-and-purge-schema-022)).
+A cycle that only waits for authentication records health and request counts
+without sampling or replacing reports.
 
 **No progress.** A page whose cursor equals the cursor it was fetched from
 makes no progress: its messages are stored, and that conversation is fetched
@@ -203,7 +212,7 @@ its own recovered loop, [ingester-serve.md §1j](ingester-serve.md#isolation-and
 | `StartCycle`, building the selection view (`internal`), or `Conversations` (including an invalid list) | Health; a failed snapshot for every stored included conversation; no included flag changes | The cycle stops; `EndCycle` still runs after a view or listing failure |
 | The poster refresh (call, applying reports, or listing known posters) | Health set to the class; no report applied; observed set kept; a failed full refresh is not counted | The rest runs; not successful |
 | `EndCycle` | Health with the error's detail | Work done stands; not successful |
-| A cycle condition | Health state set to it unless an instance-wide failure or `backfilling` outranks it | None: still successful |
+| A cycle condition | Health state set to it unless an instance-wide failure, `degraded` or `backfilling` outranks it | None: still successful |
 | `Membership` with no report, or an invalid report | That conversation's failed snapshot attempt; rows unchanged | Others continue |
 | `Membership` with a partial report | The rows applied; a failed attempt recorded, last successful snapshot unchanged | Others continue |
 | `Fetch`, an invalid message, a render-step error, a failed presence report, or a store failure on a page | That conversation's last error class; cursor unchanged | That conversation is skipped for the rest of the cycle |
@@ -216,14 +225,20 @@ that applies:
 
 1. the cycle's instance-wide failure class and detail (`auth` replaces any
    earlier one, since it stopped the cycle; otherwise the first);
-2. `backfilling`, while any included conversation is backfilling;
-3. the cycle condition's class and detail;
-4. `rate_limited`, when the cycle met a rate limit;
-5. `ok`.
+2. `degraded`, when a reported Credential is Failing;
+3. `backfilling`, while any included conversation is backfilling;
+4. the cycle condition's class and detail;
+5. `rate_limited`, when the cycle met a rate limit;
+6. `ok`.
 
-Under `backfilling` the condition's detail is still stored, so the condition
-becomes the state in the first cycle with no backfill. The rate-limited flag
-is stored beside the state, so it stays visible under any state. A cycle
+`degraded` is successful and records no detail; Credential reports explain the
+partial failure. When every non-duplicate Credential is Failing, the connector
+must return the instance-wide failure itself; the runner never infers its
+class from reports. A connector without `CredentialReporter` never becomes
+`degraded` and retains its existing behavior.
+
+Under `backfilling` the condition's detail is still stored. The rate-limited
+flag is stored beside the state, so it stays visible under any state. A cycle
 whose listing succeeded and was recorded replaces the list warning, whatever
 the state. A cycle with no instance-wide failure is successful and stamps the
 last successful cycle; a successful full refresh stamps its own time. A gate
@@ -232,15 +247,15 @@ refusal does not change health.
 ### Authentication failures
 
 When the source refuses the credentials, the instance stops working its
-source and retries on its own, with no restart. The rules live in the runner
-(`connector.AuthRetryInterval`, 5 minutes on the core clock):
+source and retries on its own, with no restart. The runner uses the shared
+`ingest.AuthRetryInterval` (5 minutes on the core clock):
 
 - **The failing cycle stops.** Any `auth` failure, instance-wide or one
   conversation's, becomes the instance-wide failure; health is `auth` with a
   detail naming where the credentials come from, never a value.
 - **While it waits, no cycle method is called.** Each cycle records a failed
   snapshot attempt per included conversation, the same health and the
-  request counts, and is not successful.
+  request counts, preserves Credential reports, and is not successful.
 - **At most one retry per 5 minutes**, through `Reauthenticate` or else a
   full cycle. Success runs the cycle at once from the stored cursors and
   marks. A failed retry of any class waits another 5 minutes and shows its
@@ -265,7 +280,7 @@ data.
   (`ConnectorInstance.MarkRateLimited`): the flag is set, `ok` (or no health)
   becomes `rate_limited`, and any other state is kept. If that write fails,
   later reports in the cycle retry it until one succeeds, at most once per
-  cycle.
+  cycle. The mark preserves Credential reports and cycle timestamps.
 - **What marks the instance**: an observer report, or any `rate_limited`
   failure, instance-wide or one conversation's (which also stays that
   conversation's error class), since requests are never per conversation.

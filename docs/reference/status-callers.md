@@ -29,8 +29,21 @@ callers. Status then adds:
 | An [accepted caller](connector-deployments.md#the-access-gate) | `accepted`, with its poster ID, current name and visible-conversation count | One per conversation it can see | Its own figures (owner shape), except under a config problem | Withheld |
 | [Admin](connector-deployments.md#admin) | `admin` | Every row, also under a config problem | Totals across every owner (admin shape), also under a config problem | Shown: `lag`, the [upgrade counts](../operator/availability.md#upgrade-counts-are-admin-only), [Catch-Up counts](status.md#catch-up) and each connector instance's [`credentials`](status.md#connector-deployment-status) array and `dm_list_warning.poster_ids` |
 
-Every non-admin view omits `credentials` entirely, including its key names and
-counts, also in disabled mode and when the declaration cannot be resolved.
+Every audience receives `credential_count` and `credentials_failing` for an
+instance with configured Credentials, including zero failures; both are absent
+for an instance without Credentials. For a generic reporting connector with
+three Credentials and one failure, accepted, refused and undeclared callers
+receive this fragment, including in disabled mode:
+
+```json
+"credential_count": 3,
+"credentials_failing": 1
+```
+
+Only admin receives `credentials` and its nested names, states, poster identities,
+duplicate/scope notes and request counts. Every non-admin view omits the entire
+array, also when the declaration cannot be resolved. Field and presence rules
+are in the [status reference](status.md#connector-deployment-status).
 
 - **Refused or undeclared callers see service-level health only**, with no
   Topic block, except an accepted Topic owner in a deployment without
@@ -48,7 +61,7 @@ counts, also in disabled mode and when the declaration cannot be resolved.
   Catch-Up counts are shown.
 - **Status always answers**, exit 0, for every caller.
 
-The CLI prints the caller block after the connector table and before the
+The CLI prints the caller block after the connector tables and before the
 supervisor block: `caller: <state>`, for an accepted caller followed by
 `, poster <poster-id>, name <name>, visible conversations <n>` (`-` for no
 current name), then `caller warning: <warning>` when there is one. The
@@ -57,8 +70,9 @@ ages in whole seconds (`120s`); `LAST_SNAPSHOT` is the last successful
 snapshot, and the `LAG` column appears only for admin. A Topic block's line
 comes after the rows.
 
-Accepted caller `work:U0EXAMPLE01`, a member of three conversations, one still
-backfilling, and owner of two Topics; after the connector table:
+Accepted caller `work:U0EXAMPLE01`, a member of three conversations in a JSONL
+instance, one still backfilling, and owner of two Topics; after the connector
+table:
 
 ```
 caller: accepted, poster work:U0EXAMPLE01, name Example Bot, visible conversations 3

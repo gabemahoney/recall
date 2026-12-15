@@ -739,6 +739,15 @@ func TestAggregateConnectors_HealthMatrix(t *testing.T) {
 		wantIngest availability.PathStatus
 	}{
 		{"healthy_instance", []availability.ConnectorHealthRecord{connRec(instWork, availability.ConnectorStateOK, time.Minute)}, operational},
+		{"recent_degraded_is_operational", []availability.ConnectorHealthRecord{connRec(instWork, availability.ConnectorStateDegraded, time.Minute)}, operational},
+		{"stale_degraded_is_not_operational", []availability.ConnectorHealthRecord{connRec(instWork, availability.ConnectorStateDegraded, stale+time.Second)},
+			notOperational(availability.FormatConnectorStaleReason(instWork, availability.ConnectorStateDegraded))},
+		{"degraded_peer_does_not_hide_auth", []availability.ConnectorHealthRecord{
+			connRec(instHome, availability.ConnectorStateDegraded, time.Minute), connRec(instWork, stateAuth, time.Minute)},
+			notOperational(availability.FormatConnectorAuthReason(instWork))},
+		{"stale_degraded_precedes_later_auth", []availability.ConnectorHealthRecord{
+			connRec(instHome, availability.ConnectorStateDegraded, stale+time.Second), connRec(instWork, stateAuth, time.Minute)},
+			notOperational(availability.FormatConnectorStaleReason(instHome, availability.ConnectorStateDegraded))},
 		{"last_success_exactly_5m_ago_is_within", []availability.ConnectorHealthRecord{connRec(instWork, availability.ConnectorStateOK, stale)}, operational},
 		{"last_success_just_inside_5m", []availability.ConnectorHealthRecord{connRec(instWork, availability.ConnectorStateOK, stale-time.Second)}, operational},
 		{"last_success_just_outside_5m",
@@ -1003,11 +1012,12 @@ func TestAggregateConnectors_RateLimitThreadWindowsAndRequestCounts(t *testing.T
 	unrecorded.Credentials = &credentials
 
 	got := availability.AggregateConnectors(healthyStatus(), connResult(plain, limited, unrecorded))
+	count, failing := 2, 0
 	want := []availability.ConnectorStatus{
 		{Name: instHome, State: availability.ConnectorStateOK, LastSuccessfulCycleAt: &lastOK},
 		{Name: instWork, State: stateRateLimited, LastSuccessfulCycleAt: &lastOK, RateLimited: true,
-			ThreadHorizon: "2160h0m0s", ThreadRereadWindow: "720h0m0s", Credentials: expected()},
-		{Name: instRenamed, ThreadHorizon: "2h0m0s", ThreadRereadWindow: "30m0s", Credentials: expected()},
+			ThreadHorizon: "2160h0m0s", ThreadRereadWindow: "720h0m0s", Credentials: expected(), CredentialCount: &count, CredentialsFailing: &failing},
+		{Name: instRenamed, ThreadHorizon: "2h0m0s", ThreadRereadWindow: "30m0s", Credentials: expected(), CredentialCount: &count, CredentialsFailing: &failing},
 	}
 	if !reflect.DeepEqual(got.Connectors, want) {
 		t.Fatalf("Connectors =\n %+v\nwant\n %+v", got.Connectors, want)

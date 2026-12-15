@@ -472,6 +472,10 @@ const (
 	// Absent for every non-admin audience (disabled mode included) and
 	// for instances without Credentials, including JSONL.
 	ConnectorFieldCredentials = "credentials"
+	// These aggregate counts are present for every audience, including zero,
+	// when the instance has configured Credentials; otherwise both are absent.
+	ConnectorFieldCredentialCount    = "credential_count"
+	ConnectorFieldCredentialsFailing = "credentials_failing"
 	// ConnectorFieldRequestCounts names the retired instance-level key,
 	// for absence assertions. Counts now belong to each Credential.
 	ConnectorFieldRequestCounts = "request_counts"
@@ -508,11 +512,49 @@ var DMListWarningKeysAdmin = StatusKeysWith(DMListWarningKeys, DMListWarningFiel
 const (
 	CredentialFieldKey           = "key"
 	CredentialFieldRequestCounts = "request_counts"
+	CredentialFieldState         = "state"
+	CredentialFieldPosterID      = "poster_id"
+	CredentialFieldDuplicateOf   = "duplicate_of"
+	CredentialFieldNeededScope   = "needed_scope"
 )
 
-// CredentialKeys is an admin Credential entry's key set, including an empty
-// request_counts list when it has no requests in the window.
+// CredentialKeys is an unrecorded admin Credential entry's key set, including
+// an empty request_counts list when it has no requests in the window.
 var CredentialKeys = []string{CredentialFieldKey, CredentialFieldRequestCounts}
+
+// Recorded report shapes. A known poster additionally adds
+// CredentialFieldPosterID to any of these sets. Optional notes are included
+// only when known and applicable; duplicate and missing_scope never coexist.
+var (
+	CredentialKeysRecorded     = StatusKeysWith(CredentialKeys, CredentialFieldState)
+	CredentialKeysDuplicate    = StatusKeysWith(CredentialKeysRecorded, CredentialFieldDuplicateOf)
+	CredentialKeysMissingScope = StatusKeysWith(CredentialKeysRecorded, CredentialFieldNeededScope)
+	CredentialKeysWithPoster   = StatusKeysWith(CredentialKeysRecorded, CredentialFieldPosterID)
+)
+
+// ConnectorKeysCredentialCounts are the only Credential fields retained for
+// every non-admin audience, disabled mode included. ConnectorAdminOnlyKeys
+// names the denied parent; CredentialDetailKeys names all its nested fields
+// for absence checks across shared status, CLI JSON and MCP.
+var (
+	ConnectorKeysCredentialCounts = []string{ConnectorFieldCredentialCount, ConnectorFieldCredentialsFailing}
+	ConnectorAdminOnlyKeys        = []string{ConnectorFieldCredentials}
+	CredentialDetailKeys          = []string{CredentialFieldKey, CredentialFieldState, CredentialFieldPosterID,
+		CredentialFieldDuplicateOf, CredentialFieldNeededScope, CredentialFieldRequestCounts}
+)
+
+// Credential health state wire spellings, shared by the status fixtures.
+const (
+	CredentialStateOK                = "ok"
+	CredentialStateRateLimited       = "rate_limited"
+	CredentialStateDuplicate         = "duplicate"
+	CredentialStateAuth              = "auth"
+	CredentialStateMissingScope      = "missing_scope"
+	CredentialStateTenantMismatch    = "tenant_mismatch"
+	CredentialStateSourceUnavailable = "source_unavailable"
+	CredentialStateMalformedSource   = "malformed_source"
+	CredentialStateInternal          = "internal"
+)
 
 // Request-count entry field names (one entry of a Credential's
 // CredentialFieldRequestCounts). Match the json tags on
@@ -535,6 +577,7 @@ var RequestCountKeys = []string{
 // are the ingest.ErrorClass strings, for example "malformed_source").
 const (
 	ConnectorStateOK          = "ok"
+	ConnectorStateDegraded    = "degraded"
 	ConnectorStateBackfilling = "backfilling"
 )
 
@@ -549,7 +592,7 @@ var StatusTopLevelKeysConnectorHealth = []string{
 }
 
 // ConnectorKeysSucceeded is the entry key set of an instance whose last
-// cycle succeeded (ok or backfilling), or that failed after an earlier
+// cycle succeeded (ok, degraded or backfilling), or that failed after an earlier
 // success with no line to show.
 var ConnectorKeysSucceeded = []string{
 	ConnectorFieldName,
@@ -612,11 +655,11 @@ var ConnectorKeysSlackSettings = StatusKeysWith(ConnectorKeysThreadWindows, Conn
 // a revocation) has ConnectorKeysSlackSucceeded; while it is being rate
 // limited, ConnectorKeysSlackRateLimited.
 var (
-	ConnectorKeysSlackSucceeded        = StatusKeysWith(ConnectorKeysSucceeded, ConnectorKeysSlackSettings...)
+	ConnectorKeysSlackSucceeded        = StatusKeysWith(StatusKeysWith(ConnectorKeysSucceeded, ConnectorKeysSlackSettings...), ConnectorKeysCredentialCounts...)
 	ConnectorKeysSlackSucceededAdmin   = StatusKeysWith(ConnectorKeysSlackSucceeded, ConnectorFieldCredentials)
 	ConnectorKeysSlackRateLimited      = StatusKeysWith(ConnectorKeysSlackSucceeded, ConnectorFieldRateLimited)
 	ConnectorKeysSlackRateLimitedAdmin = StatusKeysWith(ConnectorKeysSlackRateLimited, ConnectorFieldCredentials)
-	ConnectorKeysSlackUnrecorded       = StatusKeysWith(ConnectorKeysUnrecorded, ConnectorKeysSlackSettings...)
+	ConnectorKeysSlackUnrecorded       = StatusKeysWith(StatusKeysWith(ConnectorKeysUnrecorded, ConnectorKeysSlackSettings...), ConnectorKeysCredentialCounts...)
 	ConnectorKeysSlackUnrecordedAdmin  = StatusKeysWith(ConnectorKeysSlackUnrecorded, ConnectorFieldCredentials)
 
 	// ConnectorKeysSlackDMListWarning is ConnectorKeysSlackSucceeded
@@ -674,7 +717,21 @@ const (
 	ConnectorTableColumnRescanPeriod      = "RESCAN_PERIOD"
 	ConnectorTableColumnRateLimited       = "RATE_LIMITED"
 	ConnectorTableColumnDMListWarningBots = "DM_LIST_WARNING_BOTS"
+	ConnectorTableColumnCredentials       = "CREDENTIALS"
+	ConnectorTableColumnFailing           = "FAILING"
 )
+
+// ConnectorTableWithCredentials appends the all-audience count columns to
+// any connector header when at least one instance has Credentials. Rows of
+// instances with none use ConnectorTableEmptyCell; numeric zero stays "0".
+func ConnectorTableWithCredentials(columns []string) []string {
+	return StatusKeysWith(columns, ConnectorTableColumnCredentials, ConnectorTableColumnFailing)
+}
+
+// ConnectorReaderTableColumns is the admin-only Reader table immediately
+// after connector health and before the request table, in configuration order.
+// Unknown state, poster and note use ConnectorTableEmptyCell.
+var ConnectorReaderTableColumns = []string{"CONNECTOR", "KEY", "STATE", "POSTER", "NOTE"}
 
 // ConnectorTableColumnsThreadWindows is the connector table header when
 // some entry carries the thread windows or the rate-limited flag and no

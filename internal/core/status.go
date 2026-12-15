@@ -186,7 +186,8 @@ func (aud StatusAudience) scope(st availability.Status) availability.Status {
 //   - each conversation row loses its lag;
 //   - each connector instance loses its whole Credentials list
 //     (availability.ConnectorStatus.Credentials: the key is
-//     absent). Its state, rate-limited flag and thread windows stay;
+//     absent), including identities, notes and request counts. Its two
+//     Credential counts, state, rate-limited flag and thread windows stay;
 //   - each connector instance's DM-list warning loses its poster IDs
 //     (availability.ConnectorDMListWarning.PosterIDs: the key is
 //     absent). The warning and its bot count stay.

@@ -2342,7 +2342,8 @@ func TestStatusCLI_HelpAddsRescanSentence(t *testing.T) {
 // table when an entry carries the thread windows or the rate-limited
 // flag: the three extra columns for every row ("-" for an instance
 // without windows, the flag as true or false), and, only when an entry
-// carries request counts (admin), the request table right after it, one
+// carries Credentials (admin), the Reader table right after it, followed
+// by the request table when some Credential has counts, one
 // row per instance, Credential key and method in block order. Empty
 // Credentials contribute no request row. When an entry carries a
 // DM-list warning, a last DM_LIST_WARNING_BOTS column holds its
@@ -2357,6 +2358,7 @@ func TestStatusCLI_HelpAddsRescanSentence(t *testing.T) {
 // out leaves the table of the same status without a block.
 func TestStatusCLI_ConnectorTableThreadWindowsAndRequestCounts(t *testing.T) {
 	last := connectorCycleAt
+	count, failing := 3, 0
 	home, work := testkit.ConnectorsInstanceHome, testkit.ConnectorsInstanceWork
 	rateLimited := string(ingest.ClassRateLimited)
 	const horizon, reread = "2160h0m0s", "720h0m0s"
@@ -2366,7 +2368,7 @@ func TestStatusCLI_ConnectorTableThreadWindowsAndRequestCounts(t *testing.T) {
 	entries := func(admin, warned, rescan bool) []availability.ConnectorStatus {
 		conns := []availability.ConnectorStatus{
 			{Name: home, State: testkit.ConnectorStateOK, LastSuccessfulCycleAt: &last},
-			{Name: work, State: rateLimited, LastSuccessfulCycleAt: &last, RateLimited: true, ThreadHorizon: horizon, ThreadRereadWindow: reread},
+			{Name: work, State: rateLimited, LastSuccessfulCycleAt: &last, RateLimited: true, ThreadHorizon: horizon, ThreadRereadWindow: reread, CredentialCount: &count, CredentialsFailing: &failing},
 		}
 		if rescan {
 			conns[1].RescanWindow, conns[1].RescanPeriod = rescanWindow, rescanPeriod
@@ -2391,18 +2393,22 @@ func TestStatusCLI_ConnectorTableThreadWindowsAndRequestCounts(t *testing.T) {
 		}
 		return conns
 	}
-	header := "CONNECTOR  STATE         LINE  LAST_SUCCESSFUL_CYCLE  THREAD_HORIZON  REREAD_WINDOW  RATE_LIMITED\n" +
-		"home       ok            -     2026-10-05T09:30:15Z   -               -              false\n" +
-		"work       rate_limited  -     2026-10-05T09:30:15Z   2160h0m0s       720h0m0s       true\n"
-	warnedHeader := "CONNECTOR  STATE         LINE  LAST_SUCCESSFUL_CYCLE  THREAD_HORIZON  REREAD_WINDOW  RATE_LIMITED  DM_LIST_WARNING_BOTS\n" +
-		"home       ok            -     2026-10-05T09:30:15Z   -               -              false         -\n" +
-		"work       rate_limited  -     2026-10-05T09:30:15Z   2160h0m0s       720h0m0s       true          2\n"
-	rescanHeader := "CONNECTOR  STATE         LINE  LAST_SUCCESSFUL_CYCLE  THREAD_HORIZON  REREAD_WINDOW  RESCAN_WINDOW  RESCAN_PERIOD  RATE_LIMITED\n" +
-		"home       ok            -     2026-10-05T09:30:15Z   -               -              -              -              false\n" +
-		"work       rate_limited  -     2026-10-05T09:30:15Z   2160h0m0s       720h0m0s       72h0m0s        10m0s          true\n"
-	rescanWarnedHeader := "CONNECTOR  STATE         LINE  LAST_SUCCESSFUL_CYCLE  THREAD_HORIZON  REREAD_WINDOW  RESCAN_WINDOW  RESCAN_PERIOD  RATE_LIMITED  DM_LIST_WARNING_BOTS\n" +
-		"home       ok            -     2026-10-05T09:30:15Z   -               -              -              -              false         -\n" +
-		"work       rate_limited  -     2026-10-05T09:30:15Z   2160h0m0s       720h0m0s       72h0m0s        10m0s          true          2\n"
+	header := "CONNECTOR  STATE         LINE  LAST_SUCCESSFUL_CYCLE  THREAD_HORIZON  REREAD_WINDOW  RATE_LIMITED  CREDENTIALS  FAILING\n" +
+		"home       ok            -     2026-10-05T09:30:15Z   -               -              false         -            -\n" +
+		"work       rate_limited  -     2026-10-05T09:30:15Z   2160h0m0s       720h0m0s       true          3            0\n"
+	warnedHeader := "CONNECTOR  STATE         LINE  LAST_SUCCESSFUL_CYCLE  THREAD_HORIZON  REREAD_WINDOW  RATE_LIMITED  DM_LIST_WARNING_BOTS  CREDENTIALS  FAILING\n" +
+		"home       ok            -     2026-10-05T09:30:15Z   -               -              false         -                     -            -\n" +
+		"work       rate_limited  -     2026-10-05T09:30:15Z   2160h0m0s       720h0m0s       true          2                     3            0\n"
+	rescanHeader := "CONNECTOR  STATE         LINE  LAST_SUCCESSFUL_CYCLE  THREAD_HORIZON  REREAD_WINDOW  RESCAN_WINDOW  RESCAN_PERIOD  RATE_LIMITED  CREDENTIALS  FAILING\n" +
+		"home       ok            -     2026-10-05T09:30:15Z   -               -              -              -              false         -            -\n" +
+		"work       rate_limited  -     2026-10-05T09:30:15Z   2160h0m0s       720h0m0s       72h0m0s        10m0s          true          3            0\n"
+	rescanWarnedHeader := "CONNECTOR  STATE         LINE  LAST_SUCCESSFUL_CYCLE  THREAD_HORIZON  REREAD_WINDOW  RESCAN_WINDOW  RESCAN_PERIOD  RATE_LIMITED  DM_LIST_WARNING_BOTS  CREDENTIALS  FAILING\n" +
+		"home       ok            -     2026-10-05T09:30:15Z   -               -              -              -              false         -                     -            -\n" +
+		"work       rate_limited  -     2026-10-05T09:30:15Z   2160h0m0s       720h0m0s       72h0m0s        10m0s          true          2                     3            0\n"
+	readers := "CONNECTOR  KEY                 STATE  POSTER  NOTE\n" +
+		"work       z_reader            -      -       -\n" +
+		"work       " + testkit.SecretsUnusedKey + "  -      -       -\n" +
+		"work       a_reader            -      -       -\n"
 	requests := "CONNECTOR  KEY       METHOD        REQUESTS_LAST_60_MINUTES  BUSIEST_MINUTE\n" +
 		"work       z_reader  test.history  120                       9\n" +
 		"work       z_reader  test.members  4                         2\n" +
@@ -2417,13 +2423,13 @@ func TestStatusCLI_ConnectorTableThreadWindowsAndRequestCounts(t *testing.T) {
 		wantBlock             string
 	}{
 		{"every caller: windows and flag, no request table", false, false, false, testkit.ConnectorTableColumnsThreadWindows, header},
-		{"admin: the request table follows", true, false, false, testkit.ConnectorTableColumnsThreadWindows, header + requests},
+		{"admin: the request table follows", true, false, false, testkit.ConnectorTableColumnsThreadWindows, header + readers + requests},
 		{"every caller with a DM-list warning: the count column, no ID", false, true, false, testkit.ConnectorTableColumnsDMListWarning, warnedHeader},
-		{"admin with a DM-list warning: the DM-list table follows the request table", true, true, false, testkit.ConnectorTableColumnsDMListWarning, warnedHeader + requests + dmList},
+		{"admin with a DM-list warning: the DM-list table follows the request table", true, true, false, testkit.ConnectorTableColumnsDMListWarning, warnedHeader + readers + requests + dmList},
 		{"every caller with rescan settings: the rescan columns, dashes for the instance without them", false, false, true, testkit.ConnectorTableColumnsRescan, rescanHeader},
-		{"admin with rescan settings: the request table follows", true, false, true, testkit.ConnectorTableColumnsRescan, rescanHeader + requests},
+		{"admin with rescan settings: the request table follows", true, false, true, testkit.ConnectorTableColumnsRescan, rescanHeader + readers + requests},
 		{"every caller with rescan settings and a DM-list warning: the count column after the rescan ones", false, true, true, testkit.ConnectorTableColumnsRescanDMListWarning, rescanWarnedHeader},
-		{"admin with rescan settings and a DM-list warning: both admin tables follow", true, true, true, testkit.ConnectorTableColumnsRescanDMListWarning, rescanWarnedHeader + requests + dmList},
+		{"admin with rescan settings and a DM-list warning: both admin tables follow", true, true, true, testkit.ConnectorTableColumnsRescanDMListWarning, rescanWarnedHeader + readers + requests + dmList},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -2437,6 +2443,7 @@ func TestStatusCLI_ConnectorTableThreadWindowsAndRequestCounts(t *testing.T) {
 			if err := renderStatusTable(&buf, in); err != nil {
 				t.Fatalf("renderStatusTable: %v", err)
 			}
+			tc.columns = testkit.ConnectorTableWithCredentials(tc.columns)
 			out := buf.String()
 			lines := strings.SplitAfter(out, "\n")
 			start := -1
@@ -2476,6 +2483,87 @@ func TestStatusCLI_ConnectorTableThreadWindowsAndRequestCounts(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// Shared D-1 status values exercise rendering only. The serve integration
+// checks their durable join and core's matrix checks audience selection.
+func TestStatusCLI_CredentialReports(t *testing.T) {
+	for _, f := range testkit.CredentialStatusFixtures() {
+		for _, audience := range []struct {
+			name            string
+			admin, disabled bool
+		}{
+			{"admin", true, false}, {"non_admin", false, false}, {"disabled", false, true},
+		} {
+			t.Run(f.Name+"/"+audience.name, func(t *testing.T) {
+				st := f.Status(audience.admin, audience.disabled)
+				var js, table bytes.Buffer
+				if err := renderStatusJSON(&js, st); err != nil {
+					t.Fatal(err)
+				}
+				var got availability.Status
+				if err := json.Unmarshal(js.Bytes(), &got); err != nil || !reflect.DeepEqual(got, st) {
+					t.Fatalf("JSON changed shared status: %s (err %v)", js.Bytes(), err)
+				}
+				expected, err := json.Marshal(st)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var gotObject, expectedObject map[string]any
+				if err := json.Unmarshal(js.Bytes(), &gotObject); err != nil {
+					t.Fatal(err)
+				}
+				if err := json.Unmarshal(expected, &expectedObject); err != nil {
+					t.Fatal(err)
+				}
+				if !reflect.DeepEqual(gotObject, expectedObject) {
+					t.Fatal("CLI JSON added or dropped a shared status field")
+				}
+				if err := renderConnectorTable(&table, st.Connectors); err != nil {
+					t.Fatal(err)
+				}
+				want := [][]string{
+					testkit.ConnectorTableWithCredentials(testkit.ConnectorTableColumns),
+					{testkit.ConnectorsInstanceHome, testkit.ConnectorStateOK, "-", f.Want.LastSuccessfulCycleAt.Format(time.RFC3339), "-", "-"},
+					{f.Want.Name, f.Want.State, "-", f.Want.LastSuccessfulCycleAt.Format(time.RFC3339), fmt.Sprint(*f.Want.CredentialCount), fmt.Sprint(*f.Want.CredentialsFailing)},
+				}
+				if audience.admin {
+					want = append(want, testkit.ConnectorReaderTableColumns)
+					for _, c := range f.Want.Credentials {
+						cells := []string{f.Want.Name, c.Key, c.State, c.PosterID, c.DuplicateOf + c.NeededScope}
+						for i := 2; i < len(cells); i++ {
+							if cells[i] == "" {
+								cells[i] = testkit.ConnectorTableEmptyCell
+							}
+						}
+						want = append(want, cells)
+					}
+					want = append(want, testkit.ConnectorRequestTableColumns)
+					for _, c := range f.Want.Credentials {
+						for _, r := range c.RequestCounts {
+							want = append(want, []string{f.Want.Name, c.Key, r.Method, fmt.Sprint(r.Last60Minutes), fmt.Sprint(r.BusiestMinute)})
+						}
+					}
+				}
+				var rows [][]string
+				for _, line := range strings.Split(strings.TrimSuffix(table.String(), "\n"), "\n") {
+					rows = append(rows, strings.Fields(line))
+				}
+				if !reflect.DeepEqual(rows, want) {
+					t.Fatalf("connector/Reader/request tables\n got %v\nwant %v", rows, want)
+				}
+				if !audience.admin {
+					for _, c := range f.Want.Credentials {
+						for _, detail := range []string{c.Key, c.PosterID, c.DuplicateOf, c.NeededScope} {
+							if detail != "" && (strings.Contains(js.String(), detail) || strings.Contains(table.String(), detail)) {
+								t.Fatal("non-admin CLI output leaked a Credential detail")
+							}
+						}
+					}
+				}
+			})
+		}
 	}
 }
 
