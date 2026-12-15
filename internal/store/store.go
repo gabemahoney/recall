@@ -220,7 +220,7 @@ func Open(stateDir string) (*Store, error) {
 	q.Set("_txlock", "immediate")
 	dsn := "file:" + dbPath + "?" + q.Encode()
 
-	db, err := sql.Open(DriverName, dsn)
+	db, err := openWritableDB(dsn)
 	if err != nil {
 		return nil, fmt.Errorf("store.Open: open %q: %w", dbPath, err)
 	}

@@ -280,6 +280,10 @@ teardown, independently of the cancelled run context. A pool-drain timeout
 returns an error with the pool still closing; it refuses new work while its
 remaining connections finish closing.
 
+Each writable connection clears any interrupt left by a cancelled operation
+before closing, so SQLite can perform its final WAL checkpoint. This also
+covers connections the pool discards before store shutdown.
+
 The writer wait is bounded by the shutdown grace (30 s), shared with the drain
 after a signal; a second signal ends the drain but not the wait. A writer still
 running then is left behind, the store closes anyway, and serve names it in

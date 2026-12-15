@@ -32,7 +32,6 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
-	"fmt"
 
 	"github.com/ncruces/go-sqlite3"
 	sqlite3driver "github.com/ncruces/go-sqlite3/driver"
@@ -80,17 +79,8 @@ func openReadOnlyDB(dbPath string) (*sql.DB, error) {
 	return sql.OpenDB(retryConnector{c}), nil
 }
 
-// sqliteConn, sqliteStmt and sqliteRows are the driver's connection,
-// statement and rows as database/sql uses them; the wrappers below
-// embed them, so every method they do not override is the driver's.
-type sqliteConn interface {
-	sqlite3driver.Conn
-	driver.ConnPrepareContext
-	driver.ConnBeginTx
-	driver.ExecerContext
-	driver.NamedValueChecker
-}
-
+// sqliteStmt and sqliteRows preserve the driver's statement and rows
+// interfaces; the wrappers below embed them along with sqliteConn.
 type sqliteStmt interface {
 	driver.Stmt
 	driver.StmtExecContext
@@ -102,13 +92,6 @@ type sqliteRows interface {
 	driver.Rows
 	driver.RowsColumnTypeDatabaseTypeName
 	driver.RowsColumnTypeNullable
-}
-
-// driverTypeError reports a driver value that is not the type the
-// wrappers expect. The driver is pinned, so only a driver change can
-// cause it.
-func driverTypeError(v any) error {
-	return fmt.Errorf("store: unexpected sqlite driver type %T", v)
 }
 
 // retryConnector makes a read-only handle's connections.

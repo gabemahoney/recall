@@ -6,7 +6,8 @@ package store
 // loaded, FTS5 loaded, busy_timeout applied, WAL readers not blocked by
 // writers, concurrent writers serialize instead of erroring immediately,
 // reopen preserves data + re-applies per-connection pragmas, and Close
-// waits for cancelled transactions to release their connections.
+// waits for cancelled transactions to release their connections and lets the
+// last connection checkpoint its WAL after an interrupted operation.
 //
 // Not here: Open contending with other connections and processes
 // opening the same database (contention_test.go).
@@ -150,6 +151,68 @@ func TestStoreClose_WaitsForCancelledRollback(t *testing.T) {
 			t.Fatalf("after Close: err=%v OpenConnections=%d WAL stat=%v; want nil, 0, not exist", got.err, got.open, got.walErr)
 		}
 	})
+}
+
+func TestStoreClose_CheckpointsAfterInterrupt(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		interrupted int
+		evict       bool
+	}{
+		{name: "interrupted first", interrupted: 0},
+		{name: "interrupted last", interrupted: 1},
+		{name: "evict interrupted last", interrupted: 1, evict: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := openBootstrapStore(t)
+			conns := []*sql.Conn{
+				pinnedBootstrapConn(t, s.DB()),
+				pinnedBootstrapConn(t, s.DB()),
+			}
+			// Leave a real SQLite interrupt on one idle connection, as the
+			// driver's cancelled operation does. SetInterrupt restores the
+			// Go context but SQLite clears its flag only on the next SQL call.
+			err := conns[tc.interrupted].Raw(func(dc any) error {
+				raw := dc.(sqlite3driver.Conn).Raw()
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				old := raw.SetInterrupt(ctx)
+				defer raw.SetInterrupt(old)
+				cancel()
+				if err := raw.Exec(`SELECT 1`); !errors.Is(err, sqlite3.INTERRUPT) {
+					return fmt.Errorf("cancelled SQL returned %v, want SQLITE_INTERRUPT", err)
+				}
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			// database/sql closes its idle connections in return order. The
+			// first cannot checkpoint while the second still holds its lock.
+			for _, conn := range conns {
+				if err := conn.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got := s.DB().Stats(); got.OpenConnections != 2 || got.Idle != 2 {
+				t.Fatalf("premise: pool stats = %+v, want two idle connections", got)
+			}
+			if _, err := os.Stat(s.Path() + "-wal"); err != nil {
+				t.Fatalf("premise: WAL missing before close: %v", err)
+			}
+			if tc.evict {
+				s.DB().SetMaxIdleConns(0)
+			} else if err := s.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if open := s.DB().Stats().OpenConnections; open != 0 {
+				t.Fatalf("Close left %d connections open", open)
+			}
+			if _, err := os.Stat(s.Path() + "-wal"); !errors.Is(err, fs.ErrNotExist) {
+				t.Fatalf("Close left the WAL after every connection closed: %v", err)
+			}
+		})
+	}
 }
 
 // -----------------------------------------------------------------------------
