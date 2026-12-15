@@ -152,7 +152,8 @@ type KeysetPosition struct {
 //     the unchanged version byte (see "Forward compatibility" above).
 //   - ReferenceTime: frozen when page 1 is served, round-tripped
 //     verbatim in every subsequent cursor. Recency decay consumes it;
-//     the pagination codec preserves it.
+//     the pagination codec preserves nanoseconds and encodes it at fixed
+//     width in UTC so the clock cannot change the page's size budget.
 //   - Position: the keyset anchor for resuming after the last
 //     delivered envelope.
 //   - Delivered: running count of envelopes delivered across all

@@ -46,8 +46,8 @@ const (
 	// against wall time before serving.
 	slackDMServedMaxAge = time.Hour
 
-	// slackDMPageK is the page size of every served read: larger than
-	// any result, so a read is one page.
+	// slackDMPageK is the result-count limit of every served page. The
+	// 20,000-rune query budget can split a read before this limit.
 	slackDMPageK = 100
 
 	// slackDMLexicalK is the page size of the in-process lexical reads.

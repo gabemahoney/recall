@@ -39,8 +39,9 @@ package core_test
 //   - pre-feature query cursors: a
 //     pre-request-id body and tokens minted by the 237ea59 encoder (no
 //     operation marker, no poster filter) decode as query cursors with no
-//     poster set, and today's encoder reproduces the 237ea59 bytes
-//     exactly, so an unused poster filter adds nothing to the wire;
+//     poster set, and today's encoder preserves every 237ea59 payload byte
+//     except ReferenceTime's fixed-width formatting, so an unused poster
+//     filter adds nothing to the wire;
 //   - no payload carries visibility or caller data: the wire
 //     keys of every payload are a closed set;
 //   - the Topic cursors (topic_get, topic_list, topic_owners, topic_search): the one place a payload carries caller identity,
@@ -113,6 +114,62 @@ const samplePayloadRequestID = "3f2a1c8e-9b47-4d61-a2f0-1e5c7b90d834"
 
 // cursorReIssueGuidance is the stable substring every decode failure carries.
 const cursorReIssueGuidance = "re-issue the query from page 1"
+
+func TestCursorCodec_ReferenceTimeFixedWidth(t *testing.T) {
+	var tokenLength int
+	for _, tc := range []struct {
+		name, stamp string
+	}{
+		{"whole second", "2027-03-14T15:09:26Z"},
+		{"trimmed fraction", "2027-03-14T15:09:26.1234Z"},
+		{"nanoseconds", "2027-03-14T15:09:26.123456789Z"},
+		{"offset", "2027-03-14T16:09:26.1234+01:00"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := samplePayload()
+			var err error
+			p.ReferenceTime, err = time.Parse(time.RFC3339Nano, tc.stamp)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Plain time.Time JSON is the old, trimmed wire representation.
+			oldToken := cursorV1Token(t, p)
+			old, err := core.DecodeCursor(oldToken)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !old.ReferenceTime.Equal(p.ReferenceTime) {
+				t.Fatalf("old-format reference time = %v, want %v", old.ReferenceTime, p.ReferenceTime)
+			}
+			token, err := core.EncodeCursor(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tokenLength == 0 {
+				tokenLength = len(token)
+			} else if len(token) != tokenLength {
+				t.Errorf("cursor length = %d, want %d regardless of reference time", len(token), tokenLength)
+			}
+			var wire struct{ ReferenceTime string }
+			body := cursorWireBody(t, token)
+			if err := json.Unmarshal(body, &wire); err != nil {
+				t.Fatal(err)
+			}
+			if len(wire.ReferenceTime) != 30 || wire.ReferenceTime[19] != '.' || wire.ReferenceTime[29] != 'Z' {
+				t.Errorf("reference time = %q, want UTC with exactly nine fractional digits", wire.ReferenceTime)
+			}
+			// The original decoder used plain time.Time JSON too: fixed-width
+			// tokens must remain readable by it, without a version change.
+			var decoded core.CursorPayload
+			if err := json.Unmarshal(body, &decoded); err != nil {
+				t.Fatal(err)
+			}
+			if !decoded.ReferenceTime.Equal(p.ReferenceTime) {
+				t.Errorf("fixed-format reference time = %v, want %v", decoded.ReferenceTime, p.ReferenceTime)
+			}
+		})
+	}
+}
 
 // samplePayload returns a payload with every field populated at full
 // precision so the round-trip test can catch a silent truncation
@@ -1870,11 +1927,11 @@ func golden237ea59Cursors() []goldenQueryCursor {
 //   - pre-operation-tag and pre-poster-filter (237ea59): tokens with no
 //     "Op" key decode as query cursors with every field identical to the
 //     payload they were minted from, and today's EncodeCursor of that
-//     payload reproduces the 237ea59 token byte for byte (no "Op" key is
-//     written);
+//     payload preserves every 237ea59 payload byte except ReferenceTime's
+//     fixed-width formatting (no "Op" key is written);
 //   - pre-poster-filter: both kinds decode with no poster filter
-//     and no frozen poster set, and the byte-identical re-encoding shows
-//     an unused poster filter writes neither key.
+//     and no frozen poster set, and the otherwise byte-identical re-encoding
+//     shows an unused poster filter writes neither key.
 func TestCursorCodec_PreFeatureQueryCursors(t *testing.T) {
 	t.Run("pre-request-id body decodes with empty RequestID", func(t *testing.T) {
 		// A minimal, valid pre-feature payload body: note the ABSENCE of
@@ -1926,9 +1983,15 @@ func TestCursorCodec_PreFeatureQueryCursors(t *testing.T) {
 			if err != nil {
 				t.Fatalf("EncodeCursor: %v", err)
 			}
-			if minted != g.token {
-				t.Errorf("query cursor bytes changed since 237ea59:\ngot  %s\nwant %s",
-					cursorWireBody(t, minted), cursorWireBody(t, g.token))
+			// Replace only the reference-time field in the original bytes:
+			// re-marshalling the decoded object could hide other wire changes.
+			wantBody := bytes.Replace(cursorWireBody(t, g.token),
+				[]byte(`"ReferenceTime":`+string(obj["ReferenceTime"])),
+				[]byte(`"ReferenceTime":"`+g.in.ReferenceTime.UTC().Format("2006-01-02T15:04:05.000000000Z")+`"`), 1)
+			want := base64.RawURLEncoding.EncodeToString(append([]byte{0x01}, wantBody...))
+			if minted != want {
+				t.Errorf("query cursor changed beyond ReferenceTime formatting:\ngot  %s\nwant %s",
+					cursorWireBody(t, minted), wantBody)
 			}
 		})
 	}

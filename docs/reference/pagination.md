@@ -105,6 +105,10 @@ operation through its MCP tool, and the reverse. It resumes only the
 operation that issued it ([Cursor binding](#cursor-binding)), and survives
 service restarts: there is no server-side session.
 
+Query reference times preserve nanoseconds in fixed-width UTC RFC3339
+(nine fractional digits), so their length cannot move a page's size boundary.
+Earlier cursors with trimmed fractions remain valid under the same wire version.
+
 ## Cursor exclusivity
 
 A continuation carries only the cursor. A call that supplies a cursor beside

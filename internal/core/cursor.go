@@ -15,15 +15,16 @@ package core
 //     omits the field and a new decoder reads its zero value, so both
 //     directions round-trip cleanly (NormalizedQuery.HalfLifeDays
 //     is the reference case — added under v1, disabled sentinel is 0,
-//     omitempty keeps tokens without recency decay byte-identical). Fields do NOT
-//     get
-//     reserved placeholders.
+//     omitempty adds no bytes for disabled decay). ReferenceTime's
+//     fixed-width formatting is also v1-compatible: old decoders read
+//     it with the same nanosecond precision. Fields get no reserved
+//     placeholders.
 //   - Operation-bound. The payload object's top-level "Op" key
 //     names the operation that issued the cursor (CursorOp). It is an
 //     additive v1 extension: ABSENT means the query operation, and the
 //     query encoder never writes it, so every query token minted before
 //     the key existed decodes exactly as before and every query token
-//     minted now is byte-identical to one minted then. Every other
+//     minted now is compatible with the old decoder. Every other
 //     operation writes its own non-empty tag first in its payload. Each
 //     operation has ONE decode entry point (DecodeCursor for query,
 //     DecodePosterListCursor for the poster list,
@@ -81,8 +82,10 @@ package core
 //
 // stdlib-only + human-inspectable + forward-compatible field addition.
 // gob would drag a wire schema; a hand-rolled binary layout would need
-// bespoke tests for every field. JSON round-trips time.Time at RFC3339
-// nanosecond precision, which is what the frozen ReferenceTime needs.
+// bespoke tests for every field. ReferenceTime uses UTC RFC3339 with exactly
+// nine fractional digits: nanosecond precision without clock-dependent cursor
+// lengths changing the rendered-page budget. time.Time decoding accepts both
+// this fixed-width form and the original trimmed RFC3339Nano form.
 
 import (
 	"crypto/sha256"
@@ -206,8 +209,8 @@ var ErrCursorOperation = errors.New("core: cursor issued by a different operatio
 //
 //	base64url-nopad( [ cursorVersionV1 ] ++ json(payload) )
 //
-// The payload carries no "Op" key (absent means query), so the token is
-// byte-identical to one minted before operation tags existed.
+// The payload carries no "Op" key (absent means query). ReferenceTime is
+// fixed-width UTC RFC3339, still readable by the original v1 decoder.
 //
 // Returns the token string; a nil pointer is a programmer error and
 // returns an error rather than encoding "null" — the caller should
@@ -217,7 +220,23 @@ func EncodeCursor(p *CursorPayload) (string, error) {
 	if p == nil {
 		return "", fmt.Errorf("core.EncodeCursor: nil payload")
 	}
-	tok, err := encodeCursorBody(p)
+	ref := p.ReferenceTime.UTC()
+	// Keep RFC3339's four-digit year bound: Format alone accepts years
+	// that time.Time's JSON decoder would reject.
+	if ref.Year() < 0 || ref.Year() > 9999 {
+		return "", fmt.Errorf("core.EncodeCursor: reference time year outside [0,9999]")
+	}
+	wire := struct {
+		Query         NormalizedQuery
+		ReferenceTime string
+		Position      KeysetPosition
+		Delivered     int
+		RequestID     string `json:",omitempty"`
+	}{
+		Query: p.Query, ReferenceTime: ref.Format("2006-01-02T15:04:05.000000000Z"),
+		Position: p.Position, Delivered: p.Delivered, RequestID: p.RequestID,
+	}
+	tok, err := encodeCursorBody(wire)
 	if err != nil {
 		return "", fmt.Errorf("core.EncodeCursor: %w", err)
 	}
