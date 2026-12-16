@@ -7,8 +7,13 @@
 //
 // Each cycle of one instance does, in this order:
 //
+// Before any source work or authentication wait, an ExhaustiveLister's
+// pending purge population is initialized once and any running purge finishes.
+//
 //  1. StartCycle, then Conversations: the listed conversations become
-//     the instance's included set (see "Selection"). Then, for every included
+//     the instance's included set (see "Selection"). A successfully recorded
+//     exhaustive listing fixes or refuses a pending Cutover Purge, and any
+//     fixed set is purged before membership. Then, for every included
 //     conversation (ascending ID), a membership refresh; then a poster
 //     refresh: a full refresh (ingest.PosterRequest with All set and
 //     every poster recall knows for the instance) when the poster
@@ -50,12 +55,17 @@
 // membership rows, snapshot state, cursor, thread state); its snapshot
 // ages out. Listed again, it is included again and resumes from its
 // stored cursor. A failed listing changes no included flag.
+// The one-time Cutover Purge is the exception: an opted-in connector's first
+// eligible listing may purge absent members of its saved initial population.
+// A whole-population refusal keeps the purge pending and normal ingest runs.
+// Once done, ordinary deselection retains data as above; a purged conversation
+// that reappears starts fresh storage and backfill.
 //
 // # Cursors and catch-up
 //
 // A page's cursor is stored, durably, only after every message in the
-// page is stored, so after any outage the next cycles resume from the
-// stored cursors; re-delivery is idempotent in core, so nothing is
+// page is stored, so after any outage retained conversations resume from
+// their stored cursors; re-delivery is idempotent in core, so nothing is
 // duplicated.
 //
 // # Thread state
@@ -103,6 +113,10 @@
 // membership rows and included flags unchanged and ends the cycle. A
 // selection view that cannot be built (core's read of it failed) is
 // class internal.
+// A purge persistence failure also ends the cycle, as internal, without
+// recording membership snapshots: recovery must finish before any such write.
+// Its report and health stay internal even if finalization discovers auth;
+// final Credential reports are still sampled and auth still schedules a retry.
 // Instances are independent: each has its own Runner, and one
 // instance's failure never reaches another.
 //
@@ -144,22 +158,22 @@
 //
 // # Authentication failures
 //
-// Any call of a cycle that fails with ingest.ClassAuth makes the
-// instance's health auth (the row is the instance's, and the ingest
-// path's reason names it; the detail is the connector's, which names
-// where the credentials come from and never a value) and ends the
-// cycle's work: no further membership, poster refresh, polling or
-// backfill. From then on the runner calls none of the connector's cycle
-// methods. Each cycle while it waits records a failed membership
-// snapshot attempt for every included conversation (rows unchanged, so
-// membership ages out) and the instance's health again, and nothing
-// else. Once ingest.AuthRetryInterval has passed on the core clock since the
-// last attempt, the cycle retries authentication: through
+// Any call of a cycle that fails with ingest.ClassAuth ends the cycle's
+// work: no further membership, poster refresh, polling or backfill.
+// It makes the instance's health auth unless a purge persistence failure
+// keeps the cycle internal. The auth detail names where the credentials
+// come from, never a value. From then on the runner calls none of the
+// connector's cycle methods until the retry. Each cycle first finishes any
+// running Cutover Purge, before either the authentication wait or retry.
+// While it waits, it records a failed membership snapshot attempt for every
+// included conversation (rows unchanged, so membership ages out) and the
+// instance's health again. Once ingest.AuthRetryInterval has passed on the core clock
+// since the last attempt, the cycle retries authentication: through
 // ingest.Reauthenticator when the connector implements it, else by
-// running a full cycle. A retry that succeeds runs the cycle at once,
-// from the stored cursors, so nothing is missed or duplicated; one that
-// fails waits another ingest.AuthRetryInterval. Indexed data stays queryable
-// throughout: nothing stored is touched.
+// running a full cycle. A retry that succeeds runs the cycle at once;
+// retained conversations resume from their stored cursors, so nothing is
+// missed or duplicated. A failed retry waits another ingest.AuthRetryInterval.
+// Retained items stay queryable throughout.
 //
 // # Rate limits
 //
@@ -364,13 +378,15 @@ type CycleReport struct {
 	// InstanceError is the first instance-wide failure of the cycle, or
 	// nil, except that a ClassAuth failure of any call (instance-wide or
 	// one conversation's) replaces it: refused credentials stop the
-	// cycle. It decides the recorded health state.
+	// cycle. A purge persistence failure always remains ClassInternal,
+	// including when finalization discovers auth. InstanceError decides
+	// the recorded health state.
 	InstanceError error
 	// Aborted reports that the cycle ended early: an instance-wide
 	// failure of StartCycle or Conversations, a selection view that
 	// could not be built (class internal; no included flag changes), an
 	// auth failure (or a cycle waiting to retry authentication), or the
-	// context ending.
+	// context ending, or a purge persistence failure.
 	Aborted bool
 	// Conversations are the included conversations' IDs, ascending.
 	Conversations []string
@@ -452,6 +468,20 @@ func (r *Runner) Cycle(ctx context.Context) CycleReport {
 		}
 	}()
 
+	exhaustive, hasPurge := r.conn.(ingest.ExhaustiveLister)
+	if hasPurge {
+		p, err := r.ci.EnsurePurge(ctx)
+		if err == nil && p.State == core.ConnectorPurgeRunning {
+			err = r.ci.ResumePurge(ctx)
+		}
+		if err != nil {
+			// No connector call has run, so keep its stored reports and
+			// listing warning; do not EndCycle or touch membership.
+			r.abortPurge(ctx, &rep, err, false)
+			return rep
+		}
+	}
+
 	if r.authBlocked {
 		if clk.Now().Sub(r.lastAuthAttempt) < ingest.AuthRetryInterval {
 			r.waitAuth(ctx, &rep)
@@ -468,8 +498,8 @@ func (r *Runner) Cycle(ctx context.Context) CycleReport {
 			}
 		}
 		// Authenticated again (or, without a Reauthenticator, the full
-		// cycle below is the retry): run the cycle from the stored
-		// cursors.
+		// cycle below is the retry): run the cycle; retained conversations
+		// resume from their stored cursors.
 		r.authBlocked, r.authErr = false, nil
 	}
 
@@ -479,6 +509,9 @@ func (r *Runner) Cycle(ctx context.Context) CycleReport {
 		return rep
 	}
 	convs, err := r.listConversations(ctx)
+	// Keep only this successful call's answer, before another connector
+	// call can change its evidence. A failed listing supplies no evidence.
+	eligible := err == nil && hasPurge && exhaustive.ConversationsExhaustive()
 	if err == nil {
 		err = r.ci.SyncConversations(ctx, convs)
 	}
@@ -496,6 +529,17 @@ func (r *Runner) Cycle(ctx context.Context) CycleReport {
 	}
 	sort.Strings(ids)
 	rep.Conversations = ids
+
+	if eligible {
+		p, err := r.ci.FixPurge(ctx, ids)
+		if err == nil && p.State == core.ConnectorPurgeRunning {
+			err = r.ci.ResumePurge(ctx)
+		}
+		if err != nil {
+			r.abortPurge(ctx, &rep, err, true)
+			return rep
+		}
+	}
 
 	// Step 1: membership, then posters. Not gated.
 	for i, id := range ids {
@@ -582,7 +626,9 @@ func (r *Runner) stopped(ctx context.Context, rep *CycleReport) bool {
 // noteError records what any failed call says about the instance as a
 // whole: a ClassAuth failure (of an instance-wide call or of one
 // conversation's) becomes the cycle's instance-wide failure, replacing
-// any earlier one, because refused credentials are why the cycle stops.
+// any earlier one during ordinary error handling, because refused credentials
+// are why the cycle stops. abortPurge uses this auth result for retry handling
+// but restores the purge failure before publishing the report and health.
 // Any other failure of one conversation stays that conversation's (a
 // ClassRateLimited one also marks the instance rate limited; see
 // noteConversationError).
@@ -715,6 +761,30 @@ func CycleAll(ctx context.Context, runners ...*Runner) []CycleReport {
 		out = append(out, r.Cycle(ctx))
 	}
 	return out
+}
+
+// abortPurge stops without even failed membership writes while recovery may
+// remain unfinished. Only a started cycle is finalized and sampled. A later
+// auth failure schedules the usual retry but cannot replace the purge's
+// internal failure in the report or recorded health.
+func (r *Runner) abortPurge(ctx context.Context, rep *CycleReport, err error, listed bool) {
+	rep.Aborted = true
+	purgeErr := &ingest.Error{Class: ingest.ClassInternal, Detail: "cutover purge failed", Err: err}
+	r.instanceError(rep, purgeErr)
+	if listed {
+		r.endCycle(ctx, rep, true)
+	}
+	// Finalization still detects auth for subsequent cycles and samples the
+	// final reports, but this cycle must expose the purge persistence failure.
+	finalErr := rep.InstanceError
+	rep.InstanceError = purgeErr
+	if ctx.Err() != nil {
+		return
+	}
+	if ingest.ClassOf(finalErr) == ingest.ClassAuth {
+		r.blockAuth(finalErr)
+	}
+	r.recordHealth(ctx, rep, "")
 }
 
 // abort handles an instance-wide failure that ends the cycle: health

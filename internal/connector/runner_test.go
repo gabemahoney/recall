@@ -14,6 +14,9 @@ package connector_test
 // a thread-tracking connector's read side and page marks (recorded
 // only once every message of the page is stored), and the loop entry
 // points, and the construction-time, instance-scoped Tenant callback.
+// Cutover cases cover current listing evidence, immutable populations,
+// retention/reappearance and independent loops; recovery is in
+// runner_recovery_test.go, physical deletion bounds in internal/store.
 //
 // Not here: what a message does to the store (internal/core/
 // connector_messages_test.go) and the poster and membership rules
@@ -1282,31 +1285,510 @@ func TestRun_CyclesAtTheIntervalUntilTheContextEnds(t *testing.T) {
 // instance's loop, a failing instance does not stop the other, and it
 // returns nil once the context ends.
 func TestRunAll_EachInstanceCyclesUntilTheContextEnds(t *testing.T) {
+	for _, mode := range []string{"source failure", "purge refusal", "purge failure"} {
+		t.Run(mode, func(t *testing.T) {
+			rig := testkit.NewConnectorRig(t)
+			observeRunnerPurge(t, rig)
+			ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+			defer cancel()
+			var mu sync.Mutex
+			counts := map[string]int{}
+			hook := connector.WithCycleHook(func(rep connector.CycleReport) {
+				mu.Lock()
+				defer mu.Unlock()
+				counts[rep.Instance]++
+				if counts[testkit.ContractInstance] >= 2 && counts[testkit.ContractInstanceOther] >= 2 {
+					cancel()
+				}
+			})
+			failing := testkit.NewFakeConnector()
+			failing.SetError(testkit.FakeOpStartCycle, "", ingest.NewError(ingest.ClassSourceUnavailable, ""))
+			var failingConn ingest.Connector = failing
+			if mode != "source failure" {
+				seedPurgeConversations(t, rig, convA, convB)
+				failing.SetError(testkit.FakeOpStartCycle, "", nil)
+				failing.SetExhaustiveListing(true)
+				failingConn = &testkit.FakeExhaustiveConnector{FakeConnector: failing}
+				if mode == "purge refusal" {
+					failing.SetConversations(testkit.FakeConversation(testkit.ContractConversationNativeExcluded))
+				} else {
+					failing.SetConversations(testkit.FakeConversation(convA))
+					execSQL(t, rig, `CREATE TRIGGER block_instance_purge BEFORE DELETE ON items BEGIN SELECT RAISE(ABORT, 'test refusal'); END`)
+				}
+			}
+			healthy := testkit.NewFakeConnector()
+			healthy.SetConversations(testkit.FakeConversation(convA))
+			healthy.Append(testkit.FakeNewMessage(convA, testkit.ContractMessageNative, userA, testkit.ContractMessageText))
+			rFail := newRunner(t, rig, testkit.ContractInstance, failingConn, connector.Settings{}, hook)
+			rOK := newRunner(t, rig, testkit.ContractInstanceOther, healthy, connector.Settings{BackfillBudget: time.Hour}, hook)
+
+			if err := connector.RunAll(ctx, time.Minute, rFail, rOK); err != nil {
+				t.Fatalf("RunAll = %v, want nil when the context ends", err)
+			}
+			if countItems(t, rig, testkit.ContractInstanceOther) != 1 {
+				t.Fatalf("healthy instance stored %d items, want 1", countItems(t, rig, testkit.ContractInstanceOther))
+			}
+			if counts[testkit.ContractInstance] < 2 || counts[testkit.ContractInstanceOther] < 2 {
+				t.Fatal("independent loops did not both cycle before the deadline")
+			}
+			if mode != "source failure" {
+				p := runnerPurge(t, rFail.Instance())
+				if mode == "purge refusal" {
+					if p.State != core.ConnectorPurgePending || p.RefusedPopulationSize != 2 {
+						t.Fatalf("missing refusal: %+v", p)
+					}
+				} else if p.State != core.ConnectorPurgeRunning || health(t, rFail.Instance()).State != string(ingest.ClassInternal) {
+					t.Fatalf("missing internal running failure: %+v", p)
+				}
+				if countItems(t, rig, testkit.ContractInstance) != 2 {
+					t.Fatal("peer ingest changed failing instance's items")
+				}
+			}
+		})
+	}
+}
+
+func TestRunAll_PeerIngestsWhilePurgeIsHeldBetweenBatches(t *testing.T) {
 	rig := testkit.NewConnectorRig(t)
-	ctx, cancel := context.WithCancel(context.Background())
+	records := observeRunnerPurge(t, rig)
+	c := testkit.ContractConversationNativeExcluded
+	seedPurgeConversations(t, rig, convA, convB, c)
+	// A separate store clock keeps the batch wait deterministic even while
+	// the peer loop advances the shared connector clock.
+	batchClock := testkit.NewTestClock(rig.Clock.Now())
+	rig.Handle.Store.SetClock(batchClock.Now)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
-	var mu sync.Mutex
-	counts := map[string]int{}
-	hook := connector.WithCycleHook(func(rep connector.CycleReport) {
-		mu.Lock()
-		defer mu.Unlock()
-		counts[rep.Instance]++
-		if counts[testkit.ContractInstance] >= 2 && counts[testkit.ContractInstanceOther] >= 2 {
-			cancel()
+	held, done := make(chan struct{}), make(chan struct{})
+	rig.Handle.Store.SetTopicSleep(func(ctx context.Context, _ time.Duration) error {
+		close(held) // first committed deletion, next batch waiting outside SQL
+		<-ctx.Done()
+		return ctx.Err()
+	})
+	blocked := testkit.NewFakeExhaustiveConnector(testkit.WithFakeExhaustiveListing(true))
+	blocked.SetConversations(testkit.FakeConversation(convA))
+	rPurge := newRunner(t, rig, testkit.ContractInstance, blocked, connector.Settings{BackfillBudget: time.Hour})
+	peer := testkit.NewFakeConnector()
+	seedTwoConversations(peer)
+	peer.SetConversations(testkit.FakeConversation(convA))
+	peer.SetCallHook(func(call testkit.FakeCall) {
+		if call.Op == testkit.FakeOpStartCycle {
+			select {
+			case <-held:
+			case <-ctx.Done():
+			}
 		}
 	})
-	failing := testkit.NewFakeConnector()
-	failing.SetError(testkit.FakeOpStartCycle, "", ingest.NewError(ingest.ClassSourceUnavailable, ""))
-	healthy := testkit.NewFakeConnector()
-	healthy.SetConversations(testkit.FakeConversation(convA))
-	healthy.Append(testkit.FakeNewMessage(convA, testkit.ContractMessageNative, userA, testkit.ContractMessageText))
-	rFail := newRunner(t, rig, testkit.ContractInstance, failing, connector.Settings{}, hook)
-	rOK := newRunner(t, rig, testkit.ContractInstanceOther, healthy, connector.Settings{BackfillBudget: time.Hour}, hook)
+	reports := make(chan connector.CycleReport, 1)
+	rPeer := newRunner(t, rig, testkit.ContractInstanceOther, peer, connector.Settings{BackfillBudget: time.Hour}, connector.WithCycleHook(func(rep connector.CycleReport) {
+		reports <- rep
+		<-ctx.Done() // no second cycle races with the held-state assertions
+	}))
+	var runErr error
+	go func() { defer close(done); runErr = connector.RunAll(ctx, time.Minute, rPurge, rPeer) }()
+	// Cancellation releases both holds; join before the rig's store cleanup.
+	join := func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(time.Minute):
+			t.Error("RunAll did not stop after cancellation")
+		}
+	}
+	t.Cleanup(join)
+	select {
+	case rep := <-reports:
+		requirePurgeCycleOK(t, rep)
+	case <-ctx.Done():
+		t.Fatal("peer did not ingest while purge was held")
+	}
+	if p := runnerPurge(t, rPurge.Instance()); p.State != core.ConnectorPurgeRunning || p.ConversationCount != 2 {
+		t.Fatalf("not observing an unfinished purge: %+v", p)
+	}
+	requirePurgeRefs(t, rig, false, c)
+	if countItems(t, rig, testkit.ContractInstanceOther) != 1 || countItems(t, rig, testkit.ContractInstance) != 2 {
+		t.Fatal("peer failed to progress independently or wrote across instances")
+	}
+	if _, exists, err := rPeer.Instance().Purge(t.Context()); exists || err != nil {
+		t.Fatal("peer acquired another instance's purge")
+	}
+	if len(convItems(t, rig, convA)) != 1 || len(convItems(t, rig, c)) != 1 || len(convItems(t, rig, convB)) != 0 {
+		t.Fatal("held purge changed the wrong conversation")
+	}
+	committed := 0
+	for _, rec := range records.Records() {
+		if rec.Kind == store.TopicTxConnectorPurge && rec.Committed {
+			committed++
+		}
+	}
+	if committed != 1 {
+		t.Fatalf("held prefix has %d committed batches, want 1", committed)
+	}
+	join()
+	if runErr != nil {
+		t.Fatal(runErr)
+	}
+}
 
-	if err := connector.RunAll(ctx, time.Minute, rFail, rOK); err != nil {
-		t.Fatalf("RunAll = %v, want nil when the context ends", err)
+// observeRunnerPurge keeps the shared transaction checks installed, including
+// after reopen. The existing spacing seam advances time without a real wait.
+func observeRunnerPurge(t *testing.T, rig *testkit.ConnectorRig) *testkit.TopicTxRecorder {
+	t.Helper()
+	rig.Handle.Store.SetClock(rig.Clock.Now)
+	rig.Handle.Store.SetTopicSleep(func(ctx context.Context, d time.Duration) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		rig.Clock.Advance(d)
+		return nil
+	})
+	return testkit.RecordTopicTx(t, rig.Handle.Store)
+}
+
+func seedPurgeConversations(t *testing.T, rig *testkit.ConnectorRig, ids ...string) *testkit.FakeConnector {
+	t.Helper()
+	f := testkit.NewFakeConnector()
+	var convs []ingest.Conversation
+	for i, id := range ids {
+		convs = append(convs, testkit.FakeConversation(id))
+		f.SetMembership(id, ingest.MembershipReport{Members: []string{userA}, Complete: true})
+		appendMessages(f, id, userA, i+1, 1)
 	}
-	if countItems(t, rig, testkit.ContractInstanceOther) != 1 {
-		t.Fatalf("healthy instance stored %d items, want 1", countItems(t, rig, testkit.ContractInstanceOther))
+	f.SetConversations(convs...)
+	r := newRunner(t, rig, testkit.ContractInstance, f, connector.Settings{BackfillBudget: time.Hour})
+	requirePurgeCycleOK(t, r.Cycle(t.Context()))
+	f.TakeCalls()
+	return f
+}
+
+func requirePurgeCycleOK(t *testing.T, rep connector.CycleReport) {
+	t.Helper()
+	if rep.InstanceError != nil || len(rep.ConversationErrors) != 0 || rep.State != core.ConnectorStateOK {
+		t.Fatalf("cycle state %q, instance error %v, conversation errors %v", rep.State, rep.InstanceError, rep.ConversationErrors)
 	}
+}
+
+func runnerPurge(t *testing.T, ci *core.ConnectorInstance) core.ConnectorPurge {
+	t.Helper()
+	p, exists, err := ci.Purge(t.Context())
+	if err != nil || !exists {
+		t.Fatalf("Purge: exists=%v err=%v", exists, err)
+	}
+	return p
+}
+
+// Only these two durable relations are read here; deletion-table audits belong
+// to the store suite. No expected set is derived from current inclusion flags.
+func purgeRefs(t *testing.T, rig *testkit.ConnectorRig, population bool) []string {
+	t.Helper()
+	query := `SELECT conversation_ref FROM connector_purge_conversations WHERE instance = ? ORDER BY conversation_ref`
+	if population {
+		query = `SELECT conversation_ref FROM connector_purge_population WHERE instance = ? ORDER BY conversation_ref`
+	}
+	rows, err := rig.Handle.Store.DB().QueryContext(t.Context(), query, testkit.ContractInstance)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var refs []string
+	for rows.Next() {
+		var ref string
+		if err := rows.Scan(&ref); err != nil {
+			t.Fatal(err)
+		}
+		refs = append(refs, ref)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return refs
+}
+
+func requirePurgeRefs(t *testing.T, rig *testkit.ConnectorRig, population bool, ids ...string) {
+	t.Helper()
+	var want []string
+	for _, id := range ids {
+		want = append(want, testkit.ContractInstance+":"+id)
+	}
+	if got := purgeRefs(t, rig, population); !reflect.DeepEqual(got, want) {
+		t.Fatalf("purge refs (population=%v) = %v, want %v", population, got, want)
+	}
+}
+
+func TestCycle_PurgeCutoverRetainsItemsAndNeverRepeats(t *testing.T) {
+	rig := testkit.NewConnectorRig(t)
+	observeRunnerPurge(t, rig)
+	c := testkit.ContractConversationNativeExcluded
+	base := seedPurgeConversations(t, rig, convA, convB, c)
+	ci := rig.Instance(t, testkit.ContractInstance)
+	listing := []ingest.Conversation{testkit.FakeConversation(convA), testkit.FakeConversation(convB)}
+	if err := ci.SyncConversations(t.Context(), listing); err != nil {
+		t.Fatal(err)
+	}
+	keptA, keptB := convItems(t, rig, convA), convItems(t, rig, convB)
+	base.SetConversations(listing...)
+	base.SetExhaustiveListing(true)
+	f := &testkit.FakeExhaustiveConnector{FakeConnector: base}
+	listed, memberships := false, 0
+	f.SetCallHook(func(call testkit.FakeCall) {
+		switch call.Op {
+		case testkit.FakeOpConversations:
+			listed = true
+			if p := runnerPurge(t, ci); p.State != core.ConnectorPurgePending {
+				t.Fatalf("before listing: %+v", p)
+			}
+			requirePurgeRefs(t, rig, true, convA, convB, c)
+		case testkit.FakeOpMembership:
+			memberships++
+			if p := runnerPurge(t, ci); p.State != core.ConnectorPurgeDone || p.ConversationCount != 1 {
+				t.Fatalf("membership crossed purge barrier: %+v", p)
+			}
+			if _, exists := includedFlags(t, ci)[c]; exists {
+				t.Fatal("purged conversation survives into membership")
+			}
+		}
+	})
+	r := newRunner(t, rig, testkit.ContractInstance, f, connector.Settings{BackfillBudget: time.Hour})
+	requirePurgeCycleOK(t, r.Cycle(t.Context()))
+	if !listed || memberships != 2 {
+		t.Fatalf("observations: listing=%v memberships=%d", listed, memberships)
+	}
+	want := runnerPurge(t, ci)
+	if want.FixedAt.IsZero() || want.CompletedAt.IsZero() {
+		t.Fatal("missing durable fix/completion time")
+	}
+	requirePurgeRefs(t, rig, true)
+	requirePurgeRefs(t, rig, false)
+	if !reflect.DeepEqual(convItems(t, rig, convA), keptA) || !reflect.DeepEqual(convItems(t, rig, convB), keptB) {
+		t.Fatal("cutover changed retained items or IDs")
+	}
+
+	// A later exhaustive disappearance retains B, including its item IDs.
+	f.SetCallHook(nil)
+	f.SetConversations(testkit.FakeConversation(convA))
+	rig.Clock.Advance(time.Minute)
+	requirePurgeCycleOK(t, r.Cycle(t.Context()))
+	if runnerPurge(t, ci) != want || !reflect.DeepEqual(convItems(t, rig, convB), keptB) {
+		t.Fatal("done purge repeated on a later disappearance")
+	}
+
+	// A source reappearance starts with no old cursor, item or membership.
+	fresh := testkit.NewFakeExhaustiveConnector(testkit.WithFakeExhaustiveListing(true))
+	fresh.SetConversations(testkit.FakeConversation(c))
+	appendMessages(fresh.FakeConnector, c, userB, 99, 1)
+	fresh.SetCallHook(func(call testkit.FakeCall) {
+		if call.Op == testkit.FakeOpMembership {
+			st := ingestState(t, ci, c)
+			if st.Cursor != "" || st.BackfillComplete || st.FetchedCount != 0 || len(convItems(t, rig, c)) != 0 || len(testkit.MemberRows(t, ci, c)) != 0 {
+				t.Fatal("reappearance inherited purged state")
+			}
+		}
+	})
+	requirePurgeCycleOK(t, newRunner(t, rig, testkit.ContractInstance, fresh, connector.Settings{BackfillBudget: time.Hour}).Cycle(t.Context()))
+	if got := convItems(t, rig, c); len(got) != 1 || got[0].ExternalID != testkit.FakeExternalID(c, testkit.ContractMessageID(99)) {
+		t.Fatal("reappearance did not backfill the new source data")
+	}
+	if runnerPurge(t, ci) != want {
+		t.Fatal("reappearance replaced the done record")
+	}
+}
+
+// Combine the existing optional wrappers over one call log, without creating
+// another connector implementation or adding capabilities to the base fake.
+type purgeSelectingFake struct {
+	*testkit.FakeExhaustiveConnector
+	selector *testkit.FakeSelectingConnector
+}
+
+func (f *purgeSelectingFake) UseSelectionView(v ingest.SelectionView) { f.selector.UseSelectionView(v) }
+
+func withPurgeSelection(f *testkit.FakeExhaustiveConnector) *purgeSelectingFake {
+	return &purgeSelectingFake{f, &testkit.FakeSelectingConnector{FakeConnector: f.FakeConnector}}
+}
+
+func TestCycle_PurgeRequiresCurrentRecordedExhaustiveListing(t *testing.T) {
+	for _, mode := range []string{"nonexhaustive", "start failure", "listing failure", "missing listing", "malformed descriptor", "malformed identifier", "record failure"} {
+		t.Run(mode, func(t *testing.T) {
+			rig := testkit.NewConnectorRig(t)
+			observeRunnerPurge(t, rig)
+			seedPurgeConversations(t, rig, convA, convB)
+			f := testkit.NewFakeExhaustiveConnector(testkit.WithFakeExhaustiveListing(true))
+			f.SetConversations(testkit.FakeConversation(convA))
+			appendMessages(f.FakeConnector, convA, userA, 1, 1)
+			rejected := testkit.NewAdminSecret(t)
+			var diagnostics bytes.Buffer
+			failure := ingest.NewError(ingest.ClassSourceUnavailable, "")
+			switch mode {
+			case "nonexhaustive":
+				f.SetExhaustiveListing(false)
+			case "start failure":
+				f.SetError(testkit.FakeOpStartCycle, "", failure)
+			case "listing failure":
+				f.SetError(testkit.FakeOpConversations, "", failure)
+			case "missing listing":
+				execSQL(t, rig, `ALTER TABLE memberships RENAME TO purge_hidden_memberships`)
+				f.SetCallHook(func(c testkit.FakeCall) {
+					if c.Op == testkit.FakeOpEndCycle {
+						execSQL(t, rig, `ALTER TABLE purge_hidden_memberships RENAME TO memberships`)
+					}
+				})
+			case "malformed descriptor":
+				bad := testkit.FakeConversation(convA)
+				bad.Kind = ingest.ConversationKind(rejected.Reveal())
+				f.SetConversations(bad)
+			case "malformed identifier":
+				f.SetConversations(testkit.FakeConversation(rejected.Reveal() + "\x00"))
+			case "record failure":
+				execSQL(t, rig, `CREATE TRIGGER refuse_listing BEFORE UPDATE ON conversations BEGIN SELECT RAISE(ABORT, 'test refusal'); END`)
+			}
+			r := newRunner(t, rig, testkit.ContractInstance, withPurgeSelection(f), connector.Settings{BackfillBudget: time.Hour}, connector.WithLog(&diagnostics))
+			rep := r.Cycle(t.Context())
+			if rep.InstanceError != nil {
+				testkit.AssertNoSecrets(t, "listing error", []byte(rep.InstanceError.Error()), rejected)
+			}
+			testkit.AssertNoSecrets(t, "listing diagnostics", diagnostics.Bytes(), rejected)
+			testkit.AssertNoSecrets(t, "listing health", []byte(health(t, r.Instance()).ErrorDetail), rejected)
+			if (rep.InstanceError != nil) != (mode != "nonexhaustive") {
+				t.Fatalf("unexpected failure class for %s: %v", mode, rep.InstanceError)
+			}
+			p := runnerPurge(t, r.Instance())
+			encoded, err := json.Marshal(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			testkit.AssertNoSecrets(t, "purge record", encoded, rejected)
+			if p.State != core.ConnectorPurgePending || !p.FixedAt.IsZero() || countItems(t, rig, testkit.ContractInstance) != 2 {
+				t.Fatal("ineligible call fixed or deleted data")
+			}
+			requirePurgeRefs(t, rig, true, convA, convB)
+			if mode == "record failure" {
+				execSQL(t, rig, `DROP TRIGGER refuse_listing`)
+			}
+			// Reopen and rebuild: neither a captured true answer nor the old
+			// source object can supply evidence for this new false answer.
+			rig.Restart(t)
+			observeRunnerPurge(t, rig)
+			f = testkit.NewFakeExhaustiveConnector()
+			f.SetConversations(testkit.FakeConversation(convA))
+			appendMessages(f.FakeConnector, convA, userA, 1, 1)
+			r = newRunner(t, rig, testkit.ContractInstance, f, connector.Settings{BackfillBudget: time.Hour})
+			requirePurgeCycleOK(t, r.Cycle(t.Context()))
+			if runnerPurge(t, r.Instance()) != p || countItems(t, rig, testkit.ContractInstance) != 2 {
+				t.Fatal("restart reused stale eligibility")
+			}
+			f.SetExhaustiveListing(true)
+			requirePurgeCycleOK(t, r.Cycle(t.Context()))
+			if p := runnerPurge(t, r.Instance()); p.State != core.ConnectorPurgeDone || p.ConversationCount != 1 || countItems(t, rig, testkit.ContractInstance) != 1 {
+				t.Fatalf("current eligible call did not purge: %+v", p)
+			}
+		})
+	}
+}
+
+func TestCycle_PurgePopulationSurvivesRefusalAndRestart(t *testing.T) {
+	for _, mode := range []string{"direct refusal", "pending then restart", "empty population"} {
+		t.Run(mode, func(t *testing.T) {
+			rig := testkit.NewConnectorRig(t)
+			observeRunnerPurge(t, rig)
+			empty := mode == "empty population"
+			if !empty {
+				seedPurgeConversations(t, rig, convA)
+			}
+			makeRunner := func(exhaustive bool) (*connector.Runner, *testkit.FakeExhaustiveConnector) {
+				f := testkit.NewFakeExhaustiveConnector(testkit.WithFakeExhaustiveListing(exhaustive))
+				f.SetConversations(testkit.FakeConversation(convB))
+				appendMessages(f.FakeConnector, convB, userB, 2, 1)
+				appendMessages(f.FakeConnector, convA, userA, 1, 1)
+				return newRunner(t, rig, testkit.ContractInstance, f, connector.Settings{BackfillBudget: time.Hour}), f
+			}
+			r, f := makeRunner(mode == "direct refusal")
+			if mode != "direct refusal" {
+				requirePurgeCycleOK(t, r.Cycle(t.Context()))
+				if runnerPurge(t, r.Instance()).State != core.ConnectorPurgePending {
+					t.Fatal("nonexhaustive cycle did not stay pending")
+				}
+				rig.Restart(t)
+				observeRunnerPurge(t, rig)
+				r, f = makeRunner(true)
+			}
+			if empty {
+				f.SetConversations()
+			}
+			at := rig.Clock.Now()
+			requirePurgeCycleOK(t, r.Cycle(t.Context()))
+			p := runnerPurge(t, r.Instance())
+			if empty {
+				if p.State != core.ConnectorPurgeDone || p.ConversationCount != 0 || !p.CompletedAt.Equal(at) || countItems(t, rig, testkit.ContractInstance) != 1 {
+					t.Fatalf("newcomer in empty population was purged: %+v", p)
+				}
+				requirePurgeRefs(t, rig, true)
+				return
+			}
+			if p.State != core.ConnectorPurgePending || p.RefusedPopulationSize != 1 || !p.RefusedAt.Equal(at) || !p.FixedAt.IsZero() {
+				t.Fatalf("refusal: %+v", p)
+			}
+			requirePurgeRefs(t, rig, true, convA)
+			if countItems(t, rig, testkit.ContractInstance) != 2 {
+				t.Fatal("refusal lost A or prevented normal B ingest")
+			}
+			// An ineligible cycle keeps the saved refusal time and still ingests.
+			f.SetExhaustiveListing(false)
+			appendMessages(f.FakeConnector, convB, userB, 3, 1)
+			rig.Clock.Advance(time.Minute)
+			requirePurgeCycleOK(t, r.Cycle(t.Context()))
+			if runnerPurge(t, r.Instance()) != p || countItems(t, rig, testkit.ContractInstance) != 3 {
+				t.Fatal("pending refusal blocked ingest or changed its saved evidence")
+			}
+			rig.Restart(t)
+			observeRunnerPurge(t, rig)
+			r, f = makeRunner(true)
+			if runnerPurge(t, r.Instance()) != p {
+				t.Fatal("refusal changed across reopen")
+			}
+			requirePurgeRefs(t, rig, true, convA)
+			f.SetConversations(testkit.FakeConversation(convA))
+			requirePurgeCycleOK(t, r.Cycle(t.Context()))
+			p = runnerPurge(t, r.Instance())
+			if p.State != core.ConnectorPurgeDone || p.ConversationCount != 0 || !p.RefusedAt.IsZero() || p.RefusedPopulationSize != 0 || countItems(t, rig, testkit.ContractInstance) != 3 {
+				t.Fatalf("safe listing did not clear refusal while keeping newcomers: %+v", p)
+			}
+			requirePurgeRefs(t, rig, true)
+		})
+	}
+}
+
+func TestCycle_PurgeRequiresCapabilityIncludingJSONL(t *testing.T) {
+	for _, reports := range []bool{false, true} {
+		t.Run(map[bool]string{false: "ordinary", true: "credential and tenant only"}[reports], func(t *testing.T) {
+			rig := testkit.NewConnectorRig(t)
+			seedPurgeConversations(t, rig, convA, convB)
+			f := testkit.NewFakeConnector(testkit.WithFakeExhaustiveListing(true))
+			if reports {
+				f.SetCredentialReports(ingest.CredentialReport{Credential: testkit.SecretsTokenKey, State: ingest.CredentialStateOK})
+				f.SetTenant("purge-compatibility-tenant")
+			}
+			f.SetConversations(testkit.FakeConversation(convA))
+			appendMessages(f, convA, userA, 1, 1)
+			r := newRunner(t, rig, testkit.ContractInstance, f, connector.Settings{BackfillBudget: time.Hour})
+			requirePurgeCycleOK(t, r.Cycle(t.Context()))
+			if _, exists, err := r.Instance().Purge(t.Context()); err != nil || exists {
+				t.Fatalf("non-opted-in purge: exists=%v err=%v", exists, err)
+			}
+			if countItems(t, rig, testkit.ContractInstance) != 2 {
+				t.Fatal("non-opted-in instance deleted retained data")
+			}
+		})
+	}
+	t.Run("jsonl", func(t *testing.T) {
+		h := testkit.Load(t, testkit.Options{JSONL: &testkit.JSONLOptions{}})
+		before := h.JSONL.Items(t)
+		h.JSONL.Restart(t)
+		requirePurgeCycleOK(t, h.JSONL.Cycle(t))
+		if _, exists, err := h.JSONL.Instance().Purge(t.Context()); err != nil || exists {
+			t.Fatalf("JSONL purge: exists=%v err=%v", exists, err)
+		}
+		if !reflect.DeepEqual(h.JSONL.Items(t), before) {
+			t.Fatal("JSONL restart changed existing items")
+		}
+	})
 }

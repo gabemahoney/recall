@@ -104,10 +104,8 @@ import (
 // refused or done purge deletes nothing.
 var ErrConnectorPurgeNotRunning = errors.New("store: the instance has no running Cutover Purge")
 
-// connectorPurgeRunning is connector_purges.state once the purge's
-// unfinished set is fixed. Migration 022 leaves the states to the
-// application.
-const connectorPurgeRunning = "running"
+// connectorPurgeRunning is the fixed, unfinished lifecycle state.
+const connectorPurgeRunning = ConnectorPurgeStateRunning
 
 // ConnectorPurgeBatch reports one RunConnectorPurgeBatch call.
 type ConnectorPurgeBatch struct {

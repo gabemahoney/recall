@@ -71,9 +71,9 @@ behaves as described.
 - **`ingest.ExhaustiveLister`**: `ConversationsExhaustive() bool` reports whether
   this cycle's last successful `Conversations` call listed every conversation
   visible through the instance's source; false before a successful listing
-  this cycle. Implementing it is the explicit opt-in contract for Cutover Purge;
-  Credential reporting or Tenant binding alone does not opt in. Only the
-  interface is declared: there is no runner caller or connector implementation.
+  this cycle. Implementing it explicitly opts into the
+  [Cutover Purge](ingester-core.md#cutover-purge); Credential reporting or
+  Tenant binding alone does not opt in.
 - **`ingest.PosterChangeReporter`**: `ChangedPosters` returns the native IDs
   of posters whose state changed since `Posters` last reported them. The
   runner calls it once per cycle, after `Membership`, only when the refresh

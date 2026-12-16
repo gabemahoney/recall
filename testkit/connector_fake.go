@@ -47,6 +47,10 @@ package testkit
 //     view hook (ingest.ConversationSelector): it logs each hand-over
 //     and keeps the view (TakeViews); the plain fake has no such hook,
 //     so the runner builds no view for it.
+//     FakeExhaustiveConnector explicitly opts into the Cutover Purge;
+//     WithFakeExhaustiveListing and SetExhaustiveListing script its answer.
+//     FakeExhaustiveReauthConnector adds that capability to the existing
+//     reauthentication fake. The plain fake never implements ExhaustiveLister.
 //   - SetCallHook runs a test function after each contract call is
 //     logged (and any rate limit reported), so a test can read state in
 //     the middle of a cycle.
@@ -99,6 +103,9 @@ const (
 	FakeOpCredentialReports FakeOp = "CredentialReports"
 	// FakeOpBindTenant observes a completed callback without counting a request.
 	FakeOpBindTenant FakeOp = "BindTenant"
+	// FakeOpConversationsExhaustive observes the opted-in listing answer,
+	// without counting a source request.
+	FakeOpConversationsExhaustive FakeOp = "ConversationsExhaustive"
 )
 
 // FakeCall is one logged contract call.
@@ -148,6 +155,10 @@ type FakeConnector struct {
 	tenantCandidate   string
 	tenantScripted    bool
 	tenantBindings    []FakeTenantBinding
+	// The listing answer is captured with each Conversations call, even a
+	// failed one, so tests can prove that success is independently required.
+	exhaustiveListing bool
+	lastExhaustive    bool
 
 	// observer is the runner's rate-limit report (ObserveRateLimits).
 	observer func(*ingest.Error)
@@ -221,6 +232,21 @@ func WithFakeCredentialReports(reports ...ingest.CredentialReport) FakeConnector
 // callback's validation. The reauthentication/selection wrappers inherit it.
 func WithFakeTenant(tenantID string) FakeConnectorOption {
 	return func(f *FakeConnector) { f.SetTenant(tenantID) }
+}
+
+// WithFakeExhaustiveListing scripts the answer captured by Conversations.
+// Only an explicit exhaustive wrapper exposes the capability; this option
+// alone never opts a plain FakeConnector into the Cutover Purge.
+func WithFakeExhaustiveListing(exhaustive bool) FakeConnectorOption {
+	return func(f *FakeConnector) { f.SetExhaustiveListing(exhaustive) }
+}
+
+// SetExhaustiveListing changes the answer for subsequent Conversations calls.
+// It does not change the evidence captured by a call that has already returned.
+func (f *FakeConnector) SetExhaustiveListing(exhaustive bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.exhaustiveListing = exhaustive
 }
 
 // FakeExternalIDReversed is a composition other than the core's
@@ -506,11 +532,13 @@ func (f *FakeConnector) StartCycle(ctx context.Context) error {
 
 // Conversations returns the scripted conversations.
 func (f *FakeConnector) Conversations(context.Context) ([]ingest.Conversation, error) {
-	if err := f.record(FakeCall{Op: FakeOpConversations}); err != nil {
-		return nil, err
-	}
+	err := f.record(FakeCall{Op: FakeOpConversations})
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.lastExhaustive = f.exhaustiveListing
+	if err != nil {
+		return nil, err
+	}
 	return append([]ingest.Conversation(nil), f.conversations...), nil
 }
 
@@ -671,6 +699,65 @@ func parseFakeCursor(c string) (int, error) {
 		return 0, fmt.Errorf("fake connector: cursor %q", c)
 	}
 	return strconv.Atoi(strings.TrimPrefix(c, fakeCursorPrefix))
+}
+
+// ---------------------------------------------------------------------
+// Exhaustive listing
+// ---------------------------------------------------------------------
+
+// FakeExhaustiveConnector opts into ingest.ExhaustiveLister without adding
+// optional methods to the base fake. Its default answer is false; script it
+// with WithFakeExhaustiveListing or SetExhaustiveListing. All other fake
+// options, errors, clocks and call hooks retain their existing behavior.
+type FakeExhaustiveConnector struct {
+	*FakeConnector
+}
+
+var _ ingest.ExhaustiveLister = (*FakeExhaustiveConnector)(nil)
+
+// NewFakeExhaustiveConnector constructs an explicitly opted-in fake.
+func NewFakeExhaustiveConnector(opts ...FakeConnectorOption) *FakeExhaustiveConnector {
+	return &FakeExhaustiveConnector{FakeConnector: NewFakeConnector(opts...)}
+}
+
+// ConversationsExhaustive returns the answer captured by the latest listing
+// call, logs the observation and runs SetCallHook without counting a request.
+func (f *FakeExhaustiveConnector) ConversationsExhaustive() bool {
+	return f.exhaustiveAnswer()
+}
+
+func (f *FakeConnector) exhaustiveAnswer() bool {
+	c := FakeCall{Op: FakeOpConversationsExhaustive}
+	f.mu.Lock()
+	f.calls = append(f.calls, c)
+	answer, hook := f.lastExhaustive, f.callHook
+	f.mu.Unlock()
+	if hook != nil {
+		hook(c)
+	}
+	return answer
+}
+
+// FakeExhaustiveReauthConnector retains FakeReauthConnector's behavior and
+// adds only ExhaustiveLister. Neither capability is added to the base fake.
+type FakeExhaustiveReauthConnector struct {
+	*FakeReauthConnector
+}
+
+var (
+	_ ingest.ExhaustiveLister = (*FakeExhaustiveReauthConnector)(nil)
+	_ ingest.Reauthenticator  = (*FakeExhaustiveReauthConnector)(nil)
+)
+
+// NewFakeExhaustiveReauthConnector builds an opted-in reauthentication fake.
+func NewFakeExhaustiveReauthConnector(opts ...FakeConnectorOption) *FakeExhaustiveReauthConnector {
+	return &FakeExhaustiveReauthConnector{FakeReauthConnector: NewFakeReauthConnector(opts...)}
+}
+
+// ConversationsExhaustive shares the exhaustive fake's captured answer and
+// observation hook; Reauthenticate keeps its normal script and call logging.
+func (f *FakeExhaustiveReauthConnector) ConversationsExhaustive() bool {
+	return f.exhaustiveAnswer()
 }
 
 // ---------------------------------------------------------------------

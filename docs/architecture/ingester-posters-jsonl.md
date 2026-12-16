@@ -91,8 +91,10 @@ transaction:
   completeness.
 
 Joins and leaves are the current flag flipping; a rejoiner reuses its row,
-and rows are never deleted. Members that became current join the observed
-set for the next poster refresh.
+and members that became current join the observed set for the next poster
+refresh. Only the [Cutover Purge](ingester-core.md#cutover-purge) deletes
+membership rows and conversation records; posters and names remain
+([persistence lifetimes](ingester-persistence.md#lifetimes)).
 
 **A failed read with no report leaves rows unchanged.** The zero report, an
 invalid report, or a cycle failing at `StartCycle`, the selection view or
