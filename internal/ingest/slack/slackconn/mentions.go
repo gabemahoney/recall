@@ -62,7 +62,7 @@ func (c *Connector) RenderMessage(ctx context.Context, m ingest.Message) (string
 	}
 	names := make(map[string]string, len(ids))
 	for _, id := range ids {
-		name, err := c.userName(ctx, id)
+		name, err := c.userName(ctx, id, lookupForFetch)
 		if err != nil {
 			return "", err
 		}

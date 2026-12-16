@@ -24,7 +24,9 @@ package slackconn_test
 //   - a thread Slack no longer has (thread_not_found on its replies) is
 //     dropped: the backfill completes with no error and its replies are
 //     neither stored nor counted.
-//   - sustained capped traffic, including whole multi-page threads,
+//   - history failover preserves durable bounds and stored items; terminal
+//     errors and exhausted Readers leave progress unchanged;
+//   - sustained capped traffic across Readers, including whole multi-page threads,
 //     full poster refreshes, retries and a rescan, preserves membership
 //     freshness at every injected-time boundary within the cycle budget.
 //
@@ -42,6 +44,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/url"
 	"reflect"
 	"slices"
 	"sort"
@@ -517,21 +521,183 @@ func TestBackfill_ThreadSlackNoLongerHasIsDropped(t *testing.T) {
 	wantFetchedEqualsStored(t, s, fakeslack.ChannelPublic, wantStored(t, s, fakeslack.ChannelPublic, 0))
 }
 
+func TestBackfill_HistoryFailoverKeepsDurablePosition(t *testing.T) {
+	t.Parallel()
+	const first, peer = testkit.SecretsTokenKey, testkit.SecretsTokenKeyOther
+	const method = fakeslack.MethodConversationsHistory
+	for _, tc := range []struct {
+		name     string
+		fault    fakeslack.TokenFault
+		want     ingest.ErrorClass
+		peerHeld bool
+	}{
+		{name: "revoked"},
+		{name: "subject", fault: fakeslack.TokenFault{Error: "access_denied"}},
+		{name: "held", fault: fakeslack.TokenFault{Status: http.StatusTooManyRequests, Error: fakeslack.ErrRateLimited}},
+		{name: "holds only", fault: fakeslack.TokenFault{Error: fakeslack.ErrRateLimited}, peerHeld: true, want: ingest.ClassRateLimited},
+		{name: "mixed", fault: fakeslack.TokenFault{Error: "access_denied"}, peerHeld: true, want: ingest.ClassConversationUnavailable},
+		{name: "HTTP 503", fault: fakeslack.TokenFault{Status: http.StatusServiceUnavailable, Error: "internal_error"}, want: ingest.ClassSourceUnavailable},
+		{name: "internal", fault: fakeslack.TokenFault{Error: "internal"}, want: ingest.ClassInternal},
+		{name: "undecodable", want: ingest.ClassMalformedSource},
+		{name: "network", want: ingest.ClassSourceUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			scenario := fakeslack.WithChannelReaders(fakeslack.DefaultScenario())
+			var hook hookTransport
+			o := multiCycleOptions()
+			o.NoRescan, o.Readers, o.Fake.Scenario = true, testkit.SlackChannelReaders(), &scenario
+			o.Settings.BackfillBudget = slackconn.RateWindow
+			o.Client = func(c *slackconn.ClientConfig) {
+				if c.TokenKey == first {
+					hook.install(c)
+				}
+			}
+			s := loadSlack(t, o)
+			var saved core.ConnectorIngestState
+			var items map[string]coretype.Item
+			var marks []ingest.ThreadMark
+			var bounds [2]string
+			calls, cut := 0, 0
+			seconds := fmt.Sprint(int((3 * slackconn.RateWindow).Seconds()))
+			hook.set(func(m string, form url.Values) *http.Response {
+				if m != method || form.Get("channel") != fakeslack.ChannelPublic {
+					return nil
+				}
+				calls++
+				if calls != 2 {
+					return nil
+				}
+				saved, _ = s.IngestState(t, fakeslack.ChannelPublic)
+				items = storedIn(t, s, fakeslack.ChannelPublic)
+				var err error
+				marks, err = s.Instance().ThreadMarks(t.Context(), fakeslack.ChannelPublic, time.Unix(0, 0), s.Clock.Now())
+				if err != nil {
+					t.Fatal("read pre-failure thread marks")
+				}
+				bounds = [2]string{form.Get("oldest"), form.Get("latest")}
+				cut = s.Fake.Total()
+				switch tc.name {
+				case "revoked":
+					s.Fake.RevokeNamedToken(t, first)
+				case "network", "undecodable":
+					hook.next = faultTransport{method: method, fail: tc.name == "network"}
+				default:
+					fault := tc.fault
+					fault.RetryAfter = &seconds
+					s.Fake.SetTokenFault(t, first, method, fakeslack.ChannelPublic, fault)
+				}
+				if tc.peerHeld {
+					s.Fake.TokenFaultNext(t, peer, method, fakeslack.ChannelPublic, 1,
+						fakeslack.TokenFault{Status: http.StatusTooManyRequests, Error: fakeslack.ErrRateLimited, RetryAfter: &seconds})
+				}
+				return nil
+			})
+			rep := s.Cycle(t)
+			reqs := s.Fake.Requests()
+			after, _ := s.IngestState(t, fakeslack.ChannelPublic)
+			assertHistoryNoSecrets(t, s, rep, reqs, saved, after, items, marks)
+			if saved.Cursor == "" || len(items) == 0 || calls < 2 {
+				t.Fatal("premise: failure must follow a durable history page")
+			}
+			initial := requestsOf(reqs[:cut], method, fakeslack.ChannelPublic)
+			// Fixed vectors are covered by ReaderRank; neither expectation is
+			// calculated with production ranking or inferred from the failure.
+			if len(initial) != 1 || initial[0].TokenName != first || initial[0].Latest == bounds[1] {
+				t.Fatal("premise: first-ranked Reader must advance the history bound before failure")
+			}
+			attempts := requestsOf(reqs[cut:], method, fakeslack.ChannelPublic)
+			if tc.want == "" {
+				if rep.InstanceError != nil || len(rep.ConversationErrors) != 0 || len(attempts) < 2 || attempts[0].TokenName != first || attempts[1].TokenName != peer {
+					t.Fatalf("ordered failover missing: report %+v, attempts %+v", rep, attempts)
+				}
+				if attempts[0].Oldest != bounds[0] || attempts[0].Latest != bounds[1] || attempts[1].Oldest != bounds[0] || attempts[1].Latest != bounds[1] {
+					t.Fatal("history failover reset its timestamp bounds")
+				}
+				for _, q := range reqs[cut:] {
+					if q.Channel == fakeslack.ChannelPublic && (q.Method == method || tc.name != "held" && q.Method == fakeslack.MethodConversationsReplies) && q.Seq > attempts[0].Seq && q.TokenName != peer {
+						t.Fatal("excluded/held Reader was reused during the cycle")
+					}
+				}
+				if tc.name == "subject" {
+					start := s.Fake.Total()
+					if _, err := s.Connector.Fetch(t.Context(), fakeslack.ChannelPrivate, ""); err != nil {
+						t.Fatal("subject refusal spread to another conversation")
+					}
+					wantFetchingReader(t, s, s.Fake.Requests()[start:], fakeslack.ChannelPrivate, first)
+				}
+			} else {
+				if rep.InstanceError != nil || ingest.ErrorClass(after.LastErrorClass) != tc.want || after.Cursor != saved.Cursor || after.FetchedCount != saved.FetchedCount || !reflect.DeepEqual(storedIn(t, s, fakeslack.ChannelPublic), items) {
+					t.Fatalf("failed page changed durable progress: before %+v, after %+v, report %+v", saved, after, rep)
+				}
+				gotMarks, err := s.Instance().ThreadMarks(t.Context(), fakeslack.ChannelPublic, time.Unix(0, 0), s.Clock.Now())
+				if err != nil || !reflect.DeepEqual(gotMarks, marks) {
+					t.Fatal("failed history changed thread marks")
+				}
+				if !tc.peerHeld {
+					for _, q := range attempts {
+						if q.TokenName != first {
+							t.Fatal("terminal error tried a peer")
+						}
+					}
+				}
+				start, now := s.Fake.Total(), s.Clock.Now()
+				result, err := s.Connector.Fetch(t.Context(), fakeslack.ChannelPublic, saved.Cursor)
+				assertHistoryNoSecrets(t, s, result, err)
+				if ingest.ClassOf(err) != tc.want || !reflect.DeepEqual(result, ingest.FetchResult{}) {
+					t.Fatal("failed Fetch returned progressed cursor, messages or marks")
+				}
+				if tc.peerHeld && (s.Fake.Total() != start || !s.Clock.Now().Equal(now)) {
+					t.Fatal("exhausted held candidates waited or sent again")
+				}
+			}
+			for _, q := range reqs {
+				if q.Method == method && q.Cursor != "" {
+					t.Fatal("history transferred a token paging cursor")
+				}
+			}
+			// Heal faults without changing stored position; every pre-failure
+			// item keeps its internal identity after completion and retry.
+			hook.set(nil)
+			hook.next = nil
+			s.Fake.ClearTokenFault(t, first, method, fakeslack.ChannelPublic)
+			// The healthy peer can finish without restoring the revoked token.
+			if tc.name != "revoked" {
+				s.Clock.Advance(3 * slackconn.RateWindow)
+			}
+			backfillAll(t, s, 60, nil)
+			for _, ch := range allowlisted {
+				wantFetchedEqualsStored(t, s, ch, wantStored(t, s, ch, 0))
+			}
+			completed := storedIn(t, s, fakeslack.ChannelPublic)
+			assertHistoryNoSecrets(t, s, completed)
+			for id, item := range items {
+				if !reflect.DeepEqual(completed[id], item) {
+					t.Fatal("retry changed an existing item's identity or contents")
+				}
+			}
+		})
+	}
+}
+
 func TestBackfill_CappedLoadKeepsMembershipFresh(t *testing.T) {
 	t.Parallel()
 	historyTier, _ := slackconn.TierOf(slackconn.MethodConversationsHistory)
 	replyTier, _ := slackconn.TierOf(slackconn.MethodConversationsReplies)
 	replyPages := 2*replyTier.Cap() + 1
-	sc := fakeslack.RateScenario(historyTier.Cap()+1, replyPages)
+	sc := fakeslack.WithChannelReaders(fakeslack.RateScenario(2*historyTier.Cap()+1, replyPages))
 	channels := append(append([]string{}, allowlisted...), fakeslack.RateChannels...)
 	sort.Strings(channels)
 	o := multiCycleOptions()
 	o.Fake.Scenario = &sc
+	o.Readers = testkit.SlackChannelReaders()
 	o.Settings.BackfillBudget = slackconn.RateWindow
 	o.Settings.PosterRefreshPeriod = 0 // include full directory work in every cycle
 	s := loadSlack(t, o)
 	for _, ch := range channels {
-		s.Fake.AddMember(t, ch, fakeslack.UserBot)
+		for _, reader := range o.Readers {
+			s.Fake.AddMember(t, ch, reader.UserID)
+		}
 	}
 	// Establish real successful snapshots before measuring age. Gating only
 	// message emission leaves all history to backfill under observation.
@@ -543,8 +709,22 @@ func TestBackfill_CappedLoadKeepsMembershipFresh(t *testing.T) {
 	}
 	s.Gate.Open()
 	s.Fake.AdvancePhase(t)
-	s.Fake.RateLimitNext(t, slackconn.MethodConversationsHistory, 1, 1)
-	s.Fake.RateLimitNext(t, slackconn.MethodConversationsReplies, 1, 1)
+	const first, peer = testkit.SecretsTokenKey, testkit.SecretsTokenKeyOther
+	normal := map[string]string{}
+	for _, q := range s.Fake.Requests() {
+		if q.Method == fakeslack.MethodConversationsMembers {
+			normal[q.Channel] = q.TokenName
+		}
+	}
+	if len(normal) != len(channels) || normal[fakeslack.ChannelPublic] != first || normal[fakeslack.ChannelPrivate] != first {
+		t.Fatal("premise: complete membership choices must agree with the fixed channel rank expectations")
+	}
+	holdDuration := 4 * slackconn.RateWindow
+	seconds, zero := fmt.Sprint(int(holdDuration.Seconds())), "0"
+	s.Fake.TokenFaultNext(t, first, slackconn.MethodConversationsHistory, fakeslack.ChannelPublic, 1,
+		fakeslack.TokenFault{Status: http.StatusTooManyRequests, Error: fakeslack.ErrRateLimited, RetryAfter: &seconds})
+	s.Fake.TokenFaultNext(t, first, slackconn.MethodConversationsReplies, fakeslack.ChannelPublic, 1,
+		fakeslack.TokenFault{Status: http.StatusOK, Error: fakeslack.ErrRateLimited, RetryAfter: &zero})
 
 	// Cycle budget arithmetic: T <= membership/poster/poll work + backfill
 	// budget + one in-flight Fetch. One thread remains one whole Fetch.
@@ -564,7 +744,11 @@ func TestBackfill_CappedLoadKeepsMembershipFresh(t *testing.T) {
 		lastStamp[ch] = snapshot(t, s, ch).LastSuccessfulAt
 	}
 	samples, maxAge := 0, time.Duration(0)
+	storedDuringHold := false
 	observe := func(now time.Time) {
+		if s.Connector.ReaderClient(first).HoldUntil(slackconn.MethodConversationsHistory).After(now) && s.StoredCount(t, fakeslack.ChannelPublic) > 0 {
+			storedDuringHold = true
+		}
 		for _, ch := range channels {
 			snap := snapshot(t, s, ch)
 			age := now.Sub(snap.LastSuccessfulAt)
@@ -684,42 +868,78 @@ func TestBackfill_CappedLoadKeepsMembershipFresh(t *testing.T) {
 
 	reqs := s.Fake.Requests()
 	assertHistoryNoSecrets(t, s, reqs, s.RequestCounts(t))
-	byMethod := map[string][]time.Time{}
+	bySender := map[requestIdentity][]time.Time{}
 	failures := map[string]int{}
+	var heldAt time.Time
 	for i, q := range reqs {
-		if q.TokenName != testkit.SecretsTokenKey || q.UserID != fakeslack.UserBot {
+		if q.TokenName != first && q.TokenName != peer || q.TokenName == first && q.UserID != fakeslack.UserBot || q.TokenName == peer && q.UserID != fakeslack.UserDMBotPrivate {
 			t.Fatalf("request attributed to %q/%q; want the configured Reader bot", q.TokenName, q.UserID)
 		}
-		byMethod[q.Method] = append(byMethod[q.Method], q.At)
-		if q.Status == 429 {
+		id := requestIdentity{q.TokenName, q.Method}
+		bySender[id] = append(bySender[id], q.At)
+		if q.Status == http.StatusTooManyRequests || q.Error == fakeslack.ErrRateLimited {
 			failures[q.Method]++
-			if i+1 >= len(reqs) || reqs[i+1].Method != q.Method || reqs[i+1].Status != 200 || reqs[i+1].Channel != q.Channel || reqs[i+1].TS != q.TS || reqs[i+1].Cursor != q.Cursor {
-				t.Fatalf("%s: injected 429 was not followed by its successful retry", q.Method)
+			if q.Method == slackconn.MethodConversationsHistory {
+				heldAt = q.At
+			}
+			if i+1 >= len(reqs) || reqs[i+1].TokenName != peer || reqs[i+1].Method != q.Method || reqs[i+1].Status != http.StatusOK || reqs[i+1].Error != "" || reqs[i+1].Channel != q.Channel || reqs[i+1].TS != q.TS || reqs[i+1].Cursor != "" || reqs[i+1].Oldest != q.Oldest || reqs[i+1].Latest != q.Latest {
+				t.Fatalf("%s: injected limit was not followed by a successful peer retry with the same bounds", q.Method)
 			}
 		}
 	}
-	for method, times := range byMethod {
-		tier, ok := slackconn.TierOf(method)
+	peerDuringHold, otherMethodDuringHold, normalAfterHold := false, false, false
+	for _, q := range reqs {
+		if q.At.After(heldAt) && q.At.Before(heldAt.Add(holdDuration)) {
+			if q.TokenName == first && q.Method == slackconn.MethodConversationsHistory {
+				t.Fatal("held Reader sent another history request")
+			}
+			peerDuringHold = peerDuringHold || q.TokenName == peer && q.Method == slackconn.MethodConversationsHistory && q.Status == http.StatusOK
+			otherMethodDuringHold = otherMethodDuringHold || q.TokenName == first && q.Method == slackconn.MethodConversationsReplies && q.Status == http.StatusOK && q.Error == ""
+		}
+		if !q.At.Before(heldAt.Add(holdDuration)) && (q.Method == slackconn.MethodConversationsHistory || q.Method == slackconn.MethodConversationsReplies) {
+			normalAfterHold = true
+			if q.TokenName != normal[q.Channel] {
+				t.Fatal("ordinary cap wait changed the normal Reader choice")
+			}
+		}
+	}
+	if heldAt.IsZero() || !peerDuringHold || !otherMethodDuringHold || !storedDuringHold || !normalAfterHold {
+		t.Fatal("missing live-hold ingest, peer traffic, independent-method traffic or resumed normal routing")
+	}
+	for id, times := range bySender {
+		tier, ok := slackconn.TierOf(id.method)
 		if !ok || testkit.MaxInRollingWindow(times, slackconn.RateWindow) > tier.Cap() {
-			t.Errorf("%s: maximum rolling count %d exceeds derived cap %d", method, testkit.MaxInRollingWindow(times, slackconn.RateWindow), tier.Cap())
+			t.Errorf("%s/%s: maximum rolling count %d exceeds derived cap %d", id.reader, id.method, testkit.MaxInRollingWindow(times, slackconn.RateWindow), tier.Cap())
 		}
 	}
 	for _, method := range []string{slackconn.MethodConversationsHistory, slackconn.MethodConversationsReplies} {
 		tier, _ := slackconn.TierOf(method)
-		times := byMethod[method]
 		// Count disjoint saturated windows anchored at actual requests.
-		saturated, end := 0, time.Time{}
-		for i, at := range times {
-			if !at.Before(end) && i+tier.Cap() <= len(times) && times[i+tier.Cap()-1].Before(at.Add(slackconn.RateWindow)) {
-				saturated++
-				end = at.Add(slackconn.RateWindow)
+		saturated, total := 0, 0
+		for _, reader := range o.Readers {
+			times := bySender[requestIdentity{reader.Key, method}]
+			if len(times) == 0 {
+				t.Fatalf("Reader %s sent no %s", reader.Key, method)
 			}
+			total += len(times)
+			end := time.Time{}
+			binding := 0
+			for i, at := range times {
+				if !at.Before(end) && i+tier.Cap() <= len(times) && times[i+tier.Cap()-1].Before(at.Add(slackconn.RateWindow)) {
+					binding++
+					end = at.Add(slackconn.RateWindow)
+				}
+			}
+			if method == slackconn.MethodConversationsHistory && binding == 0 {
+				t.Fatalf("Reader %s never reached its history cap", reader.Key)
+			}
+			saturated += binding
 		}
 		if failures[method] != 1 || saturated < 3 {
 			t.Errorf("%s: want retry and binding cap across several windows; requests %d, 429s %d, saturated windows %d, cap %d",
-				method, len(times), failures[method], saturated, tier.Cap())
+				method, total, failures[method], saturated, tier.Cap())
 		}
-		t.Logf("%s: %d attempts, %d saturated disjoint windows at derived cap %d", method, len(times), saturated, tier.Cap())
+		t.Logf("%s: %d attempts, %d saturated sender windows at derived cap %d", method, total, saturated, tier.Cap())
 	}
 	// The long thread's first read stays contiguous across all reply pages
 	// and crosses a cap wait; membership cannot run in the middle of Fetch.

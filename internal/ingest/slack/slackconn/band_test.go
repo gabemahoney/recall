@@ -29,8 +29,8 @@ package slackconn_test
 //   - D equal to the horizon (the default): every history request is the
 //     per-cycle read of the newest D or the rescan's window read, and no
 //     band request is sent;
-//   - a band thread step failed by Slack's `ratelimited` answer is
-//     resumed on the next cycle, and the late reply lands;
+//   - a held Reader fails over immediately; with every Reader held, the
+//     pending thread resumes only after explicit hold expiry;
 //   - a first reply to a top-level message in the band that had none
 //     when it was fetched (a variant scenario, bandFirstReplyScenario),
 //     so it has no thread mark: it is lexically findable by the rescan
@@ -46,9 +46,9 @@ package slackconn_test
 //     bounds on the next cycle and across a restart, and the late reply
 //     lands; after a restart that raises D to the horizon it is dropped
 //     and no band request follows;
-//   - a Reader failure on a reply continuation leaves the cursor, thread
-//     mark and stored items unchanged, with no peer takeover; a restart
-//     retries the complete thread on the same Reader.
+//   - a Reader failure on a reply continuation restarts on a peer with
+//     original bounds; exhaustion and terminal failures preserve the cursor,
+//     mark and stored items until recovery.
 //
 // Bounds come from the configured rescan period, rescan window, D and
 // horizon and config.DefaultConnectorCycleInterval.
@@ -376,56 +376,17 @@ func TestBand_NoBandRequestWhenDIsTheHorizon(t *testing.T) {
 
 func TestBand_RateLimitedStepResumesOnTheNextCycle(t *testing.T) {
 	t.Parallel()
-	s := bandRescanned(t, testkit.SlackOptions{Readers: testkit.SlackChannelReaders()})
-	chosen := wantFetchingReader(t, s, s.Fake.Requests(), fakeslack.ChannelPublic, "")
-	root := s.Fake.MustTS(t, fakeslack.MsgThreadBetween)
-	postLateReply(t, s)
-
-	// Every cycle up to the one the band is due in, then that one with
-	// Slack's rate-limit answer on the channel's conversations.replies:
-	// the band reads its history, then stops at the late reply's thread.
-	period := s.Config.Slack.RescanPeriod
-	for elapsed := time.Duration(0); elapsed+config.DefaultConnectorCycleInterval < period; elapsed += config.DefaultConnectorCycleInterval {
-		nextCycle(t, s)
-	}
-	s.Fake.SetTokenFault(t, chosen, fakeslack.MethodConversationsReplies, fakeslack.ChannelPublic, fakeslack.TokenFault{Error: fakeslack.ErrRateLimited})
-	s.Clock.Advance(config.DefaultConnectorCycleInterval)
-	n := len(s.Fake.Requests())
-	limited := s.Cycle(t)
-	reqs := s.Fake.Requests()[n:]
-	s.Fake.ClearTokenFault(t, chosen, fakeslack.MethodConversationsReplies, fakeslack.ChannelPublic)
-	wantFetchingReader(t, s, reqs, fakeslack.ChannelPublic, chosen)
-	assertHistoryNoSecrets(t, s, limited, s.RequestCounts(t))
-
-	if err := limited.ConversationErrors[fakeslack.ChannelPublic]; err == nil || ingest.ClassOf(err) != ingest.ClassRateLimited {
-		t.Fatalf("premise: the limited cycle's %s error %v; want rate_limited", fakeslack.ChannelPublic, err)
-	}
-	if len(requestsOf(bandHistory(t, s, reqs), fakeslack.MethodConversationsHistory, fakeslack.ChannelPublic)) == 0 {
-		t.Fatalf("premise: the limited cycle read no band history of %s", fakeslack.ChannelPublic)
-	}
-	if b := bandReplies(t, s, reqs); len(b) != 1 || b[0].TS != root || b[0].Error != fakeslack.ErrRateLimited {
-		t.Fatalf("premise: the limited cycle's band replies calls %+v; want one for %s answered %s", b, root, fakeslack.ErrRateLimited)
-	}
-	if got := lexicalIDs(t, s, fakeslack.MessageToken(bandLateReply)); len(got) != 0 {
-		t.Errorf("late reply found %v after the limited cycle; want nothing yet", got)
-	}
-
-	// The next cycle resumes the band at its thread step, though no new
-	// re-read is due: no band history, the thread fetched, the reply found.
-	_, reqs = nextCycle(t, s)
-	wantFetchingReader(t, s, reqs, fakeslack.ChannelPublic, chosen)
-	if h := bandHistory(t, s, reqs); len(h) != 0 {
-		t.Errorf("the resuming cycle re-read band history %+v; want the band resumed at its thread step", h)
-	}
-	if b := bandReplies(t, s, reqs); len(b) != 1 || b[0].TS != root || b[0].Error != "" {
-		t.Errorf("the resuming cycle's band replies calls %+v; want one for %s, answered", b, root)
-	}
-	wantFoundOnce(t, s, fakeslack.ChannelPublic, bandLateReply)
+	checkRereadReplyHolds(t, true)
 }
 
 func TestBand_ReaderFailureDuringPagingPreservesCursorAndMark(t *testing.T) {
 	t.Parallel()
 	checkReaderFailureDuringReplyPaging(t, true)
+}
+
+func TestBand_HistoryFailoverKeepsTimestampPosition(t *testing.T) {
+	t.Parallel()
+	checkRereadHistoryFailover(t, true)
 }
 
 // bandPaged are the band parents bandPagedScenario adds to

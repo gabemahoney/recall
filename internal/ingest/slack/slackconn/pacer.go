@@ -82,14 +82,15 @@ func (p *pacer) wait(ctx context.Context, method string, cap int) (*pacerAdmissi
 			return nil, err
 		}
 		now := p.now(shared)
+		if left := p.holdUntil[method].Sub(now); left > 0 {
+			p.unlock(shared)
+			return nil, rateLimitedError(method, left)
+		}
 		s := recentSends(p.sent[method], now)
 		p.sent[method] = s
 		next := now
 		if p.startAfter.After(next) {
 			next = p.startAfter
-		}
-		if h := p.holdUntil[method]; h.After(next) {
-			next = h
 		}
 		full := len(s)+p.inFlight[method] >= cap
 		if full && len(s) > 0 {
@@ -180,11 +181,17 @@ type pacerAdmission struct {
 
 type pacerAdmissionKey struct{}
 
-func (a *pacerAdmission) observe() time.Time {
+func (a *pacerAdmission) observe(ctx context.Context) (time.Time, error) {
 	p := a.pacer
 	p.lock(a.shared)
 	defer p.unlock(a.shared)
 	at := p.now(a.shared)
+	if err := ctx.Err(); err != nil {
+		return time.Time{}, err
+	}
+	if left := p.holdUntil[a.method].Sub(at); left > 0 {
+		return time.Time{}, rateLimitedError(a.method, left)
+	}
 	a.observed = true
 	p.inFlight[a.method]--
 	p.sent[a.method] = append(p.sent[a.method], at)
@@ -196,7 +203,7 @@ func (a *pacerAdmission) observe() time.Time {
 	}
 	close(p.changed)
 	p.changed = make(chan struct{})
-	return at
+	return at, nil
 }
 
 func (a *pacerAdmission) cancel() {
@@ -222,6 +229,8 @@ func (p *pacer) hold(method string, d time.Duration) {
 	until := p.clock.Now().Add(d)
 	if until.After(p.holdUntil[method]) {
 		p.holdUntil[method] = until
+		close(p.changed)
+		p.changed = make(chan struct{})
 	}
 }
 

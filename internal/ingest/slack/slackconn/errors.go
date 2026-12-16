@@ -53,6 +53,8 @@ var errorCodeClasses = map[string]ingest.ErrorClass{
 // each listed code's class. Any other code is internal; an HTTP 5xx or
 // a network failure is source_unavailable and an answer that does not
 // decode is malformed_source, whatever its body.
+// ekm_access_denied and team_access_not_granted have this base auth class
+// only on auth.test and users.conversations; other methods are subject-level.
 func ErrorCodeClasses() map[string]ingest.ErrorClass {
 	out := make(map[string]ingest.ErrorClass, len(errorCodeClasses))
 	for k, v := range errorCodeClasses {
@@ -109,6 +111,9 @@ func safeCode(code string) string {
 func (c *Client) codeError(method string, status int, code string, needed ...json.RawMessage) *ingest.Error {
 	code = safeCode(code)
 	class := classOfCode(code)
+	if (code == "ekm_access_denied" || code == "team_access_not_granted") && method != MethodAuthTest && method != MethodUsersConversations {
+		class = ingest.ClassConversationUnavailable
+	}
 	cause := &APIError{Method: method, Status: status, Code: code}
 	if code == "missing_scope" {
 		cause.NeededScope = "unrecognized"

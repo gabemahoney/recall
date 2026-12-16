@@ -58,9 +58,9 @@ package slackconn
 // with more to read holds no message inside its bounds, so the walk
 // always moves.
 //
-// A step that fails (an error, a 429 Slack answers as `ratelimited`, an
-// auth failure, a gate refusal, a page core could not store) leaves the
-// stored cursor where it was, so the step is done again in a later
+// A step that still fails after permitted Reader failover, or whose page
+// core could not store, leaves the stored cursor where it was, so the step
+// is done again in a later
 // cycle, after that cycle's pass, whatever the schedule says; the
 // runner's per-conversation isolation keeps it from blocking any other
 // conversation. Every request goes through the counted, paced Client.
@@ -98,12 +98,12 @@ func (c *Connector) startBand(now time.Time) *walkState {
 // bandStep runs the next step of the band re-read in st (see the file
 // comment) and returns its page. When the band is done it leaves the
 // cursor; the step reports CaughtUp only when no rescan follows it.
-func (c *Connector) bandStep(ctx context.Context, r *reader, conversationID string, st cursorState, now time.Time) (ingest.FetchResult, error) {
+func (c *Connector) bandStep(ctx context.Context, route *conversationRoute, conversationID string, st cursorState, now time.Time) (ingest.FetchResult, error) {
 	b := st.Band
 	var res ingest.FetchResult
 	switch {
 	case len(b.Pending) > 0:
-		msgs, mark, err := c.fetchThread(ctx, r, conversationID, b, b.Pending[0], now)
+		msgs, mark, err := c.fetchThread(ctx, route, conversationID, b, b.Pending[0], now)
 		if err != nil {
 			return ingest.FetchResult{}, err
 		}
@@ -113,7 +113,7 @@ func (c *Connector) bandStep(ctx context.Context, r *reader, conversationID stri
 			res.ThreadMarks = []ingest.ThreadMark{*mark}
 		}
 	case !b.Done:
-		if err := c.bandHistoryPage(ctx, r, conversationID, b); err != nil {
+		if err := c.bandHistoryPage(ctx, route, conversationID, b); err != nil {
 			return ingest.FetchResult{}, err
 		}
 	}
@@ -131,7 +131,7 @@ func (c *Connector) bandStep(ctx context.Context, r *reader, conversationID stri
 // bandHistoryPage reads the band's next history page, queues the
 // threads whose replies it must fetch and moves the band's bound past
 // the page, or sets Done. It emits nothing (see the file comment).
-func (c *Connector) bandHistoryPage(ctx context.Context, r *reader, conversationID string, b *walkState) error {
+func (c *Connector) bandHistoryPage(ctx context.Context, route *conversationRoute, conversationID string, b *walkState) error {
 	params := url.Values{
 		"channel": {conversationID},
 		"oldest":  {b.Oldest},
@@ -139,7 +139,10 @@ func (c *Connector) bandHistoryPage(ctx context.Context, r *reader, conversation
 		"limit":   {strconv.Itoa(historyPageLimit)},
 	}
 	var ans historyAnswer
-	if err := c.callReader(ctx, r, MethodConversationsHistory, params, &ans); err != nil {
+	if err := c.exchange(ctx, route, MethodConversationsHistory, func(r *reader) error {
+		ans = historyAnswer{}
+		return c.callReader(ctx, r, MethodConversationsHistory, params, &ans)
+	}); err != nil {
 		return err
 	}
 	oldest, before := tsMicros(b.Oldest), tsMicros(b.Before)

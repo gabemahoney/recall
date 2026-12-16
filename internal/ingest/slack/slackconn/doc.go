@@ -23,10 +23,9 @@
 //
 // When every non-duplicate Reader fails, the instance reports auth if all are
 // credential failures, otherwise the first non-credential failure in order.
-// The error is latched through EndCycle. With usable peers, a chosen Reader's
-// credential failure fails that step as conversation_unavailable. Calls do
-// not yet fail over. Conversation-local and failed-ID lookup errors preserve
-// their ordinary meaning.
+// The error is latched through EndCycle. If authentication holds leave no
+// usable Reader, the current call waits for the earliest hold, authenticates
+// that Reader and resumes. Duplicates are not promoted within a call.
 //
 // # Requests and pacing
 //
@@ -39,9 +38,14 @@
 // Each client's cap is Tier.Cap in every half-open RateWindow. Creation adds
 // one full window before any request. All clients also share the scheduler's
 // AuthWindow for auth.test, including across instances and rebuilds. Admission
-// reserves both windows until transport observation. HTTP 429 waits and
-// retries on that client's method hold and notifies the rate-limit observer.
-// The tier table is the sole source of caps and verification date.
+// reserves both windows until transport observation. These pacing waits
+// never trigger failover. The tier table supplies caps and verification date.
+//
+// HTTP 429 and ratelimited set a hold on that Reader's method, notify the
+// rate-limit observer once and return immediately. Retry-After gives integer
+// seconds; a missing or unusable value means one minute. Holds survive cycles,
+// never shorten, and prevent sends and counts until expiry. A Reader that
+// encounters a limit reports rate_limited for the cycle and while still held.
 //
 // # Discovery and routing
 //
@@ -50,16 +54,41 @@
 // union; repeated cursors fail that Reader's listing. The first listing in
 // configuration order supplies each descriptor, classified by kind flags.
 // Channels carry names; DMs and group DMs do not. Deselection deletes nothing.
+// Held listings are skipped if another completes; if none completes, the call
+// waits for the earliest hold and restarts incomplete listings from page one.
 //
 // Membership and each Fetch step choose among usable Readers whose complete
 // current-cycle listing contains the conversation. Highest 64-bit FNV-1a of
 // subject, one NUL byte and Reader key wins; ties retain configuration order.
-// All pages of a Fetch or membership exchange keep that Reader. A 1:1 DM
-// reports the Reader identity and caller-relative partner without a request,
-// deduplicated for a self-DM. Other memberships are paged to completion.
+// Each Fetch invocation retains its Reader until a credential failure,
+// conversation exclusion or method hold requires the next eligible Reader.
+// Membership uses the same order. A 1:1 DM reports the Reader identity and
+// caller-relative partner without a request, deduplicated for a self-DM.
+// Other memberships are paged to completion.
+//
+// On history, replies and members, channel_not_found, not_in_channel,
+// access_denied, channel_is_limited_access,
+// method_not_supported_for_channel_type, ekm_access_denied and
+// team_access_not_granted exclude that Reader from the conversation for the
+// cycle. The first two also withdraw its membership evidence. The last two
+// are credential failures only on auth.test and users.conversations.
+// thread_not_found retains the empty-thread meaning described below.
+// Network, HTTP 5xx, undecodable and internal-code conversation failures end
+// the step without failover. With usable Readers but no conversation candidate,
+// the step returns conversation_unavailable, or rate_limited if only holds
+// prevent it. Conversation methods never wait for a hold.
+//
+// History failover keeps timestamp bounds. A replies or membership exchange
+// restarts from page one with its replacement Reader, discarding the abandoned
+// attempt. Slack paging cursors stay within the token's exchange; failed steps
+// return no partial messages, cursor progress, marks or presence evidence.
 //
 // Directory lookups use the same ranking by looked-up ID among all usable
 // Readers. All Readers share one directory and per-cycle failed-ID cache.
+// A lookup changes no Fetching Reader; only credential failure or a lookup
+// method hold permits lookup failover. Posters waits for the earliest hold
+// when all candidates are held; Fetch author and mention lookups return
+// rate_limited immediately in that case.
 // Message mapping and the version-1 cursor remain independent of Reader key.
 //
 // # History and threads
@@ -182,10 +211,11 @@
 // author and mention steps read. An ID is looked up only when the
 // directory has no answer for it (once per ID while the process runs)
 // or at a full poster refresh, which looks every requested ID up again
-// so a rename shows from that refresh on. A failed lookup is not
-// repeated within the cycle. Steady state therefore costs a users.info
-// or bots.info request only for an ID new to the directory, and one per
-// known poster per poster refresh period.
+// so a rename shows from that refresh on. An answered failed lookup, including
+// subject errors, undecodable data and internal codes, is not repeated within
+// the cycle and preserves any previous directory answer. Steady state costs
+// a users.info or bots.info request only for an ID new to the directory, and
+// one per known poster per poster refresh period.
 //
 // A message's author (mapping.go): its `user` when set, even with a
 // `bot_id` too; for a message with only a `bot_id`, the bot's user when
@@ -206,9 +236,8 @@
 // travel in ingest.Message.MentionIDs. A renamed mentioned poster
 // therefore causes no edit, no re-render and no lookup.
 //
-// A lookup that fails for a reason that says nothing about the ID (the
-// token refused, Slack or the network failing, rate limited, the call
-// cut short) fails the page that carries the message instead, so it is
+// A lookup transport failure (network or HTTP 5xx), cancellation, or exhausted
+// Reader recovery is not cached as a failed ID. It fails the page, so it is
 // fetched again in a later cycle: an author or a rendered text, once
 // stored, is not revisited. In a poster refresh it fails the whole
 // Posters call with its class, so the runner keeps the observed posters
@@ -218,8 +247,8 @@
 //
 // Channel and group-DM membership is read with conversations.members,
 // following its paging cursor to the last page, and reported complete
-// (membership.go). A failure on any page reports nothing: the runner records
-// a failed snapshot attempt with its class and leaves the rows unchanged.
+// (membership.go). A failure after permitted failover reports nothing: the
+// runner records a failed snapshot attempt with its class and leaves the rows unchanged.
 // For 1:1 DMs, see Discovery and routing above.
 //
 // # Package rules

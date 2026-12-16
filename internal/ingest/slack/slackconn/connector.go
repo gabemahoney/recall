@@ -128,9 +128,6 @@ func New(cfg Config) (*Connector, error) {
 		cc.OnRateLimited = func(e *ingest.Error) {
 			conn.mu.Lock()
 			r.limited = true
-			if r.usable {
-				r.state = ingest.CredentialStateRateLimited
-			}
 			report := conn.onLimit
 			conn.mu.Unlock()
 			if report != nil {
@@ -197,8 +194,8 @@ func (c *Connector) EndCycle(context.Context) error {
 }
 
 // ObserveRateLimits implements ingest.RateLimitObserver: report is
-// called on every HTTP 429 the client meets, with the method and the
-// retry hint, before the client waits out Retry-After and asks again.
+// called on every HTTP 429 or ratelimited answer with the method and retry
+// hint, before routing decides whether to fail over, wait or fail the step.
 func (c *Connector) ObserveRateLimits(report func(*ingest.Error)) {
 	c.mu.Lock()
 	defer c.mu.Unlock()

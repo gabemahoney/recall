@@ -9,6 +9,7 @@ package slackconn_test
 import (
 	"fmt"
 	"net/http"
+	"net/url"
 	"reflect"
 	"slices"
 	"testing"
@@ -29,6 +30,16 @@ func TestDMReaders_JoinedPartiesAndPosters(t *testing.T) {
 			t.Fatal("DM ingest cycle failed")
 		}
 	}
+	// Both Readers' members methods are held. IM parties still come from
+	// the complete listing, so no IM membership call can wait or send.
+	retry := "3600"
+	for _, key := range []string{testkit.SecretsTokenKey, testkit.SecretsTokenKeyOther} {
+		s.Fake.TokenFaultNext(t, key, fakeslack.MethodConversationsMembers, "", 1, fakeslack.TokenFault{Error: fakeslack.ErrRateLimited, RetryAfter: &retry})
+		if err := s.Connector.ReaderClient(key).Call(t.Context(), fakeslack.MethodConversationsMembers, url.Values{"channel": {fakeslack.GroupDMBots}}, nil); ingest.ClassOf(err) != ingest.ClassRateLimited {
+			t.Fatal("members hold not primed")
+		}
+	}
+	heldAt := s.Clock.Now()
 	for _, tc := range []struct {
 		name, conversation string
 		parties            []string
@@ -46,11 +57,11 @@ func TestDMReaders_JoinedPartiesAndPosters(t *testing.T) {
 			}
 			before := s.Fake.Total()
 			got, err := s.Connector.Membership(t.Context(), tc.conversation)
-			testkit.AssertNoSecrets(t, "IM membership", []byte(fmt.Sprintf("%+v %v", got, err)), s.ReaderTokens[testkit.SecretsTokenKey], s.ReaderTokens[testkit.SecretsTokenKeyOther])
+			requireDirectoryNoSecrets(t, s, "IM membership", []any{got, err})
 			if err != nil || !got.Complete || !slices.Equal(got.Members, tc.parties) {
 				t.Errorf("membership must succeed with exactly the complete parties %v", tc.parties)
 			}
-			if s.Fake.Total() != before || slices.Contains(requestsNaming(s.Fake, tc.conversation), fakeslack.MethodConversationsMembers) {
+			if s.Fake.Total() != before || !s.Clock.Now().Equal(heldAt) || slices.Contains(requestsNaming(s.Fake, tc.conversation), fakeslack.MethodConversationsMembers) {
 				t.Error("1:1 membership made a request")
 			}
 			want := make([]string, 0, len(tc.parties))
@@ -132,29 +143,43 @@ func TestDMReaders_HealthyPeerKeepsSharedMembershipFresh(t *testing.T) {
 
 func TestDMReaders_RecheckEligibilityAfterListing(t *testing.T) {
 	t.Parallel()
-	s := loadSlack(t, testkit.SlackOptions{Readers: testkit.SlackDMRosterReaders(), Fake: testkit.SlackDMListFake()})
-	if err := s.Connector.StartCycle(t.Context()); err != nil {
-		t.Fatal("starting the Reader cycle failed")
-	}
-	if _, err := s.Connector.Conversations(t.Context()); err != nil {
-		t.Fatal("Reader discovery failed")
-	}
-	// A request after discovery revokes the public Reader for this cycle.
-	s.Fake.RevokeNamedToken(t, testkit.SecretsTokenKey)
-	if _, err := s.Connector.Fetch(t.Context(), fakeslack.DMNonBot, ""); ingest.ClassOf(err) != ingest.ClassConversationUnavailable {
-		t.Fatal("fetch after revocation must be unavailable")
-	}
-	before := s.Fake.Total()
-	got, err := s.Connector.Membership(t.Context(), fakeslack.DMNonBot)
-	if ingest.ClassOf(err) != ingest.ClassConversationUnavailable || !reflect.DeepEqual(got, ingest.MembershipReport{}) {
-		t.Error("revoked Reader must produce unavailable membership without evidence")
-	}
-	shared, err := s.Connector.Membership(t.Context(), fakeslack.DMBotToBot)
-	if err != nil || !shared.Complete || !slices.Equal(shared.Members, []string{fakeslack.UserDMBotPrivate, fakeslack.UserDMBotPublic}) {
-		t.Error("healthy peer must supply complete shared DM membership with both Readers")
-	}
-	if s.Fake.Total() != before {
-		t.Error("IM eligibility checks made a request")
+	for _, cause := range []string{"revoked", "not_in_channel", "channel_not_found"} {
+		t.Run(cause, func(t *testing.T) {
+			t.Parallel()
+			s := loadSlack(t, testkit.SlackOptions{Readers: testkit.SlackDMRosterReaders(), Fake: testkit.SlackDMListFake(), Cycles: 1})
+			old := snapshot(t, s, fakeslack.DMNonBot)
+			s.Clock.Advance(s.Settings.MembershipMaxAge + time.Minute)
+			if err := s.Connector.StartCycle(t.Context()); err != nil {
+				t.Fatal("starting the Reader cycle failed")
+			}
+			if _, err := s.Connector.Conversations(t.Context()); err != nil {
+				t.Fatal("Reader discovery failed")
+			}
+			// A request after discovery revokes the public Reader for this cycle.
+			if cause == "revoked" {
+				s.Fake.RevokeNamedToken(t, testkit.SecretsTokenKey)
+			} else {
+				s.Fake.SetTokenFault(t, testkit.SecretsTokenKey, fakeslack.MethodConversationsHistory, fakeslack.DMNonBot, fakeslack.TokenFault{Error: cause})
+			}
+			if _, err := s.Connector.Fetch(t.Context(), fakeslack.DMNonBot, ""); ingest.ClassOf(err) != ingest.ClassConversationUnavailable {
+				t.Fatal("fetch after revocation must be unavailable")
+			}
+			before := s.Fake.Total()
+			got, err := s.Connector.Membership(t.Context(), fakeslack.DMNonBot)
+			if ingest.ClassOf(err) != ingest.ClassConversationUnavailable || !reflect.DeepEqual(got, ingest.MembershipReport{}) {
+				t.Error("revoked Reader must produce unavailable membership without evidence")
+			}
+			shared, err := s.Connector.Membership(t.Context(), fakeslack.DMBotToBot)
+			if err != nil || !shared.Complete || !slices.Equal(shared.Members, []string{fakeslack.UserDMBotPrivate, fakeslack.UserDMBotPublic}) {
+				t.Error("healthy peer must supply complete shared DM membership with both Readers")
+			}
+			if s.Fake.Total() != before {
+				t.Error("IM eligibility checks made a request")
+			}
+			if snap := snapshot(t, s, fakeslack.DMNonBot); !reflect.DeepEqual(snap, old) || s.Clock.Now().Sub(snap.LastSuccessfulAt) <= s.Settings.MembershipMaxAge {
+				t.Error("loss of the sole eligible listing freshened the stored DM snapshot")
+			}
+		})
 	}
 }
 

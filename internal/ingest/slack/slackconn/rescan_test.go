@@ -27,9 +27,8 @@ package slackconn_test
 //     included, queue no edit or delete work and change no text or hash;
 //   - a message stored with a raw mention after a failed lookup, edited
 //     at the source once the lookup succeeds, is stored with the name;
-//   - a rate limit (Slack's `ratelimited` answer) part-way through a
-//     rescan deletes no item still at the source, and the rescan
-//     completes in a later cycle, reflecting a delete it had not reached;
+//   - a rate limit part-way through a rescan restarts with a peer, or
+//     preserves pending work until every held Reader's hold expires;
 //   - an included DM (kind dm, the fake's DM family) is rescanned too: an
 //     in-window edit in it is reflected;
 //   - sub-second ts, as Slack's always are (a test-local copy of the
@@ -49,8 +48,8 @@ package slackconn_test
 //     next_cursor is followed, so the thread is reported only once its
 //     paging ends;
 //   - two eligible Readers share one rescan pass; a Reader failure on a
-//     reply continuation preserves progress and presence, with no peer
-//     takeover, and reconstruction resumes the pending step.
+//     reply continuation restarts with a peer and discards partial messages
+//     and presence; exhausted and terminal failures preserve pending work.
 //
 // Every in-window case also runs with the rescan disabled
 // (SlackOptions.NoRescan) and then shows nothing reflected, so it fails
@@ -69,9 +68,10 @@ package slackconn_test
 
 import (
 	"context"
-	"errors"
 	"maps"
+	"net/http"
 	"net/url"
+	"reflect"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -500,70 +500,7 @@ func TestRescan_MentionReRenderedOnALaterSourceEdit(t *testing.T) {
 
 func TestRescan_RateLimitPartWayDeletesNothingPresentAndCompletesLater(t *testing.T) {
 	t.Parallel()
-	s := rescanned(t, testkit.SlackOptions{Readers: testkit.SlackChannelReaders()}).Slack
-	chosen := wantFetchingReader(t, s, s.Fake.Requests(), fakeslack.ChannelPublic, "")
-	before := fetchedCounts(t, s)
-	presentBefore := storedIn(t, s, fakeslack.ChannelPublic)
-	// A pending delete only the rescan's thread step sees: a reply that
-	// is not the thread's newest, so its root's latest_reply stays.
-	gone := extID(fakeslack.ChannelPublic, s.Fake.MustTS(t, fakeslack.MsgRescanThreadReply))
-	s.Fake.DeleteMessage(t, fakeslack.MsgRescanThreadReply)
-
-	// Every cycle up to the one the rescan is due in, then that one with
-	// Slack's rate-limit answer on every conversations.replies call of
-	// the channel: the rescan reads the history, then stops at its first
-	// thread.
-	var reps []connector.CycleReport
-	period := s.Config.Slack.RescanPeriod
-	for elapsed := time.Duration(0); elapsed+config.DefaultConnectorCycleInterval < period; elapsed += config.DefaultConnectorCycleInterval {
-		rep, _ := nextCycle(t, s)
-		reps = append(reps, rep)
-	}
-	s.Fake.SetTokenFault(t, chosen, slackconn.MethodConversationsReplies, fakeslack.ChannelPublic, fakeslack.TokenFault{Error: fakeslack.ErrRateLimited})
-	s.Clock.Advance(config.DefaultConnectorCycleInterval)
-	n := len(s.Fake.Requests())
-	limited := s.Cycle(t)
-	reqs := s.Fake.Requests()[n:]
-	s.Fake.ClearTokenFault(t, chosen, slackconn.MethodConversationsReplies, fakeslack.ChannelPublic)
-	s.DrainQueues(t)
-	assertHistoryNoSecrets(t, s, limited, s.RequestCounts(t))
-	wantFetchingReader(t, s, reqs, fakeslack.ChannelPublic, chosen)
-
-	var ie *ingest.Error
-	if err := limited.ConversationErrors[fakeslack.ChannelPublic]; !errors.As(err, &ie) || ie.Class != ingest.ClassRateLimited {
-		t.Fatalf("premise: the limited cycle's %s error %v; want rate_limited", fakeslack.ChannelPublic, err)
-	}
-	if hist := requestsOf(reqs, fakeslack.MethodConversationsHistory, fakeslack.ChannelPublic); len(hist) < 2 {
-		t.Fatalf("premise: the limited cycle read %d history pages of %s; want the steady pass's and the rescan's", len(hist), fakeslack.ChannelPublic)
-	}
-	for _, r := range append(reps, limited) {
-		if r.PresenceDeleted != 0 {
-			t.Errorf("a cycle up to the limited one deleted %d items; want none", r.PresenceDeleted)
-		}
-	}
-	// Nothing still at the source was deleted, and the pending delete is
-	// not reflected yet.
-	now := storedIn(t, s, fakeslack.ChannelPublic)
-	if got, want := sortedKeys(now), sortedKeys(presentBefore); !slices.Equal(got, want) {
-		t.Errorf("stored after the limited cycle\n%v\nwant unchanged\n%v", got, want)
-	}
-
-	// The next cycle completes the rescan, though no new one is due yet.
-	done, reqs := nextCycle(t, s)
-	s.DrainQueues(t)
-	wantFetchingReader(t, s, reqs, fakeslack.ChannelPublic, chosen)
-	if len(threadFetches(reqs)) == 0 {
-		t.Errorf("the cycle after the limited one fetched no thread; want the rescan's remaining threads")
-	}
-	if done.PresenceDeleted != 1 {
-		t.Errorf("the completing cycle deleted %d items; want the pending delete only", done.PresenceDeleted)
-	}
-	wantDeleted(t, s, fakeslack.ChannelPublic, fakeslack.MsgRescanThreadReply, true)
-	delete(presentBefore, gone)
-	if got, want := sortedKeys(storedIn(t, s, fakeslack.ChannelPublic)), sortedKeys(presentBefore); !slices.Equal(got, want) {
-		t.Errorf("stored after the rescan completed\n%v\nwant\n%v", got, want)
-	}
-	wantFetchedDroppedBy(t, s, before, map[string]int{fakeslack.ChannelPublic: 1})
+	checkRereadReplyHolds(t, false)
 }
 
 func TestRescan_IncludedDMEditReflected(t *testing.T) {
@@ -609,13 +546,78 @@ func TestRescan_ReaderFailureDuringPagingPreservesProgressAndPresence(t *testing
 	checkReaderFailureDuringReplyPaging(t, false)
 }
 
-// Both path families read a whole thread in one Fetch. Interrupt the second
-// page, then reconstruct the connector and check the durable boundary.
+// These two paths have independent history/presence handling. Every reply
+// failure follows two genuine successful pages with token-bound fake cursors.
 func checkReaderFailureDuringReplyPaging(t *testing.T, band bool) {
 	t.Helper()
-	shim := &answerShim{}
-	o := testkit.SlackOptions{Readers: testkit.SlackChannelReaders(), Client: shim.client, Fake: fakeslack.Options{PageSize: 1}}
+	for _, tc := range []rereadFailure{
+		{name: "Reader failure", code: fakeslack.ErrMissingScope},
+		{name: "subject exclusion", code: fakeslack.ErrNotInChannel},
+		{name: "all subjects excluded", code: fakeslack.ErrAccessDenied, all: true},
+		{name: "internal", code: fakeslack.ErrInternal, terminal: true},
+		{name: "HTTP 503", code: fakeslack.ErrInternal, status: http.StatusServiceUnavailable, terminal: true},
+		{name: "network", transport: "network", terminal: true},
+		{name: "undecodable", transport: "undecodable", terminal: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) { checkRereadReplyFailure(t, band, tc) })
+	}
+}
+
+func checkRereadReplyHolds(t *testing.T, band bool) {
+	t.Helper()
+	for _, all := range []bool{false, true} {
+		name := "peer continues"
+		if all {
+			name = "all held"
+		}
+		t.Run(name, func(t *testing.T) {
+			checkRereadReplyFailure(t, band, rereadFailure{name: name, code: fakeslack.ErrRateLimited, all: all})
+		})
+	}
+}
+
+type rereadFailure struct {
+	name, code, transport string
+	status                int
+	all, terminal         bool
+}
+
+type rereadRoundTrip func(*http.Request) (*http.Response, error)
+
+func (f rereadRoundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func checkRereadReplyFailure(t *testing.T, band bool, tc rereadFailure) {
+	t.Helper()
+	const method = fakeslack.MethodConversationsReplies
 	var s *testkit.SlackHarness
+	var observe func(string, string)
+	var transportFails bool
+	sent := map[requestMinute]int{}
+	o := testkit.SlackOptions{Readers: testkit.SlackChannelReaders(), Fake: fakeslack.Options{PageSize: 1},
+		Client: func(c *slackconn.ClientConfig) {
+			key, prior, next := c.TokenKey, c.OnRequest, c.Transport
+			c.OnRequest = func(m string, at time.Time) {
+				sent[requestMinute{requestIdentity{key, m}, at.UTC().Truncate(time.Minute)}]++
+				if prior != nil {
+					prior(m, at)
+				}
+				if observe != nil {
+					observe(key, m)
+				}
+			}
+			// Only terminal transport cases bypass the fake, after the native
+			// successful pages. Failover cases always use the fake's own faults.
+			c.Transport = rereadRoundTrip(func(r *http.Request) (*http.Response, error) {
+				if transportFails && strings.HasSuffix(r.URL.Path, "/"+method) {
+					transportFails = false // a wrong peer retry must reach the fake and be observed
+					return (faultTransport{method: method, fail: tc.transport == "network"}).RoundTrip(r)
+				}
+				if next != nil {
+					return next.RoundTrip(r)
+				}
+				return http.DefaultTransport.RoundTrip(r)
+			})
+		}}
 	parent := fakeslack.MsgRescanThread
 	if band {
 		s, parent = bandRescanned(t, o), fakeslack.MsgThreadBetween
@@ -624,18 +626,26 @@ func checkReaderFailureDuringReplyPaging(t *testing.T, band bool) {
 	}
 	root := s.Fake.MustTS(t, parent)
 	chosen := wantFetchingReader(t, s, s.Fake.Requests(), fakeslack.ChannelPublic, "")
-	postReply(t, s, rescanExtraReply, parent)
-	if band {
-		s.Clock.Advance(time.Minute)
-		postLateReply(t, s)
-	} else {
-		// Store a third reply so the rescan still needs two pages after
-		// deleting an older reply. The per-cycle mark already covers both.
-		nextCycle(t, s)
-		s.Fake.DeleteMessage(t, fakeslack.MsgRescanThreadReply)
+	peer := s.Config.Slack.Readers[0]
+	if peer == chosen {
+		peer = s.Config.Slack.Readers[1]
 	}
-	stored := storedIn(t, s, fakeslack.ChannelPublic)
-	fetched := fetchedCounts(t, s)
+	// Four late replies give the band multiple pages. In the rescan the
+	// first two pages contain its two original replies, already stored.
+	late := []fakeslack.MessageKey{rescanExtraReply, bandLateReply, "reread-third-reply", "reread-fourth-reply"}
+	for _, key := range late {
+		s.Clock.Advance(time.Second)
+		postReply(t, s, key, parent)
+	}
+	if !band {
+		nextCycle(t, s)
+	}
+	s.DrainQueues(t)
+	edited, gone := late[0], late[1]
+	if !band {
+		edited, gone = fakeslack.MsgRescanThreadReply, fakeslack.MsgRescanThreadSecondReply
+	}
+	goneID := extID(fakeslack.ChannelPublic, s.Fake.MustTS(t, gone))
 	readMarks := func() []ingest.ThreadMark {
 		at := tsTime(t, root)
 		marks, err := s.Instance().ThreadMarks(t.Context(), fakeslack.ChannelPublic, at, at)
@@ -646,128 +656,388 @@ func checkReaderFailureDuringReplyPaging(t *testing.T, band bool) {
 	}
 	var before core.ConnectorIngestState
 	var marksBefore []ingest.ThreadMark
-	var fired atomic.Bool
-	var failedOldest, failedLatest string
-	shim.arm(func(method string, form url.Values, ans map[string]any) {
-		if method != fakeslack.MethodConversationsReplies || form.Get(fakeslack.ParamChannel) != fakeslack.ChannelPublic ||
-			form.Get(fakeslack.ParamTS) != root || form.Get(fakeslack.ParamCursor) != "" {
+	var stored map[string]coretype.Item
+	var fetched map[string]int64
+	var first fakeslack.Request
+	var fired bool
+	var editedText string
+	var holdUntil time.Time
+	observe = func(key, m string) {
+		if fired || key != chosen || m != method {
 			return
 		}
-		latest := form.Get(fakeslack.ParamLatest)
-		if tsTime(t, latest).After(s.Clock.Now()) != band || !fired.CompareAndSwap(false, true) {
+		requests := s.Fake.Requests()
+		if len(requests) == 0 {
 			return
 		}
-		if more, _ := ans["has_more"].(bool); !more {
-			t.Fatal("premise: target thread has no continuation page")
+		last := requests[len(requests)-1]
+		if last.Method != method || last.Channel != fakeslack.ChannelPublic || last.TS != root ||
+			last.Error != "" || tsTime(t, last.Latest).After(last.At) != band {
+			return
 		}
-		before, _ = s.IngestState(t, fakeslack.ChannelPublic)
-		marksBefore = readMarks()
-		if len(marksBefore) != 1 {
-			t.Fatal("premise: target thread has no unique backfilled mark")
+		if last.Cursor == "" {
+			first = last
+			before, _ = s.IngestState(t, fakeslack.ChannelPublic)
+			marksBefore, stored, fetched = readMarks(), storedIn(t, s, fakeslack.ChannelPublic), fetchedCounts(t, s)
+			return
 		}
-		failedOldest, failedLatest = form.Get(fakeslack.ParamOldest), latest
-		s.Fake.SetTokenFault(t, chosen, method, fakeslack.ChannelPublic,
-			fakeslack.TokenFault{Error: fakeslack.ErrMissingScope, Needed: s.ReaderTokens[chosen].Reveal()})
-		shim.arm(nil)
-	})
+		if first.Seq == 0 || last.Seq != first.Seq+1 {
+			t.Fatal("premise: failure must follow two consecutive successful native reply pages")
+		}
+		fired = true
+		// The successful attempt must replace both message and presence
+		// evidence from these two abandoned pages, not append to it.
+		editedText = editTo(t, s, edited)
+		s.Fake.DeleteMessage(t, gone)
+		if tc.transport != "" {
+			transportFails = true
+			return
+		}
+		fault := fakeslack.TokenFault{Error: tc.code, Status: tc.status}
+		if tc.code == fakeslack.ErrMissingScope {
+			fault.Needed = s.ReaderTokens[chosen].Reveal()
+		}
+		if tc.code == fakeslack.ErrRateLimited {
+			// Long enough to distinguish explicit expiry from ordinary cap
+			// waits or a later cycle. Clearing the fake cannot clear this hold.
+			retry := "3600"
+			fault.RetryAfter = &retry
+			holdUntil = s.Clock.Now().Add(time.Hour)
+		}
+		s.Fake.SetTokenFault(t, chosen, method, fakeslack.ChannelPublic, fault)
+		if tc.all {
+			s.Fake.SetTokenFault(t, peer, method, fakeslack.ChannelPublic, fault)
+		}
+	}
 	var rep connector.CycleReport
 	var reqs []fakeslack.Request
-	for deadline := s.Clock.Now().Add(rescanBound(s)); !fired.Load(); {
+	for deadline := s.Clock.Now().Add(rescanBound(s)); !fired; {
 		if s.Clock.Now().Add(config.DefaultConnectorCycleInterval).After(deadline) {
 			t.Fatal("target reply step did not run within the rescan period plus one cycle")
 		}
 		rep, reqs = nextCycle(t, s)
 	}
+	observe = nil
 	health, _ := s.Health(t)
 	assertHistoryNoSecrets(t, s, rep, health, reqs, s.RequestCounts(t))
-	wantFetchingReader(t, s, reqs, fakeslack.ChannelPublic, chosen)
-	if rep.InstanceError != nil || ingest.ClassOf(rep.ConversationErrors[fakeslack.ChannelPublic]) != ingest.ClassConversationUnavailable {
-		t.Fatal("Reader failure did not stop the conversation while retaining the healthy peer")
-	}
 	var pages []fakeslack.Request
-	for _, q := range requestsOf(reqs, fakeslack.MethodConversationsReplies, fakeslack.ChannelPublic) {
-		if q.TS == root && q.Oldest == failedOldest && q.Latest == failedLatest {
+	for _, q := range reqs {
+		if q.Method == method && q.Channel == fakeslack.ChannelPublic && q.TS == root && q.Oldest == first.Oldest && q.Latest == first.Latest {
 			pages = append(pages, q)
 		}
 	}
-	if len(pages) != 2 || pages[0].Cursor != "" || pages[0].Error != "" || pages[1].Cursor == "" || pages[1].Error != fakeslack.ErrMissingScope || pages[1].Seq != pages[0].Seq+1 {
-		t.Fatalf("reply pages %+v; want successful first page then failed continuation without yielding or failover", pages)
+	if len(pages) < 2 || pages[0].Cursor != "" || pages[1].Cursor == "" || pages[0].Error != "" || pages[1].Error != "" {
+		t.Fatalf("missing successful native paging prefix: %+v", pages)
 	}
-	after, ok := s.IngestState(t, fakeslack.ChannelPublic)
-	if !ok || before.Cursor == "" || after.Cursor != before.Cursor || after.FetchedCount != before.FetchedCount || !slices.Equal(readMarks(), marksBefore) {
-		t.Fatal("failed reply Fetch advanced the durable cursor, count or thread mark")
-	}
-	if rep.PresenceDeleted != 0 || !slices.Equal(sortedKeys(storedIn(t, s, fakeslack.ChannelPublic)), sortedKeys(stored)) {
-		t.Fatal("incomplete reply pages changed the stored population or reported a delete")
-	}
-	wantFetchedDroppedBy(t, s, fetched, nil)
-	if len(rep.Credentials) != len(s.Config.Slack.Readers) {
-		t.Fatal("failure report omitted a configured Reader")
-	}
-	for i, credential := range rep.Credentials {
-		if credential.Credential != s.Config.Slack.Readers[i] {
-			t.Fatal("failure report changed the configured Reader identities or order")
+	if tc.transport == "" {
+		if len(pages) < 3 || pages[2].Cursor == "" || pages[2].TokenName != chosen || pages[2].Error != tc.code || tc.status != 0 && pages[2].Status != tc.status {
+			t.Fatalf("missing failed continuation: %+v", pages)
 		}
-		if credential.Credential == chosen {
-			if credential.State != ingest.CredentialStateMissingScope || credential.NeededScope != "unrecognized" {
-				t.Fatal("chosen Reader did not report missing_scope with redacted metadata")
+	}
+	if tc.terminal {
+		want := 3
+		if tc.transport != "" {
+			want = 2 // the third request fails before reaching the fake
+		}
+		if len(pages) != want {
+			t.Fatalf("terminal failure tried a peer: %+v", pages)
+		}
+	} else if len(pages) < 4 || pages[3].TokenName != peer || pages[3].Cursor != "" || pages[3].Seq != pages[2].Seq+1 {
+		t.Fatalf("replacement must restart from page one with the same bounds: %+v", pages)
+	}
+	if !tc.terminal && !tc.all {
+		for _, q := range pages[3:] {
+			if q.TokenName != peer || q.Error != "" {
+				t.Fatalf("replacement thread did not stay on its Reader: %+v", pages)
 			}
-		} else if credential.State != ingest.CredentialStateOK {
-			t.Fatal("peer Reader did not remain healthy")
 		}
 	}
-
-	s.Fake.ClearTokenFault(t, chosen, fakeslack.MethodConversationsReplies, fakeslack.ChannelPublic)
-	if band {
-		s.Restart(t)
-	} else {
-		s.Rebuild(t)
-	}
-	recovered, reqs := nextCycle(t, s)
-	wantFetchingReader(t, s, reqs, fakeslack.ChannelPublic, chosen)
-	if len(recovered.ConversationErrors) != 0 {
-		t.Fatal("reconstructed connector did not complete the interrupted step")
-	}
-	// Both retries begin at the original lower bound, not the first page's
-	// partial progress. Rescan's upper bound is fixed across reconstruction.
-	pages = nil
-	for _, q := range requestsOf(reqs, fakeslack.MethodConversationsReplies, fakeslack.ChannelPublic) {
-		if q.TS == root && q.Oldest == failedOldest && (band || q.Latest == failedLatest) {
-			pages = append(pages, q)
+	if tc.code == fakeslack.ErrRateLimited {
+		if !s.Connector.ReaderClient(chosen).HoldUntil(method).Equal(holdUntil) || !s.Clock.Now().Before(holdUntil) {
+			t.Fatal("conversation waited out its Reader's method hold")
 		}
 	}
-	if len(pages) != 2 || pages[0].Cursor != "" || pages[1].Cursor == "" || pages[0].Error != "" || pages[1].Error != "" || pages[1].Seq != pages[0].Seq+1 {
-		t.Fatalf("recovered reply pages %+v; want the whole contiguous thread from the unchanged lower bound", pages)
+	if tc.all || tc.terminal {
+		wantClass := ingest.ClassConversationUnavailable
+		if tc.terminal {
+			wantClass = ingest.ClassSourceUnavailable
+			if tc.transport == "undecodable" {
+				wantClass = ingest.ClassMalformedSource
+			}
+		} else if tc.code == fakeslack.ErrRateLimited {
+			wantClass = ingest.ClassRateLimited
+		}
+		if rep.InstanceError != nil || ingest.ClassOf(rep.ConversationErrors[fakeslack.ChannelPublic]) != wantClass {
+			t.Fatalf("failed step class = %v, instance = %v; want %v", rep.ConversationErrors, rep.InstanceError, wantClass)
+		}
+		after, ok := s.IngestState(t, fakeslack.ChannelPublic)
+		if !ok || before.Cursor == "" || after.Cursor != before.Cursor || after.FetchedCount != before.FetchedCount || !slices.Equal(readMarks(), marksBefore) {
+			t.Fatal("failed reply Fetch advanced its cursor, fetched count or thread mark")
+		}
+		if rep.PresenceDeleted != 0 || !reflect.DeepEqual(storedIn(t, s, fakeslack.ChannelPublic), stored) {
+			t.Fatal("incomplete replies changed stored items or reported a delete")
+		}
+		wantFetchedDroppedBy(t, s, fetched, nil)
+		transportFails = false
+		for _, key := range s.Config.Slack.Readers {
+			s.Fake.ClearTokenFault(t, key, method, fakeslack.ChannelPublic)
+		}
+		if tc.code == fakeslack.ErrRateLimited {
+			blocked, retry := nextCycle(t, s)
+			if ingest.ClassOf(blocked.ConversationErrors[fakeslack.ChannelPublic]) != ingest.ClassRateLimited || len(requestsOf(retry, method, fakeslack.ChannelPublic)) != 0 || !s.Clock.Now().Before(holdUntil) {
+				t.Fatal("clearing fake faults incorrectly cleared live holds or waited them out")
+			}
+			after, _ = s.IngestState(t, fakeslack.ChannelPublic)
+			if after.Cursor != before.Cursor || !slices.Equal(readMarks(), marksBefore) || blocked.PresenceDeleted != 0 || !reflect.DeepEqual(storedIn(t, s, fakeslack.ChannelPublic), stored) {
+				t.Fatal("held retry changed durable progress or presence")
+			}
+			s.Clock.Advance(holdUntil.Sub(s.Clock.Now()))
+		}
+		rep, reqs = nextCycle(t, s)
+		var resumed []fakeslack.Request
+		for _, q := range requestsOf(reqs, method, fakeslack.ChannelPublic) {
+			if q.TS == root && q.Oldest == first.Oldest && (band || q.Latest == first.Latest) {
+				resumed = append(resumed, q)
+			}
+		}
+		if len(resumed) == 0 || resumed[0].Cursor != "" || resumed[0].TokenName != chosen {
+			t.Fatalf("recovery did not restart the original pending thread: %+v", resumed)
+		}
+	}
+	assertHistoryNoSecrets(t, s, rep, reqs, s.RequestCounts(t))
+	if rep.InstanceError != nil || len(rep.ConversationErrors) != 0 {
+		t.Fatalf("recovery/failover did not finish: %v / %v", rep.InstanceError, rep.ConversationErrors)
 	}
 	s.DrainQueues(t)
-	deleted := map[string]int{}
+	wantIDs := sortedKeys(stored)
+	wantDeleted := 1
 	if band {
-		fetched[fakeslack.ChannelPublic] += 2
-		// The nearby late replies share a search envelope, but remain two
-		// distinct stored items under their original external IDs.
-		want := []string{extID(fakeslack.ChannelPublic, s.Fake.MustTS(t, rescanExtraReply)), extID(fakeslack.ChannelPublic, s.Fake.MustTS(t, bandLateReply))}
-		for _, key := range []fakeslack.MessageKey{rescanExtraReply, bandLateReply} {
-			if it := item(t, s, fakeslack.ChannelPublic, key); it.Text != s.Fake.Text(t, key) || threadKey(t, it) != root {
-				t.Errorf("%s: recovered reply text or thread identity changed", key)
-			}
-			if got := lexicalIDs(t, s, fakeslack.MessageToken(key)); !slices.Equal(got, want) {
-				t.Errorf("%s: recovered envelope IDs %v, want %v", key, got, want)
+		wantDeleted = 0
+		for _, key := range late {
+			if key != gone {
+				wantIDs = append(wantIDs, extID(fakeslack.ChannelPublic, s.Fake.MustTS(t, key)))
 			}
 		}
-		marks := readMarks()
-		if len(marks) != 1 || marks[0].LatestReplyID != s.Fake.MustTS(t, bandLateReply) {
-			t.Fatal("completed band thread did not advance its mark to the last reply")
-		}
+		fetched[fakeslack.ChannelPublic] += int64(len(late) - 1)
 	} else {
-		deleted[fakeslack.ChannelPublic] = 1
-		wantDeleted(t, s, fakeslack.ChannelPublic, fakeslack.MsgRescanThreadReply, true)
-		wantFoundOnce(t, s, fakeslack.ChannelPublic, rescanExtraReply)
+		wantIDs = slices.DeleteFunc(wantIDs, func(id string) bool { return id == goneID })
 	}
-	if recovered.PresenceDeleted != deleted[fakeslack.ChannelPublic] {
-		t.Fatal("completed step reported a delete outside the fully read presence range")
+	slices.Sort(wantIDs)
+	if rep.PresenceDeleted != wantDeleted || !slices.Equal(sortedKeys(storedIn(t, s, fakeslack.ChannelPublic)), wantIDs) {
+		t.Fatal("successful thread retained abandoned items/presence, duplicated items or deleted unrelated data")
 	}
-	wantFetchedDroppedBy(t, s, fetched, deleted)
-	wantReaderFigures(t, s, nil)
+	if it := item(t, s, fakeslack.ChannelPublic, edited); it.Text != editedText || threadKey(t, it) != root {
+		t.Fatal("successful thread did not replace the abandoned page's text and thread identity")
+	}
+	for _, key := range late {
+		if key == gone {
+			continue
+		}
+		it := item(t, s, fakeslack.ChannelPublic, key)
+		if it.Text != s.Fake.Text(t, key) || threadKey(t, it) != root {
+			t.Fatal("completed thread changed a successful reply")
+		}
+	}
+	if band {
+		marks := readMarks()
+		if len(marks) != 1 || marks[0].LatestReplyID != s.Fake.MustTS(t, late[len(late)-1]) {
+			t.Fatal("completed band did not mark the latest successful reply")
+		}
+	} else if !slices.Equal(readMarks(), marksBefore) {
+		t.Fatal("rescan changed the incremental thread mark")
+	}
+	wantFetchedDroppedBy(t, s, fetched, map[string]int{fakeslack.ChannelPublic: wantDeleted})
+	// The public fixture's rescan emits 14 roots/top-level messages, the
+	// broadcast in history, and seven replies. The band adds three new
+	// replies, which the following rescan reads again. A rescan-only run
+	// replaces one original reply with four late replies (one is edited).
+	wantOutcomes := map[core.MessageOutcome]int{core.MessageEdited: 1, core.MessageUnchanged: 24}
+	if band {
+		wantOutcomes = map[core.MessageOutcome]int{core.MessageCreated: 3, core.MessageUnchanged: 25}
+	} else if tc.all || tc.terminal {
+		// Recovery starts at the pending thread: its five surviving replies,
+		// plus the gone-thread, unstored-latest and two recent-thread replies.
+		wantOutcomes[core.MessageUnchanged] = 8
+	}
+	if tc.all && tc.code == fakeslack.ErrRateLimited {
+		// Explicit one-hour expiry also makes the private rescan due:
+		// its three top-level messages and one reply are unchanged.
+		wantOutcomes[core.MessageUnchanged] += 4
+	}
+	if !maps.Equal(rep.Messages, wantOutcomes) {
+		t.Fatalf("completed cycle outcomes = %v, want %v; abandoned or duplicate emissions", rep.Messages, wantOutcomes)
+	}
+	// Transport failures count as sent even though the fake never sees them.
+	wantReaderCounts(t, s, minuteFigures(s.Clock.Now(), sent))
+}
+
+func TestRescan_HistoryFailoverKeepsTimestampPosition(t *testing.T) {
+	t.Parallel()
+	checkRereadHistoryFailover(t, false)
+}
+
+func checkRereadHistoryFailover(t *testing.T, band bool) {
+	t.Helper()
+	for _, tc := range []rereadFailure{
+		{name: "Reader failure", code: fakeslack.ErrMissingScope},
+		{name: "subject exclusion", code: fakeslack.ErrAccessDenied},
+		{name: "held method", code: fakeslack.ErrRateLimited},
+		{name: "all subjects excluded", code: fakeslack.ErrAccessDenied, all: true},
+		{name: "terminal internal", code: fakeslack.ErrInternal, terminal: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const method = fakeslack.MethodConversationsHistory
+			var observe func(string, string, url.Values)
+			sc := bandPagedScenario()
+			o := testkit.SlackOptions{Readers: testkit.SlackChannelReaders(), Fake: fakeslack.Options{Scenario: &sc, PageSize: 2},
+				Client: func(c *slackconn.ClientConfig) {
+					key := c.TokenKey
+					h := &hookTransport{hook: func(m string, form url.Values) *http.Response {
+						if observe != nil {
+							observe(key, m, form)
+						}
+						return nil // observe only: the native fake handles every answer
+					}}
+					h.install(c)
+				}}
+			var s *testkit.SlackHarness
+			if band {
+				s = bandRescanned(t, o)
+			} else {
+				s = rescanned(t, o).Slack
+			}
+			chosen := wantFetchingReader(t, s, s.Fake.Requests(), fakeslack.ChannelPublic, "")
+			peer := s.Config.Slack.Readers[0]
+			if peer == chosen {
+				peer = s.Config.Slack.Readers[1]
+			}
+			late := bandPaged[len(bandPaged)-1]
+			if band {
+				postReply(t, s, late.late, late.parent)
+			}
+			s.DrainQueues(t)
+			var first, failed url.Values
+			var before core.ConnectorIngestState
+			var stored map[string]coretype.Item
+			var fetched map[string]int64
+			var editedText string
+			observe = func(key, m string, form url.Values) {
+				if failed != nil || key != chosen || m != method || form.Get(fakeslack.ParamChannel) != fakeslack.ChannelPublic {
+					return
+				}
+				oldest, latest := form.Get(fakeslack.ParamOldest), form.Get(fakeslack.ParamLatest)
+				if oldest == "" || latest == "" {
+					return
+				}
+				if first == nil {
+					matches := oldest == rescanOldest(s, s.Clock.Now())
+					if band {
+						matches = !tsTime(t, latest).After(s.Clock.Now().Add(-s.Config.Slack.ThreadRereadWindow))
+					}
+					if matches {
+						first = form
+					}
+					return
+				}
+				if oldest != first.Get(fakeslack.ParamOldest) || latest == first.Get(fakeslack.ParamLatest) {
+					return
+				}
+				failed = form
+				before, _ = s.IngestState(t, fakeslack.ChannelPublic)
+				stored, fetched = storedIn(t, s, fakeslack.ChannelPublic), fetchedCounts(t, s)
+				if !band {
+					editedText = editTo(t, s, fakeslack.MsgRescanTop)
+				}
+				fault := fakeslack.TokenFault{Error: tc.code}
+				if tc.code == fakeslack.ErrRateLimited {
+					retry := "3600"
+					fault.RetryAfter = &retry
+				}
+				s.Fake.SetTokenFault(t, chosen, method, fakeslack.ChannelPublic, fault)
+				if tc.all {
+					s.Fake.SetTokenFault(t, peer, method, fakeslack.ChannelPublic, fault)
+				}
+			}
+			var rep connector.CycleReport
+			var reqs []fakeslack.Request
+			for deadline := s.Clock.Now().Add(rescanBound(s)); failed == nil; {
+				if s.Clock.Now().Add(config.DefaultConnectorCycleInterval).After(deadline) {
+					t.Fatal("second history page did not run within the rescan period plus one cycle")
+				}
+				rep, reqs = nextCycle(t, s)
+			}
+			observe = nil
+			assertHistoryNoSecrets(t, s, rep, reqs, before, s.RequestCounts(t))
+			var pages []fakeslack.Request
+			for _, q := range requestsOf(reqs, method, fakeslack.ChannelPublic) {
+				if q.Oldest == first.Get(fakeslack.ParamOldest) {
+					pages = append(pages, q)
+				}
+			}
+			if len(pages) < 2 || pages[0].Error != "" || pages[1].Error != tc.code || pages[1].TokenName != chosen ||
+				pages[1].Latest != failed.Get(fakeslack.ParamLatest) || !tsTime(t, pages[1].Latest).Before(tsTime(t, pages[0].Latest)) {
+				t.Fatalf("missing first page and failed advanced timestamp position: %+v", pages)
+			}
+			if tc.terminal {
+				if len(pages) != 2 {
+					t.Fatalf("terminal history answer tried another Reader: %+v", pages)
+				}
+			} else if len(pages) < 3 || pages[2].TokenName != peer || pages[2].Oldest != pages[1].Oldest || pages[2].Latest != pages[1].Latest || pages[2].Cursor != "" {
+				t.Fatalf("history failover restarted or skipped its timestamp position: %+v", pages)
+			}
+			if tc.all || tc.terminal {
+				want := ingest.ClassConversationUnavailable
+				if tc.terminal {
+					want = ingest.ClassSourceUnavailable
+				}
+				if rep.InstanceError != nil || ingest.ClassOf(rep.ConversationErrors[fakeslack.ChannelPublic]) != want {
+					t.Fatal("history failure had the wrong scope or class")
+				}
+				after, _ := s.IngestState(t, fakeslack.ChannelPublic)
+				if after.Cursor != before.Cursor || after.FetchedCount != before.FetchedCount || rep.PresenceDeleted != 0 || !reflect.DeepEqual(storedIn(t, s, fakeslack.ChannelPublic), stored) {
+					t.Fatal("failed history advanced durable state or applied incomplete presence")
+				}
+				for _, key := range s.Config.Slack.Readers {
+					s.Fake.ClearTokenFault(t, key, method, fakeslack.ChannelPublic)
+				}
+				rep, reqs = nextCycle(t, s)
+				var resumed []fakeslack.Request
+				for _, q := range requestsOf(reqs, method, fakeslack.ChannelPublic) {
+					if q.Oldest == pages[1].Oldest {
+						resumed = append(resumed, q)
+					}
+				}
+				if len(resumed) == 0 || resumed[0].Latest != pages[1].Latest || resumed[0].Cursor != "" {
+					t.Fatal("next cycle did not resume the saved history position")
+				}
+			} else {
+				for _, q := range pages[2:] {
+					if q.TokenName != peer || q.Error != "" || q.Cursor != "" {
+						t.Fatalf("remaining history did not use the eligible Reader and timestamp paging: %+v", pages)
+					}
+				}
+			}
+			assertHistoryNoSecrets(t, s, rep, reqs, s.RequestCounts(t))
+			if rep.InstanceError != nil || len(rep.ConversationErrors) != 0 || rep.PresenceDeleted != 0 {
+				t.Fatal("history failover/recovery did not complete without a false delete")
+			}
+			s.DrainQueues(t)
+			wantIDs := sortedKeys(stored)
+			if band {
+				wantIDs = append(wantIDs, extID(fakeslack.ChannelPublic, s.Fake.MustTS(t, late.late)))
+				fetched[fakeslack.ChannelPublic]++
+				wantFoundOnce(t, s, fakeslack.ChannelPublic, late.late)
+			} else {
+				wantEdited(t, s, fakeslack.ChannelPublic, fakeslack.MsgRescanTop, editedText, true)
+			}
+			slices.Sort(wantIDs)
+			if !slices.Equal(sortedKeys(storedIn(t, s, fakeslack.ChannelPublic)), wantIDs) {
+				t.Fatal("history failover duplicated or lost stored messages")
+			}
+			wantFetchedDroppedBy(t, s, fetched, nil)
+			wantReaderFigures(t, s, nil)
+		})
+	}
 }
 
 // subSecondLead is how far the sub-second variant's boundary messages

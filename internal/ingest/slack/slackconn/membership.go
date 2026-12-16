@@ -18,9 +18,10 @@ const membersPageLimit = 200
 // Membership reads channel and group-DM members with conversations.members,
 // following its paging cursor to the last page, and reports them as the
 // complete current set (anyone not listed is not a member). Slack's
-// paging cursor is used only within this one call, never stored.
+// paging cursor stays with its Reader. Permitted failover discards partial
+// members and starts the next Reader at page one; cursors are never stored.
 //
-// Every page must succeed: a failure on any page, or a cursor that
+// Every page must succeed: an unrecoverable failure on any page, or a cursor that
 // repeats, returns the zero report with the failure (its class, for
 // example conversation_unavailable for a channel Slack no longer lets
 // the token read), so the runner records a failed snapshot attempt and
@@ -30,7 +31,7 @@ const membersPageLimit = 200
 //
 // For the 1:1 DM rule, see Discovery and routing in the package documentation.
 func (c *Connector) Membership(ctx context.Context, conversationID string) (ingest.MembershipReport, error) {
-	r, err := c.chooseReader(conversationID, true)
+	r, err := c.selectReader(ctx, conversationID, true, "", nil, nil, false)
 	if err != nil {
 		return ingest.MembershipReport{}, err
 	}
@@ -44,6 +45,20 @@ func (c *Connector) Membership(ctx context.Context, conversationID string) (inge
 		}
 		return ingest.MembershipReport{Members: members, Complete: true}, nil
 	}
+	route := &conversationRoute{subject: conversationID, current: r}
+	var report ingest.MembershipReport
+	err = c.exchange(ctx, route, MethodConversationsMembers, func(r *reader) error {
+		var err error
+		report, err = c.memberListing(ctx, r, conversationID)
+		return err
+	})
+	if err != nil {
+		return ingest.MembershipReport{}, err
+	}
+	return report, nil
+}
+
+func (c *Connector) memberListing(ctx context.Context, r *reader, conversationID string) (ingest.MembershipReport, error) {
 	params := url.Values{
 		"channel": {conversationID},
 		"limit":   {strconv.Itoa(membersPageLimit)},

@@ -18,8 +18,8 @@ package slackconn_test
 //   - a lookup that says nothing about the user (a 5xx, an auth error)
 //     fails the page: nothing is stored with a raw ID or a guessed
 //     author, and a later cycle (after an auth error, the one that
-//     retries authentication) stores it right; a 429 is waited out
-//     within the cycle.
+//     retries authentication) stores it right; a lookup-method hold
+//     fails Fetch immediately, while required authentication recovery waits.
 //
 // Also here: direct RenderMessage behavior on the same harness. Parsing
 // alone is in mentions_render_test.go. Not here:
@@ -30,9 +30,11 @@ package slackconn_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"maps"
 	"net/http"
 	"net/url"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -262,14 +264,14 @@ func TestMentions_LookupThatSaysNothingFailsThePage(t *testing.T) {
 		name  string
 		post  func(*testing.T, *testkit.SlackHarness) fakeslack.MessageKey
 		arm   func(*testing.T, *testkit.SlackHarness, *hookTransport)
-		class ingest.ErrorClass // "" means the cycle waits it out and stores the message
+		class ingest.ErrorClass
 	}{
 		{"author lookup, server error", byNewUser, serverError, ingest.ClassSourceUnavailable},
 		{"author lookup, auth error", byNewUser, authError, ingest.ClassAuth},
-		{"author lookup, rate limited", byNewUser, rateLimited, ""},
+		{"author lookup, rate limited", byNewUser, rateLimited, ingest.ClassRateLimited},
 		{"mention lookup, server error", mentionsNew, serverError, ingest.ClassSourceUnavailable},
 		{"mention lookup, auth error", mentionsNew, authError, ingest.ClassAuth},
-		{"mention lookup, rate limited", mentionsNew, rateLimited, ""},
+		{"mention lookup, rate limited", mentionsNew, rateLimited, ingest.ClassRateLimited},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -284,6 +286,7 @@ func TestMentions_LookupThatSaysNothingFailsThePage(t *testing.T) {
 			tc.arm(t, s, ht)
 			rep := s.Cycle(t)
 			ht.set(nil)
+			requireDirectoryNoSecrets(t, s, "failed lookup cycle", rep)
 
 			if tc.class != "" {
 				got := errClass(rep.ConversationErrors[fakeslack.ChannelPublic])
@@ -310,6 +313,9 @@ func TestMentions_LookupThatSaysNothingFailsThePage(t *testing.T) {
 				// retried, once the retry interval has passed.
 				if tc.class == ingest.ClassAuth {
 					s.Clock.Advance(ingest.AuthRetryInterval)
+				}
+				if tc.class == ingest.ClassRateLimited {
+					s.Clock.Advance(time.Minute)
 				}
 				s.Cycle(t)
 			}
@@ -523,6 +529,209 @@ func TestRenderMessage_LookupErrorsAboutNothingFailTheRender(t *testing.T) {
 			requireDirectoryNoSecrets(t, s, "render after lookup recovery", []any{got, err})
 			if err != nil || got != rendered {
 				t.Errorf("next render = %q, %v; want %q", got, err, rendered)
+			}
+		})
+	}
+}
+
+// A lookup in Fetch must recover an authentication-held peer when its last
+// usable Reader fails, even though ordinary Fetch lookup holds never wait.
+func TestMentions_FetchLookupRecoversAuthenticationHeldPeer(t *testing.T) {
+	t.Parallel()
+	for _, peerFails := range []bool{false, true} {
+		name := "recovers"
+		if peerFails {
+			name = "unrecoverable"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			sc := fakeslack.WithChannelReaders(fakeslack.DefaultScenario())
+			s := loadSlack(t, testkit.SlackOptions{Readers: testkit.SlackChannelReaders(), Fake: fakeslack.Options{Scenario: &sc, PageSize: 1}, NoRescan: true})
+			retry := "3600"
+			s.Fake.TokenFaultNext(t, testkit.SecretsTokenKeyOther, fakeslack.MethodAuthTest, "", 1, fakeslack.TokenFault{Error: fakeslack.ErrRateLimited, RetryAfter: &retry})
+			if err := s.Connector.StartCycle(t.Context()); err != nil {
+				t.Fatal("start failed")
+			}
+			until := s.Connector.ReaderClient(testkit.SecretsTokenKeyOther).HoldUntil(fakeslack.MethodAuthTest)
+			if _, err := s.Connector.Conversations(t.Context()); err != nil {
+				t.Fatal("listing failed")
+			}
+			const key fakeslack.MessageKey = "lookup-auth-recovery"
+			s.Fake.Post(t, fakeslack.Message{Key: key, Channel: fakeslack.ChannelPublic, User: fakeslack.UserDMPartner, Text: fakeslack.TokenPublic})
+			if !s.Clock.Now().Before(until) {
+				t.Fatal("premise: authentication hold already ended")
+			}
+			s.Fake.TokenFaultNext(t, testkit.SecretsTokenKey, fakeslack.MethodUsersInfo, "", 1, fakeslack.TokenFault{Error: fakeslack.ErrInvalidAuth})
+			if peerFails {
+				s.Fake.TokenFaultNext(t, testkit.SecretsTokenKeyOther, fakeslack.MethodUsersInfo, "", 1, fakeslack.TokenFault{Error: fakeslack.ErrMissingScope})
+			}
+			offset := len(s.Fake.Requests())
+			got, err := s.Connector.Fetch(t.Context(), fakeslack.ChannelPublic, "")
+			requireDirectoryNoSecrets(t, s, "auth recovery Fetch", []any{got, err})
+			reqs := s.Fake.Requests()[offset:]
+			var lookups, auth, history []fakeslack.Request
+			for _, q := range reqs {
+				switch q.Method {
+				case fakeslack.MethodUsersInfo:
+					lookups = append(lookups, q)
+				case fakeslack.MethodAuthTest:
+					auth = append(auth, q)
+				case fakeslack.MethodConversationsHistory:
+					history = append(history, q)
+				}
+			}
+			if len(lookups) != 2 || lookups[0].User != fakeslack.UserDMPartner || lookups[1].User != fakeslack.UserDMPartner || lookups[0].TokenName != testkit.SecretsTokenKey || lookups[1].TokenName != testkit.SecretsTokenKeyOther {
+				t.Fatal("lookup did not resume the same ID once on the peer")
+			}
+			if len(auth) != 1 || auth[0].TokenName != testkit.SecretsTokenKeyOther || !auth[0].At.Equal(until) || lookups[1].At.Before(until) {
+				t.Fatal("peer was not authenticated at the earliest hold expiry")
+			}
+			if len(history) != 1 || history[0].TokenName != testkit.SecretsTokenKey {
+				t.Fatal("lookup recovery changed or repeated the conversation request")
+			}
+			if peerFails {
+				var failure *ingest.Error
+				want := fmt.Sprintf("Slack refused the token in secrets-file key %q (%s: %s)", testkit.SecretsTokenKey, fakeslack.MethodUsersInfo, fakeslack.ErrInvalidAuth)
+				if !errors.As(err, &failure) || failure.Class != ingest.ClassAuth || failure.Detail != want || !reflect.DeepEqual(got, ingest.FetchResult{}) {
+					t.Fatalf("Fetch = %+v, %v; want zero and first Reader's exact failure", got, err)
+				}
+				_, again := s.Connector.Posters(t.Context(), ingest.PosterRequest{IDs: []string{fakeslack.UserDMPartner}})
+				requireDirectoryNoSecrets(t, s, "latched recovery error", again)
+				var repeated *ingest.Error
+				if !errors.As(again, &repeated) || repeated.Class != failure.Class || repeated.Detail != failure.Detail {
+					t.Fatal("unrecoverable instance failure changed class or detail")
+				}
+			} else if err != nil || len(got.Messages) != 1 || got.Messages[0].AuthorID != fakeslack.UserDMPartner || got.Messages[0].AuthorName != fakeslack.DMPartnerDisplayName || got.Cursor == "" {
+				t.Fatalf("Fetch = %+v, %v; want the recovered author and progress", got, err)
+			}
+		})
+	}
+}
+
+// Inject one newly encountered identity in an otherwise real fake response.
+// Each row reaches a different mapping/render call site with both Readers held.
+func TestMentions_FetchLookupHoldsPreserveProgress(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, path, lookup string
+		mention            bool
+	}{
+		{"history author", "history", fakeslack.MethodUsersInfo, false},
+		{"reply bot", "replies", fakeslack.MethodBotsInfo, false},
+		{"band reply author", "band", fakeslack.MethodUsersInfo, false},
+		{"rescan history author", "rescan history", fakeslack.MethodUsersInfo, false},
+		{"rescan reply author", "rescan replies", fakeslack.MethodUsersInfo, false},
+		{"rescan mention", "rescan history", fakeslack.MethodUsersInfo, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			shim := &answerShim{}
+			opts := testkit.SlackOptions{Readers: testkit.SlackChannelReaders(), Client: shim.client}
+			var s *testkit.SlackHarness
+			if tc.path == "band" {
+				s = bandRescanned(t, opts)
+			} else {
+				s = rescanned(t, opts).Slack
+			}
+			const posted fakeslack.MessageKey = "lookup-held-new-message"
+			key, parent := fakeslack.MsgRescanTop, fakeslack.MsgRescanThread
+			method := fakeslack.MethodConversationsHistory
+			if tc.path == "band" {
+				parent = fakeslack.MsgThreadBetween
+			}
+			if tc.path == "replies" || tc.path == "band" || tc.path == "rescan replies" {
+				method = fakeslack.MethodConversationsReplies
+				key = fakeslack.MsgRescanThreadReply
+			}
+			if tc.path == "history" || tc.path == "replies" || tc.path == "band" {
+				key = posted
+				m := fakeslack.Message{Key: key, Channel: fakeslack.ChannelPublic, User: fakeslack.UserDisplay, Text: fakeslack.TokenPublic}
+				if tc.path != "history" {
+					m.Parent = parent
+				}
+				s.Clock.Advance(time.Second)
+				s.Fake.Post(t, m)
+			}
+			target := s.Fake.MustTS(t, key)
+			retry := "3600"
+			for _, reader := range s.Config.Slack.Readers {
+				s.Fake.TokenFaultNext(t, reader, tc.lookup, "", 1, fakeslack.TokenFault{Error: fakeslack.ErrRateLimited, RetryAfter: &retry})
+				if err := s.Connector.ReaderClient(reader).Call(t.Context(), tc.lookup, nil, nil); ingest.ClassOf(err) != ingest.ClassRateLimited {
+					t.Fatal("lookup hold was not installed")
+				}
+			}
+			readMarks := func() []ingest.ThreadMark {
+				marks, err := s.Instance().ThreadMarks(t.Context(), fakeslack.ChannelPublic, s.Clock.Now().Add(-s.Config.Slack.ThreadHorizon), s.Clock.Now())
+				if err != nil {
+					t.Fatal("read thread marks")
+				}
+				return marks
+			}
+			var before core.ConnectorIngestState
+			var marksBefore []ingest.ThreadMark
+			var at time.Time
+			var injected bool
+			shim.arm(func(m string, form url.Values, ans map[string]any) {
+				if m != method || form.Get(fakeslack.ParamChannel) != fakeslack.ChannelPublic {
+					return
+				}
+				isRescan := !tsTime(t, form.Get(fakeslack.ParamLatest)).After(s.Clock.Now())
+				if method == fakeslack.MethodConversationsHistory {
+					// A steady history continuation also has a past latest;
+					// only rescan uses the narrower oldest bound.
+					isRescan = tsTime(t, form.Get(fakeslack.ParamOldest)).After(s.Clock.Now().Add(-s.Config.Slack.ThreadRereadWindow))
+				}
+				if strings.HasPrefix(tc.path, "rescan") != isRescan {
+					return
+				}
+				messages, _ := ans["messages"].([]any)
+				for _, raw := range messages {
+					msg, _ := raw.(map[string]any)
+					if msg["ts"] != target {
+						continue
+					}
+					if !injected {
+						before, _ = s.IngestState(t, fakeslack.ChannelPublic)
+						marksBefore, at, injected = readMarks(), s.Clock.Now(), true
+					}
+					if tc.mention {
+						msg["text"] = fakeslack.TokenPublic + " " + fakeslack.Mention(fakeslack.UserDMPartner)
+					} else if tc.lookup == fakeslack.MethodBotsInfo {
+						delete(msg, "user")
+						msg["bot_id"] = fakeslack.BotUnknown
+					} else {
+						msg["user"] = fakeslack.UserDMPartner
+					}
+				}
+			})
+			lookupCount := s.Fake.Count(tc.lookup)
+			for deadline := s.Clock.Now().Add(rescanBound(s)); !injected; {
+				if s.Clock.Now().After(deadline) {
+					t.Fatal("target lookup path did not run within the rescan bound")
+				}
+				rep, _ := nextCycle(t, s)
+				requireDirectoryNoSecrets(t, s, "held lookup cycle", rep)
+				if !injected {
+					continue
+				}
+				if rep.InstanceError != nil || ingest.ClassOf(rep.ConversationErrors[fakeslack.ChannelPublic]) != ingest.ClassRateLimited {
+					t.Fatalf("held lookup = %v, instance %v; want rate_limited", rep.ConversationErrors, rep.InstanceError)
+				}
+			}
+			if !s.Clock.Now().Equal(at) || s.Fake.Count(tc.lookup) != lookupCount {
+				t.Fatal("Fetch waited for a lookup hold or sent a held request")
+			}
+			after, ok := s.IngestState(t, fakeslack.ChannelPublic)
+			if !ok || after.Cursor != before.Cursor || after.FetchedCount != before.FetchedCount || !slices.Equal(readMarks(), marksBefore) {
+				t.Fatal("held lookup advanced the failed step's cursor, fetched count or thread marks")
+			}
+			// Once the test advances through the holds, the same step recovers.
+			s.Clock.Advance(time.Hour)
+			rep := s.Cycle(t)
+			requireDirectoryNoSecrets(t, s, "lookup recovery cycle", rep)
+			shim.arm(nil)
+			if rep.InstanceError != nil || rep.ConversationErrors[fakeslack.ChannelPublic] != nil || s.Fake.Count(tc.lookup) == lookupCount {
+				t.Fatal("lookup did not resume after the explicit hold expiry")
 			}
 		})
 	}

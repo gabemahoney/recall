@@ -155,10 +155,11 @@ type historyAnswer struct {
 // the horizon the rescan is preceded by the band re-read (band.go),
 // started with it and run the same way.
 func (c *Connector) Fetch(ctx context.Context, conversationID, cursor string) (ingest.FetchResult, error) {
-	r, err := c.chooseReader(conversationID, true)
+	r, err := c.selectReader(ctx, conversationID, true, "", nil, nil, false)
 	if err != nil {
 		return ingest.FetchResult{}, err
 	}
+	route := &conversationRoute{subject: conversationID, current: r}
 	st, err := decodeCursor(cursor)
 	if err != nil {
 		return ingest.FetchResult{}, err
@@ -166,9 +167,9 @@ func (c *Connector) Fetch(ctx context.Context, conversationID, cursor string) (i
 	now := c.clock.Now()
 	if st.Walk == nil && (st.Band != nil || st.Rescan != nil) && c.walkedThisCycle(conversationID) {
 		if st.Band != nil {
-			return c.bandStep(ctx, r, conversationID, st, now)
+			return c.bandStep(ctx, route, conversationID, st, now)
 		}
-		return c.rescanStep(ctx, r, conversationID, st)
+		return c.rescanStep(ctx, route, conversationID, st)
 	}
 	if st.Walk == nil {
 		if st.Steady && c.threadState() == nil {
@@ -180,7 +181,7 @@ func (c *Connector) Fetch(ctx context.Context, conversationID, cursor string) (i
 	w := st.Walk
 	switch {
 	case len(w.Pending) > 0:
-		msgs, mark, err := c.fetchThread(ctx, r, conversationID, w, w.Pending[0], now)
+		msgs, mark, err := c.fetchThread(ctx, route, conversationID, w, w.Pending[0], now)
 		if err != nil {
 			return ingest.FetchResult{}, err
 		}
@@ -190,7 +191,7 @@ func (c *Connector) Fetch(ctx context.Context, conversationID, cursor string) (i
 			res.ThreadMarks = []ingest.ThreadMark{*mark}
 		}
 	case !w.Done:
-		msgs, err := c.historyPage(ctx, r, conversationID, &st)
+		msgs, err := c.historyPage(ctx, route, conversationID, &st)
 		if err != nil {
 			return ingest.FetchResult{}, err
 		}
@@ -259,7 +260,7 @@ func (c *Connector) startWalk(st cursorState, now time.Time) *walkState {
 // historyPage reads the walk's next history page, maps and returns the
 // messages it emits, queues the threads whose replies it must fetch and
 // moves the walk's bound past the page.
-func (c *Connector) historyPage(ctx context.Context, r *reader, conversationID string, st *cursorState) ([]ingest.Message, error) {
+func (c *Connector) historyPage(ctx context.Context, route *conversationRoute, conversationID string, st *cursorState) ([]ingest.Message, error) {
 	w := st.Walk
 	params := url.Values{
 		"channel": {conversationID},
@@ -268,7 +269,10 @@ func (c *Connector) historyPage(ctx context.Context, r *reader, conversationID s
 		"limit":   {strconv.Itoa(historyPageLimit)},
 	}
 	var ans historyAnswer
-	if err := c.callReader(ctx, r, MethodConversationsHistory, params, &ans); err != nil {
+	if err := c.exchange(ctx, route, MethodConversationsHistory, func(r *reader) error {
+		ans = historyAnswer{}
+		return c.callReader(ctx, r, MethodConversationsHistory, params, &ans)
+	}); err != nil {
 		return nil, err
 	}
 	oldest, before := tsMicros(w.Oldest), tsMicros(w.Before)
@@ -409,7 +413,7 @@ func (c *Connector) historyPage(ctx context.Context, r *reader, conversationID s
 // replies to emit and the root's new mark, for a root inside the
 // horizon (nil otherwise, or when the mark would not move): the newest
 // reply fetched, skipped ones included. Slack's paging cursor is used
-// only within this one call.
+// only within one Reader attempt; failover restarts the whole exchange.
 //
 // When the fetch read the whole thread and found no reply as new as
 // the parent's latest_reply (the replies after the mark were deleted
@@ -420,7 +424,22 @@ func (c *Connector) historyPage(ctx context.Context, r *reader, conversationID s
 // mark still passes no reply recall could store. A latest_reply after
 // the request's `latest` bound (recall's clock behind Slack's) is not
 // used: replies up to it were not asked for.
-func (c *Connector) fetchThread(ctx context.Context, r *reader, conversationID string, w *walkState, p pendingThread, now time.Time) ([]ingest.Message, *ingest.ThreadMark, error) {
+func (c *Connector) fetchThread(ctx context.Context, route *conversationRoute, conversationID string, w *walkState, p pendingThread, now time.Time) ([]ingest.Message, *ingest.ThreadMark, error) {
+	var messages []ingest.Message
+	var mark *ingest.ThreadMark
+	err := c.exchange(ctx, route, MethodConversationsReplies, func(r *reader) error {
+		var err error
+		messages, mark, err = c.fetchThreadAttempt(ctx, r, conversationID, w, p, now)
+		return err
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	return messages, mark, nil
+}
+
+// Every attempt owns its paging cursor, replies, deduplication and mark.
+func (c *Connector) fetchThreadAttempt(ctx context.Context, r *reader, conversationID string, w *walkState, p pendingThread, now time.Time) ([]ingest.Message, *ingest.ThreadMark, error) {
 	root, ok := parseSlackTS(p.Root)
 	if !ok {
 		return nil, nil, &ingest.Error{Class: ingest.ClassInternal, Detail: "stored cursor names a malformed thread root"}

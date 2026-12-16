@@ -163,10 +163,10 @@ func (c *Connector) mapMessage(ctx context.Context, method, channelID string, m 
 func (c *Connector) attribute(ctx context.Context, m apiMessage) (authorID, authorName string, err error) {
 	switch {
 	case m.User != "":
-		name, err := c.userName(ctx, m.User)
+		name, err := c.userName(ctx, m.User, lookupForFetch)
 		return m.User, name, err
 	case m.BotID != "":
-		b, ok, err := c.bot(ctx, m.BotID, false)
+		b, ok, err := c.bot(ctx, m.BotID, false, lookupForFetch)
 		if err != nil {
 			return "", "", err
 		}
@@ -174,7 +174,7 @@ func (c *Connector) attribute(ctx context.Context, m apiMessage) (authorID, auth
 			return m.BotID, "", nil
 		}
 		if b.UserID != "" {
-			name, err := c.userName(ctx, b.UserID)
+			name, err := c.userName(ctx, b.UserID, lookupForFetch)
 			return b.UserID, name, err
 		}
 		return m.BotID, b.Name, nil

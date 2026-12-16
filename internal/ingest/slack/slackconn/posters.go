@@ -21,6 +21,7 @@ package slackconn
 
 import (
 	"context"
+	"errors"
 	"net/url"
 	"strings"
 	"sync"
@@ -114,21 +115,56 @@ func (c *Client) BotInfo(ctx context.Context, id string) (BotInfo, error) {
 // looked up through users.info.
 func isBotID(id string) bool { return strings.HasPrefix(id, "B") }
 
-// abortsLookup reports whether a lookup error says nothing about the ID
-// looked up, so the caller must not act on the missing answer: the
-// token was refused (auth), Slack or the network failed
-// (source_unavailable), or the call ended while rate limited or
-// cancelled. Any other error (user_not_found, bot_not_found, an answer
-// that does not decode) is a failed lookup of that ID.
+// abortsLookup applies only to a lookup request's error, never to a selection
+// or instance-recovery error. An answered failure, including an internal-code
+// answer, says the ID could not be resolved. Transport failures say nothing.
 func abortsLookup(ctx context.Context, err error) bool {
 	if ctx.Err() != nil {
 		return true
 	}
 	switch ingest.ClassOf(err) {
-	case ingest.ClassAuth, ingest.ClassSourceUnavailable, ingest.ClassRateLimited:
+	case ingest.ClassAuth, ingest.ClassRateLimited:
 		return true
+	case ingest.ClassSourceUnavailable:
+		var api *APIError
+		return !errors.As(err, &api) || api.Status == 0 || api.Status >= 500 || api.Code == ""
 	}
 	return false
+}
+
+type lookupPurpose uint8
+
+const (
+	lookupForFetch lookupPurpose = iota
+	lookupForPosters
+)
+
+// lookup shares selection and failure handling without changing a Fetch's
+// conversation route. Only Posters may wait for lookup-method holds. false
+// with no error is an answered failed ID, which the directory caches.
+func (c *Connector) lookup(ctx context.Context, id, method string, purpose lookupPurpose, run func(*Client) error) (bool, error) {
+	tried := map[*reader]bool{}
+	for {
+		r, err := c.selectReader(ctx, id, false, method, nil, tried, purpose == lookupForPosters)
+		if err != nil {
+			return false, err
+		}
+		err = run(r.client)
+		if ctx.Err() != nil {
+			return false, r.client.contextError(method, ctx.Err())
+		}
+		if c.readerOutcome(r, method, id, err, false) {
+			tried[r] = true
+			continue
+		}
+		if err != nil {
+			if abortsLookup(ctx, err) {
+				return false, err
+			}
+			return false, nil
+		}
+		return true, nil
+	}
 }
 
 // directory is the in-memory directory of current names (see the file
@@ -158,7 +194,10 @@ func (d *directory) startCycle() {
 // lookup failed (now or earlier this cycle). err is set only when the
 // lookup failed in a way that says nothing about the user
 // (abortsLookup).
-func (c *Connector) user(ctx context.Context, id string, force bool) (u UserInfo, ok bool, err error) {
+func (c *Connector) user(ctx context.Context, id string, force bool, purpose lookupPurpose) (u UserInfo, ok bool, err error) {
+	if err := c.ensureUsable(ctx); err != nil {
+		return UserInfo{}, false, err
+	}
 	d := c.dir
 	d.mu.Lock()
 	u, ok = d.users[id]
@@ -167,15 +206,16 @@ func (c *Connector) user(ctx context.Context, id string, force bool) (u UserInfo
 	if (ok && !force) || failed {
 		return u, ok, nil
 	}
-	r, err := c.chooseReader(id, false)
+	var got UserInfo
+	resolved, err := c.lookup(ctx, id, MethodUsersInfo, purpose, func(client *Client) error {
+		var err error
+		got, err = client.UserInfo(ctx, id)
+		return err
+	})
 	if err != nil {
 		return UserInfo{}, false, err
 	}
-	got, err := r.client.UserInfo(ctx, id)
-	if err != nil {
-		if abortsLookup(ctx, err) {
-			return UserInfo{}, false, c.readerError(r, err, false)
-		}
+	if !resolved {
 		d.mu.Lock()
 		d.failed[id] = true
 		d.mu.Unlock()
@@ -188,7 +228,10 @@ func (c *Connector) user(ctx context.Context, id string, force bool) (u UserInfo
 }
 
 // bot looks a bot up, as user does for users.
-func (c *Connector) bot(ctx context.Context, id string, force bool) (b BotInfo, ok bool, err error) {
+func (c *Connector) bot(ctx context.Context, id string, force bool, purpose lookupPurpose) (b BotInfo, ok bool, err error) {
+	if err := c.ensureUsable(ctx); err != nil {
+		return BotInfo{}, false, err
+	}
 	d := c.dir
 	d.mu.Lock()
 	b, ok = d.bots[id]
@@ -197,15 +240,16 @@ func (c *Connector) bot(ctx context.Context, id string, force bool) (b BotInfo, 
 	if (ok && !force) || failed {
 		return b, ok, nil
 	}
-	r, err := c.chooseReader(id, false)
+	var got BotInfo
+	resolved, err := c.lookup(ctx, id, MethodBotsInfo, purpose, func(client *Client) error {
+		var err error
+		got, err = client.BotInfo(ctx, id)
+		return err
+	})
 	if err != nil {
 		return BotInfo{}, false, err
 	}
-	got, err := r.client.BotInfo(ctx, id)
-	if err != nil {
-		if abortsLookup(ctx, err) {
-			return BotInfo{}, false, c.readerError(r, err, false)
-		}
+	if !resolved {
 		d.mu.Lock()
 		d.failed[id] = true
 		d.mu.Unlock()
@@ -220,8 +264,8 @@ func (c *Connector) bot(ctx context.Context, id string, force bool) (b BotInfo, 
 // userName returns the directory's current name of a user, looking the
 // user up when the directory has no answer. "" means unknown: no name,
 // or a failed lookup.
-func (c *Connector) userName(ctx context.Context, id string) (string, error) {
-	u, ok, err := c.user(ctx, id, false)
+func (c *Connector) userName(ctx context.Context, id string, purpose lookupPurpose) (string, error) {
+	u, ok, err := c.user(ctx, id, false, purpose)
 	if err != nil || !ok {
 		return "", err
 	}
@@ -253,8 +297,8 @@ func (c *Connector) userName(ctx context.Context, id string) (string, error) {
 // directory; a report is made only for a requested ID.
 //
 // A lookup that fails for a reason that says nothing about the ID
-// (abortsLookup: the token refused, Slack or the network failing, rate
-// limited, the call cut short) fails the whole call with that error, at
+// (abortsLookup: transport failure or cancellation), or exhausted Reader
+// recovery, fails the whole call with that error, at
 // the first such lookup and without trying the rest: the runner then
 // records the error's class as the instance's health, keeps the
 // observed posters and does not count the refresh (a full refresh runs
@@ -263,10 +307,7 @@ func (c *Connector) userName(ctx context.Context, id string) (string, error) {
 // that succeeded before the failure are kept in the directory, so the
 // retry answers them without a lookup unless it is a full refresh.
 func (c *Connector) Posters(ctx context.Context, req ingest.PosterRequest) ([]ingest.PosterReport, error) {
-	c.mu.Lock()
-	err := c.allFailedLocked()
-	c.mu.Unlock()
-	if err != nil {
+	if err := c.ensureUsable(ctx); err != nil {
 		return nil, err
 	}
 	out := make([]ingest.PosterReport, 0, len(req.IDs))
@@ -291,7 +332,7 @@ func (c *Connector) Posters(ctx context.Context, req ingest.PosterRequest) ([]in
 // posterReport looks one poster up (see Posters).
 func (c *Connector) posterReport(ctx context.Context, id string, force bool) (ingest.PosterReport, bool, error) {
 	if isBotID(id) {
-		b, ok, err := c.bot(ctx, id, force)
+		b, ok, err := c.bot(ctx, id, force, lookupForPosters)
 		if err != nil {
 			return ingest.PosterReport{}, false, err
 		}
@@ -300,7 +341,7 @@ func (c *Connector) posterReport(ctx context.Context, id string, force bool) (in
 		}
 		return ingest.PosterReport{ID: id, Name: b.Name, IsBot: ingest.FlagTrue, Gone: ingest.FlagOf(b.Deleted)}, true, nil
 	}
-	u, ok, err := c.user(ctx, id, force)
+	u, ok, err := c.user(ctx, id, force, lookupForPosters)
 	if err != nil || !ok {
 		return ingest.PosterReport{}, false, err
 	}

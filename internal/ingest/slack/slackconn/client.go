@@ -30,7 +30,7 @@ const BotTokenPrefix = "xoxb-"
 // no Transport timeout of its own.
 const DefaultRequestTimeout = 60 * time.Second
 
-// DefaultRetryAfter is the hold applied after an HTTP 429 that carries
+// DefaultRetryAfter is the hold applied after a rate-limit answer that carries
 // no usable Retry-After header.
 const DefaultRetryAfter = time.Minute
 
@@ -103,9 +103,9 @@ type ClientConfig struct {
 	// (requests per minute and per hour) builds on.
 	OnRequest func(method string, at time.Time)
 
-	// OnRateLimited, when set, is called on every HTTP 429 with a
+	// OnRateLimited, when set, is called on every HTTP 429 or ratelimited with a
 	// rate_limited *ingest.Error carrying the method and the retry hint,
-	// before the client waits and retries.
+	// before the client returns the hold to its caller.
 	OnRateLimited func(err *ingest.Error)
 }
 
@@ -204,7 +204,10 @@ func (t *countingTransport) RoundTrip(req *http.Request) (*http.Response, error)
 	// Commit the reservation at transport entry, rather than aging it
 	// from the earlier admission. Local/shared pacing and accounting share
 	// this reading; observation releases every lock before callbacks or I/O.
-	at := req.Context().Value(pacerAdmissionKey{}).(*pacerAdmission).observe()
+	at, err := req.Context().Value(pacerAdmissionKey{}).(*pacerAdmission).observe(req.Context())
+	if err != nil {
+		return nil, err
+	}
 	minute := at.UTC().Truncate(time.Minute).Unix()
 	t.client.mu.Lock()
 	t.client.counts[method]++
@@ -361,8 +364,32 @@ func (c *Client) Call(ctx context.Context, method string, params url.Values, out
 	return err
 }
 
-// send performs one call: paced, counted, retried after each 429 once
-// its Retry-After has elapsed.
+// HoldUntil returns the method's hold deadline, or zero when it is not held.
+// It does not include ordinary pacing waits or change the hold.
+func (c *Client) HoldUntil(method string) time.Time {
+	c.pacer.mu.Lock()
+	defer c.pacer.mu.Unlock()
+	until := c.pacer.holdUntil[method]
+	if !until.After(c.clock.Now()) {
+		return time.Time{}
+	}
+	return until
+}
+
+func (c *Client) held() bool {
+	c.pacer.mu.Lock()
+	defer c.pacer.mu.Unlock()
+	now := c.clock.Now()
+	for _, until := range c.pacer.holdUntil {
+		if until.After(now) {
+			return true
+		}
+	}
+	return false
+}
+
+// send performs one paced, counted attempt. Slack-imposed holds return
+// immediately; the connector decides whether to fail over or wait.
 func (c *Client) send(ctx context.Context, tok, method string, params url.Values, out any) error {
 	tier, ok := TierOf(method)
 	if !ok {
@@ -372,27 +399,28 @@ func (c *Client) send(ctx context.Context, tok, method string, params url.Values
 	if params != nil {
 		body = params.Encode()
 	}
-	for {
-		admission, err := c.pacer.wait(ctx, method, tier.Cap())
-		if err != nil {
-			return c.contextError(method, err)
-		}
-		retryAfter, limited, err := func() (time.Duration, bool, error) {
-			defer admission.cancel()
-			attemptCtx := context.WithValue(ctx, pacerAdmissionKey{}, admission)
-			return c.attempt(attemptCtx, tok, method, body, out)
-		}()
-		if !limited {
+	admission, err := c.pacer.wait(ctx, method, tier.Cap())
+	if err != nil {
+		if ingest.ClassOf(err) == ingest.ClassRateLimited {
 			return err
 		}
-		c.pacer.hold(method, retryAfter)
-		if c.onRateLimited != nil {
-			c.onRateLimited(rateLimitedError(method, retryAfter))
-		}
+		return c.contextError(method, err)
 	}
+	defer admission.cancel()
+	attemptCtx := context.WithValue(ctx, pacerAdmissionKey{}, admission)
+	retryAfter, limited, err := c.attempt(attemptCtx, tok, method, body, out)
+	if !limited {
+		return err
+	}
+	c.pacer.hold(method, retryAfter)
+	report := rateLimitedError(method, retryAfter)
+	if c.onRateLimited != nil {
+		c.onRateLimited(report)
+	}
+	return report
 }
 
-// rateLimitedError is the rate_limited report of a 429 on method.
+// rateLimitedError reports an observed rate limit or a method held by one.
 func rateLimitedError(method string, retryAfter time.Duration) *ingest.Error {
 	return &ingest.Error{
 		Class:      ingest.ClassRateLimited,
@@ -402,22 +430,13 @@ func rateLimitedError(method string, retryAfter time.Duration) *ingest.Error {
 	}
 }
 
-// contextError reports a call cut short by its context. A call that was
-// waiting out a Retry-After reports rate_limited with the time left.
+// contextError reports cancellation without confusing it with a Slack answer.
 func (c *Client) contextError(method string, err error) error {
-	c.pacer.mu.Lock()
-	left := c.pacer.holdUntil[method].Sub(c.clock.Now())
-	c.pacer.mu.Unlock()
-	if left > 0 {
-		e := rateLimitedError(method, left)
-		e.Err = errors.Join(e.Err, err)
-		return e
-	}
 	return &ingest.Error{Class: ingest.ClassSourceUnavailable, Detail: method + ": cancelled", Err: err}
 }
 
-// attempt sends one HTTP request. limited reports an HTTP 429, with the
-// hold to apply.
+// attempt sends one HTTP request. limited reports HTTP 429 or ratelimited,
+// with the hold to apply.
 func (c *Client) attempt(ctx context.Context, tok, method, body string, out any) (retryAfter time.Duration, limited bool, err error) {
 	req, rerr := http.NewRequestWithContext(ctx, http.MethodPost, c.base+method, strings.NewReader(body))
 	if rerr != nil {
@@ -433,6 +452,10 @@ func (c *Client) attempt(ctx context.Context, tok, method, body string, out any)
 		// the class does.
 		if ctx.Err() != nil {
 			return 0, false, c.contextError(method, ctx.Err())
+		}
+		var held *ingest.Error
+		if errors.As(derr, &held) && held.Class == ingest.ClassRateLimited {
+			return 0, false, held
 		}
 		return 0, false, &ingest.Error{Class: ingest.ClassSourceUnavailable, Detail: method + ": request failed", Err: &APIError{Method: method}}
 	}
@@ -465,6 +488,9 @@ func (c *Client) attempt(ctx context.Context, tok, method, body string, out any)
 		return 0, false, malformed
 	}
 	if !*env.OK {
+		if env.Error == "ratelimited" {
+			return parseRetryAfter(resp.Header.Get("Retry-After")), true, nil
+		}
 		return 0, false, c.codeError(method, resp.StatusCode, env.Error, env.Needed)
 	}
 	if resp.StatusCode != http.StatusOK {
@@ -477,10 +503,10 @@ func (c *Client) attempt(ctx context.Context, tok, method, body string, out any)
 }
 
 // parseRetryAfter reads a Retry-After header in seconds (Slack's form).
-// A missing, malformed or negative value is DefaultRetryAfter.
+// A missing, malformed, negative or unrepresentable value is DefaultRetryAfter.
 func parseRetryAfter(v string) time.Duration {
-	n, err := strconv.Atoi(strings.TrimSpace(v))
-	if err != nil || n < 0 {
+	n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+	if err != nil || n < 0 || n > int64((1<<63-1)/time.Second) {
 		return DefaultRetryAfter
 	}
 	return time.Duration(n) * time.Second

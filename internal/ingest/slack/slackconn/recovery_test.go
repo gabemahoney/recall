@@ -22,17 +22,16 @@ package slackconn_test
 //     member no longer sees the conversation (caller-scoped status: zero
 //     visible conversations) while admin still reads every row, and it
 //     sees it again after the recovery;
-//   - a 429 during the backfill: while the client waits out Retry-After
-//     the instance is already shown rate limited (health and admin
-//     status read from inside the wait), the retried request goes out
-//     no sooner than Retry-After, and the backfill then completes with
+//   - a 429 during the backfill: the instance immediately shows the limit
+//     and the conversation step returns without waiting for its hold;
+//     recovery after the deadline lets the backfill complete with
 //     fetched equal to stored and no duplicate, the rate-limited flag
 //     cleared by the first cycle with no limit;
 //   - Slack's `ratelimited` code on an HTTP 200 for one conversation:
 //     that conversation's error, and the instance shown rate limited
 //     (the ingest path still operational) until a cycle meets no limit;
 //   - independent Reader retries, accepted-token reuse, transient recovery,
-//     all-failed latching and a chosen Reader's failure without failover;
+//     auth-hold waits, all-failed latching and ordered Reader failover;
 //   - three-key duplicate promotion at cycle boundaries, earlier-key
 //     recovery, and the full start window after promotion or identity change.
 //
@@ -48,10 +47,12 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
+	"net/url"
 	"reflect"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -159,15 +160,15 @@ func TestRecovery_RevokedTokenWaitsAndResumesAfterRotation(t *testing.T) {
 	s.Clock.Advance(ingest.AuthRetryInterval)
 	rep = s.Cycle(t)
 	h, _ := s.Health(t)
+	testkit.AssertNoSecrets(t, "wrong-shaped retry", []byte(fmt.Sprintf("%+v %+v", h, rep)), wrong, s.ReaderTokens[testkit.SecretsTokenKey])
+	if t.Failed() {
+		t.FailNow()
+	}
 	if !rep.AuthRetried || errClass(rep.InstanceError) != ingest.ClassAuth || !strings.Contains(h.ErrorDetail, strconv.Quote(testkit.SecretsTokenKey)) {
 		t.Errorf("retry with a wrong-shaped value: retried %v, error %v, health detail %q; want auth naming the token key", rep.AuthRetried, rep.InstanceError, h.ErrorDetail)
 	}
 	if d := countsDelta(counts, s.Fake.Counts()); len(d) != 0 {
 		t.Errorf("retry with a wrong-shaped value sent %v; want nothing", d)
-	}
-	testkit.AssertNoSecrets(t, "health detail", []byte(h.ErrorDetail), wrong, s.ReaderTokens[testkit.SecretsTokenKey])
-	if rep.InstanceError != nil {
-		testkit.AssertNoSecrets(t, "retry error", []byte(rep.InstanceError.Error()), wrong, s.ReaderTokens[testkit.SecretsTokenKey])
 	}
 
 	// A new token the fake accepts, written to the file: no retry before
@@ -220,13 +221,13 @@ func TestRecovery_RevokedTokenWaitsAndResumesAfterRotation(t *testing.T) {
 
 func TestRecovery_RateLimitDuringBackfill(t *testing.T) {
 	t.Parallel()
-	const retryAfter = 60
+	const retryAfter = 3600
 	cases := []struct {
 		name string
 		// before is the number of backfill cycles run before the 429 is
 		// armed.
 		before int
-		// midState is the state shown while the client waits: rate
+		// midState is the state shown when the limit is observed: rate
 		// limited when nothing outranks it; a backfill already recorded
 		// outranks rate_limited, and the flag still shows the limit.
 		midState string
@@ -247,8 +248,7 @@ func TestRecovery_RateLimitDuringBackfill(t *testing.T) {
 			)
 			o := multiCycleOptions()
 			o.Client = func(cfg *slackconn.ClientConfig) {
-				// Called by the client before it waits out Retry-After,
-				// after the runner has been told.
+				// The runner is told before the routing decision returns.
 				cfg.OnRateLimited = func(*ingest.Error) {
 					h, _ := s.Health(t)
 					st := s.AdminStatus(t)
@@ -264,12 +264,13 @@ func TestRecovery_RateLimitDuringBackfill(t *testing.T) {
 			s.Cycles(t, tc.before)
 			s.Fake.RateLimitNext(t, fakeslack.MethodConversationsHistory, 1, retryAfter)
 			rep := s.Cycle(t)
+			assertHistoryNoSecrets(t, s, mid, rep)
 
 			if len(mid) != 1 {
 				t.Fatalf("%d rate-limit reports; want 1", len(mid))
 			}
 			if m := mid[0]; m.health.State != tc.midState || !m.health.RateLimited || m.entry.State != tc.midState || !m.entry.RateLimited {
-				t.Errorf("while waiting: health %q flagged %v, admin status %q flagged %v; want %q flagged",
+				t.Errorf("at the limit: health %q flagged %v, admin status %q flagged %v; want %q flagged",
 					m.health.State, m.health.RateLimited, m.entry.State, m.entry.RateLimited, tc.midState)
 			}
 			if rep.InstanceError != nil || !rep.RateLimited {
@@ -283,18 +284,24 @@ func TestRecovery_RateLimitDuringBackfill(t *testing.T) {
 				if q.Status == http.StatusTooManyRequests {
 					limitedAt = q.At
 				} else if !limitedAt.IsZero() {
-					if gap := q.At.Sub(limitedAt); gap < retryAfter*time.Second {
-						t.Errorf("history retried %v after the 429; want at least Retry-After %ds", gap, retryAfter)
-					}
-					break
+					t.Error("history retried in the cycle that encountered the hold")
 				}
 			}
 			if limitedAt.IsZero() {
 				t.Fatalf("premise: no 429 in the fake's log")
 			}
+			deadline := s.Connector.ReaderClient(testkit.SecretsTokenKey).HoldUntil(fakeslack.MethodConversationsHistory)
+			if !deadline.Equal(limitedAt.Add(retryAfter*time.Second)) || !s.Clock.Now().Before(deadline) {
+				t.Fatal("conversation step waited out its hold or lost the actual deadline")
+			}
+			if len(rep.ConversationErrors) == 0 {
+				t.Fatal("single-Reader history hold did not fail a conversation step")
+			}
 
+			s.Clock.Advance(deadline.Sub(s.Clock.Now()))
 			backfillAll(t, s, 60, nil)
 			h := health(t, s)
+			assertHistoryNoSecrets(t, s, h)
 			if h.RateLimited || h.State != testkit.ConnectorStateOK {
 				t.Errorf("after the backfill: health %q flagged %v; want ok, flag cleared", h.State, h.RateLimited)
 			}
@@ -307,7 +314,10 @@ func TestRecovery_RateLimitDuringBackfill(t *testing.T) {
 
 func TestRecovery_RatelimitedCodeForOneConversationMarksTheInstance(t *testing.T) {
 	t.Parallel()
-	s := loadSlack(t, testkit.SlackOptions{})
+	observedLimits := 0
+	s := loadSlack(t, testkit.SlackOptions{Client: func(cc *slackconn.ClientConfig) {
+		cc.OnRateLimited = func(*ingest.Error) { observedLimits++ }
+	}})
 	s.Fake.AddMember(t, fakeslack.ChannelPrivate, fakeslack.UserBot)
 	s.Cycle(t)
 	for _, ch := range allowlisted {
@@ -315,8 +325,13 @@ func TestRecovery_RatelimitedCodeForOneConversationMarksTheInstance(t *testing.T
 			t.Fatalf("premise: %s state %+v (recorded %v); want the backfill complete after one cycle", ch, st, ok)
 		}
 	}
-	s.Fake.SetConversationError(t, slackconn.MethodConversationsHistory, fakeslack.ChannelPrivate, fakeslack.ErrRateLimited)
+	retryAfter := "3600"
+	s.Fake.SetTokenFault(t, testkit.SecretsTokenKey, fakeslack.MethodConversationsHistory, fakeslack.ChannelPrivate, fakeslack.TokenFault{Error: fakeslack.ErrRateLimited, RetryAfter: &retryAfter})
 	rep := s.Cycle(t)
+	assertHistoryNoSecrets(t, s, rep, s.Connector.CredentialReports())
+	if observedLimits != 1 {
+		t.Fatal("actual ratelimited answer must notify the observer once")
+	}
 
 	var ie *ingest.Error
 	if err := rep.ConversationErrors[fakeslack.ChannelPrivate]; !errors.As(err, &ie) || ie.Class != ingest.ClassRateLimited {
@@ -328,16 +343,20 @@ func TestRecovery_RatelimitedCodeForOneConversationMarksTheInstance(t *testing.T
 	if priv, _ := s.IngestState(t, fakeslack.ChannelPrivate); priv.LastErrorClass != string(ingest.ClassRateLimited) {
 		t.Errorf("private channel last error %q; want rate_limited (the failure stays the conversation's)", priv.LastErrorClass)
 	}
-	for _, q := range s.Fake.Requests() {
+	reqs := s.Fake.Requests()
+	assertHistoryNoSecrets(t, s, reqs)
+	for _, q := range reqs {
 		if q.Status == http.StatusTooManyRequests {
 			t.Fatalf("premise: a 429 in the fake's log (%+v); want the code on an HTTP 200 only", q)
 		}
 	}
 	h := health(t, s)
+	assertHistoryNoSecrets(t, s, h)
 	if h.State != string(ingest.ClassRateLimited) || !h.RateLimited || !h.LastSuccessfulCycleAt.Equal(rep.Started.Truncate(time.Second)) {
 		t.Errorf("health %+v; want rate_limited, flagged, the cycle successful", h)
 	}
 	st := s.AdminStatus(t)
+	assertHistoryNoSecrets(t, s, st)
 	if len(st.Connectors) != 1 || st.Connectors[0].State != string(ingest.ClassRateLimited) || !st.Connectors[0].RateLimited {
 		t.Errorf("admin status connectors %+v; want one, rate_limited and flagged", st.Connectors)
 	}
@@ -345,12 +364,54 @@ func TestRecovery_RatelimitedCodeForOneConversationMarksTheInstance(t *testing.T
 		t.Errorf("ingest path %+v; want operational", st.Ingest)
 	}
 
-	s.Fake.ClearConversationError(t, slackconn.MethodConversationsHistory, fakeslack.ChannelPrivate)
+	deadline := s.Connector.ReaderClient(testkit.SecretsTokenKey).HoldUntil(fakeslack.MethodConversationsHistory)
+	if !s.Clock.Now().Before(deadline) {
+		t.Fatal("conversation hold was waited out")
+	}
+	s.Fake.ClearTokenFault(t, testkit.SecretsTokenKey, fakeslack.MethodConversationsHistory, fakeslack.ChannelPrivate)
+	before := s.Fake.Counts()
+	rep = s.Cycle(t)
+	assertHistoryNoSecrets(t, s, rep, s.Connector.CredentialReports(), s.Fake.Counts())
+	// A held conversation's returned error still marks the runner's cycle.
+	// It does not represent another actual API limit for the client observer.
+	if !rep.RateLimited || rep.InstanceError != nil || len(rep.ConversationErrors) != len(allowlisted) || observedLimits != 1 {
+		t.Fatal("next cycle must retain the hold errors without a new API-limit observation")
+	}
+	for _, ch := range allowlisted {
+		if ingest.ClassOf(rep.ConversationErrors[ch]) != ingest.ClassRateLimited {
+			t.Error("live history hold must block every conversation using that Reader method")
+		}
+	}
+	if s.Fake.Counts()[fakeslack.MethodConversationsHistory] != before[fakeslack.MethodConversationsHistory] || s.Fake.Counts()[fakeslack.MethodConversationsMembers] <= before[fakeslack.MethodConversationsMembers] {
+		t.Error("held history sent a request or prevented unheld membership progress")
+	}
+	wantReaderReports(t, s, []ingest.CredentialReport{{Credential: testkit.SecretsTokenKey, State: ingest.CredentialStateRateLimited, NativePosterID: fakeslack.UserBot}})
+	if !health(t, s).RateLimited {
+		t.Error("returned rate_limited conversation errors must mark runner health")
+	}
+	// Start with the inherited hold, then let it expire within this cycle.
+	// No API limit was met in this cycle and none remains at its end.
+	startErr := s.Connector.StartCycle(t.Context())
+	assertHistoryNoSecrets(t, s, startErr)
+	if startErr != nil {
+		t.Fatal("accepted Reader did not start a cycle with a history hold")
+	}
+	s.Clock.Advance(deadline.Sub(s.Clock.Now()))
+	endErr := s.Connector.EndCycle(t.Context())
+	endReports := s.Connector.CredentialReports()
+	assertHistoryNoSecrets(t, s, endErr, endReports)
+	if endErr != nil || observedLimits != 1 || !s.Connector.ReaderClient(testkit.SecretsTokenKey).HoldUntil(fakeslack.MethodConversationsHistory).IsZero() {
+		t.Fatal("premise: cycle must end without a new API limit or a remaining history hold")
+	}
+	want := []ingest.CredentialReport{{Credential: testkit.SecretsTokenKey, State: ingest.CredentialStateOK, NativePosterID: fakeslack.UserBot}}
+	if !slices.Equal(endReports, want) {
+		t.Fatalf("cycle-end Reader reports = %+v; want %+v after inherited hold expiry without a new limit", endReports, want)
+	}
 	if rep := s.Cycle(t); rep.RateLimited || len(rep.ConversationErrors) != 0 {
-		t.Errorf("next cycle: rate limited %v, errors %v; want neither", rep.RateLimited, rep.ConversationErrors)
+		t.Error("cycle after actual hold expiry did not recover")
 	}
 	if h := health(t, s); h.State != testkit.ConnectorStateOK || h.RateLimited {
-		t.Errorf("next cycle: health %q flagged %v; want ok, flag cleared", h.State, h.RateLimited)
+		t.Error("next cycle must have ok health and a cleared rate-limit flag")
 	}
 }
 
@@ -372,6 +433,9 @@ func TestRecovery_ReaderRetryBoundaryWithHealthyPeer(t *testing.T) {
 	})
 	st := s.AdminStatus(t)
 	testkit.AssertNoSecrets(t, "degraded status", []byte(fmt.Sprintf("%+v", st)), s.ReaderTokens[first], s.ReaderTokens[peer])
+	if t.Failed() {
+		t.FailNow()
+	}
 	if st.Ingest.State != availability.StateOperational || len(st.Connectors) != 1 || st.Connectors[0].State != availability.ConnectorStateDegraded {
 		t.Error("healthy peer must keep ingest operational with degraded connector health")
 	}
@@ -555,6 +619,9 @@ func TestRecovery_TransientReaderFailureRecoversAtTheNextBoundary(t *testing.T) 
 			wantReaderReports(t, s, want)
 			st := s.AdminStatus(t)
 			testkit.AssertNoSecrets(t, "recovered status", []byte(fmt.Sprintf("%+v", st)), secrets...)
+			if t.Failed() {
+				t.FailNow()
+			}
 			if st.Ingest.State != availability.StateOperational || s.StoredCount(t, fakeslack.ChannelPublic) == 0 || len(s.Lexical(t, fakeslack.TokenPublic, 10)) == 0 {
 				t.Error("recovery did not restore operational ingest and queryable stored messages")
 			}
@@ -749,47 +816,435 @@ func TestRecovery_IdentityChangeAddsFullStartWindow(t *testing.T) {
 	wantReaderReports(t, s, []ingest.CredentialReport{{Credential: key, State: ingest.CredentialStateOK, NativePosterID: fakeslack.UserDMBotPrivate}}, fresh)
 }
 
-func TestRecovery_ChosenReaderFailureDoesNotFailOverTheFetch(t *testing.T) {
+func TestRecovery_ChosenReaderFailsOverInRendezvousOrder(t *testing.T) {
 	t.Parallel()
 	const first, peer = testkit.SecretsTokenKey, testkit.SecretsTokenKeyOther
-	scenario := fakeslack.BotScenario()
-	s := loadSlack(t, testkit.SlackOptions{Fake: fakeslack.Options{Scenario: &scenario}, Readers: []testkit.SlackReaderOptions{
-		{Key: first, UserID: fakeslack.UserDMBotPublic}, {Key: peer, UserID: fakeslack.UserDMBotPrivate},
-	}})
+	// Independent ranks are recorded in ReaderRoutingStableAcrossRebuilds.
+	for _, tc := range []struct {
+		name, channel, chosen, replacement, code string
+	}{
+		{"public auth", fakeslack.ChannelPublic, first, peer, "invalid_auth"},
+		{"DM auth", fakeslack.DMBotToBot, peer, first, "invalid_auth"},
+		{"public hold", fakeslack.ChannelPublic, first, peer, fakeslack.ErrRateLimited},
+		{"DM hold", fakeslack.DMBotToBot, peer, first, fakeslack.ErrRateLimited},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			scenario := fakeslack.BotScenario()
+			s := loadSlack(t, testkit.SlackOptions{Fake: fakeslack.Options{Scenario: &scenario}, Readers: testkit.SlackDMRosterReaders(), NoRescan: true})
+			if err := s.Connector.StartCycle(t.Context()); err != nil {
+				t.Fatal("startup failed")
+			}
+			if _, err := s.Connector.Conversations(t.Context()); err != nil {
+				t.Fatal("listing failed")
+			}
+			retryAfter := "3600"
+			s.Fake.SetTokenFault(t, tc.chosen, fakeslack.MethodConversationsHistory, tc.channel, fakeslack.TokenFault{Error: tc.code, RetryAfter: &retryAfter})
+			before := s.Fake.Total()
+			result, err := s.Connector.Fetch(t.Context(), tc.channel, "")
+			reqs := s.Fake.Requests()[before:]
+			assertHistoryNoSecrets(t, s, result, err, reqs, s.Connector.CredentialReports())
+			if err != nil || len(result.Messages) == 0 || result.Cursor == "" {
+				t.Fatal("eligible peer did not finish the failed Reader's Fetch")
+			}
+			var routed []string
+			for _, q := range reqs {
+				if q.Channel == tc.channel && q.Method == fakeslack.MethodConversationsHistory {
+					routed = append(routed, q.TokenName)
+				}
+			}
+			if len(routed) < 2 || routed[0] != tc.chosen {
+				t.Fatal("Fetch did not attempt the independently ranked first Reader")
+			}
+			for _, key := range routed[1:] {
+				if key != tc.replacement {
+					t.Error("Fetch did not retain the replacement Reader")
+				}
+			}
+			if tc.code == fakeslack.ErrRateLimited && !s.Clock.Now().Before(s.Connector.ReaderClient(tc.chosen).HoldUntil(fakeslack.MethodConversationsHistory)) {
+				t.Error("conversation failover waited out a method hold")
+			}
+			before = s.Fake.Total()
+			// Start another history step; a pending replies step uses a
+			// different method and may legitimately use the original Reader.
+			if _, err := s.Connector.Fetch(t.Context(), tc.channel, ""); err != nil {
+				t.Fatal("later Fetch could not skip the held or failed Reader")
+			}
+			for _, q := range s.Fake.Requests()[before:] {
+				if q.Channel == tc.channel && q.TokenName != tc.replacement {
+					t.Error("later conversation call reused the held or failed Reader")
+				}
+			}
+			want := []ingest.CredentialReport{
+				{Credential: first, State: ingest.CredentialStateOK, NativePosterID: fakeslack.UserDMBotPublic},
+				{Credential: peer, State: ingest.CredentialStateOK, NativePosterID: fakeslack.UserDMBotPrivate},
+			}
+			for i := range want {
+				if want[i].Credential == tc.chosen {
+					want[i].State = ingest.CredentialStateAuth
+					if tc.code == fakeslack.ErrRateLimited {
+						want[i].State = ingest.CredentialStateRateLimited
+					}
+				}
+			}
+			assertHistoryNoSecrets(t, s, s.Connector.CredentialReports())
+			wantReaderReports(t, s, want)
+			if err := s.Connector.EndCycle(t.Context()); err != nil {
+				t.Error("healthy peer did not keep the instance available")
+			}
+		})
+	}
+}
+
+func TestRecovery_ThreeReadersFailOverInRankOrder(t *testing.T) {
+	t.Parallel()
+	const top, next, last = testkit.SecretsTokenKey, testkit.SecretsTokenKeyOther, "reader_third"
+	// Independently evaluated FNV-1a64(subject + NUL + key), descending:
+	// ChannelPublic: top 878dd0d942e89ee5, next 326427bac8494dec, last 2dc157b0ddda9751.
+	// UserDisplay:   top 94e3602b67b4e4cb, next 6b93b8df87dc654e, last 296d962eaabcb3f7.
+	// Configuring last first makes configuration-order fallback choose wrongly.
+	for _, tc := range []struct{ name, method, channel string }{
+		{"conversation", fakeslack.MethodConversationsMembers, fakeslack.ChannelPublic},
+		{"lookup", fakeslack.MethodUsersInfo, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			scenario := fakeslack.BotScenario()
+			readers := append([]testkit.SlackReaderOptions{{Key: last, UserID: fakeslack.UserBot}}, testkit.SlackDMRosterReaders()...)
+			s := loadSlack(t, testkit.SlackOptions{
+				Readers: readers,
+				// One member page keeps this about selection, not paging.
+				Fake: fakeslack.Options{Scenario: &scenario, PageSize: len(fakeslack.BotPublicMembers)},
+			})
+			if err := s.Connector.StartCycle(t.Context()); err != nil {
+				t.Fatal("startup failed")
+			}
+			convs, err := s.Connector.Conversations(t.Context())
+			assertHistoryNoSecrets(t, s, convs, err, s.Connector.CredentialReports())
+			if err != nil {
+				t.Fatal("listing failed")
+			}
+			// All three identities must be usable at once, not duplicate keys.
+			wantReaderReports(t, s, []ingest.CredentialReport{
+				{Credential: last, State: ingest.CredentialStateOK, NativePosterID: fakeslack.UserBot},
+				{Credential: top, State: ingest.CredentialStateOK, NativePosterID: fakeslack.UserDMBotPublic},
+				{Credential: next, State: ingest.CredentialStateOK, NativePosterID: fakeslack.UserDMBotPrivate},
+			})
+			members := slices.Clone(fakeslack.BotPublicMembers)
+			slices.Sort(members)
+			var want any = ingest.MembershipReport{Members: members, Complete: true}
+			if tc.channel == "" {
+				want = []ingest.PosterReport{{ID: fakeslack.UserDisplay, Name: fakeslack.DisplayUserDisplayName, IsBot: ingest.FlagFalse, Gone: ingest.FlagFalse}}
+			}
+			checkRead := func(wantKeys []string) {
+				t.Helper()
+				before := s.Fake.Total()
+				var got any
+				var err error
+				if tc.channel == "" {
+					// Force the public lookup each time instead of reading its cache.
+					got, err = s.Connector.Posters(t.Context(), ingest.PosterRequest{IDs: []string{fakeslack.UserDisplay}, All: true})
+				} else {
+					got, err = s.Connector.Membership(t.Context(), tc.channel)
+				}
+				reqs := s.Fake.Requests()[before:]
+				assertHistoryNoSecrets(t, s, got, err, reqs)
+				if err != nil || !reflect.DeepEqual(got, want) {
+					t.Fatalf("read = %+v, %v; want %+v, nil", got, err, want)
+				}
+				var keys []string
+				for _, q := range reqs {
+					if q.Method != tc.method || q.Channel != tc.channel || q.Cursor != "" || tc.channel == "" && q.User != fakeslack.UserDisplay {
+						t.Fatalf("unexpected request during selection: %+v", q)
+					}
+					keys = append(keys, q.TokenName)
+				}
+				if !slices.Equal(keys, wantKeys) {
+					t.Fatalf("Reader request order = %v; want %v", keys, wantKeys)
+				}
+			}
+			checkRead([]string{top})
+			ranked := []string{top, next, last}
+			retryAfter := "3600"
+			for i, key := range ranked[:2] {
+				s.Fake.SetTokenFault(t, key, tc.method, tc.channel, fakeslack.TokenFault{Error: fakeslack.ErrRateLimited, RetryAfter: &retryAfter})
+				// First failover has two healthy replacements: next must beat last.
+				checkRead(ranked[i : i+2])
+				// A new invocation skips every already-held higher-ranked Reader.
+				checkRead(ranked[i+1 : i+2])
+				for _, held := range ranked[:i+1] {
+					if until := s.Connector.ReaderClient(held).HoldUntil(tc.method); until.IsZero() || !s.Clock.Now().Before(until) {
+						t.Fatal("healthy replacement waited out a higher-ranked Reader's hold")
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestRecovery_AuthHeldReaderDoesNotDelayHealthyPeer(t *testing.T) {
+	t.Parallel()
+	const first, peer = testkit.SecretsTokenKey, testkit.SecretsTokenKeyOther
+	sc := fakeslack.BotScenario()
+	s := loadSlack(t, testkit.SlackOptions{Readers: testkit.SlackDMRosterReaders(), Fake: fakeslack.Options{Scenario: &sc}})
+	retryAfter := "3600"
+	s.Fake.TokenFaultNext(t, first, fakeslack.MethodAuthTest, "", 1, fakeslack.TokenFault{Status: http.StatusTooManyRequests, Error: fakeslack.ErrRateLimited, RetryAfter: &retryAfter})
 	if err := s.Connector.StartCycle(t.Context()); err != nil {
-		t.Fatal(err)
+		t.Fatal("auth hold prevented healthy peer startup")
 	}
-	if _, err := s.Connector.Conversations(t.Context()); err != nil {
-		t.Fatal(err)
+	deadline := s.Connector.ReaderClient(first).HoldUntil(fakeslack.MethodAuthTest)
+	convs, err := s.Connector.Conversations(t.Context())
+	assertHistoryNoSecrets(t, s, convs, err, s.Connector.CredentialReports())
+	if err != nil || len(convs) != len(fakeslack.BotSecondConversations) || !s.Clock.Now().Before(deadline) {
+		t.Fatal("healthy peer discovery waited for an unaccepted auth-held Reader")
 	}
-	if _, err := s.Connector.Membership(t.Context(), fakeslack.ChannelPublic); err != nil {
-		t.Fatal(err)
-	}
-	requests := s.Fake.Requests()
-	chosen := requests[len(requests)-1].TokenName
-	s.Fake.SetTokenFault(t, chosen, fakeslack.MethodConversationsHistory, fakeslack.ChannelPublic, fakeslack.TokenFault{Error: "invalid_auth"})
-	before := len(requests)
-	result, err := s.Connector.Fetch(t.Context(), fakeslack.ChannelPublic, "")
-	if ingest.ClassOf(err) != ingest.ClassConversationUnavailable || !reflect.DeepEqual(result, ingest.FetchResult{}) {
-		t.Error("failed chosen Reader advanced the cursor/marks or failed the entire instance")
-	}
-	requests = s.Fake.Requests()[before:]
-	if len(requests) != 1 || requests[0].TokenName != chosen || requests[0].Method != fakeslack.MethodConversationsHistory {
-		t.Errorf("failed fetch requests = %+v; want only the chosen Reader's attempt", requests)
-	}
-	if err := s.Connector.EndCycle(t.Context()); err != nil {
-		t.Error("usable peer did not keep the instance available")
-	}
-	want := []ingest.CredentialReport{
-		{Credential: first, State: ingest.CredentialStateOK, NativePosterID: fakeslack.UserDMBotPublic},
+	wantReaderReports(t, s, []ingest.CredentialReport{
+		{Credential: first, State: ingest.CredentialStateRateLimited},
 		{Credential: peer, State: ingest.CredentialStateOK, NativePosterID: fakeslack.UserDMBotPrivate},
+	})
+	before := s.Fake.Total()
+	if err := s.Connector.Reauthenticate(t.Context()); err != nil || s.Fake.Total() != before || !s.Clock.Now().Before(deadline) {
+		t.Fatal("Reauthenticate retried or waited for an auth-held Reader despite a usable peer")
 	}
-	for i := range want {
-		if want[i].Credential == chosen {
-			want[i].State = ingest.CredentialStateAuth
+	if s.Fake.TokenCount(first, fakeslack.MethodUsersConversations) != 0 {
+		t.Fatal("unaccepted auth-held Reader was used for discovery")
+	}
+
+	// Discovery loses the last usable Reader and must resume this same call
+	// after the other Reader's auth hold, without a new cycle or rebuild.
+	s.Fake.RevokeNamedToken(t, peer)
+	convs, err = s.Connector.Conversations(t.Context())
+	reqs := s.Fake.Requests()
+	assertHistoryNoSecrets(t, s, convs, err, reqs, s.Connector.CredentialReports())
+	if err != nil || len(convs) != len(fakeslack.BotFirstConversations) || !s.Clock.Now().Equal(deadline) {
+		t.Fatal("discovery did not recover the auth-held Reader at its deadline")
+	}
+	var auth []fakeslack.Request
+	for _, q := range reqs {
+		if q.Method == fakeslack.MethodAuthTest {
+			auth = append(auth, q)
 		}
 	}
-	wantReaderReports(t, s, want)
+	if len(auth) != 3 || auth[0].TokenName != first || auth[1].TokenName != peer || auth[2].TokenName != first || !auth[2].At.Equal(deadline) {
+		t.Fatal("auth attempts lost configuration order or retried before the hold expired")
+	}
+	wantReaderReports(t, s, []ingest.CredentialReport{
+		{Credential: first, State: ingest.CredentialStateRateLimited, NativePosterID: fakeslack.UserDMBotPublic},
+		{Credential: peer, State: ingest.CredentialStateAuth, NativePosterID: fakeslack.UserDMBotPrivate},
+	})
+}
+
+func TestRecovery_AllAuthHeldRechecksEarliestDeadline(t *testing.T) {
+	t.Parallel()
+	for _, reauthenticate := range []bool{false, true} {
+		t.Run(fmt.Sprintf("reauthenticate=%v", reauthenticate), func(t *testing.T) {
+			t.Parallel()
+			const first, peer = testkit.SecretsTokenKey, testkit.SecretsTokenKeyOther
+			sc := fakeslack.BotScenario()
+			s := loadSlack(t, testkit.SlackOptions{Readers: testkit.SlackDMRosterReaders(), Fake: fakeslack.Options{Scenario: &sc}})
+			long, short := "600", "120"
+			s.Fake.TokenFaultNext(t, first, fakeslack.MethodAuthTest, "", 1, fakeslack.TokenFault{Status: http.StatusTooManyRequests, Error: fakeslack.ErrRateLimited, RetryAfter: &long})
+			s.Fake.TokenFaultNext(t, peer, fakeslack.MethodAuthTest, "", 2, fakeslack.TokenFault{Error: fakeslack.ErrRateLimited, RetryAfter: &short})
+			start := s.Clock.Now()
+			run := s.Connector.StartCycle
+			if reauthenticate {
+				run = s.Connector.Reauthenticate
+			}
+			err := run(t.Context())
+			reqs := s.Fake.Requests()
+			assertHistoryNoSecrets(t, s, err, reqs, s.Connector.CredentialReports())
+			if err != nil {
+				t.Fatal("auth holds alone failed the instance")
+			}
+			wantKeys := []string{first, peer, peer, peer}
+			wantTimes := []time.Time{start.Add(slackconn.RateWindow), start.Add(slackconn.RateWindow), start.Add(slackconn.RateWindow + 120*time.Second), start.Add(slackconn.RateWindow + 240*time.Second)}
+			if len(reqs) != len(wantKeys) {
+				t.Fatalf("auth attempts = %d; want %d", len(reqs), len(wantKeys))
+			}
+			for i, q := range reqs {
+				if q.Method != fakeslack.MethodAuthTest || q.TokenName != wantKeys[i] || !q.At.Equal(wantTimes[i]) {
+					t.Errorf("auth attempt %d did not use the earliest Reader at its renewed deadline", i)
+				}
+			}
+			if !slices.Equal(s.Clock.Sleeps(), []time.Duration{slackconn.RateWindow, 120 * time.Second, 120 * time.Second}) {
+				t.Fatal("hold recovery waited for a later Reader or busy-looped")
+			}
+			wantReaderReports(t, s, []ingest.CredentialReport{
+				{Credential: first, State: ingest.CredentialStateRateLimited},
+				{Credential: peer, State: ingest.CredentialStateRateLimited, NativePosterID: fakeslack.UserDMBotPrivate},
+			})
+			if _, err := s.Connector.Conversations(t.Context()); err != nil || s.Fake.TokenCount(first, fakeslack.MethodUsersConversations) != 0 || s.Fake.TokenCount(peer, fakeslack.MethodUsersConversations) == 0 {
+				t.Fatal("recovered Reader did not resume discovery while the other auth remained held")
+			}
+		})
+	}
+}
+
+func TestRecovery_ConversationHoldExhaustion(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		code string
+		want ingest.ErrorClass
+	}{
+		{fakeslack.ErrRateLimited, ingest.ClassRateLimited},
+		{"not_in_channel", ingest.ClassConversationUnavailable},
+		{"invalid_auth", ingest.ClassConversationUnavailable},
+	} {
+		t.Run(tc.code, func(t *testing.T) {
+			t.Parallel()
+			const first, peer = testkit.SecretsTokenKey, testkit.SecretsTokenKeyOther
+			sc := fakeslack.BotScenario()
+			s := loadSlack(t, testkit.SlackOptions{Readers: testkit.SlackDMRosterReaders(), Fake: fakeslack.Options{Scenario: &sc}, NoRescan: true})
+			if err := s.Connector.StartCycle(t.Context()); err != nil {
+				t.Fatal("startup failed")
+			}
+			if _, err := s.Connector.Conversations(t.Context()); err != nil {
+				t.Fatal("listing failed")
+			}
+			retryAfter := "3600"
+			s.Fake.SetTokenFault(t, first, fakeslack.MethodConversationsMembers, fakeslack.ChannelPublic, fakeslack.TokenFault{Error: tc.code, RetryAfter: &retryAfter})
+			s.Fake.SetTokenFault(t, peer, fakeslack.MethodConversationsMembers, fakeslack.ChannelPublic, fakeslack.TokenFault{Error: fakeslack.ErrRateLimited, RetryAfter: &retryAfter})
+			before, now := s.Fake.Total(), s.Clock.Now()
+			members, err := s.Connector.Membership(t.Context(), fakeslack.ChannelPublic)
+			reqs := s.Fake.Requests()[before:]
+			assertHistoryNoSecrets(t, s, members, err, reqs, s.Connector.CredentialReports())
+			if ingest.ClassOf(err) != tc.want || !reflect.DeepEqual(members, ingest.MembershipReport{}) || !s.Clock.Now().Equal(now) {
+				t.Fatal("conversation exhaustion changed class, returned partial evidence or waited for a hold")
+			}
+			if len(reqs) != 2 || reqs[0].TokenName != first || reqs[1].TokenName != peer {
+				t.Fatal("membership did not exhaust Readers in the independently known public-channel order")
+			}
+			before = s.Fake.Total()
+			if _, err := s.Connector.Membership(t.Context(), fakeslack.ChannelPublic); ingest.ClassOf(err) != tc.want || s.Fake.Total() != before {
+				t.Fatal("repeated exhausted call sent through a hold, retried a failure or lost complete-listing provenance")
+			}
+			// An accepted Reader with members held can still read history.
+			result, err := s.Connector.Fetch(t.Context(), fakeslack.ChannelPublic, "")
+			assertHistoryNoSecrets(t, s, result, err)
+			if err != nil || len(result.Messages) == 0 {
+				t.Fatal("method hold prevented an accepted Reader's unheld history method")
+			}
+			if err := s.Connector.EndCycle(t.Context()); err != nil {
+				t.Fatal("conversation exhaustion failed a still-usable instance")
+			}
+		})
+	}
+}
+
+func TestRecovery_FailureAndDuplicateOutrankMethodHolds(t *testing.T) {
+	t.Parallel()
+	const first, peer = testkit.SecretsTokenKey, testkit.SecretsTokenKeyOther
+	s := loadSlack(t, testkit.SlackOptions{Readers: []testkit.SlackReaderOptions{{Key: first}, {Key: peer}}})
+	if err := s.Connector.StartCycle(t.Context()); err != nil {
+		t.Fatal("startup failed")
+	}
+	retryAfter := "3600"
+	for _, key := range []string{first, peer} {
+		s.Fake.TokenFaultNext(t, key, fakeslack.MethodConversationsHistory, fakeslack.ChannelPublic, 1, fakeslack.TokenFault{Status: http.StatusTooManyRequests, Error: fakeslack.ErrRateLimited, RetryAfter: &retryAfter})
+		err := s.Connector.ReaderClient(key).Call(t.Context(), fakeslack.MethodConversationsHistory, url.Values{"channel": {fakeslack.ChannelPublic}}, nil)
+		if ingest.ClassOf(err) != ingest.ClassRateLimited {
+			t.Fatal("premise: method hold was not established")
+		}
+	}
+	assertHistoryNoSecrets(t, s, s.Connector.CredentialReports())
+	wantReaderReports(t, s, []ingest.CredentialReport{
+		{Credential: first, State: ingest.CredentialStateRateLimited, NativePosterID: fakeslack.UserBot},
+		{Credential: peer, State: ingest.CredentialStateDuplicate, NativePosterID: fakeslack.UserBot, DuplicateOf: first},
+	})
+	s.Fake.RevokeNamedToken(t, first)
+	before, now := s.Fake.Total(), s.Clock.Now()
+	_, failure := s.Connector.Conversations(t.Context())
+	assertHistoryNoSecrets(t, s, failure, s.Connector.CredentialReports())
+	if ingest.ClassOf(failure) != ingest.ClassAuth || s.Fake.Total() != before+1 || !s.Clock.Now().Equal(now) {
+		t.Fatal("no-usable failure waited on an unrelated method hold or promoted a duplicate mid-call")
+	}
+	before = s.Fake.Total()
+	if _, err := s.Connector.Membership(t.Context(), fakeslack.ChannelPublic); err != failure {
+		t.Error("Membership did not preserve the selected instance failure")
+	}
+	if err := s.Connector.EndCycle(t.Context()); err != failure || s.Fake.Total() != before {
+		t.Error("EndCycle did not latch the instance failure without another request")
+	}
+	assertHistoryNoSecrets(t, s, s.Connector.CredentialReports())
+	wantReaderReports(t, s, []ingest.CredentialReport{
+		{Credential: first, State: ingest.CredentialStateAuth, NativePosterID: fakeslack.UserBot},
+		{Credential: peer, State: ingest.CredentialStateDuplicate, NativePosterID: fakeslack.UserBot, DuplicateOf: first},
+	})
+}
+
+func TestRecovery_InstanceHoldCancellation(t *testing.T) {
+	t.Parallel()
+	for _, method := range []string{fakeslack.MethodAuthTest, fakeslack.MethodUsersConversations} {
+		t.Run(method, func(t *testing.T) {
+			t.Parallel()
+			s := loadSlack(t, testkit.SlackOptions{NoRescan: true})
+			run := s.Connector.StartCycle
+			var before map[string]convRecord
+			if method == fakeslack.MethodUsersConversations {
+				if rep := s.Cycle(t); rep.InstanceError != nil {
+					t.Fatal("premise: initial discovery failed")
+				}
+				before = convRecords(s.Conversations(t))
+				run = func(ctx context.Context) error { return s.Runner.Cycle(ctx).InstanceError }
+			}
+			retryAfter := "3600"
+			s.Fake.TokenFaultNext(t, testkit.SecretsTokenKey, method, "", 1, fakeslack.TokenFault{Status: http.StatusTooManyRequests, Error: fakeslack.ErrRateLimited, RetryAfter: &retryAfter})
+			holdStart := s.Clock.Now()
+			if method == fakeslack.MethodAuthTest {
+				holdStart = holdStart.Add(slackconn.RateWindow)
+			}
+			deadline := holdStart.Add(time.Hour)
+			ctx, cancel := context.WithCancel(t.Context())
+			reached, release, finished := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			var releaseOnce sync.Once
+			unblock := func() { releaseOnce.Do(func() { close(release) }) }
+			s.Clock.ObserveAdvances(func(at time.Time) {
+				if at.Equal(deadline) {
+					close(reached)
+					<-release
+				}
+			})
+			// The observer only signals. Cancellation is driven by the test
+			// goroutine while the hold sleep is still on the operation's stack.
+			var result error
+			t.Cleanup(func() {
+				cancel()
+				unblock()
+				select {
+				case <-finished:
+				case <-time.After(time.Minute):
+					t.Error("cancelled operation did not finish before cleanup")
+				}
+				s.Clock.ObserveAdvances(nil)
+			})
+			go func() {
+				defer close(finished)
+				result = run(ctx)
+			}()
+			select {
+			case <-reached:
+			case <-finished:
+				t.Fatal("operation returned without entering its required hold wait")
+			case <-time.After(time.Minute):
+				t.Fatal("operation did not reach the hold wait")
+			}
+			requestsAtWait := s.Fake.Total()
+			cancel()
+			unblock()
+			select {
+			case <-finished:
+			case <-time.After(time.Minute):
+				t.Fatal("operation did not return after cancellation")
+			}
+			assertHistoryNoSecrets(t, s, result, s.Connector.CredentialReports())
+			if !errors.Is(result, context.Canceled) || ingest.ClassOf(result) != ingest.ClassSourceUnavailable || s.Fake.Total() != requestsAtWait {
+				t.Fatal("cancelled hold retried a request or lost its cancellation result")
+			}
+			if before != nil && !reflect.DeepEqual(convRecords(s.Conversations(t)), before) {
+				t.Error("cancelled listing changed stored inclusion or descriptors")
+			}
+		})
+	}
 }
 
 func TestRecovery_ReconstructionAuthenticatesDespiteStoredAuthFailure(t *testing.T) {

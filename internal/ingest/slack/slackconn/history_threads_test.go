@@ -35,6 +35,8 @@ package slackconn_test
 //   - overlapping Readers keep one stable fetching Reader for history
 //     and replies across restarts, and threads whose latest_reply did
 //     not move are not fetched again;
+//   - a queued thread's replacement Reader owns its whole reply chain,
+//     even when intervening author lookups choose a different Reader;
 //   - after downtime longer than D, the next cycle reads back to the
 //     high-water mark, so a top-level message posted during the
 //     downtime and now older than D is still stored.
@@ -50,6 +52,8 @@ package slackconn_test
 import (
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/url"
 	"reflect"
 	"testing"
 	"time"
@@ -58,6 +62,7 @@ import (
 	"github.com/gabemahoney/recall/internal/connector"
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/coretype"
+	"github.com/gabemahoney/recall/internal/ingest"
 	"github.com/gabemahoney/recall/testkit"
 	"github.com/gabemahoney/recall/testkit/fakeslack"
 )
@@ -545,4 +550,161 @@ func TestThreads_CatchUpAfterDowntimeLongerThanD(t *testing.T) {
 	if rep, _ = nextCycle(t, s); len(rep.Messages) != 0 {
 		t.Errorf("cycle after catch-up message outcomes %v; want none", rep.Messages)
 	}
+}
+
+// Independently pinned ranks: ChannelPrivate and UserUsernameOnly choose
+// first, UserRealOnly chooses peer. A cold directory exposes both interleavings.
+func TestThreads_QueuedReplyFailoverKeepsLookupIndependent(t *testing.T) {
+	t.Parallel()
+	const method = fakeslack.MethodConversationsReplies
+	const first, peer = testkit.SecretsTokenKey, testkit.SecretsTokenKeyOther
+	const finalReply fakeslack.MessageKey = "private-thread-final-reply"
+	shim := &answerShim{}
+	scenario := fakeslack.WithChannelReaders(fakeslack.DefaultScenario())
+	s := loadSlack(t, testkit.SlackOptions{NoRescan: true, Client: shim.client,
+		Readers: testkit.SlackChannelReaders(), Fake: fakeslack.Options{Scenario: &scenario, PageSize: 1}})
+	backfillAll(t, s, 60, nil)
+	mark := privateMark(t, s)
+	keys := []fakeslack.MessageKey{privateNewReply, privateNewerReply, privateAheadReply, finalReply}
+	var ids []string
+	for i, key := range keys {
+		author := fakeslack.UserRealOnly
+		if i == 2 {
+			author = fakeslack.UserUsernameOnly
+		}
+		s.Clock.Advance(time.Second)
+		ids = append(ids, s.Fake.Post(t, fakeslack.Message{Key: key, Channel: fakeslack.ChannelPrivate,
+			Parent: fakeslack.MsgPrivateParent, User: author,
+			Text: fakeslack.TokenPrivate + " " + fakeslack.MessageToken(key)}))
+	}
+	// Persist a pending full-thread Fetch using a real terminal failure.
+	s.Fake.SetTokenFault(t, first, method, fakeslack.ChannelPrivate,
+		fakeslack.TokenFault{Status: http.StatusServiceUnavailable, Error: "internal_error"})
+	rep, _ := nextCycle(t, s)
+	if ingest.ClassOf(rep.ConversationErrors[fakeslack.ChannelPrivate]) != ingest.ClassSourceUnavailable {
+		t.Fatal("premise: thread was not queued")
+	}
+	before, _ := s.IngestState(t, fakeslack.ChannelPrivate)
+	s.Fake.ClearTokenFault(t, first, method, fakeslack.ChannelPrivate)
+	s.Restart(t)
+	if restarted, _ := s.IngestState(t, fakeslack.ChannelPrivate); restarted.Cursor != before.Cursor {
+		t.Fatal("restart changed pending cursor")
+	}
+	if err := s.Connector.StartCycle(t.Context()); err != nil {
+		t.Fatal("start direct cycle failed")
+	}
+	if _, err := s.Connector.Conversations(t.Context()); err != nil {
+		t.Fatal("list Readers failed")
+	}
+	pagesSeen := 0
+	revised := fakeslack.TokenPrivate + " " + fakeslack.MessageToken(editedReply)
+	shim.arm(func(m string, form url.Values, ans map[string]any) {
+		if m != method || form.Get(fakeslack.ParamChannel) != fakeslack.ChannelPrivate {
+			return
+		}
+		pagesSeen++
+		if pagesSeen != 2 {
+			return
+		}
+		if more, _ := ans["has_more"].(bool); !more {
+			t.Fatal("premise: no third page")
+		}
+		s.Fake.HideReply(t, keys[0])
+		s.Fake.EditText(t, keys[1], revised)
+		seconds := "3600"
+		s.Fake.TokenFaultNext(t, first, method, fakeslack.ChannelPrivate, 1,
+			fakeslack.TokenFault{Status: http.StatusTooManyRequests, Error: fakeslack.ErrRateLimited, RetryAfter: &seconds})
+		shim.arm(nil)
+	})
+	n := len(s.Fake.Requests())
+	result, err := s.Connector.Fetch(t.Context(), fakeslack.ChannelPrivate, before.Cursor)
+	reqs := s.Fake.Requests()[n:]
+	assertHistoryNoSecrets(t, s, result, err, reqs)
+	if err != nil {
+		t.Fatalf("queued Fetch class %s", ingest.ClassOf(err))
+	}
+	pages := requestsOf(reqs, method, fakeslack.ChannelPrivate)
+	if pagesSeen != 2 || len(pages) != 6 {
+		t.Fatalf("reply pages %d, want two abandoned, one failure and three replacement pages", len(pages))
+	}
+	for i, q := range pages {
+		wantReader := first
+		if i >= 3 {
+			wantReader = peer
+		}
+		if q.TokenName != wantReader || (q.Cursor == "") != (i == 0 || i == 3) || q.TS != s.Fake.MustTS(t, fakeslack.MsgPrivateParent) || q.Oldest != mark || q.Latest != pages[0].Latest {
+			t.Fatalf("reply page %d changed Reader, cursor ownership or bounds", i)
+		}
+		wantError := ""
+		if i == 2 {
+			wantError = fakeslack.ErrRateLimited
+		}
+		if q.Error != wantError {
+			t.Fatalf("reply page %d error %s, want %s", i, q.Error, wantError)
+		}
+	}
+	// These fixture IDs rank on opposite Readers independently of the
+	// private channel. Each lookup is followed by another reply page.
+	for _, lookup := range []struct {
+		user, reader  string
+		after, before int
+	}{
+		{fakeslack.UserRealOnly, peer, 0, 1},
+		{fakeslack.UserUsernameOnly, first, 4, 5},
+	} {
+		var got []fakeslack.Request
+		for _, q := range reqs {
+			if q.Method == fakeslack.MethodUsersInfo && q.User == lookup.user {
+				got = append(got, q)
+			}
+		}
+		if len(got) != 1 || got[0].TokenName != lookup.reader || got[0].Seq <= pages[lookup.after].Seq || got[0].Seq >= pages[lookup.before].Seq {
+			t.Fatalf("lookup %s: requests %+v, want Reader %s between requests %d and %d", lookup.user, got, lookup.reader, pages[lookup.after].Seq, pages[lookup.before].Seq)
+		}
+	}
+	root := s.Fake.MustTS(t, fakeslack.MsgPrivateParent)
+	if len(result.Messages) != 3 || len(result.ThreadMarks) != 1 || result.Cursor == before.Cursor {
+		t.Fatal("Fetch did not emit exactly the completed attempt and its mark")
+	}
+	for i, m := range result.Messages {
+		wantText := revised
+		if i > 0 {
+			wantText = fakeslack.TokenPrivate + " " + fakeslack.MessageToken(keys[i+1])
+		}
+		wantAuthor := fakeslack.UserRealOnly
+		if i == 1 {
+			wantAuthor = fakeslack.UserUsernameOnly
+		}
+		if m.Kind != ingest.MessageNew || m.ConversationID != fakeslack.ChannelPrivate || m.ID != ids[i+1] || m.ThreadRootID != root || m.AuthorID != wantAuthor || m.Text != wantText {
+			t.Fatalf("emitted reply %d carried abandoned or incorrect data", i)
+		}
+	}
+	wantMark := ingest.ThreadMark{RootID: root, RootTime: tsTime(t, root), LatestReplyID: ids[3], LatestReplyTime: tsTime(t, ids[3])}
+	if !reflect.DeepEqual(result.ThreadMarks, []ingest.ThreadMark{wantMark}) {
+		t.Fatal("Fetch did not emit one valid mark from its completed attempt")
+	}
+	if got, _ := s.IngestState(t, fakeslack.ChannelPrivate); got.Cursor != before.Cursor || got.FetchedCount != before.FetchedCount || privateMark(t, s) != mark {
+		t.Fatal("Fetch changed durable state before the runner stored it")
+	}
+	// StartCycle preserves the hold, so the runner resumes on the peer.
+	rep, reqs = nextCycle(t, s)
+	assertHistoryNoSecrets(t, s, reqs)
+	wantOneFetchFrom(t, s, "runner resumes queued thread", reqs, mark)
+	for _, q := range requestsOf(reqs, method, fakeslack.ChannelPrivate) {
+		if q.TokenName != peer {
+			t.Fatal("new cycle erased the reply hold")
+		}
+	}
+	if until := s.Connector.ReaderClient(first).HoldUntil(method); until.IsZero() || !s.Clock.Now().Before(until) {
+		t.Fatal("reply hold expired without an explicit advance")
+	}
+	if !reflect.DeepEqual(rep.Messages, map[core.MessageOutcome]int{core.MessageCreated: 3}) || privateMark(t, s) != ids[3] || s.StoredCount(t, fakeslack.ChannelPrivate) != before.FetchedCount+3 {
+		t.Fatal("runner did not store the completed thread exactly once")
+	}
+	wantPrivateStored(t, s, keys[0], ids[0], false)
+	if item(t, s, fakeslack.ChannelPrivate, keys[1]).Text != revised {
+		t.Fatal("stored reply retained abandoned contents")
+	}
+	wantFoundOnce(t, s, fakeslack.ChannelPrivate, keys[2])
+	wantFoundOnce(t, s, fakeslack.ChannelPrivate, keys[3])
 }

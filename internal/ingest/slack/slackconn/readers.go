@@ -33,6 +33,10 @@ type reader struct {
 	err                               *ingest.Error
 	// listing holds only a complete listing from the current cycle.
 	listing map[string]ConversationInfo
+	// Exclusions never erase complete-listing provenance. Only the two absence
+	// codes also withdraw membership evidence for the rest of this cycle.
+	excluded  map[string]string
+	withdrawn map[string]bool
 }
 
 func credentialState(s ingest.CredentialState) bool {
@@ -56,7 +60,13 @@ func (c *Connector) CredentialReports() []ingest.CredentialReport {
 		if !r.bound || r.state == ingest.CredentialStateTenantMismatch {
 			id = ""
 		}
-		out = append(out, ingest.CredentialReport{Credential: r.key, State: r.state,
+		state := r.state
+		// Usable Readers report live holds and limits observed this cycle.
+		// Do not cache this in r.state: an inherited hold can expire mid-cycle.
+		if r.usable && (r.limited || r.client.held()) {
+			state = ingest.CredentialStateRateLimited
+		}
+		out = append(out, ingest.CredentialReport{Credential: r.key, State: state,
 			NativePosterID: id, DuplicateOf: r.duplicateOf, NeededScope: r.neededScope})
 	}
 	return out
@@ -73,6 +83,8 @@ func (c *Connector) startReaders(ctx context.Context, newCycle, retryTransient b
 		if newCycle {
 			r.listing = nil
 			r.limited = false
+			r.excluded = nil
+			r.withdrawn = nil
 		}
 		state, attempted, lastAttempt, usable := r.state, r.attempted, r.lastAttempt, r.usable
 		c.mu.Unlock()
@@ -84,55 +96,7 @@ func (c *Connector) startReaders(ctx context.Context, newCycle, retryTransient b
 		if credentialState(state) && attempted && c.clock.Now().Before(lastAttempt.Add(ingest.AuthRetryInterval)) {
 			continue
 		}
-		// A duplicate keeps its accepted token, but can lose or regain priority
-		// at this boundary. Transient failures reuse an accepted token too.
-		if credentialState(state) || !r.client.Authenticated() {
-			c.mu.Lock()
-			r.attempted = true
-			r.lastAttempt = c.clock.Now()
-			c.mu.Unlock()
-			identity, err := r.client.Authenticate(ctx)
-			if err != nil {
-				c.failReader(r, err)
-				continue
-			}
-			c.mu.Lock()
-			changed := r.identity != "" && r.identity != identity
-			r.identity, r.bound = identity, false
-			c.mu.Unlock()
-			if changed {
-				r.client.pacer.deferStart()
-			}
-		}
-		c.mu.Lock()
-		bound, bind := r.bound, c.bind
-		c.mu.Unlock()
-		if !bound {
-			if bind == nil {
-				c.failReader(r, &ingest.Error{Class: ingest.ClassInternal, Detail: "Reader Tenant binding is unavailable"})
-				continue
-			}
-			tenant, err := bind(ctx, r.client.TeamID())
-			if err != nil {
-				c.failReader(r, &ingest.Error{Class: ingest.ClassInternal, Detail: "Reader Tenant binding failed"})
-				continue
-			}
-			if tenant != r.client.TeamID() {
-				c.mu.Lock()
-				r.state, r.usable, r.bound = ingest.CredentialStateTenantMismatch, false, false
-				r.duplicateOf, r.neededScope = "", ""
-				r.err = &ingest.Error{Class: ingest.ClassAuth, Detail: fmt.Sprintf("secrets-file key %q: workspace does not match the instance Tenant", r.key)}
-				c.mu.Unlock()
-				continue
-			}
-		}
-		c.mu.Lock()
-		r.bound, r.usable, r.state, r.err = true, true, ingest.CredentialStateOK, nil
-		r.duplicateOf, r.neededScope = "", ""
-		if r.limited {
-			r.state = ingest.CredentialStateRateLimited
-		}
-		c.mu.Unlock()
+		c.activateReader(ctx, r)
 	}
 	c.mu.Lock()
 	seen := map[string]string{}
@@ -149,9 +113,57 @@ func (c *Connector) startReaders(ctx context.Context, newCycle, retryTransient b
 			}
 		}
 	}
-	err := c.allFailedLocked()
 	c.mu.Unlock()
-	return err
+	return c.ensureUsable(ctx)
+}
+
+// activateReader reuses accepted tokens and binds successful authentication.
+// Callers decide retry timing; this function never promotes duplicates.
+func (c *Connector) activateReader(ctx context.Context, r *reader) {
+	if credentialState(r.state) || !r.client.Authenticated() {
+		c.mu.Lock()
+		r.attempted = true
+		r.lastAttempt = c.clock.Now()
+		c.mu.Unlock()
+		identity, err := r.client.Authenticate(ctx)
+		if err != nil {
+			c.failReader(r, err)
+			return
+		}
+		c.mu.Lock()
+		changed := r.identity != "" && r.identity != identity
+		r.identity, r.bound = identity, false
+		c.mu.Unlock()
+		if changed {
+			r.client.pacer.deferStart()
+		}
+	}
+	c.mu.Lock()
+	bound, bind := r.bound, c.bind
+	c.mu.Unlock()
+	if !bound {
+		if bind == nil {
+			c.failReader(r, &ingest.Error{Class: ingest.ClassInternal, Detail: "Reader Tenant binding is unavailable"})
+			return
+		}
+		tenant, err := bind(ctx, r.client.TeamID())
+		if err != nil {
+			c.failReader(r, &ingest.Error{Class: ingest.ClassInternal, Detail: "Reader Tenant binding failed"})
+			return
+		}
+		if tenant != r.client.TeamID() {
+			c.mu.Lock()
+			r.state, r.usable, r.bound = ingest.CredentialStateTenantMismatch, false, false
+			r.duplicateOf, r.neededScope = "", ""
+			r.err = &ingest.Error{Class: ingest.ClassAuth, Detail: fmt.Sprintf("secrets-file key %q: workspace does not match the instance Tenant", r.key)}
+			c.mu.Unlock()
+			return
+		}
+	}
+	c.mu.Lock()
+	r.bound, r.usable, r.state, r.err = true, true, ingest.CredentialStateOK, nil
+	r.duplicateOf, r.neededScope = "", ""
+	c.mu.Unlock()
 }
 
 // failReader records a Reader-wide failure. It never copies arbitrary causes
@@ -177,14 +189,13 @@ func (c *Connector) failReader(r *reader, err error) {
 }
 
 // allFailedLocked chooses one failure in configuration order and latches it.
-// A rate-limited authentication remains unusable until the next boundary;
-// this Task retains the client's synchronous wait/retry behavior.
+// An authentication hold is recoverable, so it never latches a failure.
 func (c *Connector) allFailedLocked() error {
 	if c.failure != nil {
 		return c.failure
 	}
 	for _, r := range c.readers {
-		if r.usable {
+		if r.usable || r.state == ingest.CredentialStateRateLimited {
 			return nil
 		}
 	}
@@ -212,24 +223,86 @@ func (c *Connector) allFailedLocked() error {
 	return c.failure
 }
 
-// readerError applies the staged failure rule. Only authentication failures
-// from conversation/lookup calls fail a Reader; discovery fails it on any error.
-func (c *Connector) readerError(r *reader, err error, discovery bool) error {
+// ensureUsable is the common instance recovery path, including mid-call loss
+// of the last usable Reader. Only auth holds wait here, never method pacing.
+func (c *Connector) ensureUsable(ctx context.Context) error {
+	for {
+		if err := ctx.Err(); err != nil {
+			return &ingest.Error{Class: ingest.ClassSourceUnavailable, Detail: "Reader recovery: cancelled", Err: err}
+		}
+		c.mu.Lock()
+		failure := c.allFailedLocked()
+		usable := false
+		var held *reader
+		var earliest time.Time
+		for _, r := range c.readers {
+			usable = usable || r.usable
+			if !r.usable && r.state == ingest.CredentialStateRateLimited {
+				until := r.client.HoldUntil(MethodAuthTest)
+				if held == nil || until.Before(earliest) {
+					held, earliest = r, until
+				}
+			}
+		}
+		c.mu.Unlock()
+		if failure != nil {
+			return failure
+		}
+		if usable {
+			return nil
+		}
+		if err := c.waitHold(ctx, MethodAuthTest, earliest); err != nil {
+			return err
+		}
+		c.activateReader(ctx, held)
+	}
+}
+
+func (c *Connector) waitHold(ctx context.Context, method string, until time.Time) error {
+	if delay := until.Sub(c.clock.Now()); delay > 0 {
+		c.clock.Sleep(ctx, delay)
+	}
+	if err := ctx.Err(); err != nil {
+		return &ingest.Error{Class: ingest.ClassSourceUnavailable, Detail: method + ": cancelled", Err: err}
+	}
+	return nil
+}
+
+// readerOutcome records only allowed failover outcomes. A terminal answer
+// remains local to the step, except that discovery failures fail that Reader.
+func (c *Connector) readerOutcome(r *reader, method, subject string, err error, discovery bool) bool {
 	if err == nil {
-		return nil
+		return false
 	}
-	failed := discovery || ingest.ClassOf(err) == ingest.ClassAuth
-	if failed {
+	if ingest.ClassOf(err) == ingest.ClassRateLimited {
+		return true
+	}
+	if discovery || ingest.ClassOf(err) == ingest.ClassAuth {
 		c.failReader(r, err)
+		return true
 	}
-	c.mu.Lock()
-	all := c.allFailedLocked()
-	c.mu.Unlock()
-	if all != nil {
-		return all
+	if method != MethodConversationsHistory && method != MethodConversationsReplies && method != MethodConversationsMembers {
+		return false
 	}
-	if failed {
-		return &ingest.Error{Class: ingest.ClassConversationUnavailable, Detail: "chosen Reader is unavailable"}
+	var api *APIError
+	if !errors.As(err, &api) {
+		return false
 	}
-	return err
+	switch api.Code {
+	case "channel_not_found", "not_in_channel", "access_denied", "channel_is_limited_access", "method_not_supported_for_channel_type", "ekm_access_denied", "team_access_not_granted":
+		c.mu.Lock()
+		if r.excluded == nil {
+			r.excluded = map[string]string{}
+		}
+		r.excluded[subject] = api.Code
+		if api.Code == "channel_not_found" || api.Code == "not_in_channel" {
+			if r.withdrawn == nil {
+				r.withdrawn = map[string]bool{}
+			}
+			r.withdrawn[subject] = true
+		}
+		c.mu.Unlock()
+		return true
+	}
+	return false
 }

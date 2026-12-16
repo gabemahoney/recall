@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/url"
 	"strconv"
+	"time"
 
 	"github.com/gabemahoney/recall/internal/ident"
 	"github.com/gabemahoney/recall/internal/ingest"
@@ -92,27 +93,77 @@ func (c *Connector) Conversations(ctx context.Context) ([]ingest.Conversation, e
 		r.listing = nil
 	}
 	c.mu.Unlock()
-	out := []ingest.Conversation{}
-	seen := map[string]bool{}
-	completed := false
-	for _, r := range c.readers {
-		c.mu.Lock()
-		usable := r.usable
-		c.mu.Unlock()
-		if !usable {
-			continue
+	// Store completed exchanges separately from their completion order. The
+	// union below always takes descriptors in configuration order.
+	complete := map[*reader][]ConversationInfo{}
+	for {
+		if err := c.ensureUsable(ctx); err != nil {
+			return nil, err
 		}
-		listing, err := r.client.ReaderListing(ctx)
-		if err != nil {
-			c.readerError(r, err, true)
-			continue
-		}
-		provenance := make(map[string]ConversationInfo, len(listing))
-		for _, info := range listing {
-			if _, exists := provenance[info.ID]; exists {
+		var earliest time.Time
+		haveDeadline := false
+		for _, r := range c.readers {
+			if err := ctx.Err(); err != nil {
+				return nil, r.client.contextError(MethodUsersConversations, err)
+			}
+			c.mu.Lock()
+			usable := r.usable
+			c.mu.Unlock()
+			if !usable {
 				continue
 			}
-			provenance[info.ID] = info
+			if until := r.client.HoldUntil(MethodUsersConversations); !until.IsZero() {
+				if !haveDeadline || until.Before(earliest) {
+					earliest = until
+					haveDeadline = true
+				}
+				continue
+			}
+			listing, err := r.client.ReaderListing(ctx)
+			if err != nil {
+				if ctx.Err() != nil {
+					return nil, err
+				}
+				c.readerOutcome(r, MethodUsersConversations, "", err, true)
+				if ingest.ClassOf(err) == ingest.ClassRateLimited {
+					until := r.client.HoldUntil(MethodUsersConversations)
+					if until.IsZero() {
+						until = c.clock.Now()
+					}
+					if !haveDeadline || until.Before(earliest) {
+						earliest = until
+						haveDeadline = true
+					}
+				}
+				continue
+			}
+			provenance := make(map[string]ConversationInfo, len(listing))
+			for _, info := range listing {
+				if _, exists := provenance[info.ID]; !exists {
+					provenance[info.ID] = info
+				}
+			}
+			c.mu.Lock()
+			r.listing = provenance
+			c.mu.Unlock()
+			complete[r] = listing
+		}
+		if len(complete) != 0 {
+			break
+		}
+		// Authentication recovery can make a new Reader available. A held
+		// partial listing is then retried from page one with empty state.
+		if err := c.ensureUsable(ctx); err != nil {
+			return nil, err
+		}
+		if err := c.waitHold(ctx, MethodUsersConversations, earliest); err != nil {
+			return nil, err
+		}
+	}
+	out := []ingest.Conversation{}
+	seen := map[string]bool{}
+	for _, r := range c.readers {
+		for _, info := range complete[r] {
 			if seen[info.ID] {
 				continue
 			}
@@ -124,16 +175,6 @@ func (c *Connector) Conversations(ctx context.Context) ([]ingest.Conversation, e
 			}
 			out = append(out, ingest.Conversation{ID: info.ID, Name: name, Kind: kind})
 		}
-		c.mu.Lock()
-		r.listing = provenance
-		c.mu.Unlock()
-		completed = true
-	}
-	if !completed {
-		c.mu.Lock()
-		err := c.allFailedLocked()
-		c.mu.Unlock()
-		return nil, err
 	}
 	return out, nil
 }

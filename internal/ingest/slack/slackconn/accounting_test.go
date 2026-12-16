@@ -305,6 +305,47 @@ func TestAccounting_RecordedCountsEqualTheFakesCounters(t *testing.T) {
 			t.Errorf("Reader %s must report one rate limit with the injected retry hint", reader.Key)
 		}
 	}
+	// The public channel's fixed rank selects the first key. A real 429
+	// charges that sender once and sends the unchanged page to its peer.
+	const first, peer = testkit.SecretsTokenKey, testkit.SecretsTokenKeyOther
+	holdSeconds := fmt.Sprint(int((3 * slackconn.RateWindow).Seconds()))
+	s.Fake.TokenFaultNext(t, first, fakeslack.MethodConversationsHistory, fakeslack.ChannelPublic, 1,
+		fakeslack.TokenFault{Status: http.StatusTooManyRequests, Error: fakeslack.ErrRateLimited, RetryAfter: &holdSeconds})
+	before := len(s.Fake.Requests())
+	if rep := steady("history failover"); !rep.RateLimited {
+		t.Fatal("history limit was not reported")
+	}
+	history := requestsOf(s.Fake.Requests()[before:], fakeslack.MethodConversationsHistory, fakeslack.ChannelPublic)
+	assertHistoryNoSecrets(t, s, history)
+	if len(history) < 2 || history[0].TokenName != first || history[0].Status != http.StatusTooManyRequests || history[1].TokenName != peer || history[1].Status != http.StatusOK || history[0].Oldest != history[1].Oldest || history[0].Latest != history[1].Latest {
+		t.Fatalf("history did not charge the refused sender and fail over the same bounds: %+v", history)
+	}
+	client := s.Connector.ReaderClient(first)
+	until := client.HoldUntil(fakeslack.MethodConversationsHistory)
+	if !until.After(s.Clock.Now()) {
+		t.Fatal("premise: history hold must still be live")
+	}
+	counts, sends, notices, now := check(), s.Fake.Total(), len(limited[first]), s.Clock.Now()
+	for range 2 {
+		err := client.Call(t.Context(), fakeslack.MethodConversationsHistory, methodParams(fakeslack.MethodConversationsHistory), nil)
+		if ingest.ClassOf(err) != ingest.ClassRateLimited {
+			t.Fatal("held call must be refused without a send")
+		}
+	}
+	if s.Fake.Total() != sends || len(limited[first]) != notices || !s.Clock.Now().Equal(now) || !maps.Equal(check(), counts) {
+		t.Fatal("unsent held calls changed time, observers or persisted accounting")
+	}
+	if notices != 2 {
+		t.Fatal("first Reader must report exactly its listing and history limits")
+	}
+	s.Clock.Advance(until.Sub(s.Clock.Now()))
+	before = len(s.Fake.Requests())
+	steady("explicit retry after hold")
+	history = requestsOf(s.Fake.Requests()[before:], fakeslack.MethodConversationsHistory, fakeslack.ChannelPublic)
+	wantFetchingReader(t, s, history, fakeslack.ChannelPublic, first)
+	if history[0].Status != http.StatusOK || history[0].At.Before(until) || len(limited[first]) != notices {
+		t.Fatal("later cycle did not resume the normal Reader with one successful charged attempt")
+	}
 	s.Clock.Advance(s.Settings.PosterRefreshPeriod)
 	steady("full poster refresh")
 	// Both failed listing attempts and a later unsuccessful auth retry must
@@ -514,9 +555,9 @@ func TestAccounting_DuplicateReadersShareAuthCapacityAndFlushOnShutdown(t *testi
 				}
 				return got
 			}
-			retries := 0
+			active := 0
 			if !alias {
-				retries = 1
+				active = 1 // the next Reader authenticates while the first is held
 				retryAfter := "1"
 				s.Fake.TokenFaultNext(t, readers[0].Key, fakeslack.MethodAuthTest, "", 1,
 					fakeslack.TokenFault{Status: http.StatusTooManyRequests, Error: fakeslack.ErrRateLimited, RetryAfter: &retryAfter})
@@ -533,14 +574,11 @@ func TestAccounting_DuplicateReadersShareAuthCapacityAndFlushOnShutdown(t *testi
 				}
 			}
 			maximum := testkit.MaxInRollingWindow(authTimes, slackconn.RateWindow)
-			if len(authTimes) != len(readers)+retries || maximum > authTier.Cap() || !alias && maximum != authTier.Cap() {
+			if len(authTimes) != len(readers) || maximum > authTier.Cap() || !alias && maximum != authTier.Cap() {
 				t.Fatalf("combined auth attempts %d, rolling maximum %d, cap %d", len(authTimes), maximum, authTier.Cap())
 			}
-			for i, reader := range readers {
+			for _, reader := range readers {
 				want := 1
-				if i == 0 {
-					want += retries
-				}
 				if count := figures[requestIdentity{reader.Key, slackconn.MethodAuthTest}].Last60Minutes; count != want {
 					t.Errorf("Reader %s auth attempts %d, want %d", reader.Key, count, want)
 				}
@@ -550,21 +588,27 @@ func TestAccounting_DuplicateReadersShareAuthCapacityAndFlushOnShutdown(t *testi
 				if minute.method == slackconn.MethodAuthTest {
 					continue
 				}
-				if minute.reader != readers[0].Key {
+				if minute.reader != readers[active].Key {
 					t.Fatal("duplicate Reader sent a reading request")
 				}
 				reading += count
 			}
 			if reading == 0 || s.StoredCount(t, fakeslack.ChannelPublic) == 0 {
-				t.Fatal("premise: first Reader must read and store messages")
+				t.Fatal("premise: active Reader must read and store messages")
 			}
 			reports := s.Connector.CredentialReports()
 			if len(reports) != len(readers) {
 				t.Fatal("missing Reader reports")
 			}
 			for i, report := range reports {
-				if i > 0 && (report.Credential != readers[i].Key || report.State != ingest.CredentialStateDuplicate || report.DuplicateOf != readers[0].Key) {
-					t.Fatal("later Reader must be a duplicate of the first configured key")
+				wantState := ingest.CredentialStateDuplicate
+				if i == active {
+					wantState = ingest.CredentialStateOK
+				} else if !alias && i == 0 {
+					wantState = ingest.CredentialStateRateLimited
+				}
+				if report.Credential != readers[i].Key || report.State != wantState || wantState == ingest.CredentialStateDuplicate && report.DuplicateOf != readers[active].Key {
+					t.Fatal("Reader state does not reflect the held authentication and active peer")
 				}
 			}
 			// Reading capacity remains local. Sent attempts outside a cycle are
@@ -573,7 +617,7 @@ func TestAccounting_DuplicateReadersShareAuthCapacityAndFlushOnShutdown(t *testi
 			tier, _ := slackconn.TierOf(method)
 			s.Clock.Advance(slackconn.RateWindow)
 			before := len(s.Fake.Requests())
-			client := s.Connector.ReaderClient(readers[0].Key)
+			client := s.Connector.ReaderClient(readers[active].Key)
 			for range tier.Cap() + 1 {
 				if err := client.Call(t.Context(), method, methodParams(method), nil); err != nil {
 					t.Fatal("reading-cap request failed")
