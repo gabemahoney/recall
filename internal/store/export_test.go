@@ -258,3 +258,20 @@ func (s *Store) FindTopicPurgeWork(ctx context.Context) (work TopicCleanupWork, 
 	}
 	return work, err == nil, err
 }
+
+// ThreadGroupingKey is the service_metadata key of the thread-grouping
+// generation of source's conversation scope, which the Cutover Purge
+// deletes with the conversation: the purge tests look it up by its
+// production encoding rather than a copy of it.
+func ThreadGroupingKey(source, scope string) string { return threadGroupingKey(source, scope) }
+
+// EmbeddingRowKey is an embeddings row's derived key, from which the purge
+// tests name the vectors a purge must delete and the other models' vectors
+// it must leave.
+func EmbeddingRowKey(kind EmbeddingKind, id int64, modelID string) string {
+	return embeddingRowKey(kind, id, modelID)
+}
+
+// ConnectorPurgeRunning is the state a running Cutover Purge record holds,
+// the only state RunConnectorPurgeBatch works in.
+const ConnectorPurgeRunning = connectorPurgeRunning

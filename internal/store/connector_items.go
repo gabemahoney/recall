@@ -6,9 +6,10 @@ package store
 // internal/core.
 //
 // A connector_items row lives exactly as long as its item: it goes
-// with the item through ON DELETE CASCADE, and PropagateDelete also
-// deletes it explicitly. There is no tombstone, so a message whose
-// item was deleted is new again on re-delivery.
+// with the item through ON DELETE CASCADE, and PropagateDelete and the
+// Cutover Purge (connector_purge.go) also delete it explicitly. There is
+// no tombstone, so a message whose item was deleted is new again on
+// re-delivery.
 
 import (
 	"context"

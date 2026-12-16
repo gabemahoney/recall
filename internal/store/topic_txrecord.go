@@ -2,21 +2,25 @@ package store
 
 // The Topic transaction wrapper and the Topic limits.
 //
-// Topic writes go through topicTx, the wrapper runTopicTx opens: each
-// statement helper declares the statement's table class, its
-// kind and the rows it changed (vector statements their form, bookkeeping
-// statements what they change); lookup reads charge its read counter. The
-// wrapper keeps the transaction record (TopicTxStats): the kind, the
-// statements in order, the vectors removed, the value rows read, the chunk
-// and compaction facts, the begin and end on the store's Clock, the lock
-// hold, whether it committed, whether it was an early spacing attempt and,
-// for a batch, the end written into the batch-spacing record. It holds no
-// key, alias, value, owner or cursor text: every field is a number, a time
-// or a member of a closed enumeration. Every transaction run through
-// runTopicTx yields exactly one record, a rolled-back one included, which is
-// returned, published to the observer (SetTopicTxObserver) and appended to
-// the RECALL_TOPIC_TX_LOG file when either is set. A successful embedding-state
-// reconciliation that changed nothing emits no record.
+// Topic writes, and the Cutover Purge's batches (connector_purge.go), go
+// through topicTx, the wrapper runTopicTx opens: each statement helper
+// declares the statement's table class, its kind and the rows it changed
+// (vector statements their form, bookkeeping statements what they change);
+// rows a trigger changed are recorded after the statement that fired them,
+// without running anything (recordTriggered); lookup reads charge its read
+// counter. The wrapper keeps the transaction record (TopicTxStats): the
+// kind, the statements in order, the vectors removed, a purge batch's
+// reserved vector slots, the value rows read, the chunk and compaction
+// facts, the begin and end on the store's Clock, the lock hold, whether it
+// committed, whether it was an early spacing attempt and, for a batch, the
+// end written into the batch-spacing record. It holds no key, alias, value,
+// owner or cursor text, and no instance, conversation, item, chunk or model
+// text: every field is a number, a time, a boolean or a member of a closed
+// enumeration. Every transaction run through runTopicTx yields exactly one
+// record, a rolled-back one included, which is returned, published to the
+// observer (SetTopicTxObserver) and appended to the RECALL_TOPIC_TX_LOG file
+// when either is set. A successful embedding-state reconciliation that
+// changed nothing emits no record.
 //
 // Background read-only checks (work/backlog selection and phase-end checking)
 // use one shared snapshot per operation, publishing one TopicTxWorkerSelection
@@ -29,9 +33,9 @@ package store
 // operation: batch kinds are spaced (topic_spacing.go), visible commits make a
 // write's effect visible, a publish is both, a lease release, embedding-state
 // reconciliation, background read-only checks and seeding are neither. The row
-// budget, vector cap and inline vector limit are enforced here and by the
-// point delete (topic_lookup.go); the read bound is a per-transaction counter
-// that lookups charge.
+// budget, vector cap, inline vector limit and a purge batch's vector
+// reservation are enforced here and by the point delete (topic_lookup.go); the
+// read bound is a per-transaction counter that lookups charge.
 //
 // The design, the record's contents and the log's file form are in
 // docs/architecture/topics.md, sections "The row budget" and "The read
@@ -54,11 +58,13 @@ import (
 const (
 	// TopicRowBudget is the most rows a Topic transaction changes in
 	// total across the value table, the owners' value lexical indexes and
-	// the vector table. Bookkeeping rows are outside it, key documents
-	// (the key-index rows) among them.
+	// the vector table, and a Cutover Purge batch across the message tables
+	// it changes, rows their triggers change included. Bookkeeping rows are
+	// outside it, key documents (the key-index rows) among them.
 	TopicRowBudget = 1000
 	// TopicVectorCap is the most vectors that exist a Topic transaction
-	// deletes (vec0 reads a vector before deleting it).
+	// deletes (vec0 reads a vector before deleting it), a Cutover Purge
+	// batch's message vectors included.
 	TopicVectorCap = 250
 	// TopicInlineVectorLimit is the most vectors a visible commit
 	// deletes.
@@ -77,11 +83,18 @@ const (
 )
 
 // topicVectorDeleteBatchLimit leaves write-lock headroom below the hard
-// vector cap for purge, physical merge and vector-pass batches. vec0 reads
-// each vector before deleting it; batches near the hard cap exceeded the
-// hold limit on a full Topic population. This operating allowance is
-// independent of the visible-commit inline limit.
+// vector cap for purge, physical merge, vector-pass and Cutover Purge
+// batches. vec0 reads each vector before deleting it; batches near the hard
+// cap exceeded the hold limit on a full Topic population. This operating
+// allowance is independent of the visible-commit inline limit.
 const topicVectorDeleteBatchLimit = 32
+
+// TopicVectorDeleteAllowance is that operating allowance as a batch applies
+// it: topicVectorDeleteBatchLimit, never above TopicVectorCap. A Cutover
+// Purge batch reserves its vector slots against it
+// (TopicTxStats.VectorsReserved). It is exported so the transaction checks
+// read the allowance rather than restate it.
+const TopicVectorDeleteAllowance = min(topicVectorDeleteBatchLimit, TopicVectorCap)
 
 // The vector-space figures a compaction check needs. A chunk is
 // TopicChunkSlots vector slots of one partition. A partition is over the
@@ -102,6 +115,10 @@ var (
 	// ErrTopicVectorCap: a transaction's vector deletes would remove
 	// more than TopicVectorCap vectors.
 	ErrTopicVectorCap = errors.New("topic transaction passes the vector cap")
+	// ErrTopicVectorAllowance: a Cutover Purge batch reserved more vector
+	// slots than TopicVectorDeleteAllowance. A backstop: the batch admits
+	// only what fits.
+	ErrTopicVectorAllowance = errors.New("topic transaction passes the vector delete allowance")
 	// ErrTopicReadBound: a read would pass TopicValueReadBound value
 	// rows. The operation rolls back and runs staged.
 	ErrTopicReadBound = errors.New("topic read passes the value-row read bound")
@@ -110,7 +127,10 @@ var (
 // TopicTable is the table class a statement changes.
 type TopicTable string
 
-// The table classes.
+// The table classes. TopicTableVectors is the vector table a transaction
+// deletes from: topic_vectors in a Topic transaction, and the message
+// embeddings table in a Cutover Purge batch, which never touches
+// topic_vectors.
 const (
 	TopicTableValues      TopicTable = "values"
 	TopicTableValueIndex  TopicTable = "value_index"
@@ -119,10 +139,32 @@ const (
 	TopicTableBookkeeping TopicTable = "bookkeeping"
 )
 
+// The message-table classes: one per physical table a Cutover Purge batch
+// changes, each counted toward TopicRowBudget. search_fts is one table
+// holding both item and chunk rows.
+const (
+	TopicTableItems               TopicTable = "items"
+	TopicTableChunks              TopicTable = "chunks"
+	TopicTableSearchFTS           TopicTable = "search_fts"
+	TopicTableAnnotations         TopicTable = "annotations"
+	TopicTableConnectorItems      TopicTable = "connector_items"
+	TopicTableItemCounts          TopicTable = "item_conversation_counts"
+	TopicTableThreadState         TopicTable = "connector_thread_state"
+	TopicTableServiceMetadata     TopicTable = "service_metadata"
+	TopicTableIngestState         TopicTable = "conversation_ingest_state"
+	TopicTableMemberships         TopicTable = "memberships"
+	TopicTableMembershipSnapshots TopicTable = "membership_snapshots"
+	TopicTableConversations       TopicTable = "conversations"
+)
+
 // budgeted reports whether the class counts toward TopicRowBudget.
 func (c TopicTable) budgeted() bool {
 	switch c {
-	case TopicTableValues, TopicTableValueIndex, TopicTableVectors:
+	case TopicTableValues, TopicTableValueIndex, TopicTableVectors,
+		TopicTableItems, TopicTableChunks, TopicTableSearchFTS, TopicTableAnnotations,
+		TopicTableConnectorItems, TopicTableItemCounts, TopicTableThreadState,
+		TopicTableServiceMetadata, TopicTableIngestState, TopicTableMemberships,
+		TopicTableMembershipSnapshots, TopicTableConversations:
 		return true
 	}
 	return false
@@ -141,6 +183,11 @@ const (
 	TopicBookEmbeddingState TopicBookkeeping = "embedding_state"
 	TopicBookBatchSpacing   TopicBookkeeping = "batch_spacing"
 	TopicBookOwnerIndex     TopicBookkeeping = "owner_index_creation"
+	// The Cutover Purge's own tables: its record (connector_purges) and
+	// the unfinished part of its fixed set (connector_purge_conversations).
+	// Message tables are never bookkeeping.
+	TopicBookConnectorPurge             TopicBookkeeping = "connector_purge"
+	TopicBookConnectorPurgeConversation TopicBookkeeping = "connector_purge_conversation"
 )
 
 // TopicStmtKind is a statement's kind.
@@ -167,12 +214,16 @@ const (
 
 // TopicStmt is one recorded statement: its class, kind and rows. Form is
 // set for vector-table statements and Bookkeeping for bookkeeping ones.
+// Triggered marks an entry that records rows a trigger changed when the
+// statement before it ran: nothing ran for it, so it counts in Rows and
+// the row budget but is not a statement the transaction ran.
 type TopicStmt struct {
 	Table       TopicTable       `json:"table"`
 	Bookkeeping TopicBookkeeping `json:"bookkeeping,omitempty"`
 	Kind        TopicStmtKind    `json:"kind"`
 	Form        TopicVectorForm  `json:"form,omitempty"`
 	Rows        int64            `json:"rows"`
+	Triggered   bool             `json:"triggered,omitempty"`
 }
 
 // TopicChunkDelete is the facts of one chunk a chunk-deletion transaction
@@ -233,17 +284,23 @@ const (
 	TopicTxEmbeddingState TopicTxKind = "embedding_state"
 	// TopicTxSeeding is the test-only seeding entry point's transaction.
 	TopicTxSeeding TopicTxKind = "seeding"
+	// TopicTxConnectorPurge is one Cutover Purge batch
+	// (connector_purge.go): it deletes part of one conversation's message
+	// data, or its remaining rows and record, in the message-table classes.
+	// A batch, never a visible commit.
+	TopicTxConnectorPurge TopicTxKind = "connector_purge_batch"
 )
 
-// IsBatch reports whether the kind is a batch transaction, kept 150 ms
-// apart from the previous one. A publish is a batch and a
+// IsBatch reports whether the kind is a batch transaction, kept
+// TopicBatchSpacing apart from the previous one. A publish is a batch and a
 // visible commit; a release, embedding-state reconciliation, read-only
 // background checks and seeding are neither.
 func (k TopicTxKind) IsBatch() bool {
 	switch k {
 	case TopicTxLease, TopicTxRenewal, TopicTxStaging, TopicTxPublish,
 		TopicTxMergeEnd, TopicTxCleanup, TopicTxChunkDeletion, TopicTxCompaction,
-		TopicTxLeaseSweep, TopicTxVectorPass, TopicTxStalePass, TopicTxWorker, TopicTxPhaseEnd:
+		TopicTxLeaseSweep, TopicTxVectorPass, TopicTxStalePass, TopicTxWorker, TopicTxPhaseEnd,
+		TopicTxConnectorPurge:
 		return true
 	}
 	return false
@@ -256,9 +313,9 @@ func (k TopicTxKind) IsVisibleCommit() bool {
 }
 
 // TopicTxStats is a Topic transaction's record: no key, alias,
-// value, owner or cursor text. The JSON tags are the file form
-// (RECALL_TOPIC_TX_LOG), one object per line, and testkit decodes it with
-// this type.
+// value, owner or cursor text, and no instance, conversation, item, chunk or
+// model text. The JSON tags are the file form (RECALL_TOPIC_TX_LOG), one
+// object per line, and testkit decodes it with this type.
 type TopicTxStats struct {
 	Kind TopicTxKind `json:"kind"`
 	// ReadOnly is true only for worker_selection_read and phase_check_read.
@@ -295,10 +352,25 @@ type TopicTxStats struct {
 	// record, found it too recent (or in the future), released the lock
 	// and changed nothing (topic_spacing.go). It has no statements.
 	EarlyAttempt bool `json:"early_attempt"`
-	// Statements lists every statement in order.
+	// Statements lists every statement in order, each followed by any
+	// Triggered entries for the rows its triggers changed.
 	Statements []TopicStmt `json:"statements"`
 	// VectorsRemoved is the vectors point deletes actually removed.
 	VectorsRemoved int64 `json:"vectors_removed"`
+	// VectorsReserved is the vector slots a Cutover Purge batch admitted
+	// before deleting: one per item and per chunk it deletes for each model
+	// of its set, whether or not that vector exists. VectorsRemoved never
+	// exceeds it, and it never exceeds TopicVectorDeleteAllowance. Zero for
+	// every other kind.
+	VectorsReserved int64 `json:"vectors_reserved,omitempty"`
+	// VectorModels is the size of that batch's model set: the active model
+	// and, while an upgrade is in progress, its target, read in the batch's
+	// transaction. A legacy upgrade row records no target, and the set then
+	// also holds every model the batch's candidate items and chunks have a
+	// vector under (connector_purge.go). Zero for every other kind, for an
+	// empty model set, and for a batch that found no unfinished
+	// conversation, which reads no model.
+	VectorModels int64 `json:"vector_models,omitempty"`
 	// ValueRowsRead is the index entries lookups charged, or every raw entry
 	// inspected by a read-only owner selection/check, including exclusions.
 	ValueRowsRead int64 `json:"value_rows_read"`
@@ -309,11 +381,11 @@ type TopicTxStats struct {
 }
 
 // StatementCount is the statements the transaction ran on one table
-// class.
+// class. Triggered entries are not statements it ran.
 func (s TopicTxStats) StatementCount(table TopicTable) int {
 	n := 0
 	for _, st := range s.Statements {
-		if st.Table == table {
+		if st.Table == table && !st.Triggered {
 			n++
 		}
 	}
@@ -448,7 +520,8 @@ func (s *Store) publishTopicTx(rec TopicTxStats) {
 	s.txLog.append(rec)
 }
 
-// Rows is the rows the transaction changed in one table class.
+// Rows is the rows the transaction changed in one table class, rows its
+// triggers changed (Triggered entries) included.
 func (s TopicTxStats) Rows(table TopicTable) int64 {
 	var n int64
 	for _, st := range s.Statements {
@@ -460,8 +533,9 @@ func (s TopicTxStats) Rows(table TopicTable) int64 {
 }
 
 // BudgetRows is the rows counted toward TopicRowBudget: the value table,
-// the value lexical index and the vector table. Key-index rows (the key
-// documents) are bookkeeping and not counted.
+// the value lexical index, the vector table and the message tables, rows
+// their triggers changed included. Key-index rows (the key documents) and
+// bookkeeping rows are not counted.
 func (s TopicTxStats) BudgetRows() int64 {
 	var n int64
 	for _, st := range s.Statements {
@@ -523,14 +597,49 @@ func (t *topicTx) record(st TopicStmt, res sql.Result, err error) (int64, error)
 		t.lastInsertID = id
 	}
 	st.Rows = n
+	return n, t.note(st)
+}
+
+// note appends a recorded entry and enforces the row budget.
+func (t *topicTx) note(st TopicStmt) error {
 	t.stats.Statements = append(t.stats.Statements, st)
 	if st.Table.budgeted() {
-		t.budgetRows += n
+		t.budgetRows += st.Rows
 	}
 	if t.budgetRows > TopicRowBudget {
-		return n, ErrTopicRowBudget
+		return ErrTopicRowBudget
 	}
-	return n, nil
+	return nil
+}
+
+// recordTriggered records rows a trigger changed when the statement just
+// recorded ran, one logical row change each, without running a statement:
+// SQLite reports only a statement's direct changes, and running the
+// trigger's change again would apply it twice. The rows count toward the
+// row budget, so the class must be a budgeted one, never bookkeeping.
+func (t *topicTx) recordTriggered(table TopicTable, kind TopicStmtKind, rows int64) error {
+	if !table.budgeted() {
+		return errors.New("topic transaction: trigger changes need a budgeted table class")
+	}
+	if rows <= 0 {
+		return nil
+	}
+	return t.note(TopicStmt{Table: table, Kind: kind, Rows: rows, Triggered: true})
+}
+
+// reserveVectors admits a Cutover Purge batch's vector slots before it
+// deletes anything: entries is the items and chunks it is about to delete
+// and models the size of its model set, and each entry reserves one slot
+// per model whether or not its vector exists. It records both facts and
+// returns ErrTopicVectorAllowance, for the caller to roll back, once the
+// batch's reservation passes TopicVectorDeleteAllowance.
+func (t *topicTx) reserveVectors(entries, models int64) error {
+	t.stats.VectorModels = models
+	t.stats.VectorsReserved += entries * models
+	if t.stats.VectorsReserved > TopicVectorDeleteAllowance {
+		return ErrTopicVectorAllowance
+	}
+	return nil
 }
 
 func (t *topicTx) exec(ctx context.Context, st TopicStmt, q string, args ...any) (int64, error) {
@@ -577,6 +686,13 @@ func (t *topicTx) execVectorPrepared(ctx context.Context, stmt *sql.Stmt, kind T
 // execBookkeeping runs a statement on a bookkeeping table.
 func (t *topicTx) execBookkeeping(ctx context.Context, what TopicBookkeeping, kind TopicStmtKind, q string, args ...any) (int64, error) {
 	return t.exec(ctx, TopicStmt{Table: TopicTableBookkeeping, Bookkeeping: what, Kind: kind}, q, args...)
+}
+
+// execMessage runs a statement on one of the message tables a Cutover
+// Purge batch changes, under that table's class. The message embeddings
+// table is not one: its point deletes go through the vector helpers.
+func (t *topicTx) execMessage(ctx context.Context, table TopicTable, kind TopicStmtKind, q string, args ...any) (int64, error) {
+	return t.exec(ctx, TopicStmt{Table: table, Kind: kind}, q, args...)
 }
 
 // runTopicTx runs fn in one Topic write transaction of the given kind and

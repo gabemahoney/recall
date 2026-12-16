@@ -17,12 +17,13 @@ package testkit
 // naming its rule. A rolled-back transaction changed nothing, and the store
 // refuses an over-limit transaction by rolling it back, so the limit checks
 // that count what a transaction changed (the row budget, the vector cap, the
-// inline limit, the chunk rules) judge committed transactions only; the
-// point form and the one-set-statement rule judge every transaction that ran
-// statements. CheckTopicTxLimits runs the set every Topic test process must
-// pass (the per-test hook); holds and spacing are asserted only where a test
-// measures them. Ordinary untagged checks only log holds; the served worker
-// regression applies CheckTopicWorkerTxBounds and its gross backstop.
+// inline limit, the chunk rules, a Cutover Purge batch's accounting) judge
+// committed transactions only; the point form and the one-set-statement rule
+// judge every transaction that ran statements. CheckTopicTxLimits runs the
+// set every Topic or Cutover Purge test process must pass (the per-test
+// hook); holds and spacing are asserted only where a test measures them.
+// Ordinary untagged checks only log holds; the served worker regression
+// applies CheckTopicWorkerTxBounds and its gross backstop.
 
 import (
 	"bufio"
@@ -77,6 +78,9 @@ const (
 	TopicRuleReadBound       = "value read bound"
 	TopicRuleReadOnly        = "read-only worker selection"
 	TopicRuleWorkerWork      = "worker row work"
+	TopicRulePurgeVectors    = "purge vector reservation"
+	TopicRulePurgeTriggers   = "purge trigger accounting"
+	TopicRulePurgeBook       = "purge bookkeeping"
 )
 
 // TopicRecordDeleteLimit is the most Topic records one transaction may
@@ -204,13 +208,20 @@ func SortTopicTxByBegin(recs []store.TopicTxStats) []store.TopicTxStats {
 // ---------------------------------------------------------------------
 
 // CheckTopicTxRowBudget fails a committed transaction that changed more
-// than store.TopicRowBudget rows in the value table, the value index and the
-// vector table (a chunk deletion's shadow rows too). Bookkeeping rows and
-// the key index's rows are outside the budget. The sum is taken
-// here from the statements, not from the store's own BudgetRows, so the
-// check is independent of the store's backstop.
+// than store.TopicRowBudget rows in the budgeted classes: every class but
+// the key index and bookkeeping, so the value table, the value index, the
+// vector table (a chunk deletion's shadow rows too) and a Cutover Purge
+// batch's message tables, the rows their triggers changed (Triggered
+// entries) included. The sum is taken here from the statements, not from
+// the store's own BudgetRows, so the check is independent of the store's
+// backstop.
 func CheckTopicTxRowBudget(rec store.TopicTxStats) error {
-	rows := rec.Rows(store.TopicTableValues) + rec.Rows(store.TopicTableValueIndex) + rec.Rows(store.TopicTableVectors)
+	var rows int64
+	for _, st := range rec.Statements {
+		if st.Table != store.TopicTableKeyIndex && st.Table != store.TopicTableBookkeeping {
+			rows += st.Rows
+		}
+	}
 	if rec.Committed && rows > store.TopicRowBudget {
 		return violate(TopicRuleRowBudget, "%d budgeted rows, limit %d", rows, store.TopicRowBudget)
 	}
@@ -218,32 +229,40 @@ func CheckTopicTxRowBudget(rec store.TopicTxStats) error {
 }
 
 // CheckTopicTxOneSetStatement fails a batch transaction that ran more than
-// one update or delete statement on a value or value-index table. Inserts,
-// bookkeeping, the vector table and the key index are exempt. Physical merge
-// batches alone may run exactly one UPDATE and one DELETE on each table.
+// one update or delete statement on one table: the value table, the value
+// index or one of a Cutover Purge batch's message tables. search_fts is one
+// table, so a batch deleting item and chunk rows from it does so in one
+// statement. Inserts, bookkeeping, the vector table (point deletes), the
+// key index and Triggered entries, which no statement ran, are exempt.
+// Physical merge batches alone may run exactly one UPDATE and one DELETE on
+// the value table and the value index.
 func CheckTopicTxOneSetStatement(rec store.TopicTxStats) error {
 	if !rec.Batch {
 		return nil
 	}
 	counts := map[store.TopicTable]map[store.TopicStmtKind]int{}
+	var tables []store.TopicTable // in first-statement order
 	for _, st := range rec.Statements {
-		if st.Kind == store.TopicStmtInsert {
+		if st.Kind == store.TopicStmtInsert || st.Triggered {
 			continue
 		}
 		switch st.Table {
-		case store.TopicTableValues, store.TopicTableValueIndex:
-			if counts[st.Table] == nil {
-				counts[st.Table] = map[store.TopicStmtKind]int{}
-			}
-			counts[st.Table][st.Kind]++
+		case store.TopicTableVectors, store.TopicTableKeyIndex, store.TopicTableBookkeeping:
+			continue
 		}
+		if counts[st.Table] == nil {
+			counts[st.Table] = map[store.TopicStmtKind]int{}
+			tables = append(tables, st.Table)
+		}
+		counts[st.Table][st.Kind]++
 	}
-	for _, table := range []store.TopicTable{store.TopicTableValues, store.TopicTableValueIndex} {
+	for _, table := range tables {
 		n := 0
 		for _, count := range counts[table] {
 			n += count
 		}
-		mergePair := rec.MergeWork && (rec.Kind == store.TopicTxMergeEnd || rec.Kind == store.TopicTxCleanup || rec.Kind == store.TopicTxPublish) &&
+		mergeTable := table == store.TopicTableValues || table == store.TopicTableValueIndex
+		mergePair := mergeTable && rec.MergeWork && (rec.Kind == store.TopicTxMergeEnd || rec.Kind == store.TopicTxCleanup || rec.Kind == store.TopicTxPublish) &&
 			n == 2 && counts[table][store.TopicStmtUpdate] == 1 && counts[table][store.TopicStmtDelete] == 1
 		if n > 1 && !mergePair {
 			return violate(TopicRuleOneSetStatement, "%d update or delete statements on table class %q", n, table)
@@ -254,13 +273,17 @@ func CheckTopicTxOneSetStatement(rec store.TopicTxStats) error {
 
 // CheckTopicTxPointDelete fails a vector-table delete that is not a delete by
 // primary key (or by chunk id, a chunk deletion's form): a key set, a
-// partition filter or any other form.
+// partition filter or any other form. A Cutover Purge batch
+// (store.TopicTxConnectorPurge) point-deletes alone: a chunk-id delete is
+// the Topic vector table's space reclamation, which deletes from vec0's
+// shadow tables, and nothing writes the message embeddings table's.
 func CheckTopicTxPointDelete(rec store.TopicTxStats) error {
 	for i, st := range rec.Statements {
 		if st.Table != store.TopicTableVectors || st.Kind != store.TopicStmtDelete {
 			continue
 		}
-		if st.Form != store.TopicVectorPointDelete && st.Form != store.TopicVectorChunkDelete {
+		chunkDelete := st.Form == store.TopicVectorChunkDelete && rec.Kind != store.TopicTxConnectorPurge
+		if st.Form != store.TopicVectorPointDelete && !chunkDelete {
 			return violate(TopicRulePointDelete, "statement %d deletes vectors in form %q", i, st.Form)
 		}
 	}
@@ -379,6 +402,57 @@ func CheckTopicTxTopicRecords(rec store.TopicTxStats) error {
 	return nil
 }
 
+// CheckTopicTxPurgeAccounting fails a committed Cutover Purge batch
+// (store.TopicTxConnectorPurge) whose record breaks the purge's accounting:
+//   - bookkeeping other than the batch-spacing record and the purge's own
+//     two tables, which would hide message rows from the row budget;
+//   - item counts changed by a statement, or by other than one trigger
+//     change per deleted item;
+//   - a vector reservation other than one slot per deleted item and chunk
+//     for each model of its set (missing vectors included), one above
+//     store.TopicVectorDeleteAllowance, or fewer slots than the vectors it
+//     removed.
+func CheckTopicTxPurgeAccounting(rec store.TopicTxStats) error {
+	if !rec.Committed || rec.Kind != store.TopicTxConnectorPurge {
+		return nil
+	}
+	var items, chunks, countChanges int64
+	for i, st := range rec.Statements {
+		switch {
+		case st.Table == store.TopicTableBookkeeping:
+			switch st.Bookkeeping {
+			case store.TopicBookBatchSpacing, store.TopicBookConnectorPurge, store.TopicBookConnectorPurgeConversation:
+			default:
+				return violate(TopicRulePurgeBook, "statement %d is bookkeeping kind %q", i, st.Bookkeeping)
+			}
+		case st.Table == store.TopicTableItemCounts:
+			if !st.Triggered {
+				return violate(TopicRulePurgeTriggers, "statement %d ran on the item counts, which only their trigger changes", i)
+			}
+			countChanges += st.Rows
+		case st.Triggered:
+		case st.Table == store.TopicTableItems && st.Kind == store.TopicStmtDelete:
+			items += st.Rows
+		case st.Table == store.TopicTableChunks && st.Kind == store.TopicStmtDelete:
+			chunks += st.Rows
+		}
+	}
+	if countChanges != items {
+		return violate(TopicRulePurgeTriggers, "%d item-count changes recorded for %d deleted items", countChanges, items)
+	}
+	if want := (items + chunks) * rec.VectorModels; rec.VectorsReserved != want {
+		return violate(TopicRulePurgeVectors, "%d vector slots reserved for %d items and %d chunks deleted under %d models, want %d",
+			rec.VectorsReserved, items, chunks, rec.VectorModels, want)
+	}
+	if rec.VectorsReserved > store.TopicVectorDeleteAllowance {
+		return violate(TopicRulePurgeVectors, "%d vector slots reserved, allowance %d", rec.VectorsReserved, store.TopicVectorDeleteAllowance)
+	}
+	if rec.VectorsRemoved > rec.VectorsReserved {
+		return violate(TopicRulePurgeVectors, "%d vectors removed, %d slots reserved", rec.VectorsRemoved, rec.VectorsReserved)
+	}
+	return nil
+}
+
 // CheckTopicTxHold fails a transaction that held the write lock longer than
 // store.TopicHoldLimit.
 func CheckTopicTxHold(rec store.TopicTxStats) error {
@@ -403,6 +477,7 @@ var topicTxLimitChecks = []func(store.TopicTxStats) error{
 	CheckTopicTxChunkRules,
 	CheckTopicTxCompaction,
 	CheckTopicTxTopicRecords,
+	CheckTopicTxPurgeAccounting,
 }
 
 // CheckTopicTxReadBound permits the approved owner-scoped background read
@@ -439,9 +514,10 @@ func checkEach(recs []store.TopicTxStats, checks []func(store.TopicTxStats) erro
 	return errors.Join(errs...)
 }
 
-// CheckTopicTxLimits applies the row budget, one-set-statement, point-form,
-// vector cap, inline limit, chunk and compaction checks to every record: the
-// set makes every Topic test fail when those figures are exceeded.
+// CheckTopicTxLimits applies the read bound, row budget, one-set-statement,
+// point-form, vector cap, inline limit, chunk, compaction, Topic-record and
+// purge accounting checks to every record: the set makes every Topic or
+// Cutover Purge test fail when those figures are exceeded.
 func CheckTopicTxLimits(recs []store.TopicTxStats) error {
 	return checkEach(recs, topicTxLimitChecks)
 }

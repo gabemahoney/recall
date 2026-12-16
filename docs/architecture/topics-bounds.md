@@ -75,38 +75,59 @@ remove use the same pipeline and add the streaming check of §22.
 
 ## 13. The row budget
 
-Every Topic transaction changes at most 1,000 rows (`TopicRowBudget`) in total
-across the value table, the owner's value lexical index and the vector table.
+Every Topic transaction and Cutover Purge batch changes at most
+`TopicRowBudget` rows across its budgeted tables. Topic work counts the value
+table, the owner's value lexical index and the vector table. The purge counts
+`items`, `chunks`, their shared `search_fts`, `annotations`, `connector_items`,
+`item_conversation_counts`, `connector_thread_state`, `service_metadata`,
+`conversation_ingest_state`, `memberships`, `membership_snapshots` and
+`conversations`, plus message vectors under the existing `vectors` class.
 The rows outside the budget are the bookkeeping rows, named by a closed set in
 the transaction wrapper (the owner record, at most two Topic records, the stage
 and lease records, the embedding state, the batch-spacing record, the key rows
-of at most two Topics and the owner-index creation), and the key documents, the
-only rows of the owner's key index. The constants are in
-`internal/store/topic_txrecord.go`, the one place the figures are defined.
+of at most two Topics, the owner-index creation, `connector_purges` and
+`connector_purge_conversations`), and the key documents, the only rows of the
+owner's key index. Message rows never count as purge bookkeeping. The constants
+are defined only in `internal/store/topic_txrecord.go`.
 
 **Why.** SQLite has one write lock, and a message query writes its query-log row
 synchronously, so a Topic transaction that held the lock for long would delay
 message search. Bounding the rows is designed to keep every hold within
-250 ms (`TopicHoldLimit`), checked at the 25,000-value scale by the
+`TopicHoldLimit`, checked at the 25,000-value scale by the
 [release check](#26-performance-targets). This remains a design target until
 an authorized real run records its result. Every accepted add fits the row
 budget because a value costs two budgeted rows and the supplied-item limit
 is 500; a read-bound fallback can still require staging (§9).
 
 **Vectors.** Vector rows are deleted only by primary key, so a transaction
-removes at most 250 vectors that exist, and a visible commit at most 64 (the
-inline vector limit, §19) because it does the rest of its write in the same
-transaction. Purge and physical merge batches use a smaller
+removes at most `TopicVectorCap` vectors that exist, and a visible commit at
+most 64 (the inline vector limit, §19) because it does the rest of its write
+in the same transaction. Purge and physical merge batches use a smaller
 [operating allowance](topics-remove-cleanup.md#batches) to leave write-lock headroom. Compaction has
 an independent ceiling of 64 moved vectors per batch. A chunk deletion's two
 shadow rows count as vector-table rows toward the row budget. A single add
 never writes a vector.
 
-**The wrapper.** Topic writes use the transaction wrapper, except the flip's
-singleton write described below. Each wrapped statement declares its table
-class (value table, the owner's
-value index, the owner's key index, the vector table or bookkeeping), its kind
-and the rows it changed. The wrapper enforces the budget as a backstop: a
+For the Cutover Purge, `TopicVectorDeleteAllowance` in
+`internal/store/topic_txrecord.go` is the smaller of `topicVectorDeleteBatchLimit`
+and `TopicVectorCap`. Admission reserves one vector slot per deleted item and
+chunk for each model in the transaction-local set, even if no vector exists.
+The set contains the active model and, during an upgrade, its target. A legacy
+upgrade row with no recorded target adds every model found by bounded
+`embeddings_rowids` index ranges for the batch's candidates. Deletes remain
+prepared point deletes by derived row key. The allowance bounds reservations;
+actual removals may be fewer. `ErrTopicVectorAllowance` is a rollback backstop;
+admission sizes batches to fit.
+
+**The wrapper.** Topic writes and `connector_purge_batch` use the transaction
+wrapper, except the flip's singleton write described below. Each statement
+declares its table class (the Topic or message classes above, the owner's key
+index or bookkeeping), its kind and the rows it changed. Trigger effects count too:
+each deleted item changes `item_conversation_counts` once, including the last
+item's deletion of the count row. A `Triggered` entry records that change
+without another SQL statement; it counts toward the row budget but not the
+one-set-statement-per-table check. Item and chunk FTS deletes share one set
+statement against `search_fts`. The wrapper enforces the budget as a backstop: a
 statement that takes a transaction past it fails with `ErrTopicRowBudget` and the
 transaction rolls back. The error maps to an error tier and is never control
 flow; code sizes its batches so it never fires. The flip's conditional phase
@@ -117,22 +138,31 @@ the active-model and upgrade-row changes together.
 
 **The transaction record.** Each wrapped write transaction yields exactly one
 record, a rolled-back one included, except a successful embedding-state
-reconciliation that needs no write emits none. A record holds the transaction's kind, every
-statement
-in order with its class, kind and rows, the value rows it read, when it began
-(the lock taken) and ended (commit or rollback), the lock hold, whether it
+reconciliation that needs no write emits none. A record holds the transaction's
+kind, every statement in order with its class, kind and rows, the value rows
+it read, when it began (the lock taken) and ended (commit or rollback), the lock hold, whether it
 committed, whether it performs physical merge work (`MergeWork`), whether it was
 an early spacing attempt (§15) and, for a batch, the
-end it wrote into the batch-spacing record. Every field is a number, a time, a
-boolean or a member of a closed enumeration, so no key, value, owner or cursor text can leak
-through it. Tests prove the row budget, the vector cap and the spacing from
-the record, never from counts they compute themselves. Untagged tests record
-holds. The served pass restart checks bounded `worker_write` row work and
-a loose 5-second gross-regression backstop, defined in
+end it wrote into the batch-spacing record. Purge records also hold
+`VectorsReserved` and `VectorModels`, the model count, including inferred
+models under a legacy upgrade row; `VectorsRemoved` counts actual removals.
+Every field is a number, a time, a boolean or a member of a closed enumeration.
+Records and accounting diagnostics carry no instance, source, scope, native ID,
+key, model ID, message content, credentials, value, owner or cursor text.
+Tests prove the row budget, vector cap and spacing from the shared record,
+never from counts they compute themselves. `CheckTopicTxPurgeAccounting`
+checks reservations, trigger effects and bookkeeping (`TopicRulePurgeVectors`,
+`TopicRulePurgeTriggers`, `TopicRulePurgeBook`). `CheckTopicTxPointDelete`
+rejects chunk-id vector deletes for purge records: message vectors require
+point deletes. `CheckTopicTxUntagged` checks deterministic bounds and records
+holds; only release tests and opt-in measurements check `TopicHoldLimit`
+with `CheckTopicTxHold`. The purge's release workload covers chunk, item and
+tail batches. Neither the untimed purge model nor ordinary tests prove a
+wall-clock ceiling. The served pass restart checks bounded `worker_write`
+row work and a loose 5-second gross-regression backstop, defined in
 [test-writing-topics.md, Store tests and transaction records](../guides/test-writing-topics.md#store-tests-and-transaction-records).
 That backstop is no performance target. The release check (§26) retains the
-absolute 250 ms hold ceiling under the full
-real-model workload.
+`TopicHoldLimit` ceiling under the full real-model workload.
 
 `LockHold` uses elapsed wall time from a successful transaction begin through
 commit or rollback; time waiting to begin is excluded. `Began` and `Ended`
@@ -351,10 +381,11 @@ phase-end write gains no exemption.
 
 ## 15. Batch spacing
 
-A Topic batch transaction changes nothing unless at least 150 ms (`TopicBatchSpacing`) has
-passed since the previous one, in any process, ended. Each batch records its end
+A Topic or Cutover Purge batch changes nothing unless `TopicBatchSpacing`
+has passed since the previous one, in any process, ended. Each batch records its end
 in the one batch-spacing record as its last write, just before commit. One record
-serves every owner, so one owner's batches can delay another's by the spacing.
+serves every Topic owner and connector purge, so any one's batches can delay
+another's by the spacing. See [§13](#13-the-row-budget) for purge accounting.
 
 **Why.** The point is the gap. A writer waiting for the write lock, a message
 query's query-log write included, must get a chance at it between Topic batches.
@@ -394,6 +425,8 @@ A merge completes earlier physical moves with the `merge_completion` batch kind
 phase end uses the `phase_end` batch kind, also spaced (§10).
 The vector passes' `vector_deletion_pass_batch` and `stale_pass_batch` kinds
 use the same spacing ([Vector-pass store APIs](topics-embedding.md#vector-pass-store-apis)).
+The Cutover Purge uses `connector_purge_batch` through that same runner,
+without an outer transaction or a second spacing loop.
 
 **Scope.** Single-transaction writes (visible commits that are not batches),
 lease releases, embedding-state reconciliations, seeding and background

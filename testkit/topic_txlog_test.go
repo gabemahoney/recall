@@ -62,7 +62,7 @@ func TestTopicWindowPurgedValues_CountsPhysicalDeletesAcrossRoutes(t *testing.T)
 // Rollbacks still obey the statement rule; unrelated limits remain enforced.
 func TestTopicTxLogChecks_MergeSetStatementException(t *testing.T) {
 	for _, table := range []store.TopicTable{store.TopicTableValues, store.TopicTableValueIndex} {
-		for _, kind := range []store.TopicTxKind{store.TopicTxMergeEnd, store.TopicTxCleanup, store.TopicTxPublish, store.TopicTxStaging, store.TopicTxCompaction, store.TopicTxVectorPass, store.TopicTxStalePass, store.TopicTxWorker} {
+		for _, kind := range []store.TopicTxKind{store.TopicTxMergeEnd, store.TopicTxCleanup, store.TopicTxPublish, store.TopicTxStaging, store.TopicTxCompaction, store.TopicTxVectorPass, store.TopicTxStalePass, store.TopicTxWorker, store.TopicTxConnectorPurge} {
 			for _, marked := range []bool{false, true} {
 				for _, committed := range []bool{false, true} {
 					for _, shape := range []struct {
@@ -148,6 +148,42 @@ func rolledBack(rec store.TopicTxStats) store.TopicTxStats {
 
 func chunkDelStmts() []store.TopicStmt {
 	return []store.TopicStmt{vecStmt(store.TopicStmtDelete, store.TopicVectorChunkDelete, 2)}
+}
+
+// trig is an entry for rows a trigger changed: counted, but no statement.
+func trig(table store.TopicTable, kind store.TopicStmtKind, n int64) store.TopicStmt {
+	return store.TopicStmt{Table: table, Kind: kind, Rows: n, Triggered: true}
+}
+
+// purgeTx builds a committed Cutover Purge batch deleting items and chunks in
+// the shape the store records one: one search_fts statement for both kinds
+// of row, a point delete per reserved vector slot (the first removed of them
+// finding a vector, the rest absent), the chunks, the items and the count
+// trigger's change per item, then extra and the spacing end. Its budgeted
+// rows are 3*items + 2*chunks + removed, plus extra's.
+func purgeTx(items, chunks, models, removed int64, extra ...store.TopicStmt) store.TopicTxStats {
+	stmts := []store.TopicStmt{rows(store.TopicTableSearchFTS, store.TopicStmtDelete, items+chunks)}
+	for slot := range (items + chunks) * models {
+		var n int64
+		if slot < removed {
+			n = 1
+		}
+		stmts = append(stmts, vecStmt(store.TopicStmtDelete, store.TopicVectorPointDelete, n))
+	}
+	stmts = append(stmts, rows(store.TopicTableChunks, store.TopicStmtDelete, chunks),
+		rows(store.TopicTableItems, store.TopicStmtDelete, items), trig(store.TopicTableItemCounts, store.TopicStmtUpdate, items))
+	stmts = append(append(stmts, extra...), bookRows(store.TopicBookBatchSpacing, 1))
+	rec := txOf(store.TopicTxConnectorPurge, stmts...)
+	rec.VectorModels, rec.VectorsReserved, rec.VectorsRemoved = models, (items+chunks)*models, removed
+	return rec
+}
+
+// purgeMessageTables is a Cutover Purge batch's message-table classes.
+var purgeMessageTables = []store.TopicTable{
+	store.TopicTableItems, store.TopicTableChunks, store.TopicTableSearchFTS, store.TopicTableAnnotations,
+	store.TopicTableConnectorItems, store.TopicTableItemCounts, store.TopicTableThreadState,
+	store.TopicTableServiceMetadata, store.TopicTableIngestState, store.TopicTableMemberships,
+	store.TopicTableMembershipSnapshots, store.TopicTableConversations,
 }
 
 // ruleOf returns the one rule err names, or "" for nil.
@@ -368,6 +404,193 @@ func TestTopicTxLogChecks_Limits(t *testing.T) {
 	})
 }
 
+// The row budget counts every class but the key index and bookkeeping: each
+// message table of a Cutover Purge batch, the rows the item-count trigger
+// changed and the message vectors. The check sums the statements itself, so
+// a class the store's own BudgetRows leaves out still counts.
+func TestTopicTxLogChecks_RowBudgetCountsMessageClasses(t *testing.T) {
+	type budgetCase struct {
+		name    string
+		stmt    func(n int64) store.TopicStmt
+		counted bool
+	}
+	cases := []budgetCase{
+		{"the item counts' trigger changes", func(n int64) store.TopicStmt {
+			return trig(store.TopicTableItemCounts, store.TopicStmtUpdate, n)
+		}, true},
+		{"message vector point deletes", func(n int64) store.TopicStmt {
+			return vecStmt(store.TopicStmtDelete, store.TopicVectorPointDelete, n)
+		}, true},
+		{"the purge record", func(n int64) store.TopicStmt { return bookRows(store.TopicBookConnectorPurge, n) }, false},
+		{"the unfinished set", func(n int64) store.TopicStmt { return bookRows(store.TopicBookConnectorPurgeConversation, n) }, false},
+		{"the key index", func(n int64) store.TopicStmt { return rows(store.TopicTableKeyIndex, store.TopicStmtDelete, n) }, false},
+	}
+	for _, table := range purgeMessageTables {
+		cases = append(cases, budgetCase{string(table), func(n int64) store.TopicStmt {
+			return rows(table, store.TopicStmtDelete, n)
+		}, true})
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, n := range []int64{store.TopicRowBudget, store.TopicRowBudget + 1} {
+				want := ""
+				if tc.counted && n > store.TopicRowBudget {
+					want = TopicRuleRowBudget
+				}
+				if got := ruleOf(t, CheckTopicTxRowBudget(txOf(store.TopicTxConnectorPurge, tc.stmt(n)))); got != want {
+					t.Errorf("%d rows: rule %q, want %q", n, got, want)
+				}
+			}
+		})
+	}
+	t.Run("a class the store's sum leaves out", func(t *testing.T) {
+		rec := txOf(store.TopicTxConnectorPurge, rows(store.TopicTable("unclassified"), store.TopicStmtDelete, store.TopicRowBudget+1))
+		if rec.BudgetRows() != 0 {
+			t.Fatalf("the store's sum counts %d rows of the class; the case needs a class it leaves out", rec.BudgetRows())
+		}
+		if got := ruleOf(t, CheckTopicTxRowBudget(rec)); got != TopicRuleRowBudget {
+			t.Fatalf("rule %q, want %q from the statements' own rows", got, TopicRuleRowBudget)
+		}
+	})
+}
+
+// A Cutover Purge batch is judged by the Topic checks and by its own
+// accounting: one vector slot per deleted item and chunk under each model of
+// its set, present or absent, within the store's operating allowance; one
+// item-count trigger change per deleted item and no count statement;
+// bookkeeping only for the spacing end and the purge's own two tables; one
+// set statement per message table; and point deletes alone on the vectors.
+func TestTopicTxLogChecks_PurgeBatch(t *testing.T) {
+	const pass = ""
+	// Three items and two chunks under two models (the active one and an
+	// upgrade's target): ten slots reserved, four vectors found.
+	const items, chunks, models, present = 3, 2, 2, 4
+	const allowance = store.TopicVectorDeleteAllowance
+	base := purgeTx(items, chunks, models, present)
+	with := func(change func(*store.TopicTxStats)) store.TopicTxStats {
+		r := purgeTx(items, chunks, models, present)
+		change(&r)
+		return r
+	}
+	// atBudget fills the rest of the row budget with annotation rows, plus over.
+	atBudget := func(over int64) store.TopicTxStats {
+		return purgeTx(items, chunks, models, present,
+			rows(store.TopicTableAnnotations, store.TopicStmtDelete, store.TopicRowBudget-(3*items+2*chunks+present)+over))
+	}
+	oneChunk := store.TopicChunkDelete{ChunkID: 1, ValidSlots: 0, NewestChunkID: 2}
+	cases := []struct {
+		name string
+		rec  store.TopicTxStats
+		want string
+	}{
+		{"exactly the row budget, trigger changes and absent vectors included", atBudget(0), pass},
+		{"one message row over the row budget", atBudget(1), TopicRuleRowBudget},
+		{"every vector absent", purgeTx(items, chunks, models, 0), pass},
+		{"exactly the allowance reserved", purgeTx(allowance-chunks, chunks, 1, 0), pass},
+		{"one slot over the allowance reserved", purgeTx(allowance-chunks+1, chunks, 1, 0), TopicRulePurgeVectors},
+		{"slots reserved for the vectors found only", with(func(r *store.TopicTxStats) { r.VectorsReserved = present }), TopicRulePurgeVectors},
+		{"no slots reserved for the chunks", with(func(r *store.TopicTxStats) { r.VectorsReserved = items * models }), TopicRulePurgeVectors},
+		{"no slots reserved under the upgrade's target", with(func(r *store.TopicTxStats) { r.VectorsReserved = items + chunks }), TopicRulePurgeVectors},
+		{"more vectors removed than slots reserved", with(func(r *store.TopicTxStats) { r.VectorsRemoved = r.VectorsReserved + 1 }), TopicRulePurgeVectors},
+		{"the count changes made by a statement", with(func(r *store.TopicTxStats) {
+			for i := range r.Statements {
+				r.Statements[i].Triggered = false
+			}
+		}), TopicRulePurgeTriggers},
+		{"an item delete without its count change", with(func(r *store.TopicTxStats) {
+			r.Statements = slices.DeleteFunc(r.Statements, func(st store.TopicStmt) bool { return st.Triggered })
+		}), TopicRulePurgeTriggers},
+		{"the last items: count updates and the count row's delete", with(func(r *store.TopicTxStats) {
+			r.Statements = slices.DeleteFunc(r.Statements, func(st store.TopicStmt) bool { return st.Triggered })
+			r.Statements = append(r.Statements, trig(store.TopicTableItemCounts, store.TopicStmtUpdate, items-1),
+				trig(store.TopicTableItemCounts, store.TopicStmtDelete, 1))
+		}), pass},
+		{"a batch that found no unfinished conversation", txOf(store.TopicTxConnectorPurge, bookRows(store.TopicBookBatchSpacing, 1)), pass},
+		{"a conversation's tail and its unfinished entry", txOf(store.TopicTxConnectorPurge,
+			rows(store.TopicTableThreadState, store.TopicStmtDelete, 1), rows(store.TopicTableServiceMetadata, store.TopicStmtDelete, 1),
+			rows(store.TopicTableIngestState, store.TopicStmtDelete, 1), rows(store.TopicTableMemberships, store.TopicStmtDelete, 1),
+			rows(store.TopicTableMembershipSnapshots, store.TopicStmtDelete, 1), rows(store.TopicTableConversations, store.TopicStmtDelete, 1),
+			store.TopicStmt{Table: store.TopicTableBookkeeping, Bookkeeping: store.TopicBookConnectorPurgeConversation, Kind: store.TopicStmtDelete, Rows: 1},
+			bookRows(store.TopicBookBatchSpacing, 1)), pass},
+		{"a refused batch over the allowance and the budget that rolled back", rolledBack(purgeTx(allowance-chunks+1, chunks, 1, 0,
+			rows(store.TopicTableAnnotations, store.TopicStmtDelete, store.TopicRowBudget))), pass},
+		{"a key-set vector delete", purgeTx(items, chunks, models, present,
+			vecStmt(store.TopicStmtDelete, store.TopicVectorOther, 1)), TopicRulePointDelete},
+		{"a key-set vector delete that rolled back", rolledBack(purgeTx(items, chunks, models, present,
+			vecStmt(store.TopicStmtDelete, store.TopicVectorOther, 1))), TopicRulePointDelete},
+		{"a chunk-id vector delete with its chunk facts", withChunks(purgeTx(items, chunks, models, present,
+			chunkDelStmts()...), oneChunk), TopicRulePointDelete},
+		{"a chunk-id vector delete that rolled back", rolledBack(purgeTx(items, chunks, models, present,
+			chunkDelStmts()...)), TopicRulePointDelete},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := CheckTopicTxLimits([]store.TopicTxStats{tc.rec})
+			if got := ruleOf(t, err); got != tc.want {
+				t.Fatalf("checks named rule %q (err %v), want %q", got, err, tc.want)
+			}
+		})
+	}
+
+	t.Run("bookkeeping other than the spacing end and the purge's own tables", func(t *testing.T) {
+		own := []store.TopicBookkeeping{store.TopicBookBatchSpacing, store.TopicBookConnectorPurge, store.TopicBookConnectorPurgeConversation}
+		for _, b := range append([]store.TopicBookkeeping{store.TopicBookOwner, store.TopicBookTopic, store.TopicBookKey, store.TopicBookStage,
+			store.TopicBookLease, store.TopicBookEmbeddingState, store.TopicBookOwnerIndex}, own...) {
+			want := TopicRulePurgeBook
+			if slices.Contains(own, b) {
+				want = pass
+			}
+			if got := ruleOf(t, CheckTopicTxLimits([]store.TopicTxStats{purgeTx(items, chunks, models, present, bookRows(b, 1))})); got != want {
+				t.Errorf("bookkeeping %q: rule %q, want %q", b, got, want)
+			}
+		}
+	})
+
+	// search_fts is one table: a batch's item and chunk rows go in one
+	// statement (base's), and a second is a second set statement. Trigger
+	// entries are no statements; a merge pair is the value tables' alone.
+	t.Run("one set statement per message table, committed or rolled back", func(t *testing.T) {
+		if err := CheckTopicTxOneSetStatement(base); err != nil {
+			t.Fatalf("the batch's own statements: %v", err)
+		}
+		for _, table := range purgeMessageTables {
+			for _, committed := range []bool{true, false} {
+				for _, shape := range []struct {
+					name   string
+					kind   store.TopicTxKind
+					merge  bool
+					stmts  []store.TopicStmtKind
+					refuse bool
+				}{
+					{"one delete", store.TopicTxConnectorPurge, false, []store.TopicStmtKind{store.TopicStmtDelete}, false},
+					{"two deletes", store.TopicTxConnectorPurge, false, []store.TopicStmtKind{store.TopicStmtDelete, store.TopicStmtDelete}, true},
+					{"a marked update and delete", store.TopicTxConnectorPurge, true, []store.TopicStmtKind{store.TopicStmtUpdate, store.TopicStmtDelete}, true},
+					{"a merge pair outside the value tables", store.TopicTxMergeEnd, true, []store.TopicStmtKind{store.TopicStmtUpdate, store.TopicStmtDelete}, true},
+				} {
+					r := txOf(shape.kind)
+					r.MergeWork, r.Committed = shape.merge, committed
+					for _, k := range shape.stmts {
+						r.Statements = append(r.Statements, rows(table, k, 1))
+					}
+					want := ""
+					if shape.refuse {
+						want = TopicRuleOneSetStatement
+					}
+					if got := ruleOf(t, CheckTopicTxOneSetStatement(r)); got != want {
+						t.Errorf("%s, %s, committed %v: rule %q, want %q", table, shape.name, committed, got, want)
+					}
+				}
+			}
+		}
+	})
+
+	t.Run("the vector cap still applies", func(t *testing.T) {
+		if got := ruleOf(t, CheckTopicTxVectorCap(withRemoved(base, store.TopicVectorCap+1))); got != TopicRuleVectorCap {
+			t.Fatalf("rule %q, want %q", got, TopicRuleVectorCap)
+		}
+	})
+}
+
 // batchAt builds a committed batch that began at began and recorded end as
 // its spacing end, ending (releasing the lock) after commitLag.
 func batchAt(began, end time.Time, commitLag time.Duration) store.TopicTxStats {
@@ -407,6 +630,12 @@ func TestTopicTxLogChecks_Spacing(t *testing.T) {
 		{"a publish is a batch", []store.TopicTxStats{first, func() store.TopicTxStats {
 			p := next(store.TopicBatchSpacing - time.Millisecond)
 			p.Kind, p.VisibleCommit = store.TopicTxPublish, true
+			return p
+		}()}, TopicRuleBatchSpacing},
+		{"a purge batch is a batch", []store.TopicTxStats{first, func() store.TopicTxStats {
+			p := txOf(store.TopicTxConnectorPurge, bookRows(store.TopicBookBatchSpacing, 1)) // flags from the kind
+			n := next(store.TopicBatchSpacing - time.Millisecond)
+			p.Began, p.SpacingEnd, p.Ended = n.Began, n.SpacingEnd, n.Ended
 			return p
 		}()}, TopicRuleBatchSpacing},
 		{"a batch measured from its recorded end, not its commit", []store.TopicTxStats{
@@ -474,6 +703,7 @@ func TestTopicTxLogReaders(t *testing.T) {
 	a.Began = txlogBase.Add(time.Second)
 	b.Began = txlogBase.Add(3 * time.Second)
 	c.Began = txlogBase.Add(2 * time.Second)
+	p := purgeTx(2, 1, 2, 3) // a trigger entry and the vector reservation's facts
 
 	t.Run("physical merge discriminator survives the log", func(t *testing.T) {
 		merge := txOf(store.TopicTxMergeEnd, rows(store.TopicTableValues, store.TopicStmtUpdate, 1), rows(store.TopicTableValues, store.TopicStmtDelete, 1))
@@ -492,14 +722,44 @@ func TestTopicTxLogReaders(t *testing.T) {
 	})
 
 	t.Run("a file round-trips every field", func(t *testing.T) {
-		got, err := ReadTopicTxLog(writeLog(t, "one.jsonl", marshalLines(t, a, b)))
+		got, err := ReadTopicTxLog(writeLog(t, "one.jsonl", marshalLines(t, a, b, p)))
 		if err != nil {
 			t.Fatalf("read: %v", err)
 		}
-		if len(got) != 2 || !got[0].Began.Equal(a.Began) || got[0].ChunkDeletes[0] != a.ChunkDeletes[0] ||
+		if len(got) != 3 || !got[0].Began.Equal(a.Began) || got[0].ChunkDeletes[0] != a.ChunkDeletes[0] ||
 			got[1].Compaction == nil || *got[1].Compaction != *b.Compaction || !got[1].SpacingEnd.Equal(b.SpacingEnd) ||
-			len(got[1].Statements) != 1 || got[1].Statements[0] != b.Statements[0] {
+			len(got[1].Statements) != 1 || got[1].Statements[0] != b.Statements[0] ||
+			got[2].Kind != p.Kind || got[2].VectorsReserved != p.VectorsReserved || got[2].VectorModels != p.VectorModels ||
+			got[2].VectorsRemoved != p.VectorsRemoved || !slices.Equal(got[2].Statements, p.Statements) {
 			t.Fatalf("round-trip lost fields: %+v", got)
+		}
+	})
+	t.Run("text where a purge record holds a count or a flag is refused, not echoed", func(t *testing.T) {
+		// It stands for any submitted value: an instance or model ID, message text.
+		value := NewAdminSecret(t)
+		for _, field := range []string{"vectors_reserved", "vector_models", "triggered"} {
+			var obj map[string]any
+			if err := json.Unmarshal([]byte(marshalLines(t, p)), &obj); err != nil {
+				t.Fatalf("decode the purge line: %v", err)
+			}
+			if field == "triggered" {
+				obj["statements"].([]any)[0].(map[string]any)[field] = value.Reveal()
+			} else {
+				obj[field] = value.Reveal()
+			}
+			line, err := json.Marshal(obj)
+			if err != nil {
+				t.Fatalf("encode the %s line: %v", field, err)
+			}
+			_, err = ParseTopicTxLog("purge", strings.NewReader(string(line)+"\n"))
+			if err == nil {
+				t.Errorf("%s holding text was accepted", field)
+				continue
+			}
+			AssertNoSecrets(t, field+" refusal", []byte(err.Error()), value)
+			if !strings.Contains(err.Error(), "line 1") {
+				t.Errorf("the %s refusal does not name line 1", field)
+			}
 		}
 	})
 	t.Run("a null statement list and an empty file parse", func(t *testing.T) {

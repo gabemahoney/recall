@@ -32,6 +32,23 @@ package upgrade
 //     vector, nor do the chunks the edit dissolves; the skips count
 //     toward Done and the resume key, and the loop logs one line with
 //     their count
+//   - a Cutover Purge batch run between the loop's read of a batch's
+//     texts and its write, at the batch holding the last item and the
+//     first chunk and again in the chunk phase, deletes its
+//     conversation's items and chunks with their vectors under the
+//     active model and the target at once, and refuses nothing; the held
+//     writes skip the purged entries, so no vector of either model comes
+//     back, the skips count toward Done and the resume key, and the kept
+//     conversation keeps its vectors and gets every target vector
+//   - each purge batch reads its model set in its own transaction: the
+//     active model alone before the upgrade's entry, the active model and
+//     the target during the pass, the new active model alone after the
+//     flip
+//   - a purge while a halted upgrade waits to resume, its target
+//     recorded or not (a legacy row: a NULL target, or a table from
+//     before the target was recorded), leaves no vector of either model
+//     for a purged entry through the engine's resume, coverage check and
+//     flip and the orphan cleanup
 //   - IsHalt classifies HaltError under wrap
 //
 // Embedder gate. Every ReEmbed call here runs through
@@ -68,7 +85,8 @@ package upgrade
 // which are the fail-after-K-batches shape these tests need). The
 // tests here, in coverage_test.go and in engine_test.go use raceEmbedder,
 // which embeds each text as a vector that names it (textVector) and runs
-// an edit and a delete at its first call, after the texts were read.
+// an edit and a delete at its first call, or a purge batch at the calls
+// it numbers, after the texts were read.
 
 import (
 	"bytes"
@@ -83,11 +101,14 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/gabemahoney/recall/internal/availability"
 	"github.com/gabemahoney/recall/internal/embedgate"
+	"github.com/gabemahoney/recall/internal/ident"
+	"github.com/gabemahoney/recall/internal/ingest"
 	"github.com/gabemahoney/recall/internal/store"
 	"github.com/gabemahoney/recall/testkit"
 )
@@ -127,10 +148,17 @@ func openReembedStoreIn(t *testing.T, dir string) *store.Store {
 // vec0 row on the same handle.
 func seedItemDB(t *testing.T, db *sql.DB, extID, text string) int64 {
 	t.Helper()
+	return seedItemIn(t, db, tScope, extID, text)
+}
+
+// seedItemIn is seedItemDB in the conversation scope of tSource (the
+// connector instance a Cutover Purge names).
+func seedItemIn(t *testing.T, db *sql.DB, scope, extID, text string) int64 {
+	t.Helper()
 	res, err := db.ExecContext(context.Background(), `
 		INSERT INTO items (source, external_id, scope, timestamp, text, metadata_json)
 		VALUES (?, ?, ?, ?, ?, '{}')`,
-		tSource, extID, tScope, int64(1_700_000_000), text)
+		tSource, extID, scope, int64(1_700_000_000), text)
 	if err != nil {
 		t.Fatalf("seedItemDB %q: %v", extID, err)
 	}
@@ -146,10 +174,16 @@ func seedItemDB(t *testing.T, db *sql.DB, extID, text string) int64 {
 // json_array_length >= 2 rule.
 func seedChunkDB(t *testing.T, db *sql.DB, text string) int64 {
 	t.Helper()
+	return seedChunkIn(t, db, tScope, text)
+}
+
+// seedChunkIn is seedChunkDB in the conversation scope of tSource.
+func seedChunkIn(t *testing.T, db *sql.DB, scope, text string) int64 {
+	t.Helper()
 	res, err := db.ExecContext(context.Background(), `
 		INSERT INTO chunks (constituent_item_ids, source, scope, chunk_text, ts_start, ts_end)
 		VALUES ('[1,2]', ?, ?, ?, ?, ?)`,
-		tSource, tScope, text, int64(1_700_000_000), int64(1_700_000_100))
+		tSource, scope, text, int64(1_700_000_000), int64(1_700_000_100))
 	if err != nil {
 		t.Fatalf("seedChunkDB: %v", err)
 	}
@@ -319,15 +353,20 @@ func textVector(text string) []float32 {
 // raceEmbedder embeds each text as textVector and records the texts of
 // each call. At its first call, before it embeds, it runs race once:
 // the edit or delete that lands between the upgrade's read of a batch's
-// text and the batch's write.
+// text and the batch's write. raceAt does the same at the calls it
+// numbers (from 1).
 type raceEmbedder struct {
-	race  func()
-	calls [][]string
+	race   func()
+	raceAt map[int]func()
+	calls  [][]string
 }
 
 func (r *raceEmbedder) Embed(_ context.Context, texts []string) ([][]float32, error) {
 	if race := r.race; race != nil {
 		r.race = nil
+		race()
+	}
+	if race := r.raceAt[len(r.calls)+1]; race != nil {
 		race()
 	}
 	r.calls = append(r.calls, slices.Clone(texts))
@@ -440,27 +479,132 @@ func (f progressFunc) SetInProgressAt(target string, done, total int, key availa
 // an entry holding it.
 func seedOldModelEmbedding(t *testing.T, s *store.Store, kind store.EmbeddingKind, id int64) {
 	t.Helper()
-	ctx := context.Background()
-	query := `SELECT text FROM items WHERE id = ?`
-	if kind == store.EmbeddingKindChunk {
-		query = `SELECT chunk_text FROM chunks WHERE id = ?`
-	}
-	var text string
-	if err := s.DB().QueryRowContext(ctx, query, id).Scan(&text); err != nil {
-		t.Fatalf("seed old-model embedding kind=%q id=%d: read its text: %v", kind, id, err)
-	}
+	e := upgradeEntry(t, s, kind, id)
 	vec := make([]float32, store.EmbeddingDim)
 	vec[0] = 1.0
-	if skipped, err := s.WriteEmbedding(ctx, store.Embedding{
+	if skipped, err := s.WriteEmbedding(context.Background(), store.Embedding{
 		ID:      id,
 		Kind:    kind,
-		Source:  tSource,
-		Scope:   tScope,
+		Source:  e.Source,
+		Scope:   e.Scope,
 		ModelID: testkit.UpgradeFakeModelIDAlpha,
-		Text:    text,
+		Text:    e.Text,
 		Vector:  vec,
 	}); err != nil || skipped {
 		t.Fatalf("seed old-model embedding kind=%q id=%d: skipped=%v err=%v", kind, id, skipped, err)
+	}
+}
+
+// upgradeEntry reads the stored entry kind id as the pass writes it:
+// its source, scope and text (an item's text, a chunk's chunk_text),
+// with textVector of the text.
+func upgradeEntry(t *testing.T, s *store.Store, kind store.EmbeddingKind, id int64) store.UpgradeEmbedding {
+	t.Helper()
+	query := `SELECT source, scope, text FROM items WHERE id = ?`
+	if kind == store.EmbeddingKindChunk {
+		query = `SELECT source, scope, chunk_text FROM chunks WHERE id = ?`
+	}
+	e := store.UpgradeEmbedding{Kind: kind, ID: id}
+	if err := s.DB().QueryRowContext(context.Background(), query, id).Scan(&e.Source, &e.Scope, &e.Text); err != nil {
+		t.Fatalf("read %s %d: %v", kind, id, err)
+	}
+	e.Vector = textVector(e.Text)
+	return e
+}
+
+// -----------------------------------------------------------------------------
+// Cutover Purge fixtures
+// -----------------------------------------------------------------------------
+
+// readyPurgeStore readies s to run Cutover Purge batches: it records the
+// store's Topic transactions (testkit.RecordTopicTx) and gives it a
+// clock from testkit.TopicStoreClockBase that only the store's sleep
+// seam steps, so the spacing between batches is stepped, never waited.
+func readyPurgeStore(t *testing.T, s *store.Store) *testkit.TopicTxRecorder {
+	t.Helper()
+	rec := testkit.RecordTopicTx(t, s)
+	var offset atomic.Int64
+	s.SetClock(func() time.Time { return testkit.TopicStoreClockBase.Add(time.Duration(offset.Load())) })
+	s.SetTopicSleep(func(ctx context.Context, d time.Duration) error {
+		offset.Add(int64(d))
+		return ctx.Err()
+	})
+	return rec
+}
+
+// startRunningPurge records the given conversations of tSource and
+// seeds tSource's running Cutover Purge over them, as migration 022
+// holds a purge whose set is fixed: the purge row, running, with the
+// time it was fixed and the set's count, and one unfinished row per
+// conversation.
+func startRunningPurge(t *testing.T, s *store.Store, natives ...string) {
+	t.Helper()
+	ctx := context.Background()
+	if _, err := s.DB().ExecContext(ctx,
+		`INSERT INTO connector_purges (instance, state, fixed_at, conversation_count) VALUES (?, 'running', ?, ?)`,
+		tSource, testkit.TopicStoreClockBase.Unix(), len(natives)); err != nil {
+		t.Fatalf("seed the running purge: %v", err)
+	}
+	for _, native := range natives {
+		if err := s.UpsertConversation(ctx, store.ConversationDescriptor{
+			Instance: tSource, NativeID: native, Kind: string(ingest.ConversationPublicChannel),
+		}); err != nil {
+			t.Fatalf("UpsertConversation(%q): %v", native, err)
+		}
+		ref, err := ident.ConversationRef(tSource, native)
+		if err != nil {
+			t.Fatalf("ConversationRef(%q): %v", native, err)
+		}
+		if _, err := s.DB().ExecContext(ctx,
+			`INSERT INTO connector_purge_conversations (instance, conversation_ref) VALUES (?, ?)`, tSource, ref,
+		); err != nil {
+			t.Fatalf("seed the unfinished conversation %q: %v", ref, err)
+		}
+	}
+}
+
+// runPurgeBatch runs the next batch of tSource's purge.
+func runPurgeBatch(t *testing.T, s *store.Store) store.ConnectorPurgeBatch {
+	t.Helper()
+	res, err := s.RunConnectorPurgeBatch(context.Background(), tSource)
+	if err != nil {
+		t.Fatalf("RunConnectorPurgeBatch: %v", err)
+	}
+	return res
+}
+
+// purgeBatchWant is what a purge batch's report must hold: the items and
+// chunks it deleted, the size of its model set, the vectors it removed
+// and whether conversations remain. Its slot reservation, one per entry
+// for each model, is checked by RecordTopicTx's purge accounting.
+type purgeBatchWant struct {
+	items, chunks, models, removed int64
+	remaining                      bool
+}
+
+func checkPurgeBatch(t *testing.T, at string, got store.ConnectorPurgeBatch, want purgeBatchWant) {
+	t.Helper()
+	tx := got.Tx
+	if !tx.Committed || tx.Kind != store.TopicTxConnectorPurge || got.Remaining != want.remaining ||
+		tx.Rows(store.TopicTableItems) != want.items || tx.Rows(store.TopicTableChunks) != want.chunks ||
+		tx.VectorModels != want.models || tx.VectorsRemoved != want.removed {
+		t.Errorf("%s: purge batch committed=%t kind=%q remaining=%t: deleted %d items, %d chunks under %d models, removing %d vectors;"+
+			" want a committed %q batch, remaining=%t: %d items, %d chunks under %d models, removing %d vectors",
+			at, tx.Committed, tx.Kind, got.Remaining, tx.Rows(store.TopicTableItems), tx.Rows(store.TopicTableChunks),
+			tx.VectorModels, tx.VectorsRemoved,
+			store.TopicTxConnectorPurge, want.remaining, want.items, want.chunks, want.models, want.removed)
+	}
+}
+
+// checkVectors fails the test unless vec0 holds vectors under model for
+// exactly the given items and chunks.
+func checkVectors(t *testing.T, s *store.Store, at, model string, items, chunks []int64) {
+	t.Helper()
+	gotItems, gotChunks := vectorIDsByModel(t, s, model)
+	items, chunks = slices.Sorted(slices.Values(items)), slices.Sorted(slices.Values(chunks))
+	if !slices.Equal(gotItems, items) || !slices.Equal(gotChunks, chunks) {
+		t.Errorf("%s: %q vectors = items %v, chunks %v; want items %v, chunks %v",
+			at, model, gotItems, gotChunks, items, chunks)
 	}
 }
 
@@ -1229,6 +1373,231 @@ func TestReEmbed_EntryEditedOrDeletedBeforeItsWrite_Skipped(t *testing.T) {
 			if line := raceSkipLine("re-embed", tc.wantSkipped); !strings.Contains(log.String(), line) || strings.Count(log.String(), "skipped") != 1 {
 				t.Errorf("log = %q; want the one line %q", log.String(), line)
 			}
+		})
+	}
+}
+
+// -----------------------------------------------------------------------------
+// A Cutover Purge during the upgrade
+// -----------------------------------------------------------------------------
+
+// TestReEmbed_CutoverPurgeDuringThePass_NoVectorOfEitherModelSurvives pins
+// a Cutover Purge's vector deletion across a real two-model upgrade, at
+// the boundary between the active model's vectors and the target's. Four
+// conversations of tSource are purged and one, tScope, is kept; every
+// entry starts with an active-model (Alpha) vector, and the pass runs in
+// batches of 2, items then chunks by ID.
+//
+// The race embedder runs a purge batch at the third Embed call, after the
+// loop read the batch holding the boundary conversation's last item and
+// its chunk: that conversation's first item already has a target vector,
+// and the held write covers the other two entries. It runs another at the
+// fifth call, in the chunk phase: that conversation's item and first chunk
+// have target vectors, and its second chunk is in the held write. Each
+// batch must delete its entries' vectors under both models at once, so
+// none is left the moment it commits, and the held writes must skip the
+// purged entries, so none comes back; the skips count toward Done and the
+// resume key. The kept conversation and the one purged after the flip
+// keep their vectors and get every target vector.
+//
+// One conversation is purged before the upgrade's entry and one after the
+// flip. Each batch must read its model set in its own transaction: the
+// active model alone before the entry, so a set read then cannot miss the
+// target during the pass, and the new active model alone after the flip,
+// so that batch deletes the vectors the new model holds and leaves the
+// superseded ones to the upgrade's cleanup.
+func TestReEmbed_CutoverPurgeDuringThePass_NoVectorOfEitherModelSurvives(t *testing.T) {
+	const (
+		beforeEntry = "p0-before-entry" // purged before the upgrade's entry
+		boundary    = "p1-boundary"     // purged at the third Embed call
+		chunkPhase  = "p2-chunk-phase"  // purged at the fifth
+		afterFlip   = "p3-after-flip"   // purged after the flip
+	)
+	ctx := context.Background()
+	alpha := testkit.UpgradeFakeModelIDAlpha
+	s := openReembedStore(t)
+	rec := readyPurgeStore(t, s)
+	db := s.DB()
+	// Batches: [keptItem cpItem] [flItem b0] [b1 bChunk] [cp0 keptChunk]
+	// [flChunk cp1]. The entries purged before the entry are not in the
+	// pass.
+	keptItem := seedItemIn(t, db, tScope, "kept", "purge-kept-item")
+	cpItem := seedItemIn(t, db, chunkPhase, "cp", "purge-chunk-phase-item")
+	flItem := seedItemIn(t, db, afterFlip, "fl", "purge-after-flip-item")
+	b0 := seedItemIn(t, db, boundary, "b0", "purge-boundary-item-0")
+	b1 := seedItemIn(t, db, boundary, "b1", "purge-boundary-item-1")
+	beItem := seedItemIn(t, db, beforeEntry, "be", "purge-before-entry-item")
+	bChunk := seedChunkIn(t, db, boundary, "purge-boundary-chunk")
+	cp0 := seedChunkIn(t, db, chunkPhase, "purge-chunk-phase-chunk-0")
+	keptChunk := seedChunkIn(t, db, tScope, "purge-kept-chunk")
+	flChunk := seedChunkIn(t, db, afterFlip, "purge-after-flip-chunk")
+	cp1 := seedChunkIn(t, db, chunkPhase, "purge-chunk-phase-chunk-1")
+	beChunk := seedChunkIn(t, db, beforeEntry, "purge-before-entry-chunk")
+	for _, id := range []int64{keptItem, cpItem, flItem, b0, b1, beItem} {
+		seedOldModelEmbedding(t, s, store.EmbeddingKindItem, id)
+	}
+	for _, id := range []int64{bChunk, cp0, keptChunk, flChunk, cp1, beChunk} {
+		seedOldModelEmbedding(t, s, store.EmbeddingKindChunk, id)
+	}
+	startRunningPurge(t, s, beforeEntry, boundary, chunkPhase, afterFlip)
+	checkPurgeBatch(t, "purge before the upgrade's entry", runPurgeBatch(t, s),
+		purgeBatchWant{items: 1, chunks: 1, models: 1, removed: 2, remaining: true})
+	res, e := enterAndBuildEnumerator(t, s, 0)
+	if res.Total != 10 {
+		t.Fatalf("premise: Total = %d; want 10", res.Total)
+	}
+
+	fired := 0
+	emb := &raceEmbedder{raceAt: map[int]func(){
+		3: func() {
+			fired++
+			checkPurgeBatch(t, "purge at the third call", runPurgeBatch(t, s),
+				purgeBatchWant{items: 2, chunks: 1, models: 2, removed: 4, remaining: true})
+			checkVectors(t, s, "purge at the third call, its write held", alpha,
+				[]int64{keptItem, cpItem, flItem}, []int64{cp0, keptChunk, flChunk, cp1})
+			checkVectors(t, s, "purge at the third call, its write held", tTarget,
+				[]int64{keptItem, cpItem, flItem}, nil)
+		},
+		5: func() {
+			fired++
+			checkPurgeBatch(t, "purge at the fifth call", runPurgeBatch(t, s),
+				purgeBatchWant{items: 1, chunks: 2, models: 2, removed: 5, remaining: true})
+			checkVectors(t, s, "purge at the fifth call, its write held", alpha,
+				[]int64{keptItem, flItem}, []int64{keptChunk, flChunk})
+			checkVectors(t, s, "purge at the fifth call, its write held", tTarget,
+				[]int64{keptItem, flItem}, []int64{keptChunk})
+		},
+	}}
+	prog := &recordingProgress{failAt: -1}
+	var log bytes.Buffer
+	if err := reEmbed(t, ctx, ReEmbedConfig{
+		Enumerator: e, Embedder: emb, Writer: s, Progress: prog,
+		NewModelID: tTarget, Total: res.Total, BatchSize: 2, Log: &log,
+	}); err != nil {
+		t.Fatalf("ReEmbed: %v", err)
+	}
+	if fired != 2 || len(emb.calls) != 5 ||
+		!slices.Equal(emb.calls[2], []string{"purge-boundary-item-1", "purge-boundary-chunk"}) ||
+		!slices.Equal(emb.calls[4], []string{"purge-after-flip-chunk", "purge-chunk-phase-chunk-1"}) {
+		t.Fatalf("premise: %d purges ran, at Embed calls %q; want 2, the third call holding the boundary conversation's "+
+			"second item and chunk, the fifth the after-flip chunk and the chunk phase's second chunk", fired, emb.calls)
+	}
+	checkVectors(t, s, "after the pass", alpha, []int64{keptItem, flItem}, []int64{keptChunk, flChunk})
+	checkVectors(t, s, "after the pass", tTarget, []int64{keptItem, flItem}, []int64{keptChunk, flChunk})
+	var want []progressTick
+	for i, key := range []availability.UpgradeResumeKey{
+		{ItemID: cpItem}, {ItemID: b0}, {ItemID: b1, ChunkID: bChunk},
+		{ItemID: b1, ChunkID: keptChunk}, {ItemID: b1, ChunkID: cp1},
+	} {
+		want = append(want, progressTick{target: tTarget, done: 2 * (i + 1), total: res.Total, key: key})
+	}
+	if !slices.Equal(prog.calls, want) {
+		t.Errorf("progress writes = %+v;\nwant %+v (the purged entries counted in done and the key)", prog.calls, want)
+	}
+	if line := raceSkipLine("re-embed", 3); !strings.Contains(log.String(), line) || strings.Count(log.String(), "skipped") != 1 {
+		t.Errorf("log = %q; want the one line %q", log.String(), line)
+	}
+
+	if err := Flip(ctx, db, alpha, tTarget); err != nil {
+		t.Fatalf("Flip: %v", err)
+	}
+	checkPurgeBatch(t, "purge after the flip", runPurgeBatch(t, s),
+		purgeBatchWant{items: 1, chunks: 1, models: 1, removed: 2})
+	checkVectors(t, s, "purge after the flip", tTarget, []int64{keptItem}, []int64{keptChunk})
+	if err := DeleteSupersededVectors(ctx, s, alpha); err != nil {
+		t.Fatalf("DeleteSupersededVectors: %v", err)
+	}
+	checkVectors(t, s, "after the superseded model's cleanup", alpha, nil, nil)
+	checkVectors(t, s, "after the superseded model's cleanup", tTarget, []int64{keptItem}, []int64{keptChunk})
+	testkit.CheckTopicTxUntagged(t, rec.Records())
+}
+
+// TestRun_CutoverPurgeBeforeEntry_NoVectorOfEitherModelSurvives pins the
+// purge's model set while a halted upgrade waits to resume. The pass
+// wrote target vectors for the first four of six entries, the purged
+// conversation's two items and first chunk among them, and stopped; a
+// purge batch then runs before the engine's entry.
+//
+// With the target recorded, the batch's set is the active model and the
+// target. A legacy row records no target (a NULL target, or a table from
+// before the target was recorded), so the batch must find it from the
+// purged entries' own vectors. Either way it deletes their vectors under
+// both models, so after the engine's resume, coverage check, flip and
+// superseded-model deletion and the orphan cleanup no vector of either
+// model is left for a purged entry, and the kept entries hold target
+// vectors alone.
+func TestRun_CutoverPurgeBeforeEntry_NoVectorOfEitherModelSurvives(t *testing.T) {
+	const (
+		halted           = "p1-halted"
+		priorDone, total = 4, 6
+	)
+	for _, tc := range []struct {
+		name    string
+		seedRow func(*testing.T, *sql.DB)
+	}{
+		{"recorded target", func(t *testing.T, db *sql.DB) {
+			if err := availability.NewUpgradeStateWriter(db).SetInProgressFor(tTarget, priorDone, total); err != nil {
+				t.Fatalf("seed upgrade_state toward %q: %v", tTarget, err)
+			}
+		}},
+		{"legacy row, NULL target", func(t *testing.T, db *sql.DB) {
+			if err := availability.NewUpgradeStateWriter(db).SetInProgress(priorDone, total); err != nil {
+				t.Fatalf("seed legacy upgrade_state: %v", err)
+			}
+		}},
+		{"legacy row in a table from before the target was recorded", func(t *testing.T, db *sql.DB) {
+			testkit.SeedLegacyUpgradeState(t, db, priorDone, total)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			alpha := testkit.UpgradeFakeModelIDAlpha
+			s := openReembedStore(t)
+			rec := readyPurgeStore(t, s)
+			db := s.DB()
+			keptItem := seedItemIn(t, db, tScope, "kept", "halted-kept-item")
+			purged0 := seedItemIn(t, db, halted, "p0", "halted-purged-item-0")
+			purged1 := seedItemIn(t, db, halted, "p1", "halted-purged-item-1")
+			purgedChunk0 := seedChunkIn(t, db, halted, "halted-purged-chunk-0")
+			keptChunk := seedChunkIn(t, db, tScope, "halted-kept-chunk")
+			purgedChunk1 := seedChunkIn(t, db, halted, "halted-purged-chunk-1")
+			for _, id := range []int64{keptItem, purged0, purged1} {
+				seedOldModelEmbedding(t, s, store.EmbeddingKindItem, id)
+			}
+			for _, id := range []int64{purgedChunk0, keptChunk, purgedChunk1} {
+				seedOldModelEmbedding(t, s, store.EmbeddingKindChunk, id)
+			}
+			tc.seedRow(t, db)
+			// The halted pass's writes: the first priorDone entries in
+			// enumeration order, each under its own scope.
+			var written []store.UpgradeEmbedding
+			for _, id := range []int64{keptItem, purged0, purged1} {
+				written = append(written, upgradeEntry(t, s, store.EmbeddingKindItem, id))
+			}
+			written = append(written, upgradeEntry(t, s, store.EmbeddingKindChunk, purgedChunk0))
+			if skipped, err := s.WriteUpgradeEmbeddings(ctx, tTarget, written); err != nil || skipped != 0 {
+				t.Fatalf("the halted pass's writes = (skipped %d, %v); want (0, nil)", skipped, err)
+			}
+			startRunningPurge(t, s, halted)
+
+			checkPurgeBatch(t, "purge before the engine's entry", runPurgeBatch(t, s),
+				purgeBatchWant{items: 2, chunks: 2, models: 2, removed: 7})
+			checkVectors(t, s, "purge before the engine's entry", alpha, []int64{keptItem}, []int64{keptChunk})
+			checkVectors(t, s, "purge before the engine's entry", tTarget, []int64{keptItem}, nil)
+
+			var log bytes.Buffer
+			if err := Run(ctx, engineDeps(s, newBetaEmbedder(t), &log), Params{OldModelID: alpha, NewModelID: tTarget}); err != nil {
+				t.Fatalf("Run: %v\n--- engine log ---\n%s", err, log.String())
+			}
+			if err := OrphanCleanup(ctx, s); err != nil {
+				t.Fatalf("OrphanCleanup: %v", err)
+			}
+			if got := activeModel(t, s); got != tTarget {
+				t.Errorf("active = %q; want %q (flipped)", got, tTarget)
+			}
+			checkVectors(t, s, "after the engine run and the orphan cleanup", alpha, nil, nil)
+			checkVectors(t, s, "after the engine run and the orphan cleanup", tTarget, []int64{keptItem}, []int64{keptChunk})
+			testkit.CheckTopicTxUntagged(t, rec.Records())
 		})
 	}
 }

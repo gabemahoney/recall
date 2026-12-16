@@ -45,8 +45,12 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -1716,5 +1720,147 @@ func TestTopicPlan_SparseSeekVMWorkAtOwnerCap(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+// ---------------------------------------------------------------------
+// Cutover Purge statements (connector_purge.go)
+// ---------------------------------------------------------------------
+
+// purgePlanStatements returns every statement connector_purge.go spells,
+// read from the source file so the plan cases pin the statements the purge
+// runs, not copies that could drift: each string literal that is a SELECT
+// or DELETE, but the fmt templates (holding a %) of the upgrade record's
+// reads, which are availability's. prepared lists those passed to
+// PrepareContext.
+func purgePlanStatements(t *testing.T) (stmts, prepared []string) {
+	t.Helper()
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, "connector_purge.go", nil, parser.SkipObjectResolution)
+	if err != nil {
+		t.Fatalf("parse connector_purge.go: %v", err)
+	}
+	sqlOf := func(n ast.Node) (string, bool) {
+		lit, ok := n.(*ast.BasicLit)
+		if !ok || lit.Kind != token.STRING {
+			return "", false
+		}
+		s, err := strconv.Unquote(lit.Value)
+		if err != nil {
+			t.Fatalf("literal at %s: %v", fset.Position(lit.Pos()), err)
+		}
+		verb, _, _ := strings.Cut(strings.TrimSpace(s), " ")
+		return s, (verb == "SELECT" || verb == "DELETE") && !strings.Contains(s, "%")
+	}
+	ast.Inspect(f, func(n ast.Node) bool {
+		if s, ok := sqlOf(n); ok {
+			stmts = append(stmts, s)
+		}
+		if call, ok := n.(*ast.CallExpr); ok && len(call.Args) == 2 {
+			if sel, ok := call.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "PrepareContext" {
+				if s, ok := sqlOf(call.Args[1]); ok {
+					prepared = append(prepared, s)
+				}
+			}
+		}
+		return true
+	})
+	return stmts, prepared
+}
+
+// purgePlanProblems returns every way plan reads a table other than by its
+// key or an index, the foreign-key checks of its deletes included: a
+// whole-table scan, an automatic index or a temporary B-tree, an FTS read
+// other than by rowid, a vec0 read other than its point lookup. json_each,
+// the id lists' reader, is the one table scanned; a subquery's rows are
+// read as they are made.
+func purgePlanProblems(plan []string) []string {
+	var problems []string
+	for _, line := range plan {
+		f := strings.Fields(line)
+		switch {
+		case strings.Contains(line, "AUTOMATIC") || strings.HasPrefix(line, "USE TEMP B-TREE"):
+			problems = append(problems, "builds a temporary structure: "+line)
+		case len(f) < 2 || f[0] != "SCAN" || f[1] == "CONSTANT" || strings.HasPrefix(f[1], "(subquery-"):
+		case !strings.Contains(line, " VIRTUAL TABLE INDEX "):
+			problems = append(problems, "scans a table: "+line)
+		case f[1] == "search_fts" && !strings.HasSuffix(line, ":="):
+			problems = append(problems, "reads the FTS index other than by rowid: "+line)
+		case f[1] == "embeddings" && !strings.Contains(line, " INDEX 1:"):
+			problems = append(problems, "reads vec0 other than by its point lookup: "+line)
+		}
+	}
+	return problems
+}
+
+// purgeConversationFKScans are the only table scans a purge statement may
+// make: the foreign-key checks of the conversation record's delete, on the
+// two purge tables that reference conversations(ref). Migration 022, which
+// may not change, indexes them only by (instance, conversation_ref), but
+// they hold only conversations of instances whose purge is pending or
+// running, so the purge itself bounds the scans; the release hold test
+// measures them.
+var purgeConversationFKScans = []string{
+	"scans a table: SCAN connector_purge_conversations",
+	"scans a table: SCAN connector_purge_population",
+}
+
+// TestPurgePlan_Statements checks the plan of every statement a Cutover
+// Purge batch runs, on the shipped SQLite through Open, with no statistics:
+// none reads a table whole, but for the conversation record's foreign-key
+// checks (purgeConversationFKScans); the conversation's chunks and items are
+// selected through their (source, scope) index, items newest first in index
+// order; a legacy upgrade's row keys are one id range per entry; each tail
+// drains through its conversation index; the FTS rows of items and chunks
+// go in one statement; and the vector deletes are one prepared statement of
+// vec0's point form, not a partition or key-set delete.
+func TestPurgePlan_Statements(t *testing.T) {
+	db := openSchemaStore(t).DB()
+	stmts, prepared := purgePlanStatements(t)
+	plans := map[string][]string{}
+	for _, stmt := range stmts {
+		plans[stmt] = topicPlan(t, db, stmt)
+		problems := purgePlanProblems(plans[stmt])
+		if strings.HasPrefix(strings.Join(strings.Fields(stmt), " "), "DELETE FROM conversations ") {
+			problems = slices.DeleteFunc(problems, func(p string) bool { return slices.Contains(purgeConversationFKScans, p) })
+		}
+		if len(problems) > 0 {
+			t.Errorf("%s\nstatement: %s\nplan:\n  %s", strings.Join(problems, "\n"), stmt, strings.Join(plans[stmt], "\n  "))
+		}
+	}
+	uses := func(name, stmt, table, constraint string) {
+		t.Helper()
+		plan, ok := plans[stmt]
+		if !ok {
+			t.Fatalf("%s: connector_purge.go does not spell the statement", name)
+		}
+		if !slices.ContainsFunc(plan, func(l string) bool {
+			return strings.HasPrefix(l, "SEARCH "+table+" USING ") && strings.HasSuffix(l, constraint)
+		}) {
+			t.Errorf("%s: plan does not search %s by %s:\n  %s", name, table, constraint, strings.Join(plan, "\n  "))
+		}
+	}
+	uses("chunk selection", purgeChunkIDsSQL, "chunks", "(source=? AND scope=?)")
+	uses("item selection", purgeItemsSQL, "i", "(source=? AND scope=?)")
+	uses("item annotation count", purgeItemsSQL, "a", "(item_id=?)")
+	uses("item connector row", purgeItemsSQL, "ci", "(rowid=?)")
+	uses("row keys of a legacy upgrade's entries", purgeRowKeysSQL, "r", "(id>? AND id<?)")
+	for _, tail := range purgeTails {
+		uses(string(tail.table)+" tail", tail.del, string(tail.table), "(conversation_ref=?)")
+	}
+	var fts, vectors []string
+	for _, stmt := range stmts {
+		switch norm := strings.Join(strings.Fields(stmt), " "); {
+		case strings.HasPrefix(norm, "DELETE FROM search_fts "):
+			fts = append(fts, stmt)
+		case strings.HasPrefix(norm, "DELETE FROM embeddings "):
+			vectors = append(vectors, stmt)
+		}
+	}
+	if len(fts) != 1 {
+		t.Errorf("%d FTS delete statements, want one for items and chunks: %q", len(fts), fts)
+	}
+	if len(vectors) != 1 || !slices.Equal(prepared, vectors) {
+		t.Errorf("vector deletes %q, prepared statements %q: want one, prepared", vectors, prepared)
 	}
 }
