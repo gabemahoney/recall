@@ -840,10 +840,11 @@ func TestConnectorScheduler_SharedAuthPressureAndReplacement(t *testing.T) {
 	first := clk.Now()
 	tier, _ := slackconn.TierOf(slackconn.MethodAuthTest)
 	// The first client's send plus the other's retries fill the shared
-	// window while each individual client remains below its own cap.
+	// window. Each 429 first gets a 1s connector hold wait; after the last
+	// hold, the shared window adds its separate pacing wait.
 	sh.Fake.RateLimitNext(t, slackconn.MethodAuthTest, tier.Cap()-1, 1)
 	initial[home].panicNow <- false
-	for i := 1; i < tier.Cap()-1; i++ {
+	for i := 1; i < tier.Cap(); i++ {
 		next(home, time.Second).panicNow <- false
 	}
 	homeWaiting := nextUntil(home, first.Add(slackconn.RateWindow))
@@ -867,6 +868,7 @@ func TestConnectorScheduler_SharedAuthPressureAndReplacement(t *testing.T) {
 	}
 	// Make work require reauthentication through the real connector's auth
 	// failure handling, then rebuild home while work is still retrying.
+	// Each 429 again gets its 1s hold before the shared-window pacing wait.
 	sh.Fake.SetTokenFault(t, testkit.SecretsTokenKey, slackconn.MethodUsersConversations, "", fakeslack.TokenFault{Error: fakeslack.ErrInvalidAuth})
 	workParked.panicNow <- false
 	workParked = next(work, testCycle)
@@ -884,7 +886,7 @@ func TestConnectorScheduler_SharedAuthPressureAndReplacement(t *testing.T) {
 	reauthAt := clk.Now()
 	sh.Fake.RateLimitNext(t, slackconn.MethodAuthTest, tier.Cap(), 1)
 	workParked.panicNow <- false
-	for i := 1; i < tier.Cap(); i++ {
+	for i := 1; i <= tier.Cap(); i++ {
 		next(work, time.Second).panicNow <- false
 	}
 	workWaiting := nextUntil(work, reauthAt.Add(slackconn.RateWindow))
