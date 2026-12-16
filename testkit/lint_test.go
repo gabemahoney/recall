@@ -296,6 +296,9 @@ func buildDenySet(t *testing.T) []string {
 	for _, s := range fakeslack.AllTextLiterals {
 		set[s] = struct{}{}
 	}
+	for _, s := range []string{SlackCutoverSteadyCursor, SlackCutoverWalkCursor, SlackCutoverHWM, SlackCutoverWalkHWM} {
+		set[s] = struct{}{}
+	}
 	// the argument texts typed after an unknown name
 	// (unknown_name_fixture.go); never the short mistyped group name.
 	for _, s := range AllUnknownNameArgLiterals {

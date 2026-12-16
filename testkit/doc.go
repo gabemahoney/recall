@@ -115,6 +115,8 @@
 //     stored items.
 //
 // # The Slack harness
+// SeedSlackCutover builds historical core state with literal version-1 cursors;
+// SlackCutoverFixture reopens it on the Reader harness and observes retained data.
 //
 // SlackOptions and SlackServeOptions configure ordered Readers, or several
 // SlackInstanceOptions on one fake and state directory. Tokens come from

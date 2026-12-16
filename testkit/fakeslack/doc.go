@@ -36,6 +36,8 @@
 // is in a second team, BotTeamID. The variant reuses the DM family and adds
 // shared, exclusive and archived channels and a bot self-DM. DefaultScenario
 // retains its ordinary non-DM populations.
+// CutoverScenario adds small legacy threads and channels to DMListScenario,
+// plus BotScenario's second workspace, for core-seeded migration rehearsals.
 //
 // WithChannelReaders composes with DefaultScenario and its variants, including
 // RescanScenario: UserBot and UserDMBotPrivate join both fixture channels while

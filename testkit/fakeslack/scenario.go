@@ -429,3 +429,33 @@ func BotScenario() Scenario {
 	}}
 	return sc
 }
+
+// CutoverScenario retains the DM family's memberships and adds three channels
+// with short histories. The second workspace comes unchanged from BotScenario.
+// Existing scenarios and every existing message remain unchanged.
+func CutoverScenario() Scenario {
+	sc := DMListScenario()
+	sc.Workspaces = BotScenario().Workspaces
+	sc.Conversations = append(sc.Conversations,
+		Conversation{ID: CutoverSteadyChannel, Name: Stem + "-cutover-steady", Kind: KindPublic, Members: []string{UserOwner, UserDMBotPublic}},
+		Conversation{ID: CutoverWalkChannel, Name: Stem + "-cutover-walk", Kind: KindPrivate, Members: []string{UserOwner, UserDMBotPrivate}},
+		Conversation{ID: CutoverDroppedChannel, Name: Stem + "-cutover-dropped", Kind: KindPublic, Members: []string{UserOwner}},
+	)
+	for _, channel := range []string{CutoverSteadyChannel, CutoverWalkChannel, CutoverDroppedChannel, ChannelOffAllowlist, DMBotPublic, DMBotOffAllowlist} {
+		root, reply := CutoverRoot(channel), CutoverReply(channel)
+		sc.Messages = append(sc.Messages,
+			Message{Key: root, Channel: channel, User: UserOwner, Offset: -10 * minute, Text: text(TokenPublic, root)},
+			Message{Key: reply, Channel: channel, User: UserOwner, Parent: root, Offset: -9 * minute, Text: text(TokenPublic, reply)},
+		)
+	}
+	for _, m := range []Message{
+		{Key: MsgCutoverOld, Channel: CutoverSteadyChannel, Offset: -60 * day},
+		{Key: MsgCutoverWalkOld, Channel: CutoverWalkChannel, Offset: -60 * day},
+		{Key: MsgCutoverWalkMiddle, Channel: CutoverWalkChannel, Offset: -45 * day},
+		{Key: MsgCutoverWalkTop, Channel: CutoverWalkChannel, Offset: -5 * minute},
+	} {
+		m.User, m.Text = UserOwner, text(TokenPublic, m.Key)
+		sc.Messages = append(sc.Messages, m)
+	}
+	return sc
+}

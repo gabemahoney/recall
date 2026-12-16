@@ -1609,8 +1609,9 @@ func waitSlackEntry(t *testing.T, ctx context.Context, srv *testkit.SlackServe, 
 }
 
 // waitSlackEntryWithSecrets also scans malformed, rotated and other test-owned
-// values absent from ReaderTokens. Every raw sample, runner/decode error and
-// serve-output snapshot is checked before predicate evaluation or diagnostics.
+// values absent from ReaderTokens. Every stdout/stderr sample, runner/decode
+// error and serve-output snapshot is checked before decoding, predicate
+// evaluation or diagnostics, including output from unsuccessful commands.
 // what must be a non-secret test label. Failure messages omit observed values.
 func waitSlackEntryWithSecrets(t *testing.T, ctx context.Context, srv *testkit.SlackServe, admin testkit.SurfaceCaller, what string, ok func(availability.ConnectorStatus) bool, extraSecrets ...testkit.TestSecret) {
 	t.Helper()
@@ -1619,15 +1620,18 @@ func waitSlackEntryWithSecrets(t *testing.T, ctx context.Context, srv *testkit.S
 	deadline := time.Now().Add(slackCycleWaitTimeout)
 	for {
 		secrets := append(slackStatusSecrets(srv), extraSecrets...)
-		raw, err := testkit.RunCLIStatusOutputCaller(ctx, srv.ServeHarness, true, admin)
-		requireStatusNoSecrets(t, "Slack status wait", raw, secrets...)
-		requireStatusNoSecrets(t, "Slack serve output", []byte(srv.Output.String()), secrets...)
+		out, err := testkit.RunCLICommandOutcome(ctx, srv.ServeHarness, admin, "status", "--json")
+		requireStatusNoSecrets(t, "Slack status wait stdout", []byte(out.Stdout), secrets...)
+		requireStatusNoSecrets(t, "Slack status wait stderr", []byte(out.Stderr), secrets...)
 		if err != nil {
 			requireStatusNoSecrets(t, "Slack status runner error", []byte(err.Error()), secrets...)
+		}
+		requireStatusNoSecrets(t, "Slack serve output", []byte(srv.Output.String()), secrets...)
+		if err != nil || out.ExitCode != 0 {
 			t.Fatalf("waiting for %s: read status failed; output and error omitted", what)
 		}
 		var st availability.Status
-		if err := json.Unmarshal(raw, &st); err != nil {
+		if err := json.Unmarshal([]byte(out.Stdout), &st); err != nil {
 			requireStatusNoSecrets(t, "Slack status decode error", []byte(err.Error()), secrets...)
 			t.Fatalf("waiting for %s: decode status failed; output and error omitted", what)
 		}

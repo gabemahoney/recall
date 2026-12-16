@@ -100,17 +100,16 @@ package acceptance
 //     must not hold it. Like the Topic add's, this sweep covers every output,
 //     serve's output and argv and the log rows, not the state directory's
 //     files, which hold the aliases as keys while they exist;
-//   - the Slack Reader token: a served Slack instance pointed at the
-//     fake, started with a wrong-prefix token, then through serve
-//     restarts over the same state and secrets file the token the fake
-//     accepts (normal cycles), that token revoked, and a new token
-//     rotated into the file; in each phase status on both surfaces (CLI
-//     JSON and table, MCP, the undeclared table with stderr) undeclared
-//     and as admin, and serve's argv, environment and output; in the
-//     last also status for a wrong secret, the bot member and the
-//     unknown ID, an admin read, the unknown ID's refused read with the
-//     runners' failure texts and a k=0 rejection. This deployment's sweep also looks for
-//     every token and its own admin secret.
+//   - Slack Readers: one deployment first exposes pending, running and
+//     done purge state through core with scheduling disabled, inspecting
+//     every migration-022 column while the transient rows exist. It then
+//     retains the wrong-prefix, accepted, revoked and rotated-token phases,
+//     followed by healthy, Slack-refused, missing-scope, foreign-workspace
+//     and duplicate Readers together. Every phase sweeps CLI JSON/table
+//     stdout/stderr, complete MCP text/structured results, process data,
+//     logs and state. The final phase also covers all caller tiers and
+//     accepted/refused queries and validation failures. Every generated
+//     token, rotated token and the deployment's admin secret is swept.
 //
 // Swept for every value of the test (all three files' secrets, the wrong
 // secret and the unknown ID): every CLI stdout and stderr, every MCP tool
@@ -184,6 +183,7 @@ import (
 	"github.com/gabemahoney/recall/internal/coretype"
 	"github.com/gabemahoney/recall/internal/ident"
 	"github.com/gabemahoney/recall/internal/ingest"
+	"github.com/gabemahoney/recall/internal/store"
 	"github.com/gabemahoney/recall/internal/supervise"
 	"github.com/gabemahoney/recall/testkit"
 	"github.com/gabemahoney/recall/testkit/fakeslack"
@@ -2468,7 +2468,7 @@ func neverExposedSlackCallers(t *testing.T, v neverExposedValues, admin testkit.
 // between phases is the connector's state, which every audience's
 // status carries; the other audiences and the reads never touch the
 // connector, so the last phase alone runs them.
-func sweepSlackPhase(t *testing.T, ctx context.Context, sw *neverExposedSweep, v neverExposedValues, srv *testkit.SlackServe, phase string, last bool) {
+func sweepSlackPhase(t *testing.T, ctx context.Context, sw *neverExposedSweep, v neverExposedValues, srv *testkit.SlackServe, phase string, last bool, readers []availability.ConnectorCredentialStatus, purge *availability.ConnectorCutoverPurgeStatus) {
 	t.Helper()
 	callers := neverExposedSlackCallers(t, v, srv.Secrets.AdminSecret)
 	if !last {
@@ -2476,38 +2476,95 @@ func sweepSlackPhase(t *testing.T, ctx context.Context, sw *neverExposedSweep, v
 	}
 	for _, c := range callers {
 		where := phase + ", " + c.name
-		for _, asJSON := range []bool{true, false} {
-			out, err := testkit.RunCLIStatusOutputCaller(ctx, srv.ServeHarness, asJSON, c.caller)
-			sw.bytes(t, fmt.Sprintf("%s CLI status (json %v)", where, asJSON), out)
-			if err != nil {
-				sw.text(t, where+" CLI status runner error", err.Error())
-				t.Fatalf("%s: CLI status (json %v) failed; output and error swept", where, asJSON)
+		check := func(surface string, raw []byte) {
+			sw.bytes(t, where+" "+surface, raw)
+			requireStatusNoSecrets(t, where+" "+surface, raw, sw.values...)
+			if purge != nil {
+				assertStatusPurgeSample(t, where, raw, c.accepted, slackStatusView{purge: purge})
+			}
+			if readers != nil {
+				isAdmin := c.accepted
+				assertSlackReaderSample(t, where, raw, isAdmin, readers, 3)
+				assertStatusTenantSample(t, where, raw, isAdmin, fakeslack.TeamID)
 			}
 		}
-		text, err := testkit.RunMCPStatusTextCaller(ctx, srv.ServeHarness, c.caller)
-		sw.text(t, where+" MCP status", text)
-		if err != nil {
-			sw.text(t, where+" MCP status runner error", err.Error())
-			t.Fatalf("%s: MCP status failed; output and error swept", where)
+		statuses := map[string]availability.Status{}
+		for _, asJSON := range []bool{true, false} {
+			args := []string{"status"}
+			if asJSON {
+				args = append(args, "--json")
+			}
+			// The raw-outcome runner preserves successful stderr too.
+			read := func() (map[string][]byte, error) {
+				out, err := testkit.RunCLICommandOutcome(ctx, srv.ServeHarness, c.caller, args...)
+				sw.text(t, where+" CLI status stdout", out.Stdout)
+				sw.text(t, where+" CLI status stderr", out.Stderr)
+				requireStatusNoSecrets(t, where+" CLI status stdout", []byte(out.Stdout), sw.values...)
+				requireStatusNoSecrets(t, where+" CLI status stderr", []byte(out.Stderr), sw.values...)
+				requireSlackSweepStep(t, sw, where, "CLI status", err)
+				if out.ExitCode != 0 {
+					t.Fatalf("%s: CLI status failed (exit=%d); output scanned", where, out.ExitCode)
+				}
+				return map[string][]byte{testkit.StatusSurfaceCLI: []byte(out.Stdout)}, nil
+			}
+			if asJSON {
+				var st *availability.Status
+				raw, _ := untilProbesAnswer(t, ctx, read, func(raw map[string][]byte, _ error) string {
+					if err := json.Unmarshal(raw[testkit.StatusSurfaceCLI], &st); err != nil || st == nil {
+						t.Fatalf("%s: CLI status is not an object; output omitted", where)
+					}
+					return statusesSign(map[string]availability.Status{testkit.StatusSurfaceCLI: *st}, connectorBlockMissing)
+				})
+				check(testkit.StatusSurfaceCLI, raw[testkit.StatusSurfaceCLI])
+				statuses[testkit.StatusSurfaceCLI] = *st
+			} else {
+				_, _ = read()
+			}
 		}
+		session, err := testkit.DialMCPHTTPCaller(ctx, srv.MCPURL, c.caller)
+		requireSlackSweepStep(t, sw, where, "MCP dial", err)
+		t.Cleanup(func() { _ = session.Close() })
+		payloads := readRawMCPStatusUntilProbesAnswer(t, ctx, "http", func() (json.RawMessage, error) {
+			raw, err := testkit.CallMCPToolRaw(ctx, srv.MCPURL, session, toolStatus, map[string]any{})
+			sw.bytes(t, where+" complete MCP result", raw)
+			requireSlackSweepStep(t, sw, where, "MCP status", err)
+			return raw, err
+		}, check, sw.values...)
+		_ = session.Close()
+		for form, raw := range payloads {
+			var st availability.Status
+			if err := json.Unmarshal(raw, &st); err != nil {
+				t.Fatalf("%s: MCP status is not JSON; output omitted", where)
+			}
+			statuses[form] = st
+		}
+		// Compare the connector blocks through the shared recursive walker;
+		// independent availability probes may have timed out on one surface.
+		for form, st := range statuses {
+			if _, found := connectorEntry(st, testkit.ConnectorsInstanceWork); len(st.Connectors) != 1 || !found {
+				t.Fatalf("%s: %s connector block missing or unexpected (count=%d); cannot verify Reader/purge fields", where, form, len(st.Connectors))
+			}
+			statuses[form] = availability.Status{Connectors: st.Connectors}
+		}
+		requireSlackSweepStep(t, sw, where, "connector status equivalence", testkit.CheckStatusEquivalence(statuses))
 	}
 	code, out, err := testkit.SpawnStandaloneCLI(ctx, srv.StateDir, srv.Env, "status")
 	sw.bytes(t, phase+" CLI status table and stderr", out)
-	if err != nil {
-		sw.text(t, phase+" CLI status runner error", err.Error())
-	}
-	if err != nil || code != 0 {
-		t.Fatalf("%s: recall status: exit %d; output and error swept", phase, code)
+	requireSlackSweepStep(t, sw, phase, "standalone CLI status", err)
+	if code != 0 {
+		t.Fatalf("%s: standalone CLI status failed (exit=%d); output scanned", phase, code)
 	}
 	defer func() {
 		sw.process(t, phase+" serve", srv.Cmd.Process.Pid, true)
 		sw.text(t, phase+" serve output", srv.Output.String())
+		sw.tree(t, phase+" state directory", srv.StateDir)
+		sweepConnectorSecurityState(t, ctx, sw, srv.StateDir, phase)
 	}()
 	if !last {
 		return
 	}
 
-	read := testkit.SurfaceRequest{Mode: string(coretype.RetrievalModeLexical), Text: fakeslack.MessageToken(fakeslack.MsgThreadRecent)}
+	read := testkit.SurfaceRequest{Mode: string(coretype.RetrievalModeLexical), Text: fakeslack.MessageToken(fakeslack.MsgPhaseTopLevel)}
 	read.Caller = testkit.CallerEnv(v.callerVar, srv.Secrets.AdminSecret.Reveal())
 	cli, err := testkit.RunCLIQueryOutcome(ctx, srv.ServeHarness, read)
 	checkCLIOutcome(t, sw, phase+" CLI admin read", cli, err, true)
@@ -2526,49 +2583,192 @@ func sweepSlackPhase(t *testing.T, ctx context.Context, sw *neverExposedSweep, v
 	cli, err = testkit.RunCLIQueryOutcome(ctx, srv.ServeHarness, read)
 	sw.text(t, phase+" CLI k=0 stdout", cli.Stdout)
 	sw.text(t, phase+" CLI k=0 stderr", cli.Stderr)
-	if err != nil {
-		sw.text(t, phase+" CLI k=0 runner error", err.Error())
-		t.Fatalf("%s: CLI k=0 failed; output and error swept", phase)
-	}
+	requireSlackSweepStep(t, sw, phase, "CLI k=0", err)
 	res, err = testkit.RunMCPQueryResult(ctx, srv.ServeHarness, read)
 	sw.json(t, phase+" MCP k=0 result", res)
-	if err != nil {
-		sw.text(t, phase+" MCP k=0 runner error", err.Error())
-		t.Fatalf("%s: MCP k=0 failed; output and error swept", phase)
-	}
+	requireSlackSweepStep(t, sw, phase, "MCP k=0", err)
 }
 
-// driveSlackToken is the Slack Reader token part of the serve sweep:
-// a served Slack instance pointed at the fake, started with a
-// wrong-prefix token (auth before any request), then, each through a
-// serve restart over the same state and secrets file, the token the fake
-// accepts (normal cycles), that token revoked (auth), and a new token
-// rotated into the file (normal cycles again). Each phase is swept
-// (sweepSlackPhase) once its state shows, and finally the state
-// directory and the log tables. The sweep looks for every token, the
-// deployment's admin secret and every value of the test.
+// sweepConnectorSecurityState scans every cell, returning only safe counts.
+func sweepConnectorSecurityState(t *testing.T, ctx context.Context, sw *neverExposedSweep, dir, phase string) map[string]int {
+	t.Helper()
+	counts, err := testkit.InspectConnectorSecurityStateDir(ctx, dir, func(location string, data []byte) {
+		sw.bytes(t, phase+" "+location, data)
+	})
+	if err != nil {
+		t.Fatal(err) // The inspector returns no row values or underlying errors.
+	}
+	return counts
+}
+
+// requireSlackSweepStep scans errors before reporting only a fixed cause kind,
+// Go type and test-owned phase/operation labels, never the error's values.
+func requireSlackSweepStep(t *testing.T, sw *neverExposedSweep, phase, operation string, err error) {
+	t.Helper()
+	if err == nil {
+		return
+	}
+	sw.text(t, phase+" "+operation+" error", err.Error())
+	kind := "other"
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		kind = "deadline_exceeded"
+	case errors.Is(err, context.Canceled):
+		kind = "canceled"
+	}
+	cause := err
+	for errors.Unwrap(cause) != nil {
+		cause = errors.Unwrap(cause)
+	}
+	t.Fatalf("%s: %s failed (kind=%s, cause_type=%T); error scanned", phase, operation, kind, cause)
+}
+
+// driveSlackPurge exposes transient tables through core while the enabled
+// served connector waits on auth.test's Retry-After. Disabled connectors are
+// omitted from status. Post-commit inspection stays outside the write lock.
+func driveSlackPurge(t *testing.T, sw *neverExposedSweep, v neverExposedValues, h *testkit.Handle, env []string) (*testkit.SlackServe, *availability.ConnectorCutoverPurgeStatus) {
+	t.Helper()
+	// Finish every observation before the authentication hold can expire.
+	// This is a hold backstop; each core operation gets its own fresh bound.
+	ctx, cancel := context.WithTimeout(t.Context(), time.Duration(slackStatusRetryAfter)*time.Second/2)
+	defer cancel()
+	stepContext := func() context.Context {
+		step, cancel := context.WithTimeout(ctx, neverExposedTimeout)
+		t.Cleanup(cancel)
+		return step
+	}
+	ci := h.Slack.Instance()
+	check := func(phase, operation string, err error) {
+		t.Helper()
+		requireSlackSweepStep(t, sw, phase, operation, err)
+	}
+	kept := ingest.Conversation{ID: fakeslack.ChannelPublic, Kind: ingest.ConversationPublicChannel}
+	population := []ingest.Conversation{kept,
+		{ID: fakeslack.ChannelOffAllowlist, Kind: ingest.ConversationPublicChannel},
+		{ID: fakeslack.DMOwner, Kind: ingest.ConversationDM},
+	}
+	check("purge seed", "sync population", ci.SyncConversations(stepContext(), population))
+	p, err := ci.EnsurePurge(stepContext())
+	check("purge seed", "ensure pending", err)
+	if p.State != core.ConnectorPurgePending {
+		t.Fatal("purge population was not captured pending")
+	}
+	check("pending population", "sync empty listing", ci.SyncConversations(stepContext(), nil))
+	p, err = ci.FixPurge(stepContext(), nil)
+	check("pending population", "record refusal", err)
+	if p.State != core.ConnectorPurgePending || p.RefusedPopulationSize != int64(len(population)) {
+		t.Fatal("purge refusal was not recorded")
+	}
+	counts := sweepConnectorSecurityState(t, ctx, sw, h.StateDir, "pending population")
+	if counts["connector_purge_population"] != len(population) || counts["connector_purge_conversations"] != 0 {
+		t.Fatal("pending population inspection was vacuous or already fixed")
+	}
+	// Seed before serve's first EnsurePurge, then hold that cycle after its
+	// pending-state check and before it can list or resume another purge.
+	h.Slack.Fake.RateLimitNext(t, fakeslack.MethodAuthTest, 1, slackStatusRetryAfter)
+	srv, err := h.Slack.ServeState(t, testkit.ServeOptions{Env: env})
+	check("pending population", "start enabled serve", err)
+	admin := testkit.CallerEnv(v.callerVar, srv.Secrets.AdminSecret.Reveal())
+	waitSlackEntryWithSecrets(t, ctx, srv, admin, "purge preparation: auth Retry-After hold", func(e availability.ConnectorStatus) bool {
+		return e.State == string(ingest.ClassRateLimited) && e.RateLimited &&
+			e.CutoverPurge != nil && e.CutoverPurge.State == testkit.CutoverPurgeStatePending &&
+			srv.Fake.TokenCount(testkit.SecretsTokenKey, fakeslack.MethodAuthTest) == 1
+	}, sw.values...)
+	sweepSlackPhase(t, ctx, sw, v, srv, "pending population", false, nil,
+		&availability.ConnectorCutoverPurgeStatus{State: testkit.CutoverPurgeStatePending,
+			Note: fmt.Sprintf("would delete all %d stored conversations; check the Readers' workspace", len(population))})
+	check("pending population", "sync retained listing", ci.SyncConversations(stepContext(), []ingest.Conversation{kept}))
+	p, err = ci.FixPurge(stepContext(), []string{kept.ID})
+	check("pending population", "fix running set", err)
+	removed := int64(len(population) - 1)
+	if p.State != core.ConnectorPurgeRunning || p.ConversationCount != removed {
+		t.Fatal("purge set was not fixed running")
+	}
+	running := &availability.ConnectorCutoverPurgeStatus{State: testkit.CutoverPurgeStateRunning, Conversations: &removed}
+	counts = sweepConnectorSecurityState(t, ctx, sw, h.StateDir, "fixed unfinished set")
+	if counts["connector_purge_population"] != 0 || counts["connector_purge_conversations"] != int(removed) {
+		t.Fatal("fixed unfinished-set inspection was vacuous")
+	}
+	sweepSlackPhase(t, ctx, sw, v, srv, "running purge", false, nil, running)
+	h.Store.SetClock(h.Slack.Clock.Now)
+	h.Store.SetTopicSleep(func(ctx context.Context, d time.Duration) error {
+		h.Slack.Clock.Sleep(ctx, d)
+		return ctx.Err()
+	})
+	committed := 0
+	h.Store.SetTopicTxObserver(func(rec store.TopicTxStats) {
+		testkit.CheckTopicTxUntagged(t, []store.TopicTxStats{rec})
+		if rec.Kind != store.TopicTxConnectorPurge || !rec.Committed {
+			return
+		}
+		committed++
+		counts := sweepConnectorSecurityState(t, ctx, sw, h.StateDir, "committed purge batch")
+		if committed == 1 && counts["connector_purge_conversations"] == 0 {
+			t.Fatal("first committed purge batch left no unfinished set to inspect")
+		}
+	})
+	defer h.Store.SetTopicTxObserver(nil)
+	check("running purge", "resume batches", ci.ResumePurge(stepContext()))
+	p, exists, err := ci.Purge(stepContext())
+	check("completed purge", "read completion", err)
+	if !exists || p.State != core.ConnectorPurgeDone || p.CompletedAt.IsZero() || committed == 0 {
+		t.Fatal("purge never completed through observed committed batches")
+	}
+	counts = sweepConnectorSecurityState(t, ctx, sw, h.StateDir, "completed purge")
+	if counts["connector_purges"] != 1 || counts["connector_purge_population"] != 0 || counts["connector_purge_conversations"] != 0 {
+		t.Fatal("completed purge inspection has unexpected lifecycle row counts")
+	}
+	check("completed purge", "authentication hold backstop", ctx.Err())
+	if srv.Fake.Total() != 1 {
+		t.Fatal("completed purge: served connector escaped the authentication hold")
+	}
+	return srv, &availability.ConnectorCutoverPurgeStatus{State: testkit.CutoverPurgeStateDone,
+		Conversations: &removed, CompletedAt: &p.CompletedAt}
+}
+
+// One deployment retains the wrong-shape/accepted/revoked/rotated phases,
+// then enables its other Readers. The first successful primary authentication
+// binds the intended Tenant before any foreign Reader can authenticate.
 func driveSlackToken(t *testing.T, sw *neverExposedSweep, v neverExposedValues, env []string) {
 	t.Helper()
 	wrong := testkit.NewSlackWrongShapeToken(t, testkit.SlackTokenUser)
 	fresh := testkit.NewSlackBotToken(t)
 	readerKey := testkit.SecretsTokenKey
-	srv, err := testkit.StartSlackServe(t, testkit.SlackServeOptions{
-		Serve:   testkit.ServeOptions{Env: env},
-		Readers: []testkit.SlackReaderOptions{{Key: readerKey, Token: wrong}},
-	})
-	if err != nil {
-		t.Fatal("testkit.StartSlackServe failed; error omitted to protect Reader secrets")
+	rotatedLabel := readerKey + "_rotated"
+	refusedKey := testkit.SecretsTokenKeyOther + "_refused"
+	foreignKey := testkit.SecretsTokenKeyOther + "_foreign"
+	scopeKey, duplicateKey := testkit.SecretsTokenKeyOther, testkit.SecretsUnusedKey
+	scenario := fakeslack.BotScenario()
+	h := testkit.Load(t, testkit.Options{Slack: &testkit.SlackOptions{
+		Readers: []testkit.SlackReaderOptions{
+			{Key: readerKey},
+			{Key: refusedKey, UserID: fakeslack.UserDMBotPublic},
+			{Key: scopeKey, UserID: fakeslack.UserDMBotPrivate},
+			{Key: foreignKey, TeamID: fakeslack.BotTeamID, UserID: fakeslack.BotWorkspaceUser},
+			{Key: duplicateKey, UserID: fakeslack.UserBot},
+		},
+		Fake:  fakeslack.Options{Scenario: &scenario},
+		Clock: testkit.SlackPrepareClock(time.Hour),
+		Instance: []testkit.SlackInstanceOption{testkit.SlackReaders(readerKey),
+			testkit.SlackCycleInterval(dmListWarningCycleInterval)},
+	}})
+	accepted := h.Slack.ReaderTokens[readerKey]
+	ssw := &neverExposedSweep{values: append(v.all(), wrong, fresh, h.Slack.Secrets.AdminSecret)}
+	for _, key := range slices.Sorted(maps.Keys(h.Slack.ReaderTokens)) {
+		ssw.values = append(ssw.values, h.Slack.ReaderTokens[key])
 	}
-	accepted := srv.ReaderTokens[readerKey]
-	ssw := &neverExposedSweep{values: append(v.all(), wrong, accepted, fresh, srv.Secrets.AdminSecret)}
 	defer func() { sw.locations.Add(ssw.locations.Load()) }()
-	admin := testkit.CallerEnv(v.callerVar, srv.Secrets.AdminSecret.Reveal())
-	restart := func() {
-		t.Helper()
-		if err := srv.Restart(t); err != nil {
-			ssw.text(t, "restart serve error", err.Error())
-			t.Fatal("restart serve failed; error swept")
+	srv, purge := driveSlackPurge(t, ssw, v, h, env)
+	for _, key := range slices.Sorted(maps.Keys(srv.ReaderTokens)) {
+		if key != readerKey {
+			positiveControl(t, key+" secrets file", srv.Secrets.Path, srv.ReaderTokens[key])
 		}
+	}
+	positiveControl(t, "Slack admin secrets file", srv.Secrets.Path, srv.Secrets.AdminSecret)
+	admin := testkit.CallerEnv(v.callerVar, srv.Secrets.AdminSecret.Reveal())
+	restart := func(phase string) {
+		t.Helper()
+		requireSlackSweepStep(t, ssw, phase, "restart serve", srv.Restart(t))
 	}
 	phase := func(name, state string, token testkit.TestSecret, last bool) {
 		t.Helper()
@@ -2577,25 +2777,85 @@ func driveSlackToken(t *testing.T, sw *neverExposedSweep, v neverExposedValues, 
 		// earlier phases nor restart/build work spend this cycle's budget;
 		// the read battery then gets an independent operation context.
 		waitSlackEntryWithSecrets(t, t.Context(), srv, admin, name+": state "+state, func(e availability.ConnectorStatus) bool { return e.State == state }, ssw.values...)
-		sweepSlackPhase(t, neverExposedContext(t), ssw, v, srv, name, last)
+		sweepSlackPhase(t, neverExposedContext(t), ssw, v, srv, name, last, nil, purge)
 	}
 
+	beforeWrong := srv.Fake.Total()
+	srv.RotateReaderToken(t, readerKey, wrong)
+	restart("wrong-prefix token") // Cancel the authentication hold first.
 	phase("wrong-prefix token", string(ingest.ClassAuth), wrong, false)
-	if n := srv.Fake.Total(); n != 0 {
+	if n := srv.Fake.Total() - beforeWrong; n != 0 {
 		t.Errorf("the fake received %d requests with a wrong-prefix token; want none", n)
 	}
 	srv.RotateReaderToken(t, readerKey, accepted)
-	restart()
+	restart("accepted token")
 	phase("accepted token", testkit.ConnectorStateOK, accepted, false)
 	srv.Fake.RevokeNamedToken(t, readerKey)
-	restart()
+	restart("revoked token")
 	phase("revoked token", string(ingest.ClassAuth), accepted, false)
 	srv.Fake.AcceptBotToken(t, fakeslack.Token{
-		Value: fresh.Reveal(), Name: "rotated-reader", TeamID: fakeslack.TeamID, UserID: fakeslack.UserBot,
+		Value: fresh.Reveal(), Name: rotatedLabel, TeamID: fakeslack.TeamID, UserID: fakeslack.UserBot,
 	})
 	srv.RotateReaderToken(t, readerKey, fresh)
-	restart()
-	phase("rotated token", testkit.ConnectorStateOK, fresh, true)
+	restart("rotated token")
+	phase("rotated token", testkit.ConnectorStateOK, fresh, false)
+
+	newMessageCount := func() int {
+		n := 0
+		for _, item := range h.Slack.Items(t) {
+			if strings.Contains(item.Text, fakeslack.MessageToken(fakeslack.MsgPhaseTopLevel)) {
+				n++
+			}
+		}
+		return n
+	}
+	if newMessageCount() != 0 {
+		t.Fatal("several-Reader ingest premise: phase-one message already stored")
+	}
+	// Serve uses wall time for its forward cursor. Reveal the new fake message
+	// at current time, beyond that cursor, rather than at preparation time.
+	h.Slack.Clock.Advance(time.Since(h.Slack.Clock.Now()))
+	srv.Fake.AdvancePhase(t)
+	beforeHistory := srv.Fake.TokenCount(rotatedLabel, fakeslack.MethodConversationsHistory)
+	srv.Fake.RevokeNamedToken(t, refusedKey)
+	srv.Fake.SetTokenFault(t, scopeKey, fakeslack.MethodAuthTest, "",
+		fakeslack.TokenFault{Error: fakeslack.ErrMissingScope, Needed: "channels:read"})
+	requireSlackSweepStep(t, ssw, "several Readers", "restart with Reader roster",
+		srv.RestartWithInstance(t, testkit.SlackReaders(readerKey, refusedKey, scopeKey, foreignKey, duplicateKey),
+			testkit.SlackCycleInterval(dmListWarningCycleInterval)))
+	readers := []availability.ConnectorCredentialStatus{
+		{Key: readerKey, State: testkit.CredentialStateOK, PosterID: testkit.SlackPosterID(fakeslack.UserBot)},
+		{Key: refusedKey, State: testkit.CredentialStateAuth},
+		{Key: scopeKey, State: testkit.CredentialStateMissingScope, NeededScope: "channels:read"},
+		{Key: foreignKey, State: testkit.CredentialStateTenantMismatch},
+		{Key: duplicateKey, State: testkit.CredentialStateDuplicate, PosterID: testkit.SlackPosterID(fakeslack.UserBot), DuplicateOf: readerKey},
+	}
+	waitSlackEntryWithSecrets(t, t.Context(), srv, admin, "settled several-Reader deployment", func(e availability.ConnectorStatus) bool {
+		if e.State != testkit.ConnectorStateDegraded || e.TenantID != fakeslack.TeamID || len(e.Credentials) != len(readers) {
+			return false
+		}
+		for i, expected := range readers {
+			got := e.Credentials[i]
+			got.RequestCounts = nil
+			if !reflect.DeepEqual(got, expected) {
+				return false
+			}
+		}
+		// The rotated token has its own safe fake label; durable counts remain
+		// under its configured key and include the earlier accepted token.
+		return srv.Fake.TokenCount(rotatedLabel, fakeslack.MethodConversationsHistory) > beforeHistory &&
+			requestCountsOf(t, availability.Status{Connectors: []availability.ConnectorStatus{e}}, e.Name, readerKey)[fakeslack.MethodConversationsHistory] > 0
+	}, ssw.values...)
+	if n := newMessageCount(); n != 1 {
+		t.Fatalf("healthy Reader stored %d copies of the newly revealed message; want one", n)
+	}
+	sweepSlackPhase(t, neverExposedContext(t), ssw, v, srv, "several Readers", true, readers, purge)
+	counts := sweepConnectorSecurityState(t, neverExposedContext(t), ssw, srv.StateDir, "several Readers")
+	for _, table := range []string{"connector_credentials", "connector_credential_request_counts", "connector_tenants", "connector_purges"} {
+		if counts[table] == 0 {
+			t.Fatalf("%s has no rows to inspect", table)
+		}
+	}
 
 	ssw.tree(t, "slack token state directory", srv.StateDir)
 	q, r, res, inv := ssw.logTables(t, neverExposedContext(t), srv.StateDir)

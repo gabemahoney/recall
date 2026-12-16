@@ -600,6 +600,7 @@ func MentionWithLabel(user, label string) string { return "<@" + user + "|" + la
 // AllIDLiterals enumerates every distinctive fixture ID, for the
 // no-corpus-literals deny-set (testkit's buildDenySet).
 var AllIDLiterals = []string{
+	CutoverSteadyChannel, CutoverWalkChannel, CutoverDroppedChannel,
 	BotChannelExclusive, BotChannelArchived, BotDMSelf, BotTeamID, BotWorkspaceUser, BotWorkspaceBot, BotWorkspaceChannel,
 	RateChannels[0], RateChannels[1], RateChannels[2], RateChannels[3], RateChannels[4], RateChannels[5],
 	TeamID,
@@ -617,6 +618,24 @@ var AllIDLiterals = []string{
 	DMBotPublic, DMBotPrivate, DMBotOffAllowlist, DMBotUnknownFlag, DMBotIntegration,
 	DMBotAdd, DMNonBot, DMBotOnlyExcluded, DMSelf, DMBotToBot, GroupDMBots,
 }
+
+// CutoverScenario adds small historical populations to the Reader DM family.
+const (
+	CutoverSteadyChannel             = "C0EXAMPLE84"
+	CutoverWalkChannel               = "C0EXAMPLE85"
+	CutoverDroppedChannel            = "C0EXAMPLE86"
+	CutoverAnnotation                = Stem + "-cutover-annotation"
+	MsgCutoverOld         MessageKey = "cutover-old"
+	MsgCutoverWalkOld     MessageKey = "cutover-walk-old"
+	MsgCutoverWalkMiddle  MessageKey = "cutover-walk-middle"
+	MsgCutoverWalkTop     MessageKey = "cutover-walk-top"
+	MsgCutoverNext        MessageKey = "cutover-next"
+	MsgCutoverNextReply   MessageKey = "cutover-next-reply"
+)
+
+// CutoverRoot and CutoverReply name each legacy conversation's marked thread.
+func CutoverRoot(channel string) MessageKey  { return MessageKey("cutover-root-" + channel) }
+func CutoverReply(channel string) MessageKey { return MessageKey("cutover-reply-" + channel) }
 
 // AllTextLiterals enumerates the stem every fixture name, conversation
 // name and text carries, in both cases, for the deny-set. It covers
