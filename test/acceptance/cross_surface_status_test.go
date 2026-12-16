@@ -2116,7 +2116,7 @@ func slackStatusTableUntilProbesAnswer(t *testing.T, ctx context.Context, h *tes
 // checks the instance's entry against v on each: its key set (the
 // Credential list admin's alone), state, rate-limited flag, thread horizon
 // and D, and rescan window and period; and the table's columns and
-// instance row, with the request table for admin only. It returns the
+// instance row, with the request table only when admin has counts. It returns the
 // CLI status. Every read is taken again while it shows a probe's timeout
 // result (readJSONStatusUntilProbesAnswer, slackStatusTableUntilProbesAnswer).
 func assertSlackStatus(t *testing.T, ctx context.Context, srv *testkit.SlackServe, c slackStatusCaller, v slackStatusView) availability.Status {
@@ -2181,6 +2181,22 @@ func assertSlackStatus(t *testing.T, ctx context.Context, srv *testkit.SlackServ
 	testkit.AssertNoSecrets(t, "serve output", []byte(srv.Output.String()), srv.FakeToken, srv.Secrets.AdminSecret)
 	columns := testkit.ConnectorTableWithCredentials(testkit.ConnectorTableColumnsRescan)
 	cell := func(f []string, column string) string { return f[slices.Index(columns, column)] }
+	var wantRows [][]string
+	for _, credential := range statuses[testkit.StatusSurfaceCLI].Connectors[0].Credentials {
+		for _, rc := range credential.RequestCounts {
+			wantRows = append(wantRows, []string{testkit.ConnectorsInstanceWork, credential.Key, rc.Method,
+				strconv.Itoa(rc.Last60Minutes), strconv.Itoa(rc.BusiestMinute)})
+		}
+	}
+	wantRequests, wantReaderHeaders := 0, 0
+	tenantAfter := "readers"
+	if c.admin {
+		wantReaderHeaders = 1
+		if len(wantRows) > 0 {
+			wantRequests = 1
+			tenantAfter = "requests"
+		}
+	}
 	var header, rows, requests, readers, tenants int
 	var requestRows, readerRows, tenantRows [][]string
 	section := ""
@@ -2204,8 +2220,8 @@ func assertSlackStatus(t *testing.T, ctx context.Context, srv *testkit.SlackServ
 			section = "requests"
 		case slices.Equal(f, testkit.ConnectorInstanceTableColumns):
 			tenants++
-			if section != "requests" {
-				t.Error("Tenant table does not follow request counts")
+			if section != tenantAfter {
+				t.Errorf("Tenant table follows %q; want %q", section, tenantAfter)
 			}
 			section = "tenants"
 		case strings.HasPrefix(line, testkit.StatusTableCallerPrefix):
@@ -2229,9 +2245,9 @@ func assertSlackStatus(t *testing.T, ctx context.Context, srv *testkit.SlackServ
 			}
 		}
 	}
-	if wantRequests := map[bool]int{true: 1, false: 0}[c.admin]; header != 1 || rows != 1 || requests != wantRequests || readers != wantRequests {
-		t.Errorf("CLI status table (%s): %d connector headers %v, %d instance rows, %d request tables; want 1, 1 and %d:\n%s",
-			c.name, header, columns, rows, requests, wantRequests, table)
+	if header != 1 || rows != 1 || requests != wantRequests || readers != wantReaderHeaders {
+		t.Errorf("CLI status table (%s): %d connector headers %v, %d instance rows, %d request tables, %d Reader tables; want 1, 1, %d and %d:\n%s",
+			c.name, header, columns, rows, requests, readers, wantRequests, wantReaderHeaders, table)
 	}
 	var wantReaders [][]string
 	if c.admin {
@@ -2265,13 +2281,6 @@ func assertSlackStatus(t *testing.T, ctx context.Context, srv *testkit.SlackServ
 	}
 	if tenants != wantTenantHeaders || !reflect.DeepEqual(tenantRows, wantTenants) {
 		t.Errorf("CLI Tenant table: %d headers, rows %v; want %d, %v", tenants, tenantRows, wantTenantHeaders, wantTenants)
-	}
-	var wantRows [][]string
-	for _, credential := range statuses[testkit.StatusSurfaceCLI].Connectors[0].Credentials {
-		for _, rc := range credential.RequestCounts {
-			wantRows = append(wantRows, []string{testkit.ConnectorsInstanceWork, credential.Key, rc.Method,
-				strconv.Itoa(rc.Last60Minutes), strconv.Itoa(rc.BusiestMinute)})
-		}
 	}
 	if !reflect.DeepEqual(requestRows, wantRows) {
 		t.Errorf("CLI status table (%s): request rows %v; want %v", c.name, requestRows, wantRows)
