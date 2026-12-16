@@ -113,6 +113,11 @@ For another workspace on the same install, add another instance, as below.
 A separate install can run its own instance of the same workspace using
 its own Readers.
 
+For an existing install, follow the [Reader bot cutover](setup.md#reader-bot-cutover).
+Keep existing instance names and check the complete decided Reader list at
+cutover. See [Cutover data and purge](setup.md#cutover-data-and-purge) for
+retained versus purged data and the pre-completion Reader-removal warning.
+
 Authentication supplies each Reader Identity and the workspace (Tenant).
 The first successful workspace binding is recorded permanently for the
 instance; changing Reader Keys does not change it. Tenant IDs are not YAML

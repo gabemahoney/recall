@@ -6,6 +6,8 @@ ingests the instances in [`connectors.yaml`](connectors.md), including
 MCP surfaces. With semantic search on, use
 [release validation](serve.md#release-validation); with it off, use the
 [Lexical-Only CLI/MCP health checks](lexical-only.md#start-and-check-health).
+For an existing Slack install, follow the operator-only
+[Reader bot cutover](#reader-bot-cutover) before starting the new release.
 The operator docs, in the order a new install uses them:
 
 | Doc | What it covers |
@@ -33,6 +35,8 @@ The operator docs, in the order a new install uses them:
 Agents never perform these steps; every other step in these docs an agent
 can do.
 
+- **[Reader bot cutover](#reader-bot-cutover)**, once per existing Slack
+  install, including its stopped-state backup and verification.
 - **Pod resume.** The desktop session's
   [autostart](supervisor-operations.md#autostart-at-login) brings everything
   back. With semantic search on, run the
@@ -227,6 +231,9 @@ an environment variable. For configuration and workspace topology, see
 understand [what a declared bot sees](visibility.md#what-a-declared-bot-sees),
 including the admin's access to stored messages.
 
+For a fresh install, follow steps 1–3 below. To move an existing Slack
+install to Readers, use [Reader bot cutover](#reader-bot-cutover) instead.
+
 ### Step 1: prepare each Reader's app
 
 **Operator-only** ([operator-only steps](#operator-only-steps)). Open each
@@ -235,6 +242,8 @@ Under **OAuth & Permissions**, add the following read-only scopes to
 **Bot Token Scopes** and reinstall the app to its workspace (a workspace
 admin may need to approve it). Preserve the app's existing capabilities.
 Do not enable token rotation.
+
+<a id="reader-app-scopes"></a>
 
 #### Reader scopes
 
@@ -324,6 +333,132 @@ The operator then runs the
 Reader's state with
 [Reader states](availability.md#reader-states), then
 [onboards each bot](visibility.md#bot-onboarding).
+
+### Reader bot cutover
+
+**Operator-only** ([operator-only steps](#operator-only-steps)). Run this
+once on each install that runs a Slack instance, covering all its existing
+Slack instances and any new workspace instance in one pass.
+
+Plan an outage: new serve refuses the old configuration, and old serve
+refuses the Reader configuration. Queries fail if serve runs between steps
+5 and 6. Stopping first confines the outage to this controlled interval and
+startup recovery.
+
+1. **Prepare every Reader app.** Add the [Reader app scopes](#reader-app-scopes)
+   to each bot's own app and reinstall it in its intended workspace, as in
+   [Step 1](#step-1-prepare-each-readers-app).
+2. **Store each Reader token on this install.** Use the
+   [no-echo token procedure](#step-2-install-the-app-and-store-the-token),
+   choosing a distinct secrets-file key for each Reader. Keep the old
+   owner-token key until step 9.
+3. **Stop serve and keep it stopped.** Follow
+   [Start, stop and restart](supervisor-operations.md#start-stop-and-restart).
+   For a supervised install, stop the loop, supervisor and children; a child
+   restart does not provide the stopped interval needed for backup and
+   configuration edits. Prevent autostart at a new login from relaunching
+   it during this interval. Keep other state-directory writers stopped too.
+4. **Back up this install's state directory.** Follow the
+   [backup rule](#backup-rule) while serve is stopped. Keep this pre-cutover
+   copy for restoration under the previous release.
+5. **Install the release.** Follow [Reinstall](install.md#reinstall) through
+   installation, leaving its start step until step 7 here.
+6. **Change `connectors.yaml` to Readers.** Follow
+   [Instances](connectors.md#instances), replacing the removed Slack keys
+   with `readers`. Retain each existing instance's name, such as `work`;
+   use a separate instance, such as `home`, for another workspace. The
+   linked example uses `slack_work_reader_a` and `slack_work_reader_b` for
+   `work`, and `slack_home_reader` for `home`; these are keys, never tokens.
+   Check the complete decided Reader list for every instance, including
+   Readers needed to keep stored channels and DMs. Read the
+   [removal-before-completion warning](#cutover-data-and-purge) before
+   dropping any Reader. **Before starting, confirm each Reader app is
+   installed in that instance's intended workspace.**
+7. **Start serve.** Follow the existing
+   [start procedure](supervisor-operations.md#start-stop-and-restart).
+   Allow for the startup and first-cycle delays below.
+8. **Verify every Slack instance as admin.** Run the
+   [admin status check](health-checks.md#admin-status-check) against this
+   install's state directory. For every Slack instance, require every configured
+   Reader in `credentials` to be `ok` or `rate_limited`, `tenant_id` to
+   match the intended workspace, and `cutover_purge.state` to be `done`.
+   Use [Reader states and remedies](availability.md#reader-states) and
+   [Cutover data and purge](#cutover-data-and-purge) if these checks fail;
+   field definitions and audiences are in
+   [Connector deployment status](../reference/status.md#connector-deployment-status).
+   A pending or refused purge is not completion: do not proceed to step 9.
+9. **Retire this install's old owner-token key.** Only after step 8 passes
+   for every Slack instance, remove that key using the
+   [safe key-removal procedure](secrets.md#rotating-or-removing-the-admin-secret),
+   substituting the old owner-token key for the example key. Preserve every
+   other entry, including `admin_secret` and all Reader keys; never print
+   the secrets file.
+
+After step 7, the first eligible cycle performs the purge before refreshing
+membership. Until that cycle finishes, ingest becomes `not_operational`
+once the last pre-stop successful cycle is five minutes old. Conversations
+whose stored membership exceeds
+[`membership_max_age`](visibility.md#membership_max_age-and-the-cross-file-rule)
+are admin-only. A successful cycle refreshes membership and clears these
+cutover delays. Recovery is paced: the first request waits a minute after
+client creation, and [rate limits](slack-connector.md#rate-limits), paging
+and purge work can extend startup.
+
+**The first workspace binding is permanent.** Readers installed in another
+workspace can bind that workspace on first authentication and still look
+healthy; they need not report `tenant_mismatch`. The purge-everything
+refusal below protects existing data but does not undo that binding. If
+`tenant_id` is wrong, switching to correct-workspace Readers cannot repair
+the recorded workspace, and there is no editable Tenant setting.
+
+To undo the cutover for this or any other reason, stop the new serve using
+step 3, restore the step-4 state-directory backup, install the previous
+release while still stopped, then follow the linked start procedure.
+Never run the previous release against the migrated database.
+
+#### Cutover data and purge
+
+Stored conversations a Reader lists carry on with the same conversation
+reference, items, item IDs and external IDs, cursors, backfill state and
+fetched count, thread marks and poster IDs. Cutover adds no history reads
+beyond the existing rescan and thread rereads and the remaining unfinished
+backfill. The former owner's DM with a configured Reader continues.
+**A stored channel survives only if a Reader belongs to it at cutover.**
+
+The one-time purge deletes pre-cutover stored conversations no Reader
+lists, including previously deselected channels and the owner's DMs with
+non-Reader bots. Their items, chunks, vectors, annotations and
+cursor, thread, membership and conversation state go with them. Poster
+records, logs, Topics and other conversations stay. New conversations
+backfill normally; an empty new instance completes an empty purge and then
+backfills its Readers' conversations. Deleting this data does not shrink
+the database file.
+
+While `cutover_purge.state` is `pending`:
+
+- **Without a `note`:** a configured non-duplicate Reader may be Failing
+  (inspect its admin state and follow [Reader states](availability.md#reader-states)),
+  or its Reader Listing has not completed in the same listing call this
+  cycle. Listing completeness is not shown in status: even all Readers
+  `ok` or `rate_limited` can need a later cycle's complete listing.
+  Failed or partial listings never establish non-membership.
+- **With a `note`:** the proposed purge would delete every pre-cutover
+  stored conversation. Check the Readers' workspace. There is no override.
+  If the recorded workspace is correct, correcting Readers or their
+  membership can let a later eligible listing complete the purge. If the
+  recorded workspace is wrong, restore the backup as above.
+
+The [status reference](../reference/status.md#connector-deployment-status)
+defines the purge fields and who can see them. Pending or refused purges
+allow ordinary ingest to continue; they do not prove the cutover complete.
+
+**Removing a Reader from `readers` before the purge is `done` permanently
+deletes stored conversations only it can see**, such as the former owner's
+DM with that bot, when the remaining Readers allow the purge to complete.
+Keep the full intended Reader list until completion. After `done`, ordinary
+Reader removal or leaving a conversation stops further reads but keeps
+history; it becomes admin-only when membership goes stale, as described in
+[Reader membership](slack-connector.md#reader-membership).
 
 ## 4. Embedding sidecar (embedder)
 

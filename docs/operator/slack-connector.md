@@ -21,7 +21,8 @@ contribute nothing.
 
 Ordinary removal of a Reader, leaving a conversation, or deselection stops
 further reading when no remaining usable Reader lists it. Stored history
-stays. Membership that is no longer refreshed eventually exceeds
+stays, except for the [one-time cutover purge](setup.md#cutover-data-and-purge).
+Membership that is no longer refreshed eventually exceeds
 [`membership_max_age`](visibility.md#membership_max_age-and-the-cross-file-rule),
 so those items become admin-only. Healing or rejoining resumes from the
 stored cursors. A DM between two Readers can remain visible through a
@@ -234,15 +235,19 @@ failures, and to find the remedy for each. Pacing and hold behavior are in
 ## The budget measurement
 
 **Operator-only** ([operator-only steps](setup.md#operator-only-steps)).
+After each install's [Reader bot cutover](setup.md#reader-bot-cutover),
+perform this measurement for every Reader of every Slack instance on that
+install, including newly added instances.
+
 Once every selected conversation's backfill is `complete` in the
-[admin status check](health-checks.md#admin-status-check), let the instance
-run for at least 60 minutes, then select each Reader Key in the
+[admin status check](health-checks.md#admin-status-check), collect at least
+a full 60-minute steady-state window, including a full poster refresh.
+Then select each Reader Key in the
 [admin request counts](#reading-the-request-counts). For each Reader and
 method, compare `last_60_minutes` with the derived 60-minute comparison
 and `busiest_minute` with its enforced half-floor cap
-([Rate limits](#rate-limits)). A 60-minute window that contains a full poster
-refresh is part of steady state. Record the counts and the comparison per
-instance, Reader Key and method in the rollout notes, never in the repo.
+([Rate limits](#rate-limits)). Record the counts and the comparison per
+instance, Reader Key and method in the rollout record outside the repository.
 Keep different Readers' counts separate; account for each bot's own app
 traffic too. UTC-minute counts cannot prove a rolling-minute cap; they
 neither align with every rolling window nor include the bot's other traffic.
