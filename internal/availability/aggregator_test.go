@@ -810,6 +810,49 @@ func TestAggregateConnectors_HealthMatrix(t *testing.T) {
 	}
 }
 
+// Purge metadata survives missing health, never changes availability, and is
+// copied deeply so consumers cannot mutate a source retained for another read.
+func TestAggregateConnectors_CutoverPurge(t *testing.T) {
+	t.Parallel()
+	for _, purge := range []availability.ConnectorCutoverPurgeStatus{
+		{State: testkit.CutoverPurgeStatePending},
+		{State: testkit.CutoverPurgeStatePending, Note: "would delete all 3 stored conversations; check the Readers' workspace"},
+		{State: testkit.CutoverPurgeStateRunning, Conversations: new(int64(3))},
+		{State: testkit.CutoverPurgeStateDone, Conversations: new(int64(3)), CompletedAt: new(connNow)},
+		{State: testkit.CutoverPurgeStateDone, Conversations: new(int64(0)), CompletedAt: new(connNow)},
+	} {
+		for _, recorded := range []bool{false, true} {
+			rec := unrecordedRec(instWork)
+			if recorded {
+				rec = connRec(instWork, availability.ConnectorStateOK, time.Minute)
+			}
+			baseline := availability.AggregateConnectors(healthyStatus(), connResult(rec))
+			rec.CutoverPurge = &purge
+			got := availability.AggregateConnectors(healthyStatus(), connResult(rec))
+			if got.Query != baseline.Query || got.Ingest != baseline.Ingest {
+				t.Fatalf("%s recorded=%t: purge changed availability: %+v", purge.State, recorded, got)
+			}
+			mapped := got.Connectors[0].CutoverPurge
+			if !reflect.DeepEqual(mapped, &purge) {
+				t.Fatalf("%s recorded=%t: mapped purge = %+v, want %+v", purge.State, recorded, mapped, purge)
+			}
+			// A consumer may retain or mutate its result. It must not change
+			// the source record, including the two optional scalar pointers.
+			mapped.State, mapped.Note = "changed", "changed"
+			if mapped.Conversations != nil {
+				*mapped.Conversations = 99
+			}
+			if mapped.CompletedAt != nil {
+				*mapped.CompletedAt = connNow.Add(time.Hour)
+			}
+			again := availability.AggregateConnectors(healthyStatus(), connResult(rec)).Connectors[0].CutoverPurge
+			if again.State == "changed" || again.Note == "changed" || (again.Conversations != nil && *again.Conversations == 99) || (again.CompletedAt != nil && !again.CompletedAt.Equal(connNow)) {
+				t.Fatalf("%s recorded=%t: aggregate mutated retained source: %+v", purge.State, recorded, again)
+			}
+		}
+	}
+}
+
 // TestAggregateConnectors_ExistingConditionsKeepTheirReasons pins the
 // precedence: with a connector fault on top, each existing condition
 // (the database, the embedder, the chunker, an upgrade, no ingest

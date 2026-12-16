@@ -18,14 +18,14 @@ import (
 	"github.com/gabemahoney/recall/internal/store"
 )
 
-// connectorHealthSource reads durable health, Credential reports and Tenants in one
-// snapshot, plus request counts, and keeps those of the enabled instances.
+// connectorHealthSource reads durable health, Credential reports, Tenants and
+// purges in one snapshot, plus request counts, for the enabled instances.
 type connectorHealthSource struct {
 	store *store.Store
 	// enabled are the enabled instance names, sorted.
 	enabled []string
-	// configured captures the enabled instances' windows and Credential
-	// names once, when the source is built.
+	// configured captures the enabled instances' windows, Credential names
+	// and purge applicability once, when the source is built.
 	configured map[string]connectorInstanceView
 }
 
@@ -36,6 +36,7 @@ type connectorInstanceView struct {
 	horizon, reread time.Duration
 	rescan, period  time.Duration
 	credentials     []string
+	cutoverPurge    bool
 }
 
 var _ availability.ConnectorHealthAtSource = connectorHealthSource{}
@@ -54,7 +55,10 @@ func newConnectorHealthSource(s *store.Store, dep core.Deployment) availability.
 	configured := make(map[string]connectorInstanceView, len(enabled))
 	for _, in := range enabled {
 		names = append(names, in.Name)
-		w := connectorInstanceView{credentials: append([]string(nil), in.CredentialNames()...)}
+		w := connectorInstanceView{
+			credentials:  append([]string(nil), in.CredentialNames()...),
+			cutoverPurge: in.TakesCutoverPurge(),
+		}
 		if horizon, reread, ok := in.ThreadWindows(); ok {
 			w.horizon, w.reread = horizon, reread
 		}
@@ -94,6 +98,8 @@ func hasIngestSource(dep core.Deployment) bool {
 // keeps for admin.
 // A durable Tenant is included even before health is recorded or when the
 // instance has no Credentials; core withholds its ID from every non-admin.
+// An applicable kind also carries its durable Cutover Purge, or pending when
+// no purge is recorded. Core withholds that whole block from every non-admin.
 func (c connectorHealthSource) ConnectorHealth(ctx context.Context) ([]availability.ConnectorHealthRecord, error) {
 	return c.ConnectorHealthAt(ctx, time.Now())
 }
@@ -143,6 +149,9 @@ func (c connectorHealthSource) ConnectorHealthAt(ctx context.Context, now time.T
 		if w, ok := c.configured[name]; ok {
 			rec.ThreadHorizon, rec.ThreadRereadWindow = w.horizon, w.reread
 			rec.RescanWindow, rec.RescanPeriod = w.rescan, w.period
+			if w.cutoverPurge {
+				rec.CutoverPurge = cutoverPurgeStatus(snapshot.Purge)
+			}
 			if len(w.credentials) > 0 {
 				credentials := make([]availability.ConnectorCredentialStatus, 0, len(w.credentials))
 				for _, key := range w.credentials {
@@ -183,4 +192,28 @@ func (c connectorHealthSource) ConnectorHealthAt(ctx context.Context, now time.T
 		out = append(out, rec)
 	}
 	return out, nil
+}
+
+// cutoverPurgeStatus projects validated lifecycle scalars only. Neither current
+// conversation totals nor the shrinking unfinished set take part in status.
+func cutoverPurgeStatus(p *store.ConnectorPurge) *availability.ConnectorCutoverPurgeStatus {
+	out := &availability.ConnectorCutoverPurgeStatus{State: store.ConnectorPurgeStatePending}
+	if p == nil {
+		return out
+	}
+	out.State = p.State
+	switch p.State {
+	case store.ConnectorPurgeStatePending:
+		if !p.RefusedAt.IsZero() {
+			out.Note = fmt.Sprintf("would delete all %d stored conversations; check the Readers' workspace", p.RefusedPopulationSize)
+		}
+	case store.ConnectorPurgeStateRunning, store.ConnectorPurgeStateDone:
+		count := p.ConversationCount
+		out.Conversations = &count
+		if p.State == store.ConnectorPurgeStateDone {
+			completed := p.CompletedAt.UTC()
+			out.CompletedAt = &completed
+		}
+	}
+	return out
 }

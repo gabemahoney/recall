@@ -145,16 +145,19 @@ func TestCheckStatusEquivalence_NamesDeploymentFieldPath(t *testing.T) {
 func connectorStatusFixture() availability.Status {
 	at := time.Date(2026, 10, 5, 9, 30, 15, 0, time.UTC)
 	later := at.Add(time.Minute)
+	zero := int64(0)
 	return availability.Status{
 		Query:  availability.PathStatus{State: availability.StateOperational},
 		Ingest: availability.PathStatus{State: availability.StateOperational},
 		Mode:   availability.ModeEnforced,
 		Connectors: []availability.ConnectorStatus{
-			{Name: ConnectorsInstanceHome, State: ConnectorStateOK, LastSuccessfulCycleAt: &at},
+			{Name: ConnectorsInstanceHome, State: ConnectorStateOK, LastSuccessfulCycleAt: &at,
+				CutoverPurge: &availability.ConnectorCutoverPurgeStatus{State: CutoverPurgeStatePending, Note: "would delete all 7 stored conversations; check the Readers' workspace"}},
 			{
 				Name: ConnectorsInstanceWork, State: string(ingest.ClassMalformedSource), Line: 4, LastSuccessfulCycleAt: &later,
 				RateLimited: true, ThreadHorizon: (720 * time.Hour).String(), ThreadRereadWindow: (24 * time.Hour).String(),
 				RescanWindow: ConnectorsSlackRescanWindow.String(), RescanPeriod: ConnectorsSlackRescanPeriod.String(),
+				CutoverPurge: &availability.ConnectorCutoverPurgeStatus{State: CutoverPurgeStateDone, Conversations: &zero, CompletedAt: &at},
 				Credentials: []availability.ConnectorCredentialStatus{
 					{Key: SecretsTokenKeyOther, RequestCounts: []availability.ConnectorRequestCount{
 						{Method: fakeslack.MethodAuthTest, Last60Minutes: 2, BusiestMinute: 1},
@@ -178,10 +181,12 @@ func connectorStatusFixture() availability.Status {
 func TestCheckStatusEquivalence_NamesConnectorFieldPath(t *testing.T) {
 	c0 := StatusFieldConnectors + "[0]."
 	c1 := StatusFieldConnectors + "[1]."
+	purge := c1 + ConnectorFieldCutoverPurge
 	credentials := StatusFieldConnectors + "[" + ConnectorFieldName + "=" + ConnectorsInstanceWork + "]." + ConnectorFieldCredentials
 	counts := credentials + "[" + CredentialFieldKey + "=" + SecretsTokenKeyOther + "]." + CredentialFieldRequestCounts
 	at := time.Date(2026, 10, 5, 9, 30, 15, 0, time.UTC)
 	other := at.Add(2 * time.Second)
+	near := at.Add(time.Nanosecond)
 	// fixturePosterIDs is the fixture's DM-list poster IDs as the
 	// diagnostic quotes them.
 	// rescanWindow and rescanPeriod are the fixture's rescan settings as
@@ -195,6 +200,43 @@ func TestCheckStatusEquivalence_NamesConnectorFieldPath(t *testing.T) {
 		wantPath string
 		wantVals []string
 	}{
+		{
+			name:     "purge absent on one surface",
+			mutate:   func(s *availability.Status) { s.Connectors[1].CutoverPurge = nil },
+			wantPath: purge, wantVals: []string{"present", "nil"},
+		},
+		{
+			name:     "purge state",
+			mutate:   func(s *availability.Status) { s.Connectors[1].CutoverPurge.State = CutoverPurgeStateRunning },
+			wantPath: purge + "." + CutoverPurgeFieldState, wantVals: []string{`"done"`, `"running"`},
+		},
+		{
+			name:     "purge refusal cleared",
+			mutate:   func(s *availability.Status) { s.Connectors[0].CutoverPurge.Note = "" },
+			wantPath: c0 + ConnectorFieldCutoverPurge + "." + CutoverPurgeFieldNote,
+			wantVals: []string{`"would delete all 7 stored conversations; check the Readers' workspace"`, `""`},
+		},
+		{
+			name:     "purge count absent versus fixed zero",
+			mutate:   func(s *availability.Status) { s.Connectors[1].CutoverPurge.Conversations = nil },
+			wantPath: purge + "." + CutoverPurgeFieldConversations, wantVals: []string{"present", "nil"},
+		},
+		{
+			name:     "purge count",
+			mutate:   func(s *availability.Status) { *s.Connectors[1].CutoverPurge.Conversations = 1 },
+			wantPath: purge + "." + CutoverPurgeFieldConversations, wantVals: []string{"0", "1"},
+		},
+		{
+			name:     "purge completion absent on one surface",
+			mutate:   func(s *availability.Status) { s.Connectors[1].CutoverPurge.CompletedAt = nil },
+			wantPath: purge + "." + CutoverPurgeFieldCompletedAt, wantVals: []string{"present", "nil"},
+		},
+		{
+			name:     "purge completion within age tolerance",
+			mutate:   func(s *availability.Status) { s.Connectors[1].CutoverPurge.CompletedAt = &near },
+			wantPath: purge + "." + CutoverPurgeFieldCompletedAt,
+			wantVals: []string{at.Format(time.RFC3339Nano), near.Format(time.RFC3339Nano)},
+		},
 		{
 			name:     "block absent on one surface",
 			mutate:   func(s *availability.Status) { s.Connectors = nil },

@@ -167,17 +167,20 @@ never reaches another. `RunAll` is not used, because it recovers no panic.
 ### Health is durable state
 
 Each instance's health is the `connector_health` row its cycle or panic
-recovery writes. Status reads health, Credential reports and the Tenant in
+recovery writes. Status reads health, Credential reports, Tenant and purge in
 [one store snapshot](ingester-persistence.md#credential-tenant-and-purge-schema-022)
-on every call, without caching them in serve. Resident `recall_status` and
-one-shot `recall status` use the same durable state and scoping; the CLI can
+on every call, without caching them in serve. Purge scalars use that same
+read-only transaction, with no independent purge read or lifecycle write on
+status. Resident `recall_status` and one-shot `recall status` use the same durable
+state and scoping; the CLI can
 read it while serve is down. The connectors block's fields and rendering are in
 [status.md, Connector deployment status](../reference/status.md#connector-deployment-status).
 Its design rules:
 
 - It lists enabled instances, sorted by name; one with no health row yet shows
   its name and whatever configured, counted or bound values it has. A Tenant
-  bound before the first health write appears even without Credentials.
+  bound before the first health write appears even without Credentials; a
+  stored purge is also preserved before health exists.
 - The `malformed_source` line is parsed from the stored detail by
   `ingest.HealthDetailLine`, beside the function that writes it; the detail
   text itself is not shown.
@@ -193,12 +196,19 @@ Its design rules:
   Slack returns its configured token-key name, JSONL none. Like thread
   windows, these names are captured at serve startup; one-shot CLI status
   reloads its own configuration.
+- Purge applicability comes from the source-neutral config accessor
+  `TakesCutoverPurge()` (Slack true, JSONL false), independently of health,
+  Tenant or Credentials. It is captured with the configured windows and names,
+  separately from the runner's `ExhaustiveLister` opt-in. An applicable instance
+  without a purge record shows `pending`; status does not create one. Purge
+  status adds no health or ingest-operationality rule. Fields and presence are
+  defined in the [purge contract](../reference/status.md#cutover-purge).
 - The DM-list warning comes from `connector_list_exclusions` in the
   same statement as the health row, so one read sees one write.
 - It carries no conversation identity. Credential reports and the DM-list
   warning can identify posters; a Tenant identifies the source account.
-  Only core's scoped admin result exposes these details, under the shared
-  [field policy](read-path-visibility.md#9-status).
+  Only core's scoped admin result exposes these details and the purge block,
+  under the shared [field policy](read-path-visibility.md#9-status).
 - It is omitted in open mode, under a config error (mode `undetermined`),
   with no enabled instance, and when the health read fails.
 

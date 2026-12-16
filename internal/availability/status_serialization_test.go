@@ -1352,6 +1352,7 @@ func TestStatusJSON_ConnectorHealthBlockShape(t *testing.T) {
 	}
 	credentialRecord := func(recorded bool) availability.ConnectorHealthRecord {
 		r := availability.ConnectorHealthRecord{
+			CutoverPurge:  &availability.ConnectorCutoverPurgeStatus{State: testkit.CutoverPurgeStatePending},
 			Credentials:   &credentials,
 			ThreadHorizon: testkit.ConnectorsSlackThreadHorizon, ThreadRereadWindow: testkit.ConnectorsSlackRereadWindow,
 			RescanWindow: testkit.ConnectorsSlackRescanWindow, RescanPeriod: testkit.ConnectorsSlackRescanPeriod,
@@ -1364,7 +1365,7 @@ func TestStatusJSON_ConnectorHealthBlockShape(t *testing.T) {
 	withLine := func(keys []string) []string {
 		return append(append([]string(nil), keys...), testkit.ConnectorFieldLine)
 	}
-	cases := []struct {
+	type connectorShapeCase struct {
 		name     string
 		rec      availability.ConnectorHealthRecord
 		wantKeys []string
@@ -1372,8 +1373,10 @@ func TestStatusJSON_ConnectorHealthBlockShape(t *testing.T) {
 		wantLine int
 		// wantWarning are the poster IDs the entry's DM-list warning
 		// must carry, nil for no warning key.
-		wantWarning []string
-	}{
+		wantWarning   []string
+		wantPurgeKeys []string
+	}
+	cases := []connectorShapeCase{
 		{
 			name:     "ok",
 			rec:      availability.ConnectorHealthRecord{Recorded: true, State: availability.ConnectorStateOK, LastSuccessfulCycleAt: serConnectorCycleAt},
@@ -1429,14 +1432,16 @@ func TestStatusJSON_ConnectorHealthBlockShape(t *testing.T) {
 			wantKeys: testkit.ConnectorKeysSucceededTenantAdmin,
 		},
 		{
-			name:     "admin_credentials_with_recorded_health",
-			rec:      credentialRecord(true),
-			wantKeys: testkit.ConnectorKeysSlackSucceededAdmin,
+			name:          "admin_credentials_with_recorded_health",
+			rec:           credentialRecord(true),
+			wantKeys:      testkit.ConnectorKeysSlackSucceededAdmin,
+			wantPurgeKeys: testkit.CutoverPurgeKeysPending,
 		},
 		{
-			name:     "admin_credentials_without_recorded_health",
-			rec:      credentialRecord(false),
-			wantKeys: testkit.ConnectorKeysSlackUnrecordedAdmin,
+			name:          "admin_credentials_without_recorded_health",
+			rec:           credentialRecord(false),
+			wantKeys:      testkit.ConnectorKeysSlackUnrecordedAdmin,
+			wantPurgeKeys: testkit.CutoverPurgeKeysPending,
 		},
 		{
 			// A success recorded in another zone is reported in UTC.
@@ -1459,6 +1464,24 @@ func TestStatusJSON_ConnectorHealthBlockShape(t *testing.T) {
 			wantKeys: testkit.ConnectorKeysSucceeded,
 		},
 	}
+	for _, purge := range []struct {
+		name  string
+		value availability.ConnectorCutoverPurgeStatus
+		keys  []string
+	}{
+		{"pending", availability.ConnectorCutoverPurgeStatus{State: testkit.CutoverPurgeStatePending}, testkit.CutoverPurgeKeysPending},
+		{"refused", availability.ConnectorCutoverPurgeStatus{State: testkit.CutoverPurgeStatePending, Note: "would delete all 3 stored conversations; check the Readers' workspace"}, testkit.CutoverPurgeKeysRefusedPending},
+		{"running", availability.ConnectorCutoverPurgeStatus{State: testkit.CutoverPurgeStateRunning, Conversations: new(int64(3))}, testkit.CutoverPurgeKeysRunning},
+		{"done", availability.ConnectorCutoverPurgeStatus{State: testkit.CutoverPurgeStateDone, Conversations: new(int64(3)), CompletedAt: &serConnectorCycleAt}, testkit.CutoverPurgeKeysDone},
+		{"done_zero", availability.ConnectorCutoverPurgeStatus{State: testkit.CutoverPurgeStateDone, Conversations: new(int64(0)), CompletedAt: &serConnectorCycleAt}, testkit.CutoverPurgeKeysDone},
+	} {
+		cases = append(cases, connectorShapeCase{
+			name:          "purge_" + purge.name + "_without_health",
+			rec:           availability.ConnectorHealthRecord{CutoverPurge: &purge.value},
+			wantKeys:      testkit.ConnectorKeysWithCutoverPurge(testkit.ConnectorKeysUnrecorded),
+			wantPurgeKeys: purge.keys,
+		})
+	}
 	var all []availability.ConnectorHealthRecord
 	for i, tc := range cases {
 		rec := tc.rec
@@ -1478,6 +1501,26 @@ func TestStatusJSON_ConnectorHealthBlockShape(t *testing.T) {
 				t.Fatalf("%s: want JSON object, got %T", label, block[0])
 			}
 			assertKeySet(t, label, e, tc.wantKeys)
+			if rec.CutoverPurge != nil {
+				p, ok := e[testkit.ConnectorFieldCutoverPurge].(map[string]any)
+				if !ok {
+					t.Fatalf("%s purge is %T, want object", label, e[testkit.ConnectorFieldCutoverPurge])
+				}
+				assertKeySet(t, label+".cutover_purge", p, tc.wantPurgeKeys)
+				want := rec.CutoverPurge
+				if p[testkit.CutoverPurgeFieldState] != want.State {
+					t.Fatalf("purge state = %v, want %q", p[testkit.CutoverPurgeFieldState], want.State)
+				}
+				if want.Note != "" && p[testkit.CutoverPurgeFieldNote] != want.Note {
+					t.Fatalf("purge note = %v, want %q", p[testkit.CutoverPurgeFieldNote], want.Note)
+				}
+				if want.Conversations != nil && p[testkit.CutoverPurgeFieldConversations] != float64(*want.Conversations) {
+					t.Fatalf("purge conversations = %v, want %d", p[testkit.CutoverPurgeFieldConversations], *want.Conversations)
+				}
+				if want.CompletedAt != nil && p[testkit.CutoverPurgeFieldCompletedAt] != want.CompletedAt.Format(time.RFC3339Nano) {
+					t.Fatalf("purge completion = %v, want %v", p[testkit.CutoverPurgeFieldCompletedAt], want.CompletedAt)
+				}
+			}
 			if rec.TenantID != "" && mustString(t, label, e, testkit.ConnectorFieldTenantID) != rec.TenantID {
 				t.Fatalf("%s: Tenant did not survive aggregation", label)
 			}
@@ -1697,11 +1740,23 @@ func TestStatusJSON_ConnectorJSONTagsAndWireValuesMatchTestkit(t *testing.T) {
 		testkit.ConnectorFieldCredentialsFailing,
 		testkit.ConnectorFieldTenantID,
 		testkit.ConnectorFieldDMListWarning,
+		testkit.ConnectorFieldCutoverPurge,
 	}
 	sort.Strings(got)
 	sort.Strings(want)
 	if strings.Join(got, ",") != strings.Join(want, ",") {
 		t.Fatalf("ConnectorStatus json keys = %v, want %v", got, want)
+	}
+	got = nil
+	typ = reflect.TypeOf(availability.ConnectorCutoverPurgeStatus{})
+	for i := 0; i < typ.NumField(); i++ {
+		got = append(got, strings.Split(typ.Field(i).Tag.Get("json"), ",")[0])
+	}
+	want = testkit.StatusKeysWith(testkit.CutoverPurgeKeysDone, testkit.CutoverPurgeFieldNote)
+	sort.Strings(got)
+	sort.Strings(want)
+	if !slices.Equal(got, want) {
+		t.Fatalf("ConnectorCutoverPurgeStatus json keys = %v, want %v", got, want)
 	}
 	got = nil
 	typ = reflect.TypeOf(availability.ConnectorCredentialStatus{})

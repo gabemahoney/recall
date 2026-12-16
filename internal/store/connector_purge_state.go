@@ -35,6 +35,31 @@ type ConnectorPurge struct {
 const connectorPurgeColumns = `instance, state, refused_at, refused_population_size,
 	fixed_at, conversation_count, completed_at`
 
+// listConnectorPurges reads only durable lifecycle scalars, using the status
+// caller's read snapshot. It never reads population or unfinished-set members.
+func listConnectorPurges(ctx context.Context, q queryer) ([]ConnectorPurge, error) {
+	rows, err := q.QueryContext(ctx, `SELECT `+connectorPurgeColumns+` FROM connector_purges ORDER BY instance ASC`)
+	if err != nil {
+		return nil, connectorPurgeError(ctx, "status read", err)
+	}
+	defer rows.Close()
+	var out []ConnectorPurge
+	for rows.Next() {
+		purge, err := scanConnectorPurge(rows)
+		if err != nil {
+			return nil, connectorPurgeError(ctx, "status read", err)
+		}
+		out = append(out, purge)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, connectorPurgeError(ctx, "status read", err)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, connectorPurgeError(ctx, "status read", err)
+	}
+	return out, nil
+}
+
 // GetConnectorPurge returns the record without requiring a health row.
 // ErrNotFound means initialization has never committed, not an empty population.
 func (s *Store) GetConnectorPurge(ctx context.Context, instance string) (ConnectorPurge, error) {

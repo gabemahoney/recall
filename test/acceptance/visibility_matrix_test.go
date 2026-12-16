@@ -2024,7 +2024,7 @@ func readRosterTenantStatus(t *testing.T, ctx context.Context, d *testkit.Matrix
 	var wantRows [][]string
 	if e.Admin() {
 		wantHeaders = 1
-		wantRows = [][]string{{testkit.JSONLInstance, testkit.StatusTenantID}}
+		wantRows = [][]string{{testkit.JSONLInstance, testkit.StatusTenantID, "-", "-", "-", "-"}}
 	}
 	if headers != wantHeaders || !reflect.DeepEqual(rows, wantRows) {
 		t.Errorf("roster Tenant table: %d headers, rows %v; want %d, %v", headers, rows, wantHeaders, wantRows)

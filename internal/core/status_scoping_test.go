@@ -83,6 +83,7 @@ import (
 	"math"
 	"reflect"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -473,9 +474,6 @@ func TestStatusScoping_CallerByStateTable(t *testing.T) {
 	// The zero audience retains metadata while withholding admin data.
 	for _, up := range upgrades {
 		prov := &visStatusProviderV{st: withConnectorHealthSS(up.st())}
-		if prov.st.SemanticSearch == nil && prov.st.CatchUp == nil {
-			continue
-		}
 		t.Run("zero audience/"+up.name, func(t *testing.T) {
 			got := core.Status(ctx, prov, core.StatusAudience{})
 			if !reflect.DeepEqual(got.SemanticSearch, prov.st.SemanticSearch) || !slices.Equal(got.QueryModesServed, modeStatusWantServedSS(stOpenSS, prov.st)) {
@@ -483,6 +481,8 @@ func TestStatusScoping_CallerByStateTable(t *testing.T) {
 			}
 			assertUpgradeSS(t, got, prov.st, false)
 			assertAdminOnlyConnectorFieldsSS(t, got, prov.st, false, false)
+			admin := core.Status(ctx, prov, enforced.d.StatusAudience(ctx, fx.h.Store, core.DeclareCaller(sec.strong.AdminSecret.Reveal())))
+			assertAdminOnlyConnectorFieldsSS(t, admin, withConnectorHealthSS(up.st()), true, false)
 		})
 	}
 
@@ -497,10 +497,14 @@ func TestStatusScoping_CallerByStateTable(t *testing.T) {
 					prov := &visStatusProviderV{st: withConnectorHealthSS(up.st())}
 					got := core.Status(ctx, prov, d.StatusAudience(ctx, fx.h.Store, c.declare(sec)))
 					want := fx.expectSS(st, c)
-					if !want.admin && !want.open {
+					if !want.admin {
 						// Reuse this exact provider after redaction, including in
 						// config-problem states where admin classification wins.
-						admin := core.Status(ctx, prov, st.d.StatusAudience(ctx, fx.h.Store, core.DeclareCaller(sec.strong.AdminSecret.Reveal())))
+						adminDeployment := st.d
+						if want.open {
+							adminDeployment = enforced.d
+						}
+						admin := core.Status(ctx, prov, adminDeployment.StatusAudience(ctx, fx.h.Store, core.DeclareCaller(sec.strong.AdminSecret.Reveal())))
 						assertCatchUpSS(t, admin, prov.st, true)
 						assertAdminOnlyConnectorFieldsSS(t, admin, prov.st, true, false)
 					}
@@ -530,9 +534,10 @@ func TestStatusScoping_CallerByStateTable(t *testing.T) {
 						for i := range expected.Connectors {
 							expected.Connectors[i].Credentials = nil
 							expected.Connectors[i].TenantID = ""
+							expected.Connectors[i].CutoverPurge = nil
 						}
 						if !reflect.DeepEqual(got, expected) {
-							t.Errorf("open-mode status differs beyond Credentials and Tenant\n got: %s\nwant: %s", statusJSONV(t, got), statusJSONV(t, expected))
+							t.Errorf("open-mode status differs beyond admin-only fields\n got: %s\nwant: %s", statusJSONV(t, got), statusJSONV(t, expected))
 						}
 						return
 					}
@@ -734,7 +739,7 @@ func modeStatusWantServedSS(stName string, prov availability.Status) []string {
 // carrying the request-accounting fields: the rate-limited flag, the
 // thread windows and the rescan window and period every caller
 // sees, and the Credentials with per-method request counts
-// that only admin sees; and a DM-list
+// and purge refusal/completion details that only admin sees; and a DM-list
 // warning, whose count every caller sees and whose poster IDs
 // only admin and open mode see.
 func withConnectorHealthSS(st availability.Status) availability.Status {
@@ -748,6 +753,15 @@ func withConnectorHealthSS(st availability.Status) availability.Status {
 		conns[i].Credentials = fixture.Credentials
 		if i == 0 {
 			conns[i].TenantID = testkit.StatusTenantID
+			conns[i].CutoverPurge = &availability.ConnectorCutoverPurgeStatus{
+				State: testkit.CutoverPurgeStatePending,
+				Note:  "would delete all 19 stored conversations; check the Readers' workspace",
+			}
+		} else {
+			conns[i].CutoverPurge = &availability.ConnectorCutoverPurgeStatus{
+				State: testkit.CutoverPurgeStateDone, Conversations: new(int64(19)),
+				CompletedAt: new(time.Date(2026, 3, 4, 12, 1, 2, 0, time.UTC)),
+			}
 		}
 		conns[i].CredentialCount, conns[i].CredentialsFailing = fixture.CredentialCount, fixture.CredentialsFailing
 		conns[i].DMListWarning = &availability.ConnectorDMListWarning{BotCount: 2, PosterIDs: []string{
@@ -758,7 +772,7 @@ func withConnectorHealthSS(st availability.Status) availability.Status {
 	return st
 }
 
-// withoutAdminOnlySS returns a copy of conns with no request counts and
+// withoutAdminOnlySS returns a copy of conns without Credentials, Tenant or purge and
 // each DM-list warning's poster IDs dropped (its count kept).
 func withoutAdminOnlySS(conns []availability.ConnectorStatus) []availability.ConnectorStatus {
 	out := make([]availability.ConnectorStatus, len(conns))
@@ -766,6 +780,7 @@ func withoutAdminOnlySS(conns []availability.ConnectorStatus) []availability.Con
 	for i := range out {
 		out[i].Credentials = nil
 		out[i].TenantID = ""
+		out[i].CutoverPurge = nil
 		if w := out[i].DMListWarning; w != nil {
 			out[i].DMListWarning = &availability.ConnectorDMListWarning{BotCount: w.BotCount}
 		}
@@ -773,9 +788,8 @@ func withoutAdminOnlySS(conns []availability.ConnectorStatus) []availability.Con
 	return out
 }
 
-// assertAdminOnlyConnectorFieldsSS checks the connector entries'
-// admin-only Credentials and Tenant, and the existing DM-list scoping. Open
-// mode keeps the DM-list poster IDs but withholds Credentials and Tenant.
+// assertAdminOnlyConnectorFieldsSS checks Credentials, Tenant and purge
+// withholding, including raw JSON, and the existing DM-list scoping.
 func assertAdminOnlyConnectorFieldsSS(t *testing.T, got, prov availability.Status, admin, open bool) {
 	t.Helper()
 	if len(got.Connectors) != len(prov.Connectors) || len(prov.Connectors) == 0 {
@@ -802,6 +816,21 @@ func assertAdminOnlyConnectorFieldsSS(t *testing.T, got, prov availability.Statu
 		}
 		if _, present := fields[testkit.ConnectorFieldCredentials]; present != admin {
 			t.Fatalf("connector %s credentials present = %t, admin = %t", c.Name, present, admin)
+		}
+		wantPurge := prov.Connectors[i].CutoverPurge
+		if !admin {
+			wantPurge = nil
+		}
+		if _, present := fields[testkit.ConnectorFieldCutoverPurge]; present != (wantPurge != nil) || !reflect.DeepEqual(c.CutoverPurge, wantPurge) {
+			t.Fatalf("connector %s purge = %+v, present = %t; want %+v", c.Name, c.CutoverPurge, present, wantPurge)
+		}
+		if !admin {
+			whole := statusJSONV(t, got)
+			for _, detail := range []string{testkit.ConnectorFieldCutoverPurge, testkit.CutoverPurgeFieldCompletedAt, prov.Connectors[i].CutoverPurge.Note} {
+				if detail != "" && strings.Contains(whole, detail) {
+					t.Fatal("non-admin status leaks a purge field or refusal note")
+				}
+			}
 		}
 		wantTenant := prov.Connectors[i].TenantID
 		if !admin {

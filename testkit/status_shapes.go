@@ -475,6 +475,10 @@ const (
 	// ConnectorFieldTenantID is the durable native Tenant. Present only for
 	// admin and a bound instance, independently of health and Credentials.
 	ConnectorFieldTenantID = "tenant_id"
+	// ConnectorFieldCutoverPurge is present for admin on each applicable
+	// instance, even before health, Credentials or a Tenant are recorded.
+	// Every other audience and non-applicable kinds, including JSONL, omit it.
+	ConnectorFieldCutoverPurge = "cutover_purge"
 	// These aggregate counts are present for every audience, including zero,
 	// when the instance has configured Credentials; otherwise both are absent.
 	ConnectorFieldCredentialCount    = "credential_count"
@@ -487,6 +491,27 @@ const (
 	// included; keys DMListWarningKeys, or DMListWarningKeysAdmin for
 	// admin.
 	ConnectorFieldDMListWarning = "dm_list_warning"
+)
+
+// Cutover Purge field names and lifecycle wire values. Match
+// availability.ConnectorCutoverPurgeStatus; counts and times are persisted.
+const (
+	CutoverPurgeFieldState         = "state"
+	CutoverPurgeFieldNote          = "note"
+	CutoverPurgeFieldConversations = "conversations"
+	CutoverPurgeFieldCompletedAt   = "completed_at"
+	CutoverPurgeStatePending       = "pending"
+	CutoverPurgeStateRunning       = "running"
+	CutoverPurgeStateDone          = "done"
+)
+
+// Each set is the exact nested shape for that lifecycle form. Running and
+// done include conversations even for zero; only done has completed_at.
+var (
+	CutoverPurgeKeysPending        = []string{CutoverPurgeFieldState}
+	CutoverPurgeKeysRefusedPending = StatusKeysWith(CutoverPurgeKeysPending, CutoverPurgeFieldNote)
+	CutoverPurgeKeysRunning        = StatusKeysWith(CutoverPurgeKeysPending, CutoverPurgeFieldConversations)
+	CutoverPurgeKeysDone           = StatusKeysWith(CutoverPurgeKeysRunning, CutoverPurgeFieldCompletedAt)
 )
 
 // DM-list warning field names (the object at
@@ -541,7 +566,7 @@ var (
 // for absence checks across shared status, CLI JSON and MCP.
 var (
 	ConnectorKeysCredentialCounts = []string{ConnectorFieldCredentialCount, ConnectorFieldCredentialsFailing}
-	ConnectorAdminOnlyKeys        = []string{ConnectorFieldCredentials, ConnectorFieldTenantID}
+	ConnectorAdminOnlyKeys        = []string{ConnectorFieldCredentials, ConnectorFieldTenantID, ConnectorFieldCutoverPurge}
 	CredentialDetailKeys          = []string{CredentialFieldKey, CredentialFieldState, CredentialFieldPosterID,
 		CredentialFieldDuplicateOf, CredentialFieldNeededScope, CredentialFieldRequestCounts}
 )
@@ -633,6 +658,13 @@ func ConnectorKeysWithTenant(adminKeys []string) []string {
 	return StatusKeysWith(adminKeys, ConnectorFieldTenantID)
 }
 
+// ConnectorKeysWithCutoverPurge adds the applicable kind's purge block to an
+// admin key set, independently of health, Credential and Tenant presence.
+// The input remains the shape for a non-applicable or non-admin entry.
+func ConnectorKeysWithCutoverPurge(adminKeys []string) []string {
+	return StatusKeysWith(adminKeys, ConnectorFieldCutoverPurge)
+}
+
 var (
 	ConnectorKeysUnrecordedTenantAdmin = ConnectorKeysWithTenant(ConnectorKeysUnrecorded)
 	ConnectorKeysSucceededTenantAdmin  = ConnectorKeysWithTenant(ConnectorKeysSucceeded)
@@ -663,7 +695,7 @@ var ConnectorKeysSlackSettings = StatusKeysWith(ConnectorKeysThreadWindows, Conn
 // Slack instance entry key sets, composed from the
 // per-instance sets above. Every caller's set carries the thread
 // windows and the rescan window and period (ConnectorKeysSlackSettings);
-// the Admin variants add the configured Credentials, which every other
+// the Admin variants add configured Credentials and Cutover Purge, which every other
 // audience is denied, even in disabled mode. These sets describe unbound
 // instances; use ConnectorKeysWithTenant for a bound admin entry. None has the retired
 // instance-level request_counts key. A Slack instance whose last cycle succeeded
@@ -672,18 +704,18 @@ var ConnectorKeysSlackSettings = StatusKeysWith(ConnectorKeysThreadWindows, Conn
 // limited, ConnectorKeysSlackRateLimited.
 var (
 	ConnectorKeysSlackSucceeded        = StatusKeysWith(StatusKeysWith(ConnectorKeysSucceeded, ConnectorKeysSlackSettings...), ConnectorKeysCredentialCounts...)
-	ConnectorKeysSlackSucceededAdmin   = StatusKeysWith(ConnectorKeysSlackSucceeded, ConnectorFieldCredentials)
+	ConnectorKeysSlackSucceededAdmin   = ConnectorKeysWithCutoverPurge(StatusKeysWith(ConnectorKeysSlackSucceeded, ConnectorFieldCredentials))
 	ConnectorKeysSlackRateLimited      = StatusKeysWith(ConnectorKeysSlackSucceeded, ConnectorFieldRateLimited)
-	ConnectorKeysSlackRateLimitedAdmin = StatusKeysWith(ConnectorKeysSlackRateLimited, ConnectorFieldCredentials)
+	ConnectorKeysSlackRateLimitedAdmin = ConnectorKeysWithCutoverPurge(StatusKeysWith(ConnectorKeysSlackRateLimited, ConnectorFieldCredentials))
 	ConnectorKeysSlackUnrecorded       = StatusKeysWith(StatusKeysWith(ConnectorKeysUnrecorded, ConnectorKeysSlackSettings...), ConnectorKeysCredentialCounts...)
-	ConnectorKeysSlackUnrecordedAdmin  = StatusKeysWith(ConnectorKeysSlackUnrecorded, ConnectorFieldCredentials)
+	ConnectorKeysSlackUnrecordedAdmin  = ConnectorKeysWithCutoverPurge(StatusKeysWith(ConnectorKeysSlackUnrecorded, ConnectorFieldCredentials))
 
 	// ConnectorKeysSlackDMListWarning is ConnectorKeysSlackSucceeded
 	// with the DM-list warning, which every caller sees (its inner keys
 	// are DMListWarningKeys); ConnectorKeysSlackDMListWarningAdmin adds
-	// Credentials and has DMListWarningKeysAdmin inside the warning.
+	// Credentials and Cutover Purge and has DMListWarningKeysAdmin inside the warning.
 	ConnectorKeysSlackDMListWarning      = StatusKeysWith(ConnectorKeysSlackSucceeded, ConnectorFieldDMListWarning)
-	ConnectorKeysSlackDMListWarningAdmin = StatusKeysWith(ConnectorKeysSlackDMListWarning, ConnectorFieldCredentials)
+	ConnectorKeysSlackDMListWarningAdmin = ConnectorKeysWithCutoverPurge(StatusKeysWith(ConnectorKeysSlackDMListWarning, ConnectorFieldCredentials))
 )
 
 // Connector ingest-path reasons, matching
@@ -750,9 +782,10 @@ func ConnectorTableWithCredentials(columns []string) []string {
 var ConnectorReaderTableColumns = []string{"CONNECTOR", "KEY", "STATE", "POSTER", "NOTE"}
 
 // ConnectorInstanceTableColumns is admin's per-instance header after the
-// request table. Each bound instance contributes one row in connector order;
-// no bound instance means no table. Non-admin status has no eligible rows.
-var ConnectorInstanceTableColumns = []string{"CONNECTOR", "TENANT"}
+// request table. Each instance with a Tenant or Cutover Purge contributes one
+// row in connector order; no eligible instance means no table. Non-admin
+// status has no eligible rows. Missing values use ConnectorTableEmptyCell.
+var ConnectorInstanceTableColumns = []string{"CONNECTOR", "TENANT", "PURGE", "PURGE_CONVERSATIONS", "PURGE_COMPLETED", "PURGE_NOTE"}
 
 // ConnectorTableColumnsThreadWindows is the connector table header when
 // some entry carries the thread windows or the rate-limited flag and no

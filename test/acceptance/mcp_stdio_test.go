@@ -110,6 +110,7 @@ import (
 	"github.com/gabemahoney/recall/internal/config"
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/coretype"
+	"github.com/gabemahoney/recall/internal/ingest"
 	"github.com/gabemahoney/recall/internal/mcp"
 	"github.com/gabemahoney/recall/testkit"
 )
@@ -746,25 +747,39 @@ func readRawMCPStatusUntilProbesAnswer(t *testing.T, ctx context.Context, transp
 func TestMCPStdio_SlackCredentialStatusParity(t *testing.T) {
 	t.Parallel()
 	for _, mode := range []struct {
-		name       string
-		visibility testkit.VisibilityFixture
+		name                         string
+		visibility                   testkit.VisibilityFixture
+		persisted, disabled, refused bool
 	}{
-		{"enforced", testkit.VisibilityEmpty()},
-		{"disabled", testkit.VisibilityDisabled()},
+		{name: "enforced", visibility: testkit.VisibilityEmpty()},
+		{name: "disabled", visibility: testkit.VisibilityDisabled()},
+		{name: "enforced done", persisted: true},
+		{name: "disabled done", persisted: true, disabled: true},
+		{name: "enforced refusal", persisted: true, refused: true},
+		{name: "disabled refusal", persisted: true, disabled: true, refused: true},
 	} {
 		t.Run(mode.name, func(t *testing.T) {
 			t.Parallel()
-			srv := startSlackStatusServe(t, connectorServeEnv(t), mode.visibility, testkit.StatusTenantID, testkit.SlackCycleInterval(dmListWarningCycleInterval))
-			callers := slackStatusCallers(t, srv)
+			var srv *testkit.SlackServe
+			var callers []slackStatusCaller
+			var purge *availability.ConnectorCutoverPurgeStatus
+			state := testkit.ConnectorStateOK
+			if mode.persisted {
+				srv, callers, purge = startPersistedPurgeStatusServe(t, mode.disabled, mode.refused)
+				state = string(ingest.ClassAuth)
+			} else {
+				srv = startSlackStatusServe(t, connectorServeEnv(t), mode.visibility, testkit.StatusTenantID, testkit.SlackCycleInterval(dmListWarningCycleInterval))
+				callers = slackStatusCallers(t, srv)
+			}
 			waitSlackEntry(t, t.Context(), srv, callers[0].caller, "successful cycle with all request counts committed", func(e availability.ConnectorStatus) bool {
 				counts := requestCountsOf(t, availability.Status{Connectors: []availability.ConnectorStatus{e}}, e.Name, testkit.SecretsTokenKey)
-				return e.State == testkit.ConnectorStateOK && len(counts) > 0 && maps.Equal(counts, srv.Fake.Counts())
+				return e.State == state && (mode.persisted || len(counts) > 0) && maps.Equal(counts, srv.Fake.Counts())
 			})
-			ctx, cancel := context.WithTimeout(t.Context(), connectorServeTimeout)
-			defer cancel()
 			for _, c := range callers {
 				t.Run(c.name, func(t *testing.T) {
-					view := slackStatusView{state: testkit.ConnectorStateOK, keys: testkit.ConnectorKeysSlackSucceeded,
+					ctx, cancel := context.WithTimeout(t.Context(), connectorServeTimeout)
+					defer cancel()
+					view := slackStatusView{state: state, keys: testkit.ConnectorKeysSlackSucceeded, purge: purge,
 						tenantID: testkit.StatusTenantID,
 						horizon:  slackStatusHorizon, reread: slackStatusReread,
 						rescanWindow: slackStatusDefaultRescanWindow, rescanPeriod: slackStatusDefaultRescanPeriod}
@@ -788,6 +803,7 @@ func TestMCPStdio_SlackCredentialStatusParity(t *testing.T) {
 					}, func(form string, raw []byte) {
 						assertSlackCredentialSample(t, form, raw, c.admin)
 						assertStatusTenantSample(t, form, raw, c.admin, testkit.StatusTenantID)
+						assertStatusPurgeSample(t, form, raw, c.admin, purge)
 					}, srv.FakeToken, srv.Secrets.AdminSecret)
 					statuses := map[string]availability.Status{testkit.StatusSurfaceCLI: cli}
 					for form, raw := range payloads {

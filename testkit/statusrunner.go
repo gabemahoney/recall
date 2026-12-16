@@ -277,7 +277,8 @@ func StatusCaller(ctx context.Context, h *ServeHarness, c SurfaceCaller) (map[st
 // conversation row's column, named by the row's reference (for example
 // "conversations[ref=work:C0EXAMPLE01].stored_count"), and the Topic
 // block (compared exactly, with no tolerance; for example
-// "topics.not_yet_searchable") — so the
+// "topics.not_yet_searchable"), and each Cutover Purge field (including exact
+// completion time, with no age tolerance) — so the
 // diagnostic tells the operator exactly what to fix.
 func CheckStatusEquivalence(statuses map[string]availability.Status) error {
 	if len(statuses) == 0 {
@@ -512,6 +513,7 @@ func (w *statusDiffWalker) connectors(path string, a, b []availability.Connector
 		w.quoted(p+ConnectorFieldRescanWindow, a[i].RescanWindow, b[i].RescanWindow)
 		w.quoted(p+ConnectorFieldRescanPeriod, a[i].RescanPeriod, b[i].RescanPeriod)
 		w.quoted(p+ConnectorFieldTenantID, a[i].TenantID, b[i].TenantID)
+		w.cutoverPurge(p+ConnectorFieldCutoverPurge, a[i].CutoverPurge, b[i].CutoverPurge)
 		for _, field := range []struct {
 			key  string
 			a, b *int
@@ -530,6 +532,21 @@ func (w *statusDiffWalker) connectors(path string, a, b []availability.Connector
 			w.quotedList(d+DMListWarningFieldPosterIDs, a[i].DMListWarning.PosterIDs, b[i].DMListWarning.PosterIDs)
 		}
 	}
+}
+
+// cutoverPurge compares both optional-field presence and persisted values.
+// Completion is an exact instant, never an age measured during the request.
+func (w *statusDiffWalker) cutoverPurge(path string, a, b *availability.ConnectorCutoverPurgeStatus) {
+	if !w.presence(path, a != nil, b != nil) {
+		return
+	}
+	p := path + "."
+	w.quoted(p+CutoverPurgeFieldState, a.State, b.State)
+	w.quoted(p+CutoverPurgeFieldNote, a.Note, b.Note)
+	if w.presence(p+CutoverPurgeFieldConversations, a.Conversations != nil, b.Conversations != nil) {
+		w.str(p+CutoverPurgeFieldConversations, fmt.Sprint(*a.Conversations), fmt.Sprint(*b.Conversations))
+	}
+	w.timePtr(p+CutoverPurgeFieldCompletedAt, a.CompletedAt, b.CompletedAt)
 }
 
 // credentials compares configured order, names, state, identity and notes

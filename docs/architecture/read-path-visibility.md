@@ -367,7 +367,7 @@ tiers, fields and shapes are in
   count is exactly its rows: conversations of its visible set the connector
   currently includes. [Per-instance health](ingester-serve.md#health-is-durable-state)
   carries no conversation identity. Its Credential counts are public;
-  Credential details and the Tenant ID are admin-only.
+  Credential details, the Tenant ID and Cutover Purge status are admin-only.
 - **Status always answers.** An unresolvable declaration reads
   `not_recognized` with no rows (every row in disabled mode); a failed row read
   gives no rows for everyone. Neither failure ever yields more.
@@ -377,18 +377,20 @@ tiers, fields and shapes are in
   audience. An accepted caller's rows use the gate's visible set (§2b), and
   `lag` and snapshot age use `Deployment.Clock`.
 - **Admin-only fields are selected in one place,** `withholdAdminOnly`.
-  Before CLI or MCP rendering, every non-admin audience, including refused,
-  undeclared, disabled mode, open mode and the zero audience, loses each
-  instance's `tenant_id` and entire `credentials` array: names, report states,
-  poster identities, duplicate/scope notes and request counts. The
+  Before CLI or MCP rendering, every non-admin audience, including accepted,
+  refused, undeclared, disabled mode, open mode and the zero/unclassified
+  audience, loses each instance's `tenant_id`, whole `cutover_purge` block and entire
+  `credentials` array: names, report states, poster identities, duplicate/scope
+  notes and request counts. The [purge contract](../reference/status.md#cutover-purge)
+  defines its fields. The
   aggregate `credential_count` and `credentials_failing` remain public
   ([field and table shapes](../reference/status.md#connector-deployment-status)).
   Outside open mode, this selection also withholds the upgrade counts (and
   an upgrade-derived reason, which falls back to `upgrade in progress`),
   each row's `lag`, and `dm_list_warning.poster_ids`. Those IDs would reveal
   that the token owner's DMs with those bots exist. Open mode keeps its
-  unrelated fields; connector-free responses acquire no Tenant data. The read
-  gate passes the caller's audience to query and ingest refusals, so one
+  unrelated fields; connector-free responses acquire no connector block.
+  The read gate passes the caller's audience to query and ingest refusals, so one
   classification redacts their upgrade counts too.
 - **The Topic block is decided by the Topic classification,** not by
   `withholdAdminOnly`: an owner or admin gets it in enforced and disabled modes
@@ -397,7 +399,9 @@ tiers, fields and shapes are in
   error. Owner and admin differ by shape; only admin's carries re-embed phase
   progress. It is read in one bounded recovering probe and a failure omits it
   ([topics-reads.md §18](topics-reads.md#18-status-figures)).
-- **The provider's status is never mutated:** scoping works on a copy.
+- **The provider's status is never mutated:** scoping copies the connector
+  slice before clearing admin-only fields, preserving later admin reads from
+  the same provider.
 
 ## 9a. Membership reads
 

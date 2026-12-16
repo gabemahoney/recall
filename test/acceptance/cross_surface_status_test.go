@@ -150,7 +150,9 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"reflect"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -159,6 +161,7 @@ import (
 
 	"github.com/gabemahoney/recall/internal/availability"
 	"github.com/gabemahoney/recall/internal/config"
+	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/coretype"
 	"github.com/gabemahoney/recall/internal/ident"
 	"github.com/gabemahoney/recall/internal/ingest"
@@ -1422,6 +1425,132 @@ func startSlackStatusServe(t *testing.T, env []string, v testkit.VisibilityFixtu
 	return srv
 }
 
+// Persist through core before serving. One synthetic conversation has no
+// messages; the existing status population remains available for caller reads.
+func seedStatusPurge(t *testing.T, dir string, refused bool) *availability.ConnectorCutoverPurgeStatus {
+	t.Helper()
+	s, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	testkit.RecordTopicTx(t, s)
+	defer func() {
+		if err := s.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	at := time.Date(2025, 2, 3, 4, 5, 6, 0, time.UTC)
+	clock := testkit.NewTestClock(at)
+	s.SetClock(clock.Now)
+	s.SetTopicSleep(func(ctx context.Context, d time.Duration) error {
+		clock.Sleep(ctx, d)
+		return ctx.Err()
+	})
+	cc, err := core.NewConnectorCore(core.NewIngestSink(s), core.WithConnectorClock(clock))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ci, err := cc.Instance(testkit.ConnectorsInstanceWork)
+	if err != nil {
+		t.Fatal(err)
+	}
+	existing, err := ci.Conversations(t.Context())
+	if err != nil || len(existing) == 0 {
+		t.Fatalf("purge premise: existing population missing (err %v)", err)
+	}
+	var keep []ingest.Conversation
+	var ids []string
+	for _, c := range existing {
+		keep = append(keep, ingest.Conversation{ID: c.NativeID, Name: c.Name, Kind: ingest.ConversationKind(c.Kind)})
+		ids = append(ids, c.NativeID)
+	}
+	const removed = int64(1)
+	if err := ci.UpsertConversation(t.Context(), ingest.Conversation{ID: "purge-status-removed", Kind: ingest.ConversationPublicChannel}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ci.EnsurePurge(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	listed, listingIDs := keep, ids
+	if refused {
+		listed, listingIDs = nil, nil
+	}
+	if err := ci.SyncConversations(t.Context(), listed); err != nil {
+		t.Fatal(err)
+	}
+	p, err := ci.FixPurge(t.Context(), listingIDs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if refused {
+		population := removed + int64(len(existing))
+		if p.State != core.ConnectorPurgePending || p.RefusedPopulationSize != population {
+			t.Fatalf("refusal premise: %+v", p)
+		}
+		// Restore ordinary visibility without re-evaluating the standing refusal.
+		if err := ci.SyncConversations(t.Context(), keep); err != nil {
+			t.Fatal(err)
+		}
+		return &availability.ConnectorCutoverPurgeStatus{State: testkit.CutoverPurgeStatePending,
+			Note: fmt.Sprintf("would delete all %d stored conversations; check the Readers' workspace", population)}
+	}
+	if p.State != core.ConnectorPurgeRunning || p.ConversationCount != removed {
+		t.Fatalf("fixed-set premise: %+v", p)
+	}
+	if err := ci.ResumePurge(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	completed := clock.Now().UTC().Truncate(time.Second)
+	p, found, err := ci.Purge(t.Context())
+	if err != nil || !found || p.State != core.ConnectorPurgeDone || p.ConversationCount != removed || !p.CompletedAt.Equal(completed) {
+		t.Fatalf("completed purge premise: %+v, found %t (err %v)", p, found, err)
+	}
+	count := removed
+	return &availability.ConnectorCutoverPurgeStatus{State: testkit.CutoverPurgeStateDone, Conversations: &count, CompletedAt: &completed}
+}
+
+// Reuse the configured status population for caller classification. The
+// existing Slack harness's missing-token option prevents any listing, so a
+// seeded refusal remains stable even after Slack implements ExhaustiveLister.
+func startPersistedPurgeStatusServe(t *testing.T, disabled, refused bool) (*testkit.SlackServe, []slackStatusCaller, *availability.ConnectorCutoverPurgeStatus) {
+	t.Helper()
+	v := testkit.VisibilityPresent("purge status callers", testkit.VisibilitySpec{
+		Enforce:      testkit.JSONLBool(!disabled),
+		HumanCallers: []string{testkit.JSONLPosterID(testkit.JSONLHuman), testkit.JSONLPosterID(testkit.JSONLAuthorOnlyPoster)},
+	})
+	d := testkit.StartStatusDeployment(t, testkit.MatrixOptions{NoStart: true, Visibility: &v})
+	purge := seedStatusPurge(t, d.StateDir, refused)
+	testkit.PrepareStatusTenant(t, d.StateDir, testkit.ConnectorsInstanceWork, testkit.StatusTenantID)
+	srv, err := testkit.StartSlackServe(t, testkit.SlackServeOptions{
+		Serve:    testkit.ServeOptions{StateDir: d.StateDir, Env: connectorServeEnv(t), Visibility: &v},
+		NoToken:  true,
+		Instance: []testkit.SlackInstanceOption{testkit.SlackThreadHorizon(slackStatusHorizon), testkit.SlackThreadRereadWindow(slackStatusReread), testkit.SlackCycleInterval(dmListWarningCycleInterval)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.Secrets = srv.Secrets
+	var callers []slackStatusCaller
+	// The visibility matrix owns each roster member's visible-set semantics;
+	// this binding check sends every roster declaration through all surfaces.
+	for _, e := range append(slices.Clone(testkit.CallerRoster), testkit.CallerRosterNotRecognized...) {
+		c := slackStatusCaller{name: e.Name, caller: d.Caller(e), admin: e.Admin()}
+		switch e.Declares {
+		case testkit.RosterDeclaresAdmin:
+			c.bridge = declareNamedVar(d.Secrets.AdminSecret.Reveal())
+		case testkit.RosterDeclaresWrongSecret:
+			c.bridge = declareLiteral(d.WrongSecretValue().Reveal())
+		case testkit.RosterDeclaresPoster:
+			c.bridge = declareLiteral(e.Poster)
+		}
+		callers = append(callers, c)
+	}
+	last := callers[0]
+	last.name = "admin after all other callers"
+	callers = append(callers, last)
+	return srv, callers, purge
+}
+
 // waitSlackEntry polls admin's CLI status until the instance's entry
 // satisfies ok, for up to slackCycleWaitTimeout. It fails naming what
 // ended the wait: its own timeout, or ctx ending first.
@@ -1461,7 +1590,8 @@ type slackStatusView struct {
 	state       string
 	rateLimited bool
 	keys        []string
-	tenantID    string // stored binding; visible only to admin
+	tenantID    string                                    // stored binding; visible only to admin
+	purge       *availability.ConnectorCutoverPurgeStatus // nil expects initial pending
 	// horizon and reread are the thread horizon and D the instance
 	// shows.
 	horizon, reread time.Duration
@@ -1513,28 +1643,30 @@ func readJSONStatusUntilProbesAnswer(t *testing.T, ctx context.Context, h *testk
 // inferred from the output being checked.
 func readJSONStatusChecked(t *testing.T, ctx context.Context, h *testkit.ServeHarness, c testkit.SurfaceCaller, name string, check func(string, []byte), secrets ...testkit.TestSecret) map[string][]byte {
 	t.Helper()
+	checkSample := func(surface string, b []byte) {
+		var st *availability.Status
+		if err := json.Unmarshal(b, &st); err != nil || st == nil {
+			t.Fatalf("%s status (%s): expected a JSON object (err %v)", surface, name, err)
+		}
+		if check != nil {
+			check(surface, b)
+		}
+	}
 	raw, _ := untilProbesAnswer(t, ctx, func() (map[string][]byte, error) {
 		cli, err := testkit.RunCLIStatusOutputCaller(ctx, h, true, c)
 		testkit.AssertNoSecrets(t, "CLI status ("+name+")", cli, secrets...)
 		if err != nil {
 			t.Fatalf("recall status --json (%s): %v", name, err)
 		}
+		// Validate the sample before the next bounded surface call ages it.
+		checkSample(testkit.StatusSurfaceCLI, cli)
 		text, err := testkit.RunMCPStatusTextCaller(ctx, h, c)
 		testkit.AssertNoSecrets(t, "MCP status ("+name+")", []byte(text), secrets...)
 		if err != nil {
 			t.Fatalf("recall_status (%s): %v", name, err)
 		}
-		raw := map[string][]byte{testkit.StatusSurfaceCLI: cli, testkit.StatusSurfaceMCP: []byte(text)}
-		for surface, b := range raw {
-			var st *availability.Status
-			if err := json.Unmarshal(b, &st); err != nil || st == nil {
-				t.Fatalf("%s status (%s): expected a JSON object (err %v)", surface, name, err)
-			}
-			if check != nil {
-				check(surface, b)
-			}
-		}
-		return raw, nil
+		checkSample(testkit.StatusSurfaceMCP, []byte(text))
+		return map[string][]byte{testkit.StatusSurfaceCLI: cli, testkit.StatusSurfaceMCP: []byte(text)}, nil
 	}, func(raw map[string][]byte, _ error) string {
 		statuses := map[string]availability.Status{}
 		for surface, b := range raw {
@@ -1639,7 +1771,7 @@ func assertSlackCredentialSample(t *testing.T, what string, raw []byte, admin bo
 
 // readSlackCredentialStdio uses the shared raw MCP status reader on one bridge
 // to the held Slack deployment, checking both forms before retry classification.
-func readSlackCredentialStdio(t *testing.T, ctx context.Context, srv *testkit.SlackServe, c slackStatusCaller, tenant string) map[string][]byte {
+func readSlackCredentialStdio(t *testing.T, ctx context.Context, srv *testkit.SlackServe, c slackStatusCaller, tenant string, purge *availability.ConnectorCutoverPurgeStatus) map[string][]byte {
 	t.Helper()
 	bridge := spawnRawBridge(t, srv.StateDir, srv.MCPPort, c.bridge)
 	defer func() { _ = bridge.conn.Close() }()
@@ -1648,7 +1780,281 @@ func readSlackCredentialStdio(t *testing.T, ctx context.Context, srv *testkit.Sl
 	}, func(form string, raw []byte) {
 		assertSlackCredentialSample(t, form, raw, c.admin)
 		assertStatusTenantSample(t, form, raw, c.admin, tenant)
+		assertStatusPurgeSample(t, form, raw, c.admin, purge)
 	}, srv.FakeToken, srv.Secrets.AdminSecret)
+}
+
+// Check presence on raw JSON before decoding can collapse null into absence.
+// A nil expectation is the applicable kind's initial pending block.
+func assertStatusPurgeSample(t *testing.T, what string, raw []byte, admin bool, want *availability.ConnectorCutoverPurgeStatus) {
+	t.Helper()
+	if want == nil {
+		want = &availability.ConnectorCutoverPurgeStatus{State: testkit.CutoverPurgeStatePending}
+	}
+	var top struct {
+		Connectors []map[string]json.RawMessage `json:"connectors"`
+	}
+	if err := json.Unmarshal(raw, &top); err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range top.Connectors {
+		value, present := entry[testkit.ConnectorFieldCutoverPurge]
+		if present != admin {
+			t.Fatalf("%s: purge key present %t, want %t", what, present, admin)
+		}
+		if !present {
+			continue
+		}
+		keys := testkit.CutoverPurgeKeysPending
+		switch {
+		case want.CompletedAt != nil:
+			keys = testkit.CutoverPurgeKeysDone
+		case want.Conversations != nil:
+			keys = testkit.CutoverPurgeKeysRunning
+		case want.Note != "":
+			keys = testkit.CutoverPurgeKeysRefusedPending
+		}
+		assertJSONKeys(t, what+" purge", value, "", keys)
+		var got *availability.ConnectorCutoverPurgeStatus
+		if err := json.Unmarshal(value, &got); err != nil || !reflect.DeepEqual(got, want) {
+			t.Fatalf("%s: purge = %+v, want %+v (err %v)", what, got, want, err)
+		}
+	}
+	if !admin {
+		assertNoneOf(t, what, string(raw), []string{`"` + testkit.ConnectorFieldCutoverPurge + `"`})
+		assertNoPurgeValues(t, what, raw, want)
+	}
+}
+
+// Scan the whole response, leaving unknown fields and all free text intact.
+// Public numeric fields are checked in their own locations before masking,
+// because a snapshot age or public count can equal even a one-row purge.
+func assertNoPurgeValues(t *testing.T, what string, raw []byte, want *availability.ConnectorCutoverPurgeStatus) {
+	t.Helper()
+	if want == nil {
+		return
+	}
+	for _, value := range []string{want.Note, func() string {
+		if want.CompletedAt != nil {
+			return want.CompletedAt.Format(time.RFC3339)
+		}
+		return ""
+	}()} {
+		if value != "" {
+			assertNoneOf(t, what, string(raw), []string{value})
+		}
+	}
+	count := ""
+	if want.Conversations != nil {
+		count = strconv.FormatInt(*want.Conversations, 10)
+	} else if want.Note != "" {
+		// The refusal's persisted population is also private when echoed
+		// outside the note. Its complete text was checked above.
+		words := strings.Fields(want.Note)
+		if len(words) > 3 {
+			count = words[3]
+		}
+	}
+	if count != "" {
+		masked, err := purgeCountScanInput(raw, time.Now())
+		if err != nil {
+			t.Fatalf("%s: public status fields: %v", what, err)
+		}
+		masked = redactionUnrelated[0].ReplaceAll(masked, []byte("#"))
+		masked = regexp.MustCompile(regexp.QuoteMeta(os.TempDir())+`[^\s"']*`).ReplaceAll(masked, []byte("#"))
+		// Match a complete numeric token, not a digit in an identity,
+		// duration or larger number. Reasons and unknown numeric fields
+		// still expose a standalone count in any part of the response.
+		if regexp.MustCompile(`(^|[^[:alnum:]_])` + regexp.QuoteMeta(count) + `([^[:alnum:]_]|$)`).Match(masked) {
+			t.Errorf("%s contains the private purge count outside public numeric fields", what)
+		}
+	}
+}
+
+func purgePublicCount(value string) (int64, error) {
+	n, err := strconv.ParseInt(value, 10, 64)
+	if err != nil || n < 0 || strconv.FormatInt(n, 10) != value {
+		return 0, fmt.Errorf("invalid public count %q", value)
+	}
+	return n, nil
+}
+
+// Age must correspond to the row's successful snapshot within the bounded
+// read's possible sampling interval; a null success has a null age.
+func validatePurgePublicAge(age, successful string, now time.Time) error {
+	if age == "" && successful == "" {
+		return nil
+	}
+	n, err := purgePublicCount(age)
+	if err != nil {
+		return err
+	}
+	at, err := time.Parse(time.RFC3339Nano, successful)
+	if err != nil {
+		return fmt.Errorf("snapshot age without a valid success timestamp")
+	}
+	elapsed := max(int64(0), int64(now.Sub(at)/time.Second))
+	if n > elapsed+1 || elapsed-n > int64(testkit.SurfaceCallTimeout/time.Second)+1 {
+		return fmt.Errorf("snapshot age does not match its success timestamp")
+	}
+	return nil
+}
+
+// Only known public numeric positions are removed. Decoding into maps keeps
+// unknown fields in the scan, unlike re-marshalling a typed Status.
+func purgeCountScanInput(raw []byte, now time.Time) ([]byte, error) {
+	if !bytes.HasPrefix(bytes.TrimSpace(raw), []byte("{")) {
+		return purgeTableCountScanInput(raw, now)
+	}
+	var top map[string]any
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if err := dec.Decode(&top); err != nil {
+		return nil, err
+	}
+	mask := func(object map[string]any, key string) (int64, error) {
+		value, ok := object[key].(json.Number)
+		if !ok {
+			return 0, fmt.Errorf("%s is not an integer", key)
+		}
+		n, err := purgePublicCount(string(value))
+		if err == nil {
+			object[key] = "#"
+		}
+		return n, err
+	}
+	connectors, _ := top[testkit.StatusFieldConnectors].([]any)
+	for _, value := range connectors {
+		entry, _ := value.(map[string]any)
+		for key, want := range map[string]int64{testkit.ConnectorFieldCredentialCount: 1, testkit.ConnectorFieldCredentialsFailing: 0} {
+			if n, err := mask(entry, key); err != nil || n != want {
+				return nil, fmt.Errorf("unexpected public %s", key)
+			}
+		}
+	}
+	rows, _ := top[testkit.StatusFieldConversations].([]any)
+	for _, value := range rows {
+		row, _ := value.(map[string]any)
+		for _, key := range []string{testkit.ConversationFieldFetchedCount, testkit.ConversationFieldStoredCount} {
+			if _, err := mask(row, key); err != nil {
+				return nil, err
+			}
+		}
+		snap, ok := row[testkit.ConversationFieldSnapshot].(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("missing snapshot object")
+		}
+		age, successful := "", ""
+		if value := snap[testkit.SnapshotFieldAgeSeconds]; value != nil {
+			number, ok := value.(json.Number)
+			if !ok {
+				return nil, fmt.Errorf("snapshot age is not an integer")
+			}
+			age = string(number)
+		}
+		if value := snap[testkit.SnapshotFieldLastSuccessfulAt]; value != nil {
+			var ok bool
+			successful, ok = value.(string)
+			if !ok {
+				return nil, fmt.Errorf("snapshot success is not a timestamp")
+			}
+		}
+		if err := validatePurgePublicAge(age, successful, now); err != nil {
+			return nil, err
+		}
+		if age != "" {
+			snap[testkit.SnapshotFieldAgeSeconds] = "#"
+		}
+	}
+	if caller, ok := top[testkit.StatusFieldCaller].(map[string]any); ok {
+		if _, present := caller[testkit.CallerFieldVisibleConversations]; present {
+			if n, err := mask(caller, testkit.CallerFieldVisibleConversations); err != nil || n != int64(len(rows)) {
+				return nil, fmt.Errorf("visible conversation count differs from public rows")
+			}
+		}
+	}
+	return json.Marshal(top)
+}
+
+func purgeTableCountScanInput(raw []byte, now time.Time) ([]byte, error) {
+	lines := strings.Split(string(raw), "\n")
+	columns := []string(nil)
+	publicRows := int64(0)
+	visible := int64(-1)
+	padding := regexp.MustCompile(`\t+| {2,}`)
+	callerLine := regexp.MustCompile(`^caller: accepted, poster .+, name .+, visible conversations ([0-9]+)$`)
+	for i, line := range lines {
+		cells := padding.Split(line, -1)
+		if slices.Equal(cells, testkit.ConversationTableColumns) || slices.Equal(cells, testkit.ConnectorTableWithCredentials(testkit.ConnectorTableColumnsRescan)) {
+			columns = cells
+			continue
+		}
+		if match := callerLine.FindStringSubmatch(line); match != nil {
+			var err error
+			visible, err = purgePublicCount(match[1])
+			if err != nil {
+				return nil, err
+			}
+			lines[i] = strings.TrimSuffix(line, match[1]) + "#"
+		}
+		if len(cells) != len(columns) || len(columns) == 0 {
+			columns = nil
+			continue
+		}
+		mask := func(column string) error {
+			index := slices.Index(columns, column)
+			if _, err := purgePublicCount(cells[index]); err != nil {
+				return err
+			}
+			cells[index] = "#"
+			return nil
+		}
+		switch columns[0] {
+		case "CONNECTOR":
+			if cells[0] != testkit.ConnectorsInstanceWork {
+				continue
+			}
+			for column, want := range map[string]string{testkit.ConnectorTableColumnCredentials: "1", testkit.ConnectorTableColumnFailing: "0"} {
+				if cells[slices.Index(columns, column)] != want {
+					return nil, fmt.Errorf("unexpected public %s cell", column)
+				}
+				if err := mask(column); err != nil {
+					return nil, err
+				}
+			}
+		case "CONVERSATION":
+			if !strings.HasPrefix(cells[0], testkit.JSONLInstance+":") {
+				continue
+			}
+			publicRows++
+			ageIndex, successfulIndex := slices.Index(columns, "SNAPSHOT_AGE"), slices.Index(columns, "LAST_SNAPSHOT")
+			age, successful := cells[ageIndex], cells[successfulIndex]
+			if age == "-" {
+				age = ""
+			} else if !strings.HasSuffix(age, "s") {
+				return nil, fmt.Errorf("snapshot age cell has no seconds suffix")
+			} else {
+				age = strings.TrimSuffix(age, "s")
+			}
+			if successful == "-" {
+				successful = ""
+			}
+			if err := validatePurgePublicAge(age, successful, now); err != nil {
+				return nil, err
+			}
+			cells[ageIndex] = "#"
+			for _, column := range []string{"FETCHED", "STORED"} {
+				if err := mask(column); err != nil {
+					return nil, err
+				}
+			}
+		}
+		lines[i] = strings.Join(cells, "  ")
+	}
+	if visible >= 0 && visible != publicRows {
+		return nil, fmt.Errorf("visible conversation count differs from table rows")
+	}
+	return []byte(strings.Join(lines, "\n")), nil
 }
 
 // Inspect raw objects before decoding can turn a forbidden present-but-empty
@@ -1718,8 +2124,9 @@ func assertSlackStatus(t *testing.T, ctx context.Context, srv *testkit.SlackServ
 	raw := readJSONStatusChecked(t, ctx, srv.ServeHarness, c.caller, c.name, func(surface string, raw []byte) {
 		assertSlackCredentialSample(t, surface, raw, c.admin)
 		assertStatusTenantSample(t, surface, raw, c.admin, v.tenantID)
+		assertStatusPurgeSample(t, surface, raw, c.admin, v.purge)
 	}, srv.FakeToken, srv.Secrets.AdminSecret)
-	maps.Copy(raw, readSlackCredentialStdio(t, ctx, srv, c, v.tenantID))
+	maps.Copy(raw, readSlackCredentialStdio(t, ctx, srv, c, v.tenantID, v.purge))
 	statuses := map[string]availability.Status{}
 	for surface, b := range raw {
 		what := fmt.Sprintf("%s status (%s)", surface, c.name)
@@ -1755,6 +2162,7 @@ func assertSlackStatus(t *testing.T, ctx context.Context, srv *testkit.SlackServ
 	table, err := slackStatusTableUntilProbesAnswer(t, ctx, srv.ServeHarness, c.caller, func(raw []byte) {
 		testkit.AssertNoSecrets(t, "CLI status table", raw, srv.FakeToken, srv.Secrets.AdminSecret)
 		if !c.admin {
+			assertNoPurgeValues(t, "non-admin CLI table", raw, v.purge)
 			assertNoneOf(t, "non-admin CLI table", string(raw), []string{testkit.SecretsTokenKey, "REQUESTS_LAST_60_MINUTES"})
 			if v.tenantID != "" {
 				assertNoneOf(t, "non-admin CLI table", string(raw), []string{v.tenantID})
@@ -1802,8 +2210,8 @@ func assertSlackStatus(t *testing.T, ctx context.Context, srv *testkit.SlackServ
 			section = "tenants"
 		case strings.HasPrefix(line, testkit.StatusTableCallerPrefix):
 			section = ""
-		case section == "tenants" && len(f) == len(testkit.ConnectorInstanceTableColumns):
-			tenantRows = append(tenantRows, f)
+		case section == "tenants" && len(f) >= len(testkit.ConnectorInstanceTableColumns):
+			tenantRows = append(tenantRows, append(f[:5], strings.Join(f[5:], " ")))
 		case section == "readers" && len(f) == len(testkit.ConnectorReaderTableColumns) && f[0] == testkit.ConnectorsInstanceWork:
 			readerRows = append(readerRows, f)
 		case section == "requests" && len(f) == len(testkit.ConnectorRequestTableColumns) && f[0] == testkit.ConnectorsInstanceWork:
@@ -1834,9 +2242,26 @@ func assertSlackStatus(t *testing.T, ctx context.Context, srv *testkit.SlackServ
 	}
 	var wantTenants [][]string
 	wantTenantHeaders := 0
-	if c.admin && v.tenantID != "" {
+	if c.admin {
 		wantTenantHeaders = 1
-		wantTenants = [][]string{{testkit.ConnectorsInstanceWork, v.tenantID}}
+		tenant := v.tenantID
+		if tenant == "" {
+			tenant = "-"
+		}
+		cells := []string{testkit.ConnectorsInstanceWork, tenant, testkit.CutoverPurgeStatePending, "-", "-", "-"}
+		if p := v.purge; p != nil {
+			cells[2] = p.State
+			if p.Conversations != nil {
+				cells[3] = strconv.FormatInt(*p.Conversations, 10)
+			}
+			if p.CompletedAt != nil {
+				cells[4] = p.CompletedAt.Format(time.RFC3339)
+			}
+			if p.Note != "" {
+				cells[5] = p.Note
+			}
+		}
+		wantTenants = [][]string{cells}
 	}
 	if tenants != wantTenantHeaders || !reflect.DeepEqual(tenantRows, wantTenants) {
 		t.Errorf("CLI Tenant table: %d headers, rows %v; want %d, %v", tenants, tenantRows, wantTenantHeaders, wantTenants)
