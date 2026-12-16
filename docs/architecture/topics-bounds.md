@@ -351,6 +351,10 @@ phase-end write gains no exemption.
 
 ## 15. Batch spacing
 
+The interval below is the production default. Tests may explicitly shorten
+it through the [timing seam](../operator/serve.md#test-seams), following the
+[test pacing rules](../guides/test-writing-topics.md#waits-holds-and-clocks).
+
 A Topic batch transaction changes nothing unless at least 150 ms (`TopicBatchSpacing`) has
 passed since the previous one, in any process, ended. Each batch records its end
 in the one batch-spacing record as its last write, just before commit. One record

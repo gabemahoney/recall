@@ -1973,6 +1973,36 @@ func tpEarlyCount(recs []store.TopicTxStats) int {
 	return n
 }
 
+func TestTopicSpacing_OverrideCapturedAndFutureEnd(t *testing.T) {
+	spacing := testkit.TopicSetupBatchSpacing
+	for _, tc := range []struct {
+		name string
+		gap  time.Duration
+		wait time.Duration
+	}{
+		{"ordinary remainder", spacing / 5, spacing - spacing/5},
+		{"future end", -10 * store.TopicBatchSpacing, spacing},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(store.TopicBatchSpacingEnvVar, strconv.FormatInt(spacing.Milliseconds(), 10))
+			s, rec, clock := tpOpenTimed(t)
+			t.Setenv(store.TopicBatchSpacingEnvVar, "1") // the open handle keeps its interval
+			end := tpBatchOne(t, s, nil).SpacingEnd
+			clock.Set(end.Add(tc.gap))
+			second := tpBatchOne(t, s, nil)
+			if !slices.Equal(clock.Waits(), []time.Duration{tc.wait}) || tpEarlyCount(rec.Records()) != 1 {
+				t.Fatalf("waits=%v early=%d want one %s wait", clock.Waits(), tpEarlyCount(rec.Records()), tc.wait)
+			}
+			if want := end.Add(tc.gap + tc.wait); !second.Began.Equal(want) || !second.SpacingEnd.Equal(want) || tpSpacingMS(t, s.DB()) != want.UnixMilli() {
+				t.Fatalf("batch=%+v want begin and recorded end %s", second, want)
+			}
+			if err := testkit.CheckTopicTxSpacing(rec.Records(), spacing); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 func TestTopicSpacing_EarlyBatchWaitsWithTheLockReleased(t *testing.T) {
 	ctx := context.Background()
 	s, rec, clock := tpOpenTimed(t)
@@ -8820,6 +8850,57 @@ func TestTopicEmbedOutcomes_DurableLadderAndFirstOutcome(t *testing.T) {
 		t.Fatal("cleared failure without recording its successful vector")
 	}
 	tscWant(t, s, catchUp, 0, 0)
+	if err := testkit.CheckTopicTxSpacing(rec.Records()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestTopicEmbedOutcomes_ShortRetryCapturedDurableLadder(t *testing.T) {
+	t.Setenv(store.TopicRetryInitialEnvVar, strconv.FormatInt(testkit.TopicShortRetryInitial.Milliseconds(), 10))
+	dir := t.TempDir()
+	s, _, clock := tpTimedIn(t, dir)
+	model := testkit.UpgradeFakeModelIDAlpha
+	teModel(t, s, model)
+	seed := tpDistinct(t, s, tpOwnerA, tpKeyOne, testkit.TopicEmbedSingle)
+	c := teWork(t, s, testkit.TopicEmbedSingle).Candidates[0]
+	t.Setenv(store.TopicRetryInitialEnvVar, strconv.FormatInt(time.Minute.Milliseconds(), 10))
+	teRefuse(t, s, model, c.ValueNumber)
+	first := teRead(t, s, c.ValueNumber)
+	if !first.Failed || first.Retries != 0 || !first.Due.Valid || first.Due.Int64 != clock.Now().Add(testkit.TopicShortRetryInitial).UnixMilli() {
+		t.Fatalf("initial refusal did not use captured delay: %+v", first)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s, _, clock = tpTimedIn(t, dir) // a different override cannot rewrite the persisted due time
+	if got := teRead(t, s, c.ValueNumber); got != first {
+		t.Fatalf("reopen changed retry: %+v -> %+v", first, got)
+	}
+	clock.Set(time.UnixMilli(first.Due.Int64).Add(-time.Millisecond))
+	if len(teWork(t, s, testkit.TopicEmbedSingle).Candidates) != 0 {
+		t.Fatal("short retry eligible before durable due time")
+	}
+	clock.Advance(time.Millisecond)
+	if got := teNumbers(teWork(t, s, testkit.TopicEmbedSingle)); !slices.Equal(got, seed.ValueNumbers) {
+		t.Fatal("short retry not eligible at durable due time")
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(store.TopicRetryInitialEnvVar, strconv.FormatInt(testkit.TopicShortRetryInitial.Milliseconds(), 10))
+	var rec *testkit.TopicTxRecorder
+	s, rec, clock = tpTimedIn(t, dir)
+	clock.Set(time.UnixMilli(first.Due.Int64))
+	// Independent expected rungs include the first capped delay and another
+	// retry at the cap; no real time passes while the whole ladder is exercised.
+	for i, seconds := range []int{2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 1800, 1800} {
+		teWrite(t, s, teOutcome(c, model, store.TopicEmbedRefused))
+		row := teRead(t, s, c.ValueNumber)
+		if !row.Failed || row.Retries != int64(i+1) || !row.Due.Valid || row.Due.Int64 != clock.Now().Add(time.Duration(seconds)*time.Second).UnixMilli() || row.First != first.First {
+			t.Fatalf("retry rung %d: %+v want delay %ds", i+1, row, seconds)
+		}
+		clock.Set(time.UnixMilli(row.Due.Int64))
+	}
 	if err := testkit.CheckTopicTxSpacing(rec.Records()); err != nil {
 		t.Fatal(err)
 	}

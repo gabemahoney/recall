@@ -1517,3 +1517,7 @@ func TopicVectorSpaceMessage(index int) coretype.Item {
 // TopicReadBoundMutationValues is a small permitted mutation split across
 // collision buckets: their combined reads exceed one transaction's bound.
 const TopicReadBoundMutationValues = 2
+
+// TopicMixedRacePopulation retains seeded delete-only and add/delete pairs,
+// and fresh creates and add/delete races on both CLI/MCP assignments.
+func TopicMixedRacePopulation() (seeded, fresh int) { return 4, 4 }

@@ -851,11 +851,23 @@ func (tg topicTarget) usageOf(t *testing.T, ctx context.Context, owner string) *
 	return r.Usage
 }
 
-// snapshot reads the usage of every owner.
+// topicDistinctOwners removes repeated observer/target requests while keeping
+// the first occurrence's order, including an explicitly empty owner.
+func topicDistinctOwners(owners ...string) []string {
+	var out []string
+	for _, owner := range owners {
+		if !slices.Contains(out, owner) {
+			out = append(out, owner)
+		}
+	}
+	return out
+}
+
+// snapshot reads the usage of every distinct owner.
 func (tg topicTarget) snapshot(t *testing.T, ctx context.Context, owners ...string) map[string]*core.TopicUsageResult {
 	t.Helper()
 	out := map[string]*core.TopicUsageResult{}
-	for _, o := range owners {
+	for _, o := range topicDistinctOwners(owners...) {
 		out[o] = tg.usageOf(t, ctx, o)
 	}
 	return out
@@ -943,7 +955,7 @@ func checkTopicAddRosterEntry(t *testing.T, tg topicTarget, e testkit.CallerRost
 		// Supplying `owner` is admin's alone: itself, another bot and the
 		// empty string alike, and nothing is written for any of them.
 		after := tg.snapshot(t, ctx, own, botA, botB, probe)
-		for _, owner := range []string{own, botB, ""} {
+		for _, owner := range topicDistinctOwners(own, botB, "") {
 			tg.refusal(t, ctx, topicAddOwnerReq(topicAddKey(t), owner, values...), c, core.RefusalAdminCallerRequired)
 		}
 		tg.requireUnchanged(t, ctx, "an add naming an owner", after)
@@ -1563,7 +1575,7 @@ func checkTopicRemoveDeleteRosterEntry(t *testing.T, tg topicTarget, e testkit.C
 		own := want.Owner
 		before := tg.snapshot(t, ctx, own, botA, botB, probe)
 		tg.topicWriteCycle(t, ctx, c, nil, values)
-		for _, o := range []string{own, botA, botB, probe} {
+		for _, o := range topicDistinctOwners(own, botA, botB, probe) {
 			if !sameUsage(before[o], tg.usageOf(t, ctx, o)) {
 				t.Errorf("a write cycle by %s left owner %s's usage changed", e.Name, o)
 			}
@@ -1576,7 +1588,7 @@ func checkTopicRemoveDeleteRosterEntry(t *testing.T, tg topicTarget, e testkit.C
 		}
 		requireStoredValues(t, tg.eachOn(t, ctx, c, func(s string) testkit.TopicRequest { return topicAddReq(kept[s], values...) }), values)
 		after := tg.snapshot(t, ctx, own, botB)
-		for _, owner := range []string{own, botB, ""} {
+		for _, owner := range topicDistinctOwners(own, botB, "") {
 			for _, req := range shapes(testkit.TopicOwnerArg(owner)) {
 				tg.refusal(t, ctx, req, c, core.RefusalAdminCallerRequired)
 			}
@@ -1698,7 +1710,7 @@ func checkTopicAliasRosterEntry(t *testing.T, tg topicTarget, e testkit.CallerRo
 		own := want.Owner
 		before := tg.snapshot(t, ctx, own, botA, botB, probe)
 		tg.topicAliasCycle(t, ctx, c, nil, values)
-		for _, o := range []string{own, botA, botB, probe} {
+		for _, o := range topicDistinctOwners(own, botA, botB, probe) {
 			if !sameUsage(before[o], tg.usageOf(t, ctx, o)) {
 				t.Errorf("an alias cycle by %s left owner %s's usage changed", e.Name, o)
 			}
@@ -1706,7 +1718,7 @@ func checkTopicAliasRosterEntry(t *testing.T, tg topicTarget, e testkit.CallerRo
 		// Supplying `owner` is admin's alone: the bot's own name, another
 		// bot's and the empty string alike.
 		after := tg.snapshot(t, ctx, own, botB)
-		for _, owner := range []string{own, botB, ""} {
+		for _, owner := range topicDistinctOwners(own, botB, "") {
 			for _, req := range shapes(testkit.TopicOwnerArg(owner)) {
 				tg.refusal(t, ctx, req, c, core.RefusalAdminCallerRequired)
 			}
@@ -1794,7 +1806,7 @@ func checkTopicMergeRosterEntry(t *testing.T, tg topicTarget, e testkit.CallerRo
 			tg.refusal(t, ctx, r, c, want.Refusal)
 		}
 	case testkit.TopicOwner:
-		for _, o := range []string{want.Owner, testkit.TopicUsageBotTwo.Owner, ""} {
+		for _, o := range topicDistinctOwners(want.Owner, testkit.TopicUsageBotTwo.Owner, "") {
 			tg.refusal(t, ctx, topicNaming(req, testkit.TopicOwnerArg(o)), c, core.RefusalAdminCallerRequired)
 		}
 		for _, r := range tg.run(t, ctx, req, c) {

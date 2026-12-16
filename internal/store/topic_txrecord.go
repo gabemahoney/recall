@@ -236,7 +236,7 @@ const (
 )
 
 // IsBatch reports whether the kind is a batch transaction, kept 150 ms
-// apart from the previous one. A publish is a batch and a
+// apart from the previous one by default. A publish is a batch and a
 // visible commit; a release, embedding-state reconciliation, read-only
 // background checks and seeding are neither.
 func (k TopicTxKind) IsBatch() bool {

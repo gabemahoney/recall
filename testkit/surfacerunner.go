@@ -78,6 +78,8 @@ import (
 	"github.com/gabemahoney/recall/internal/coretype"
 	"github.com/gabemahoney/recall/internal/mcp"
 	"github.com/gabemahoney/recall/internal/sqlitewasm"
+	"github.com/gabemahoney/recall/internal/store"
+	"github.com/gabemahoney/recall/internal/worker"
 )
 
 // Default readiness / shutdown timeouts. Mirrored from the acceptance
@@ -549,7 +551,7 @@ func startServe(tb testing.TB, opts ServeOptions, pickPort func() (int, error)) 
 	}
 	// Registered before any launch, so it runs after the serve's stop.
 	if !topicTxLogSet(env) {
-		env = append(env, topicTxLogEntry(tb))
+		env = append(env, topicTxLogEntry(tb, func() time.Duration { return TopicBatchSpacingForEnv(env) }))
 	}
 
 	attempts := ServeStartAttempts
@@ -1440,6 +1442,11 @@ func HermeticRecallEnv(base []string) []string {
 		// test that hands serve a fake (ServeOptions.ConnectorBaseURL).
 		config.ConnectorBaseURLEnvVar:    {},
 		sqlitewasm.CompileCacheDirEnvVar: {},
+		// Timing seams require an explicit child opt-in, including when a
+		// serial test shortens only its own in-process setup work.
+		store.TopicBatchSpacingEnvVar:  {},
+		store.TopicRetryInitialEnvVar:  {},
+		worker.TopicReembedCheckEnvVar: {},
 	}
 	out := make([]string, 0, len(base)+7)
 	for _, kv := range base {

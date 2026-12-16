@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/gabemahoney/recall/internal/embed/fake"
+	"github.com/gabemahoney/recall/internal/store"
+	"github.com/gabemahoney/recall/internal/worker"
 )
 
 // TopicEmbedPerformanceBound is the User-required performance regression's
@@ -33,6 +35,36 @@ const (
 
 // TopicEmbedRetryMinutes is the independently specified durable retry ladder.
 var TopicEmbedRetryMinutes = []time.Duration{time.Minute, 2 * time.Minute, 4 * time.Minute, 8 * time.Minute, 16 * time.Minute, 30 * time.Minute, 30 * time.Minute}
+
+const (
+	// TopicServedBatchSpacing stays above the pinned SQLite busy handler's
+	// 100 ms maximum re-poll, so competing writers can try between batches.
+	TopicServedBatchSpacing = 101 * time.Millisecond
+	// TopicSetupBatchSpacing is only for serial, in-process setup with no
+	// competing writer, never a served contention or fairness measurement.
+	TopicSetupBatchSpacing = 25 * time.Millisecond
+	TopicShortRetryInitial = time.Second
+	TopicShortReembedCheck = 100 * time.Millisecond
+)
+
+// TopicBatchSpacingEnv opts a launched process into the supplied test spacing.
+// Use TopicServedBatchSpacing when writers compete; keep production timing for
+// release and fairness checks. HermeticRecallEnv strips inherited overrides.
+func TopicBatchSpacingEnv(interval time.Duration) string {
+	return fmt.Sprintf("%s=%d", store.TopicBatchSpacingEnvVar, interval.Milliseconds())
+}
+
+// TopicRetryInitialEnv shortens newly scheduled failed retries, not already
+// persisted due times. A test of pre-attempt state must hold the attempt:
+// another refusal can itself satisfy phase completion.
+func TopicRetryInitialEnv(interval time.Duration) string {
+	return fmt.Sprintf("%s=%d", store.TopicRetryInitialEnvVar, interval.Milliseconds())
+}
+
+// TopicReembedCheckEnv shortens the independent checker's interval in a child.
+func TopicReembedCheckEnv(interval time.Duration) string {
+	return fmt.Sprintf("%s=%d", worker.TopicReembedCheckEnvVar, interval.Milliseconds())
+}
 
 // TopicEmbedPause holds the fake's existing pause controls: one successful
 // call primes it, and subsequent calls wait until Release creates the file.

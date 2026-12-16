@@ -425,7 +425,8 @@ func (r *isolationRun) status(t *testing.T, c testkit.SurfaceCaller, step testki
 // TestTopicIsolation_BotAResponsesIgnoreBotB: see the file comment.
 func TestTopicIsolation_BotAResponsesIgnoreBotB(t *testing.T) {
 	t.Parallel()
-	scriptA, scriptB := testkit.TopicIsolationBoundedSteps(testkit.TopicIsolationBotADrainedScript()), testkit.TopicIsolationBoundedSteps(testkit.TopicIsolationBotBAliasScript())
+	scriptA, scriptB, drainedHits := testkit.TopicIsolationAcceptanceScripts()
+	scriptA, scriptB = testkit.TopicIsolationBoundedSteps(scriptA), testkit.TopicIsolationBoundedSteps(scriptB)
 	names := make([]string, 0, len(scriptA))
 	for _, step := range scriptA {
 		names = append(names, step.Name)
@@ -456,7 +457,10 @@ func TestTopicIsolation_BotAResponsesIgnoreBotB(t *testing.T) {
 					botA := d.Caller(testkit.RosterBotFresh)
 					botB := d.Caller(testkit.CallerRosterEntry{Name: "bot B", Poster: testkit.TopicUsageBotTwo.Owner})
 					if withB {
-						r.script(t, botB, scriptB)
+						// B's writes prepare A's transcript; setup transport is not
+						// under comparison. Keep B's explicit outcome checks.
+						setup := &isolationRun{d: d, surface: testkit.StatusSurfaceMCP, caps: r.caps}
+						setup.script(t, botB, scriptB)
 					}
 					got := r.script(t, botA, scriptA)
 					if withB {
@@ -464,10 +468,10 @@ func TestTopicIsolation_BotAResponsesIgnoreBotB(t *testing.T) {
 						r.script(t, botB, scriptB[len(scriptB)-1:])
 					}
 					// Append the worker-embedded semantic transcript after the
-					// original staged writes, cleanup and status checks.
+					// original mutation, cleanup and status checks.
 					addWorld := func(c testkit.SurfaceCaller) {
 						for _, seed := range testkit.TopicSemanticSeeds() {
-							out := r.run(t, topicAddReq(seed.Key, testkit.TopicItemStrings(seed.Values)...), c, false)
+							out := d.TopicOn(t, t.Context(), testkit.StatusSurfaceMCP, topicAddReq(seed.Key, testkit.TopicItemStrings(seed.Values)...), c)
 							requireAddResult(t, "semantic isolation seed", out, bulkAddWant(len(seed.Values)))
 						}
 						// The running worker supplies all current-model vectors below.
@@ -488,13 +492,18 @@ func TestTopicIsolation_BotAResponsesIgnoreBotB(t *testing.T) {
 							req.Key = testkit.TopicKeyArg(step.Key)
 						}
 						if step.Key == "" {
-							req.K = testkit.TopicKArg(core.MaxK / 2)
+							// The smaller population still spans multiple pages,
+							// including cross-Topic semantic/hybrid cursors.
+							req.K = testkit.TopicKArg(core.DefaultMaxTotal)
 							req.MaxTotal = testkit.TopicMaxTotalArg(core.MaxK)
 						}
 						var lines []string
 						var rows []core.TopicSearchRow
 						pending := int64(0)
 						pages := d.TopicPages(t, t.Context(), req, botA, 0, surface)
+						if step.Key == "" && (len(pages) == 0 || pages[0].NextCursor() == "") {
+							t.Fatal("cross-Topic isolation population must exercise a continuation")
+						}
 						for _, page := range pages {
 							if page.Rejected() || page.Search == nil || page.Search.NotYetSearchable == nil {
 								t.Fatal("semantic isolation read did not answer")
@@ -514,7 +523,7 @@ func TestTopicIsolation_BotAResponsesIgnoreBotB(t *testing.T) {
 							want = append(want, kvHits(testkit.TopicSemanticKeyB, testkit.TopicSemanticFirst, testkit.TopicSemanticSecond)...)
 						}
 						if step.Key == "" {
-							want = append(want, testkit.TopicIsolationDrainedHits()...)
+							want = append(want, drainedHits...)
 						}
 						tsRequireHits(t, step.Name, testkit.TopicResult{Search: &core.TopicSearchResult{Results: rows}}, step.Key != "", want)
 						got = append(got, step.Name+": "+strings.Join(lines, "\n"))

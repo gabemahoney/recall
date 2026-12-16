@@ -1277,18 +1277,24 @@ func TestTopicPagination_ChainsAcrossMerges(t *testing.T) {
 				t.Parallel()
 				ctx := t.Context()
 				n := testkit.TopicReadChainSize()
-				e := pgStart(t, testkit.TopicsConfigDefaults(), n, 0)
 				large := testkit.TopicKeyPlaceholder
 				small := testkit.TopicAddKeys(n)[0]
+				// A get follows one Topic, so only its values and the merge
+				// mate belong in this fixture. List cases keep their population.
+				d := testkit.StartStatusDeployment(t, testkit.MatrixOptions{NoStart: true})
+				seeds := append(testkit.TopicReadValueSeeds(large, n), testkit.TopicReadTopicSeeds(testkit.TopicReadSmallSize())...)
+				d.SeedTopics(t, testkit.TopicsConfigDefaults(), testkit.TopicOwnerSeed{Owner: testkit.RosterBotFresh.Poster, Seeds: seeds})
+				d.Start(t)
+				bot := kvBot(d)
 				req := pgFirst(testkit.TopicOpGet)
-				original := e.want(testkit.TopicOpGet)
-				pages := pgChainAcross(t, ctx, e.d, order, req, e.bot, func(page int) {
+				original := testkit.TopicItemStrings(testkit.TopicReadValues(n))
+				pages := pgChainAcross(t, ctx, d, order, req, bot, func(page int) {
 					if page == 1 {
 						into, from := small, large
 						if receives {
 							into, from = large, small
 						}
-						r := amMergeOn(t, e.d, order[1], into, from)
+						r := amMergeOn(t, d, order[1], into, from)
 						if r.Rejected() || r.Merge == nil || r.Merge.Outcome != core.TopicOutcomeMerged {
 							t.Fatal("mid-chain merge failed")
 						}

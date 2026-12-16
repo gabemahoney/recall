@@ -23,10 +23,15 @@ import (
 
 func loggingDeployment(t *testing.T, on bool, caps *testkit.TopicsConfigFixture) *testkit.MatrixDeployment {
 	t.Helper()
-	vis := testkit.VisibilityWithMembershipMaxAge(24 * time.Hour)
-	d := testkit.StartStatusDeployment(t, testkit.MatrixOptions{NoStart: true, QueryLog: on, Visibility: &vis, TopicsConfig: caps})
+	d := loggingUnstartedDeployment(t, on, caps)
 	d.Start(t)
 	return d
+}
+
+func loggingUnstartedDeployment(t *testing.T, on bool, caps *testkit.TopicsConfigFixture) *testkit.MatrixDeployment {
+	t.Helper()
+	vis := testkit.VisibilityWithMembershipMaxAge(24 * time.Hour)
+	return testkit.StartStatusDeployment(t, testkit.MatrixOptions{NoStart: true, QueryLog: on, Visibility: &vis, TopicsConfig: caps})
 }
 
 func loggingRows(t *testing.T, d *testkit.MatrixDeployment) []testkit.QueryLogEntry {
@@ -447,105 +452,92 @@ func TestTopicsLogging_RefusalTable(t *testing.T) {
 func TestTopicsLogging_Continuations(t *testing.T) {
 	t.Parallel()
 	for _, op := range []testkit.TopicOp{testkit.TopicOpGet, testkit.TopicOpList, testkit.TopicOpOwners, testkit.TopicOpSearch} {
-		for _, admin := range []bool{false, true} {
-			if op == testkit.TopicOpOwners && !admin {
-				continue
+		t.Run(string(op), func(t *testing.T) {
+			d := loggingUnstartedDeployment(t, true, nil)
+			bot := d.Caller(testkit.RosterBotFresh)
+			seeds := testkit.TopicReadValueSeeds(testkit.TopicKeyPlaceholder, testkit.TopicReadChainSize())
+			if op == testkit.TopicOpList {
+				seeds = testkit.TopicReadTopicSeeds(testkit.TopicReadChainSize())
 			}
-			t.Run(string(op)+"/"+map[bool]string{false: "owner", true: "admin"}[admin], func(t *testing.T) {
-				d := loggingDeployment(t, true, nil)
-				bot := d.Caller(testkit.RosterBotFresh)
-				seeds := testkit.TopicReadValueSeeds(testkit.TopicKeyPlaceholder, testkit.TopicReadChainSize())
-				if op == testkit.TopicOpList {
-					seeds = testkit.TopicReadTopicSeeds(testkit.TopicReadChainSize())
+			if op == testkit.TopicOpSearch {
+				seeds = testkit.TopicSearchOverBudgetSeeds(testkit.TopicKeyPlaceholder)
+			}
+			sets := []testkit.TopicOwnerSeed{{Owner: testkit.RosterBotFresh.Poster, Seeds: seeds}}
+			if op == testkit.TopicOpOwners {
+				sets = testkit.TopicReadOwnerSets(testkit.TopicReadChainSize())
+			}
+			d.SeedTopics(t, testkit.TopicsConfigDefaults(), sets...)
+			d.Start(t)
+			// Read-only owner/admin chains share the population; each surface still
+			// verifies its own fresh row pairs against a just-observed baseline.
+			for _, admin := range []bool{false, true} {
+				if op == testkit.TopicOpOwners && !admin {
+					continue
 				}
-				if op == testkit.TopicOpSearch {
-					seeds = testkit.TopicSearchOverBudgetSeeds(testkit.TopicKeyPlaceholder)
-				}
-				if op == testkit.TopicOpOwners {
-					for _, set := range testkit.TopicReadOwnerSets(testkit.TopicReadChainSize()) {
-						for _, seed := range set.Seeds {
-							r := testkit.TopicRequest{Op: testkit.TopicOpAdd, Owner: testkit.TopicOwnerArg(set.Owner), Key: testkit.TopicKeyArg(seed.Key)}
-							for _, v := range seed.Values {
-								r.Values = append(r.Values, string(v))
+				t.Run(map[bool]string{false: "owner", true: "admin"}[admin], func(t *testing.T) {
+					caller := bot
+					if admin {
+						caller = d.Admin()
+					}
+					req := testkit.TopicLoggingBaseRequest(op)
+					k, budget := testkit.TopicReadBudget()
+					req.K = testkit.TopicKArg(k)
+					req.MaxTotal = testkit.TopicMaxTotalArg(budget)
+					if admin && op != testkit.TopicOpOwners {
+						req.Owner = testkit.TopicOwnerArg(testkit.RosterBotFresh.Poster)
+					}
+					if op == testkit.TopicOpSearch {
+						req.Text = testkit.TopicTextArg(testkit.TopicSearchWordE)
+					}
+					seen := map[string]bool{}
+					var cursors []string
+					bySurface := map[string][]testkit.TopicResult{}
+					for _, surface := range amSurfaces {
+						before := len(loggingRows(t, d))
+						start := time.Now()
+						pages := d.TopicPages(t, t.Context(), req, caller, testkit.TopicReadChainSize(), surface)
+						end := time.Now()
+						rows := loggingRows(t, d)
+						if len(rows) != before+len(pages) {
+							t.Fatal("pages did not each write a fresh pair")
+						}
+						bySurface[surface] = pages
+						for i, res := range pages {
+							r := req
+							if i > 0 {
+								r = testkit.TopicRequest{Op: op, Cursor: testkit.TopicCursorArg(pages[i-1].NextCursor())}
 							}
-							if d.TopicOn(t, t.Context(), testkit.StatusSurfaceMCP, r, d.Admin()).Rejected() {
-								t.Fatal("owner chain seed refused")
+							e := rows[before+i]
+							loggingCheck(t, r, res, e, false, k, start, end)
+							if seen[e.RequestID] {
+								t.Error("chain reused request id")
+							}
+							seen[e.RequestID] = true
+							if cursor := res.NextCursor(); cursor != "" {
+								cursors = append(cursors, cursor)
 							}
 						}
 					}
-				} else {
-					for _, seed := range seeds {
-						r := testkit.TopicRequest{Op: testkit.TopicOpAdd, Key: testkit.TopicKeyArg(seed.Key)}
-						for _, v := range seed.Values {
-							r.Values = append(r.Values, string(v))
-						}
-						if d.TopicOn(t, t.Context(), testkit.StatusSurfaceMCP, r, bot).Rejected() {
-							t.Fatal("chain seed refused")
+					cliPages, mcpPages := bySurface[testkit.StatusSurfaceCLI], bySurface[testkit.StatusSurfaceMCP]
+					if len(cliPages) != len(mcpPages) {
+						t.Fatal("surface chains have different page counts")
+					}
+					for i := range cliPages {
+						if err := testkit.CheckTopicEquivalence(map[string]testkit.TopicResult{testkit.StatusSurfaceCLI: cliPages[i], testkit.StatusSurfaceMCP: mcpPages[i]}); err != nil {
+							t.Fatal(err)
 						}
 					}
-				}
-				caller := bot
-				if admin {
-					caller = d.Admin()
-				}
-				req := testkit.TopicLoggingBaseRequest(op)
-				k, budget := testkit.TopicReadBudget()
-				req.K = testkit.TopicKArg(k)
-				req.MaxTotal = testkit.TopicMaxTotalArg(budget)
-				if admin && op != testkit.TopicOpOwners {
-					req.Owner = testkit.TopicOwnerArg(testkit.RosterBotFresh.Poster)
-				}
-				if op == testkit.TopicOpSearch {
-					req.Text = testkit.TopicTextArg(testkit.TopicSearchWordE)
-				}
-				seen := map[string]bool{}
-				var cursors []string
-				bySurface := map[string][]testkit.TopicResult{}
-				for _, surface := range amSurfaces {
-					before := len(loggingRows(t, d))
-					start := time.Now()
-					pages := d.TopicPages(t, t.Context(), req, caller, testkit.TopicReadChainSize(), surface)
-					end := time.Now()
-					rows := loggingRows(t, d)
-					if len(rows) != before+len(pages) {
-						t.Fatal("pages did not each write a fresh pair")
+					if len(cursors) == 0 {
+						t.Fatal("continuation sweep is vacuous")
 					}
-					bySurface[surface] = pages
-					for i, res := range pages {
-						r := req
-						if i > 0 {
-							r = testkit.TopicRequest{Op: op, Cursor: testkit.TopicCursorArg(pages[i-1].NextCursor())}
-						}
-						e := rows[before+i]
-						loggingCheck(t, r, res, e, false, k, start, end)
-						if seen[e.RequestID] {
-							t.Error("chain reused request id")
-						}
-						seen[e.RequestID] = true
-						if cursor := res.NextCursor(); cursor != "" {
-							cursors = append(cursors, cursor)
-						}
+					if admin {
+						req := testkit.TopicRequest{Op: op, Cursor: testkit.TopicCursorArg(cursors[0])}
+						loggingRefusalPair(t, d, req, bot, core.TopicTierAdmin, false, core.ErrTopicAdminCallerRequired.Error())
 					}
-				}
-				cliPages, mcpPages := bySurface[testkit.StatusSurfaceCLI], bySurface[testkit.StatusSurfaceMCP]
-				if len(cliPages) != len(mcpPages) {
-					t.Fatal("surface chains have different page counts")
-				}
-				for i := range cliPages {
-					if err := testkit.CheckTopicEquivalence(map[string]testkit.TopicResult{testkit.StatusSurfaceCLI: cliPages[i], testkit.StatusSurfaceMCP: mcpPages[i]}); err != nil {
-						t.Fatal(err)
-					}
-				}
-				if len(cursors) == 0 {
-					t.Fatal("continuation sweep is vacuous")
-				}
-				if admin {
-					req := testkit.TopicRequest{Op: op, Cursor: testkit.TopicCursorArg(cursors[0])}
-					loggingRefusalPair(t, d, req, bot, core.TopicTierAdmin, false, core.ErrTopicAdminCallerRequired.Error())
-				}
-				loggingSweep(t, d, map[string][]string{"cursor": cursors}, nil)
-			})
-		}
+					loggingSweep(t, d, map[string][]string{"cursor": cursors}, nil)
+				})
+			}
+		})
 	}
 }
 
@@ -854,10 +846,9 @@ func TestTopicsLogging_BoundsAndCaps(t *testing.T) {
 	for _, c := range testkit.TopicAliasRefusals(testkit.TopicStoreKeys[0].Written, core.TopicPerCallItemLimit-2) {
 		t.Run("aliasAdd/"+c.Name, func(t *testing.T) {
 			f := testkit.TopicsConfigOfCaps(c.Caps)
-			d := loggingDeployment(t, true, &f)
+			d := loggingUnstartedDeployment(t, true, &f)
 			// Seed under ordinary caps first; these scenarios intentionally lower a
 			// cap below already stored usage. Serve reads caps on its next start.
-			d.Stop(t)
 			s, err := store.Open(d.StateDir)
 			if err != nil {
 				t.Fatal(err)

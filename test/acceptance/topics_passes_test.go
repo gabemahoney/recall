@@ -24,6 +24,7 @@ import (
 func TestTopicsPasses_UpgradeKillAndNormalRestart(t *testing.T) {
 	t.Parallel()
 	d := testkit.StartStatusDeployment(t, testkit.MatrixOptions{NoStart: true})
+	d.SetEnv(t, testkit.TopicBatchSpacingEnv(testkit.TopicServedBatchSpacing), testkit.TopicReembedCheckEnv(testkit.TopicShortReembedCheck))
 	a, b := testkit.UpgradeFakeModelIDAlpha, testkit.UpgradeFakeModelIDBeta
 	ct, err := testkit.NewFakeConceptTable()
 	if err != nil {
@@ -146,7 +147,7 @@ func TestTopicsPasses_UpgradeKillAndNormalRestart(t *testing.T) {
 	if committed < 2 {
 		t.Fatalf("kill record has only %d committed deletion batches", committed)
 	}
-	testkit.CheckTopicTxUntagged(t, before)
+	testkit.CheckTopicTxUntagged(t, before, testkit.TopicBatchSpacingForEnv(d.Env))
 	remaining := testkit.TopicVectorCount(t, d.StateDir, a)
 	t.Logf("normal restart: obsolete_vectors=%d deletion_row=%d total_values=%d", remaining, *killed.DeletionPassProgress, total)
 	restartStarted := time.Now()
@@ -199,7 +200,7 @@ func TestTopicsPasses_UpgradeKillAndNormalRestart(t *testing.T) {
 			resumedBatches++
 		}
 	}
-	testkit.CheckTopicTxUntagged(t, records)
+	testkit.CheckTopicTxUntagged(t, records, testkit.TopicBatchSpacingForEnv(d.Env))
 	t.Logf("served deletion covered %d values; normal restart committed %d vector-pass batches", total, resumedBatches)
 	// An ordinary read after shutdown observes the same final singleton.
 	read, err := store.ReadTopicEmbeddingStateFromDir(context.Background(), d.StateDir)

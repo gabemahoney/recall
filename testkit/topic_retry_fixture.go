@@ -143,8 +143,16 @@ func ReadTopicRetrySnapshot(tb testing.TB, stateDir, owner string) TopicRetrySna
 	ctx, cancel := context.WithTimeout(context.Background(), ProbeBackstopTimeout)
 	defer cancel()
 	var snap TopicRetrySnapshot
-	var err error
-	snap.Usage, err = store.ReadTopicUsage(ctx, stateDir, owner)
+	s, err := store.OpenReadOnly(stateDir)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	defer func() {
+		if err := s.Close(); err != nil {
+			tb.Fatal(err)
+		}
+	}()
+	snap.Usage, err = s.TopicUsage(ctx, owner)
 	if err != nil {
 		tb.Fatal(err)
 	}
@@ -153,7 +161,7 @@ func ReadTopicRetrySnapshot(tb testing.TB, stateDir, owner string) TopicRetrySna
 		if err != nil {
 			tb.Fatal(err)
 		}
-		page, err := store.ReadTopicGetStateDir(ctx, stateDir, store.TopicGetQuery{Owner: owner, FoldedKey: key.Folded, AfterPosition: -1, Limit: core.DefaultK})
+		page, err := s.ReadTopicGet(ctx, store.TopicGetQuery{Owner: owner, FoldedKey: key.Folded, AfterPosition: -1, Limit: core.DefaultK})
 		if err != nil || page.More {
 			tb.Fatalf("retry snapshot: %+v %v", page, err)
 		}

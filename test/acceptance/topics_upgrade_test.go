@@ -2,7 +2,8 @@ package acceptance
 
 // Whole served Topic phases: public status and operations, gate sharing,
 // restart and supersession. Store and worker tests own individual selection,
-// counting and retry rules. Only FailedRetrySuccess waits for one real retry.
+// counting and retry rules. FailedRetrySuccess opts into short retry/checker
+// timers and holds the incoming attempt until its failed-phase assertions finish.
 
 import (
 	"encoding/json"
@@ -432,6 +433,7 @@ func TestTopicsUpgrade_FailedRetrySuccess(t *testing.T) {
 	d := testkit.StartStatusDeployment(t, testkit.MatrixOptions{NoStart: true})
 	release := filepath.Join(t.TempDir(), fake.EnvFakeInjectionReleaseFile)
 	calls := filepath.Join(t.TempDir(), fake.EnvFakeCallLogFile)
+	d.SetEnv(t, testkit.TopicRetryInitialEnv(testkit.TopicShortRetryInitial), testkit.TopicReembedCheckEnv(testkit.TopicShortReembedCheck))
 	d.SetEnv(t, fake.EnvFakeRefuseMarker+"="+fake.EnvFakeRefuseMarker, fake.EnvFakeInjectionReleaseFile+"="+release, fake.EnvFakeCallLogFile+"="+calls)
 	u := &topicUpgradeRun{d: d, calls: calls, values: []string{fake.EnvFakeRefuseMarker}}
 	tuModel(t, d, testkit.UpgradeFakeModelIDAlpha, testkit.UpgradeFakeSeedAlpha)
@@ -443,6 +445,16 @@ func TestTopicsUpgrade_FailedRetrySuccess(t *testing.T) {
 	}
 	testkit.WaitTopicEmbeddingCounts(t, d.StateDir, "failed before upgrade", func(s store.TopicAdminStatus) bool { return s.Pending == 0 && s.Failed == testkit.TopicEmbedSingle })
 	d.Stop(t)
+	// Allow all message batches, then hold the first incoming-model Topic
+	// attempt before its outcome. A repeated refusal would itself count as
+	// the phase's required attempt, so refusal alone cannot hold this state.
+	messageInputs := testkit.TopicUpgradeMessageCount(t, d.StateDir)
+	if messageInputs == 0 {
+		t.Fatal("retry fixture has no message upgrade work")
+	}
+	pause := testkit.NewTopicEmbedPause(t)
+	d.SetEnv(t, pause.Env...)
+	d.SetEnv(t, fmt.Sprintf("%s=%d", fake.EnvFakePauseAfterN, (messageInputs+upgrade.DefaultBatchSize-1)/upgrade.DefaultBatchSize))
 	if err := os.WriteFile(release, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -461,15 +473,18 @@ func TestTopicsUpgrade_FailedRetrySuccess(t *testing.T) {
 		t.Fatal("failed backlog attempted during message upgrade after refusal was released")
 	}
 	tuStatus(t, u, false)
+	flipReleasedAt := time.Now()
 	if err := os.WriteFile(gate, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	testkit.WaitTopicEmbeddingState(t, d.StateDir, "failed value keeps Topic phase open", func(s store.TopicEmbeddingState) bool { return s.Phase == store.TopicPhaseReembed })
+	pause.Wait(t)
 	counts := testkit.TopicEmbeddingCounts(t, d.StateDir)
 	if counts.Pending != 0 || counts.Failed != int64(len(u.values)) || counts.ReembedPhase == nil || counts.ReembedPhase.Awaiting != 0 {
 		t.Fatalf("failed phase counts %+v", counts)
 	}
 	tuStatus(t, u, true)
+	pause.Release(t)
 	deadline := time.Now().Add(testkit.TopicUpgradeFailedWait)
 	for {
 		counts = testkit.TopicEmbeddingCounts(t, d.StateDir)
@@ -478,7 +493,10 @@ func TestTopicsUpgrade_FailedRetrySuccess(t *testing.T) {
 			t.Fatal(err)
 		}
 		if strings.Contains(string(data), fake.EnvFakeRefuseMarker) {
-			if counts.Failed == 0 && counts.ReembedPhase != nil && counts.ReembedPhase.ReEmbedded == int64(len(u.values)) {
+			// The short checker can already have ended the phase. If still
+			// present, require the exact successful partition; otherwise the
+			// durable steady phase below confirms completion after the held attempt.
+			if counts.Pending == 0 && counts.Failed == 0 && (counts.ReembedPhase == nil || counts.ReembedPhase.ReEmbedded == int64(len(u.values))) {
 				break
 			}
 		} else if testkit.TopicEmbeddingSnapshot(t, d.StateDir).Phase != store.TopicPhaseReembed {
@@ -495,6 +513,17 @@ func TestTopicsUpgrade_FailedRetrySuccess(t *testing.T) {
 		t.Fatalf("retried member not searchable %+v", r.Search)
 	}
 	testkit.WaitTopicEmbeddingState(t, d.StateDir, "phase ends after failed retry succeeds", func(s store.TopicEmbeddingState) bool { return s.Phase == store.TopicPhaseSteady })
+	record, err := testkit.ReadGateLogFile(u.log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, batch := range record.Batches {
+		// The fake pause precedes its call log. Check gate event ordering
+		// too, so a prematurely attempted but held retry cannot hide there.
+		if batch.Side == embedgate.SideTopic && batch.Reached.Before(flipReleasedAt) {
+			t.Fatalf("Topic work reached the gate before the message flip was released: %+v", batch)
+		}
+	}
 	tuStatus(t, u, false)
 }
 

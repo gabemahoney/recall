@@ -20,6 +20,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -44,6 +45,74 @@ func openBootstrapStore(t *testing.T) *Store {
 		}
 	})
 	return s
+}
+
+func TestTopicTiming_DurationBoundaries(t *testing.T) {
+	for _, fallback := range []time.Duration{TopicBatchSpacing, topicRetryInitialDelay} {
+		t.Run(fallback.String(), func(t *testing.T) {
+			for _, tc := range []struct {
+				name, raw string
+				want      time.Duration
+			}{
+				{"empty", "", fallback},
+				{"malformed", "invalid", fallback},
+				{"fraction", "1.5", fallback},
+				{"duration syntax", "1ms", fallback},
+				{"whitespace", " 1", fallback},
+				{"zero", "0", fallback},
+				{"negative", "-1", fallback},
+				{"integer overflow", "9223372036854775808", fallback},
+				{"duration overflow", "9223372036854775807", fallback},
+				{"above default", strconv.FormatInt(fallback.Milliseconds()+1, 10), fallback},
+				{"default boundary", strconv.FormatInt(fallback.Milliseconds(), 10), fallback},
+				{"minimum", "1", time.Millisecond},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					got := topicDurationMS(tc.raw, fallback)
+					if fallback == TopicBatchSpacing {
+						got = ResolveTopicBatchSpacing(tc.raw)
+					}
+					if got != tc.want {
+						t.Fatalf("duration=%s want %s", got, tc.want)
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestTopicTiming_OpenCaptureAndReadOnlyIgnore(t *testing.T) {
+	spacing, retry := TopicBatchSpacing/2, topicRetryInitialDelay/2
+	t.Setenv(TopicBatchSpacingEnvVar, strconv.FormatInt(spacing.Milliseconds(), 10))
+	t.Setenv(TopicRetryInitialEnvVar, strconv.FormatInt(retry.Milliseconds(), 10))
+	s := openBootstrapStore(t)
+	t.Setenv(TopicBatchSpacingEnvVar, "1")
+	t.Setenv(TopicRetryInitialEnvVar, "1")
+	if s.batchSpacing() != spacing || s.topicRetryInitial != retry {
+		t.Fatalf("open did not capture timing: spacing=%s retry=%s", s.batchSpacing(), s.topicRetryInitial)
+	}
+	for _, tc := range []struct {
+		name string
+		open func(string) (*Store, error)
+	}{
+		{"read only", OpenReadOnly},
+		{"existing read only", func(dir string) (*Store, error) { return OpenExistingReadOnly(t.Context(), dir) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ro, err := tc.open(filepath.Dir(s.Path()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := ro.Close(); err != nil {
+					t.Error(err)
+				}
+			})
+			if ro.topicBatchSpacing != 0 || ro.topicRetryInitial != 0 || ro.batchSpacing() != TopicBatchSpacing {
+				t.Fatalf("read-only open captured overrides: spacing=%s retry=%s", ro.topicBatchSpacing, ro.topicRetryInitial)
+			}
+		})
+	}
 }
 
 // pinnedBootstrapConn acquires a single database connection so PRAGMA reads

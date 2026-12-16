@@ -428,6 +428,28 @@ func TestTopicTxLogChecks_Spacing(t *testing.T) {
 		}
 	})
 
+	t.Run("an explicit interval retains the boundary and the strict default", func(t *testing.T) {
+		recs := []store.TopicTxStats{first, next(TopicServedBatchSpacing)}
+		if err := CheckTopicTxSpacing(recs); err == nil {
+			t.Fatal("the default check accepted a shortened gap")
+		}
+		if err := CheckTopicTxSpacing(recs, TopicServedBatchSpacing); err != nil {
+			t.Fatal(err)
+		}
+		recs[1] = next(TopicServedBatchSpacing - time.Millisecond)
+		if got := ruleOf(t, CheckTopicTxSpacing(recs, TopicServedBatchSpacing)); got != TopicRuleBatchSpacing {
+			t.Fatalf("shortened spacing check named rule %q", got)
+		}
+		for _, expected := range [][]time.Duration{
+			{0}, {-time.Millisecond}, {store.TopicBatchSpacing + time.Millisecond},
+			{time.Microsecond}, {TopicServedBatchSpacing, TopicServedBatchSpacing},
+		} {
+			if err := CheckTopicTxSpacing(nil, expected...); err == nil {
+				t.Fatalf("accepted invalid expected interval %v", expected)
+			}
+		}
+	})
+
 	t.Run("the commit-time gap is reported and never checked", func(t *testing.T) {
 		committedLate := batchAt(txlogBase, txlogBase.Add(10*time.Millisecond), 40*time.Millisecond)
 		n := next(store.TopicBatchSpacing)
@@ -559,6 +581,54 @@ func (f *fakeTB) Errorf(format string, args ...any) { f.errs = append(f.errs, fo
 func (f *fakeTB) runCleanups() {
 	for _, fn := range slices.Backward(f.cleanups) {
 		fn()
+	}
+}
+
+func TestTopicTxLogSpacing_FollowsExplicitEnvAndRetainsRestartChecks(t *testing.T) {
+	for _, tooEarly := range []bool{false, true} {
+		t.Run(fmt.Sprintf("early=%v", tooEarly), func(t *testing.T) {
+			tb := &fakeTB{TB: t}
+			d := &MatrixDeployment{StateDir: t.TempDir()}
+			d.Env = []string{topicTxLogEntry(tb, func() time.Duration { return TopicBatchSpacingForEnv(d.Env) })}
+			// Matrix construction registers cleanup before the opt-in is
+			// supplied; SetEnv must update both the checker and CLI children.
+			d.SetEnv(t, TopicBatchSpacingEnv(TopicServedBatchSpacing))
+			if got := TopicBatchSpacingForEnv(d.CLI.Env); got != TopicServedBatchSpacing {
+				t.Fatalf("CLI spacing=%v want %v", got, TopicServedBatchSpacing)
+			}
+			path := TopicTxLogPath(d.Env)
+			first := batchAt(txlogBase, txlogBase.Add(time.Millisecond), 0)
+			gap := TopicServedBatchSpacing
+			if tooEarly {
+				gap -= time.Millisecond
+			}
+			second := batchAt(first.SpacingEnd.Add(gap), first.SpacingEnd.Add(gap+time.Millisecond), 0)
+			if err := os.WriteFile(path, []byte(marshalLines(t, first, second)), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			// Reapplying the same spacing between launches is allowed;
+			// changing the expectation after a batch would mix intervals.
+			d.SetEnv(t, TopicBatchSpacingEnv(TopicServedBatchSpacing))
+			if err := checkTopicLogSpacingChange(d.Env, append(slices.Clone(d.Env), TopicBatchSpacingEnv(TopicSetupBatchSpacing))); err == nil {
+				t.Fatal("allowed a spacing change after recorded batches")
+			}
+			if err := checkTopicLogSpacingChange(d.Env, append(slices.Clone(d.Env), TopicBatchSpacingEnv(store.TopicBatchSpacing))); err == nil {
+				t.Fatal("allowed a default-spacing restart to share the short-gap log")
+			}
+			tb.runCleanups()
+			if (len(tb.errs) != 0) != tooEarly {
+				t.Fatalf("cleanup errors=%v, want spacing failure=%v", tb.errs, tooEarly)
+			}
+		})
+	}
+	for _, env := range [][]string{
+		nil,
+		{TopicBatchSpacingEnv(TopicServedBatchSpacing), store.TopicBatchSpacingEnvVar + "="},
+		{store.TopicBatchSpacingEnvVar + "=invalid"},
+	} {
+		if got := TopicBatchSpacingForEnv(env); got != store.TopicBatchSpacing {
+			t.Fatalf("explicit default spacing=%v want %v", got, store.TopicBatchSpacing)
+		}
 	}
 }
 

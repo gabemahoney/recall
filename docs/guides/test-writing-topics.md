@@ -90,13 +90,17 @@ using them.
   `TopicAddCallLimitCases` and `TopicAliasCallLimitCases`; search words,
   seeds and tie sets from `testkit/topics_fixture.go`; alias keys, scenarios
   and CE-23 pairs from `testkit/topic_alias_fixture.go`; worker populations
-  from `TopicWorkerBounds` and `TopicWorkerFailureValues`.
+  from `TopicWorkerBounds` and `TopicWorkerFailureValues`; mixed add/delete
+  race populations from `TopicMixedRacePopulation`, preserving every request
+  class and both surface assignments.
 - **Keep Topic fixtures apart** from `testkit/topic_summary_fixture.go`: a
   Topic is unrelated to a chunk's `topic_summary`.
 - **The isolation script is data.** `testkit/topic_isolation_script.go`
-  defines each owner's steps once, so the in-process and acceptance
-  isolation tests run the same requests; extend the script (its header says
-  how), never copy a step into a test.
+  defines each owner's steps and derives their expectations. Core tests keep
+  the full store-boundary population; `TopicIsolationAcceptanceScripts`
+  uses `DefaultMaxTotal+1`, retaining every step, four get pages,
+  budget-ending searches and semantic/hybrid continuations. Extend the
+  script (its header says how), never copy a step into a test.
 
 ## Deployments, roster and matrix
 
@@ -175,9 +179,22 @@ using them.
   poll for the expiry. Retry due times step the store clock (just before and
   at due), outage re-probe backoff and the 10-second phase check interval
   step the worker clock; `TopicEmbed.Round` and `TopicEmbed.Check` run one
-  synchronous round or check. `TestTopicsUpgrade_FailedRetrySuccess` is the
-  only served case that waits one real backoff. The seams are listed in
+  synchronous round or check. `TestTopicsUpgrade_FailedRetrySuccess` uses
+  short retry/checker timers and holds the incoming-model attempt before its
+  outcome until failed-phase assertions finish: another refusal itself
+  counts as the required attempt. The seams and their defaults are listed in
   [serve.md, Test seams](../operator/serve.md#test-seams).
+- **Served timing overrides are explicit.** Use `TopicBatchSpacingEnv`,
+  `TopicRetryInitialEnv` and `TopicReembedCheckEnv` from
+  `testkit/topic_embed_fixture.go` with `MatrixDeployment.SetEnv` while
+  stopped, or `ServeOptions.Env`. Set spacing before the first committed
+  batch and retry timing before the first failed outcome; restarts retain
+  the deployment's entries. `HermeticRecallEnv` strips inherited overrides.
+  Concurrent served work uses `TopicServedBatchSpacing` (101 ms), above the
+  pinned SQLite busy handler's 100 ms maximum re-poll. Use
+  `TopicSetupBatchSpacing` (25 ms) only for serial in-process setup without
+  competing writers. Release, fairness and CLI contention measurements keep
+  the default 150 ms spacing; the reclaim test's children do too.
 
 ## Store tests and transaction records
 
@@ -199,7 +216,11 @@ using them.
 - **Every launched Topic process records `RECALL_TOPIC_TX_LOG`.**
   `testkit/topic_launch.go` gives each serve and CLI child one test-owned
   record file and fails the test on any limit or batch-spacing violation
-  at cleanup. Holds remain recorded. The served pass restart regression
+  at cleanup. Automatic checks follow explicit deployment spacing; direct
+  `CheckTopicTxSpacing` and `CheckTopicTxUntagged` calls pass
+  `TopicBatchSpacingForEnv(d.Env)` for an opted-in deployment. Omission keeps
+  the strict 150 ms default; invalid expectations fail.
+  Holds remain recorded. The served pass restart regression
   (`TestTopicsPasses_UpgradeKillAndNormalRestart`) also applies
   `CheckTopicWorkerTxBounds` to its `worker_write` records: at most
   `worker.TopicEmbedMaxInputs` (32) value reads, three times that many

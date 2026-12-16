@@ -832,7 +832,9 @@ func TestTopicsEmbedding_UpgradeResumeFlipAndCancel(t *testing.T) {
 // Serial: the real CLI latency bound and committed-compaction overlap need
 // freedom from unrelated acceptance-test load. The embed call stays held
 // throughout the read streams; row purge finishes first so FTS statistics are stable.
+// t.Setenv shortens only in-process setup; hermetic children keep production spacing.
 func TestTopicsEmbedding_CLIReadsDuringVectorReclaim(t *testing.T) {
+	t.Setenv(store.TopicBatchSpacingEnvVar, fmt.Sprint(testkit.TopicSetupBatchSpacing.Milliseconds()))
 	d := testkit.StartStatusDeployment(t, testkit.MatrixOptions{NoStart: true})
 	hold := testkit.TopicCleanupHoldFile(t)
 	pause := testkit.NewTopicEmbedPause(t)

@@ -502,11 +502,22 @@ func spaced(rec store.TopicTxStats) bool {
 	return rec.Batch && rec.Committed && !rec.EarlyAttempt && !rec.SpacingEnd.IsZero()
 }
 
-// CheckTopicTxSpacing fails each batch transaction that began less than
-// store.TopicBatchSpacing after the previous batch's recorded end. recs are
+// CheckTopicTxSpacing fails each batch transaction that began less than the
+// expected interval after the previous batch's recorded end. recs are
 // ordered by begin time first, so files merged from several processes may be
-// passed in any order.
-func CheckTopicTxSpacing(recs []store.TopicTxStats) error {
+// passed in any order. An opted-in test may supply one expected interval;
+// omitted keeps the production default. Invalid expectations fail the check.
+func CheckTopicTxSpacing(recs []store.TopicTxStats, expected ...time.Duration) error {
+	spacing := store.TopicBatchSpacing
+	if len(expected) > 1 {
+		return errors.New("Topic spacing check requires at most one expected interval")
+	}
+	if len(expected) == 1 {
+		spacing = expected[0]
+		if spacing <= 0 || spacing > store.TopicBatchSpacing || spacing%time.Millisecond != 0 {
+			return errors.New("Topic spacing check requires positive whole milliseconds no greater than the production default")
+		}
+	}
 	var errs []error
 	var prev *store.TopicTxStats
 	for _, rec := range SortTopicTxByBegin(recs) {
@@ -514,10 +525,10 @@ func CheckTopicTxSpacing(recs []store.TopicTxStats) error {
 			continue
 		}
 		if prev != nil {
-			if gap := rec.Began.Sub(prev.SpacingEnd); gap < store.TopicBatchSpacing {
+			if gap := rec.Began.Sub(prev.SpacingEnd); gap < spacing {
 				errs = append(errs, fmt.Errorf("transaction %s began %s: %w", rec.Kind, rec.Began.Format(time.RFC3339Nano),
 					violate(TopicRuleBatchSpacing, "began %s after the previous batch's recorded end (%s), least %s",
-						gap, prev.Kind, store.TopicBatchSpacing)))
+						gap, prev.Kind, spacing)))
 			}
 		}
 		cur := rec
@@ -549,12 +560,14 @@ func TopicTxCommitGaps(recs []store.TopicTxStats) []time.Duration {
 // a hold over TopicHoldLimit can occur under load. The served worker regression
 // separately uses CheckTopicWorkerTxBounds for its work limits and gross hold
 // backstop. Release tests and opt-in hold measurements use the strict checks.
-func CheckTopicTxUntagged(tb testing.TB, recs []store.TopicTxStats) {
+// An optional expected interval opts this check into the same test seam as
+// CheckTopicTxSpacing; omitting it keeps production spacing.
+func CheckTopicTxUntagged(tb testing.TB, recs []store.TopicTxStats, expected ...time.Duration) {
 	tb.Helper()
 	if err := CheckTopicTxLimits(recs); err != nil {
 		tb.Errorf("transaction record limits: %v", err)
 	}
-	if err := CheckTopicTxSpacing(recs); err != nil {
+	if err := CheckTopicTxSpacing(recs, expected...); err != nil {
 		tb.Errorf("transaction record spacing: %v", err)
 	}
 	if err := CheckTopicTxHolds(recs); err != nil {

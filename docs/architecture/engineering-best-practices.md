@@ -427,6 +427,9 @@ The write-lock ceiling remains a release measurement target
   interval exceeds the busy handler's 100 ms re-poll, a premise a store test
   pins to the SQLite runtime and bindings versions: a bump of either re-verifies
   it ([topics-bounds.md §15](topics-bounds.md#15-batch-spacing)).
+  Explicit test timing overrides follow the
+  [test pacing rules](../guides/test-writing-topics.md#waits-holds-and-clocks);
+  production, release and fairness checks keep the default interval.
 - **`runTopicTx` routes exactly the batch kinds through the spacing runner;**
   single-transaction writes, embedding-state reconciliation and seeding are
   unspaced. Flag a batch write that opens its own transaction around it.
