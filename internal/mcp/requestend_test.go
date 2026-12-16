@@ -37,11 +37,11 @@ const requestEndWait = 10 * time.Second
 const requestEndSettle = 300 * time.Millisecond
 
 // gate is one blocking closure call: started closes when the closure runs,
-// ctxDone closes when the closure's context ends, ended when the closure
+// ctxDone closes when the closure observes its context end, ended when the closure
 // returns, and release lets a blocked call finish without its context ending.
 type gate struct {
 	started chan struct{}
-	ctxDone chan struct{} // closed when the closure's ctx is done
+	ctxDone chan struct{} // closed if the closure observes its ctx is done
 	release chan struct{}
 	ended   chan struct{} // closed when the closure returns
 	once    sync.Once
@@ -59,16 +59,14 @@ func newGate() *gate {
 func (g *gate) run(ctx context.Context) {
 	close(g.started)
 	defer close(g.ended)
-	go func() {
-		select {
-		case <-ctx.Done():
-			close(g.ctxDone)
-		case <-g.ended:
-		}
-	}()
 	select {
 	case <-ctx.Done():
 	case <-g.release:
+	}
+	// Record cancellation before ended, even if release was also ready.
+	// A separate watcher could choose ended and lose the cancellation signal.
+	if ctx.Err() != nil {
+		close(g.ctxDone)
 	}
 }
 
