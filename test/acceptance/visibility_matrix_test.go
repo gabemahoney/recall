@@ -1206,7 +1206,8 @@ func TestVisibilityMatrix_Roster(t *testing.T) {
 			opts.NoStart = true
 			d := testkit.StartVisibilityMatrix(t, opts)
 			testkit.PrepareStatusTenant(t, d.StateDir, testkit.JSONLInstance, testkit.StatusTenantID)
-			// One initial cycle, then no cycle writes between the status reads.
+			// Start waits for this serve's first cycle, including after the
+			// restart below; the long interval keeps later status reads still.
 			d.SetConnectors(t, testkit.ConnectorsSingleCycle(d.SourcePath, dmListWarningCycleInterval))
 			d.Start(t)
 			g := newMatrixRosterGroup(t, matrixContext(t), d)

@@ -61,9 +61,10 @@ package testkit
 //     source) stays never snapshotted.
 //   - MatrixMembershipStale: the source file is absent when serve
 //     starts, so every cycle fails with source_unavailable and refreshes
-//     nothing: every snapshot keeps its ContractEpoch stamp, stale
-//     without any real-time wait. Start waits for that state. The source
-//     stays absent for the deployment's life.
+//     no successful snapshot: each keeps its ContractEpoch success stamp,
+//     stale without any real-time wait. Start waits for this serve's first
+//     failed cycle to finish writing membership attempts and health, on
+//     every start. The source stays absent for the deployment's life.
 //
 // # Scenario steps
 //
@@ -517,13 +518,17 @@ func (d *MatrixDeployment) SetConnectors(tb testing.TB, f ConnectorsFixture) {
 // Start starts serve over the state directory's current files and waits
 // for it: with the source in place, for a successful cycle that serve
 // completed after this start (so every snapshot the source declares is
-// fresh); with the source removed, for status to report the instance
-// source_unavailable. It fails tb when serve does not become ready (use
+// fresh); with the source removed, for this serve's first failed cycle
+// to finish its membership-attempt and source_unavailable health writes.
+// It fails tb when serve does not become ready (use
 // StartExpectingRefusal for a config serve refuses) or the wait times
 // out. A status deployment (StartStatusDeployment) runs no cycle, so
 // Start waits only for serve to be ready, as StartWithoutWait does.
 func (d *MatrixDeployment) Start(tb testing.TB) {
 	tb.Helper()
+	if d.Serve != nil {
+		tb.Fatal("testkit: visibility matrix: Start: serve is already running")
+	}
 	if d.static {
 		d.StartWithoutWait(tb)
 		return
@@ -531,7 +536,9 @@ func (d *MatrixDeployment) Start(tb testing.TB) {
 	ctx, cancel := context.WithTimeout(context.Background(), MatrixWaitTimeout+DefaultReadinessTimeout)
 	defer cancel()
 	var before *time.Time
-	if !d.sourceGone {
+	if d.sourceGone {
+		d.prepareUnavailableCycle(tb, ctx)
+	} else {
 		before = d.lastCycle(d.cliStatus(tb, ctx))
 	}
 	d.StartWithoutWait(tb)
@@ -543,6 +550,28 @@ func (d *MatrixDeployment) Start(tb testing.TB) {
 		v := d.lastCycle(st)
 		return v != nil && v.After(d.preparedAt) && (before == nil || !v.Equal(*before))
 	})
+}
+
+// prepareUnavailableCycle invalidates persisted readiness while serve is
+// stopped, preserving timestamps and all other connector state. The next
+// source_unavailable health write must come from the new serve. Runner.abort
+// writes health after all membership attempts, so observing that write also
+// observes their completion, even across restarts in the same stored second.
+func (d *MatrixDeployment) prepareUnavailableCycle(tb testing.TB, ctx context.Context) {
+	tb.Helper()
+	s, err := store.Open(d.StateDir)
+	if err != nil {
+		tb.Fatalf("testkit: visibility matrix: open store before start: %v", err)
+	}
+	defer func() {
+		if err := s.Close(); err != nil {
+			tb.Fatalf("testkit: visibility matrix: close store before start: %v", err)
+		}
+	}()
+	// A missing health row also cannot satisfy WaitConnectorState.
+	if _, err := s.DB().ExecContext(ctx, "UPDATE connector_health SET state = ? WHERE instance = ?", core.ConnectorStateOK, JSONLInstance); err != nil {
+		tb.Fatalf("testkit: visibility matrix: reset health before start: %v", err)
+	}
 }
 
 // StartWithoutWait starts serve and returns once it is ready, without
