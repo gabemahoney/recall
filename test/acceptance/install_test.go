@@ -13,8 +13,9 @@ package acceptance
 //   - Proceeding checkout states: HEAD at main's commit (clean, on another
 //     branch or detached, untracked-only, gitignored-only, main's commit
 //     also carrying a release tag) and HEAD at the commit an annotated
-//     vMAJOR.MINOR.PATCH release tag points at, with local main older or
-//     absent. The gate line names main or the tag, the stamp's
+//     vMAJOR.MINOR.PATCH or vMAJOR.MINOR.PATCH-rc.N tag points at, with local
+//     main older or absent. Main takes precedence over tags, then final
+//     tags over rc tags. The gate line names main or the tag, the stamp's
 //     revision is that commit, vcs.modified is true only for untracked
 //     files, and the dirty warning appears exactly then.
 //     Linked worktrees at main and a newer release tag use real Go too,
@@ -105,6 +106,7 @@ const installDirtyWarning = "untracked files present"
 func TestInstallProceedingStates(t *testing.T) {
 	t.Parallel()
 	release := testkit.InstallTag{Name: testkit.InstallReleaseTag, Annotated: true}
+	rc := testkit.InstallTag{Name: testkit.InstallRCTag, Annotated: true}
 	cases := []struct {
 		name   string
 		states []testkit.InstallState
@@ -131,7 +133,16 @@ func TestInstallProceedingStates(t *testing.T) {
 		{name: testkit.InstallDetachedMainCommit.String(), states: []testkit.InstallState{testkit.InstallDetachedMainCommit}},
 		{name: testkit.InstallUntrackedOnly.String(), states: []testkit.InstallState{testkit.InstallUntrackedOnly}, wantModified: true},
 		{name: testkit.InstallGitignoredOnly.String(), states: []testkit.InstallState{testkit.InstallGitignoredOnly}},
-		{name: "main's commit also carrying an annotated release tag", tags: []testkit.InstallTag{release}},
+		{name: "main's commit also carrying annotated final and rc tags", tags: []testkit.InstallTag{release, rc}},
+		{name: "stale main, HEAD at an annotated rc tag",
+			states: []testkit.InstallState{testkit.InstallDetachedDifferentCommit},
+			tags:   []testkit.InstallTag{rc}, wantTag: testkit.InstallRCTag},
+		{name: "no main branch, HEAD at an annotated rc tag",
+			states: []testkit.InstallState{testkit.InstallNoMainBranch},
+			tags:   []testkit.InstallTag{rc}, wantTag: testkit.InstallRCTag},
+		{name: "stale main, HEAD at annotated final and rc tags",
+			states: []testkit.InstallState{testkit.InstallDetachedDifferentCommit},
+			tags:   []testkit.InstallTag{rc, release}, wantTag: testkit.InstallReleaseTag},
 		// The reported state: stale main still at the older release.
 		{name: "stale main, HEAD detached at a newer annotated release tag",
 			states:  []testkit.InstallState{testkit.InstallDetachedDifferentCommit},

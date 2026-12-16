@@ -7,10 +7,10 @@ package acceptance
 // Those cases allow Git's build-time index refresh, unlike gate refusals.
 //
 // The install gate refuses when HEAD's commit is neither local main's nor
-// one an annotated vMAJOR.MINOR.PATCH release tag points at (another
-// branch or detached at a different commit, or no local main at all; with
-// HEAD carrying only a lightweight tag, an annotated tag not named
-// vMAJOR.MINOR.PATCH or one whose ref and recorded names differ, a
+// one an annotated vMAJOR.MINOR.PATCH or vMAJOR.MINOR.PATCH-rc.N tag points
+// at (another branch or detached at a different commit, or no local main
+// at all; with HEAD carrying only a lightweight tag, an annotated tag
+// with an invalid name or one whose ref and recorded names differ, a
 // release tag of a tag, or with the release tag on main rather than
 // HEAD), when tracked files have
 // staged or unstaged changes (at a release tag too), when the install
@@ -154,20 +154,31 @@ func TestInstallRefusals(t *testing.T) {
 		{"HEAD detached at a different commit", detached, offMain, nil},
 		{"no main branch", []testkit.InstallState{testkit.InstallNoMainBranch}, noMain, nil},
 		{"HEAD detached past main at a lightweight release-named tag", detached, offMain, []testkit.InstallTag{lightweight}},
+		{"HEAD detached past main at a lightweight rc tag", detached, offMain, []testkit.InstallTag{{Name: testkit.InstallRCTag}}},
 		{"HEAD detached past main at annotated tags that are not release tags", detached, offMain, []testkit.InstallTag{
 			annotated("v0.1", ""), annotated("release-0.1.3", ""), annotated("v00.1.1", ""), annotated("v0.1.1-rc1", ""),
+			annotated("v0.1.1-rc.0", ""), annotated("v0.1.1-rc.01", ""), annotated("v0.1.1-beta.1", ""),
+			annotated("v0.1.1+build", ""), annotated("v0.1.1-rc.1+build", ""),
 			// The ref and the name the tag object records must both be
 			// the release name.
 			annotated("release-0.1.2", "v0.1.2"), annotated("v0.1.3", "release-0.1.3-ref"),
+			annotated("candidate", testkit.InstallRCTag), annotated("v0.1.2-rc.1", "candidate-ref"),
 		}},
 		{"HEAD detached past an annotated release tag on main", detached, offMain, []testkit.InstallTag{
 			{Name: testkit.InstallReleaseTag, Annotated: true, Target: "main"}}},
+		{"HEAD detached past an annotated rc tag on main", detached, offMain, []testkit.InstallTag{
+			{Name: testkit.InstallRCTag, Annotated: true, Target: "main"}}},
 		// The release tag peels to HEAD's commit only through the inner
 		// tag, which does not qualify on its own.
 		{"HEAD detached past main at an annotated release tag of a tag", detached, offMain, []testkit.InstallTag{
 			annotated("inner", ""), {Name: testkit.InstallReleaseTag, Annotated: true, Target: "refs/tags/inner", AsIs: true}}},
+		{"HEAD detached past main at an annotated rc tag of a tag", detached, offMain, []testkit.InstallTag{
+			annotated("inner", ""), {Name: testkit.InstallRCTag, Annotated: true, Target: "refs/tags/inner", AsIs: true}}},
 		{"unstaged tracked modification at an annotated release tag", []testkit.InstallState{
 			testkit.InstallDetachedDifferentCommit, testkit.InstallUnstagedModification}, tracked, []testkit.InstallTag{release}},
+		{"unstaged tracked modification at an annotated rc tag", []testkit.InstallState{
+			testkit.InstallDetachedDifferentCommit, testkit.InstallUnstagedModification}, tracked,
+			[]testkit.InstallTag{{Name: testkit.InstallRCTag, Annotated: true}}},
 		{"no main branch, HEAD at a lightweight release-named tag", []testkit.InstallState{testkit.InstallNoMainBranch}, noMain, []testkit.InstallTag{lightweight}},
 	}
 	const (

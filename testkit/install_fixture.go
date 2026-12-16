@@ -37,7 +37,7 @@ package testkit
 //     values, annotated or lightweight, at HEAD or another revision, and
 //     an annotated one optionally stored under a ref name other than the
 //     name its tag object records, or tagging another tag object as is (a
-//     tag of a tag). InstallReleaseTag is a name the gate accepts;
+//     tag of a tag). InstallReleaseTag and InstallRCTag are accepted names;
 //     TagCommit resolves a tag to its commit.
 //   - The visibility step: InstallStateDirSeed values put a
 //     state directory into one state each (SeedInstallStateDir, or
@@ -600,6 +600,9 @@ func (f *InstallFixture) MainCommit(t testing.TB) string {
 // annotated tag of that name points at HEAD's commit: strictly
 // vMAJOR.MINOR.PATCH.
 const InstallReleaseTag = "v0.1.1"
+
+// InstallRCTag sorts before InstallReleaseTag to exercise final-tag precedence.
+const InstallRCTag = "v0.1.0-rc.1"
 
 // InstallTag is one tag InstallFixture.Tag creates.
 type InstallTag struct {

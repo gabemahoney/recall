@@ -70,7 +70,7 @@ can do.
 
 Prerequisites: local Go 1.26.x, git, make and GNU coreutils. From a checkout
 whose HEAD is local `main`'s commit, or the commit of an annotated `vX.Y.Z`
-release tag ([Checkout state](install.md#checkout-state)), run:
+or `vX.Y.Z-rc.N` tag ([Checkout state](install.md#checkout-state)), run:
 
 ```
 make install

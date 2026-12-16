@@ -235,7 +235,7 @@ help:
 	@echo "                           Names the offending files and shows"
 	@echo "                           gofmt's errors. Read-only (never writes)."
 	@echo "  install                  Build recall from main's commit or an annotated"
-	@echo "                           vX.Y.Z release tag's commit (VCS-stamped)"
+	@echo "                           vX.Y.Z or vX.Y.Z-rc.N tag's commit (VCS-stamped)"
 	@echo "                           and atomically replace RECALL_INSTALL_BIN_DIR/recall."
 	@echo "                           Also installs, each by write-then-rename, the"
 	@echo "                           respawn loop and start command (recall-supervise-loop,"
@@ -247,8 +247,8 @@ help:
 	@echo "                           only when it is absent and the state directory is"
 	@echo "                           not a connector deployment; otherwise warns."
 	@echo "                           Refuses unless HEAD is local main's commit or an"
-	@echo "                           annotated vX.Y.Z tag points at it, and tracked"
-	@echo "                           files are clean. Restarts nothing: to run the new"
+	@echo "                           annotated vX.Y.Z or vX.Y.Z-rc.N tag points at it,"
+	@echo "                           and tracked files are clean. Restarts nothing: to run the new"
 	@echo "                           version, recall supervise stop, then the start command."
 	@echo "                           Read back: go version -m <install dir>/recall"
 	@echo ""
@@ -430,8 +430,8 @@ fmt-check:
 
 # ---------------------------------------------------------------------------
 # install: build recall from main's commit, or from a commit an annotated
-# vX.Y.Z release tag points at, into the install directory and install the
-# supervisor assets
+# vX.Y.Z or vX.Y.Z-rc.N tag points at, into the install directory and
+# install the supervisor assets
 # ---------------------------------------------------------------------------
 #
 #   make install
@@ -533,14 +533,17 @@ fmt-check:
 #              <name> and whose own header says it tags HEAD's commit
 #              (type commit; a tag of a tag never qualifies, whatever
 #              the git version), where <name> is strictly
-#              vMAJOR.MINOR.PATCH (digits only, no leading zeros, no
-#              prerelease or build suffix: v0.1.1 qualifies; v0.1,
-#              v00.1.1, v0.1.1-rc1 and release-0.1.1 do not).
+#              vMAJOR.MINOR.PATCH or vMAJOR.MINOR.PATCH-rc.N (digits only,
+#              no leading zeros; N is positive). No other prerelease or
+#              build suffix qualifies: v0.1.1 and v0.1.1-rc.1 qualify;
+#              v0.1, v00.1.1, v0.1.1-rc1, v0.1.1-rc.0, v0.1.1-rc.01,
+#              v0.1.1-beta.1, v0.1.1+build and release-0.1.1 do not.
 #        (a) is checked first; (b) is the upgrade path on a host whose
 #        local `main` is older than the tag, and also accepts when local
 #        `main` does not exist. Any qualifying tag on the commit accepts;
-#        with several, the first in refname order is named. HEAD at the
-#        accepted commit under any branch name, or detached, is accepted.
+#        final tags take precedence over rc tags, then the first in
+#        refname order is named. HEAD at the accepted commit under any
+#        branch name, or detached, is accepted.
 #        The refusal for a missing local `main` applies only when no tag
 #        qualifies, including when HEAD does not resolve either; with
 #        `main` present, an unresolvable HEAD gets the HEAD refusal.
@@ -623,9 +626,9 @@ fmt-check:
 #   install: refused: install directory is inside the checkout: <dir>
 #   install: refused: autostart directory is inside the checkout: <dir>
 #   install: refused: supervisor config is inside the checkout: <path>
-#   install: refused: local branch main does not resolve to a commit and no annotated release tag v<MAJOR>.<MINOR>.<PATCH> points at HEAD
+#   install: refused: local branch main does not resolve to a commit and no annotated release tag v<MAJOR>.<MINOR>.<PATCH>[-rc.<N>] points at HEAD
 #   install: refused: HEAD does not resolve to a commit
-#   install: refused: HEAD <commit> is not main <commit> and no annotated release tag v<MAJOR>.<MINOR>.<PATCH> points at it
+#   install: refused: HEAD <commit> is not main <commit> and no annotated release tag v<MAJOR>.<MINOR>.<PATCH>[-rc.<N>] points at it
 #   install: refused: git status failed
 #   install: refused: tracked files have staged or unstaged changes:
 #     <one porcelain status line per offending path>
@@ -638,6 +641,7 @@ fmt-check:
 # Gate pass line (stdout), naming what HEAD's commit was accepted as:
 #   install: checkout at main <commit> (modified=<true|false>)
 #   install: checkout at tag vX.Y.Z <commit> (modified=<true|false>)
+#   install: checkout at tag vX.Y.Z-rc.N <commit> (modified=<true|false>)
 #
 # Abort lines (after the gate; stderr, exit non-zero, temp files removed).
 # Up to the first rename every previously installed file is byte-identical
@@ -656,7 +660,7 @@ fmt-check:
 #   install: aborted: cannot remove temporary source directory <dir>; nothing replaced
 #   install: aborted: go build failed; nothing replaced
 #   install: aborted: cannot read build info from <temp file>; nothing replaced
-#   install: aborted: stamp vcs.revision=<value|<missing>> is not <main|tag vX.Y.Z> <commit>; nothing replaced
+#   install: aborted: stamp vcs.revision=<value|<missing>> is not <main|tag vX.Y.Z|tag vX.Y.Z-rc.N> <commit>; nothing replaced
 #   install: aborted: stamp vcs.modified=<value|<missing>> is not the gate verdict <true|false>; nothing replaced
 #   install: aborted: chmod failed; nothing replaced
 #   install: aborted: cannot write <temp file>; nothing replaced
@@ -787,7 +791,10 @@ install:
 	release_tag=""; \
 	if [ -n "$$head" ]; then \
 		release_tag="$$(git for-each-ref --format='%(objecttype) %(object) %(type) %(refname) %(tag)' refs/tags \
-			| awk -v head="$$head" 'NF == 5 && $$1 == "tag" && $$2 == head && $$3 == "commit" && $$4 == ("refs/tags/" $$5) && $$5 ~ /^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$$/ { print $$5; exit }')" \
+			| awk -v head="$$head" 'NF == 5 && $$1 == "tag" && $$2 == head && $$3 == "commit" && $$4 == ("refs/tags/" $$5) { \
+				if ($$5 ~ /^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$$/) { final = $$5; exit } \
+				if (rc == "" && $$5 ~ /^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-rc\.[1-9][0-9]*$$/) rc = $$5 \
+			} END { print (final != "" ? final : rc) }')" \
 			|| release_tag=""; \
 	fi; \
 	if [ -n "$$main" ] && [ "$$head" = "$$main" ]; then \
@@ -795,11 +802,11 @@ install:
 	elif [ -n "$$release_tag" ]; then \
 		accepted="tag $$release_tag"; \
 	elif [ -z "$$main" ]; then \
-		echo "install: refused: local branch main does not resolve to a commit and no annotated release tag v<MAJOR>.<MINOR>.<PATCH> points at HEAD" >&2; exit 1; \
+		echo "install: refused: local branch main does not resolve to a commit and no annotated release tag v<MAJOR>.<MINOR>.<PATCH>[-rc.<N>] points at HEAD" >&2; exit 1; \
 	elif [ -z "$$head" ]; then \
 		echo "install: refused: HEAD does not resolve to a commit" >&2; exit 1; \
 	else \
-		echo "install: refused: HEAD $$head is not main $$main and no annotated release tag v<MAJOR>.<MINOR>.<PATCH> points at it" >&2; exit 1; \
+		echo "install: refused: HEAD $$head is not main $$main and no annotated release tag v<MAJOR>.<MINOR>.<PATCH>[-rc.<N>] points at it" >&2; exit 1; \
 	fi; \
 	status="$$(git --no-optional-locks status --porcelain=v1 --untracked-files=normal)" \
 		|| { echo "install: refused: git status failed" >&2; exit 1; }; \
