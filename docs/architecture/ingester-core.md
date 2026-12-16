@@ -105,13 +105,18 @@ work; actual refresh spacing still depends on cycle duration
 
 The `included` flag is exactly the latest successful listing:
 `ConnectorInstance.SyncConversations` sets it on every listed conversation
-and clears it on every other (`store.SyncIncludedConversations`). An
-allowlist removal and a DM that stops qualifying are deselected the same way.
+and clears it on every other (`store.SyncIncludedConversations`). For Slack,
+ordinary Reader membership loss omits a conversation when no complete
+Reader listing includes it. A failed Reader's exclusive conversations can
+also leave a successful partial union; shared conversations continue through
+healthy Readers ([Reader listings](ingester-slack.md#which-conversations)).
 
 - **A deselected conversation is not read**: no membership refresh, poll,
   backfill or status row.
-- **Nothing is deleted**: items, posters, names, memberships, snapshot state,
-  cursor and thread state stay.
+- **Ordinary deselection deletes nothing**: items, posters, names,
+  memberships, snapshot state, cursor and thread state stay. The separate
+  [Cutover Purge exception](ingester-persistence.md#lifetimes) retains its own
+  lifetime rules.
 - **Its items become admin-only once its membership is stale**, since its
   snapshot is no longer refreshed
   ([read-path-visibility.md, Admin-only](read-path-visibility.md#admin-only)); it also leaves the
@@ -263,6 +268,11 @@ refusal does not change health.
 
 ### Authentication failures
 
+Slack returns `auth` to the runner only when every non-duplicate Reader is
+Failing in a credential state. Healthy Readers keep working through partial
+failure; the connector chooses and latches any total failure as described in
+[Reader authentication](ingester-slack.md#reader-authentication).
+
 When the source refuses the credentials, the instance stops working its
 source and retries on its own, with no restart. The runner uses the shared
 `ingest.AuthRetryInterval` (5 minutes on the core clock):
@@ -288,11 +298,13 @@ source and retries on its own, with no restart. The runner uses the shared
 
 ### Rate limits
 
-A source asking to slow down is waited out, shown, and never allowed to skip
+Source retry instructions are honoured and shown, without skipping unread
 data.
 
-- **The connector honours the retry instruction**, waiting and retrying the
-  call itself; the runner does not wait.
+- **The connector owns the retry instruction.** Slack keeps per-Reader,
+  per-method holds and chooses between failover, instance-wide waiting and
+  conversation-step deferral ([Reader choice and failover](ingester-slack.md#reader-choice-and-failover)).
+  The runner does not own or wait on Slack holds.
 - **Shown at once.** The first limit a cycle meets writes health immediately
   (`ConnectorInstance.MarkRateLimited`): the flag is set, `ok` (or no health)
   becomes `rate_limited`, and any other state is kept. If that write fails,

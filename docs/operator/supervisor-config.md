@@ -249,8 +249,8 @@ serve:
 
 `RECALL_CONNECTOR_BASE_URL` (see [Starting `recall serve`](serve.md)) is
 never passed, so supervised serve always calls the connectors' production
-URLs. Supervised serve reads the Slack connector's user token from the
-secrets file, never from its environment.
+URLs. Supervised serve reads each Reader bot token from the secrets file,
+never from its environment.
 
 The embedder:
 

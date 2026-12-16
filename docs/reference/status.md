@@ -421,6 +421,7 @@ The config-problem JSON:
 |----------------|---------------------------|
 | `file_unreadable` | `file unreadable` |
 | `unparsable` | `not parsable as YAML` |
+| `removed_key` | `removed key`; fixed suffix after the key/line: `; use readers: conversations follow the readers' membership` |
 | `unknown_key` | `unknown key` |
 | `wrong_type` | `value of the wrong type` |
 | `empty_value` | `empty value` |
@@ -430,18 +431,18 @@ The config-problem JSON:
 | `malformed_name` | `malformed instance name` |
 | `reserved_name` | `reserved instance name` |
 | `duplicate_name` | `duplicate instance name` |
+| `malformed_reader_key` | `reader key not a valid secrets-file key name` |
+| `reader_key_is_admin_key` | `reader key names the admin secret's key` |
+| `duplicate_reader_key` | `duplicate reader key` |
+| `reader_key_shared` | `reader key shared across instances` |
 | `malformed_duration` | `malformed duration` |
 | `non_positive_duration` | `duration not positive` |
 | `cycle_below_minimum` | `cycle_interval below 1s` |
 | `budget_not_below_cycle` | `backfill_budget not less than cycle_interval` |
-| `cycle_not_below_membership_max_age` | `cycle_interval not less than membership_max_age` (the cross-file rule; the full text names both files and both keys) |
+| `reread_window_over_horizon` | `thread_reread_window longer than thread_horizon` |
 | `missing_with_instance_data` | `file missing while the database holds instance data` |
 | `instance_omitted` | `no entry for an instance that holds instance data` |
-| `malformed_channel_id` | `malformed conversation ID` (a `channels` entry of a `kind: slack` instance) |
-| `malformed_user_id` | `malformed user ID` (a `dm_bots_add` or `dm_bots_only` entry of a `kind: slack` instance) |
-| `malformed_token_key` | `token_key not a valid secrets-file key name` |
-| `token_key_is_admin_key` | `token_key names the admin secret's key` |
-| `reread_window_over_horizon` | `thread_reread_window longer than thread_horizon` |
+| `cycle_not_below_membership_max_age` | `cycle_interval not less than membership_max_age` (the cross-file rule; the full text names both files and both keys) |
 | `malformed_poster_id` | `malformed poster ID` (`visibility.yaml`) |
 | `malformed_conversation_ref` | `malformed conversation reference` (`visibility.yaml`) |
 | `visibility_config_missing` | `visibility config missing` (the whole message; not an invalid config, the mode stays `enforced`) |
@@ -457,7 +458,12 @@ connectors config "<path>" and visibility config "<path>" invalid together: cycl
 ```
 
 Several problems report one: `connectors.yaml` first, then `visibility.yaml`,
-then the pair. The schemas are in the operator docs:
+then the pair. Within `connectors.yaml`, kinds follow table order, excluding
+cross-file and visibility-only rows.
+Among findings of one kind, the lowest line, then column, wins; a finding
+without a known line comes last. Errors identify schema keys and lines,
+never supplied values (including Reader Keys). The schemas are in the
+operator docs:
 [`connectors.yaml`](../operator/connectors.md)
 and [`visibility.yaml`](../operator/visibility.md).
 

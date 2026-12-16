@@ -6,8 +6,8 @@ message, annotate and see every conversation in status in a
 [connector deployment](connectors.md#a-connector-deployment-is-permanent),
 where every other caller sees only what [`visibility.yaml`](visibility.md)
 allows and cannot annotate. It also holds each
-[Slack connector](setup.md#3-the-slack-connector) instance's user token,
-under the key the instance's `token_key` names. Writing the file is an
+[Slack Reader's](setup.md#3-the-slack-connector) bot token under its Reader
+Key, listed in the instance's `readers`. Writing the file is an
 [operator-only step](setup.md#operator-only-steps). The engineering rules
 are in
 [engineering best practices — Secrets](../architecture/engineering-best-practices.md#secrets).
@@ -55,9 +55,10 @@ is not a comment), but must be valid UTF-8 with no control character other
 than tab. A key is an ASCII letter or `_` followed by letters, digits and
 `_`, and may appear only once. A line that breaks these rules makes the file
 [`rejected`](#secrets-file-states). The admin secret's key is
-`admin_secret`; a Slack token's key is the one its instance's `token_key`
-names. Well-formed keys recall does not use are ignored, so a mistyped key
-reads as no admin secret, or as a missing token (the instance shows `auth`).
+`admin_secret`; each Reader Key holds that Reader's bot token. Well-formed
+keys recall does not use are ignored, so a mistyped key reads as no admin
+secret, or as a missing Reader token (see
+[Reader states](availability.md#reader-states)).
 
 ## Writing the file
 
@@ -93,10 +94,15 @@ recall status --state-dir <serve.state_dir>
 reset file permissions on reboot: check the mode again after every reboot,
 and `chmod 600 "$f"` if needed.
 
+Add or replace Reader tokens with the
+[no-echo token-writing steps](setup.md#step-2-install-the-app-and-store-the-token).
+
 ## Who reads it
 
 - `recall serve`, at start, in a connector deployment, and again each time a
-  Slack connector instance authenticates (to read its `token_key`).
+  Reader authenticates: it rereads that Reader Key with every file-load
+  check in [Secrets file location](#secrets-file-location) and
+  [Secrets file format](#secrets-file-format).
 - `recall query`, `recall fetch`, `recall annotate`, `recall status`,
   `recall poster conversations`, `recall conversation members` and every
   `recall topic` command, on every invocation, in a connector deployment or
@@ -166,10 +172,13 @@ their next invocation, the same rule as for
 secret therefore takes both steps: rotate it, then restart serve; until the
 restart, MCP still accepts the old value.
 
-A Slack connector instance's token is read when the instance authenticates:
-at its first cycle, and again after Slack refuses the token it holds. A
-fixed token is therefore picked up without a restart once the old one is
-refused; to switch from a token Slack still accepts, restart serve.
+An accepted Reader token stays in use until Slack refuses it or serve
+restarts. Editing the secrets file alone does not replace it. After Slack
+refuses the token, the next due authentication retry rereads that Reader
+Key with every file-load check, so a replacement can take effect without a
+restart. To switch from a token Slack still accepts, restart serve.
+See [Reader states](availability.md#reader-states) for retry timing and
+failure checks.
 
 ## Rotating or removing the admin secret
 
@@ -192,9 +201,8 @@ mode. Then confirm the state with `recall status` as above.
 
 ## Admin through the CLI
 
-The operator acts as admin from the CLI by default. Load the secret into a
-variable that exists only for one command, then name that variable with
-`--principal-env`:
+To act as admin through the CLI, load the secret into a variable that
+exists only for one command, then name that variable with `--principal-env`:
 
 ```
 f="${RECALL_SECRETS_FILE:-${XDG_CONFIG_HOME:-$HOME/.config}/recall/secrets.env}"

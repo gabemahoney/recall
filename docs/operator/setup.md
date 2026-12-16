@@ -1,9 +1,9 @@
 # Operator Setup Guide
 
 This guide takes a new operator from nothing to a running `recall serve` that
-ingests the instances in [`connectors.yaml`](connectors.md), Slack included
-([The Slack connector](#3-the-slack-connector)), serves the CLI and MCP
-surfaces. With semantic search on, use
+ingests the instances in [`connectors.yaml`](connectors.md), including
+[Slack through Reader bots](#3-the-slack-connector), and serves the CLI and
+MCP surfaces. With semantic search on, use
 [release validation](serve.md#release-validation); with it off, use the
 [Lexical-Only CLI/MCP health checks](lexical-only.md#start-and-check-health).
 The operator docs, in the order a new install uses them:
@@ -22,7 +22,7 @@ The operator docs, in the order a new install uses them:
 | [`connectors.yaml`](connectors.md) | Instances, cycle settings, the restart rule, the JSONL format |
 | [Secrets file and admin](secrets.md) | The secrets file, its states, admin through the CLI and MCP |
 | [`visibility.yaml` and bot onboarding](visibility.md) | What each caller sees, and each bot's MCP entry |
-| [Slack connector settings](slack-connector.md) | DMs with bots, threads, the rescan, rate limits and the request budget |
+| [Slack connector settings](slack-connector.md) | Reader polling, threads, the rescan, rate limits and the request budget |
 | [`topics.yaml`](topics-config.md) | Topic caps, the embedder rules for Topics, disk footprint |
 | [Starting `recall serve`](serve.md) | Flags, startup order, fault containment, test seams, release validation |
 | [Query log](query-log.md) | `RECALL_QUERY_LOG` and the invocation log |
@@ -43,15 +43,14 @@ can do.
 - **[Rebuilding the GPU embedding binary](provisioning-gpu.md#rebuilding-the-gpu-embedding-binary)**,
   only when provisioning fails on both CUDA runtimes.
 - **Writing the secrets file** and every secret in it: the admin secret
-  ([Writing the file](secrets.md#writing-the-file)) and a Slack instance's
-  user token ([Step 1](#step-1-create-the-app-from-the-connector-manifest),
+  ([Writing the file](secrets.md#writing-the-file)) and each Reader's bot
+  token ([Step 1](#step-1-prepare-each-readers-app),
   [Step 2](#step-2-install-the-app-and-store-the-token)), including
   [replacing or removing one](secrets.md#rotating-or-removing-the-admin-secret).
-  Agents never create, read, copy or edit the file, and never create the app
-  or handle the token. An agent checks only the file's mode and owner
-  (`ls -l` on its path), that `recall status` reports
-  `admin secret: present`, and that the Slack instance's state is not
-  `auth`.
+  Agents never create, read, copy or edit the file, change a Reader's app,
+  reinstall it or handle its token. An agent checks only the file's mode
+  and owner (`ls -l` on its path), that `recall status` reports
+  `admin secret: present`.
 - **Checks that need the admin secret or the live secrets file**: the
   [Slack budget measurement](slack-connector.md#the-budget-measurement), the
   [secrets-exposure check](secrets.md#secrets-exposure-check) and the
@@ -86,11 +85,12 @@ with `CARGO_NET_GIT_FETCH_WITH_CLI=true` exported: Cargo then fetches with
 your `git` and the authentication it already uses.
 
 Use `recall status` and the [logs](supervisor-operations.md#logs) to match
-the symptom below.
+the symptom below. For per-Reader details, the operator runs the
+[admin status check](health-checks.md#admin-status-check).
 
 | Symptom | Remedy |
 |---------|--------|
-| Instance `auth`; ingest `not_operational` (`connector instance "work": auth error`) | Check the token and secrets file as in [Rate limited and `auth`](slack-connector.md#rate-limited-and-auth). |
+| A Reader reports `auth`, or all Readers fail | Follow the checks in [Reader states](availability.md#reader-states). |
 | After declaring the Slack instance and restarting serve, ingest is still `not_operational` with `no ingest source configured` | Check `connectors.yaml` in the [state directory](#1-state-directory): it is missing or lists no instance. [Declare the instance](#step-3-declare-the-instance), or fix the file named by a `config problem:` line, then run `recall supervise restart serve`. |
 | `admin secret: rejected`; stderr says `secrets file "<path>" not loaded: group or other permission bits are set` | Follow [Secrets file states](secrets.md#secrets-file-states), then [restart serve](secrets.md#when-a-change-takes-effect). |
 | Chunking stalls; `chunker.log` has `exceeds the available context size` | Check the [context cap](supervisor-config.md#chunker-arguments) (`--ctx-size 16384` or more) and follow [Chunk and summary worker log lines](sidecars.md#chunk-and-summary-worker-log-lines) to apply the fix. |
@@ -215,52 +215,48 @@ For the separate off-start refusal during an unfinished upgrade, see the
 
 ## 3. The Slack connector
 
-A `kind: slack` instance reads the channels on its allowlist from one Slack
-workspace and, unless turned off, the token owner's 1:1 DMs with qualifying
-bots ([DMs with bots](slack-connector.md#dms-with-bots)). It polls the Slack
-Web API with a user token of a recall-owned internal Slack app, and it only
-reads: it writes nothing back to Slack. Its other settings are in
-[Slack connector settings](slack-connector.md).
+A `kind: slack` instance polls every conversation its Reader bots belong
+to in one workspace: public and private channels, 1:1 DMs with people or
+bots, and group DMs. There is no conversation list. recall only reads;
+it writes nothing back to Slack and never changes a Reader's app.
 
-**The connector needs exactly one Slack credential: its app's user token
-(`xoxp-`).** It needs no bot token (`xoxb-`) and no app-level token
-(`xapp-`); do not create either, and set no Slack environment variable. The
-connector app holds only the read scopes the connector needs, and its token
-lives in recall's [secrets file](secrets.md), never in an environment
-variable.
+Each Reader's bot token lives in the [secrets file](secrets.md), never in
+an environment variable. For configuration and workspace topology, see
+[Instances](connectors.md#instances); for failures and recovery, see
+[Reader states](availability.md#reader-states). Before adding Readers,
+understand [what a declared bot sees](visibility.md#what-a-declared-bot-sees),
+including the admin's access to stored messages.
 
-### Step 1: create the app from the connector manifest
+### Step 1: prepare each Reader's app
 
-**Operator-only** ([operator-only steps](#operator-only-steps)). The app is
-defined by `slack-connector-app-manifest.yml` in the repo root. It declares
-exactly these user scopes, all read-only: `channels:history`,
-`groups:history`, `channels:read`, `groups:read`, `users:read`,
-`im:history` and `im:read`.
+**Operator-only** ([operator-only steps](#operator-only-steps)). Open each
+Reader bot's own app at [api.slack.com/apps](https://api.slack.com/apps).
+Under **OAuth & Permissions**, add the following read-only scopes to
+**Bot Token Scopes** and reinstall the app to its workspace (a workspace
+admin may need to approve it). Preserve the app's existing capabilities.
+Do not enable token rotation.
 
-It has no bot user and no bot scope, no event subscriptions, no Socket
-Mode, no distribution (it stays in the one workspace it is installed in) and
-no app-level token. A test pins the scope list, so the file in the repo is
-the app to create. The manifest's header comment says what each scope is
-for.
+#### Reader scopes
 
-Go to [api.slack.com/apps](https://api.slack.com/apps), click **Create New
-App**, choose **From an app manifest**, pick the workspace, paste the
-contents of `slack-connector-app-manifest.yml`, and create the app. Do not
-add an app-level token or any scope, and do not turn on token rotation: a
-rotating app issues `xoxe.xoxp-` tokens, which fail the connector's `xoxp-`
-check (`auth`), and Slack does not let you turn rotation off again. The
-manifest sets `token_rotation_enabled: false`.
+- `channels:history`
+- `groups:history`
+- `im:history`
+- `mpim:history`
+- `channels:read`
+- `groups:read`
+- `im:read`
+- `mpim:read`
+- `users:read`
 
 ### Step 2: install the app and store the token
 
 **Operator-only** ([operator-only steps](#operator-only-steps)). In the
-app's settings, install it to the workspace as the user whose access the
-connector should have. Its **User OAuth Token** (under
-**OAuth & Permissions**) begins `xoxp-`. The connector sees exactly what
-that user can see.
+Reader bot's own app, copy the **Bot User OAuth Token** from
+**OAuth & Permissions** after reinstalling it. It begins `xoxb-`. Never
+copy a token from a bot host's files.
 
 Write the token into the secrets file under a key you choose, here
-`slack_work_token`: an ASCII letter or `_` followed by letters, digits and
+`slack_reader_one`: an ASCII letter or `_` followed by letters, digits and
 `_`, and not `admin_secret`. Run these in bash, as the user that runs
 recall, and paste the token at the prompt:
 
@@ -269,11 +265,12 @@ f="${RECALL_SECRETS_FILE:-${XDG_CONFIG_HOME:-$HOME/.config}/recall/secrets.env}"
 mkdir -p "$(dirname "$f")"
 ( umask 077 && : >> "$f" )
 chmod 600 "$f"
-read -rs -p 'Slack user token: ' tok && printf 'slack_work_token=%s\n' "$tok" >> "$f"; unset tok; echo
+read -rs -p 'Reader bot token: ' tok && printf 'slack_reader_one=%s\n' "$tok" >> "$f"; unset tok; echo
 ```
 
 The token never appears on screen, on a command line or in shell history.
-Run the last line once per key: a repeated key makes the file `rejected`.
+Run the last line once per Reader, choosing a different key for each:
+a repeated key makes the file `rejected`.
 Never print the file; `ls -l "$f"` shows `-rw-------` and your user
 ([Secrets file and admin](secrets.md)).
 
@@ -283,18 +280,15 @@ move it into place:
 ```
 f="${RECALL_SECRETS_FILE:-${XDG_CONFIG_HOME:-$HOME/.config}/recall/secrets.env}"
 rm -f "$f.new"
-read -rs -p 'Slack user token: ' tok && ( umask 077
-  { grep -v -E '^[[:space:]]*slack_work_token[[:space:]]*=' "$f" || true
-    printf 'slack_work_token=%s\n' "$tok"
+read -rs -p 'Reader bot token: ' tok && ( umask 077
+  { grep -v -E '^[[:space:]]*slack_reader_one[[:space:]]*=' "$f" || true
+    printf 'slack_reader_one=%s\n' "$tok"
   } > "$f.new" ) && mv "$f.new" "$f"; unset tok; echo
-recall supervise restart serve
 ```
 
-A token that still works is replaced only when serve restarts; after Slack
-refuses one, the connector reads its replacement at the next authentication
-retry ([When a change takes effect](secrets.md#when-a-change-takes-effect)).
-Pending authentication and [shared-capacity waits](slack-connector.md#rate-limits)
-can delay recovery; polling resumes after authentication succeeds.
+Repeat with each Reader's key as needed. Token replacement follows
+[When a change takes effect](secrets.md#when-a-change-takes-effect);
+to use a new token immediately, run `recall supervise restart serve`.
 
 ### Step 3: declare the instance
 
@@ -303,22 +297,19 @@ deployment for good, so put [`visibility.yaml`](visibility.md) and the
 admin secret in place first
 ([A connector deployment is permanent](connectors.md#a-connector-deployment-is-permanent)).
 
-Add a `kind: slack` instance to `connectors.yaml` with the channels to read
-and the token's key ([Instances](connectors.md#instances)):
+Add a `kind: slack` instance to `connectors.yaml` with its Reader Keys
+([Instances](connectors.md#instances)). Each entry names a secrets-file
+key, never a token:
 
 ```yaml
 instances:
   - name: work
     kind: slack
-    channels:
-      - C0EXAMPLE01
-    token_key: slack_work_token
+    readers:
+      - slack_reader_one
 ```
 
-A channel's ID is at the bottom of its details in Slack. The token's owner
-is learnt from Slack, and with no DM key the instance also reads the owner's
-[DMs with bots](slack-connector.md#dms-with-bots). Restart serve
-([The restart rule](connectors.md#the-restart-rule)):
+Restart serve ([The restart rule](connectors.md#the-restart-rule)):
 
 ```
 recall supervise restart serve
@@ -327,9 +318,12 @@ recall supervise restart serve
 Serve logs
 `recall serve: connector instance "work" (slack) started: cycle interval 2m0s`,
 and `recall status --state-dir <serve.state_dir>` shows the instance as
-`backfilling` until every channel's history is read, then `ok`. A channel
-the token's owner cannot read shows as `conversation_unavailable` while the
-other channels are read. Then [onboard each bot](visibility.md#bot-onboarding).
+`backfilling` until the discovered conversations are caught up, then `ok`.
+The operator then runs the
+[admin status check](health-checks.md#admin-status-check), compares each
+Reader's state with
+[Reader states](availability.md#reader-states), then
+[onboards each bot](visibility.md#bot-onboarding).
 
 ## 4. Embedding sidecar (embedder)
 

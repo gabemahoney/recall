@@ -61,7 +61,7 @@ package config
 // repeats an earlier line's.
 //
 // Well-formed keys recall does not use are accepted and ignored. Slack
-// token keys are named by the operator in connectors.yaml (token_key),
+// Reader Keys are named by the operator in connectors.yaml (readers),
 // so the parser cannot know the full key set; rejecting unknown keys
 // would make the secrets file depend on the connector config. A mistyped
 // admin key therefore reads as an absent admin secret.

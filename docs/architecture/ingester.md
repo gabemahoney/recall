@@ -3,8 +3,8 @@
 Scope: how a data source plugs into `recall`. Every operator-configured
 source is a **connector instance**, the only operator surface for ingest. The
 `testingester` test source loads test and eval corpora by pushing events
-(§1.5) and is not an operator surface. Operator setup (env vars, tokens, app
-manifests) is in the operator guide, [setup.md](../operator/setup.md), and not repeated
+(§1.5) and is not an operator surface. Operator setup and Reader credentials
+are in the operator guide, [setup.md](../operator/setup.md), and not repeated
 here.
 
 This file holds the ingest contract (§1), the upgrade window (§2) and a short
@@ -44,19 +44,19 @@ cycle order:
 | ------ | --------------- | ----------------- |
 | `StartCycle` | Nothing; it prepares the cycle, for example by re-reading the source. | the instance |
 | `Conversations` | A descriptor for every conversation the connector currently includes. | the instance |
-| `Membership` | One included conversation's membership report. A read that fails part-way returns the partial report with its error: the rows are applied and the attempt recorded as failed. The zero report with an error means nothing was read ([ingester-posters-jsonl.md, Membership](ingester-posters-jsonl.md#membership)). | that conversation |
+| `Membership` | One included conversation's membership report. If a failed read returns a usable partial report, its rows are applied and the attempt recorded as failed. A zero report with an error applies no membership rows. See [membership reports](ingester-posters-jsonl.md#membership) and [Slack's complete-list policy](ingester-slack.md#membership). | that conversation |
 | `Posters` | Poster reports for a `PosterRequest`. A full refresh sets `All` and lists in `IDs` every poster `recall` knows for the instance, so a connector that cannot list its whole source can still refresh them; otherwise `IDs` lists exactly the posters wanted. Posters the source says do not exist are omitted. A connector that got no answer at all (source unavailable, rate limited, credentials refused) returns that error: the runner applies none of the reports and retries the refresh next cycle. Reports come in observed order, and a poster may be reported once per recorded state (a rename and a rename back); the last is current. | the instance |
 | `Fetch` | One page of one conversation from an opaque cursor (empty means the start of history): messages in source order, the cursor after them, and `CaughtUp` (nothing more to fetch now). | that conversation |
 | `EndCycle` | Nothing. A failure reports an instance-wide problem found during the cycle that did not stop it, such as a malformed record; it becomes the instance's health (for example `malformed_source`, detail `line 12`). | the instance |
 | `ExternalID` | The item external ID composed from a conversation ID and a message ID ([ingester-persistence.md, Connector external IDs](ingester-persistence.md#connector-external-ids)). | that conversation |
 
-**A read that fails part-way** keeps what it read. The connector does not
-fail `StartCycle` (which would apply nothing); it serves what it read from
-each method, returns the failure with each partial membership report, and
-returns it again from `EndCycle`, which makes it the instance's health. A
-connector that re-read from the start and failed before a conversation it
-listed last cycle keeps listing it, with the zero membership report and a
-failing `Fetch`, so a failure alone never deselects a conversation.
+**Sources with a usable prefix after a failed read**, such as
+[JSONL](ingester-posters-jsonl.md#jsonl-errors), serve that prefix rather than
+fail `StartCycle` (which would apply nothing). Their partial membership
+reports carry the error; `EndCycle` returns it as the instance's health.
+After a failed reread, JSONL also keeps earlier conversations it did not
+reach listed, with a zero membership report and failing `Fetch`.
+Slack instead follows its [complete Reader-listing policy](ingester-slack.md#which-conversations).
 
 **Optional interfaces.** Each is source-neutral; a connector without one
 behaves as described.
@@ -72,8 +72,10 @@ behaves as described.
   this cycle's last successful `Conversations` call listed every conversation
   visible through the instance's source; false before a successful listing
   this cycle. Implementing it is the explicit opt-in contract for Cutover Purge;
-  Credential reporting or Tenant binding alone does not opt in. Only the
-  interface is declared: there is no runner caller or connector implementation.
+  Credential reporting or Tenant binding alone does not opt in. Slack implements
+  it using [complete Reader listings](ingester-slack.md#which-conversations).
+  The generic [Purge lifetime exception](ingester-persistence.md#lifetimes)
+  defines its retention boundary; runner execution belongs to that lifecycle.
 - **`ingest.PosterChangeReporter`**: `ChangedPosters` returns the native IDs
   of posters whose state changed since `Posters` last reported them. The
   runner calls it once per cycle, after `Membership`, only when the refresh
@@ -145,7 +147,7 @@ behaves as described.
 | Interface | Method | When the runner calls it | What it is for |
 | --------- | ------ | ------------------------ | -------------- |
 | `ingest.Reauthenticator` | `Reauthenticate(ctx)` | Instead of a cycle, at most once per auth retry interval, after an `auth` failure | Obtain and check credentials afresh; a failure is an `*ingest.Error` whose detail never carries a credential. Without it, a full cycle is the retry |
-| `ingest.RateLimitObserver` | `ObserveRateLimits(report)` | Once, when the runner is built | The connector calls `report` each time the source asks it to slow down, before waiting it out itself. Without it, only a `rate_limited` failure tells the runner |
+| `ingest.RateLimitObserver` | `ObserveRateLimits(report)` | Once, when the runner is built | The connector calls `report` each time the source asks it to slow down, before its own retry or deferral policy. Without it, only a `rate_limited` failure tells the runner |
 | `ingest.ConditionReporter` | `CycleCondition()` | Once per cycle, after `EndCycle` | A health condition that is not a failure, such as one configured conversation unavailable; its detail never names a conversation |
 | `ingest.ListExclusionReporter` | `ListExcluded()` | After `EndCycle`, only in a cycle whose listing succeeded and was recorded | Native poster IDs of partners an operator list left out of the listing whose conversation would otherwise be included (the list warning). Core replaces the stored warning with them; the IDs never reach health detail or a log |
 | `ingest.CredentialReporter` | `CredentialReports() []ingest.CredentialReport` | After the last cycle method or `Reauthenticate`, including failed cycles; never during an auth-only wait | One report per configured Credential, in configuration order; cannot fail and contains no Credential values |
@@ -158,9 +160,15 @@ has the [nine-state closed set](../reference/status.md#connector-deployment-stat
 Empty optional fields replace earlier values. Core scopes native poster IDs
 before [atomic persistence with health](ingester-persistence.md#credential-tenant-and-purge-schema-022).
 
+Slack implements `CredentialReporter`, `TenantBinder`, `ExhaustiveLister`,
+`ThreadTracker`, `MessageRenderer`, `Reauthenticator`, `RateLimitObserver` and
+`RequestCounter`. It does not implement `ConversationSelector`,
+`ConditionReporter` or `ListExclusionReporter`; those generic facilities remain
+available to other connectors. Reader behavior is in
+[§1k](ingester-slack.md#1k-the-slack-connector).
+
 The five-minute auth retry interval is defined once as
-`ingest.AuthRetryInterval`, used by the generic runner. Slack's own retry timing
-has not yet switched to that constant.
+`ingest.AuthRetryInterval`, used by the generic runner and Slack Readers.
 
 `EndCycle` keeps its meaning: its failure is instance-wide. A condition goes
 through `CycleCondition`, so it never stops the cycle counting as successful.
@@ -362,9 +370,12 @@ store only after its writers stop or the shutdown grace ends. Detail:
 
 ## 1k. The Slack connector
 
-A `kind: slack` instance polls one workspace's Web API with a user token
-through one counted, paced client. Access, conversations, DMs, posters,
-membership, mentions and the base-URL override:
+A `kind: slack` instance polls one workspace through ordered bot Readers,
+each with its own counted, paced client. Their complete listings form the
+included union; exhaustive listing is the explicit Purge opt-in, subject to
+the [generic lifetime rules](ingester-persistence.md#lifetimes).
+Authentication, Reader choice and failover, posters, membership, mentions
+and the base-URL override:
 [ingester-slack.md](ingester-slack.md#1k-the-slack-connector). Messages,
 history, threads, the trailing rescan and the older band:
 [ingester-slack-history.md](ingester-slack-history.md).
@@ -403,6 +414,6 @@ Connector instances:
 
 ## 3. Design-decision index
 
-The decisions behind the connector design (D6 to D79), each with a short
+The decisions behind the connector design, each with a short
 rationale and the section that states it, are in
 [ingester-decisions.md](ingester-decisions.md).

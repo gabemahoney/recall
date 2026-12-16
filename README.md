@@ -9,8 +9,9 @@ These steps take a fresh Linux x86_64 machine to a Slack workspace your bots
 can search. Step 1 also links the Lexical-Only path. Run every command in
 bash as the user that will run recall; each step links the
 [operator doc](docs/operator/setup.md) covering it in full. Placeholders:
-`C0EXAMPLE01` is a Slack channel ID, `U0EXAMPLE01` a Slack user ID, `work`
-the instance name and `<bot dir>` a bot's working directory. Set in every shell:
+`U0EXAMPLE01` is a Slack bot's user ID, `work` the instance name,
+`slack_reader_one` a secrets-file key and `<bot dir>` a bot's working
+directory. Set in every shell:
 
 ```
 SIDECARS="$HOME/.local/share/recall-sidecars"  # models and sidecar binaries
@@ -188,35 +189,33 @@ The log shows `Starting ... on Cuda`, `Warming up model` and `Ready`, with no
 `1024` ([GPU proof](docs/operator/provisioning-gpu.md#gpu-proof)). After
 editing `supervisor.yaml`, run `recall supervise stop`, then the start command.
 
-### 8. Create the Slack app and get the user token
+### 8. Prepare the Reader bots
 
-recall needs exactly one Slack credential: the user token (`xoxp-`) made
-here. It needs no bot token (`xoxb-`) and no app-level token (`xapp-`); do
-not create either, and set no Slack environment variable.
-
-1. At [api.slack.com/apps](https://api.slack.com/apps), choose **Create New
-   App**, **From an app manifest**, pick the workspace and paste
-   `slack-connector-app-manifest.yml` from the repo root. Add no scope, and
-   never turn on token rotation.
-2. Under **OAuth & Permissions**, install the app as the user whose access
-   recall should have (a workspace admin may need to approve it). Copy the
-   **User OAuth Token**, which starts `xoxp-`
-   ([The Slack connector](docs/operator/setup.md#3-the-slack-connector)).
+**Operator-only.** For each bot that will read Slack for recall (a Reader),
+open its own app at [api.slack.com/apps](https://api.slack.com/apps).
+Under **OAuth & Permissions**, add the nine read-only
+[Reader scopes](docs/operator/setup.md#reader-scopes) to **Bot Token
+Scopes**, then reinstall the app to the workspace. Never enable token
+rotation. Copy its **Bot User OAuth Token** (`xoxb-`) from that page,
+never from the bot host's files
+([Token storage](docs/operator/setup.md#step-2-install-the-app-and-store-the-token)).
 
 ### 9. Write the secrets file
 
-One regular file you own, mode 600, outside every git repository and `$STATE`,
-holds the admin secret and the Slack token. Paste the token at the prompt:
+**Operator-only.** One regular file you own, mode 600, outside every git
+repository and `$STATE`, holds the admin secret and each Reader's bot
+token. Paste the first Reader's token at the prompt:
 
 ```
 f="${XDG_CONFIG_HOME:-$HOME/.config}/recall/secrets.env"
 mkdir -p "$(dirname "$f")" && ( umask 077 && : >> "$f" ) && chmod 600 "$f"
 printf 'admin_secret=%s\n' "$(openssl rand -base64 32 | tr '+/' '-_' | tr -d '=')" >> "$f"
-read -rs -p 'Slack user token: ' tok && printf 'slack_work_token=%s\n' "$tok" >> "$f"; unset tok; echo
+read -rs -p 'Reader bot token: ' tok && printf 'slack_reader_one=%s\n' "$tok" >> "$f"; unset tok; echo
 stat -c '%A %U %F' "$f"
 ```
 
-Run each `printf` line once. `stat` prints `-rw-------`, your user and
+Run each key's write once; for more Readers repeat the no-echo token line
+with a distinct key. `stat` prints `-rw-------`, your user and
 `regular file`; re-run it after every reboot ([Secrets file](docs/operator/secrets.md)).
 
 ### 10. Declare the Slack instance in `connectors.yaml`
@@ -230,15 +229,14 @@ cat > "$STATE/connectors.yaml" <<'EOF'
 instances:
   - name: work                 # permanent once it has ingested; 1-32 of a-z 0-9 - _; never "slack"
     kind: slack
-    token_key: slack_work_token
-    channels:                  # the allowlist: only these channels are read
-      - C0EXAMPLE01
+    readers:
+      - slack_reader_one       # secrets-file key, never the token
 EOF
 ```
 
-Your 1:1 DMs with bots in an allowlisted channel are read too
-([Instances](docs/operator/connectors.md#instances),
-[DMs with bots](docs/operator/slack-connector.md#dms-with-bots)).
+Add each Reader Key to `readers`. recall polls every conversation those
+Readers belong to, with no conversation list
+([Instances](docs/operator/connectors.md#instances)).
 
 ### 11. Restart serve and check the backfill
 
@@ -248,7 +246,10 @@ recall status
 ```
 
 Status shows `mode: enforced`, `admin secret: present` and the instance
-`backfilling`, then `ok` ([Health checks](docs/operator/health-checks.md)).
+`backfilling`, then `ok`. The operator then runs the
+[admin status check](docs/operator/health-checks.md#admin-status-check)
+and checks each Reader against
+[Reader states](docs/operator/availability.md#reader-states).
 
 ### 12. Give each bot its own MCP entry
 

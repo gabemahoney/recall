@@ -98,11 +98,7 @@ Each entry under `instances` takes:
 | `kind` | Yes | `jsonl` or `slack`. Any other kind is refused. |
 | `enabled` | No | `true` or `false`. Default `true`. A disabled instance is not run and not shown in status, but it is still configured. |
 | `path` | Yes, for `jsonl` | Absolute path of the JSONL file. A path that does not exist is accepted: the instance reports `source_unavailable` until the file appears. |
-| `channels` | No, `slack` only | The channel allowlist: a list of Slack channel IDs, such as `C0EXAMPLE01`. The instance reads exactly these channels and discovers no other. An ID may not contain `:`; a repeated ID counts once. Absent, `[]` or no value reads no channel; the owner's DMs with bots on `dm_bots_add` can still be read. |
-| `dm_include` | No, `slack` only | `true` or `false`. Default `true`. Whether the token owner's 1:1 DMs with qualifying bots are read at all ([DMs with bots](slack-connector.md#dms-with-bots)). With `false`, no DM is read and the two lists below have no effect. |
-| `dm_bots_add` | No, `slack` only | A list of Slack user IDs, such as `U0EXAMPLE01`: bots whose DM with the token owner qualifies even when they are in no allowlisted channel. A repeated ID counts once. |
-| `dm_bots_only` | No, `slack` only | A list of Slack user IDs, as `dm_bots_add`. When present, only these bots' DMs can be read; `[]` is present and admits no bot. Absent means no such limit. |
-| `token_key` | Yes, for `slack` | The secrets-file key that holds the instance's user token ([Step 2](setup.md#step-2-install-the-app-and-store-the-token)). A key name, never the token: an ASCII letter or `_` followed by letters, digits and `_`, and never `admin_secret`. |
+| `readers` | Yes, for `slack` | Nonempty, ordered list of secrets-file Reader Keys. Each holds a bot token ([Step 2](setup.md#step-2-install-the-app-and-store-the-token)). A key starts with an ASCII letter or `_`, followed by ASCII letters, digits or `_`, and is never `admin_secret`. Conversations follow [Reader membership](slack-connector.md#reader-membership). |
 | `thread_horizon` | No, `slack` only | Go duration. Default `720h` (30 days). Thread replies are tracked only for parents newer than it ([Thread replies](slack-connector.md#thread-replies-the-horizon-and-d)). |
 | `thread_reread_window` | No, `slack` only | Go duration, D. Default equal to the effective `thread_horizon`. Each cycle re-reads the newest D for new thread replies; with D shorter than the horizon, the rest of the horizon is re-read once per `rescan_period`. Never longer than `thread_horizon` ([How D is set](slack-connector.md#how-d-is-set)). |
 | `rescan_window` | No, `slack` only | Go duration. Default `168h` (7 days). How far back the trailing rescan re-reads messages and thread replies for edits and deletes ([Freshness: the trailing rescan](slack-connector.md#freshness-the-trailing-rescan)). |
@@ -112,34 +108,67 @@ Any other key, at the top level or in an entry, is refused, and so is a key
 of one kind in an entry of the other, such as `rescan_window` on a `jsonl`
 instance (`unknown_key`).
 
-A `slack` instance `work` reading one channel, with the thread and rescan
-defaults written out (with no DM keys, the owner's DMs with that channel's
-bots are also read):
+Use one Slack instance per workspace on an install, with its own Readers.
+For another workspace on the same install, add another instance, as below.
+A separate install can run its own instance of the same workspace using
+its own Readers.
+
+Authentication supplies each Reader Identity and the workspace (Tenant).
+The first successful workspace binding is recorded permanently for the
+instance; changing Reader Keys does not change it. Tenant IDs are not YAML
+settings, and the loader does not check them for uniqueness. See
+[Reader states](availability.md#reader-states) for `tenant_mismatch` and
+duplicate identities.
+
+Two workspaces, with thread and rescan defaults written out for `work`:
 
 ```yaml
 instances:
   - name: work
     kind: slack
-    channels:
-      - C0EXAMPLE01
-    token_key: slack_work_token
+    readers:
+      - slack_work_reader_a
+      - slack_work_reader_b
     thread_horizon: 720h
     thread_reread_window: 720h
     rescan_window: 168h
     rescan_period: 15m
+  - name: home
+    kind: slack
+    readers:
+      - slack_home_reader
 ```
+
+Reader validation applies to disabled instances too:
+
+| Problem | Code |
+|---------|------|
+| `readers` absent, null (including no value) or an empty list | `required_key_missing` |
+| Not a list, or an entry that is not a string (except null below) | `wrong_type` |
+| A null entry or a string that is not a valid secrets-file key | `malformed_reader_key` |
+| An entry naming `admin_secret` | `reader_key_is_admin_key` |
+| A key repeated within one instance | `duplicate_reader_key` |
+| A key used by more than one instance, even when disabled | `reader_key_shared` |
+
+These problems report a schema key such as `instances[0].readers[1]` and
+its line, without values. Distinct keys holding the same bot identity pass
+configuration validation; admin Reader status identifies the later copy as
+[`duplicate`](availability.md#reader-states).
+
+The old Slack keys `channels`, `token_key`, `dm_include`, `dm_bots_add` and
+`dm_bots_only` are refused as `removed_key`, with the fixed guidance
+`use readers: conversations follow the readers' membership`. Their values
+are neither judged nor echoed. On a JSONL instance, those keys and
+`readers` are all `unknown_key`; JSONL's format and defaults are unchanged.
 
 Each duration key must be a positive Go duration: a value that does not
 parse is refused (`malformed_duration`), as is zero or a negative value
 (`non_positive_duration`), a key written with no value (`empty_value`) and a
 list or map (`wrong_type`). `rescan_window` and `rescan_period` are not
-bounded by any other key. Also refused: a `thread_reread_window` longer than
-`thread_horizon` (`reread_window_over_horizon`), a `token_key` that is not a
-valid key name (`malformed_token_key`) or names the admin secret's key
-(`token_key_is_admin_key`), a `channels` entry that is not a valid ID
-(`malformed_channel_id`), a `dm_bots_add` or `dm_bots_only` entry that is not
-a valid user ID (`malformed_user_id`), and a `dm_include`, `dm_bots_add` or
-`dm_bots_only` key written with no value (`empty_value`).
+bounded by any other key. A `thread_reread_window` longer than
+`thread_horizon` is refused (`reread_window_over_horizon`). The full
+[problem-code inventory](../reference/status.md#connector-deployment-status)
+is in the status reference.
 
 ## Instance names are permanent
 

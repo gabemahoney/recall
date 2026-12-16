@@ -1,38 +1,19 @@
 package main
 
-// Slack install docs pin: the docs ask for the xoxp- user token only
-// and the legacy Socket Mode tail is gone from them.
-//
-// Scope: README.md and docs/operator/setup.md, the path a new installer
-// reads end to end. The Slack connector needs one credential, its app's
-// user token (xoxp-). The earlier docs moved the legacy Socket Mode tail's bot
-// (xoxb-) and app-level (xapp-) tokens and its variables into a setup.md
-// appendix, after setup.md had given them as numbered install sections
-// and installers concluded xoxb- and xapp- were required. Removing the tail removed
-// the tail, its slackdump backfill and their variables
-// (testkit.LegacySlackEnvVars) from the code, and the appendix with them,
-// so no doc may tell an installer to set any of them.
-//
-// What is pinned (slackInstallDocViolations):
-//   - setup.md has no legacy appendix heading (legacyAppendixHeading).
-//   - No fenced code block names a legacy token prefix, variable or kind
-//     ("bot token", "app-level token", any case), no text assigns a
-//     legacy variable, and every sentence that names one is a negative
-//     statement (no, not, never, unset, ...): a doc may name them only
-//     to rule them out.
-//   - README.md names xoxp-, the one Slack credential.
-//
-// The connector's token prefix comes from the code that reads it; the
-// legacy variable names come from testkit.LegacySlackEnvVars, since no
-// code reads them any more.
-// Wording, section numbers and other anchors are not pinned. The
-// negative test feeds the checker mutated copies of the real docs and
-// asserts each offender is named.
+// Slack install docs pins cover README.md and docs/operator/setup.md:
+// Reader bot-token instructions are allowed, the README names the bot
+// prefix, and app-level credentials and the removed Socket Mode install
+// steps remain forbidden. Negative prose may explain unused credentials.
+// The setup guide owns the exact nine Reader scopes, checked as a set with
+// duplicate detection in its dedicated "Reader scopes" section. Ordinary
+// prose, section numbering and scope order are not pinned. Both checks
+// share one document reader; their altered inputs stay in memory.
 
 import (
 	"fmt"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
@@ -47,14 +28,14 @@ const readmeDocPath = "../../README.md"
 const legacyAppendixHeading = "## Appendix: Legacy Socket Mode tail"
 
 // legacySlackTokenPrefixes are the token kinds the connector never uses.
-var legacySlackTokenPrefixes = []string{testkit.SlackBotTokenPrefix, testkit.SlackAppTokenPrefix}
+var legacySlackTokenPrefixes = []string{testkit.SlackAppTokenPrefix}
 
 var (
 	legacySlackVarAssignRE = regexp.MustCompile(`\b(` + strings.Join(testkit.LegacySlackEnvVars, "|") + `)\s*=`)
 	legacySlackVarRE       = regexp.MustCompile(`\b(` + strings.Join(testkit.LegacySlackEnvVars, "|") + `)\b`)
 	// legacyTokenKindRE matches a legacy token named in words, with no
-	// prefix or variable ("the bot token can see").
-	legacyTokenKindRE = regexp.MustCompile(`(?i)\b(bot|app-level)\s+tokens?\b`)
+	// prefix or variable ("generate an app-level token").
+	legacyTokenKindRE = regexp.MustCompile(`(?i)\b(app-level)\s+tokens?\b`)
 	// negationRE marks a sentence that rules something out.
 	negationRE = regexp.MustCompile(`(?i)\b(no|not|never|none|neither|nor|without|unset)\b|n't\b`)
 	// sentenceEndRE ends a sentence: terminal punctuation, any closing
@@ -64,66 +45,63 @@ var (
 	unitStartRE = regexp.MustCompile(`^\s*(\||#|[-*+] |\d+\. )`)
 )
 
-// TestSlackInstallDocs_UserTokenOnly runs every check against the
-// shipped README.md and setup.md.
-func TestSlackInstallDocs_UserTokenOnly(t *testing.T) {
+// TestSlackInstallDocs_ReaderTokens checks the shipped installation path.
+func TestSlackInstallDocs_ReaderTokens(t *testing.T) {
 	readme, setup := readSlackInstallDocs(t)
 	for _, v := range slackInstallDocViolations(readme, setup) {
 		t.Error(v)
 	}
 }
 
-// TestSlackInstallDocs_ViolationsNameOffender proves the checker fails
-// on each way the docs can ask for a legacy credential again, naming the
-// offender. Each case mutates the real docs.
+// TestSlackInstallDocs_ViolationsNameOffender distinguishes valid Reader
+// instructions from removed install steps, naming each document/offender.
 func TestSlackInstallDocs_ViolationsNameOffender(t *testing.T) {
-	readme, setup := readSlackInstallDocs(t)
 	bot, app := testkit.SlackBotTokenPrefix, testkit.SlackAppTokenPrefix
-	appended := func(s, extra string) string { return s + "\n" + extra + "\n" }
-	cases := []struct {
-		name   string
-		mutate func(readme, setup string) (string, string)
-		want   []string // every substring must appear among the violations
-	}{
-		{"legacy appendix back in setup.md",
-			func(r, s string) (string, string) {
-				return r, appended(s, legacyAppendixHeading+" (not needed for new installs)")
-			},
-			[]string{setupDocPath + ": has a \"" + legacyAppendixHeading}},
-		{"export of a bot token",
-			func(r, s string) (string, string) {
-				return r, appended(s, "```\nexport RECALL_SLACK_BOT_TOKEN="+bot+"...\n```")
-			},
-			[]string{setupDocPath, "code block names RECALL_SLACK_BOT_TOKEN", "code block names " + bot}},
-		{"inline assignment of a legacy variable",
-			func(r, s string) (string, string) {
-				return appended(r, "Point serve at the file with `RECALL_SLACK_DISALLOW=/path/to/disallow.txt`."), s
-			},
-			[]string{readmeDocPath, "sets RECALL_SLACK_DISALLOW"}},
-		{"affirmative app-level token step in prose",
-			func(r, s string) (string, string) {
-				return r, appended(s, "Generate an app-level token. It begins with `"+app+"`.")
-			},
+	readme := "Use a Reader bot token (`" + bot + "`).\n\n```text\n" + bot + "\n```\n"
+	setup := "Copy each bot token.\n\n```text\n" + bot + "\n```\n" +
+		"No app-level token (`" + app + "`) is needed.\n" +
+		"Never set " + strings.Join(testkit.LegacySlackEnvVars, ", ") + ".\n"
+	type docCase struct {
+		name, readme, setup string
+		want                []string
+	}
+	cases := []docCase{
+		{"Reader instructions and negative legacy prose", readme, setup, nil},
+		{"legacy appendix", readme, setup + legacyAppendixHeading + " (not needed)\n",
+			[]string{setupDocPath, "has a \"" + legacyAppendixHeading}},
+		{"app prefix in prose", readme, setup + "Generate `" + app + "`.\n",
 			[]string{setupDocPath, "names " + app + " without ruling it out"}},
-		{"bot token named in words, no prefix (the pre-fix default-scope line)",
-			func(r, s string) (string, string) {
-				return r, appended(s, "By default recall ingests every channel the bot token can see.")
-			},
-			[]string{setupDocPath, "names bot token without ruling it out"}},
-		{"app-level token named in words, any case",
-			func(r, s string) (string, string) {
-				return r, appended(s, "Under **App-Level Tokens**, click **Generate Token and Scopes**.")
-			},
-			[]string{setupDocPath, "names app-level token without ruling it out"}},
-		{"README never names the user token",
-			func(r, s string) (string, string) {
-				return strings.ReplaceAll(r, testkit.SlackUserTokenPrefix, ""), s
-			},
-			[]string{readmeDocPath + " names no " + testkit.SlackUserTokenPrefix}},
+		{"app token in words", readme + "Generate an **App-Level Token**.\n", setup,
+			[]string{readmeDocPath, "names app-level token without ruling it out"}},
+		{"app prefix in fence", readme, setup + "~~~text\n" + app + "\n~~~\n",
+			[]string{setupDocPath, "code block names " + app}},
+		{"app token words in fence", readme, setup + "```text\nApp-Level Tokens\n```\n",
+			[]string{setupDocPath, "code block names app-level token"}},
+		{"README missing bot prefix", strings.ReplaceAll(readme, bot, ""), setup,
+			[]string{readmeDocPath + " names no " + bot}},
+	}
+	for _, name := range testkit.LegacySlackEnvVars {
+		cases = append(cases,
+			docCase{
+				"inline assignment " + name, readme + "Set `" + name + "=placeholder`.\n", setup,
+				[]string{readmeDocPath, "sets " + name}},
+			docCase{
+				"fenced variable " + name, readme, setup + "```sh\n" + name + "=placeholder\n```\n",
+				[]string{setupDocPath, "code block names " + name}},
+			docCase{
+				"prose variable " + name, readme, setup + "Set " + name + " before starting.\n",
+				[]string{setupDocPath, "names " + name + " without ruling it out"}},
+		)
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			violations := slackInstallDocViolations(tc.mutate(readme, setup))
+			if tc.want != nil && tc.readme == readme && tc.setup == setup {
+				t.Fatal("mutation did not change its input")
+			}
+			violations := slackInstallDocViolations(tc.readme, tc.setup)
+			if tc.want == nil && len(violations) != 0 {
+				t.Fatalf("valid Reader instructions rejected: %v", violations)
+			}
 			joined := strings.Join(violations, "\n")
 			for _, w := range tc.want {
 				if !strings.Contains(joined, w) {
@@ -132,6 +110,108 @@ func TestSlackInstallDocs_ViolationsNameOffender(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Reader scopes are public Slack API identifiers, not corpus fixture values.
+var readerAppScopes = []string{
+	"channels:history", "groups:history", "im:history", "mpim:history",
+	"channels:read", "groups:read", "im:read", "mpim:read", "users:read",
+}
+
+// TestSlackInstallDocs_ReaderScopes pins the authoritative list, rather
+// than scope names scattered through examples or surrounding prose.
+func TestSlackInstallDocs_ReaderScopes(t *testing.T) {
+	_, setup := readSlackInstallDocs(t)
+	for _, v := range slackReaderScopeViolations(setup) {
+		t.Error(v)
+	}
+}
+
+func TestSlackInstallDocs_ReaderScopeViolations(t *testing.T) {
+	base := "### Reader scopes\n\n- `" + strings.Join(readerAppScopes, "`\n- `") + "`\n\n### Next step\n"
+	cases := []struct {
+		name, old, replacement, want string
+	}{
+		{"reordered scopes and prose", "- `channels:history`\n", "Prose may change.\n", ""},
+		{"missing scope despite prose", "- `mpim:read`", "Remember `mpim:read`.", "missing scope mpim:read"},
+		{"extra scope", "### Next step", "- `chat:write`\n### Next step", "extra scope chat:write"},
+		{"misspelled scope", "- `im:read`", "- `im:raed`", "extra scope im:raed"},
+		{"repeated scope", "- `users:read`", "- `users:read`\n- `users:read`", "duplicate scope users:read"},
+		{"missing section", "### Reader scopes", "### Other instructions", "expected one Reader scopes section"},
+		{"unrecognizable list", "- `", "`", "missing scope"},
+		{"malformed item", "- `users:read`", "- `users:read", "missing scope users:read"},
+		{"fenced list", "### Reader scopes", "### Reader scopes\n```text", "missing scope"},
+		{"scope beyond section", "- `users:read`", "### Other instructions\n- `users:read`", "missing scope users:read"},
+		{"ambiguous section", "### Next step", "### Reader scopes", "expected one Reader scopes section"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			input := strings.ReplaceAll(base, tc.old, tc.replacement)
+			if tc.want == "" {
+				input = strings.ReplaceAll(input, "### Next step", "* channels:history\n### Next step")
+			}
+			if input == base {
+				t.Fatal("mutation did not change its input")
+			}
+			violations := slackReaderScopeViolations(input)
+			if tc.want == "" {
+				if len(violations) != 0 {
+					t.Fatalf("valid scope list rejected: %v", violations)
+				}
+			} else if joined := strings.Join(violations, "\n"); !strings.Contains(joined, setupDocPath) || !strings.Contains(joined, tc.want) {
+				t.Fatalf("want %s and %q in violations; got %v", setupDocPath, tc.want, violations)
+			}
+		})
+	}
+}
+
+var readerScopeHeadingRE = regexp.MustCompile(`(?i)^(#{1,6})\s+Reader scopes\s*#*\s*$`)
+var markdownHeadingRE = regexp.MustCompile(`^(#{1,6})\s+`)
+var readerScopeItemRE = regexp.MustCompile(`^[-*+]\s+(.+?)\s*$`)
+
+// slackReaderScopeViolations recognizes an ATX heading "Reader scopes"
+// at any level (setup.md#reader-scopes), with one plain or backticked scope
+// per unordered-list item. Its section ends at the next heading of the
+// same or a higher level. Prose and fences never supply missing entries.
+func slackReaderScopeViolations(setup string) []string {
+	lines := proseLines(setup)
+	start, level, sections := 0, 0, 0
+	for i, line := range lines {
+		if m := readerScopeHeadingRE.FindStringSubmatch(strings.TrimSpace(line)); m != nil {
+			start, level = i+1, len(m[1])
+			sections++
+		}
+	}
+	if sections != 1 {
+		return []string{fmt.Sprintf("%s: expected one Reader scopes section, got %d", setupDocPath, sections)}
+	}
+	var out []string
+	seen := map[string]bool{}
+	for i := start; i < len(lines); i++ {
+		line := strings.TrimSpace(lines[i])
+		if m := markdownHeadingRE.FindStringSubmatch(line); m != nil && len(m[1]) <= level {
+			break
+		}
+		if m := readerScopeItemRE.FindStringSubmatch(line); m != nil {
+			scope := m[1]
+			if strings.HasPrefix(scope, "`") && strings.HasSuffix(scope, "`") {
+				scope = strings.TrimSuffix(strings.TrimPrefix(scope, "`"), "`")
+			}
+			if seen[scope] {
+				out = append(out, fmt.Sprintf("%s:%d: duplicate scope %s", setupDocPath, i+1, scope))
+			}
+			seen[scope] = true
+			if !slices.Contains(readerAppScopes, scope) {
+				out = append(out, fmt.Sprintf("%s:%d: extra scope %s", setupDocPath, i+1, scope))
+			}
+		}
+	}
+	for _, scope := range readerAppScopes {
+		if !seen[scope] {
+			out = append(out, fmt.Sprintf("%s: missing scope %s in Reader scopes list", setupDocPath, scope))
+		}
+	}
+	return out
 }
 
 // slackInstallDocViolations returns one message per breach of the pin,
@@ -145,8 +225,8 @@ func slackInstallDocViolations(readme, setup string) []string {
 	}
 	out = append(out, legacyCredentialViolations(readmeDocPath, 1, readme)...)
 	out = append(out, legacyCredentialViolations(setupDocPath, 1, setup)...)
-	if !strings.Contains(readme, testkit.SlackUserTokenPrefix) {
-		out = append(out, fmt.Sprintf("%s names no %s; its Slack step must say the %s user token is the only Slack credential", readmeDocPath, testkit.SlackUserTokenPrefix, testkit.SlackUserTokenPrefix))
+	if !strings.Contains(readme, testkit.SlackBotTokenPrefix) {
+		out = append(out, fmt.Sprintf("%s names no %s; its Slack step must name the Reader bot token", readmeDocPath, testkit.SlackBotTokenPrefix))
 	}
 	return out
 }
@@ -200,7 +280,7 @@ func legacyCredentialViolations(doc string, firstLine int, text string) []string
 }
 
 // legacyCredentialsIn returns the legacy token prefixes, variables and
-// token kinds in words ("bot token", "app-level token") s names, in that
+// token kinds in words ("app-level token") s names, in that
 // order.
 func legacyCredentialsIn(s string) []string {
 	var named []string

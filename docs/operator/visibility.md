@@ -18,8 +18,15 @@ leave applies on the next message read, including a
 conversation whose membership is stale (not refreshed within `membership_max_age`) or was never reported, items
 with no conversation, and items that belong to no connector conversation
 (such as items with source `slack` that an older database may still hold)
-are admin-only. Admin sees everything. Renaming a poster or a conversation
-never changes what anyone sees.
+are admin-only. Admin reads every stored message in every instance,
+regardless of membership, including Readers' DMs with people other than the
+owner. Renaming a poster or a conversation never changes what anyone sees.
+
+[Poster records are not private](../reference/connector-deployments.md#poster-records-are-not-private):
+anyone who can reach recall can enumerate poster identities and name
+history, including a person whose only contact is a DM with a Reader.
+The membership, grant, deny and staleness rules above still govern ordinary
+callers' message reads.
 
 ## Location
 

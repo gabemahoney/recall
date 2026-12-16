@@ -250,9 +250,9 @@ acceptance checks, states and the strength rule are in
 
 - **Paths, never secrets.** The supervisor passes `XDG_CONFIG_HOME` and
   `RECALL_SECRETS_FILE` to serve and never opens the file ([supervisor.md §10](supervisor.md#10-least-privilege)).
-- **Readers** are those the operator doc lists, only in a connector deployment
-  or under a config error; a Slack instance's `token_key` is re-read with every
-  load check at each authentication
+- **File readers** are those the operator doc lists, only in a connector deployment
+  or under a config error; serve re-reads each Slack Reader Key with every
+  load check at each authentication of that Reader
   ([ingester.md §1k](ingester.md#1k-the-slack-connector)). A Topic command
   reads it after its read-only deployment resolution and before classifying the
   caller, writing a rejected or insecure secret's line first on stderr. The one
@@ -269,8 +269,9 @@ acceptance checks, states and the strength rule are in
   poster ID, so it can never equal a declared one.
 - **Never exposed.** A loaded value renders as `[redacted]` in every format.
   Only three places read it (`config.Secret.Reveal`): the caller comparison, the
-  exposure check's status call, and serve's connector token provider (the
-  connector's `Authorization` header).
+  exposure check's status call, and serve's connector token provider. Each
+  Reader's provider hands its token only to that Reader's client, for its
+  `Authorization` header.
 - **Tests** generate every secret at run time and never print one
   ([test-writing-contracts.md, Secrets are generated at run time](../guides/test-writing-contracts.md#secrets-are-generated-at-run-time-and-never-shown)).
 

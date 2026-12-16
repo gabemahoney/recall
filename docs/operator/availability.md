@@ -101,14 +101,15 @@ window, its rescan window and rescan period, and its DM-list warning when it
 has one. Every caller sees `credential_count` (configured Credentials) and
 `credentials_failing` (those with a recorded Failing state), including zero
 failures. Instances without Credentials omit both. Only admin sees the
-`credentials` details, including poster identities and per-method request counts,
-and the bots behind a DM-list warning. The fields and states are in
+`credentials` details, including poster identities and per-method request
+counts, the instance's Tenant, and the bots behind a DM-list warning. The
+fields are in
 [Connector deployment status](../reference/status.md#connector-deployment-status).
 
 - **Partial Credential failure is `degraded`.** Usable Credentials keep
   reading; the cycle succeeds with no health detail, and admin's Credential
-  reports explain the failures. Total Credential failure remains an
-  instance-wide failure. A recent degraded success keeps ingest operational.
+  reports identify the failures ([Reader states](#reader-states)). A recent
+  degraded success keeps ingest operational.
   This connector state is separate from [degraded query modes](#connector-deployments-degraded-query-modes)
   and serve's [`started_degraded` startup flag](../reference/surfaces.md#supervisor-block).
 - **Backfilling is healthy.** An instance reports `backfilling` while any of
@@ -125,11 +126,11 @@ and the bots behind a DM-list warning. The fields and states are in
 - **Rate limited is healthy too.** An instance shows `rate_limited` (and
   `"rate_limited": true`, kept under any state that outranks it) as soon as
   its source asks it to slow down, until a cycle meets no limit or panic
-  recovery clears the flag. It waits out the source's retry instruction and
-  skips nothing. The query path is unaffected, and the ingest path stays
-  `operational` unless no cycle succeeds within 5 minutes.
+  recovery clears the flag. The query path is unaffected. Slack's
+  [Reader states](#reader-states) explain hold recovery and its effect on
+  ingest staleness.
 - **One unavailable conversation is healthy too.**
-  `conversation_unavailable` means a configured conversation could not be
+  `conversation_unavailable` means a discovered conversation could not be
   read; the instance's other conversations are read and its cycles still
   succeed.
 - **A recovered connector panic records `internal`**, if the health write
@@ -138,20 +139,6 @@ and the bots behind a DM-list warning. The fields and states are in
   applies. See
   [fault containment](serve.md#shutdown-and-fault-containment) for logging
   and retry behavior.
-- **`auth` heals itself.** When the source refuses the instance's
-  credentials, the instance stops reading its source and retries at most
-  once every 5 minutes, reading the secrets file afresh each time, so a
-  fixed or rotated token (for a Slack instance, written as in
-  [Step 2](setup.md#step-2-install-the-app-and-store-the-token)) is picked
-  up at the next retry with no restart. Slack's `auth.test` also waits for
-  room under the client and process-wide shared
-  [authentication cap](slack-connector.md#rate-limits), so recovery has no
-  fixed deadline. After authentication succeeds, ingest resumes from where
-  it stopped. Indexed data stays queryable throughout. Membership is not
-  refreshed meanwhile, so once it is older than `membership_max_age` the
-  instance's conversations become
-  admin-only for message reads until recovery
-  ([Admin-only](../architecture/read-path-visibility.md#admin-only)).
 - **A DM-list warning means `dm_bots_only` is hiding bots**, with their
   count (their poster IDs for admin). It changes neither the instance's
   state nor the ingest path; see
@@ -159,6 +146,61 @@ and the bots behind a DM-list warning. The fields and states are in
 - **What does make the ingest path `not_operational`:** an enabled instance
   in `auth` error, or one with no successful cycle within 5 minutes. The
   texts are under [Reason strings](#reason-strings).
+
+### Reader states
+
+Each Slack Reader has one recorded state. Admin sees its key, identity and
+notes in the [Credential reports](../reference/status.md#connector-deployment-status);
+other callers see only the aggregate counts, even with enforcement disabled.
+A recorded state does not always mean the Reader can currently read.
+
+| State | Failing? | Meaning, recovery and operator action |
+|-------|----------|---------------------------------------|
+| `ok` | No | Usable; no action. |
+| `rate_limited` | No | A limit was observed this cycle or a per-method hold remains from an earlier cycle. Other eligible Readers can work. A Reader held during authentication cannot read yet. Wait for recovery; check [rate limits and budgets](slack-connector.md#rate-limits) if persistent. |
+| `duplicate` | No | Idle while an earlier usable Reader has the same identity. Reevaluation at a new cycle or authentication retry can promote it if that earlier Reader is unavailable; there is no promotion within a call. Check the app identities if distinct Readers were intended. |
+| `auth` | Yes | Credential failure; check the four causes below. Authentication retries no sooner than five minutes after the previous attempt. |
+| `missing_scope` | Yes | Credential failure; check this Reader's own app against [Reader scopes](setup.md#reader-scopes), add missing scopes and reinstall it. Admin's `needed_scope` note lists validated scopes; `unrecognized` means Slack supplied no recognizable list. Uses the same authentication retry interval. |
+| `tenant_mismatch` | Yes | Credential failure; compare the Reader app's workspace with admin's recorded Tenant. Correct the Reader credential; the instance's Tenant is immutable. Uses the same authentication retry interval. |
+| `source_unavailable` | Yes | Authentication or listing met a network/server outage. Retry at the next cycle; check connectivity and Slack availability if persistent. |
+| `malformed_source` | Yes | Authentication or listing returned an invalid or incomplete answer. Retry at the next cycle; check safe method/error details and any API proxy, without logging response bodies. |
+| `internal` | Yes | An unexpected API result or internal operation failed. Retry at the next cycle; check safe serve-log details and the running recall version, without exposing source content or tokens. |
+
+Admin status shows `auth`, not which of these four causes occurred. Have the
+operator check them without reading or displaying secret values:
+
+1. **Missing file or key:** verify the configured [secrets-file location](secrets.md#secrets-file-location)
+   and the Reader Key in `readers`; confirm the operator stored that key.
+2. **Rejected file:** check mode, owner, location and the safe syntax/load
+   diagnostics in [Secrets file states](secrets.md#secrets-file-states).
+   Fix the reported problem without printing the file.
+3. **Wrong token type:** verify the token came from the app's Bot User OAuth
+   Token, not a user or rotating token. Follow the
+   [OAuth and no-echo storage steps](setup.md#step-2-install-the-app-and-store-the-token).
+4. **Slack refusal:** check that app's installation and token validity or
+   revocation; use the safe error detail when available. Replace the token
+   through the same OAuth and no-echo steps, never from a bot host's files.
+
+If every non-duplicate Reader is Failing, the instance reports `auth` when
+all failures are credential states (`auth`, `missing_scope`, `tenant_mismatch`);
+otherwise it reports the
+first failing non-credential state in configuration order. That failure is
+kept through the cycle. Instance `auth` stops reading and uses the runner's
+five-minute retry wait; other instance failures use the existing
+five-minute stale-success rule. If an authentication retry itself meets a
+transient failure, the stopped runner retries at its next retry boundary.
+
+Each authentication reads that Reader's key afresh, so a correction is
+picked up without a restart. Ordinary pacing and authentication caps can
+delay recovery further. Holds alone do not mean all Readers are Failing:
+authentication, listings and `Posters` lookups wait when no eligible peer
+can proceed; conversation calls and `Fetch` lookups return when only holds
+prevent progress. These waits can still leave ingest stale.
+
+After recovery, ingest resumes where it stopped. Indexed items remain
+queryable. Unrefreshed membership becomes admin-only after
+`membership_max_age`; a healthy peer can keep shared
+conversations fresh ([Admin-only](../architecture/read-path-visibility.md#admin-only)).
 
 ## Upgrade counts are admin-only
 

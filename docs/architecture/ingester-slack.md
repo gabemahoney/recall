@@ -1,295 +1,230 @@
 # Ingester: the Slack connector
 
-Part of the ingester architecture ([ingester.md](ingester.md)). This file covers the Slack
-connector's configuration, access, client, conversations, posters,
-membership and mentions; how it reads history, threads, edits and deletes is
-in [ingester-slack-history.md](ingester-slack-history.md). Operator settings
-are in [slack-connector.md](../operator/slack-connector.md).
+Part of the ingester architecture ([ingester.md](ingester.md)). This file covers
+Reader access, routing, posters, membership and mentions. Message,
+cursor, history, thread and rescan semantics live in
+[ingester-slack-history.md](ingester-slack-history.md); operator settings are in
+[slack-connector.md](../operator/slack-connector.md).
 
 ---
 
 ## 1k. The Slack connector
 
-A `kind: slack` instance reads one Slack workspace through the Web API with a
-user token. The connector is
+A `kind: slack` instance reads one Slack workspace through ordered bot
+**Readers**. Each Reader has a secrets-file Key, a lazy token provider and its
+own counted, paced client. The connector,
 [`internal/ingest/slack/slackconn`](../../internal/ingest/slack/slackconn/doc.go),
-built by serve in [`internal/serve`](../../internal/serve/connectors.go), a
-connector like any other. It uses its parent package's helpers
-([`internal/ingest/slack`](../../internal/ingest/slack/mapping.go)): the skip
-predicate (`slack.IsSkippedMessage`), the external ID (`slack.ExternalID`)
-and ts parsing (`slack.ParseTS`). It reads no environment variable; its one
-credential is the user token in the secrets file.
-
-It lists the allowlisted channels and the token owner's 1:1 DMs with
-qualifying bots, reads their history and threads, re-reads their newest
-stretch for edits and deletes, reports posters from `users.info` and
-`bots.info`, reads membership from `conversations.members`, and renders user
-mentions through the render step.
+reads no file or environment variable; [serve](../../internal/serve/connectors.go)
+constructs it. Web API polling and durable cursors provide catch-up with only
+outbound HTTPS ([Reader model, D80](ingester-decisions.md#D80)).
 
 ### Configuration
 
-The `slack` kind's keys (`channels`, `token_key`, `thread_horizon`,
-`thread_reread_window`, `rescan_window`, `rescan_period`, `dm_include`,
-`dm_bots_add`, `dm_bots_only`) follow the loader and error rules of
-[ingester-serve.md §1h](ingester-serve.md#1h-connector-configuration); their problem kinds are
-in [connectors.md](../operator/connectors.md).
-Invariants:
+`readers` is a required, nonempty, ordered list of secrets-file keys. Keys must
+be valid, non-admin, unique within the instance and unshared across Slack
+instances, including disabled entries. Loader rules and removed-key errors
+are in [connectors.md](../operator/connectors.md#instances); there is no
+conversation allowlist.
 
-- **One native-ID rule.** Each `channels`, `dm_bots_add` and `dm_bots_only`
-  entry passes `ident.ValidateComposableNative` (no `:`, so `channelID:ts`
-  stays unambiguous). Each list is a set in first-seen order. An empty or
-  absent allowlist reads no channel; `dm_bots_add` DMs can still be read.
-- **An absent DM list is not an empty one.** Absent `dm_bots_only` restricts
-  nothing; `[]` admits no bot; a key with no value (null) is refused as
-  `empty_value`. `dm_include` is a boolean, default true.
-- **`token_key` names a key, never a token.** Required, a valid secrets-file
-  key name, and never the admin key (`admin_secret`), so a connector can
-  never be handed the admin secret. These checks live in this loader because
-  the secrets file's parser ignores keys it does not use.
-- **`thread_reread_window` never exceeds `thread_horizon`.** Both are
-  positive; the window defaults to the effective horizon.
-- **The rescan keys stand alone.** `rescan_window` (default 7 days) and
-  `rescan_period` (default 15 minutes) are positive and bounded by no other
-  key. Serve always passes both, so every served instance runs the rescan.
+The remaining Slack keys are `thread_horizon`, `thread_reread_window`,
+`rescan_window` and `rescan_period`. The positive reread window defaults to
+and cannot exceed the horizon. The rescan window and period are independently
+positive (defaults 7 days and 15 minutes); serve always enables the rescan.
+Their history behavior is [documented separately](ingester-slack-history.md).
+Each bot uses its own app's [Reader scopes](../operator/setup.md#reader-scopes).
 
-The DM keys and rescan keys in a `jsonl` entry are `unknown_key`.
+### Reader authentication
 
-### The connector app
+Serve supplies each Reader's provider, which re-reads that Key with every
+secrets-file load check at each authentication of that Reader. Before sending,
+`CheckBotToken` requires `xoxb-` followed by nonempty visible ASCII. Missing or
+rejected credentials and wrong shapes fail locally as `auth`. The token's
+only use is that Reader client's `Authorization` header; requests are POSTs
+and redirects are refused. Errors and reports never contain token values.
 
-The connector reads through its own recall-owned internal Slack app,
-[`slack-connector-app-manifest.yml`](../../slack-connector-app-manifest.yml):
+`StartCycle` attempts every Reader on startup. `auth.test` must return both
+`user_id` and `team_id`. Before any non-auth request, the connector calls the
+runner's [Tenant binder](ingester-core.md#tenant-binding); the first successful
+workspace becomes the instance's immutable Tenant. A different workspace is
+`tenant_mismatch`, and its foreign poster identity is not reported.
 
-- **Exactly the pinned read-only user scopes** (listed in
-  [setup.md §3](../operator/setup.md#3-the-slack-connector)); no
-  `mpim` scope and no write scope.
-- **No bot user or bot scope**, so every call uses the user token and the
-  connector sees what the installing user sees.
-- **No event subscriptions, Socket Mode, distribution or app-level token.**
-- **Pinned by** [`connector_manifest_test.go`](../../internal/ingest/slack/connector_manifest_test.go),
-  whose header justifies each scope.
+Accepted tokens are reused. Credential failures retry no sooner than
+`ingest.AuthRetryInterval` (five minutes); transient authentication or listing
+failures last for the cycle and retry at the next cycle. An auth-blocked
+runner whose reauthentication fails transiently can retry it at its next
+authentication boundary. The state meanings, including credential versus
+transient failures, are defined once in the
+[Reader-state table](../operator/availability.md#reader-states).
 
-### Access: the token and its owner
+At each new cycle or reauthentication, the first usable Reader in configuration
+order for an identity works; later copies are idle duplicates. There is no
+duplicate promotion within a call. Promotion or a changed authenticated
+identity extends that client's earliest send by one minute without clearing
+pacing history.
 
-- **The token comes from the secrets file**, under the key `token_key` names.
-  Serve hands the connector a provider that re-reads the file, with every
-  load check, at each authentication, so a fixed or rotated token is used
-  without a restart.
-- **Checked before any request**: the `xoxp-` prefix followed by visible
-  ASCII only (shape, not validity). A missing file or key, a failed load
-  check or another shape fails as `auth` before anything is sent.
-- **Errors name the key, never the value.** The token appears in no error,
-  log, health or status text; its one use is the `Authorization` header.
-  Requests are `POST`s that never follow a redirect, so the header cannot
-  reach another host.
-- **The owner comes from `auth.test`**, the first request of the first cycle
-  after a start, kept in memory; no user ID is configured or hard-coded.
-- **A refused token heals itself.** A refusal at `auth.test` or later fails
-  as `auth` and the runner retries at most every 5 minutes
-  ([ingester-core.md, Authentication failures](ingester-core.md#authentication-failures)).
-  `Reauthenticate` reads the token afresh, checks its shape and calls
-  `auth.test`, so a fixed token is picked up at the next retry and the cycle
-  resumes from the stored cursors.
+A healthy Reader keeps the instance working. Only when every non-duplicate
+Reader is Failing does the connector return an instance-wide failure: `auth`
+if all are credential states, otherwise the first non-credential failure in
+configuration order. The result is latched through `EndCycle`. Authentication
+holds are recoverable, not Failing: if none is usable, the current call waits
+for the earliest auth hold, authenticates that Reader and resumes. The generic
+[runner retry and health rules](ingester-core.md#authentication-failures) then
+apply to total failure.
 
-### Web API polling only
+<a id="one-client-counted-and-paced"></a>
 
-No Socket Mode and no Events API. The core is pull-driven, so each cycle asks
-for what it needs and durable cursors give catch-up with no second path;
-polling needs only outbound HTTPS and the user token, no app-level token,
-event subscription or reachable endpoint.
+### One client per Reader, counted and paced
 
-### One client, counted and paced
+All requests use the sending Reader's client. The fixed method set and
+tier floors are defined once by `slackconn.Tiers`, with their verification
+date in `TiersVerified`; the operator's budget arithmetic is in
+[Rate limits](../operator/slack-connector.md#rate-limits).
 
-Every Slack request goes through one client, which makes request accounting
-exact by construction.
-
-- **A fixed method set**: only the tier table's methods; any other is refused
-  before sending.
-- **The tier table is the one source of rates.** Each method's tier and floor
-  (requests per minute) are written once in code (`slackconn.Tiers`), with
-  the date last re-checked (`slackconn.TiersVerified`); the operator's copy
-  is in [slack-connector.md, Rate limits](../operator/slack-connector.md#rate-limits).
-- **Every request counts**, per method at the transport, whatever the answer
-  (success, Slack error, 429, 5xx, network failure), retries and `auth.test`
-  included. Counts carry the configured token-key name as their Credential,
-  never the token value or a conversation, and are kept by UTC minute and
-  handed to the runner (`ingest.RequestCounter`). Status shows them to admin
-  only.
-- **The enforced cap** is half the tier floor, derived from that table by
-  `Tier.Cap()`, per method on each client in every rolling window
-  `[t, t+1m)` on the injected client clock. Every sent attempt uses room,
-  including backfill, poster refreshes, rescans, authentication and retries.
-  A burst waits for room, so a cycle may stretch; cycles never overlap.
-  UTC-minute counts and hourly totals are observations, not the cap's
-  definition or proof
-  ([slack-connector.md, The request budget](../operator/slack-connector.md#the-request-budget)).
-- **The creation deadline** blocks every request, including `auth.test`,
-  until one `RateWindow` (one minute) after client construction on that
-  clock. It covers serve start and recovered-panic connector rebuilds.
-  Elapsed time before the first call counts; ordinary reauthentication
-  does not restart the wait. There is no bypass setting.
-- **Authentication also shares one window** across all Slack clients and
-  instances in the serve process, at the same tier-derived `auth.test` cap.
-  Every sent `auth.test` counts, including startup, retries, reauthentication
-  and unsuccessful attempts, regardless of token or returned identity. The
-  identity is unknown until the response, so the window keeps send times,
-  not a token or identity registry. The
-  [scheduler owns its lifetime](ingester-serve.md#what-serve-runs).
-- **Both auth windows admit together.** A send needs room in the client
-  and shared windows, with the creation deadline and client's method hold
-  satisfied, and counts once in each. Waiting resets no history or hold and
-  consumes no capacity in either window; cancellation while waiting sends
-  nothing. Only `auth.test` uses the shared window: an instance waiting to
-  authenticate leaves eligible non-auth requests in an already-authenticated
-  peer free to continue under their own pacing.
-- **`Retry-After` is honoured per method on each client.** An HTTP 429 holds
-  that client's method only, for its `Retry-After` (a minute when missing or
-  unusable), then the call is retried, never skipped, still subject to the
-  applicable caps and retained request history. Waiting for either cap alone
-  is not a 429. Each 429 is reported to the runner
-  (`ingest.RateLimitObserver`) before the wait, so status shows the limit
-  while it lasts, and the cycle still succeeds when the retry does.
+- **Fixed charging:** every sent attempt counts once at transport entry,
+  whatever its result, including authentication, retries, 429, 5xx and network
+  failure. Counts retain the sending Reader Key, method and UTC minute;
+  failover never transfers a charge. `TakeRequestCounts` drains all clients
+  for the runner's [durable accounting](ingester-core.md#request-accounting).
+- **Per-client cap:** `Tier.Cap()` is half the method's tier floor in every
+  rolling half-open one-minute window. Every sent attempt consumes room.
+  Waiting reserves admission until transport entry; an unsent cancelled
+  reservation consumes no room. Ordinary cap waits never cause failover.
+  UTC-minute and hourly observations do not define the cap.
+- **Start deadline:** every request, including authentication, waits until
+  one minute after client construction. This covers serve startup and
+  recovered-panic rebuilds. Elapsed time counts; ordinary reauthentication
+  does not reset the deadline, history or holds. There is no bypass.
+- **Shared authentication window:** every `auth.test` also needs room under
+  the same cap in one process-wide `AuthWindow`, shared across Readers,
+  instances and rebuilds. Admission reserves both windows together without
+  consuming peer capacity while waiting. The window stores send times, not
+  identities or tokens; other methods remain independently paced. Its
+  lifetime belongs to the [serve scheduler](ingester-serve.md#what-serve-runs).
+- **Method holds:** HTTP 429 or decoded `ratelimited` sets a hold on that
+  Reader's method, notifies the observer once and returns `rate_limited`
+  immediately. `Retry-After` is integer seconds (zero valid); absent, malformed,
+  negative or overflowing values mean one minute. A hold never shortens,
+  survives cycle boundaries and prevents sends and counts until expiry.
+  Refusing a held call sends no new observation. A usable Reader reports
+  `rate_limited` if it met a limit this cycle or still has a live hold;
+  Failing and duplicate states take precedence.
 
 #### Cycle timing
 
-`cycle_interval` schedules starts, not a maximum cycle duration. After an
-overrun the next cycle starts at once. Cap waits or a large whole-thread
-`Fetch` can delay the next membership refresh, polling and rescans: the
-backfill budget is checked only between Fetch calls, and one thread's reply
-pages finish without yielding. Nominal latency figures assume cycles fit
-the interval. Passing the interval/max-age configuration rule alone does
-not guarantee fresh membership; actual snapshot age controls
-[visibility](read-path-visibility.md#the-visible-set), so a stretched cycle
-can leave conversation data [admin-only](read-path-visibility.md#admin-only).
-
-### Errors map to the closed classes
-
-Every failure takes one of the six classes, with a detail naming the method
-and Slack's error code, never source data: a refused token (missing,
-invalid, revoked, expired, wrong type, missing scope, account or workspace
-refusing) is `auth`; a conversation or thread not found, joined or
-accessible is `conversation_unavailable`; Slack's `ratelimited` code is
-`rate_limited`; a network failure, 5xx or Slack's own failure is
-`source_unavailable`; an undecodable answer is `malformed_source`; any other
-code is `internal`. The full list is `slackconn.ErrorCodeClasses`.
+`cycle_interval` schedules starts, not a maximum duration. An overrun starts
+the next cycle at once. Pacing, hold waits or a whole-thread Fetch can delay
+membership refresh, polling and rescans; the backfill budget is checked only
+between Fetch calls. Nominal latency assumes cycles fit the interval.
+Actual membership age controls [visibility](read-path-visibility.md#the-visible-set),
+so even valid interval settings can leave data
+[admin-only](read-path-visibility.md#admin-only) during a long cycle.
 
 ### Which conversations
 
-- **Exactly the allowlist.** The connector discovers no channel; DMs enter
-  only through the DM rule.
-- **Descriptors come from `conversations.info`**, every cycle, in allowlist
-  order. The kind is read only from Slack's kind flags, never the ID prefix
-  (a private channel may carry a `G` ID, a group DM a `C` ID).
-- **A DM-kind ID is never read through the allowlist**; an allowlisted ID
-  that is the owner's 1:1 DM with a qualifying bot is still included, as a
-  DM.
-- **An unavailable conversation keeps its place.** One listed earlier in the
-  process stays listed with its last descriptor, so its reads fail and its
-  membership ages out rather than vanishing.
-- **Either is a condition, not a failure.** The first such ID is the cycle's
-  condition: health shows `conversation_unavailable` with a fixed detail that
-  names no ID, the others are read and the cycle succeeds.
-- **Any other listing failure is instance-wide**, failing the cycle.
-- **An `auth` code about one conversation** (such as `ekm_access_denied` or
-  `team_access_not_granted`) stops the whole instance like any `auth`
-  failure; removing that channel from the allowlist clears it.
+Each usable Reader's `users.conversations` call pages to the end over
+`public_channel,private_channel,mpim,im`, with archived conversations included.
+A **Reader Listing** contributes only when every page succeeds and every
+descriptor is valid; repeated paging cursors fail it. Incomplete listings
+contribute no conversation or routing evidence.
 
-### Which DMs are included
+`Conversations` returns the union of complete Reader Listings, deduplicated
+by conversation ID, in configuration/listing order. The first listing in
+configuration order supplies the descriptor. Slack's kind flags determine the
+kind, never the ID prefix; only channels carry names. A shared conversation
+is fetched once. Membership and history requests use only Readers whose
+complete current-cycle listing includes that conversation.
 
-With `dm_include` on, the connector also includes the token owner's 1:1 DMs
-with qualifying bots
-([`slackconn/dms.go`](../../internal/ingest/slack/slackconn/dms.go)). It
-implements `ingest.ConversationSelector`, so each cycle it holds the
-selection view, and lists the selected DMs after the channels. Keys and use:
-[slack-connector.md, DMs with bots](../operator/slack-connector.md#dms-with-bots).
+A held listing is skipped when another Reader completes, producing a
+successful partial union. If none completes, listing waits for the earliest
+hold and retries incomplete listings from page one. Authentication/listing
+failures mark that Reader, leaving healthy peers working; cancellation or
+total failure fails the call and changes no stored included flag.
 
-- **Discovery is one listing per cycle**: `users.conversations` with
-  `types=im`, paged to the end through the client. Group DMs are never asked
-  for. A failed page or repeated paging cursor fails the cycle.
-- **The rule.** A DM with partner P is included only when P meets, in order:
-  1. **membership**: P is a fresh current member of an allowlisted channel in
-     the selection view, or on `dm_bots_add`. Only allowlisted channels
-     count, so an included DM cannot keep itself included;
-  2. **`dm_bots_only`**: unset, or P is on it;
-  3. **bot flag**: P's bot flag is true (unknown is not a bot).
-- **The bot flag comes from recall first**: the stored flag when known, else
-  `users.info`, asked only about a partner past condition 1, once after each
-  full poster refresh, with `is_bot` read tri-state. A lookup that fails
-  about the partner keeps the last known flag (the poster directory's last
-  good answer, else selection's own, else unknown); a lookup that gets no
-  answer at all fails the listing, so no flag changes that cycle.
-- **Why restricted**: condition 1 is judged from recall's own data before
-  anything is asked, so a human the owner DMs, in no allowlisted channel and
-  on no list, is never looked up and leaves no trace. Selection's lookups use
-  the poster directory but never create a poster.
-- **Never included, and no record**: the self-DM, group DMs, bot-to-bot DMs
-  (the owner is not a party), DMs with humans and every other unselected DM
-  get no conversation, membership or poster record, and nothing is read.
-- **An included DM follows the channel path**: kind `dm`, no name,
-  membership exactly its two parties reported complete without a request,
-  and history, threads, skips, fetched count, mentions and external IDs as
-  for a channel.
-- **The rule is applied every cycle.** A DM whose partner stops qualifying is
-  deselected generically
-  ([ingester-core.md, Selection and deselection](ingester-core.md#selection-and-deselection)).
-  `dm_include: false` lists no DM and makes no DM request.
-- **The DM-list warning**: partners past condition 1 with a true bot flag
-  that fail condition 2 (with an empty `dm_bots_only`, every such bot;
-  `dm_bots_add` bots not on it included). Nothing counts when `dm_bots_only`
-  is unset or `dm_include` is false, nor any non-bot, unknown-flag or
-  unqualified partner. Reported through `ingest.ListExclusionReporter` and
-  persisted after a successful listing
-  ([ingester-persistence.md §1c](ingester-persistence.md#the-list-warning-014)).
+`ConversationsExhaustive()` is stricter than success: every configured
+non-duplicate Reader must be usable and fully listed in that same successful
+call, including empty listings. A failed, missing or partial listing prevents
+true; an unrelated method hold does not. The answer is false at cycle and
+call entry and after restart or rebuild. Later membership withdrawals or
+Reader failures do not rewrite that successful call's evidence. This is
+Slack's real `ExhaustiveLister` opt-in; its use and retention boundary belong
+to the generic [Purge lifecycle](ingester-persistence.md#lifetimes).
 
-**Timing.** The view is built before the cycle's membership refresh, so on a
-fresh state a DM qualifying through channel membership is first included, and
-first counted in the warning, in the second cycle. After serve was down
-longer than `membership_max_age`, such DMs are deselected for one cycle; this
-is accepted, since nothing is deleted and their own membership is stale
-anyway. After a restart, a `dm_bots_add` bot with no fresh channel
-membership whose lookup fails has an unknown flag until a lookup answers. A
-left-out bot that leaves every allowlisted channel stops counting two cycles
-later.
+A successful union may omit a conversation after ordinary membership loss
+or a Reader failure. Normal [deselection](ingester-core.md#selection-and-deselection)
+stops reading and lets unrefreshed membership age out; a healthy Reader can
+keep shared conversations fresh. No message or membership request probes
+outside listed membership.
 
-### Posters and the directory
+### Reader choice and failover
 
-Poster reports come from `users.info` and `bots.info`
-([`slackconn/posters.go`](../../internal/ingest/slack/slackconn/posters.go)).
-A `B…` native ID is a bot looked up with `bots.info`; any other (`U…`, or
-`W…` for Enterprise Grid) is a user looked up with `users.info`.
+[Reader choice, D81](ingester-decisions.md#D81) ranks eligible Readers by the
+highest 64-bit FNV-1a hash of the subject, one zero byte and the Reader Key,
+with ties in configuration order.
+The subject is the conversation ID for membership and Fetch, or the looked-up
+ID for directory calls. A Fetch step retains one **Fetching Reader** across
+its exchanges until ineligible; a lookup never changes that route.
 
-- **A user's name**: the profile display name, then profile real name, then
-  top-level real name, then username, skipping blank values; none means
-  unknown. `is_bot` gives the bot flag, `deleted` gives gone.
-- **A bot** is reported with its name, bot flag true, gone from `deleted`.
-- **Only these answers name a poster**, never a name embedded in a message
-  (`user_profile`, a mention label), which is the name at posting time.
+A conversation exchange can replace its Reader after credential failure, a
+hold on the requested method, or one of these subject-level codes:
+`channel_not_found`, `not_in_channel`, `access_denied`,
+`channel_is_limited_access`, `method_not_supported_for_channel_type`,
+`ekm_access_denied`, `team_access_not_granted`. These exclude that Reader
+from the conversation for the cycle across history, replies and members;
+the first two also withdraw its membership evidence. The last two are
+credential failures on `auth.test` and `users.conversations` only.
+The next eligible Reader in the same ranking takes over, with tried Readers
+excluded for that exchange even for a zero-length hold.
 
-**The directory** keeps in memory what these methods last answered per ID.
-The author and render steps read it and look up only an ID with no answer.
-Nothing is persisted; the full refresh after a restart refills it.
+Slack paging cursors stay with the receiving token. Member and reply failover
+discard partial results and restart at page one with the replacement Reader;
+history keeps its timestamp position and bounds. Failed steps return no
+partial messages, cursor progress, marks or presence evidence.
+`thread_not_found` retains its [empty-thread meaning](ingester-slack-history.md#thread-state-the-mark).
 
-**Refreshes and their cost.** No method in scope lists a workspace's
-posters, so a full refresh reports the posters `recall` knows. A **full
-refresh**, once per `poster_refresh_period` (30 minutes by default), looks
-every requested ID up again, subject to the
-[cap](#one-client-counted-and-paced); it is the only path by which a rename
-arrives. An **observed refresh** answers from the directory, so at steady
-state a lookup is made only for an ID new to it.
+With usable Readers but no eligible conversation Reader, the step returns
+`conversation_unavailable`, or `rate_limited` when holds alone prevent it.
+A mixture of failed/excluded members and held peers is not holds alone.
+Conversation methods never wait for their method holds. Network failures,
+HTTP 5xx, undecodable answers and internal-code conversation failures end the
+step without peer attempts. Errors retain the [closed classes](ingester.md#14-error-classes);
+`ErrorCodeClasses` supplies the base code table.
 
-**Failed lookups.** Two kinds:
+Authentication recovery, listings and `Posters` lookup work may wait for
+holds; conversation calls and Fetch author/mention lookups defer their step
+when only holds remain. This is distinct from total Reader failure above and
+from ordinary pacing, which always waits.
 
-- **The source says nothing about this ID** (`user_not_found`,
-  `bot_not_found`, an undecodable answer, or one naming another ID). A user
-  is omitted from the reports, never given a made-up name or flag. A `B…` ID
-  is still reported with the bot flag true, no name and gone unknown, since
-  `B` is Slack's own type tag. Any earlier directory answer stays. It is not
-  looked up again that cycle.
-- **No answer at all** (`auth`, `source_unavailable`, Slack's `ratelimited`
-  code, cancellation). The whole `Posters` call fails at the first such
-  lookup without trying the rest; the runner applies nothing and runs the
-  refresh again next cycle. Answers already received stay in the directory.
+### Posters and the shared directory
 
-An HTTP 429 is not a failed lookup: the client waits and retries.
+All Readers share one in-memory directory and one per-cycle failed-ID cache
+([`posters.go`](../../internal/ingest/slack/slackconn/posters.go)). Lookups
+rank the requested ID among all usable Readers, independently of conversation
+membership. Only Reader credential failure or a hold on the lookup method
+permits lookup failover.
+
+A `B…` ID uses `bots.info`; other user IDs (`U…`, or Enterprise Grid `W…`)
+use `users.info`. A user's current name is the first nonblank profile display
+name, profile real name, top-level real name or username; `is_bot` gives its
+bot flag and `deleted` its gone flag. A bot uses its name, bot flag true and
+gone from `deleted`. Message profiles and mention labels never name posters.
+
+The directory retains the last good answer per ID; author and render steps
+look up only IDs with no answer. A full poster refresh looks up every requested
+known ID again once per `poster_refresh_period` (default 30 minutes), subject
+to pacing, and is the only rename path. Restart refills the directory through
+a full refresh.
+
+Other answered failures, including subject codes, not-found, undecodable or
+mismatched answers and internal codes, are cached once per ID per cycle across
+Readers and callers. Earlier answers survive. A failed user lookup reports
+nothing; a failed bot lookup can still report its type from `B…`, with no
+name and gone unknown.
+
+Network failures, HTTP 5xx, cancellation and exhausted Reader recovery fail
+the caller without a failed-ID cache entry. A failed `Posters` call applies no
+reports and the runner retries the refresh next cycle; answers already in
+the directory survive. Holds follow the
+[instance-wait versus step-deferral policy](#reader-choice-and-failover).
 
 ### Attribution and the author name
 
@@ -314,19 +249,18 @@ A lookup with no answer at all fails the conversation's step instead, so the
 page is fetched again: a stored author never changes, and a stored rendering
 changes only with the raw text, so a guess made during an outage would last.
 
-### Membership from conversations.members
+### Membership
 
-Each included channel's membership is read every cycle
-([`slackconn/membership.go`](../../internal/ingest/slack/slackconn/membership.go)):
+A 1:1 DM needs no `conversations.members` request: its members are the chosen
+listing Reader's authenticated identity and that listing's caller-relative
+partner. A self-DM has one member. Two Readers sharing a DM derive the same
+two parties and store one conversation.
 
-- **Paged to the end, reported complete**: 200 members a page, following the
-  paging cursor (never stored) until empty, each member once in Slack's
-  order.
-- **A failure on any page reports nothing**: a failed page or repeating
-  cursor (`malformed_source`) returns the zero report with the error, so a
-  partial list is never reported.
-- **Cost**: one request per 200 members per included channel per cycle; an
-  included DM costs none.
+Channels and group DMs page `conversations.members` to completion (up to 200
+members per request), reporting each member once in source order. Permitted
+[failover](#reader-choice-and-failover) restarts the entire list. An unresolved
+page failure or repeated cursor returns the zero report, so a partial list
+never clears stored members.
 
 ### Mentions
 
