@@ -16,6 +16,8 @@ package testkit
 //     picked again, up to ServeStartAttempts launches, and the returned
 //     serve holds its port; a failed pick after a lost port names the
 //     port lost and wraps the pick's error, not ErrPortLost;
+//   - a stale matrix deployment resets its readiness state before every
+//     launch, even when an earlier port-losing launch left failed health;
 //   - WaitPortOwned calls ready only while the pid held the port at the
 //     last read, does not count an answer once the pid no longer holds
 //     it, fails closed where the socket tables cannot be read, and wraps
@@ -37,6 +39,7 @@ package testkit
 // times out against the bound one.
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -49,6 +52,10 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/gabemahoney/recall/internal/core"
+	"github.com/gabemahoney/recall/internal/ingest"
+	"github.com/gabemahoney/recall/internal/store"
 )
 
 // Wait budgets for WaitPortOwned cases. shortPortWait is for cases that
@@ -333,6 +340,77 @@ func TestStartServe_PortTakenByAnotherProcess(t *testing.T) {
 				t.Errorf("the process holding port %d got %d request(s); want none", taken, n)
 			}
 		})
+	}
+}
+
+// TestStartServe_StaleMatrixPortLoss checks the matrix's real launch options
+// with a forced first-port loss. Each pick seeds failed health while no serve
+// runs, deterministically covering a failed launch that completed its cycle.
+func TestStartServe_StaleMatrixPortLoss(t *testing.T) {
+	t.Parallel()
+	d := StartVisibilityMatrix(t, MatrixOptions{Membership: MatrixMembershipStale, NoStart: true})
+	s, err := store.Open(d.StateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := s.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	taken, requests := listeningThief.take(t)
+	picks := 0
+	pick := func() (int, error) {
+		picks++
+		// A retry's picker runs after the previous process is reaped.
+		// Seed its possible final state regardless of how far it got.
+		if err := s.UpdateConnectorHealth(t.Context(), JSONLInstance, store.HealthUpdate{State: string(ingest.ClassSourceUnavailable)}); err != nil {
+			return 0, err
+		}
+		if picks == 1 {
+			return taken, nil
+		}
+		return PickServePort()
+	}
+	opts := d.serveOptions()
+	prepare := opts.BeforeLaunch
+	if prepare == nil {
+		t.Fatal("stale matrix launch has no readiness preparation")
+	}
+	prepared := 0
+	opts.BeforeLaunch = func() error {
+		if picks != prepared+1 {
+			return fmt.Errorf("launch preparation %d after %d port picks; want one preparation after each pick", prepared+1, picks)
+		}
+		if err := prepare(); err != nil {
+			return err
+		}
+		health, err := s.GetConnectorHealth(t.Context(), JSONLInstance)
+		if err != nil {
+			return err
+		}
+		if health.State != core.ConnectorStateOK {
+			return fmt.Errorf("pre-launch health = %q, want %q", health.State, core.ConnectorStateOK)
+		}
+		prepared++
+		return nil
+	}
+	srv, err := startServe(t, opts, pick)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.Serve = srv
+	defer d.Stop(t)
+	if picks < 2 || prepared != picks || srv.MCPPort == taken {
+		t.Fatalf("ports picked %d, launches prepared %d, returned port %d; want a prepared relaunch off port %d", picks, prepared, srv.MCPPort, taken)
+	}
+	// Only the returned serve can now restore source_unavailable, after
+	// completing all of its failed membership writes.
+	ctx, cancel := context.WithTimeout(t.Context(), MatrixWaitTimeout)
+	defer cancel()
+	d.WaitConnectorState(t, ctx, string(ingest.ClassSourceUnavailable))
+	if n := requests(); n != 0 {
+		t.Errorf("port thief received %d requests, want none", n)
 	}
 }
 

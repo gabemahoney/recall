@@ -536,9 +536,7 @@ func (d *MatrixDeployment) Start(tb testing.TB) {
 	ctx, cancel := context.WithTimeout(context.Background(), MatrixWaitTimeout+DefaultReadinessTimeout)
 	defer cancel()
 	var before *time.Time
-	if d.sourceGone {
-		d.prepareUnavailableCycle(tb, ctx)
-	} else {
+	if !d.sourceGone {
 		before = d.lastCycle(d.cliStatus(tb, ctx))
 	}
 	d.StartWithoutWait(tb)
@@ -557,21 +555,19 @@ func (d *MatrixDeployment) Start(tb testing.TB) {
 // source_unavailable health write must come from the new serve. Runner.abort
 // writes health after all membership attempts, so observing that write also
 // observes their completion, even across restarts in the same stored second.
-func (d *MatrixDeployment) prepareUnavailableCycle(tb testing.TB, ctx context.Context) {
-	tb.Helper()
+func (d *MatrixDeployment) prepareUnavailableCycle(ctx context.Context) (err error) {
 	s, err := store.Open(d.StateDir)
 	if err != nil {
-		tb.Fatalf("testkit: visibility matrix: open store before start: %v", err)
+		return fmt.Errorf("visibility matrix: open store before start: %w", err)
 	}
 	defer func() {
-		if err := s.Close(); err != nil {
-			tb.Fatalf("testkit: visibility matrix: close store before start: %v", err)
-		}
+		err = errors.Join(err, s.Close())
 	}()
 	// A missing health row also cannot satisfy WaitConnectorState.
 	if _, err := s.DB().ExecContext(ctx, "UPDATE connector_health SET state = ? WHERE instance = ?", core.ConnectorStateOK, JSONLInstance); err != nil {
-		tb.Fatalf("testkit: visibility matrix: reset health before start: %v", err)
+		return fmt.Errorf("visibility matrix: reset health before start: %w", err)
 	}
+	return nil
 }
 
 // StartWithoutWait starts serve and returns once it is ready, without
@@ -582,11 +578,25 @@ func (d *MatrixDeployment) StartWithoutWait(tb testing.TB) {
 	if d.Serve != nil {
 		tb.Fatalf("testkit: visibility matrix: Start: serve is already running")
 	}
-	srv, err := StartServe(d.tb, ServeOptions{StateDir: d.StateDir, Env: d.Env})
+	srv, err := StartServe(d.tb, d.serveOptions())
 	if err != nil {
 		tb.Fatalf("testkit: visibility matrix: start serve: %v", err)
 	}
 	d.Serve = srv
+}
+
+// serveOptions keeps stale readiness preparation on every process launch,
+// including StartServe's internal port-loss relaunches.
+func (d *MatrixDeployment) serveOptions() ServeOptions {
+	opts := ServeOptions{StateDir: d.StateDir, Env: d.Env}
+	if d.sourceGone && !d.static {
+		opts.BeforeLaunch = func() error {
+			ctx, cancel := context.WithTimeout(context.Background(), MatrixWaitTimeout)
+			defer cancel()
+			return d.prepareUnavailableCycle(ctx)
+		}
+	}
+	return opts
 }
 
 // Stop stops serve (SIGTERM, bounded). A no-op while stopped.

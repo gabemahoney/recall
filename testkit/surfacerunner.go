@@ -208,6 +208,11 @@ type ServeOptions struct {
 	// ShutdownTimeout overrides DefaultShutdownTimeout when non-zero.
 	ShutdownTimeout time.Duration
 
+	// BeforeLaunch, when non-nil, prepares state immediately before each
+	// process launch, including port-loss retries after the previous process
+	// has been reaped. An error stops startup without launching a process.
+	BeforeLaunch func() error
+
 	// MCPPort pins the MCP loopback port. Zero means "pick a free port
 	// below the kernel's ephemeral range" (PickServePort), picked again
 	// when serve loses it to another process (see StartServe). A pinned
@@ -570,6 +575,11 @@ func startServe(tb testing.TB, opts ServeOptions, pickPort func() (int, error)) 
 		if mcpPort == 0 {
 			if mcpPort, err = pickPort(); err != nil {
 				return nil, relaunchContext(err)
+			}
+		}
+		if opts.BeforeLaunch != nil {
+			if err := opts.BeforeLaunch(); err != nil {
+				return nil, relaunchContext(fmt.Errorf("prepare serve launch: %w", err))
 			}
 		}
 		h, err := launchServe(bin, opts, env, secrets, mcpPort, shutdown)
