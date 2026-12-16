@@ -16,6 +16,9 @@ package testkit
 //     deploy bytes) into a test-owned bin directory, beside a `recall`
 //     symlink to the hook binary, so the start command's documented
 //     no-argument form runs the hook binary;
+//   - injects test-owned systemd clients for start-command runs (reachable
+//     by default), never the developer's user manager; SetSystemd controls
+//     availability, placement refusal and legacy argument handling;
 //   - starts a loop directly (StartLoop, StartLoopScript, StartLoopBinary:
 //     the test's own child, in a new session, with RespawnLoopTiming's
 //     test-only timing overrides) or through the start command
@@ -188,6 +191,9 @@ type RespawnLoopKit struct {
 	tb testing.TB
 	h  *SupervisorHarness
 
+	// Systemd is the start command's test-owned user-manager boundary.
+	Systemd *RespawnLoopSystemd
+
 	// BinDir holds LoopScript, StartCommand and a `recall` symlink to the
 	// harness's hook binary.
 	BinDir, LoopScript, StartCommand string
@@ -288,6 +294,18 @@ func (l *RespawnLoop) WaitGone(tb testing.TB, timeout time.Duration) {
 	WaitProcessGone(tb, l.PID, l.Identity, timeout)
 }
 
+// SignalDirect signals an owned direct child through its os/exec Process.
+// Detached loops use the existing identity-checked Kill instead.
+func (l *RespawnLoop) SignalDirect(tb testing.TB, sig syscall.Signal) {
+	tb.Helper()
+	if l.cmd == nil {
+		tb.Fatal("SignalDirect requires an owned direct loop")
+	}
+	if err := l.cmd.Process.Signal(sig); err != nil {
+		tb.Fatalf("signal direct loop: %v", err)
+	}
+}
+
 // Kill SIGKILLs the loop after checking its identity and waits until it
 // is gone. Its children are not signalled.
 func (l *RespawnLoop) Kill(tb testing.TB) {
@@ -336,8 +354,336 @@ func NewRespawnLoopKit(h *SupervisorHarness) *RespawnLoopKit {
 	if err := os.Symlink(h.Bins.RecallHook, filepath.Join(k.BinDir, respawnLoopRecallLink)); err != nil {
 		tb.Fatalf("testkit.NewRespawnLoopKit: %v", err)
 	}
+	k.SetSystemd(RespawnLoopSystemdOptions{Reachable: true})
 	tb.Cleanup(k.reap)
 	return k
+}
+
+// RespawnLoopSystemdOptions controls the optional manager boundary. Legacy
+// models systemd 249, before --expand-environment=no; otherwise it models 254.
+type RespawnLoopSystemdOptions struct {
+	Reachable, RefuseScope, Legacy bool
+	// LoadedUnit enables the installed service's stop boundary. RefuseStop
+	// models a reachable manager rejecting that request.
+	LoadedUnit, RefuseStop bool
+	// StopSignalPID observes pending SIGTERM at the first unit query, then
+	// resumes this test-owned, SIGSTOPped process. Zero disables observation.
+	StopSignalPID int
+	// UnitLoadState models an in-memory unit whose load state is not loaded.
+	UnitLoadState string
+	// MissingClients restricts PATH to required start-command tools only.
+	MissingClients bool
+	// Hangs ignore TERM, exercising the client's timeout and kill grace.
+	HangQuery, FailHelp, HangScope bool
+	// LaunchBeforeHang models a timed-out client whose scope already started.
+	LaunchBeforeHang bool
+}
+
+// RespawnLoopSystemd records only client argv and the two connection variables.
+// It never creates a real scope; process ownership stays with RespawnLoopKit.
+type RespawnLoopSystemd struct {
+	tb  testing.TB
+	dir string
+	// onlyPath excludes both optional clients, including the real host's.
+	onlyPath string
+}
+
+// SetSystemd installs stand-ins on the start command's PATH. Call before the
+// first start. A kit defaults to reachable modern systemd, with no real bus.
+func (k *RespawnLoopKit) SetSystemd(o RespawnLoopSystemdOptions) *RespawnLoopSystemd {
+	k.tb.Helper()
+	m := &RespawnLoopSystemd{tb: k.tb, dir: filepath.Join(k.h.Root, "systemd-client")}
+	if err := os.MkdirAll(filepath.Join(m.dir, "runtime"), 0o700); err != nil {
+		k.tb.Fatal(err)
+	}
+	probeExit, scopeExit, version := 1, 0, 254
+	if o.Reachable {
+		probeExit = 0
+	}
+	if o.RefuseScope {
+		scopeExit = 1
+	}
+	if o.Legacy {
+		version = 249
+	}
+	header := "#!/bin/bash\nset -eu\ndir=" + shellQuote(m.dir) + "\n"
+	header += `printf '%s\n' "$BASHPID" >> "$dir/client.pids"
+hang_client() {
+  printf '%s\n' "$1" >> "$dir/hangs"
+  exec 8<> "$dir/hang.fifo"
+  trap '' TERM
+  # A blocking bash builtin creates no sleeper child for timeout to orphan.
+  read -r -t 60 -u 8 unused
+  exit 98
+}
+`
+	if o.HangQuery || o.HangScope {
+		if err := syscall.Mkfifo(filepath.Join(m.dir, "hang.fifo"), 0o600); err != nil {
+			k.tb.Fatal(err)
+		}
+	}
+	setsidPath, err := exec.LookPath("setsid")
+	if err != nil {
+		k.tb.Fatal(err)
+	}
+	setsidPath, err = filepath.Abs(setsidPath)
+	if err != nil {
+		k.tb.Fatal(err)
+	}
+	// Record launch attempts too: loop.lock could hide an exposed second
+	// launch by rejecting it before it ever writes a loop start line.
+	detach := "#!/bin/bash\nset -eu\ndir=" + shellQuote(m.dir) + "\n" +
+		`printf '%s\n' "${RECALL_TEST_SCOPE_ENTERED-direct}" >> "$dir/placements"` + "\nexec " + shellQuote(setsidPath) + " \"$@\"\n"
+	if err := WriteExecutable(filepath.Join(m.dir, "setsid"), []byte(detach), 0o755); err != nil {
+		k.tb.Fatal(err)
+	}
+	if o.MissingClients {
+		m.onlyPath = filepath.Join(m.dir, "required-tools")
+		if err := os.Mkdir(m.onlyPath, 0o700); err != nil {
+			k.tb.Fatal(err)
+		}
+		for _, tool := range []string{"bash", "env", "flock", "setsid", "timeout", "mkdir", "true", "sleep", "rm"} {
+			path, err := exec.LookPath(tool)
+			if err != nil {
+				k.tb.Fatal(err)
+			}
+			path, err = filepath.Abs(path)
+			if err != nil {
+				k.tb.Fatal(err)
+			}
+			if tool == "setsid" {
+				path = filepath.Join(m.dir, "setsid")
+			}
+			if err := os.Symlink(path, filepath.Join(m.onlyPath, tool)); err != nil {
+				k.tb.Fatal(err)
+			}
+		}
+	}
+	connection := `printf '%s\0' "XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR-}" "DBUS_SESSION_BUS_ADDRESS=${DBUS_SESSION_BUS_ADDRESS-}" > "$dir/connection"` + "\n"
+	probe := header + fmt.Sprintf("reachable=%d\nloaded=%t\nrefuse_stop=%t\nload_state=%s\nsignal_pid=%d\n", probeExit, o.LoadedUnit, o.RefuseStop, shellQuote(o.UnitLoadState), o.StopSignalPID) + `case "$*" in
+  '--user list-units --all --plain --no-legend recall-supervise.service')
+    if ((signal_pid > 0)); then
+      pending=0
+      while read -r key value rest; do
+        case "$key" in
+          SigPnd:|ShdPnd:) pending=$((pending | (16#$value & (1 << 14)))) ;;
+        esac
+      done < "/proc/$signal_pid/status"
+      printf '%s\n' "$pending" > "$dir/stop-signal"
+      kill -CONT "$signal_pid"
+    fi
+    printf '%s\0' "$@" '' >> "$dir/unit.argv"
+    printf '%s\0' "HOME=$HOME" "PATH=$PATH" "LANG=${LANG-}" "XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR-}" "DBUS_SESSION_BUS_ADDRESS=${DBUS_SESSION_BUS_ADDRESS-}" "STOP_SENTINEL=${STOP_SENTINEL-}" > "$dir/unit.env"
+    ((reachable == 0)) || exit 1
+    if $loaded; then printf 'recall-supervise.service loaded activating auto-restart recall respawn loop\n'
+    elif [[ -n $load_state ]]; then printf 'recall-supervise.service %s inactive dead recall respawn loop\n' "$load_state"; fi
+    exit 0 ;;
+  '--user --no-block stop recall-supervise.service')
+    printf '%s\0' "$@" '' >> "$dir/unit.argv"
+    if $refuse_stop; then exit 1; fi
+    rm -f -- "$dir/pending-restart"
+    exit 0 ;;
+esac
+printf '%s\0' "$@" '' >> "$dir/probe.argv"
+if [[ "$*" != '--user show --property=Version --value' ]]; then
+  printf '%s\n' 'test systemctl: unexpected query' >&2
+  exit 97
+fi
+` + connection
+	if o.HangQuery {
+		probe += "hang_client query\n"
+	}
+	probe += fmt.Sprintf("exit %d\n", probeExit)
+	run := header + fmt.Sprintf("version=%d\nscope_exit=%d\n", version, scopeExit)
+	if o.FailHelp {
+		run += "if [[ ${1-} == --help ]]; then exit 1; fi\n"
+	}
+	run += `case "${1-}" in
+  --version) printf 'systemd %s\n' "$version"; exit 0 ;;
+  --help)
+    if ((version >= 254)); then printf '%s\n' ' --expand-environment=BOOL'; fi
+    exit 0 ;;
+esac
+printf '%s\0' "$@" '' >> "$dir/scope.argv"
+` + connection + `if ((scope_exit)); then
+  printf '%s\n' 'test systemd-run: scope creation refused' >&2
+  exit "$scope_exit"
+fi
+literal=0
+while (($#)); do
+  case "$1" in
+    --expand-environment=no) literal=1; shift ;;
+    --user|--scope|--no-ask-password|--quiet|--collect|--unit=*|--slice=*|--description=*) shift ;;
+    --) shift; break ;;
+    -*) printf '%s\n' 'test systemd-run: unexpected option' >&2; exit 97 ;;
+    *) break ;;
+  esac
+done
+if ((version >= 254 && !literal)); then
+  printf '%s\n' 'test systemd-run: environment expansion was not disabled' >&2
+  exit 97
+fi
+`
+	if o.HangScope {
+		if o.LaunchBeforeHang {
+			run += `RECALL_TEST_SCOPE_ENTERED=scope INVOCATION_ID=test-manager-invocation DISPLAY=:test-manager "$@"
+lock_path=` + shellQuote(k.LockPath) + `
+deadline=$((SECONDS + 30))
+while ((SECONDS < deadline)); do
+  if flock -n -E 75 "$lock_path" true; then
+    sleep 0.02
+  else
+    status=$?
+    if ((status == 75)); then break; fi
+    exit 97
+  fi
+done
+`
+		}
+		run += "hang_client scope\n"
+	}
+	// Model environment a real manager can add. The loop's env -i must drop it.
+	run += "RECALL_TEST_SCOPE_ENTERED=scope INVOCATION_ID=test-manager-invocation DISPLAY=:test-manager exec \"$@\"\n"
+	for name, script := range map[string]string{"systemctl": probe, "systemd-run": run} {
+		if err := WriteExecutable(filepath.Join(m.dir, name), []byte(script), 0o755); err != nil {
+			k.tb.Fatal(err)
+		}
+	}
+	k.tb.Cleanup(m.reapClients)
+	k.Systemd = m
+	// CLI stop uses the same owned client as start-command runs. Keep the
+	// unit-query log separate from the existing placement-query assertions.
+	basePath, _ := k.h.LookupEnv("PATH")
+	k.h.setEnv("PATH=" + m.dir + string(os.PathListSeparator) + basePath)
+	return m
+}
+
+// UnitCalls returns service-load queries and nonblocking service stops.
+// The stand-in rejects any other stop form, including a blocking self-stop.
+func (m *RespawnLoopSystemd) UnitCalls() [][]string {
+	m.tb.Helper()
+	return m.calls("unit.argv")
+}
+
+// SupervisorSignalBeforeUnitCalls reports the stopped target's pending
+// SIGTERM snapshot at the first query, before its signal handler can run.
+func (m *RespawnLoopSystemd) SupervisorSignalBeforeUnitCalls() bool {
+	m.tb.Helper()
+	data, err := os.ReadFile(filepath.Join(m.dir, "stop-signal"))
+	if err != nil {
+		m.tb.Fatal(err)
+	}
+	return strings.TrimSpace(string(data)) == "16384"
+}
+
+// UnitEnvironment returns only the named client-environment test fields.
+func (m *RespawnLoopSystemd) UnitEnvironment() []string {
+	m.tb.Helper()
+	return m.readRecord("unit.env")
+}
+
+// QueueServiceRestart models a manager's queued RestartSec job after a real
+// loop failure. Only the accepted unit stop clears it; no wall timer runs.
+func (m *RespawnLoopSystemd) QueueServiceRestart() {
+	m.tb.Helper()
+	if err := os.WriteFile(filepath.Join(m.dir, "pending-restart"), nil, 0o600); err != nil {
+		m.tb.Fatal(err)
+	}
+}
+
+// ServiceRestartPending reports whether the stand-in still has that job.
+func (m *RespawnLoopSystemd) ServiceRestartPending() bool {
+	m.tb.Helper()
+	_, err := os.Stat(filepath.Join(m.dir, "pending-restart"))
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		m.tb.Fatal(err)
+	}
+	return err == nil
+}
+
+// ScopeCalls returns the exact argv of every attempted scope creation, excluding
+// help/version probes. An empty argument terminates each NUL-delimited record.
+func (m *RespawnLoopSystemd) ScopeCalls() [][]string {
+	m.tb.Helper()
+	return m.calls("scope.argv")
+}
+
+// QueryCalls returns the exact argv of every manager reachability query.
+func (m *RespawnLoopSystemd) QueryCalls() [][]string {
+	m.tb.Helper()
+	return m.calls("probe.argv")
+}
+
+// ClientHangs returns which injected waits were reached, without timing guesses.
+func (m *RespawnLoopSystemd) ClientHangs() []string {
+	m.tb.Helper()
+	return strings.Fields(readFileOrEmpty(filepath.Join(m.dir, "hangs")))
+}
+
+// LaunchPlacements reports every setsid attempt, including attempts the loop
+// lock would reject: scope (through the fake manager) or direct (fallback).
+func (m *RespawnLoopSystemd) LaunchPlacements() []string {
+	m.tb.Helper()
+	return strings.Fields(readFileOrEmpty(filepath.Join(m.dir, "placements")))
+}
+
+func (m *RespawnLoopSystemd) calls(name string) [][]string {
+	m.tb.Helper()
+	var calls [][]string
+	var args []string
+	for _, arg := range m.readRecord(name) {
+		if arg == "" {
+			calls = append(calls, args)
+			args = nil
+		} else {
+			args = append(args, arg)
+		}
+	}
+	return calls
+}
+
+// Reap an injected hanging client even if the start-command backstop fires.
+// Validate its script path and start identity before signalling any PID.
+func (m *RespawnLoopSystemd) reapClients() {
+	for _, value := range strings.Fields(readFileOrEmpty(filepath.Join(m.dir, "client.pids"))) {
+		pid, err := strconv.Atoi(value)
+		if err != nil {
+			m.tb.Errorf("invalid systemd fixture client pid: %v", err)
+			continue
+		}
+		id, err := supervise.ProcessIdentity(pid)
+		if err != nil {
+			continue // The short-lived client has already exited.
+		}
+		args, err := ProcessCmdline(pid)
+		if err != nil || (!containsString(args, filepath.Join(m.dir, "systemctl")) && !containsString(args, filepath.Join(m.dir, "systemd-run"))) {
+			continue // A reused PID or a client already exec'd its launch command.
+		}
+		if ProcessMatches(pid, id) {
+			if err := syscall.Kill(pid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
+				m.tb.Errorf("reap systemd fixture client: %v", err)
+			}
+			WaitProcessGone(m.tb, pid, id, supervisorReapWait)
+		}
+	}
+}
+
+// ClientConnection returns the selected connection values seen by the client.
+func (m *RespawnLoopSystemd) ClientConnection() []string {
+	m.tb.Helper()
+	return m.readRecord("connection")
+}
+
+func (m *RespawnLoopSystemd) readRecord(name string) []string {
+	m.tb.Helper()
+	b, err := os.ReadFile(filepath.Join(m.dir, name))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		m.tb.Fatal(err)
+	}
+	return strings.Split(strings.TrimSuffix(string(b), "\x00"), "\x00")
 }
 
 // StartLoop starts the kit's loop script with the harness's hook binary
@@ -482,7 +828,64 @@ func (k *RespawnLoopKit) StartLoopBinary(bin string, timing RespawnLoopTiming, e
 	return k.startLoop(k.LoopScript, bin, timing, extraEnv)
 }
 
+// serviceCommand reads the unit's limited command form: a quoted executable
+// followed by literal words, or the unit's guarded stop shell. It rejects
+// other systemd syntax and substitutes only the manager-provided main PID.
+func (k *RespawnLoopKit) serviceCommand(key, mainPID string) []string {
+	k.tb.Helper()
+	unit := strings.ReplaceAll(string(deploy.ServiceUnitTemplate()), deploy.AutostartBinDirPlaceholder, k.BinDir)
+	for _, line := range strings.Split(unit, "\n") {
+		value, ok := strings.CutPrefix(line, key+"=")
+		if !ok {
+			continue
+		}
+		if key == "ExecStop" {
+			match := regexp.MustCompile(`^/bin/sh -c '([^']+)' sh "\$\{MAINPID\}" "([^"]+)" supervise stop$`).FindStringSubmatch(value)
+			if match == nil || !filepath.IsAbs(match[2]) {
+				k.tb.Fatalf("unsupported service %s command %q", key, value)
+			}
+			return []string{"/bin/sh", "-c", strings.ReplaceAll(match[1], "$$", "$"), "sh", mainPID, match[2], "supervise", "stop"}
+		}
+		match := regexp.MustCompile(`^"([^"]+)"((?: [a-z-]+)*)$`).FindStringSubmatch(value)
+		if match == nil || !filepath.IsAbs(match[1]) {
+			k.tb.Fatalf("unsupported service %s command %q", key, value)
+		}
+		return append([]string{match[1]}, strings.Fields(match[2])...)
+	}
+	k.tb.Fatalf("service unit has no %s command", key)
+	return nil
+}
+
+// StartServiceCommand runs the rendered unit's ExecStart in the foreground.
+// It uses the real start/loop scripts and the harness's test-only recall,
+// with the usual process cleanup; it never contacts the real user manager.
+func (k *RespawnLoopKit) StartServiceCommand() *RespawnLoop {
+	k.tb.Helper()
+	return k.startLoopCommand(k.LoopScript, filepath.Join(k.BinDir, respawnLoopRecallLink),
+		RespawnLoopTiming{}, nil, k.serviceCommand("ExecStart", ""))
+}
+
+// RunServiceStop runs the rendered unit's ExecStop against its installed
+// recall symlink, with the harness's environment and process ownership.
+func (k *RespawnLoopKit) RunServiceStop(timeout time.Duration, mainPID int) SupervisorCLIResult {
+	k.tb.Helper()
+	var pid string
+	if mainPID > 0 {
+		pid = strconv.Itoa(mainPID)
+	}
+	argv := k.serviceCommand("ExecStop", pid)
+	began := time.Now()
+	p := k.h.startBinary(argv[0], argv[1:]...)
+	code := p.Wait(k.tb, timeout)
+	return SupervisorCLIResult{PID: p.PID, Stdout: p.Stdout(), Stderr: p.Stderr(), ExitCode: code, Elapsed: time.Since(began)}
+}
+
 func (k *RespawnLoopKit) startLoop(script, bin string, timing RespawnLoopTiming, extraEnv []string) *RespawnLoop {
+	k.tb.Helper()
+	return k.startLoopCommand(script, bin, timing, extraEnv, []string{script, bin})
+}
+
+func (k *RespawnLoopKit) startLoopCommand(script, bin string, timing RespawnLoopTiming, extraEnv []string, argv []string) *RespawnLoop {
 	k.tb.Helper()
 	k.mu.Lock()
 	k.scripts[script] = true
@@ -501,7 +904,7 @@ func (k *RespawnLoopKit) startLoop(script, bin string, timing RespawnLoopTiming,
 		k.tb.Fatalf("create loop output file: %v", err)
 	}
 	defer out.Close()
-	cmd := exec.Command(script, bin)
+	cmd := exec.Command(argv[0], argv[1:]...)
 	if hold != nil {
 		cmd.ExtraFiles = []*os.File{hold.reader}
 	}
@@ -633,6 +1036,23 @@ func (k *RespawnLoopKit) runStarting(cmd *exec.Cmd, startPath string, extraEnv [
 	}
 
 	cmd.Env = mergeEnv(k.h.Env(), extraEnv)
+	// The harness builds its environment from scratch. Pin manager discovery too,
+	// and always shadow both optional clients, including for installed scripts.
+	var callerPath string
+	for _, entry := range cmd.Env {
+		if value, ok := strings.CutPrefix(entry, "PATH="); ok {
+			callerPath = value
+		}
+	}
+	clientPath := k.Systemd.dir + ":" + callerPath
+	if k.Systemd.onlyPath != "" {
+		clientPath = k.Systemd.onlyPath
+	}
+	cmd.Env = mergeEnv(cmd.Env, []string{
+		"PATH=" + clientPath,
+		"XDG_RUNTIME_DIR=" + filepath.Join(k.Systemd.dir, "runtime"),
+		"DBUS_SESSION_BUS_ADDRESS=unix:path=" + filepath.Join(k.Systemd.dir, "runtime", "bus"),
+	})
 	k.requireSupervisedSidecarEnv(startPath, cmd.Env)
 	cmd.Dir = k.h.Root
 	var stdout, stderr bytes.Buffer

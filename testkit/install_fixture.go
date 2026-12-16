@@ -37,7 +37,7 @@ package testkit
 //     values, annotated or lightweight, at HEAD or another revision, and
 //     an annotated one optionally stored under a ref name other than the
 //     name its tag object records, or tagging another tag object as is (a
-//     tag of a tag). InstallReleaseTag is a name the gate accepts;
+//     tag of a tag). InstallReleaseTag and InstallRCTag are accepted names;
 //     TagCommit resolves a tag to its commit.
 //   - The visibility step: InstallStateDirSeed values put a
 //     state directory into one state each (SeedInstallStateDir, or
@@ -208,6 +208,7 @@ var installDeployAssets = []struct {
 	{deploy.StartCommandFile, 0o755},
 	{deploy.AutostartEntryFile, 0o644},
 	{deploy.SupervisorConfigTemplateFile, 0o644},
+	{deploy.ServiceUnitFile, 0o644},
 }
 
 var installStateNames = map[InstallState]string{
@@ -600,6 +601,9 @@ func (f *InstallFixture) MainCommit(t testing.TB) string {
 // vMAJOR.MINOR.PATCH.
 const InstallReleaseTag = "v0.1.1"
 
+// InstallRCTag sorts before InstallReleaseTag to exercise final-tag precedence.
+const InstallRCTag = "v0.1.0-rc.1"
+
 // InstallTag is one tag InstallFixture.Tag creates.
 type InstallTag struct {
 	// Name is the tag's name: the name an annotated tag's object records
@@ -798,8 +802,15 @@ func (f *InstallFixture) SnapshotUntouched(t testing.TB) InstallUntouched {
 		TmpDir:     SnapshotDir(t, f.TmpDir),
 		Home:       SnapshotDir(t, f.Home),
 		Autostart:  SnapshotDir(t, f.AutostartDir, deploy.AutostartEntryFile),
-		ConfigHome: SnapshotDir(t, f.ConfigHome, config.ConfigDirName),
+		ConfigHome: SnapshotDir(t, f.ConfigHome, config.ConfigDirName, "systemd/user/"+deploy.ServiceUnitFile, "systemd/user/default.target.wants/"+deploy.ServiceUnitFile),
 		State:      SnapshotDir(t, f.StateDir),
+	}
+	// These directory entries may be created by install. Keep every foreign
+	// file and subtree under them in the snapshot.
+	for _, dir := range []string{"systemd", "systemd/user", "systemd/user/default.target.wants"} {
+		if entry, ok := u.ConfigHome.Entries[dir]; ok && entry.Mode.IsDir() {
+			delete(u.ConfigHome.Entries, dir)
+		}
 	}
 	if f.gitCommonDir != "" {
 		// Includes the linked worktree index and the primary checkout's

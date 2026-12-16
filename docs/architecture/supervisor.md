@@ -77,10 +77,12 @@ config key moves it. It holds:
   plus the process's start time in clock ticks. Same PID and identity means
   the same process; PID reuse and reboots change it. Zombies count as dead.
   Without `/proc`, nothing is adopted or signalled by PID.
-- **Signal only what was started.** The supervisor and `stop` signal only
-  their own children or a recorded PID whose identity still matches,
-  re-checked immediately before each signal. No name or pattern matching is
-  ever used to find a process.
+- **Direct signals use verified identities.** The supervisor and `stop`
+  send direct PID/process-group signals only to their own children or a
+  recorded PID whose identity still matches, re-checked immediately before
+  each signal. No name or pattern matching is used to find a process for
+  these signals. Stop may also request that systemd stop the one installed
+  `recall-supervise.service` unit (§14).
 - **Children outlive the supervisor.** Each child runs in its own process
   group, stdin from `/dev/null`, stdout and stderr appended straight to its
   own log file (not a pipe), so it keeps running and logging when the
@@ -183,9 +185,10 @@ The status surfaces report the durable state as a supervisor block
 
 ## 9. Operator protocol
 
-- **stop:** set the marker; `SIGTERM` the identity-verified supervisor and
-  wait, bounded, for it to stop its children and release the lock; past the
-  bound, `SIGKILL` it after an identity re-check; take the lock; stop every
+- **stop:** set the marker; `SIGTERM` the identity-verified supervisor;
+  request the installed unit stop (§14); wait, bounded, for the supervisor
+  to stop its children and release the lock; past the bound, `SIGKILL` it
+  after an identity re-check; take the lock; stop every
   recorded child still alive with its identity, in reverse start order
   (serve, chunker, embedder); record enabled children stopped, leaving off
   rows unchanged (§16).
@@ -261,12 +264,31 @@ would run arbitrary code under recall's supervision (loop timing: §15).
 
 ## 14. Respawn loop and autostart
 
-Layering, outermost first: recall's autostart entry runs the start command at
-login; the start command starts the respawn loop; the loop keeps
+Layering, outermost first: systemd starts and, on failure, restarts the
+service's respawn loop through the start command. The loop keeps
 `recall supervise run` running; the supervisor keeps its children running.
-Each layer restarts only the one below. The loop and start command are
+Each layer restarts only the one below. Boot with lingering starts the user
+manager and its enabled service; desktop autostart runs the ordinary start
+command at login. Manual and desktop launches use a transient scope with
+no restart policy. The loop and start command are
 recall's own bash scripts (`deploy/recall-supervise-loop`,
-`deploy/recall-supervise-start`), depending on no other program's files.
+`deploy/recall-supervise-start`), depending on no other program's files
+except that `deploy/recall-supervise-start` may query and use the
+systemd user-manager client. It reads `XDG_RUNTIME_DIR` and
+`DBUS_SESSION_BUS_ADDRESS` only for those calls; neither variable reaches
+the loop, supervisor or serve. The installed unit also consumes systemd's
+`MAINPID` substitution only as a stop-action ownership guard, passed as a
+command argument; it never enters the loop, supervisor or serve.
+`recall supervise stop` may also list the load state of the one installed
+`recall-supervise.service` user unit and, only when the manager is reachable
+and the unit loaded, issue `systemctl --user --no-block stop` for that unit
+to cancel pending recovery. Its client environment is limited to `HOME`,
+fixed `PATH`/`LANG` and the same two connection variables; no other unit,
+mutating verb or manager variable is permitted. Each of the two client
+calls has a 5 s deadline and 1 s pipe-cleanup bound. Missing clients, an
+unreachable manager or a unit not loaded leave stop's result unchanged.
+The read-only `list-units --all --plain --no-legend` query is restricted to
+that name and does not load an otherwise unloaded unit.
 
 - **Single instance.** The loop first takes an exclusive `flock` on
   `loop.lock`, waiting at most half a second (the start command probes the
@@ -289,8 +311,14 @@ recall's own bash scripts (`deploy/recall-supervise-loop`,
   first read while the loop is its parent. Only a definite answer (entry
   missing, parent or start time changed) counts as gone; a plain `wait` then
   returns the kept status. Without `/proc` the loop relies on `wait -n`.
-- **Explicit stop.** `recall supervise stop` never signals the loop; it sets
-  the marker (§3) and stops the supervisor (§9). The loop checks the marker
+- **Explicit stop.** `recall supervise stop` does not signal the loop by PID.
+  It sets the marker (§3), signals the recorded supervisor (§9), then queues
+  the installed unit stop before waiting for shutdown. Thus manager-client
+  stalls cannot delay that first signal. The queued stop may let systemd
+  signal the loop after ExecStop. `--no-block` avoids waiting on the stop job
+  from its own ExecStop or while another stop waits for `supervisor.lock`. A manager
+  refusal is reported after ordinary cleanup, with the marker retained.
+  The loop checks the marker
   before each launch, after each exit and at every poll of a delay, and exits
   0 when set. Only the start command or the operator before a foreground
   `run` clears it, guarded by `flock -n` on `loop.lock`
@@ -303,13 +331,81 @@ recall's own bash scripts (`deploy/recall-supervise-loop`,
 - **Detached start with a minimal environment.** The start command clears
   the marker (first waiting, bounded, for a winding-down loop to release
   `loop.lock`), then starts the loop with `setsid`, stdio on `/dev/null`, and
-  an environment built from empty: a fixed `PATH` and `LANG`, `HOME`, the XDG
-  variables, `RECALL_STATE_DIR`, and exactly the variables the supervisor
-  passes to serve (§10), including the optional SQLite cache path. The
-  supervisor receives the loop's environment unchanged. Rationale: the loop
-  must outlive the session, carry none of its
-  secrets, and resolve the same directories and config as a later `stop` and
-  `status`; so a login start carries only what the desktop session sets.
+  an environment built from empty: a fixed `PATH` and `LANG`, `HOME`,
+  `XDG_STATE_HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `RECALL_STATE_DIR`,
+  and exactly the variables the supervisor passes to serve (§10), including
+  the optional SQLite cache path. The supervisor receives the loop's
+  environment unchanged. This detaches the
+  loop from the terminal without carrying session secrets, while resolving
+  the same directories and config as a later `stop` and `status`.
+- **Optional cgroup placement.** With both systemd clients present and a
+  successful `systemctl --user show --property=Version --value` query, the
+  start command enters a fresh `systemd-run --user --scope` in
+  `background.slice` before `setsid`. This separates the loop and its
+  descendants from the starter's cgroup. No persistent unit or restart
+  policy is involved in this manual/desktop path; the scope lasts while any
+  member remains. The client
+  environment is built from empty with `HOME`, fixed `PATH` and `LANG`, and
+  the two connection variables above when nonempty. The loop's later
+  `env -i` discards that environment and any manager additions. Arguments
+  remain literal: clients advertising `--expand-environment` get
+  `--expand-environment=no`; legacy scope clients receive the same argv
+  without that option. Each client call has a 5 s timeout and 1 s kill grace,
+  never a runtime limit on the loop. Missing clients or an unreachable
+  manager produce a warning and a direct `setsid` launch, which remains
+  exposed to a kill of the starter's cgroup. A reachable manager's setup or
+  placement failure is an error, with no direct fallback. An already-running
+  loop is neither queried for placement nor moved. Placement does not
+  protect against killing recall's own scope or a common ancestor, user
+  manager shutdown, all-user logout or reboot, and enables no boot start.
+- **Boot service.** The installed `recall-supervise.service` uses
+  `Type=simple`, `Slice=background.slice` and `ExecStart` of the installed
+  start command with `--service`. That explicit mode uses the same marker
+  and lock checks and environment allowlist, then execs the loop in the
+  foreground, without `setsid`, a scope, or manager client calls. It needs
+  no service-detection environment or `/proc` reads. `Restart=on-failure`
+  and `RestartSec=30s` let the manager restart only the loop after failure,
+  including SIGKILL of its cgroup, while the manager remains alive.
+  `KillMode=process` preserves descendants when only
+  the loop is signalled. Intentional active-unit stop, including user-manager
+  shutdown, first runs the absolute installed `recall supervise stop`
+  through `ExecStop`. The unit uses systemd's `MAINPID` substitution as a
+  stop guard; if its main process already exited, the command is skipped.
+  This keeps an already-running no-op start from stopping a manual loop.
+  The shell receives the PID and executable as separate arguments and
+  never evaluates the installed path as shell source. The stop command sets
+  the marker and requests ordered shutdown of the supervisor and recorded
+  children. For an explicit unit stop with the user manager alive,
+  `TimeoutStopSec=240s` exceeds Stop's worst existing wait budget: 60 s
+  supervisor wait, 10 s after escalation, then three children at 35 s grace
+  plus 10 s kill wait each (205 s), plus at most 12 s for the manager calls
+  (217 s total). At reboot, shutdown or logout that stops the user manager,
+  Ubuntu/Debian's systemd package sets the enclosing `user@<uid>.service`
+  limit to 5 s via `user@.service.d/timeout.conf` (`TimeoutStopSec=5`),
+  overriding upstream's 120 s. Its `KillMode=mixed` sends SIGTERM to the
+  manager, then SIGKILL to every remaining cgroup process at the deadline,
+  including recall's stop command and all its processes. Recall's unit cannot
+  extend that limit. The budget test covers only the inner timeout.
+  A cutoff may leave the marker, stale child/control state and no clean-stop
+  heartbeat; serve may not drain or close its store. Next start clears the
+  marker, rejects dead PID identities and relaunches through normal backoff
+  (§4); serve reopens its store with its existing
+  [upgrade recovery](model-upgrade.md#7-crash-safety).
+  A deliberate stop lasts until the next start or boot. Loop signal handlers
+  and manual-start behavior are unchanged.
+  Clean explicit stop and an initial stop marker yield loop exit 0; a
+  start-command no-op also exits 0, so none triggers on-failure recovery.
+  The loop's HUP/INT/TERM handlers exit 129/130/143; setup refusals exit 1,
+  and losing its lock acquisition exits 3. These nonzero statuses, and an
+  unhandled SIGKILL, qualify for recovery. A supervisor exit alone stays
+  within the loop's own backoff policy. The unit adds no start-limit overrides;
+  the 30 s delay spaces recovery attempts. `ManagedOOMPreference=avoid` requests lower
+  oomd victim priority; user-manager cgroups may ignore it depending on
+  systemd version/configuration and ownership. It is not OOM immunity.
+  Boot and login contend for the same lock; the loser starts no supervisor.
+  An already-held lock makes the service start exit 0 and become inactive.
+  Lingering, enabled explicitly by the operator, starts the user manager at
+  boot without login. The unit does not import shell environment settings.
 - **The autostart entry runs the start command** and does nothing a manual
   start does not, so a login clears a previous stop.
 - **The loop's log** is `loop.log`, the `loop` writer of §11: rotated before
@@ -318,8 +414,9 @@ recall's own bash scripts (`deploy/recall-supervise-loop`,
 
 ## 15. Install assets
 
-`make install` installs the loop, the start command, the autostart entry and
-the config template beside the binary. They are tracked files in `deploy/`,
+`make install` installs the loop, start command, autostart entry, user unit
+and config template alongside the binary, in their respective directories.
+They are tracked files in `deploy/`,
 also embedded by the `deploy` package so tests check the bytes install
 copies. Where each goes is in [install.md, Supervisor assets](../operator/install.md#supervisor-assets).
 
@@ -331,8 +428,8 @@ copies. Where each goes is in [install.md, Supervisor assets](../operator/instal
   before Go builds with `-buildvcs=true`, and the binary's `vcs.revision` and
   `vcs.modified` must match the accepted commit and verdict before
   replacement.
-- **Write-then-rename.** Each script, the autostart entry and the binary is
-  written in full beside its destination and renamed over it, because bash
+- **Write-then-rename.** Each script, the user unit, the autostart entry and
+  the binary is written in full beside its destination and renamed over it, because bash
   reads a running script incrementally. Every temporary file is prepared
   before the first rename; a later failure names what was already replaced.
 - **The autostart entry** carries a placeholder install replaces with the
@@ -340,6 +437,12 @@ copies. Where each goes is in [install.md, Supervisor assets](../operator/instal
   directory with a character the quoted `Exec` line cannot carry (newline,
   `"`, backtick, `$`, `\`, `%`) is refused before anything is written;
   install paths reach the recipe through its environment, read literally.
+- **Service enablement.** A relative symlink in the user unit directory's
+  `default.target.wants` enables the unit for the next manager startup.
+  Both unit and link replace older versions by rename. Their directories
+  must resolve outside the checkout, including through symlinks. Install
+  runs no manager client and never enables linger; operators reload an
+  existing manager. Drop-ins remain operator-owned.
 - **Template only when absent.** `supervisor.yaml` is created only when
   nothing is at the path, and the final move refuses a file that appeared
   meanwhile; an existing file or symlink, even dangling, is never overwritten

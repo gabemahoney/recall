@@ -39,7 +39,10 @@ can do.
   install, including its stopped-state backup and verification.
 - **Pod resume.** The desktop session's
   [autostart](supervisor-operations.md#autostart-at-login) brings everything
-  back. With semantic search on, run the
+  back at graphical login. On headless systemd hosts, enable lingering for
+  [boot autostart without login](supervisor-operations.md#autostart-after-reboot-without-login);
+  install enables the user unit but never changes lingering. With semantic
+  search on, run the
   [post-provisioning check](health-checks.md#post-provisioning-check) and
   the GPU proofs as in
   [After a pod resume](provisioning-gpu.md#after-a-pod-resume). With it off,
@@ -70,7 +73,7 @@ can do.
 
 Prerequisites: local Go 1.26.x, git, make and GNU coreutils. From a checkout
 whose HEAD is local `main`'s commit, or the commit of an annotated `vX.Y.Z`
-release tag ([Checkout state](install.md#checkout-state)), run:
+or `vX.Y.Z-rc.N` tag ([Checkout state](install.md#checkout-state)), run:
 
 ```
 make install
@@ -79,7 +82,10 @@ make install
 Install builds `recall` and installs it as `~/.local/bin/recall`, which must
 be on `PATH`, together with the supervisor assets and, when it is safe to,
 an empty `visibility.yaml`. The details, the install directory override and
-every refusal are in [Install](install.md).
+every refusal are in [Install](install.md). For no-login startup on systemd,
+follow [boot autostart](supervisor-operations.md#autostart-after-reboot-without-login):
+the operator enables lingering with `loginctl enable-linger`, after configuring
+the supervisor. Reload an existing manager with `systemctl --user daemon-reload`.
 
 ## Install troubleshooting
 

@@ -1,0 +1,28 @@
+#!/usr/bin/python3
+"""Persistent supervisor/descendant stand-ins; no real recall or sidecar starts."""
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+
+home = Path(os.environ["HOME"])
+pid = os.getpid()
+fields = Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1].split()
+record = {"pid": pid, "start": fields[19], "session": int(fields[3]),
+          "cgroup": Path(f"/proc/{pid}/cgroup").read_text().strip().split("::", 1)[1]}
+if sys.argv[1:] == ["supervise", "run"]:
+    # One append per launch, independent of the loop's own launch log.
+    with (home / "supervisors.jsonl").open("a") as stream:
+        stream.write(json.dumps(record) + "\n")
+    subprocess.Popen([sys.executable, __file__, "descendant", str(pid)])
+elif len(sys.argv) == 3 and sys.argv[1] == "descendant":
+    destination = home / f"descendant-{sys.argv[2]}.json"
+    temporary = destination.with_suffix(".tmp")
+    temporary.write_text(json.dumps(record))
+    temporary.replace(destination)
+else:
+    sys.exit("fake-recall: expected supervise run or test descendant")
+while True:
+    signal.pause()

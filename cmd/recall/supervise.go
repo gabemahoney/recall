@@ -60,7 +60,7 @@ func newSuperviseCmd(stdout, stderr io.Writer) *cobra.Command {
 		Long: "Operator commands for recall's supervisor, which keeps recall serve and its two sidecars (the embedder " +
 			"and the chunker) running: " +
 			"`run` supervises them in the foreground, `stop` stops the supervisor and every process it started " +
-			"and keeps them stopped until the next start, and `restart <child>` restarts one supervised process. " +
+			"and keeps them stopped until the next start or boot, and `restart <child>` restarts one supervised process. " +
 			"Launch parameters come from the supervisor config file (supervisor.yaml in recall's config directory). " +
 			"CLI-only: there is no MCP tool for these commands.",
 		// NoArgs makes an unknown action a parse rejection with usage;
@@ -143,10 +143,12 @@ func newSuperviseRunCmd(stderr io.Writer) *cobra.Command {
 func newSuperviseStopCmd(stdout io.Writer) *cobra.Command {
 	return &cobra.Command{
 		Use:   "stop",
-		Short: "Stop the supervisor and every process it started; nothing restarts until the next start",
+		Short: "Stop the supervisor and every process it started until the next start or boot",
 		Long: "Set the explicit-stop marker, stop the running supervisor (which stops its children) and stop any " +
-			"recorded child it left running, waiting until they are down. Signals only processes the supervisor " +
-			"started. Works without a valid supervisor config.",
+			"recorded child it left running, waiting until they are down. Direct PID/process-group signals target only " +
+			"the supervisor and its recorded children after checking their identities. Also requests a stop of the one " +
+			"installed recall-supervise.service unit when the user manager is reachable and the unit is loaded, " +
+			"cancelling a pending restart. Systemd may signal the loop after ExecStop. Works without a valid supervisor config.",
 		Args:          cobra.NoArgs,
 		SilenceUsage:  true,
 		SilenceErrors: true,

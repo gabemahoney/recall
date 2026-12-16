@@ -9,7 +9,9 @@ command reference is
 and the design is in the [supervisor architecture](../architecture/supervisor.md).
 
 Requirements: bash 5.1 or newer as the first `bash` on
-`/usr/local/bin:/usr/bin:/bin`, and `flock` and `setsid` from util-linux.
+`/usr/local/bin:/usr/bin:/bin`, GNU coreutils (including `timeout`), and
+`flock` and `setsid` from util-linux. `systemctl` and `systemd-run` are
+optional; cgroup isolation needs both and a reachable systemd user manager.
 Check the bash version with:
 
 ```
@@ -24,13 +26,25 @@ Start the supervisor with the start command, installed beside `recall`:
 ~/.local/bin/recall-supervise-start
 ```
 
-It clears the stop marker, starts the respawn loop detached in a new session
-with a [minimal environment](#start-command-environment), and returns at
-once, printing
-`recall-supervise-start: started the recall respawn loop in a new session (log: <path>)`.
+It clears the stop marker and starts the respawn loop detached in a new
+session with a [minimal environment](#start-command-environment). Once the
+loop holds its lock, it prints:
+
+```
+recall-supervise-start: started the recall respawn loop in a new session (scope: <unit>; log: <path>)
+```
+
+For placement and its limits, see [Respawn loop](#respawn-loop).
+When cgroup isolation is unavailable, it prints one warning on stderr and
+uses the direct launch, whose success line
+is `recall-supervise-start: started the recall respawn loop in a new session (log: <path>)`.
 The loop runs `recall supervise run`, which launches the
 [children](#children-and-start-order). When a loop is already running, it
 prints that it `keeps running and nothing new was started`, and exits 0.
+That path makes no manager calls, emits no isolation warning and does not
+move the existing loop. A new start waits up to 5 s for the loop's lock;
+each manager query or scope launch has its own 5 s timeout plus 1 s kill
+grace. A placement error exits 1; inspect it as described under [Logs](#logs).
 
 Stop the loop, the supervisor and everything it started:
 
@@ -43,7 +57,7 @@ chunker, then the embedder, including children of a supervisor that died),
 then prints what it stopped and
 `stop marker set; nothing is relaunched until the next start`. Nothing is
 relaunched until the start command runs again, by you or by autostart at
-your next login. Stop works with no supervisor running and with
+your next login or user-manager start (boot with lingering). Stop works with no supervisor running and with
 `supervisor.yaml` missing or invalid. Sidecars recorded `off` stay `off`.
 
 Restart one enabled child under a running supervisor:
@@ -113,13 +127,162 @@ Start the loop only with the start command, never by running
 `recall-supervise-loop` yourself: the start command clears the stop marker
 and detaches the loop with the minimal environment.
 
+For both manual starts and desktop autostart, a reachable systemd user
+manager places the new loop in a fresh scope under `background.slice`
+before detachment. The loop, supervisor and children then survive a kill
+of the starter's cgroup, including one by systemd-oomd, provided the kill
+does not also target recall's scope or a common ancestor. These manual and
+desktop scope launches have no outer restart policy. Recovery of the boot
+service's loop follows the service policy below.
+
+If either optional client is missing or the manager query fails or times
+out, stderr contains `warning: cgroup isolation is unavailable`. The start
+command uses `setsid` alone: recall survives terminal hangup, but a kill of
+the starting cgroup also kills recall. If a reachable manager refuses
+placement or its client setup fails, start exits nonzero without attempting
+a direct fallback. A timeout can leave startup unconfirmed; inspect the
+scope and lock state before retrying.
+
 ## Autostart at login
 
 `make install` puts `recall-supervise.desktop` in `~/.config/autostart/`
 (or `$XDG_CONFIG_HOME/autostart`), which an XDG desktop session runs at
-login. It runs the start command, so a `recall supervise stop` lasts until
-your next login. To keep recall from starting at login, delete the file;
+login. It runs the start command, so login clears a previous stop, as does
+the boot service below. To keep recall from starting at login, delete the file;
 the next `make install` puts it back.
+
+The user service below also starts at user-manager startup, including a
+console or SSH login when lingering is off. Both paths share `loop.lock`:
+a desktop login after boot starts no second loop and moves no running loop.
+
+## Autostart after reboot without login
+
+`make install` writes and enables `recall-supervise.service` in
+`${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/`. On a systemd host, the
+operator must explicitly enable lingering for the account running recall:
+
+```sh
+loginctl enable-linger
+loginctl show-user "$(id -un)" --property=Linger
+systemctl --user daemon-reload
+```
+
+`Linger=yes` means the user manager starts at boot and remains after logout.
+Host policy may require an administrator to enable it for your account.
+Install never changes lingering or starts a process. Finish configuring
+`supervisor.yaml`, sidecar paths and the state directory before the next
+boot. On a host without systemd, use the desktop entry or manual start.
+
+To start through the service now, after a manual loop has been stopped:
+
+```sh
+recall supervise stop
+systemctl --user start recall-supervise.service
+systemctl --user is-enabled recall-supervise.service
+systemctl --user status recall-supervise.service
+recall status
+```
+
+Wait for `recall status` to show serve running: an active service alone
+only proves that the loop is alive. After reboot, check through an existing
+non-login management process before anyone logs in, since logging in can
+itself start the user manager. With lingering off, no-login boot startup is
+not available.
+
+The service runs `recall-supervise-start --service`, which clears the stop
+marker and execs the loop in the foreground with the same minimal
+environment. It uses the service's `background.slice` cgroup directly,
+without a transient scope. Systemd restarts this loop with
+`Restart=on-failure` and `RestartSec=30s`; the loop restarts the supervisor,
+which restarts its children. Each layer restarts the layer directly below.
+A nonzero loop exit or SIGKILL (including a kill of the service cgroup by
+oomd) requests a restart after 30 s, while the user manager remains alive.
+Stopping the active unit, including at user-manager shutdown, first runs the installed
+absolute `recall supervise stop` through `ExecStop`. This sets the stop
+marker and signals the supervisor before making either manager call. For an explicit
+unit stop while the user manager remains alive, `TimeoutStopSec=240s`
+covers the stop command's 205 s process wait budget, up to 12 s for bounded
+manager calls, and scheduling margin.
+During reboot, shutdown, or logout that stops the user manager, Ubuntu/Debian's
+systemd package limits the enclosing `user@<uid>.service` stop to 5 s:
+`user@.service.d/timeout.conf` sets `TimeoutStopSec=5`, overriding upstream's
+120 s. Its `KillMode=mixed` sends SIGTERM to the manager, then SIGKILL to
+everything left in its cgroup at the deadline, including recall's stop
+command, loop, supervisor and children. Recall's 240 s timeout cannot extend
+this outer limit; even ordered shutdown may be cut short.
+
+A cutoff can leave the stop marker, stale control/child records and no
+`heartbeat.stopped_at`; serve may die before draining requests or closing its
+store. The next service start clears the marker. The supervisor checks
+boot/start identities, treats dead recorded processes as gone and relaunches
+through normal backoff; same-boot survivors can be adopted. Serve reopens its
+store and follows the existing [upgrade recovery](../architecture/model-upgrade.md#7-crash-safety).
+
+`KillMode=process` preserves a different operation: signalling a manually
+started loop still leaves the supervisor and children running for adoption.
+The loop's handler is unchanged. The unit's stop action consumes systemd's
+`MAINPID` substitution only as an ownership guard: when the main process
+has already exited, it skips the stop command. This also keeps a no-op
+service start from stopping an existing manual loop. No manager variable
+is passed to the loop, supervisor or serve. An active-unit stop runs `ExecStop`
+before systemd signals any remaining loop; it is a full recall stop.
+Use `recall supervise stop` for any start path. It also cancels a pending
+service restart by requesting `systemctl --user --no-block stop` of exactly
+`recall-supervise.service`, only when the user manager is reachable and the
+unit is loaded. The nonblocking request avoids waiting on the same stop job
+when invoked by ExecStop. Without that manager/unit, stop behaves as before.
+A deliberate stop lasts until the next start or boot; all start paths clear
+the marker. You can also use `systemctl --user stop recall-supervise.service`
+for a service-owned loop or a pending service restart. A clean recall stop
+exits the loop with status 0; a no-op start finding an existing loop also
+exits 0. Neither exit triggers recovery. The loop's TERM, INT
+and HUP handlers exit 143, 130 and 129 respectively, qualifying for recovery.
+To restart through the unit after an explicit recall stop, wait for it to
+become inactive, then start it; manual start remains available.
+
+The unit adds no start-limit overrides; its 30 s delay spaces recovery
+attempts. A supervisor config refusal still follows the loop's existing
+backoff; it does not exit the loop.
+
+`ManagedOOMPreference=avoid` asks oomd to prefer other eligible cgroups.
+Systemd may ignore this preference for user-manager cgroups depending on
+version, configuration and cgroup ownership. Seeing `avoid` in the loaded
+unit confirms the requested setting, not protection from an OOM kill.
+
+A service start while a manual loop already holds the lock exits successfully
+without moving it; the unit then becomes inactive. To move recall into the
+service, stop recall first and start the unit as above. To prevent future
+service starts, run `systemctl --user disable recall-supervise.service`;
+remove the desktop entry too if login must not start recall. A later install
+enables the unit and restores the desktop entry.
+
+The installed unit replaces an older hand-written unit of the same name;
+back it up first and inspect `systemctl --user cat recall-supervise.service`
+for old drop-ins that override `ExecStart`, `ExecStop`, `TimeoutStopSec`,
+`ExitType`, `Restart`, `RestartSec`, start limits, `ManagedOOMPreference` or
+`KillMode`. Remove incompatible overrides, then
+daemon-reload before using it. Install does not remove drop-ins or alter a
+running unit.
+
+On an isolated acceptance host, check the previous boot's unit journal after
+an authorized reboot (`journalctl --user -b -1 -u recall-supervise.service`):
+check whether the stop action completed before the enclosing manager's
+deadline, and that the current boot's `recall status` shows serve running.
+An interrupted stop can be cut short by that outer timeout. This exercises
+user-manager shutdown as well as the next boot; unit-active alone proves
+neither ordered shutdown nor serve readiness.
+
+Boot starts use the user manager's environment, not shell startup files.
+Prefer absolute paths in `supervisor.yaml`, especially `serve.state_dir`.
+If you use custom XDG directories or an environment setting listed below,
+configure the same values in a service drop-in with `systemctl --user edit
+recall-supervise.service`, under `[Service]` with `Environment=NAME=value`,
+and daemon-reload before starting. The manager must itself use the chosen
+`XDG_CONFIG_HOME` to discover a unit installed there; otherwise link the
+unit into its normal user-unit search directory. Keep CLI and desktop
+settings consistent with the service so they resolve the same control and
+state directories. The unit stores no snapshot of your installation shell's
+environment and reads no shell profile.
 
 ## Start command environment
 
@@ -153,6 +316,12 @@ the shell or session that ran the start command. Its environment holds only:
 
 A login start uses the desktop session's environment, not your shell's: set
 what it needs there, and prefer `serve.state_dir` over `RECALL_STATE_DIR`.
+
+The start and stop commands' systemd clients receive `XDG_RUNTIME_DIR` and
+`DBUS_SESSION_BUS_ADDRESS`, when nonempty, alongside `HOME` and fixed `PATH`
+and `LANG` in a separate environment built from empty. Neither connection
+variable nor variables outside the allowlist reach the loop, supervisor or
+serve. Neither command imports or changes the manager-wide environment.
 
 ## Run in the foreground
 
@@ -358,9 +527,11 @@ what an operator sees:
   any identity-matched leftovers with the process-group stop policy below.
   Unknown or reused PIDs are never signalled. If cleanup fails, startup
   fails and preserves the prior durable state for a later stop or start.
-- **Never kills an unknown process.** The supervisor and
-  `recall supervise stop` signal only processes the supervisor started,
-  checked by PID and process start time.
+- **Direct signals use verified identities.** The supervisor and
+  `recall supervise stop` send direct PID/process-group signals only to
+  processes the supervisor started, checked by PID and process start time.
+  Stop also requests the [one installed unit's stop](#autostart-after-reboot-without-login),
+  which may let systemd signal the loop after ExecStop.
 - **Stop grace.** Stopping a child sends `SIGTERM`, then `SIGKILL` if it has
   not exited 35 s later; serve's own drain ([serve](serve.md)) finishes
   inside that grace.
@@ -379,6 +550,14 @@ The respawn loop's log is `loop.log` in the control directory
 (`${XDG_STATE_HOME:-$HOME/.local/state}/recall/supervisor/loop.log`): the
 loop's starts, relaunch decisions and exits, plus anything the supervisor
 writes to its stdout and stderr, such as a `supervisor.yaml` refusal line.
+
+Start-command warnings and errors go to its stderr. A `cgroup placement
+failed` error names the scope, the failing client operation or exit status,
+whether `loop.lock` is held or startup is unconfirmed, and the loop log.
+Inspect `systemctl --user status <unit>` and that log before another start;
+a client timeout does not prove that no loop started. To diagnose the
+degraded warning, check both clients are on the caller's `PATH` and run
+`systemctl --user show --property=Version --value` in the same session.
 
 Each log rotates at 4 MB into `<name>.log.1` (newest) to `<name>.log.3`
 (oldest), so a log keeps at most four files. All recall-supervised logs

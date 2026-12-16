@@ -123,7 +123,9 @@ EVAL_LIVE_TEST_PKG ?= ./test/eval/harness/
 # install directories (see the install section below). Override on the make
 # CLI so tests never touch the real ones. install writes the binary and the
 # two supervisor scripts into RECALL_INSTALL_BIN_DIR and recall's autostart
-# entry into RECALL_INSTALL_AUTOSTART_DIR. Into RECALL_INSTALL_STATE_DIR it
+# entry into RECALL_INSTALL_AUTOSTART_DIR. It also installs the systemd
+# user unit and default.target.wants link under the config home, without
+# calling a manager client or enabling linger. Into RECALL_INSTALL_STATE_DIR it
 # writes only an empty visibility.yaml, and only when that file is absent
 # and the state directory is not a connector deployment (the visibility step
 # in the install section below).
@@ -162,9 +164,11 @@ install_supervisor_config = $(or $(value XDG_CONFIG_HOME),$(value HOME)/.config)
 install_loop_script = recall-supervise-loop
 install_start_script = recall-supervise-start
 install_autostart_entry = recall-supervise.desktop
+install_service_unit = recall-supervise.service
+install_systemd_dir = $(or $(value XDG_CONFIG_HOME),$(value HOME)/.config)/systemd/user
 install_supervisor_template = supervisor.yaml
 install_bin_dir_placeholder = @RECALL_INSTALL_BIN_DIR@
-install_deploy_assets = $(install_loop_script) $(install_start_script) $(install_autostart_entry) $(install_supervisor_template)
+install_deploy_assets = $(install_loop_script) $(install_start_script) $(install_autostart_entry) $(install_supervisor_template) $(install_service_unit)
 
 # literal NAME: NAME's text exactly as the caller gave it. A command-line
 # or environment value is read with $(value ...) (no make expansion); a
@@ -199,6 +203,7 @@ install help: export recall_install_autostart_dir := $(call literal,RECALL_INSTA
 install help: export recall_install_state_dir := $(call literal,RECALL_INSTALL_STATE_DIR)
 install help: export recall_install_helper_bin := $(call literal,RECALL_INSTALL_HELPER_BIN)
 install help: export recall_install_config := $(install_supervisor_config)
+install help: export recall_install_systemd_dir := $(install_systemd_dir)
 help release-validate-probe release-validate-run: export recall_tei_endpoint := $(call literal,RECALL_TEI_ENDPOINT)
 help release-validate-probe release-validate-run: export recall_llm_endpoint := $(call literal,RECALL_LLM_ENDPOINT)
 help release-validate-probe: export release_probe_timeout := $(call literal,RELEASE_PROBE_TIMEOUT)
@@ -230,7 +235,7 @@ help:
 	@echo "                           Names the offending files and shows"
 	@echo "                           gofmt's errors. Read-only (never writes)."
 	@echo "  install                  Build recall from main's commit or an annotated"
-	@echo "                           vX.Y.Z release tag's commit (VCS-stamped)"
+	@echo "                           vX.Y.Z or vX.Y.Z-rc.N tag's commit (VCS-stamped)"
 	@echo "                           and atomically replace RECALL_INSTALL_BIN_DIR/recall."
 	@echo "                           Also installs, each by write-then-rename, the"
 	@echo "                           respawn loop and start command (recall-supervise-loop,"
@@ -242,11 +247,14 @@ help:
 	@echo "                           only when it is absent and the state directory is"
 	@echo "                           not a connector deployment; otherwise warns."
 	@echo "                           Refuses unless HEAD is local main's commit or an"
-	@echo "                           annotated vX.Y.Z tag points at it, and tracked"
-	@echo "                           files are clean. Restarts nothing: to run the new"
+	@echo "                           annotated vX.Y.Z or vX.Y.Z-rc.N tag points at it,"
+	@echo "                           and tracked files are clean. Restarts nothing: to run the new"
 	@echo "                           version, recall supervise stop, then the start command."
 	@echo "                           Read back: go version -m <install dir>/recall"
 	@echo ""
+	@echo "User service: recall-supervise.service is installed and enabled for the next"
+	@echo "user-manager start. For headless boot, run loginctl enable-linger yourself."
+	@echo "An existing manager needs systemctl --user daemon-reload. Install starts nothing."
 	@echo "Install directories (override on the make CLI):"
 	@echo "  RECALL_INSTALL_BIN_DIR       default \$$HOME/.local/bin"
 	@printf '%s\n' "                               (now: $$recall_install_bin_dir)"
@@ -422,8 +430,8 @@ fmt-check:
 
 # ---------------------------------------------------------------------------
 # install: build recall from main's commit, or from a commit an annotated
-# vX.Y.Z release tag points at, into the install directory and install the
-# supervisor assets
+# vX.Y.Z or vX.Y.Z-rc.N tag points at, into the install directory and
+# install the supervisor assets
 # ---------------------------------------------------------------------------
 #
 #   make install
@@ -451,11 +459,18 @@ fmt-check:
 #                                      its @RECALL_INSTALL_BIN_DIR@
 #                                      placeholder replaced by <bin>, so its
 #                                      Exec runs <bin>/recall-supervise-start
+#   <config home>/systemd/user/recall-supervise.service
+#                                      foreground user unit, enabled by a
+#                                      default.target.wants relative symlink
 #   <config>                           deploy/supervisor.yaml, created only
 #                                      when <config> is absent (no file and
 #                                      no symlink there); an existing one is
 #                                      never overwritten or touched
-# The binary, both scripts and the autostart entry are each written to a
+# The user unit is written to $XDG_CONFIG_HOME/systemd/user (or
+# $HOME/.config/systemd/user) and enabled with a relative symlink in
+# default.target.wants. Install never calls systemctl or loginctl and
+# never enables linger. An existing manager needs an operator daemon-reload.
+# The binary, both scripts, user unit and autostart entry are each written to a
 # temp file beside the destination and renamed over it (a new inode), so a
 # running respawn loop keeps reading the script it started with and a
 # running process keeps the binary it exec'd.
@@ -494,7 +509,8 @@ fmt-check:
 #      - RECALL_INSTALL_STATE_DIR must be an absolute path, and an
 #        overridden RECALL_INSTALL_HELPER_BIN an absolute path to an
 #        executable file.
-#      - RECALL_INSTALL_BIN_DIR, RECALL_INSTALL_AUTOSTART_DIR and <config>
+#      - RECALL_INSTALL_BIN_DIR, RECALL_INSTALL_AUTOSTART_DIR, the user unit
+#        and enablement directories, and <config>
 #        must be absolute paths outside the checkout. Each (for <config>,
 #        its directory) and the checkout root (`git rev-parse
 #        --show-toplevel`) are resolved to physical paths with GNU
@@ -517,27 +533,31 @@ fmt-check:
 #              <name> and whose own header says it tags HEAD's commit
 #              (type commit; a tag of a tag never qualifies, whatever
 #              the git version), where <name> is strictly
-#              vMAJOR.MINOR.PATCH (digits only, no leading zeros, no
-#              prerelease or build suffix: v0.1.1 qualifies; v0.1,
-#              v00.1.1, v0.1.1-rc1 and release-0.1.1 do not).
+#              vMAJOR.MINOR.PATCH or vMAJOR.MINOR.PATCH-rc.N (digits only,
+#              no leading zeros; N is positive). No other prerelease or
+#              build suffix qualifies: v0.1.1 and v0.1.1-rc.1 qualify;
+#              v0.1, v00.1.1, v0.1.1-rc1, v0.1.1-rc.0, v0.1.1-rc.01,
+#              v0.1.1-beta.1, v0.1.1+build and release-0.1.1 do not.
 #        (a) is checked first; (b) is the upgrade path on a host whose
 #        local `main` is older than the tag, and also accepts when local
 #        `main` does not exist. Any qualifying tag on the commit accepts;
-#        with several, the first in refname order is named. HEAD at the
-#        accepted commit under any branch name, or detached, is accepted.
+#        final tags take precedence over rc tags, then the first in
+#        refname order is named. HEAD at the accepted commit under any
+#        branch name, or detached, is accepted.
 #        The refusal for a missing local `main` applies only when no tag
 #        qualifies, including when HEAD does not resolve either; with
 #        `main` present, an unresolvable HEAD gets the HEAD refusal.
 #      - Any staged or unstaged change to a tracked file (modification,
 #        addition to the index, deletion, rename, mode change, unmerged
 #        path) refuses and lists the offending paths.
-#      - The four deploy assets above must exist in the checkout.
+#      - The five deploy assets above must exist in the checkout.
 #      - Untracked, non-ignored files only: proceeds, prints the warning
 #        line below listing them, and the build is stamped modified (Go's
 #        own vcs.modified rule). Gitignored files neither refuse, warn nor
 #        mark the build modified.
 #   2. Require local Go 1.26.x (GOTOOLCHAIN=local; never switch toolchains).
-#      Create RECALL_INSTALL_BIN_DIR and RECALL_INSTALL_AUTOSTART_DIR
+#      Create RECALL_INSTALL_BIN_DIR, RECALL_INSTALL_AUTOSTART_DIR, the
+#      user-unit and enablement directories
 #      (mkdir -p), and <config>'s directory only when <config> is absent,
 #      only after the gate passes.
 #   3. `go build -buildvcs=true -o <temp file> ./cmd/recall`. The
@@ -561,10 +581,12 @@ fmt-check:
 #      stamp aborts.
 #   5. chmod 0755 the binary. Write every asset to its own mktemp file
 #      beside its destination (`.<name>.install.XXXXXXXXXX`): the two
-#      scripts (mode 0755), the autostart entry (0644) and, only when
+#      scripts (mode 0755), the autostart entry and user unit (0644),
+#      a temporary enablement symlink and, only when
 #      <config> is absent, the config (0644).
 #   6. Rename into place, each with `mv -f -T` (one rename(2)): the binary,
-#      then the loop script, the start script and the autostart entry. A
+#      then the loop script, start script, autostart entry, user unit and
+#      enablement symlink. A
 #      reader sees the old file or the complete new one, never a partial
 #      file. The config temp is moved with `mv -n -T`, which never replaces
 #      an existing file; if one appeared since step 2 it is kept and the
@@ -604,9 +626,9 @@ fmt-check:
 #   install: refused: install directory is inside the checkout: <dir>
 #   install: refused: autostart directory is inside the checkout: <dir>
 #   install: refused: supervisor config is inside the checkout: <path>
-#   install: refused: local branch main does not resolve to a commit and no annotated release tag v<MAJOR>.<MINOR>.<PATCH> points at HEAD
+#   install: refused: local branch main does not resolve to a commit and no annotated release tag v<MAJOR>.<MINOR>.<PATCH>[-rc.<N>] points at HEAD
 #   install: refused: HEAD does not resolve to a commit
-#   install: refused: HEAD <commit> is not main <commit> and no annotated release tag v<MAJOR>.<MINOR>.<PATCH> points at it
+#   install: refused: HEAD <commit> is not main <commit> and no annotated release tag v<MAJOR>.<MINOR>.<PATCH>[-rc.<N>] points at it
 #   install: refused: git status failed
 #   install: refused: tracked files have staged or unstaged changes:
 #     <one porcelain status line per offending path>
@@ -619,6 +641,7 @@ fmt-check:
 # Gate pass line (stdout), naming what HEAD's commit was accepted as:
 #   install: checkout at main <commit> (modified=<true|false>)
 #   install: checkout at tag vX.Y.Z <commit> (modified=<true|false>)
+#   install: checkout at tag vX.Y.Z-rc.N <commit> (modified=<true|false>)
 #
 # Abort lines (after the gate; stderr, exit non-zero, temp files removed).
 # Up to the first rename every previously installed file is byte-identical
@@ -637,7 +660,7 @@ fmt-check:
 #   install: aborted: cannot remove temporary source directory <dir>; nothing replaced
 #   install: aborted: go build failed; nothing replaced
 #   install: aborted: cannot read build info from <temp file>; nothing replaced
-#   install: aborted: stamp vcs.revision=<value|<missing>> is not <main|tag vX.Y.Z> <commit>; nothing replaced
+#   install: aborted: stamp vcs.revision=<value|<missing>> is not <main|tag vX.Y.Z|tag vX.Y.Z-rc.N> <commit>; nothing replaced
 #   install: aborted: stamp vcs.modified=<value|<missing>> is not the gate verdict <true|false>; nothing replaced
 #   install: aborted: chmod failed; nothing replaced
 #   install: aborted: cannot write <temp file>; nothing replaced
@@ -667,8 +690,9 @@ fmt-check:
 #     marker. A running respawn loop keeps running the script it started
 #     with; the documented restart step is `recall supervise stop`, then
 #     the start command.
-#   - Writes only the temp files and private source copy, the four installed
-#     files above, <config> when it is absent and <state>/visibility.yaml under the
+#   - Writes only the temp files and private source copy, the installed
+#     files above, the user unit and its default.target.wants link,
+#     <config> when absent and <state>/visibility.yaml under the
 #     rule above (plus the directories holding them, when absent), apart
 #     from the Go toolchain's own build cache and telemetry files; edits no
 #     other file in those directories and no other program's files. It
@@ -676,7 +700,8 @@ fmt-check:
 #     refused install runs no part of the visibility step.
 #   - Idempotent: running it twice in a row is safe; the second run
 #     replaces the binary with an identically stamped one and the scripts
-#     and autostart entry with identical bytes, and keeps <config> and
+#     autostart entry and user unit with identical bytes, enables the
+#     unit again, and keeps <config> and
 #     <state>/visibility.yaml.
 #   - Requires GNU cp (-a, --reflink=auto) for the private copy, GNU mv (-T,
 #     -n) so a directory or a symlink-to-directory at
@@ -687,6 +712,10 @@ install:
 	bindir="$$recall_install_bin_dir"; \
 	autostartdir="$$recall_install_autostart_dir"; \
 	config="$$recall_install_config"; \
+	unitdir="$$recall_install_systemd_dir"; \
+	unit_target="$$unitdir/$(install_service_unit)"; \
+	wantsdir="$$unitdir/default.target.wants"; \
+	unit_link="$$wantsdir/$(install_service_unit)"; \
 	statedir="$$recall_install_state_dir"; \
 	helper="$$recall_install_helper_bin"; \
 	target="$$bindir/recall"; \
@@ -750,12 +779,22 @@ install:
 	case "$$realconfigdir/" in \
 		"$${top%/}"/*) echo "install: refused: supervisor config is inside the checkout: $$config" >&2; exit 1 ;; \
 	esac; \
+	for d in "$$unitdir" "$$wantsdir"; do \
+		realunitdir="$$(realpath -m -- "$$d")" \
+			|| { echo "install: refused: cannot resolve user unit directory: $$d" >&2; exit 1; }; \
+		case "$$realunitdir/" in \
+			"$${top%/}"/*) echo "install: refused: user unit directory is inside the checkout: $$d" >&2; exit 1 ;; \
+		esac; \
+	done; \
 	main="$$(git rev-parse --verify --quiet 'refs/heads/main^{commit}')" || main=""; \
 	head="$$(git rev-parse --verify --quiet 'HEAD^{commit}')" || head=""; \
 	release_tag=""; \
 	if [ -n "$$head" ]; then \
 		release_tag="$$(git for-each-ref --format='%(objecttype) %(object) %(type) %(refname) %(tag)' refs/tags \
-			| awk -v head="$$head" 'NF == 5 && $$1 == "tag" && $$2 == head && $$3 == "commit" && $$4 == ("refs/tags/" $$5) && $$5 ~ /^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$$/ { print $$5; exit }')" \
+			| awk -v head="$$head" 'NF == 5 && $$1 == "tag" && $$2 == head && $$3 == "commit" && $$4 == ("refs/tags/" $$5) { \
+				if ($$5 ~ /^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$$/) { final = $$5; exit } \
+				if (rc == "" && $$5 ~ /^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-rc\.[1-9][0-9]*$$/) rc = $$5 \
+			} END { print (final != "" ? final : rc) }')" \
 			|| release_tag=""; \
 	fi; \
 	if [ -n "$$main" ] && [ "$$head" = "$$main" ]; then \
@@ -763,11 +802,11 @@ install:
 	elif [ -n "$$release_tag" ]; then \
 		accepted="tag $$release_tag"; \
 	elif [ -z "$$main" ]; then \
-		echo "install: refused: local branch main does not resolve to a commit and no annotated release tag v<MAJOR>.<MINOR>.<PATCH> points at HEAD" >&2; exit 1; \
+		echo "install: refused: local branch main does not resolve to a commit and no annotated release tag v<MAJOR>.<MINOR>.<PATCH>[-rc.<N>] points at HEAD" >&2; exit 1; \
 	elif [ -z "$$head" ]; then \
 		echo "install: refused: HEAD does not resolve to a commit" >&2; exit 1; \
 	else \
-		echo "install: refused: HEAD $$head is not main $$main and no annotated release tag v<MAJOR>.<MINOR>.<PATCH> points at it" >&2; exit 1; \
+		echo "install: refused: HEAD $$head is not main $$main and no annotated release tag v<MAJOR>.<MINOR>.<PATCH>[-rc.<N>] points at it" >&2; exit 1; \
 	fi; \
 	status="$$(git --no-optional-locks status --porcelain=v1 --untracked-files=normal)" \
 		|| { echo "install: refused: git status failed" >&2; exit 1; }; \
@@ -797,7 +836,9 @@ install:
 		|| { echo "install: aborted: cannot create install directory $$bindir; nothing replaced" >&2; exit 1; }; \
 	mkdir -p -- "$$autostartdir" \
 		|| { echo "install: aborted: cannot create autostart directory $$autostartdir; nothing replaced" >&2; exit 1; }; \
-	for t in "$$target" "$$loop_target" "$$start_target" "$$desktop_target"; do \
+	mkdir -p -- "$$unitdir" "$$wantsdir" \
+		|| { echo "install: aborted: cannot create user unit directory $$unitdir; nothing replaced" >&2; exit 1; }; \
+	for t in "$$target" "$$loop_target" "$$start_target" "$$desktop_target" "$$unit_target" "$$unit_link"; do \
 		if [ -d "$$t" ]; then \
 			echo "install: aborted: $$t is a directory; nothing replaced" >&2; exit 1; \
 		fi; \
@@ -808,7 +849,7 @@ install:
 		mkdir -p -- "$$configdir" \
 			|| { echo "install: aborted: cannot create supervisor config directory $$configdir; nothing replaced" >&2; exit 1; }; \
 	fi; \
-	tmp=""; tmp_loop=""; tmp_start=""; tmp_desktop=""; tmp_config=""; source_copy=""; \
+	tmp=""; tmp_loop=""; tmp_start=""; tmp_desktop=""; tmp_config=""; tmp_unit=""; tmp_link=""; source_copy=""; \
 	cleanup_source() { \
 		if [ -n "$$source_copy" ]; then \
 			chmod -R u+w -- "$$source_copy" && rm -rf -- "$$source_copy" \
@@ -816,7 +857,7 @@ install:
 			source_copy=""; \
 		fi; \
 	}; \
-	trap 'for f in "$$tmp" "$$tmp_loop" "$$tmp_start" "$$tmp_desktop" "$$tmp_config"; do if [ -n "$$f" ]; then rm -f -- "$$f"; fi; done; cleanup_source' EXIT; \
+	trap 'for f in "$$tmp" "$$tmp_loop" "$$tmp_start" "$$tmp_desktop" "$$tmp_config" "$$tmp_unit" "$$tmp_link"; do if [ -n "$$f" ]; then rm -f -- "$$f"; fi; done; cleanup_source' EXIT; \
 	trap 'echo "install: aborted: interrupted; nothing replaced" >&2; exit 130' INT TERM HUP; \
 	tmp="$$(mktemp -- "$$bindir/.recall.install.XXXXXXXXXX")" \
 		|| { tmp=""; echo "install: aborted: cannot create temp file in $$bindir; nothing replaced" >&2; exit 1; }; \
@@ -867,6 +908,16 @@ install:
 		'{ out = ""; while ((i = index($$0, placeholder)) > 0) { out = out substr($$0, 1, i - 1) ENVIRON["RECALL_INSTALL_EXEC_DIR"]; $$0 = substr($$0, i + length(placeholder)) } print out $$0 }' \
 		"deploy/$(install_autostart_entry)" > "$$tmp_desktop" && chmod 0644 "$$tmp_desktop"; } \
 		|| { echo "install: aborted: cannot write $$tmp_desktop; nothing replaced" >&2; exit 1; }; \
+	tmp_unit="$$(mktemp -- "$$unitdir/.$(install_service_unit).install.XXXXXXXXXX")" \
+		|| { tmp_unit=""; echo "install: aborted: cannot create temp file in $$unitdir; nothing replaced" >&2; exit 1; }; \
+	{ RECALL_INSTALL_EXEC_DIR="$$bindir" awk -v placeholder='$(install_bin_dir_placeholder)' \
+		'{ out = ""; while ((i = index($$0, placeholder)) > 0) { out = out substr($$0, 1, i - 1) ENVIRON["RECALL_INSTALL_EXEC_DIR"]; $$0 = substr($$0, i + length(placeholder)) } print out $$0 }' \
+		"deploy/$(install_service_unit)" > "$$tmp_unit" && chmod 0644 "$$tmp_unit"; } \
+		|| { echo "install: aborted: cannot write $$tmp_unit; nothing replaced" >&2; exit 1; }; \
+	tmp_link="$$(mktemp -- "$$wantsdir/.$(install_service_unit).install.XXXXXXXXXX")" \
+		|| { tmp_link=""; echo "install: aborted: cannot create temp link in $$wantsdir; nothing replaced" >&2; exit 1; }; \
+	{ rm -f -- "$$tmp_link" && ln -s -- "../$(install_service_unit)" "$$tmp_link"; } \
+		|| { echo "install: aborted: cannot prepare user unit enablement; nothing replaced" >&2; exit 1; }; \
 	if [ "$$create_config" = true ]; then \
 		tmp_config="$$(mktemp -- "$$configdir/.$(install_supervisor_template).install.XXXXXXXXXX")" \
 			|| { tmp_config=""; echo "install: aborted: cannot create temp file in $$configdir; nothing replaced" >&2; exit 1; }; \
@@ -888,10 +939,17 @@ install:
 	mv -f -T -- "$$tmp_desktop" "$$desktop_target" \
 		|| { echo "install: aborted: rename onto $$desktop_target failed; already replaced: $$replaced" >&2; exit 1; }; \
 	tmp_desktop=""; \
+	replaced="$$replaced $$desktop_target"; \
+	mv -f -T -- "$$tmp_unit" "$$unit_target" \
+		|| { echo "install: aborted: rename onto $$unit_target failed; already replaced: $$replaced" >&2; exit 1; }; \
+	tmp_unit=""; replaced="$$replaced $$unit_target"; \
+	mv -f -T -- "$$tmp_link" "$$unit_link" \
+		|| { echo "install: aborted: enable $$unit_target failed; already replaced: $$replaced" >&2; exit 1; }; \
+	tmp_link=""; replaced="$$replaced $$unit_link"; \
 	config_line="install: kept the existing $$config (never overwritten)"; \
 	if [ -n "$$tmp_config" ]; then \
 		mv -n -T -- "$$tmp_config" "$$config" \
-			|| { echo "install: aborted: cannot create $$config; already replaced: $$replaced $$desktop_target" >&2; exit 1; }; \
+			|| { echo "install: aborted: cannot create $$config; already replaced: $$replaced" >&2; exit 1; }; \
 		if [ -e "$$tmp_config" ]; then \
 			rm -f -- "$$tmp_config"; \
 		else \
@@ -905,8 +963,11 @@ install:
 	echo "install: installed $$loop_target"; \
 	echo "install: installed $$start_target"; \
 	echo "install: installed $$desktop_target"; \
+	echo "install: installed $$unit_target (enabled for the next user-manager start)"; \
+	echo "install: headless boot requires operator-enabled lingering: loginctl enable-linger"; \
+	echo "install: reload an existing manager with systemctl --user daemon-reload"; \
 	echo "$$config_line"; \
 	"$$helper" install visibility-config --state-dir="$$statedir" \
-		|| { echo "install: aborted: visibility.yaml step failed; already replaced: $$replaced $$desktop_target" >&2; exit 1; }; \
+		|| { echo "install: aborted: visibility.yaml step failed; already replaced: $$replaced" >&2; exit 1; }; \
 	echo "install: read back with: go version -m $$target"; \
 	echo "install: restarted nothing; to run the new version: $$target supervise stop && $$start_target"

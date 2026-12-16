@@ -22,6 +22,10 @@ Record the SHA. Every later step uses this exact commit.
 
 ## 2. Validate that exact commit
 
+Pass the full untagged and integration suites on this commit
+([Running](guides/test-writing-guide.md#running)), then run the live-host
+release gate below.
+
 Run `make release-validate` from a shell whose PID namespace matches the
 mounted `/proc`. Check first:
 
@@ -62,11 +66,14 @@ Measurements must cover the complete workload on the GPU embedder and sidecar se
 rounded duration, free-disk and timeout sizing can be stated.
 
 Exit code zero is the release gate. A run on any other commit does not count.
-If `main` moves before you tag, start again at step 1.
+If `main` moves before you tag, start again at step 1, unless promoting a
+soaked RC as described below.
 
 ## 3. Tag and push
 
-Create an annotated tag on the validated commit, then push only that tag:
+Wait for the release approver's release-train go for this version and
+commit. Create an annotated tag on the validated commit, then push only
+that tag:
 
 ```
 git tag -a v0.1.0 -m "recall v0.1.0" <sha>
@@ -102,8 +109,10 @@ tag through the upgrade.
 ## 5. Install from the tag
 
 On each stopped, backed-up host, prune deleted tags and read the latest
-release from origin's tags. Check out the validated tag (a detached HEAD)
-and verify its commit matches the SHA recorded in step 1:
+release from origin's tags. Hosts other than the soak host install only
+final `vX.Y.Z` tags and ignore `-rc.N` tags when selecting the latest
+release. Check out the validated tag (a detached HEAD) and verify its
+commit matches the SHA recorded in step 1:
 
 ```
 git fetch --prune --prune-tags origin
@@ -142,6 +151,29 @@ The `build vcs.revision=` line must equal the tag's commit SHA, and
 `recall status --state-dir "$state_dir"`. With semantic search on, confirm
 the supervisor and all three children are `running`. With it off, use the
 [Lexical-Only CLI/MCP health checks](operator/lexical-only.md#start-and-check-health).
+
+## Release candidates
+
+An RC is an annotated `vX.Y.Z-rc.N` tag on a commit of `main`, where N is
+positive with no leading zero. Before tagging, pass the same full untagged
+and integration suites required for a release, on the exact commit being
+tagged ([Running](guides/test-writing-guide.md#running)). Live-host checks
+come from the soak itself.
+
+Cutting and pushing an RC tag needs no release approver go. Push only the
+tag, as in step 3:
+
+```
+git tag -a v0.1.0-rc.1 -m "recall v0.1.0-rc.1" <sha>
+git push origin v0.1.0-rc.1
+```
+
+Installing it on the soak host waits for the release approver's soak go.
+Then follow steps 4–6 on that host, substituting the RC tag throughout.
+After the soak, check out the RC's recorded commit for final release
+validation, even if `main` has advanced. Promote that same commit by tagging
+it `vX.Y.Z` after the release-train go above. If the commit changes, cut
+and soak a new RC.
 
 ## Restoring the previous release
 

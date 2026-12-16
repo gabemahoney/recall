@@ -26,8 +26,9 @@ enable semantic search with an NVIDIA GPU (whole or a MIG slice).
 Choose your GPU-Class row in the [Model Guide](docs/operator/model-guide.md#suggestions)
 for the batch limit and chunker placement used below.
 
-- **Tools:** bash 5.1+, `flock` and `setsid` (util-linux), GNU coreutils, git,
-  make, curl, python3, tar with xz, openssl and `ss` (Ubuntu 22.04 has all).
+- **Tools:** bash 5.1+, `flock` and `setsid` (util-linux), GNU coreutils
+  (including `timeout`), git, make, curl, python3, tar with xz, openssl and
+  `ss` (Ubuntu 22.04 has all).
 - **Local Go 1.26.x** (`go.mod` names 1.26.1), with `~/.local/bin` on `PATH`:
 
   ```
@@ -58,6 +59,13 @@ go version -m ~/.local/bin/recall | grep vcs
 `vcs.revision` equals `git rev-parse main` and `vcs.modified` is `false`.
 [Install](docs/operator/install.md) lists what it writes, including
 `~/.config/recall/supervisor.yaml` and an empty `$STATE/visibility.yaml`.
+It also installs and enables `recall-supervise.service`. For startup after a
+headless reboot, the operator must run `loginctl enable-linger`; install never
+enables lingering. Reload an existing user manager with
+`systemctl --user daemon-reload`. Finish the configuration below before
+starting the service or rebooting; see
+[boot autostart](docs/operator/supervisor-operations.md#autostart-after-reboot-without-login).
+Desktop login autostart continues to work and shares the same single-loop lock.
 
 ### 3. Get the sidecar binaries
 

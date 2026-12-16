@@ -432,3 +432,9 @@ runs keep their existing verbose output.
 
 Live integration and release validation remain separate required checks
 in their applicable gates; an untagged pass proves neither.
+
+The separate [cgroup regression recipe](../../deploy/jobsched/cgroup/README.md)
+checks manual and desktop starts against real `cgroup.kill` with stand-in
+systemd clients, plus the degraded fallback. It needs writable cgroup v2
+and runs only in its container as PID 1. It does not validate a real systemd
+user manager; its README states the fixture's limits.

@@ -82,7 +82,7 @@ recall supervise restart <child>
 Operator commands for recall's supervisor, which keeps `recall serve` and
 the enabled sidecars running. `run` supervises in the foreground until
 stopped; `stop` stops the supervisor and every process it started and keeps
-them stopped until the next start; `restart <child>` stops one child (`serve`,
+them stopped until the next start or boot; `restart <child>` stops one child (`serve`,
 `embedder` or `chunker`) and launches it again at once, leaving the others
 running. An `off` sidecar cannot be restarted. The running supervisor's
 recorded state decides this: apply a switch edit by stopping and starting
@@ -91,6 +91,11 @@ Launch parameters come from `supervisor.yaml`, not flags. Start order,
 the readiness bound, port conflicts, the children's environments and logs are
 in [Supervisor operations](../operator/supervisor-operations.md).
 What status shows of it is the [supervisor block](surfaces.md#supervisor-block).
+`stop` also cancels a pending restart of `recall-supervise.service` when the
+user manager is reachable and that unit is loaded. It signals the recorded
+supervisor before making either manager call. It works as before when
+the manager or loaded unit is absent; a manager refusal is an error after
+ordinary process cleanup, with the stop marker retained.
 
 **Rationale for CLI-only surface:** the supervisor manages the processes that
 serve MCP, so it cannot itself be an MCP tool, and it is an operator command,
@@ -104,7 +109,7 @@ not an agent capability.
 | `run`, another supervisor running | `recall: supervise run: another recall supervisor is already running; nothing started` | 1 |
 | `run`, stop marker set | The stop-marker refusal naming the marker's path (text in [Control directory and stop marker](../operator/supervisor-operations.md#control-directory-and-stop-marker)); starts nothing | 1 |
 | `stop` | stdout: `supervisor (pid <n>) stopped` or `no supervisor was running`; one line per child it stopped itself (children left by a supervisor that died, stopped serve first, then the chunker, then the embedder); then `stop marker set; nothing is relaunched until the next start` | 0 |
-| `stop`, the supervisor or a child could not be stopped | `recall: supervise stop: <reason>`, after any lines for what it did stop | 1 |
+| `stop`, a process could not be stopped or the loaded user unit refused its stop request | `recall: supervise stop: <reason>`, after any lines for what it did stop | 1 |
 | `restart <child>`, enabled (`serve`, `embedder` or `chunker`) | stdout: `<child> restarted: pid <old> -> pid <new>` (`<child> restarted: pid <new>` when the child had no process) | 0 |
 | `restart <child>`, no supervisor running | `recall: supervise restart: no recall supervisor is running` | 1 |
 | `restart <child>`, embedder or chunker recorded `off` by the running supervisor | stderr: `<child> is off: semantic search is off in model_config.yaml`; no state change | 1 |

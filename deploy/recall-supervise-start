@@ -27,6 +27,17 @@
 #      loop log and exits 0; if it does not, it prints a failure line
 #      naming the loop log (the loop's refusal is there) and exits 1.
 #
+# With a reachable systemd user manager, step 4 enters a fresh scope in
+# background.slice before setsid. The loop then survives a kill of its
+# starter's cgroup. With no reachable manager or missing optional clients,
+# it warns that cgroup isolation is unavailable and uses setsid alone.
+# A reachable manager that refuses placement is an error, never a fallback.
+# Client queries and the short scope launcher are each bounded to 5 s
+# (plus 1 s to kill an unresponsive client); the loop has no runtime limit.
+# A scope lasts while any member remains, so signalling only the loop
+# still leaves its supervisor running. Boot autostart uses the installed
+# user service instead; keeping its manager alive needs operator-enabled linger.
+#
 # Before step 2 it checks that the bash found on the loop's fixed PATH
 # (below) is 5.1 or newer, the version the loop needs; an older or
 # missing bash is refused and nothing is started or changed.
@@ -35,7 +46,10 @@
 #
 #   recall-supervise-start
 #
-# It takes no arguments.
+# With no arguments it detaches and returns. The installed user service
+# alone uses --service: after the same setup/lock checks, exec the loop in
+# the foreground in the service cgroup, without setsid or systemd clients.
+# It exits with the loop's status. An already-held lock still returns 0.
 #
 # Minimal environment. The loop starts with an environment built from
 # scratch (env -i), never the caller's:
@@ -86,22 +100,30 @@
 # only in an operator's shell applies to a manual start, not to the next
 # login start.
 #
+# XDG_RUNTIME_DIR and DBUS_SESSION_BUS_ADDRESS are read only for the
+# systemd clients, which get a separate empty-derived environment. Neither
+# they nor variables outside CARRIED_VARS reach the loop's env -i.
+#
 # Exit codes:
 #
 #   0  The loop was started (it holds loop.lock), or one was already
 #      running.
-#   1  Nothing started: bad usage, HOME unset or not absolute, a
-#      non-absolute XDG_STATE_HOME, a missing tool (env, flock, setsid),
+#   1  Start failed: bad usage, HOME unset or not absolute, a
+#      non-absolute XDG_STATE_HOME, a missing tool (env, flock, setsid,
+#      timeout),
 #      the loop script or recall binary not executable, bash on the
 #      loop's PATH missing or older than 5.1, the control directory not
 #      creatable, the stop marker not removable, setsid failed, or the
 #      launched loop did not take loop.lock within 5 s (see loop.log).
+#      Cgroup placement failure also exits 1; if the client timed out,
+#      startup may be unconfirmed, so inspect the named scope and loop log.
 
 set -u
 
 prog=recall-supervise-start
 readonly STOP_WAIT_TENTHS=100
 readonly START_WAIT_TENTHS=50
+readonly MANAGER_TIMEOUT_SECS=5
 readonly MINIMAL_PATH=/usr/local/bin:/usr/bin:/bin
 readonly MINIMAL_LANG=C.UTF-8
 readonly CARRIED_VARS=(
@@ -118,8 +140,23 @@ fail() {
 	exit 1
 }
 
-if (($# > 0)); then
-	fail "usage: $prog (takes no arguments)"
+# Resolve before replacing PATH or changing directory. Clients and launch
+# tools must keep their identity even when the caller used a relative PATH.
+resolve_tool() {
+	local path
+	path=$(type -P "$1") || return 1
+	case $path in
+		/*) ;;
+		*) path=$PWD/$path ;;
+	esac
+	printf '%s\n' "$path"
+}
+
+service_mode=
+if (($# == 1)) && [ "$1" = --service ]; then
+	service_mode=1
+elif (($# > 0)); then
+	fail "usage: $prog [--service]"
 fi
 
 script_dir=${BASH_SOURCE[0]%/*}
@@ -144,9 +181,12 @@ case $state_home in
 	*) fail "XDG_STATE_HOME=$state_home is not an absolute path" ;;
 esac
 
-for tool in env flock setsid; do
-	command -v "$tool" > /dev/null 2>&1 || fail "$tool not found on PATH"
-done
+env_bin=$(resolve_tool env) || fail "env not found on PATH"
+setsid_bin=$(resolve_tool setsid) || fail "setsid not found on PATH"
+timeout_bin=$(resolve_tool timeout) || fail "timeout not found on PATH"
+command -v flock > /dev/null 2>&1 || fail "flock not found on PATH"
+systemctl_bin=$(resolve_tool systemctl) || systemctl_bin=
+systemd_run_bin=$(resolve_tool systemd-run) || systemd_run_bin=
 if [ ! -f "$loop_script" ] || [ ! -x "$loop_script" ]; then
 	fail "respawn loop $loop_script is not an executable file"
 fi
@@ -155,7 +195,7 @@ if [ ! -f "$recall_bin" ] || [ ! -x "$recall_bin" ]; then
 fi
 # The loop runs under the bash its #!/usr/bin/env line finds on the fixed
 # PATH it is given, and needs 5.1 or newer (wait -n -p).
-if ! env -i "PATH=$MINIMAL_PATH" bash -c \
+if ! "$env_bin" -i "PATH=$MINIMAL_PATH" bash -c \
 	'((BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1)))' \
 	< /dev/null > /dev/null 2>&1; then
 	fail "bash 5.1 or newer is required on the respawn loop's PATH $MINIMAL_PATH"
@@ -210,9 +250,70 @@ for name in "${CARRIED_VARS[@]}"; do
 	fi
 done
 
+# The installed user service already owns the cgroup. Keep the loop in
+# the foreground as its main process, with the same empty-derived env.
+# An explicit mode avoids probing another program's state or environment.
+if [ -n "$service_mode" ]; then
+	cd / || fail "cannot change to /"
+	exec "$env_bin" -i "${env_args[@]}" "$loop_script" "$recall_bin" < /dev/null
+fi
+
+# The connection variables are client-only: never add them to env_args.
+client_env=("HOME=$HOME" "PATH=$MINIMAL_PATH" "LANG=$MINIMAL_LANG")
+for name in XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS; do
+	if [ -n "${!name:-}" ]; then
+		client_env+=("$name=${!name}")
+	fi
+done
+
+# Bound only manager setup and the short setsid launcher. Once setsid -f
+# returns, the loop has its own session and is not subject to this timeout.
+manager_call() {
+	"$timeout_bin" --foreground --kill-after=1s "${MANAGER_TIMEOUT_SECS}s" \
+		"$env_bin" -i "${client_env[@]}" "$@" < /dev/null
+}
+
+# A timed-out placement may already have launched the loop. Do not claim
+# that nothing started, retry placement, or launch an exposed second copy.
+placement_failed() {
+	local state="loop startup is unconfirmed"
+	if loop_lock_held; then
+		state="loop.lock is held"
+	fi
+	printf '%s: cgroup placement failed for %s: %s; %s; no direct fallback attempted; inspect systemctl --user status %s and the loop log: %s\n' \
+		"$prog" "$scope_unit" "$1" "$state" "$scope_unit" "$log_path" >&2
+	exit 1
+}
+
 cd / || fail "cannot change to /"
-if ! setsid -f env -i "${env_args[@]}" "$loop_script" "$recall_bin" < /dev/null > /dev/null 2>&1; then
-	fail "setsid could not start $loop_script"
+scope_unit=
+if [ -n "$systemctl_bin" ] && [ -n "$systemd_run_bin" ] && \
+	manager_call "$systemctl_bin" --user show --property=Version --value > /dev/null 2>&1; then
+	# A fresh name lets an old supervisor survive its loop, and avoids
+	# coupling independent control directories. loop.lock arbitrates starts.
+	scope_unit=recall-supervise-$BASHPID-$RANDOM-$RANDOM.scope
+	# Before 254 scope argv is literal. Newer clients can expand it, so
+	# disable expansion explicitly when advertised, without trying a launch.
+	if ! manager_help=$(manager_call "$systemd_run_bin" --help 2> /dev/null); then
+		placement_failed "cannot query systemd-run options; check the user-manager client"
+	fi
+	scope_args=(--user --scope --no-ask-password "--unit=$scope_unit"
+		--slice=background.slice "--description=recall respawn loop")
+	case $manager_help in
+		*--expand-environment=*) scope_args+=(--expand-environment=no) ;;
+	esac
+	manager_call "$systemd_run_bin" "${scope_args[@]}" -- \
+		"$setsid_bin" -f "$env_bin" -i "${env_args[@]}" "$loop_script" "$recall_bin" \
+		> /dev/null 2>&1
+	placement_status=$?
+	if ((placement_status != 0)); then
+		placement_failed "scope launcher exited $placement_status"
+	fi
+else
+	printf '%s: warning: cgroup isolation is unavailable (systemd user-manager clients missing or manager unreachable); using setsid alone; a kill of the starting cgroup will also stop recall\n' "$prog" >&2
+	if ! "$setsid_bin" -f "$env_bin" -i "${env_args[@]}" "$loop_script" "$recall_bin" < /dev/null > /dev/null 2>&1; then
+		fail "setsid could not start $loop_script"
+	fi
 fi
 tries=0
 until loop_lock_held; do
@@ -224,4 +325,8 @@ until loop_lock_held; do
 	sleep 0.1
 	tries=$((tries + 1))
 done
-printf '%s: started the recall respawn loop in a new session (log: %s)\n' "$prog" "$log_path"
+if [ -n "$scope_unit" ]; then
+	printf '%s: started the recall respawn loop in a new session (scope: %s; log: %s)\n' "$prog" "$scope_unit" "$log_path"
+else
+	printf '%s: started the recall respawn loop in a new session (log: %s)\n' "$prog" "$log_path"
+fi
