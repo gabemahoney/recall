@@ -199,16 +199,24 @@ A nonzero loop exit or SIGKILL (including a kill of the service cgroup by
 oomd) requests a restart after 30 s, while the user manager remains alive.
 Stopping the active unit, including at user-manager shutdown, first runs the installed
 absolute `recall supervise stop` through `ExecStop`. This sets the stop
-marker and requests the supervisor's ordered child shutdown. For an explicit
+marker and signals the supervisor before making either manager call. For an explicit
 unit stop while the user manager remains alive, `TimeoutStopSec=240s`
 covers the stop command's 205 s process wait budget, up to 12 s for bounded
 manager calls, and scheduling margin.
-During reboot, or logout that stops the user manager, the enclosing
-`user@<uid>.service` stop timeout also bounds graceful shutdown: 120 s on
-stock systemd. Children still running at that deadline are killed with the
-manager, as for any user process. Recall's 240 s unit timeout does not extend
-that outer deadline. The next boot's service start clears the shutdown
-marker before launching.
+During reboot, shutdown, or logout that stops the user manager, Ubuntu/Debian's
+systemd package limits the enclosing `user@<uid>.service` stop to 5 s:
+`user@.service.d/timeout.conf` sets `TimeoutStopSec=5`, overriding upstream's
+120 s. Its `KillMode=mixed` sends SIGTERM to the manager, then SIGKILL to
+everything left in its cgroup at the deadline, including recall's stop
+command, loop, supervisor and children. Recall's 240 s timeout cannot extend
+this outer limit; even ordered shutdown may be cut short.
+
+A cutoff can leave the stop marker, stale control/child records and no
+`heartbeat.stopped_at`; serve may die before draining requests or closing its
+store. The next service start clears the marker. The supervisor checks
+boot/start identities, treats dead recorded processes as gone and relaunches
+through normal backoff; same-boot survivors can be adopted. Serve reopens its
+store and follows the existing [upgrade recovery](../architecture/model-upgrade.md#7-crash-safety).
 
 `KillMode=process` preserves a different operation: signalling a manually
 started loop still leaves the supervisor and children running for adoption.

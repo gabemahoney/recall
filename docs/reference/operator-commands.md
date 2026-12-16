@@ -92,7 +92,8 @@ the readiness bound, port conflicts, the children's environments and logs are
 in [Supervisor operations](../operator/supervisor-operations.md).
 What status shows of it is the [supervisor block](surfaces.md#supervisor-block).
 `stop` also cancels a pending restart of `recall-supervise.service` when the
-user manager is reachable and that unit is loaded. It works as before when
+user manager is reachable and that unit is loaded. It signals the recorded
+supervisor before making either manager call. It works as before when
 the manager or loaded unit is absent; a manager refusal is an error after
 ordinary process cleanup, with the stop marker retained.
 

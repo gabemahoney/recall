@@ -185,9 +185,10 @@ The status surfaces report the durable state as a supervisor block
 
 ## 9. Operator protocol
 
-- **stop:** set the marker; `SIGTERM` the identity-verified supervisor and
-  wait, bounded, for it to stop its children and release the lock; past the
-  bound, `SIGKILL` it after an identity re-check; take the lock; stop every
+- **stop:** set the marker; `SIGTERM` the identity-verified supervisor;
+  request the installed unit stop (§14); wait, bounded, for the supervisor
+  to stop its children and release the lock; past the bound, `SIGKILL` it
+  after an identity re-check; take the lock; stop every
   recorded child still alive with its identity, in reverse start order
   (serve, chunker, embedder); record enabled children stopped, leaving off
   rows unchanged (§16).
@@ -311,10 +312,11 @@ that name and does not load an otherwise unloaded unit.
   missing, parent or start time changed) counts as gone; a plain `wait` then
   returns the kept status. Without `/proc` the loop relies on `wait -n`.
 - **Explicit stop.** `recall supervise stop` does not signal the loop by PID.
-  It sets the marker (§3), queues the installed unit stop described above,
-  and stops the supervisor (§9). The queued unit stop may let systemd signal
-  the loop after ExecStop. `--no-block` avoids waiting on the stop job from its
-  own ExecStop or while another stop waits for `supervisor.lock`. A manager
+  It sets the marker (§3), signals the recorded supervisor (§9), then queues
+  the installed unit stop before waiting for shutdown. Thus manager-client
+  stalls cannot delay that first signal. The queued stop may let systemd
+  signal the loop after ExecStop. `--no-block` avoids waiting on the stop job
+  from its own ExecStop or while another stop waits for `supervisor.lock`. A manager
   refusal is reported after ordinary cleanup, with the marker retained.
   The loop checks the marker
   before each launch, after each exit and at every poll of a delay, and exits
@@ -377,16 +379,20 @@ that name and does not load an otherwise unloaded unit.
   `TimeoutStopSec=240s` exceeds Stop's worst existing wait budget: 60 s
   supervisor wait, 10 s after escalation, then three children at 35 s grace
   plus 10 s kill wait each (205 s), plus at most 12 s for the manager calls
-  (217 s total). During reboot or logout that stops
-  the user manager, the enclosing system `user@<uid>.service` stop timeout
-  also applies (120 s on stock systemd). Recall's unit cannot extend it;
-  children still running then are killed with the manager, as for any user
-  process. The budget test covers the inner unit timeout, not that outer
-  deadline.
-  Unit stop therefore differs from signalling the loop directly. A deliberate
-  stop lasts until the next start or boot. The next service start clears the
-  shutdown marker through the ordinary start
-  path; no loop signal handler or manual-start behavior changes.
+  (217 s total). At reboot, shutdown or logout that stops the user manager,
+  Ubuntu/Debian's systemd package sets the enclosing `user@<uid>.service`
+  limit to 5 s via `user@.service.d/timeout.conf` (`TimeoutStopSec=5`),
+  overriding upstream's 120 s. Its `KillMode=mixed` sends SIGTERM to the
+  manager, then SIGKILL to every remaining cgroup process at the deadline,
+  including recall's stop command and all its processes. Recall's unit cannot
+  extend that limit. The budget test covers only the inner timeout.
+  A cutoff may leave the marker, stale child/control state and no clean-stop
+  heartbeat; serve may not drain or close its store. Next start clears the
+  marker, rejects dead PID identities and relaunches through normal backoff
+  (§4); serve reopens its store with its existing
+  [upgrade recovery](model-upgrade.md#7-crash-safety).
+  A deliberate stop lasts until the next start or boot. Loop signal handlers
+  and manual-start behavior are unchanged.
   Clean explicit stop and an initial stop marker yield loop exit 0; a
   start-command no-op also exits 0, so none triggers on-failure recovery.
   The loop's HUP/INT/TERM handlers exit 129/130/143; setup refusals exit 1,

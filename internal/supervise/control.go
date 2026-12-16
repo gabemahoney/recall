@@ -44,9 +44,10 @@ package supervise
 //
 // # Protocol
 //
-//   - stop: set the marker; SIGTERM the identity-verified supervisor and
-//     wait (bounded) for it to stop its children and release the lock;
-//     take the lock; stop every recorded, identity-verified child still
+//   - stop: set the marker; SIGTERM the identity-verified supervisor;
+//     request a nonblocking stop of the loaded installed user unit;
+//     wait (bounded) for the supervisor to stop its children and release
+//     the lock; take the lock; stop every recorded, identity-verified child still
 //     alive (SIGTERM to its process group, bounded grace, SIGKILL);
 //     record those children stopped; release the lock.
 //   - restart <child>: refuse unless the lock is held and the control

@@ -460,6 +460,76 @@ func TestServiceStopFromExecStopDoesNotWaitForOwnJob(t *testing.T) {
 	}
 }
 
+// A stopped, test-owned process stands in for the recorded supervisor, with
+// no served child. Pending SIGTERM proves signal submission before either
+// manager call without racing a signal handler against client startup.
+func TestServiceStopSignalsSupervisorBeforeManagerCalls(t *testing.T) {
+	t.Parallel()
+	for _, fromUnit := range []bool{false, true} {
+		name := "cli"
+		if fromUnit {
+			name = "exec_stop"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			h := testkit.NewSupervisorHarness(t)
+			k := testkit.NewRespawnLoopKit(h)
+			p := h.StartForeignFake(0)
+			m := k.SetSystemd(testkit.RespawnLoopSystemdOptions{
+				Reachable: true, LoadedUnit: true, StopSignalPID: p.PID,
+			})
+			if err := supervise.WriteControlRecord(h.ControlDir, supervise.ControlRecord{
+				SupervisorPID: p.PID, StartIdentity: p.Identity, StateDir: h.StateDir,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if testkit.ProcessMatches(p.PID, p.Identity) {
+					if err := syscall.Kill(p.PID, syscall.SIGCONT); err != nil && !errors.Is(err, syscall.ESRCH) {
+						t.Error(err)
+					}
+				}
+			})
+			if err := syscall.Kill(p.PID, syscall.SIGSTOP); err != nil {
+				t.Fatal(err)
+			}
+			deadline := time.NewTimer(loopEventBound)
+			defer deadline.Stop()
+			poll := time.NewTicker(10 * time.Millisecond)
+			defer poll.Stop()
+			for {
+				st, err := testkit.ReadProcStat(p.PID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if st.State == 'T' {
+					break
+				}
+				select {
+				case <-deadline.C:
+					t.Fatal("recorded supervisor did not enter stopped state")
+				case <-poll.C:
+				}
+			}
+			var res testkit.SupervisorCLIResult
+			if fromUnit {
+				res = k.RunServiceStop(supCLIBound, os.Getpid())
+			} else {
+				res = h.RunCLI(supCLIBound, "supervise", "stop")
+			}
+			if !m.SupervisorSignalBeforeUnitCalls() {
+				t.Error("supervisor SIGTERM was not pending before the first manager call")
+			}
+			want := fmt.Sprintf("supervisor (pid %d) stopped\nstop marker set; nothing is relaunched until the next start\n", p.PID)
+			if res.ExitCode != 0 || res.Stderr != "" || res.Stdout != want {
+				t.Fatalf("stop: %+v; want stdout %q and success", res, want)
+			}
+			serviceRequireUnitCalls(t, m, true)
+			testkit.WaitProcessGone(t, p.PID, p.Identity, loopEventBound)
+		})
+	}
+}
+
 func TestServiceStopWithoutLoadedUnit(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {

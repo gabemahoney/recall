@@ -86,8 +86,9 @@ type StoppedChild struct {
 // stops its children), then stops every recorded child that is still
 // alive with its recorded identity (children orphaned by a supervisor
 // that died) and records enabled children stopped. Off children stay off.
-// It also queues a nonblocking stop of recall's own installed user unit
-// when reachable and loaded, cancelling a pending service restart.
+// After signalling the recorded supervisor, it queues a nonblocking stop of
+// recall's own installed user unit when reachable and loaded, cancelling a
+// pending service restart before waiting for process cleanup.
 // It works with no supervisor running and without supervisor.yaml. clk
 // nil means RealClock.
 func Stop(ctx context.Context, controlDir string, clk Clock) (out StopOutcome, retErr error) {
@@ -95,26 +96,40 @@ func Stop(ctx context.Context, controlDir string, clk Clock) (out StopOutcome, r
 	if err := SetStopMarker(controlDir, clk.Now()); err != nil {
 		return out, err
 	}
-	managerErr := stopInstalledService(ctx)
-	// Even a manager refusal must not skip the ordinary process cleanup.
-	// Report it so success never claims a pending restart was cancelled.
-	defer func() { retErr = errors.Join(retErr, managerErr) }()
-
-	wait := stopGrace() + killWait + supervisorStopMargin
-	deadline := clk.Now().Add(wait)
 	var signalled ControlRecord
-	escalated := false
-	var lock *InstanceLock
-	for {
+	signalSupervisor := func() error {
 		if rec, err := ReadControlRecord(controlDir); err == nil && rec.SupervisorPID != signalled.SupervisorPID {
 			sent, err := signalVerified(rec.SupervisorPID, rec.StartIdentity, syscall.SIGTERM, false)
 			if err != nil {
-				return out, err
+				return err
 			}
 			if sent {
 				signalled = rec
 				out.SupervisorPID = rec.SupervisorPID
 			}
+		}
+		return nil
+	}
+	// Start ordered shutdown before manager clients can stall during the
+	// user manager's short shutdown window. An unrecorded PID is never safe
+	// to signal; the wait loop retries when its control record appears.
+	signalErr := signalSupervisor()
+	// Cancel recovery promptly: a queued service restart clears the marker.
+	// Even a signal error must not skip cancellation, nor a manager refusal
+	// skip ordinary cleanup or let success claim recovery was cancelled.
+	managerErr := stopInstalledService(ctx)
+	defer func() { retErr = errors.Join(retErr, managerErr) }()
+	if signalErr != nil {
+		return out, signalErr
+	}
+
+	wait := stopGrace() + killWait + supervisorStopMargin
+	deadline := clk.Now().Add(wait)
+	escalated := false
+	var lock *InstanceLock
+	for {
+		if err := signalSupervisor(); err != nil {
+			return out, err
 		}
 		l, err := AcquireInstanceLock(controlDir)
 		if err == nil {

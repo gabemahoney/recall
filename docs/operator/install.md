@@ -61,9 +61,14 @@ Alongside the binary, install puts in place everything the
   `ExecStop` runs the installed `recall supervise stop` while the unit has
   a main process. Its 240 s timeout covers an explicit unit stop while the
   user manager remains alive. At reboot or logout that stops the manager,
-  the enclosing `user@<uid>.service` stop timeout also applies (120 s on
-  stock systemd); children still running then are killed with the manager,
-  as for any user process. A completed no-op start has no main process and
+  Ubuntu/Debian's systemd package limits the enclosing `user@<uid>.service`
+  stop to 5 s via `user@.service.d/timeout.conf` (`TimeoutStopSec=5`),
+  overriding upstream's 120 s. Its `KillMode=mixed` sends SIGTERM to the
+  manager, then SIGKILL to everything left in its cgroup at the deadline.
+  A cutoff can leave stale stop state and an unfinished serve drain. Next
+  start clears the marker and recovers through ordinary identity checks and
+  store startup; see [shutdown and recovery](supervisor-operations.md#autostart-after-reboot-without-login).
+  A completed no-op start has no main process and
   skips that stop action.
   Install atomically writes its enablement symlink, but calls neither
   `systemctl` nor `loginctl`. It starts nothing. An existing user manager

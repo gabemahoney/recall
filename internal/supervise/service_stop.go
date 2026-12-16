@@ -47,8 +47,9 @@ func stopInstalledService(ctx context.Context) error {
 	if err != nil || len(fields) < 2 || fields[0] != serviceUnitName || fields[1] != "loaded" {
 		return nil // no reachable manager or no loaded installed unit
 	}
-	// ExecStop itself runs Stop. Never wait on the stop job from inside
-	// that job, or on another Stop waiting for our supervisor.lock.
+	// Stop attempts the verified supervisor signal first. ExecStop itself
+	// runs Stop: never wait on that job, or on another Stop waiting for our
+	// supervisor.lock.
 	if _, err := call("--user", "--no-block", "stop", serviceUnitName); err != nil {
 		return fmt.Errorf("cannot cancel recovery of %s; check the user manager and stop that unit: %w", serviceUnitName, err)
 	}

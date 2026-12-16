@@ -366,6 +366,9 @@ type RespawnLoopSystemdOptions struct {
 	// LoadedUnit enables the installed service's stop boundary. RefuseStop
 	// models a reachable manager rejecting that request.
 	LoadedUnit, RefuseStop bool
+	// StopSignalPID observes pending SIGTERM at the first unit query, then
+	// resumes this test-owned, SIGSTOPped process. Zero disables observation.
+	StopSignalPID int
 	// UnitLoadState models an in-memory unit whose load state is not loaded.
 	UnitLoadState string
 	// MissingClients restricts PATH to required start-command tools only.
@@ -457,8 +460,18 @@ hang_client() {
 		}
 	}
 	connection := `printf '%s\0' "XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR-}" "DBUS_SESSION_BUS_ADDRESS=${DBUS_SESSION_BUS_ADDRESS-}" > "$dir/connection"` + "\n"
-	probe := header + fmt.Sprintf("reachable=%d\nloaded=%t\nrefuse_stop=%t\nload_state=%s\n", probeExit, o.LoadedUnit, o.RefuseStop, shellQuote(o.UnitLoadState)) + `case "$*" in
+	probe := header + fmt.Sprintf("reachable=%d\nloaded=%t\nrefuse_stop=%t\nload_state=%s\nsignal_pid=%d\n", probeExit, o.LoadedUnit, o.RefuseStop, shellQuote(o.UnitLoadState), o.StopSignalPID) + `case "$*" in
   '--user list-units --all --plain --no-legend recall-supervise.service')
+    if ((signal_pid > 0)); then
+      pending=0
+      while read -r key value rest; do
+        case "$key" in
+          SigPnd:|ShdPnd:) pending=$((pending | (16#$value & (1 << 14)))) ;;
+        esac
+      done < "/proc/$signal_pid/status"
+      printf '%s\n' "$pending" > "$dir/stop-signal"
+      kill -CONT "$signal_pid"
+    fi
     printf '%s\0' "$@" '' >> "$dir/unit.argv"
     printf '%s\0' "HOME=$HOME" "PATH=$PATH" "LANG=${LANG-}" "XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR-}" "DBUS_SESSION_BUS_ADDRESS=${DBUS_SESSION_BUS_ADDRESS-}" "STOP_SENTINEL=${STOP_SENTINEL-}" > "$dir/unit.env"
     ((reachable == 0)) || exit 1
@@ -550,6 +563,17 @@ done
 func (m *RespawnLoopSystemd) UnitCalls() [][]string {
 	m.tb.Helper()
 	return m.calls("unit.argv")
+}
+
+// SupervisorSignalBeforeUnitCalls reports the stopped target's pending
+// SIGTERM snapshot at the first query, before its signal handler can run.
+func (m *RespawnLoopSystemd) SupervisorSignalBeforeUnitCalls() bool {
+	m.tb.Helper()
+	data, err := os.ReadFile(filepath.Join(m.dir, "stop-signal"))
+	if err != nil {
+		m.tb.Fatal(err)
+	}
+	return strings.TrimSpace(string(data)) == "16384"
 }
 
 // UnitEnvironment returns only the named client-environment test fields.
