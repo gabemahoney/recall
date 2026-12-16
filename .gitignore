@@ -1,6 +1,9 @@
 # Build artifacts
 /recall
 
+# Local scratch and job contexts
+.scratch/
+
 # Local agent state under .claude/. Repo-local skills (.claude/skills/)
 # ARE project-owned config resolved by `claude -p --setting-sources
 # project` and must be checked in, so we ignore the volatile bits by

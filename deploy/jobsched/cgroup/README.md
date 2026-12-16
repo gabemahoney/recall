@@ -28,8 +28,10 @@ cp "$checkout/deploy/jobsched/cgroup/Dockerfile" "$checkout/deploy/jobsched/cgro
 cp "$checkout/deploy/recall-supervise-start" "$checkout/deploy/recall-supervise-loop" "$checkout/deploy/recall-supervise.desktop" "$ctx/"
 git -C "$checkout" rev-parse HEAD > "$ctx/source.txt"
 git -C "$checkout" status --short -- deploy/recall-supervise-start deploy/recall-supervise-loop deploy/recall-supervise.desktop >> "$ctx/source.txt"
-/absolute/path/to/jobsched submit --context "$ctx" --name recall-cgroup-regression --channel <channel-id> --network off --cgroups writable --memory 1g --cpus 1 --timeout 10m
+/absolute/path/to/jobsched submit --context "$ctx" --name recall-cgroup-regression --channel <channel-id> --bot BOT --notify all --network off --cgroups writable --memory 1g --cpus 1 --timeout 10m
 ```
+
+`BOT` is the submitting bot name the scheduler takes turns by.
 
 Keep the context unchanged until the job has started; the scheduler reads it
 again when it leaves the queue. The runner prints the source revision and
