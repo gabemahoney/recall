@@ -291,8 +291,12 @@ completion to the lifecycle's separate transaction.
 
 Other conversations and sources, posters and names, query logs and results,
 Topic query logs, invocation logs, Topics and `visibility.yaml` remain.
-Pending work remains too; workers skip missing entries. Vector deletion
-uses the [transaction-local model set](topics-bounds.md#13-the-row-budget).
+Pending work remains too. The chunk and embed workers
+[defer unfinished-set conversations](ingester-chunk-worker.md#cutover-purge-deferral)
+while the purge runs; the chunk and vector write transactions enforce that
+gate. Once items are deleted, their queued jobs complete as missing-entry
+no-ops. Vector deletion uses the
+[transaction-local model set](topics-bounds.md#13-the-row-budget).
 With a recorded upgrade target, other-model leftovers follow
 [upgrade cleanup](model-upgrade.md#6-deferred-deletion-and-orphan-cleanup);
 legacy target inference also includes leftovers found for the candidates.

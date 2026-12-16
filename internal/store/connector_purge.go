@@ -28,10 +28,13 @@
 //     (items_by_conversation_recency), as fit beside them, each with its
 //     annotations, connector data, FTS row and vectors. So an item goes
 //     only in a batch that deletes every chunk stored under the
-//     conversation: a chunk may go before its items, never after, and a
-//     chunk the chunk worker writes between batches goes with them. When
-//     the next item's annotations alone do not fit a batch, the batch
-//     deletes only some of them.
+//     conversation: a chunk may go before its items, never after.
+//     WriteChunk checks running-purge membership inside its own write
+//     transaction and refuses unfinished conversations, so the worker
+//     cannot replenish chunks between batches. Progress through the
+//     chunk-only batches therefore needs no successful embedder call.
+//     When the next item's annotations alone do not fit a batch, the
+//     batch deletes only some of them.
 //  2. Per-root thread state, then memberships, in bounded drains.
 //  3. The conversation's thread grouping generation (service_metadata),
 //     ingest state and membership snapshot, its unfinished entry and the

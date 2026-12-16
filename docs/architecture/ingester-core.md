@@ -144,6 +144,17 @@ committed progress. Other instances keep ingesting. Purge state is independent
 of health: rate-limit marks and recovered-panic health writes preserve it too.
 Message-ingest and upgrade gates do not block the purge.
 
+Ordinary chunk and embed workers defer work for unfinished-set conversations.
+Their chunk and vector writes check membership in the write transaction,
+so even an in-flight attempt cannot replenish chunks between chunk-only
+purge batches. Existing chunks can then drain before items, without assuming
+the embedder ever succeeds; the batch caps stay unchanged. Deferred jobs
+complete as missing-item work after deletion. The
+[worker gate](ingester-chunk-worker.md#cutover-purge-deferral) describes
+requeueing, polling delays and synchronous drain behavior. The upgrade
+engine's vector writer is unchanged: it creates no chunk rows, and purge
+batches delete its target-model vectors too.
+
 After `done`, listings never purge again. Ordinary deselection retains data
 and cursors; a purged conversation listed later gets new storage and is
 backfilled under current rules.

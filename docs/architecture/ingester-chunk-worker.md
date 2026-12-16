@@ -17,7 +17,8 @@ background goroutine in `recall serve`.
 
 For each `pending_chunk` row:
 
-1. Resolve the trigger item from its `(source, external_id)` payload.
+1. Resolve the trigger item from its `(source, external_id)` payload and
+   check the [purge gate](#cutover-purge-deferral).
 2. Re-derive the whole source+scope batch, chronologically, so boundary
    decisions see both neighbours.
 3. Partition the batch's uncovered suffix with tier-1 heuristics
@@ -197,6 +198,37 @@ ahead of wall time in a long outage. A claim skips at most 256 rows still in
 backoff (one SQL variable per ID). An omitted row may retry early, after the
 pending rows ahead of it have been tried.
 
+### Cutover Purge deferral
+
+The chunk and message embed workers claim ordinary FIFO work, then check
+whether the resolved item's conversation belongs to a `running` Cutover
+Purge's unfinished set. They check before derivation or item embedding,
+and again before each chunk-span embed. Pending or refused purges, completed
+purges and conversations outside the unfinished set do not defer work.
+
+A purging job returns behind already-pending work through
+`store.RetryPendingLast`, without a failure count, failure log or backoff
+increase. `ProcessOne` returns `worked=false`; `Drain` and `DrainN` return
+immediately, even if eligible work remains behind it. Each background pool
+goroutine waits one `PollInterval` (default 250 ms) before claiming again,
+outside all write transactions. Eligible jobs keep their relative FIFO
+order, but each purging row encountered can add one poll interval of delay:
+with one worker, 1,000 such rows can add about 250 seconds. Claims do not
+scan the purging prefix under the write lock.
+
+Early checks avoid backend work; correctness rests on `store.WriteChunk`
+and `store.WriteEmbedding` checking again inside the same write transaction
+as the chunk or vector write. A refused write returns
+`ErrConversationPurging` without changing derived rows or enqueuing summary
+work, including when the purge was fixed during an embed call. Vector
+membership uses the stored entry's conversation, not the caller's partition
+fields. This prevents chunk replenishment so the
+[purge can finish without embedding success](ingester-core.md#cutover-purge).
+Jobs remain durable pending work across restarts and complete through the
+existing missing-item path after deletion, without waiting for new backoff.
+
+### Other held writes and concurrent changes
+
 **A model upgrade is not a failure.** While one is in progress the worker
 claims nothing. A write refused because an upgrade entered or a flip
 committed mid-attempt goes back through `store.RetryPending` in place, with
@@ -218,8 +250,9 @@ no backoff or log line, keeping the chunker's verdicts
 Inside its transaction the upgrade and active-model checks come first and
 still win, then source and scope (a mismatch is an error,
 `ErrChunkSourceMismatch` or `ErrChunkScopeMismatch`), then text and metadata,
-then the generation. When any of the last three fails, or a constituent is
-gone, it writes nothing (no chunk, FTS row, vector or summary job) and
+then the purge gate, then the generation. When text, metadata or generation
+has changed, or a constituent is gone, it writes nothing (no chunk, FTS row,
+vector or summary job) and
 reports a skip. The worker stops the attempt (`errSpanChanged`) and sends the
 row back as for a held write; chunks already written stay, and the next
 attempt derives the conversation again. Completing the row instead could
