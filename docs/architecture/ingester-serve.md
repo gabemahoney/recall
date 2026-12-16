@@ -32,9 +32,8 @@ section covers the invariants the loader in
 
 `cycle_interval` is the runner's interval (start to start);
 `backfill_budget` and `poster_refresh_period` become `connector.Settings`.
-`Settings.MembershipMaxAge` is not a `connectors.yaml` setting: the caller
-passes the effective `membership_max_age` from `visibility.yaml` (serve via
-`serve.WithConnectorMembershipMaxAge`). They constrain each other:
+The loader checks these settings against each other and against
+`visibility.yaml`'s `membership_max_age`, which governs read-path freshness:
 
 - **The budget is positive and below the cycle**, or backfill could fill
   every cycle. Unset, it defaults to half the effective interval, so changing
@@ -99,8 +98,8 @@ selection are in [Semantic search switch](semantic-search.md#semantic-search-swi
 
 - **One loop per enabled instance**, from the configuration loaded at start,
   each the runner's own loop with the configured `cycle_interval`,
-  `backfill_budget`, `poster_refresh_period` and the effective
-  `membership_max_age`. **Disabled instances** count toward the deployment
+  `backfill_budget` and `poster_refresh_period`. **Disabled instances** count
+  toward the deployment
   mode ([read-path-visibility-modes.md, The modes](read-path-visibility-modes.md#the-modes))
   but never run and never show in health.
 - **One shared Slack authentication window.** The scheduler creates it on
@@ -157,7 +156,7 @@ never reaches another. `RunAll` is not used, because it recovers no panic.
   cancels retry waits.
 - **Every recovered panic attempts durable `internal` health** through core,
   even when its log is suppressed. The write keeps the successful-cycle and
-  poster-refresh times, Credential reports, the Tenant and the list warning.
+  poster-refresh times, Credential reports, the Tenant and purge state.
   It clears the detail and rate-limited flag; panic values and stacks never
   reach health. Write errors are logged only with an allowed panic diagnostic, as
   `recall serve: connector instance "<name>": panic health write: <error>`;
@@ -203,10 +202,8 @@ Its design rules:
   without a purge record shows `pending`; status does not create one. Purge
   status adds no health or ingest-operationality rule. Fields and presence are
   defined in the [purge contract](../reference/status.md#cutover-purge).
-- The DM-list warning comes from `connector_list_exclusions` in the
-  same statement as the health row, so one read sees one write.
-- It carries no conversation identity. Credential reports and the DM-list
-  warning can identify posters; a Tenant identifies the source account.
+- It carries no conversation identity. Credential reports can identify
+  posters; a Tenant identifies the source account.
   Only core's scoped admin result exposes these details and the purge block,
   under the shared [field policy](read-path-visibility.md#9-status).
 - It is omitted in open mode, under a config error (mode `undetermined`),
@@ -248,9 +245,8 @@ when an enabled instance:
   `connector instance "<name>": no successful cycle within 5 minutes`, with
   ` (state <state>)` when a row exists.
 
-`degraded`, backfill, `rate_limited` and a cycle condition never count by
-themselves: a recent degraded success leaves ingest operational. Disabled
-instances are ignored.
+`degraded`, backfill and `rate_limited` never count by themselves: a recent
+degraded success leaves ingest operational. Disabled instances are ignored.
 
 - **Choosing the reason.** The existing conditions (upgrade window,
   database, embedder, chunker, no ingest source) take precedence; then the

@@ -1593,21 +1593,8 @@ func TestCycle_PurgeCutoverRetainsItemsAndNeverRepeats(t *testing.T) {
 	}
 }
 
-// Combine the existing optional wrappers over one call log, without creating
-// another connector implementation or adding capabilities to the base fake.
-type purgeSelectingFake struct {
-	*testkit.FakeExhaustiveConnector
-	selector *testkit.FakeSelectingConnector
-}
-
-func (f *purgeSelectingFake) UseSelectionView(v ingest.SelectionView) { f.selector.UseSelectionView(v) }
-
-func withPurgeSelection(f *testkit.FakeExhaustiveConnector) *purgeSelectingFake {
-	return &purgeSelectingFake{f, &testkit.FakeSelectingConnector{FakeConnector: f.FakeConnector}}
-}
-
 func TestCycle_PurgeRequiresCurrentRecordedExhaustiveListing(t *testing.T) {
-	for _, mode := range []string{"nonexhaustive", "start failure", "listing failure", "missing listing", "malformed descriptor", "malformed identifier", "record failure"} {
+	for _, mode := range []string{"nonexhaustive", "start failure", "listing failure", "auth wait without listing", "malformed descriptor", "malformed identifier", "record failure"} {
 		t.Run(mode, func(t *testing.T) {
 			rig := testkit.NewConnectorRig(t)
 			observeRunnerPurge(t, rig)
@@ -1625,13 +1612,8 @@ func TestCycle_PurgeRequiresCurrentRecordedExhaustiveListing(t *testing.T) {
 				f.SetError(testkit.FakeOpStartCycle, "", failure)
 			case "listing failure":
 				f.SetError(testkit.FakeOpConversations, "", failure)
-			case "missing listing":
-				execSQL(t, rig, `ALTER TABLE memberships RENAME TO purge_hidden_memberships`)
-				f.SetCallHook(func(c testkit.FakeCall) {
-					if c.Op == testkit.FakeOpEndCycle {
-						execSQL(t, rig, `ALTER TABLE purge_hidden_memberships RENAME TO memberships`)
-					}
-				})
+			case "auth wait without listing":
+				f.SetError(testkit.FakeOpStartCycle, "", authFailure("test: credentials refused before listing"))
 			case "malformed descriptor":
 				bad := testkit.FakeConversation(convA)
 				bad.Kind = ingest.ConversationKind(rejected.Reveal())
@@ -1641,8 +1623,21 @@ func TestCycle_PurgeRequiresCurrentRecordedExhaustiveListing(t *testing.T) {
 			case "record failure":
 				execSQL(t, rig, `CREATE TRIGGER refuse_listing BEFORE UPDATE ON conversations BEGIN SELECT RAISE(ABORT, 'test refusal'); END`)
 			}
-			r := newRunner(t, rig, testkit.ContractInstance, withPurgeSelection(f), connector.Settings{BackfillBudget: time.Hour}, connector.WithLog(&diagnostics))
+			r := newRunner(t, rig, testkit.ContractInstance, f, connector.Settings{BackfillBudget: time.Hour}, connector.WithLog(&diagnostics))
+			if mode == "auth wait without listing" {
+				// Latch auth on the live runner: the next cycle cannot list,
+				// even though the source is scripted to report exhaustive.
+				if rep := r.Cycle(t.Context()); !rep.Aborted || ingest.ClassOf(rep.InstanceError) != ingest.ClassAuth {
+					t.Fatalf("initial auth failure: %+v", rep)
+				}
+				f.TakeCalls()
+			}
 			rep := r.Cycle(t.Context())
+			if mode == "auth wait without listing" {
+				if calls := f.TakeCalls(); !rep.AuthWaiting || len(calls) != 0 {
+					t.Fatalf("auth wait reached source work: report=%+v calls=%+v", rep, calls)
+				}
+			}
 			if rep.InstanceError != nil {
 				testkit.AssertNoSecrets(t, "listing error", []byte(rep.InstanceError.Error()), rejected)
 			}

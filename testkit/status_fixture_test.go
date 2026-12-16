@@ -57,19 +57,6 @@ func TestStatusFixture_DelayedMembershipReads(t *testing.T) {
 				if !slices.Equal(refs, want) {
 					t.Errorf("bot one memberships at snapshot age %s (max age %s) = %v; want %v", now.Sub(d.preparedAt), vis.MembershipMaxAge, refs, want)
 				}
-				// Reading every member also excludes the deliberate stale and
-				// never-snapshotted conversations, including those without bot one.
-				conversations, err := s.InstanceFreshMembers(t.Context(), JSONLInstance, now, vis.MembershipMaxAge)
-				if err != nil {
-					t.Fatalf("read instance memberships: %v", err)
-				}
-				refs = nil
-				for _, c := range conversations {
-					refs = append(refs, c.Ref)
-				}
-				if !slices.Equal(refs, want) {
-					t.Errorf("conversations with fresh members = %v; want %v", refs, want)
-				}
 			}
 			t.Run("initial", func(t *testing.T) {
 				check(t, d.preparedAt.Add(StatusFixtureFreshAge), StatusFixtureBotOneRefs)

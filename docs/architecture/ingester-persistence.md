@@ -62,7 +62,7 @@ conversation and exact poster with no new filter code.
 Connector state lives in
 [`007_posters.sql`](../../internal/store/migrations/007_posters.sql) and
 [`008_connector_state.sql`](../../internal/store/migrations/008_connector_state.sql),
-extended by 011 to 014 and 022 below. Existing migrations remain
+extended by 011 to 013 and 022 below. Migrations through 021 remain
 byte-unchanged. Migrations 009 and 010
 belong to the read path ([read-path-visibility.md](read-path-visibility.md));
 015 (the Topic store) and 016 (`topic_query_log`) are not connector state,
@@ -172,34 +172,17 @@ this section gives the invariants and reasons.
   or a successful panic health write
   ([ingester-serve.md, Isolation and restart](ingester-serve.md#isolation-and-restart)).
 
-### The list warning (014)
-
-- **`connector_list_exclusions`**: per (instance, poster ID), each partner
-  the last recorded listing left out only because an operator list does not
-  name it (for Slack, the bots `dm_bots_only` leaves out). No row means no
-  warning; the count is the row count. The schema refuses an empty instance
-  and a poster ID not of the form `<instance>:<native>`.
-- A table of its own, as for 013, and **no foreign key to `posters`**: a
-  left-out partner is usually unknown to recall, and recording the warning
-  creates no poster, conversation or membership.
-- **Why durable**: status reads it with health on every call, so both
-  surfaces agree and the warning survives a restart until the next listing.
-- **Rules**: written only with the instance's health, only in a cycle whose
-  listing succeeded, replacing every row of the instance (an empty set
-  clears them); other cycles keep them. Core composes each poster ID
-  (`ConnectorInstance.PosterID`), dropping a native ID that composes none
-  without echoing it, and the store rejects, unechoed, an ID not of the
-  instance.
-
 ### Credential, Tenant and purge schema (022)
 
+The unreleased
 [`022_connector_credentials.sql`](../../internal/store/migrations/022_connector_credentials.sql)
 creates the count table above and the five tables below. It drops
-`connector_request_counts` with `IF EXISTS`; the old counts are not carried
-over. It retains `connector_rate_limits` and `connector_list_exclusions`.
-A version-21 upgrade preserves the other schema and rows, including pending
-work and its index. Every new table uses `IF NOT EXISTS`; rerunning 022
-preserves the schema and rows.
+`connector_request_counts` (013) and `connector_list_exclusions` (014) with
+`IF EXISTS`, without carrying their rows over. It retains
+`connector_rate_limits` (013) and its rows. A version-21 upgrade preserves
+the other schema and rows, including pending work, its FIFO index and
+allocation counter. Every new table uses `IF NOT EXISTS`; rerunning 022
+and reopening the store preserve the schema and rows.
 
 | Table | Identity and purpose |
 | ----- | -------------------- |
@@ -210,7 +193,7 @@ preserves the schema and rows.
 | `connector_purge_conversations` | One row per (instance, conversation reference) in the unfinished fixed Purge Set, removed as each conversation's purge completes. |
 
 `UpdateConnectorHealth` replaces all reports for its instance atomically with
-health, timestamps, rate-limit state and any list-warning replacement. In
+health, timestamps and rate-limit state. In
 `core.HealthReport` and `store.HealthUpdate`, `ReplaceCredentials: true` with
 an empty `Credentials` slice clears the reports; false preserves them. Replacing
 one instance never changes another's rows. Empty optional fields clear prior

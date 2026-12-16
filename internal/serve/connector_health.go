@@ -92,10 +92,7 @@ func hasIngestSource(dep core.Deployment) bool {
 // RescanWindows), and its configured Credentials (CredentialNames) with
 // per-method request figures over the last 60 minutes at now, from the durable
 // counts (store.RequestCountSummaries) judged on the wall clock (see
-// ConnectorHealthAt); status scoping keeps those for admin. A recorded
-// instance's record carries the poster IDs behind its DM-list warning
-// (store.ConnectorHealth.ListExcluded), whose IDs status scoping also
-// keeps for admin.
+// ConnectorHealthAt); status scoping keeps those for admin.
 // A durable Tenant is included even before health is recorded or when the
 // instance has no Credentials; core withholds its ID from every non-admin.
 // An applicable kind also carries its durable Cutover Purge, or pending when
@@ -181,10 +178,6 @@ func (c connectorHealthSource) ConnectorHealthAt(ctx context.Context, now time.T
 			rec.State = r.State
 			rec.LastSuccessfulCycleAt = r.LastSuccessfulCycleAt
 			rec.RateLimited = r.RateLimited
-			if len(r.ListExcluded) > 0 {
-				ids := append([]string(nil), r.ListExcluded...)
-				rec.DMListExcluded = &ids
-			}
 			if r.State == string(ingest.ClassMalformedSource) {
 				rec.Line = ingest.HealthDetailLine(r.ErrorDetail)
 			}

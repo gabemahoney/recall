@@ -262,7 +262,7 @@ var cpKept = []string{
 	"topic_owners", "topics", "topic_keys", "topic_values", "topic_stages", "topic_vectors",
 	"topic_embedding_state", "topic_key_version_counter",
 	"connector_health", "connector_credentials", "connector_credential_request_counts", "connector_tenants",
-	"connector_rate_limits", "connector_list_exclusions", "connector_purges", "connector_purge_population",
+	"connector_rate_limits", "connector_purges", "connector_purge_population",
 	"upgrade_state",
 }
 

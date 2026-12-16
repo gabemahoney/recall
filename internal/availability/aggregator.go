@@ -162,9 +162,6 @@ func AggregateConnectors(s Status, r ConnectorProbeResult) Status {
 // rescan window and period, Credentials, Tenant and Cutover Purge are shown
 // whether or not health is recorded; core's status scoping keeps Credentials,
 // Tenant and Cutover Purge admin-only.
-// The DM-list warning is shown for a recorded instance with at least one
-// excluded bot, with the count and the poster IDs; the poster IDs are
-// admin-only, which core's status scoping applies too.
 func connectorStatusOf(rec ConnectorHealthRecord) ConnectorStatus {
 	cs := ConnectorStatus{Name: rec.Name, TenantID: rec.TenantID}
 	if rec.CutoverPurge != nil {
@@ -207,10 +204,6 @@ func connectorStatusOf(rec ConnectorHealthRecord) ConnectorStatus {
 	}
 	cs.State = rec.State
 	cs.RateLimited = rec.RateLimited
-	if rec.DMListExcluded != nil && len(*rec.DMListExcluded) > 0 {
-		ids := append([]string(nil), *rec.DMListExcluded...)
-		cs.DMListWarning = &ConnectorDMListWarning{BotCount: len(ids), PosterIDs: ids}
-	}
 	if rec.State == connectorStateMalformedSource && rec.Line > 0 {
 		cs.Line = rec.Line
 	}

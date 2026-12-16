@@ -115,7 +115,10 @@ package acceptance
 //
 // Reader health: configured order, safe identity and failure notes, degraded
 // ingest through healthy peers, and removal/restart across the status surfaces.
-// Slack no longer publishes the legacy DM-list warning.
+// Raw connector samples reject the retired DM-list warning, including null or
+// empty values, for every caller. The existing roster and bridge cases reuse
+// these checks on CLI JSON and HTTP/stdio text and structured content; the CLI
+// table has neither the retired count column nor the excluded-poster table.
 //
 // Exhaustive fault coverage (chunker down, DB down, upgrade in
 // progress, etc.) is the cross-surface runner responsibility —
@@ -1268,6 +1271,11 @@ func assertTopicsTableLine(t *testing.T, ctx context.Context, d *testkit.MatrixD
 		t.Fatalf("recall status (%s): %v", c.name, err)
 	}
 	assertNoneOf(t, "CLI status table ("+c.name+")", string(table), leaks)
+	for _, retired := range []string{"DM_LIST_WARNING_BOTS", "DM_LIST_EXCLUDED_POSTER"} {
+		if bytes.Contains(table, []byte(retired)) {
+			t.Errorf("CLI status table (%s) carries retired warning rendering %q", c.name, retired)
+		}
+	}
 	got, wantN := 0, 0
 	for _, l := range strings.Split(string(table), "\n") {
 		if strings.HasPrefix(l, testkit.StatusTableTopicsPrefix) {
@@ -1744,7 +1752,8 @@ func readJSONStatusChecked(t *testing.T, ctx context.Context, h *testkit.ServeHa
 
 // assertCredentialJSON checks the raw boundary before typed decoding can
 // discard a retired field: only admin sees the configured key and its ordered
-// per-method counts. JSONL calls it with admin=false even for an admin caller.
+// per-method counts, and no caller sees the DM-list warning. JSONL calls it
+// with admin=false even for an admin caller.
 func assertCredentialJSON(t *testing.T, what string, raw json.RawMessage, key string, admin bool) {
 	t.Helper()
 	var fields map[string]json.RawMessage
@@ -1753,6 +1762,9 @@ func assertCredentialJSON(t *testing.T, what string, raw json.RawMessage, key st
 	}
 	if _, exists := fields[testkit.ConnectorFieldRequestCounts]; exists {
 		t.Errorf("%s: retired instance-level request_counts present", what)
+	}
+	if _, exists := fields["dm_list_warning"]; exists {
+		t.Errorf("%s: retired dm_list_warning present", what)
 	}
 	for _, field := range testkit.ConnectorKeysCredentialCounts {
 		value, present := fields[field]
@@ -2217,7 +2229,9 @@ func purgeTableCountScanInput(raw []byte, now time.Time, v slackStatusView) ([]b
 }
 
 // Inspect raw objects before decoding can turn a forbidden present-but-empty
-// Tenant into the same Go zero value as absence. Check every retried sample.
+// Tenant into the same Go zero value as absence. Check every retried sample,
+// also rejecting the retired warning for all callers, admin included. The
+// existing roster and Slack readers use this boundary on both MCP wire forms.
 func assertStatusTenantSample(t *testing.T, what string, raw []byte, admin bool, tenant string) {
 	t.Helper()
 	var top struct {
@@ -2227,6 +2241,9 @@ func assertStatusTenantSample(t *testing.T, what string, raw []byte, admin bool,
 		t.Fatal(err)
 	}
 	for _, entry := range top.Connectors {
+		if _, present := entry["dm_list_warning"]; present {
+			t.Fatalf("%s: retired dm_list_warning present", what)
+		}
 		value, present := entry[testkit.ConnectorFieldTenantID]
 		wantPresent := admin && tenant != ""
 		if present != wantPresent {
@@ -2258,6 +2275,11 @@ func slackStatusTableUntilProbesAnswer(t *testing.T, ctx context.Context, h *tes
 		table, err := testkit.RunCLIStatusOutputCaller(ctx, h, false, c)
 		for _, check := range checks {
 			check(table)
+		}
+		for _, retired := range []string{"DM_LIST_WARNING_BOTS", "DM_LIST_EXCLUDED_POSTER"} {
+			if bytes.Contains(table, []byte(retired)) {
+				t.Errorf("CLI status table carries retired warning rendering %q", retired)
+			}
 		}
 		return table, err
 	}, func(table []byte) string {

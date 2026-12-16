@@ -3,8 +3,8 @@ package core_test
 // Scope: caller-scoped status (status.go and
 // audience.go) at the unit level: core.Status under the audience
 // Deployment.StatusAudience builds over a store, asserted on the Go
-// struct. The store holds the JSONL main fixture with every admin-only
-// population, loaded and drained in process (testkit.Load with
+// struct and raw serialized connector entries. The store holds the JSONL main
+// fixture with every admin-only population, loaded and drained in process (testkit.Load with
 // Options.JSONL), plus one included conversation that has not synced yet
 // (no item, no ingest state, no snapshot). Deployments are resolved from
 // the state directory's real config files, load the admin secret from
@@ -20,19 +20,19 @@ package core_test
 //     member of nothing visible, admin). Every row checks the elements
 //     every caller sees, then the caller block, the rows (which, and
 //     whether they carry lag), the upgrade counts and the connector
-//     entries' per-method request counts and DM-list warnings, against
+//     entries' per-method request counts, against
 //     expectations computed from fixture constants (the accepted posters'
 //     visible sets through testkit.CallerRosterEntry): refused and
 //     undeclared callers get no row, no count and no lag; accepted
 //     callers their visible rows only, with the zero-count warning only
 //     at zero; admin every row with lag, the counts (upgrade and
-//     request counts) and the DM-list warnings' poster IDs; every
+//     request counts), Tenant and purge; every
 //     caller the connector entries' state, rate-limited flag, thread
-//     windows, rescan window and period and DM-list warning with its bot
-//     count; disabled-mode
-//     non-admin every row without lag, counts or poster IDs, with the identity
-//     enforced mode would give; open mode omits Credentials and keeps the
-//     provider's other fields.
+//     windows, rescan window and period; no audience, admin included,
+//     receives the retired dm_list_warning key, even as null or empty.
+//     Disabled-mode non-admin gets every row without lag, counts or poster IDs, with the identity
+//     enforced mode would give; open mode omits Credentials, Tenant and
+//     purge and keeps the provider's other fields.
 //     The provider axis also carries the outages: the
 //     embedder down (plain and probe-timeout reason), the database down,
 //     and the database or an upgrade with the embedder down, each
@@ -45,7 +45,8 @@ package core_test
 //     upgrade refuses. The provider's embedder-only fact comes back cleared.
 //     Catch-Up counts follow the same audience rule, including the zero
 //     audience; a non-admin read followed by admin reuses the provider and
-//     must retain its original counts. Withheld counts are zero in memory.
+//     must retain its original counts, Credentials, Tenant and nested purge
+//     data. Withheld counts are zero in memory.
 //   - TestStatusScoping_AdminRowsAndAges: each admin row's columns against
 //     the durable state read through the store's own primitives (an
 //     included conversation with an ingest error and one with a failed
@@ -67,7 +68,7 @@ package core_test
 // provider-shape variants of the upgrade redaction
 // (visibility_test.go, TestVisibility_StatusTable); the row reader's
 // restriction and empty-set rule (internal/store/conversation_status_test.go);
-// the JSON key sets, rendering and cross-surface parity (internal/availability,
+// the other JSON key sets, rendering and cross-surface parity (internal/availability,
 // cmd/recall and test/acceptance).
 //
 // Helpers use the SS suffix. visStatusProviderV, visStatusBlocksV,
@@ -111,7 +112,7 @@ type statusFixtureSS struct {
 }
 
 // loadStatusFixtureSS loads the fixture. The extra conversation is
-// included the way a cycle's selection includes one
+// included the way a cycle's listing includes one
 // (SyncIncludedConversations with the main fixture's conversations),
 // before its first sync. The never-snapshotted admin-only conversation
 // has stored items but is not included.
@@ -480,9 +481,12 @@ func TestStatusScoping_CallerByStateTable(t *testing.T) {
 				t.Fatalf("zero audience lost off metadata: %+v", got)
 			}
 			assertUpgradeSS(t, got, prov.st, false)
-			assertAdminOnlyConnectorFieldsSS(t, got, prov.st, false, false)
+			assertAdminOnlyConnectorFieldsSS(t, got, prov.st, false)
 			admin := core.Status(ctx, prov, enforced.d.StatusAudience(ctx, fx.h.Store, core.DeclareCaller(sec.strong.AdminSecret.Reveal())))
-			assertAdminOnlyConnectorFieldsSS(t, admin, withConnectorHealthSS(up.st()), true, false)
+			assertAdminOnlyConnectorFieldsSS(t, admin, withConnectorHealthSS(up.st()), true)
+			if fresh := withConnectorHealthSS(up.st()); !reflect.DeepEqual(prov.st, fresh) {
+				t.Fatal("zero-audience scoping changed the provider's status")
+			}
 		})
 	}
 
@@ -506,7 +510,7 @@ func TestStatusScoping_CallerByStateTable(t *testing.T) {
 						}
 						admin := core.Status(ctx, prov, adminDeployment.StatusAudience(ctx, fx.h.Store, core.DeclareCaller(sec.strong.AdminSecret.Reveal())))
 						assertCatchUpSS(t, admin, prov.st, true)
-						assertAdminOnlyConnectorFieldsSS(t, admin, prov.st, true, false)
+						assertAdminOnlyConnectorFieldsSS(t, admin, prov.st, true)
 					}
 					if fresh := withConnectorHealthSS(up.st()); !reflect.DeepEqual(prov.st, fresh) {
 						t.Fatalf("scoping changed the provider's status\n got: %s\nwant: %s", statusJSONV(t, prov.st), statusJSONV(t, fresh))
@@ -528,7 +532,7 @@ func TestStatusScoping_CallerByStateTable(t *testing.T) {
 					prov.st.EmbedderOnlyOutage = false
 					if want.open {
 						prov.st.QueryModesServed = modeStatusWantServedSS(st.name, prov.st)
-						assertAdminOnlyConnectorFieldsSS(t, got, prov.st, false, true)
+						assertAdminOnlyConnectorFieldsSS(t, got, prov.st, false)
 						expected := prov.st
 						expected.Connectors = slices.Clone(prov.st.Connectors)
 						for i := range expected.Connectors {
@@ -545,7 +549,7 @@ func TestStatusScoping_CallerByStateTable(t *testing.T) {
 					assertCallerBlockSS(t, got, want)
 					assertRowsSS(t, got, want, adminRows)
 					assertUpgradeSS(t, got, prov.st, want.admin)
-					assertAdminOnlyConnectorFieldsSS(t, got, prov.st, want.admin, false)
+					assertAdminOnlyConnectorFieldsSS(t, got, prov.st, want.admin)
 				})
 			}
 		}
@@ -562,7 +566,7 @@ func assertEveryCallerSS(t *testing.T, got, prov availability.Status, st statusS
 		t.Errorf("path states {%q, %q}, want the provider's {%q, %q}", got.Query.State, got.Ingest.State, prov.Query.State, prov.Ingest.State)
 	}
 	if !reflect.DeepEqual(got.Supervisor, prov.Supervisor) || !reflect.DeepEqual(withoutAdminOnlySS(got.Connectors), withoutAdminOnlySS(prov.Connectors)) {
-		t.Errorf("supervisor %+v and connectors %+v, want the provider's %+v and %+v (request counts and DM-list poster IDs aside)", got.Supervisor, got.Connectors, prov.Supervisor, prov.Connectors)
+		t.Errorf("supervisor %+v and connectors %+v, want the provider's %+v and %+v (Credentials, Tenant and purge aside)", got.Supervisor, got.Connectors, prov.Supervisor, prov.Connectors)
 	}
 	if (got.Upgrade == nil) != (prov.Upgrade == nil) || (got.Upgrade != nil && got.Upgrade.InProgress != prov.Upgrade.InProgress) {
 		t.Errorf("upgrade %+v, want the provider's in-progress flag (%+v)", got.Upgrade, prov.Upgrade)
@@ -739,9 +743,7 @@ func modeStatusWantServedSS(stName string, prov availability.Status) []string {
 // carrying the request-accounting fields: the rate-limited flag, the
 // thread windows and the rescan window and period every caller
 // sees, and the Credentials with per-method request counts
-// and purge refusal/completion details that only admin sees; and a DM-list
-// warning, whose count every caller sees and whose poster IDs
-// only admin and open mode see.
+// and purge refusal/completion details that only admin sees.
 func withConnectorHealthSS(st availability.Status) availability.Status {
 	conns := make([]availability.ConnectorStatus, len(st.Connectors))
 	copy(conns, st.Connectors)
@@ -764,16 +766,12 @@ func withConnectorHealthSS(st availability.Status) availability.Status {
 			}
 		}
 		conns[i].CredentialCount, conns[i].CredentialsFailing = fixture.CredentialCount, fixture.CredentialsFailing
-		conns[i].DMListWarning = &availability.ConnectorDMListWarning{BotCount: 2, PosterIDs: []string{
-			testkit.JSONLPosterID(testkit.JSONLBotTwo), testkit.JSONLPosterID(testkit.JSONLGoneBot),
-		}}
 	}
 	st.Connectors = conns
 	return st
 }
 
-// withoutAdminOnlySS returns a copy of conns without Credentials, Tenant or purge and
-// each DM-list warning's poster IDs dropped (its count kept).
+// withoutAdminOnlySS returns a copy of conns without Credentials, Tenant or purge.
 func withoutAdminOnlySS(conns []availability.ConnectorStatus) []availability.ConnectorStatus {
 	out := make([]availability.ConnectorStatus, len(conns))
 	copy(out, conns)
@@ -781,19 +779,29 @@ func withoutAdminOnlySS(conns []availability.ConnectorStatus) []availability.Con
 		out[i].Credentials = nil
 		out[i].TenantID = ""
 		out[i].CutoverPurge = nil
-		if w := out[i].DMListWarning; w != nil {
-			out[i].DMListWarning = &availability.ConnectorDMListWarning{BotCount: w.BotCount}
-		}
 	}
 	return out
 }
 
 // assertAdminOnlyConnectorFieldsSS checks Credentials, Tenant and purge
-// withholding, including raw JSON, and the existing DM-list scoping.
-func assertAdminOnlyConnectorFieldsSS(t *testing.T, got, prov availability.Status, admin, open bool) {
+// withholding and the exact connector key set on the serialized status, so no
+// audience can receive a retired warning key that typed decoding would ignore.
+func assertAdminOnlyConnectorFieldsSS(t *testing.T, got, prov availability.Status, admin bool) {
 	t.Helper()
 	if len(got.Connectors) != len(prov.Connectors) || len(prov.Connectors) == 0 {
 		t.Fatalf("premise: %d connector entries, want the provider's %d (at least one)", len(got.Connectors), len(prov.Connectors))
+	}
+	whole := statusJSONV(t, got)
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(whole), &top); err != nil {
+		t.Fatal(err)
+	}
+	var entries []json.RawMessage
+	if err := json.Unmarshal(top[testkit.StatusFieldConnectors], &entries); err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != len(prov.Connectors) {
+		t.Fatalf("serialized connector count = %d, want %d", len(entries), len(prov.Connectors))
 	}
 	for i, c := range got.Connectors {
 		want := prov.Connectors[i].Credentials
@@ -803,16 +811,34 @@ func assertAdminOnlyConnectorFieldsSS(t *testing.T, got, prov availability.Statu
 		if !reflect.DeepEqual(c.Credentials, want) {
 			t.Errorf("connector %s Credentials %+v, want %+v", c.Name, c.Credentials, want)
 		}
-		raw, err := json.Marshal(c)
-		if err != nil {
-			t.Fatal(err)
-		}
+		raw := entries[i]
 		var fields map[string]json.RawMessage
 		if err := json.Unmarshal(raw, &fields); err != nil {
 			t.Fatal(err)
 		}
-		if _, legacy := fields[testkit.ConnectorFieldRequestCounts]; legacy {
-			t.Fatalf("connector %s has retired instance request_counts: %s", c.Name, raw)
+		for _, retired := range []string{testkit.ConnectorFieldRequestCounts, "dm_list_warning"} {
+			if _, present := fields[retired]; present {
+				t.Fatalf("connector %s has retired key %q", c.Name, retired)
+			}
+		}
+		// withConnectorHealthSS supplies a succeeded, rate-limited entry
+		// with Slack settings and Credential counts for every audience.
+		keys := testkit.ConnectorKeysSlackRateLimited
+		if admin {
+			keys = testkit.ConnectorKeysSlackRateLimitedAdmin
+			if prov.Connectors[i].TenantID != "" {
+				keys = testkit.ConnectorKeysWithTenant(keys)
+			}
+		}
+		wantKeys := slices.Clone(keys)
+		var gotKeys []string
+		for key := range fields {
+			gotKeys = append(gotKeys, key)
+		}
+		slices.Sort(gotKeys)
+		slices.Sort(wantKeys)
+		if !slices.Equal(gotKeys, wantKeys) {
+			t.Fatalf("connector %s keys = %v, want %v", c.Name, gotKeys, wantKeys)
 		}
 		if _, present := fields[testkit.ConnectorFieldCredentials]; present != admin {
 			t.Fatalf("connector %s credentials present = %t, admin = %t", c.Name, present, admin)
@@ -825,7 +851,6 @@ func assertAdminOnlyConnectorFieldsSS(t *testing.T, got, prov availability.Statu
 			t.Fatalf("connector %s purge = %+v, present = %t; want %+v", c.Name, c.CutoverPurge, present, wantPurge)
 		}
 		if !admin {
-			whole := statusJSONV(t, got)
 			for _, detail := range []string{testkit.ConnectorFieldCutoverPurge, testkit.CutoverPurgeFieldCompletedAt, prov.Connectors[i].CutoverPurge.Note} {
 				if detail != "" && strings.Contains(whole, detail) {
 					t.Fatal("non-admin status leaks a purge field or refusal note")
@@ -856,13 +881,6 @@ func assertAdminOnlyConnectorFieldsSS(t *testing.T, got, prov availability.Statu
 			if bytes.Contains(raw, []byte(testkit.CredentialFieldRequestCounts)) {
 				t.Fatalf("non-admin connector %s leaks request counts", c.Name)
 			}
-		}
-		wantWarning := prov.Connectors[i].DMListWarning
-		if !admin && !open {
-			wantWarning = &availability.ConnectorDMListWarning{BotCount: wantWarning.BotCount}
-		}
-		if !reflect.DeepEqual(c.DMListWarning, wantWarning) {
-			t.Errorf("connector %s DM-list warning %+v, want %+v", c.Name, c.DMListWarning, wantWarning)
 		}
 	}
 }

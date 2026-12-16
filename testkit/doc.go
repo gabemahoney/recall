@@ -156,16 +156,13 @@
 // (ingest.MessageRenderer) that logs each call, for core.WithRenderer;
 // FakeRenderingConnector is a FakeConnector with one, for the runner.
 // The fake also scripts the runner's optional hooks: rate-limit reports
-// (SetRateLimit), a cycle condition (SetCondition) and request counts
+// (SetRateLimit) and request counts
 // (WithFakeRequestCounts(clock, credential), AddRequests(credential, method,
 // at, count); each names its Credential, while CountedRequests totals every
 // request by method across Credentials, taken or not). TakeRequestCounts keeps
 // names distinct, including deliberately invalid names for rejection tests.
-// FakeReauthConnector
-// (NewFakeReauthConnector) adds the re-authentication hook,
-// FakeSelectingConnector (NewFakeSelectingConnector) adds the selection
-// view hook (ingest.ConversationSelector) and records every view, and
-// SetCallHook lets a test read state in the middle of a cycle.
+// FakeReauthConnector (NewFakeReauthConnector) adds the re-authentication
+// hook. SetCallHook lets a test read state in the middle of a cycle.
 // FakeExhaustiveConnector (NewFakeExhaustiveConnector) explicitly opts into
 // the one-time Cutover Purge; FakeExhaustiveReauthConnector combines it with
 // FakeReauthConnector. WithFakeExhaustiveListing and SetExhaustiveListing

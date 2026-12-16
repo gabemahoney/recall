@@ -41,13 +41,6 @@
 //
 // # Selection
 //
-// A connector that implements ingest.ConversationSelector is handed,
-// each cycle between StartCycle and Conversations, the selection view
-// (ingest.SelectionView): core's read of the instance's fresh current
-// members and their stored bot flags, judged on the core clock under
-// Settings.MembershipMaxAge. A view that cannot be built fails the cycle
-// as a failed Conversations does.
-//
 // A successful listing is the instance's included set exactly
 // (core.ConnectorInstance.SyncConversations): a conversation it omits is
 // no longer included, so it gets no membership refresh, poll or
@@ -105,41 +98,17 @@
 // against that conversation and the others continue. A Membership
 // failure that comes with a partial report applies the report's rows
 // and records the snapshot attempt as failed (see ingest.Connector).
-// An instance-wide failure (StartCycle, the selection view's build,
-// Conversations, the poster refresh, EndCycle) is recorded as the
-// instance's health; the first one in a cycle wins. A StartCycle,
-// selection view or Conversations failure also records a failed
+// An instance-wide failure (StartCycle, Conversations, the poster refresh,
+// EndCycle) is recorded as the instance's health; the first one in a cycle
+// wins. A StartCycle or Conversations failure also records a failed
 // membership snapshot for every included conversation, leaves
-// membership rows and included flags unchanged and ends the cycle. A
-// selection view that cannot be built (core's read of it failed) is
-// class internal.
+// membership rows and included flags unchanged and ends the cycle.
 // A purge persistence failure also ends the cycle, as internal, without
 // recording membership snapshots: recovery must finish before any such write.
 // Its report and health stay internal even if finalization discovers auth;
 // final Credential reports are still sampled and auth still schedules a retry.
 // Instances are independent: each has its own Runner, and one
 // instance's failure never reaches another.
-//
-// A connector that implements ingest.ConditionReporter may end a cycle
-// with a condition that is not a failure of it (for example a
-// configured conversation the source reports unavailable): it is
-// recorded as the instance's health state, below any instance-wide
-// failure and below backfilling (see "Health state"), and the cycle
-// still counts as successful, so it never makes the ingest path not
-// operational (a failure in one conversation never stops the
-// others).
-//
-// # List warning
-//
-// A connector that implements ingest.ListExclusionReporter is asked,
-// after EndCycle of a cycle whose listing succeeded and was recorded,
-// for the partners its listing left out only because an
-// operator-configured list does not name them. The cycle's health write
-// replaces the instance's stored list warning with them (as poster IDs
-// composed by core; none clears it). A cycle whose listing failed, or
-// that did not list (a StartCycle failure, a selection view that could
-// not be built, a wait to retry authentication), keeps the stored
-// warning. The partners are never logged and never reach health detail.
 //
 // # Health state
 //
@@ -148,13 +117,10 @@
 // a successful cycle, degraded when a Credential report is Failing; then
 // backfilling while any included conversation is
 // still backfilling (while any of an instance's conversations
-// is backfilling, the instance reports backfilling); the connector's
-// cycle condition (its class); rate_limited when the cycle met a rate
-// limit; and ok. Under backfilling, the cycle condition's detail is
-// still recorded as the health detail, so the condition is kept and is
-// reported as the state by the first cycle in which no conversation is
-// backfilling. The health's rate-limited flag is recorded separately,
-// so a rate limit stays visible under a state that outranks it.
+// is backfilling, the instance reports backfilling); rate_limited when
+// the cycle met a rate limit; and ok. The health's rate-limited flag is
+// recorded separately, so a rate limit stays visible under a state that
+// outranks it.
 //
 // # Authentication failures
 //
@@ -240,13 +206,6 @@ type Settings struct {
 	// PosterRefreshPeriod is how often a full poster refresh runs.
 	// Zero means every cycle. Must not be negative.
 	PosterRefreshPeriod time.Duration
-	// MembershipMaxAge is the deployment's effective membership_max_age:
-	// how old a conversation's last successful membership snapshot may
-	// be, on the core clock, for the selection view
-	// (ingest.SelectionView) to count its members. It is used only for a
-	// connector that implements ingest.ConversationSelector. Zero means
-	// core.DefaultMembershipMaxAge. Must not be negative.
-	MembershipMaxAge time.Duration
 }
 
 // Option tunes NewRunner.
@@ -329,11 +288,8 @@ func NewRunner(cc *core.ConnectorCore, instance string, conn ingest.Connector, s
 	if conn == nil {
 		return nil, errors.New("connector.NewRunner: nil connector")
 	}
-	if s.BackfillBudget < 0 || s.PosterRefreshPeriod < 0 || s.MembershipMaxAge < 0 {
-		return nil, errors.New("connector.NewRunner: backfill budget, poster refresh period and membership maximum age must not be negative")
-	}
-	if s.MembershipMaxAge == 0 {
-		s.MembershipMaxAge = core.DefaultMembershipMaxAge
+	if s.BackfillBudget < 0 || s.PosterRefreshPeriod < 0 {
+		return nil, errors.New("connector.NewRunner: backfill budget and poster refresh period must not be negative")
 	}
 	// The instance composes external IDs as the connector does, so the
 	// message path finds a reply's stored thread root.
@@ -383,9 +339,8 @@ type CycleReport struct {
 	// the recorded health state.
 	InstanceError error
 	// Aborted reports that the cycle ended early: an instance-wide
-	// failure of StartCycle or Conversations, a selection view that
-	// could not be built (class internal; no included flag changes), an
-	// auth failure (or a cycle waiting to retry authentication), or the
+	// failure of StartCycle or Conversations, an auth failure
+	// (or a cycle waiting to retry authentication), or the
 	// context ending, or a purge persistence failure.
 	Aborted bool
 	// Conversations are the included conversations' IDs, ascending.
@@ -414,17 +369,6 @@ type CycleReport struct {
 	PresenceDeleted int
 	// ConversationErrors are per-conversation failures, by ID.
 	ConversationErrors map[string]error
-	// Condition is the connector's cycle condition
-	// (ingest.ConditionReporter), or nil. It does not fail the cycle.
-	Condition error
-	// ListExclusionsTaken reports that the cycle took the connector's
-	// list exclusions (ingest.ListExclusionReporter): the connector
-	// implements it and the cycle's listing succeeded. The cycle's health
-	// then replaces the stored list warning with ListExcluded, the native
-	// poster IDs the connector reported; otherwise the stored warning is
-	// kept and ListExcluded is nil.
-	ListExclusionsTaken bool
-	ListExcluded        []string
 	// CredentialsTaken reports that the cycle sampled CredentialReporter
 	// after its last cycle method or Reauthenticate. Authentication-only
 	// waits leave it false, preserving the stored reports.
@@ -475,8 +419,8 @@ func (r *Runner) Cycle(ctx context.Context) CycleReport {
 			err = r.ci.ResumePurge(ctx)
 		}
 		if err != nil {
-			// No connector call has run, so keep its stored reports and
-			// listing warning; do not EndCycle or touch membership.
+			// No connector call has run, so keep its stored reports;
+			// do not EndCycle or touch membership.
 			r.abortPurge(ctx, &rep, err, false)
 			return rep
 		}
@@ -508,7 +452,7 @@ func (r *Runner) Cycle(ctx context.Context) CycleReport {
 		r.abort(ctx, &rep, err)
 		return rep
 	}
-	convs, err := r.listConversations(ctx)
+	convs, err := r.conn.Conversations(ctx)
 	// Keep only this successful call's answer, before another connector
 	// call can change its evidence. A failed listing supplies no evidence.
 	eligible := err == nil && hasPurge && exhaustive.ConversationsExhaustive()
@@ -519,7 +463,7 @@ func (r *Runner) Cycle(ctx context.Context) CycleReport {
 		// Finalize the connector before writing health: EndCycle can
 		// update its reports or discover an authentication failure.
 		r.instanceError(&rep, err)
-		r.endCycle(ctx, &rep, false)
+		r.endCycle(ctx, &rep)
 		r.abort(ctx, &rep, err)
 		return rep
 	}
@@ -581,7 +525,7 @@ func (r *Runner) Cycle(ctx context.Context) CycleReport {
 		r.backfill(ctx, &rep, ids, backfillDone, cursors)
 	}
 
-	r.endCycle(ctx, &rep, true)
+	r.endCycle(ctx, &rep)
 	if ctx.Err() != nil {
 		rep.Aborted = true
 		return rep
@@ -599,22 +543,6 @@ func (r *Runner) Cycle(ctx context.Context) CycleReport {
 	}
 	r.recordHealth(ctx, &rep, state)
 	return rep
-}
-
-// listConversations asks the connector for its included conversations.
-// A connector that implements ingest.ConversationSelector is first
-// handed this cycle's selection view, built at the core clock's now
-// under Settings.MembershipMaxAge; when the view cannot be built,
-// neither is called and the error is the listing's.
-func (r *Runner) listConversations(ctx context.Context) ([]ingest.Conversation, error) {
-	if sel, ok := r.conn.(ingest.ConversationSelector); ok {
-		view, err := r.ci.SelectionView(ctx, r.settings.MembershipMaxAge)
-		if err != nil {
-			return nil, err
-		}
-		sel.UseSelectionView(view)
-	}
-	return r.conn.Conversations(ctx)
 }
 
 // stopped reports that the cycle's work must stop: its context ended,
@@ -772,7 +700,7 @@ func (r *Runner) abortPurge(ctx context.Context, rep *CycleReport, err error, li
 	purgeErr := &ingest.Error{Class: ingest.ClassInternal, Detail: "cutover purge failed", Err: err}
 	r.instanceError(rep, purgeErr)
 	if listed {
-		r.endCycle(ctx, rep, true)
+		r.endCycle(ctx, rep)
 	}
 	// Finalization still detects auth for subsequent cycles and samples the
 	// final reports, but this cycle must expose the purge persistence failure.
@@ -810,23 +738,10 @@ func (r *Runner) abort(ctx context.Context, rep *CycleReport, err error) {
 }
 
 // endCycle calls EndCycle and records its failure as instance-wide,
-// then takes the connector's cycle condition (ingest.ConditionReporter)
-// and, when listed reports that the cycle's listing succeeded and was
-// recorded, its list exclusions (ingest.ListExclusionReporter), which
-// recordHealth writes.
-func (r *Runner) endCycle(ctx context.Context, rep *CycleReport, listed bool) {
+// then takes its final Credential reports, which recordHealth writes.
+func (r *Runner) endCycle(ctx context.Context, rep *CycleReport) {
 	if err := r.conn.EndCycle(ctx); err != nil {
 		r.instanceError(rep, err)
-	}
-	if cr, ok := r.conn.(ingest.ConditionReporter); ok {
-		if c := cr.CycleCondition(); c != nil {
-			rep.Condition = c
-			r.noteError(rep, c)
-		}
-	}
-	if lr, ok := r.conn.(ingest.ListExclusionReporter); ok && listed {
-		rep.ListExclusionsTaken = true
-		rep.ListExcluded = lr.ListExcluded()
 	}
 	r.takeCredentialReports(rep)
 }
@@ -850,25 +765,20 @@ func hasFailingCredential(reports []ingest.CredentialReport) bool {
 // recordHealth writes the instance's health (see "Health state" in the
 // package comment): the instance-wide failure's class and detail if
 // any; else degraded when a reported Credential is Failing, with no detail;
-// else backfilling when state is backfilling, with the cycle
-// condition's detail when there is one; else the cycle condition's
-// class and detail; else state, or rate_limited in place of ok when the
+// else backfilling when state is backfilling, with no detail;
+// else state, or rate_limited in place of ok when the
 // cycle met a rate limit. A cycle with no instance-wide failure is a
 // successful cycle. The rate-limited flag is the cycle's, whatever the
-// state. The list warning is replaced only when the cycle took the
-// connector's list exclusions (CycleReport.ListExclusionsTaken), whatever
-// the state; otherwise the stored one is kept.
+// state.
 func (r *Runner) recordHealth(ctx context.Context, rep *CycleReport, state string) {
 	limited, limit := r.limitState()
 	rep.RateLimited = limited
 	h := core.HealthReport{
-		State:               state,
-		FullPosterRefresh:   rep.PosterRefresh == PosterRefreshFull,
-		RateLimited:         limited,
-		ReplaceListExcluded: rep.ListExclusionsTaken,
-		ListExcluded:        rep.ListExcluded,
-		ReplaceCredentials:  rep.CredentialsTaken,
-		Credentials:         rep.Credentials,
+		State:              state,
+		FullPosterRefresh:  rep.PosterRefresh == PosterRefreshFull,
+		RateLimited:        limited,
+		ReplaceCredentials: rep.CredentialsTaken,
+		Credentials:        rep.Credentials,
 	}
 	switch {
 	case rep.InstanceError != nil:
@@ -880,15 +790,6 @@ func (r *Runner) recordHealth(ctx context.Context, rep *CycleReport, state strin
 		h.State = core.ConnectorStateDegraded
 		h.CycleSucceeded = true
 	case state == core.ConnectorStateBackfilling:
-		// Backfilling outranks the cycle condition, whose detail
-		// is kept so the condition stays recorded.
-		h.CycleSucceeded = true
-		if rep.Condition != nil {
-			h.Detail = ingest.HealthDetailOf(rep.Condition)
-		}
-	case rep.Condition != nil:
-		h.State = string(ingest.ClassOf(rep.Condition))
-		h.Detail = ingest.HealthDetailOf(rep.Condition)
 		h.CycleSucceeded = true
 	default:
 		h.CycleSucceeded = true

@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gabemahoney/recall/internal/config"
 	"github.com/gabemahoney/recall/internal/ingest"
 	"github.com/gabemahoney/recall/testkit"
 	"github.com/gabemahoney/recall/testkit/fakeslack"
@@ -113,20 +114,25 @@ func TestDMReaders_JoinedPartiesAndPosters(t *testing.T) {
 
 func TestDMReaders_HealthyPeerKeepsSharedMembershipFresh(t *testing.T) {
 	t.Parallel()
-	s := loadSlack(t, testkit.SlackOptions{Readers: testkit.SlackDMRosterReaders(), Fake: testkit.SlackDMListFake(), Cycles: 1})
+	h := testkit.Load(t, testkit.Options{Slack: &testkit.SlackOptions{Readers: testkit.SlackDMRosterReaders(), Fake: testkit.SlackDMListFake(), Cycles: 1}})
+	s := h.Slack
+	vis, err := config.ReadVisibilityConfig(h.StateDir)
+	if err != nil {
+		t.Fatalf("ReadVisibilityConfig: %v", err)
+	}
 	sharedBefore := snapshot(t, s, fakeslack.DMBotToBot)
 	exclusiveBefore := snapshot(t, s, fakeslack.DMBotPublic)
 	s.Fake.SetTokenFault(t, testkit.SecretsTokenKey, fakeslack.MethodUsersConversations, "", fakeslack.TokenFault{Status: http.StatusInternalServerError, Error: fakeslack.ErrInternal})
-	s.Clock.Advance(s.Settings.MembershipMaxAge + time.Minute)
+	s.Clock.Advance(vis.MembershipMaxAge + time.Minute)
 	start := len(s.Fake.Requests())
 	if rep := s.Cycle(t); rep.InstanceError != nil {
 		t.Fatal("healthy peer cycle failed")
 	}
 	shared := snapshot(t, s, fakeslack.DMBotToBot)
-	if !shared.Complete || !shared.LastAttemptOK || !shared.LastSuccessfulAt.After(sharedBefore.LastSuccessfulAt) || s.Clock.Now().Sub(shared.LastSuccessfulAt) >= s.Settings.MembershipMaxAge {
+	if !shared.Complete || !shared.LastAttemptOK || !shared.LastSuccessfulAt.After(sharedBefore.LastSuccessfulAt) || s.Clock.Now().Sub(shared.LastSuccessfulAt) >= vis.MembershipMaxAge {
 		t.Error("shared membership did not refresh successfully within the freshness window")
 	}
-	if got := snapshot(t, s, fakeslack.DMBotPublic); !reflect.DeepEqual(got, exclusiveBefore) || s.Clock.Now().Sub(got.LastSuccessfulAt) <= s.Settings.MembershipMaxAge {
+	if got := snapshot(t, s, fakeslack.DMBotPublic); !reflect.DeepEqual(got, exclusiveBefore) || s.Clock.Now().Sub(got.LastSuccessfulAt) <= vis.MembershipMaxAge {
 		t.Error("failed Reader's exclusive membership must remain unchanged and stale")
 	}
 	before := s.Fake.Total()
@@ -146,9 +152,14 @@ func TestDMReaders_RecheckEligibilityAfterListing(t *testing.T) {
 	for _, cause := range []string{"revoked", "not_in_channel", "channel_not_found"} {
 		t.Run(cause, func(t *testing.T) {
 			t.Parallel()
-			s := loadSlack(t, testkit.SlackOptions{Readers: testkit.SlackDMRosterReaders(), Fake: testkit.SlackDMListFake(), Cycles: 1})
+			h := testkit.Load(t, testkit.Options{Slack: &testkit.SlackOptions{Readers: testkit.SlackDMRosterReaders(), Fake: testkit.SlackDMListFake(), Cycles: 1}})
+			s := h.Slack
+			vis, err := config.ReadVisibilityConfig(h.StateDir)
+			if err != nil {
+				t.Fatalf("ReadVisibilityConfig: %v", err)
+			}
 			old := snapshot(t, s, fakeslack.DMNonBot)
-			s.Clock.Advance(s.Settings.MembershipMaxAge + time.Minute)
+			s.Clock.Advance(vis.MembershipMaxAge + time.Minute)
 			if err := s.Connector.StartCycle(t.Context()); err != nil {
 				t.Fatal("starting the Reader cycle failed")
 			}
@@ -176,7 +187,7 @@ func TestDMReaders_RecheckEligibilityAfterListing(t *testing.T) {
 			if s.Fake.Total() != before {
 				t.Error("IM eligibility checks made a request")
 			}
-			if snap := snapshot(t, s, fakeslack.DMNonBot); !reflect.DeepEqual(snap, old) || s.Clock.Now().Sub(snap.LastSuccessfulAt) <= s.Settings.MembershipMaxAge {
+			if snap := snapshot(t, s, fakeslack.DMNonBot); !reflect.DeepEqual(snap, old) || s.Clock.Now().Sub(snap.LastSuccessfulAt) <= vis.MembershipMaxAge {
 				t.Error("loss of the sole eligible listing freshened the stored DM snapshot")
 			}
 		})
@@ -194,6 +205,10 @@ func TestDMReaders_DeselectionPreservesStoredItems(t *testing.T) {
 				Slack:      &testkit.SlackOptions{Readers: testkit.SlackDMRosterReaders(), Fake: testkit.SlackDMListFake(), Clock: testkit.SlackPrepareClock(24 * time.Hour), Cycles: 1},
 			})
 			s := h.Slack
+			vis, err := config.ReadVisibilityConfig(h.StateDir)
+			if err != nil {
+				t.Fatalf("ReadVisibilityConfig: %v", err)
+			}
 			id := fakeslack.DMNonBot
 			old := snapshot(t, s, id)
 			count := s.StoredCount(t, id)
@@ -205,7 +220,7 @@ func TestDMReaders_DeselectionPreservesStoredItems(t *testing.T) {
 			} else {
 				s.RestartWithInstance(t, testkit.SlackReaders(testkit.SecretsTokenKeyOther))
 			}
-			s.Clock.Advance(s.Settings.MembershipMaxAge + time.Minute)
+			s.Clock.Advance(vis.MembershipMaxAge + time.Minute)
 			start := len(s.Fake.Requests())
 			if rep := s.Cycle(t); rep.InstanceError != nil {
 				t.Fatal("deselection cycle failed")

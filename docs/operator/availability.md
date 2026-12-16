@@ -97,13 +97,13 @@ In a connector deployment, status shows each enabled instance's health: its
 state (`ok`, `degraded`, `backfilling`, or an error class such as `auth` or
 `rate_limited`), the end of its last successful cycle, whether it is being
 rate limited and, for a Slack instance, its thread horizon and re-read
-window, its rescan window and rescan period, and its DM-list warning when it
-has one. Every caller sees `credential_count` (configured Credentials) and
+window, its rescan window and rescan period. Every caller sees
+`credential_count` (configured Credentials) and
 `credentials_failing` (those with a recorded Failing state), including zero
 failures. Instances without Credentials omit both. Only admin sees the
 `credentials` details, including poster identities and per-method request
-counts, the instance's Tenant, and the bots behind a DM-list warning. The
-fields are in
+counts, the instance's Tenant and Cutover Purge status. The fields and
+health precedence are in
 [Connector deployment status](../reference/status.md#connector-deployment-status).
 
 - **Partial Credential failure is `degraded`.** Usable Credentials keep
@@ -113,10 +113,8 @@ fields are in
   This connector state is separate from [degraded query modes](#connector-deployments-degraded-query-modes)
   and serve's [`started_degraded` startup flag](../reference/surfaces.md#supervisor-block).
 - **Backfilling is healthy.** An instance reports `backfilling` while any of
-  its conversations is still backfilling, unless an instance-wide failure
-  (`auth`, for example) or `degraded` takes precedence. `backfilling`
-  outranks `conversation_unavailable` and `rate_limited`;
-  `"rate_limited": true` shows whatever the state. Backfill alone never
+  its conversations is still backfilling, unless a higher-priority state
+  applies. Backfill alone never
   makes the ingest path `not_operational`: an instance with a recent
   successful cycle is healthy whatever its backfill state.
 - **Per-conversation progress is in the rows.** Each conversation a caller
@@ -130,19 +128,15 @@ fields are in
   [Reader states](#reader-states) explain hold recovery and its effect on
   ingest staleness.
 - **One unavailable conversation is healthy too.**
-  `conversation_unavailable` means a discovered conversation could not be
-  read; the instance's other conversations are read and its cycles still
-  succeed.
+  A `conversation_unavailable` error is recorded on that conversation;
+  it does not set the instance's health state or fail the cycle. Other
+  conversations are still read.
 - **A recovered connector panic records `internal`**, if the health write
   succeeds, preserving the last successful cycle. It does not itself make
   the ingest path `not_operational`; the five-minute staleness rule still
   applies. See
   [fault containment](serve.md#shutdown-and-fault-containment) for logging
   and retry behavior.
-- **A DM-list warning means `dm_bots_only` is hiding bots**, with their
-  count (their poster IDs for admin). It changes neither the instance's
-  state nor the ingest path; see
-  [DMs with bots](slack-connector.md#dms-with-bots).
 - **What does make the ingest path `not_operational`:** an enabled instance
   in `auth` error, or one with no successful cycle within 5 minutes. The
   texts are under [Reason strings](#reason-strings).

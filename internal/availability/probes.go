@@ -155,12 +155,6 @@ type ConnectorHealthRecord struct {
 	// Recorded and Credentials; core withholds the block from non-admins.
 	// A pointer preserves record comparability; aggregation copies its data.
 	CutoverPurge *ConnectorCutoverPurgeStatus
-
-	// DMListExcluded are the poster IDs behind the instance's DM-list
-	// warning, ascending; nil (or empty) when no bot is excluded. Only a
-	// recorded instance has them. A pointer, so the record stays
-	// comparable with ==.
-	DMListExcluded *[]string
 }
 
 // ConnectorProbeResult is the connector-health probe's outcome: the

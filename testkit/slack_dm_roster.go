@@ -52,8 +52,7 @@ func SlackConversationRef(native string) string {
 // SlackDMVisibility is the roster deployment's visibility.yaml: enforced,
 // the fixture humans listed in human_callers, and membership_max_age set to
 // maxAge when it is positive (the default otherwise). Use it as
-// Options.Visibility in-process (it then also sets the runner's
-// MembershipMaxAge) and as Serve.Visibility served.
+// Options.Visibility in-process and as Serve.Visibility served.
 func SlackDMVisibility(maxAge time.Duration) VisibilityFixture {
 	spec := VisibilitySpec{HumanCallers: []string{SlackPosterID(fakeslack.UserOwner), SlackPosterID(fakeslack.UserDMNonBot)}}
 	if maxAge > 0 {

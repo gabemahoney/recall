@@ -142,7 +142,6 @@ func TestRecordHealth_InvalidCredentialIdentityRejectsWholeWrite(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			err := ci.RecordHealth(t.Context(), core.HealthReport{
 				State: core.ConnectorStateDegraded, CycleSucceeded: true, FullPosterRefresh: true, RateLimited: true,
-				ReplaceListExcluded: true, ListExcluded: []string{testkit.ContractPosterNativeOther},
 				ReplaceCredentials: true, Credentials: []ingest.CredentialReport{
 					{Credential: testkit.SecretsTokenKey, State: ingest.CredentialStateAuth},
 					{Credential: testkit.SecretsTokenKeyOther, State: ingest.CredentialStateOK, NativePosterID: secret.Reveal() + tc.suffix},

@@ -107,22 +107,6 @@ behaves as described.
     completes it;
   - core decides the deletes, only inside the range
     ([ingester-core.md, Presence-derived deletes](ingester-core.md#presence-derived-deletes)).
-- **`ingest.ConversationSelector`**: for a connector that selects
-  conversations from `recall`'s membership data. Each cycle, after
-  `StartCycle`, the runner calls `UseSelectionView` with an
-  `ingest.SelectionView`, then `Conversations`. The view carries `At` and
-  `MaxAge` (the core clock's time and the deployment's
-  `membership_max_age`), and every conversation of the instance, included or
-  not, with at least one fresh current member, in ascending ID order, each
-  member with its native ID and stored bot flag (`FlagUnknown` when no report
-  set it). "Fresh current member" is the read path's own predicate
-  ([read-path-visibility.md, The visible set](read-path-visibility.md#the-visible-set)): core builds
-  the view through `store.InstanceFreshMembers`, which shares one statement
-  with `store.FreshCurrentMemberships`, so selection and a caller's visible
-  set never judge freshness differently. The view is built before the
-  cycle's membership refresh, so it reflects earlier cycles (empty on a fresh
-  state's first cycle). Core hands it over because no connector may import
-  the store (§1.6).
 - **`ingest.MessageRenderer`**: for searchable text derived from raw text
   with the source's help (for example replacing poster references with
   current names). Core, handed it by `core.WithRenderer`, decides when
@@ -149,8 +133,6 @@ behaves as described.
 | --------- | ------ | ------------------------ | -------------- |
 | `ingest.Reauthenticator` | `Reauthenticate(ctx)` | Instead of a cycle, at most once per auth retry interval, after an `auth` failure | Obtain and check credentials afresh; a failure is an `*ingest.Error` whose detail never carries a credential. Without it, a full cycle is the retry |
 | `ingest.RateLimitObserver` | `ObserveRateLimits(report)` | Once, when the runner is built | The connector calls `report` each time the source asks it to slow down, before its own retry or deferral policy. Without it, only a `rate_limited` failure tells the runner |
-| `ingest.ConditionReporter` | `CycleCondition()` | Once per cycle, after `EndCycle` | A health condition that is not a failure, such as one configured conversation unavailable; its detail never names a conversation |
-| `ingest.ListExclusionReporter` | `ListExcluded()` | After `EndCycle`, only in a cycle whose listing succeeded and was recorded | Native poster IDs of partners an operator list left out of the listing whose conversation would otherwise be included (the list warning). Core replaces the stored warning with them; the IDs never reach health detail or a log |
 | `ingest.CredentialReporter` | `CredentialReports() []ingest.CredentialReport` | After the last cycle method or `Reauthenticate`, including failed cycles; never during an auth-only wait | One report per configured Credential, in configuration order; cannot fail and contains no Credential values |
 | `ingest.RequestCounter` | `TakeRequestCounts()` | At the end of every cycle, whatever its outcome, and when the loop stops | Requests sent since the last call (Credential configuration name, method, whole UTC minute, count), then forgotten. No conversation or Credential value |
 
@@ -163,16 +145,11 @@ before [atomic persistence with health](ingester-persistence.md#credential-tenan
 
 Slack implements `CredentialReporter`, `TenantBinder`, `ExhaustiveLister`,
 `ThreadTracker`, `MessageRenderer`, `Reauthenticator`, `RateLimitObserver` and
-`RequestCounter`. It does not implement `ConversationSelector`,
-`ConditionReporter` or `ListExclusionReporter`; those generic facilities remain
-available to other connectors. Reader behavior is in
+`RequestCounter`. Reader behavior is in
 [§1k](ingester-slack.md#1k-the-slack-connector).
 
 The five-minute auth retry interval is defined once as
 `ingest.AuthRetryInterval`, used by the generic runner and Slack Readers.
-
-`EndCycle` keeps its meaning: its failure is instance-wide. A condition goes
-through `CycleCondition`, so it never stops the cycle counting as successful.
 
 ### 1.2 The four outputs
 
@@ -302,7 +279,7 @@ echo the value. Detail:
 
 ## 1c. Connector persistence
 
-Connector state lives in migrations 007, 008, 011 to 014 and 022. Persistence
+Connector state lives in migrations 007, 008, 011 to 013 and 022. Persistence
 and lifetime rules:
 [ingester-persistence.md §1c](ingester-persistence.md#1c-connector-persistence).
 

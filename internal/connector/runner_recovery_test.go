@@ -2,7 +2,7 @@ package connector_test
 
 // Scope: the cycle runner's recovery rules and its
 // request accounting, driven with the testkit scripted fake connector
-// (with its optional re-auth, rate-limit, condition and request-count
+// (with its optional re-auth, rate-limit, Credential and request-count
 // hooks) and test clock over a real store:
 //
 //   - an auth failure from any call stops the rest of the cycle and
@@ -20,7 +20,6 @@ package connector_test
 //     the health state precedence with the flag always kept;
 //     a refused mark retried by the cycle's next report, and at most one
 //     mark written per cycle, also under concurrent reports;
-//   - a connector's cycle condition, which does not fail the cycle;
 //   - Credential reports sampled after the final connector call, kept
 //     during auth-only waits and mid-cycle marks, and degraded health;
 //     Tenant bindings retained through cycle health writes and marks;
@@ -147,38 +146,35 @@ func TestCycle_CredentialReportsFollowTheFinalConnectorCall(t *testing.T) {
 	sourceDown := ingest.NewError(ingest.ClassSourceUnavailable, "test: source down")
 	auth := authFailure("test: credentials refused at finalization")
 	full := fullCycleCalls(1)
-	full = append([]testkit.FakeCall{callStart, callView}, full[1:]...)
 	cases := []struct {
-		name      string
-		fail      testkit.FakeOp
-		selectErr bool
-		syncErr   bool
-		endAuth   bool
-		calls     []testkit.FakeCall
-		state     string
+		name    string
+		fail    testkit.FakeOp
+		syncErr bool
+		endAuth bool
+		calls   []testkit.FakeCall
+		state   string
 	}{
 		{name: "completed cycle", calls: full, state: core.ConnectorStateDegraded},
 		{name: "failed start", fail: testkit.FakeOpStartCycle, calls: []testkit.FakeCall{callStart}, state: string(ingest.ClassSourceUnavailable)},
-		{name: "failed listing", fail: testkit.FakeOpConversations, calls: []testkit.FakeCall{callStart, callView, callConvs, callEnd}, state: string(ingest.ClassSourceUnavailable)},
-		{name: "failed selection read", selectErr: true, calls: []testkit.FakeCall{callStart, callEnd}, state: string(ingest.ClassInternal)},
-		{name: "failed core listing", syncErr: true, calls: []testkit.FakeCall{callStart, callView, callConvs, callEnd}, state: string(ingest.ClassMalformedSource)},
+		{name: "failed listing", fail: testkit.FakeOpConversations, calls: []testkit.FakeCall{callStart, callConvs, callEnd}, state: string(ingest.ClassSourceUnavailable)},
+		{name: "failed core listing", syncErr: true, calls: []testkit.FakeCall{callStart, callConvs, callEnd}, state: string(ingest.ClassMalformedSource)},
 		{name: "failed posters", fail: testkit.FakeOpPosters, calls: full, state: string(ingest.ClassSourceUnavailable)},
 		{name: "failed end", fail: testkit.FakeOpEndCycle, calls: full, state: string(ingest.ClassSourceUnavailable)},
 		{name: "failed listing then auth at end", fail: testkit.FakeOpConversations, endAuth: true,
-			calls: []testkit.FakeCall{callStart, callView, callConvs, callEnd}, state: string(ingest.ClassAuth)},
+			calls: []testkit.FakeCall{callStart, callConvs, callEnd}, state: string(ingest.ClassAuth)},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			rig := testkit.NewConnectorRig(t)
 			initial := ingest.CredentialReport{Credential: testkit.SecretsTokenKey, State: ingest.CredentialStateOK}
-			fake := testkit.NewFakeSelectingConnector(testkit.WithFakeCredentialReports(initial))
-			seedTwoConversations(fake.FakeConnector)
+			fake := testkit.NewFakeConnector(testkit.WithFakeCredentialReports(initial))
+			seedTwoConversations(fake)
 			r := newRunner(t, rig, testkit.ContractInstance, fake, connector.Settings{BackfillBudget: time.Hour})
 			if _, err := fake.BindTenant(t.Context(), "cycle-tenant"); err != nil {
 				t.Fatal(err)
 			}
 			tenant := &store.ConnectorTenant{Instance: testkit.ContractInstance, TenantID: "cycle-tenant", BoundAt: rig.Clock.Now()}
-			goodAt := caughtUp(t, rig, r, fake.FakeConnector)
+			goodAt := caughtUp(t, rig, r, fake)
 			before := health(t, r.Instance())
 			prior := recordedCredentials(t, rig, testkit.ContractInstance)
 			final := []ingest.CredentialReport{
@@ -195,9 +191,6 @@ func TestCycle_CredentialReportsFollowTheFinalConnectorCall(t *testing.T) {
 			if tc.endAuth {
 				fake.SetError(testkit.FakeOpEndCycle, "", auth)
 			}
-			if tc.selectErr {
-				execSQL(t, rig, `ALTER TABLE memberships RENAME TO memberships_hidden_by_test`)
-			}
 			if tc.syncErr {
 				fake.SetConversations(testkit.FakeConversation(""))
 			}
@@ -205,9 +198,6 @@ func TestCycle_CredentialReportsFollowTheFinalConnectorCall(t *testing.T) {
 			fake.SetCallHook(func(c testkit.FakeCall) {
 				if c.Op != last {
 					return
-				}
-				if tc.selectErr {
-					execSQL(t, rig, `ALTER TABLE memberships_hidden_by_test RENAME TO memberships`)
 				}
 				assertRecordedCredentials(t, rig, prior)
 				if got := recordedTenant(t, rig, testkit.ContractInstance); !reflect.DeepEqual(got, tenant) {
@@ -828,17 +818,13 @@ func TestCycle_RateLimitedFetchMovesNoCursor(t *testing.T) {
 
 // TestCycle_HealthStatePrecedenceKeepsTheRateLimitFlag pins the state a
 // cycle records: an instance-wide failure, then degraded, then backfilling,
-// then the connector's cycle condition, then rate_limited, then ok. The
-// rate-limited flag is the cycle's whatever the state. While
-// backfilling outranks a condition, the condition's detail is the
-// health detail and the report still carries the condition; once no
-// conversation backfills, the condition is the state. A condition is
-// not a failure: the cycle is stamped successful and the ingest path
-// stays operational. An instance-wide rate_limited failure marks the
-// instance like a report.
+// then rate_limited, then ok. The rate-limited flag is the cycle's whatever
+// the state. Degraded and backfilling have no error detail and, like a
+// reported rate limit, keep a successful cycle and operational ingest.
+// An instance-wide rate_limited failure marks the instance like a report
+// but keeps its failure detail and does not stamp success.
 func TestCycle_HealthStatePrecedenceKeepsTheRateLimitFlag(t *testing.T) {
 	failure := ingest.NewError(ingest.ClassSourceUnavailable, "test: source down")
-	condition := ingest.NewError(ingest.ClassConversationUnavailable, "test: a configured conversation is unavailable")
 	limit := &ingest.Error{Class: ingest.ClassRateLimited, RetryAfter: 30 * time.Second}
 	postersLimited := &ingest.Error{Class: ingest.ClassRateLimited, Detail: "test: posters limited"}
 	partial := []ingest.CredentialReport{
@@ -846,19 +832,19 @@ func TestCycle_HealthStatePrecedenceKeepsTheRateLimitFlag(t *testing.T) {
 		{Credential: testkit.SecretsTokenKeyOther, State: ingest.CredentialStateOK},
 	}
 	cases := []struct {
-		name                         string
-		failure, condition, reported *ingest.Error
-		postersErr                   *ingest.Error
-		backfilling                  bool
-		want                         *ingest.Error // the state's class and detail; nil: wantState and wantDetail
-		wantState, wantDetail        string
-		wantFlag, wantSuccess        bool
-		credentials                  []ingest.CredentialReport
-		noReporter                   bool
+		name                  string
+		failure, reported     *ingest.Error
+		postersErr            *ingest.Error
+		backfilling           bool
+		want                  *ingest.Error // the state's class and detail; nil: wantState with empty detail
+		wantState             string
+		wantFlag, wantSuccess bool
+		credentials           []ingest.CredentialReport
+		noReporter            bool
 	}{
-		{name: "an instance-wide failure outranks everything", failure: failure, condition: condition, reported: limit, backfilling: true,
+		{name: "an instance-wide failure outranks everything", failure: failure, reported: limit, backfilling: true,
 			want: failure, wantFlag: true, credentials: partial},
-		{name: "degraded outranks backfill condition and rate limit", condition: condition, reported: limit, backfilling: true,
+		{name: "degraded outranks backfill and rate limit", reported: limit, backfilling: true,
 			wantState: core.ConnectorStateDegraded, wantFlag: true, wantSuccess: true, credentials: partial},
 		{name: "degraded alone", wantState: core.ConnectorStateDegraded, wantSuccess: true, credentials: partial},
 		{name: "all Credentials failing with the connector's instance error", failure: authFailure("test: no usable reader"), reported: limit,
@@ -873,11 +859,6 @@ func TestCycle_HealthStatePrecedenceKeepsTheRateLimitFlag(t *testing.T) {
 			}},
 		{name: "a request counter without a CredentialReporter", wantState: core.ConnectorStateOK, wantSuccess: true,
 			credentials: partial, noReporter: true},
-		{name: "backfilling outranks the condition and the limit, keeping the condition's detail", condition: condition, reported: limit,
-			backfilling: true, wantState: core.ConnectorStateBackfilling, wantDetail: condition.HealthDetail(), wantFlag: true, wantSuccess: true},
-		{name: "with no conversation backfilling the condition outranks the limit", condition: condition, reported: limit,
-			want: condition, wantFlag: true, wantSuccess: true},
-		{name: "the condition alone", condition: condition, want: condition, wantSuccess: true},
 		{name: "backfilling outranks the limit", reported: limit, backfilling: true,
 			wantState: core.ConnectorStateBackfilling, wantFlag: true, wantSuccess: true},
 		{name: "the limit alone", reported: limit, want: limit, wantFlag: true, wantSuccess: true},
@@ -896,7 +877,6 @@ func TestCycle_HealthStatePrecedenceKeepsTheRateLimitFlag(t *testing.T) {
 			if tc.postersErr != nil {
 				fake.SetError(testkit.FakeOpPosters, "", tc.postersErr)
 			}
-			fake.SetCondition(tc.condition)
 			fake.SetRateLimit(testkit.FakeOpMembership, convA, tc.reported)
 			if tc.credentials != nil {
 				fake.SetCredentialReports(tc.credentials...)
@@ -920,7 +900,7 @@ func TestCycle_HealthStatePrecedenceKeepsTheRateLimitFlag(t *testing.T) {
 			}
 			rep := r.Cycle(context.Background())
 
-			wantState, wantDetail := tc.wantState, tc.wantDetail
+			wantState, wantDetail := tc.wantState, ""
 			if tc.want != nil {
 				wantState, wantDetail = string(ingest.ClassOf(tc.want)), tc.want.HealthDetail()
 			}
@@ -947,15 +927,14 @@ func TestCycle_HealthStatePrecedenceKeepsTheRateLimitFlag(t *testing.T) {
 					t.Fatal("connector without TenantBinder bound a Tenant")
 				}
 			}
-			if tc.condition != nil && (!errors.Is(rep.Condition, tc.condition) || (tc.failure == nil && rep.InstanceError != nil)) {
-				t.Fatalf("report condition %v, instance error %v; want the condition, not as a failure", rep.Condition, rep.InstanceError)
+			if (rep.InstanceError == nil) != tc.wantSuccess {
+				t.Fatalf("instance error %v, want successful cycle = %v", rep.InstanceError, tc.wantSuccess)
 			}
 			if got := ingestPath(t, rig, r.Instance()); (got == operational) != tc.wantSuccess {
 				t.Fatalf("ingest path %+v, want operational = %v", got, tc.wantSuccess)
 			}
 			if wantState == core.ConnectorStateDegraded {
 				fake.SetCredentialReports(ingest.CredentialReport{Credential: testkit.SecretsTokenKey, State: ingest.CredentialStateOK})
-				fake.SetCondition(nil)
 				fake.SetRateLimit(testkit.FakeOpMembership, convA, nil)
 				rig.Clock.Advance(time.Minute)
 				r.Cycle(context.Background())
@@ -975,12 +954,11 @@ func TestCycle_HealthStatePrecedenceKeepsTheRateLimitFlag(t *testing.T) {
 // TestCycle_MidCycleRateLimitKeepsAStateThatOutranksIt: the mark a
 // rate-limit report writes mid-cycle sets the flag and turns no health
 // or ok into rate_limited with the limit's detail; any other recorded
-// state (an error, a condition, backfilling) is kept with its detail.
+// state (an error or backfilling) is kept with its detail.
 // The last successful cycle is left as it was.
 func TestCycle_MidCycleRateLimitKeepsAStateThatOutranksIt(t *testing.T) {
 	limit := &ingest.Error{Class: ingest.ClassRateLimited, RetryAfter: 30 * time.Second}
 	failure := ingest.NewError(ingest.ClassSourceUnavailable, "test: source down")
-	condition := ingest.NewError(ingest.ClassConversationUnavailable, "test: a configured conversation is unavailable")
 	cases := []struct {
 		name       string
 		prior      func(f *testkit.FakeConnector) // nil: no cycle before
@@ -993,8 +971,6 @@ func TestCycle_MidCycleRateLimitKeepsAStateThatOutranksIt(t *testing.T) {
 		{"backfilling", func(*testkit.FakeConnector) {}, 0, core.ConnectorStateBackfilling, ""},
 		{"an error state", func(f *testkit.FakeConnector) { f.SetError(testkit.FakeOpEndCycle, "", failure) },
 			time.Hour, string(ingest.ClassSourceUnavailable), failure.HealthDetail()},
-		{"a condition", func(f *testkit.FakeConnector) { f.SetCondition(condition) },
-			time.Hour, string(ingest.ClassConversationUnavailable), condition.HealthDetail()},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1094,33 +1070,23 @@ func TestCycle_PurgeInterruptedPrefixRecoversBeforeSource(t *testing.T) {
 	f = testkit.NewFakeExhaustiveConnector() // no exhaustive evidence in this process
 	f.SetConversations(testkit.FakeConversation(convA))
 	appendMessages(f.FakeConnector, convA, userA, 1, 1)
-	selected := withPurgeSelection(f)
 	observed := 0
 	f.SetCallHook(func(call testkit.FakeCall) {
-		if call.Op == testkit.FakeOpStartCycle || call.Op == testkit.FakeOpUseSelectionView || call.Op == testkit.FakeOpConversations {
+		if call.Op == testkit.FakeOpStartCycle || call.Op == testkit.FakeOpConversations {
 			observed++
 			p := runnerPurge(t, ci)
 			if p.State != core.ConnectorPurgeDone || p.ConversationCount != prefix.ConversationCount || p.FixedAt != prefix.FixedAt {
 				t.Fatalf("source before durable recovery: %+v", p)
 			}
 			requirePurgeRefs(t, rig, false)
-			if _, ok := includedFlags(t, ci)[c]; ok {
-				t.Fatal("unfinished conversation reached selection/source work")
+			if got := includedFlags(t, ci); !reflect.DeepEqual(got, map[string]bool{convA: true}) {
+				t.Fatalf("conversations before source work = %v, want only retained A", got)
 			}
 		}
 	})
-	requirePurgeCycleOK(t, newRunner(t, rig, testkit.ContractInstance, selected, connector.Settings{BackfillBudget: time.Hour}).Cycle(t.Context()))
-	if observed != 3 {
-		t.Fatalf("source order observations=%d, want StartCycle, selection and listing", observed)
-	}
-	views := selected.selector.TakeViews()
-	if len(views) != 1 {
-		t.Fatalf("selection views=%d", len(views))
-	}
-	for _, conv := range views[0].Conversations {
-		if conv.ID != convA {
-			t.Fatal("selection included a purged conversation")
-		}
+	requirePurgeCycleOK(t, newRunner(t, rig, testkit.ContractInstance, f, connector.Settings{BackfillBudget: time.Hour}).Cycle(t.Context()))
+	if observed != 2 {
+		t.Fatalf("source order observations=%d, want StartCycle and listing", observed)
 	}
 }
 

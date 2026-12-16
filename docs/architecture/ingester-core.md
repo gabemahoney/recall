@@ -15,8 +15,7 @@ connector, so every connector is driven the same way.
 - **The cycle runner**, [`internal/connector`](../../internal/connector/runner.go).
   One `connector.Runner` per instance, from `connector.NewRunner` with the
   connector core, instance name, connector and `connector.Settings`
-  (`BackfillBudget`, `PosterRefreshPeriod`, and `MembershipMaxAge` for the
-  selection view, zero meaning `core.DefaultMembershipMaxAge`, 15 minutes).
+  (`BackfillBudget` and `PosterRefreshPeriod`).
   It owns the cycle order, the backfill budget, the choice of poster refresh
   and failure isolation. `Runner.Run` runs a cycle every interval, start to
   start on the core clock; an overrunning cycle is followed at once by the
@@ -28,7 +27,7 @@ connector, so every connector is driven the same way.
   `connector_posters.go`). Every store effect of a cycle goes through it, so
   the runner needs no store access.
 - **The clock.** `core.Clock` stamps every observation, and the runner's
-  budget, refresh period and interval and the view's freshness use it too.
+  budget, refresh period and interval use it too.
   Production uses `core.WallClock`; tests inject one with
   `core.WithConnectorClock`.
 - **The connector** reads its source and reports the present
@@ -58,9 +57,9 @@ Before source work or an authentication-retry wait, finish any running
 
 Each cycle of one instance, in order:
 
-1. **Listing, purge, membership and posters.** `StartCycle`; for a selector,
-   `UseSelectionView`; then `Conversations`, whose list becomes the included
-   set. Fix an eligible purge and finish it before refreshing membership.
+1. **Listing, purge, membership and posters.** `StartCycle`, then
+   `Conversations`, whose list becomes the included set. Fix an eligible
+   purge and finish it before refreshing membership.
    A membership refresh for every included conversation in ascending ID
    order (a partial report with an error is applied and its attempt recorded
    as failed). Then a poster refresh:
@@ -81,11 +80,9 @@ Each cycle of one instance, in order:
    progress, or the budget is spent. A conversation with no state starts at
    an empty cursor and is backfill-complete at its first `CaughtUp`, polled
    from the next cycle.
-4. **End.** `EndCycle`, the cycle condition and eligible list exclusions,
-   Credential reports, then health and request counts. A cycle stopped by
-   `auth` still finalizes (`EndCycle` and the condition too, unless
-   `StartCycle` was refused). Listing and selection failures also finalize
-   before the health write.
+4. **End.** `EndCycle`, Credential reports, then health and request counts.
+   A cycle stopped by `auth` still calls `EndCycle` unless `StartCycle`
+   failed. Listing failures also finalize before the health write.
 
 For a `CredentialReporter`, sampling follows the last cycle method, even on
 failure. Failed `StartCycle` or `Reauthenticate` is sampled immediately;
@@ -176,10 +173,9 @@ healthy Readers ([Reader listings](ingester-slack.md#which-conversations)).
   [Cutover Purge](#cutover-purge) retains its own lifetime rules.
 - **Its items become admin-only once its membership is stale**, since its
   snapshot is no longer refreshed
-  ([read-path-visibility.md, Admin-only](read-path-visibility.md#admin-only)); it also leaves the
-  selection view then.
-- **A failed listing changes nothing.** A failing `Conversations` or
-  selection view fails the cycle before the sync.
+  ([read-path-visibility.md, Admin-only](read-path-visibility.md#admin-only)).
+- **A failed listing changes no included flag.** A failing `Conversations`
+  or an invalid list cannot replace the included set.
 - **Listing a retained conversation again resumes it** from its stored cursor,
   with nothing fetched twice. A never-listed conversation leaves no record.
 
@@ -289,10 +285,9 @@ its own recovered loop, [ingester-serve.md §1j](ingester-serve.md#isolation-and
 | ------- | ---------------- | ------------------- |
 | Purge initialization, fixing/refusal, deletion or completion | Health `internal`; no failed membership snapshots | This instance stops; next cycle retries from durable state |
 | Any call failing with `auth` | Outside a purge failure, health `auth` with the connector's detail and a failed snapshot for every included conversation not yet refreshed, rows unchanged | The cycle stops; later cycles wait to retry (below) |
-| `StartCycle`, building the selection view (`internal`), or `Conversations` (including an invalid list) | Health; a failed snapshot for every stored included conversation; no included flag changes | The cycle stops; `EndCycle` still runs after a view or listing failure |
+| `StartCycle` or `Conversations` (including an invalid list) | Health; a failed snapshot for every stored included conversation; no included flag changes | The cycle stops; `EndCycle` still runs after a listing failure |
 | The poster refresh (call, applying reports, or listing known posters) | Health set to the class; no report applied; observed set kept; a failed full refresh is not counted | The rest runs; not successful |
 | `EndCycle` | Health class and detail follow the failure precedence below | Work done stands; not successful |
-| A cycle condition | Health state set to it unless an instance-wide failure, `degraded` or `backfilling` outranks it | None: still successful |
 | `Membership` with no report, or an invalid report | That conversation's failed snapshot attempt; rows unchanged | Others continue |
 | `Membership` with a partial report | The rows applied; a failed attempt recorded, last successful snapshot unchanged | Others continue |
 | `Fetch`, an invalid message, a render-step error, a failed presence report, or a store failure on a page | That conversation's last error class; cursor unchanged | That conversation is skipped for the rest of the cycle |
@@ -308,9 +303,8 @@ that applies:
    the first);
 2. `degraded`, when a reported Credential is Failing;
 3. `backfilling`, while any included conversation is backfilling;
-4. the cycle condition's class and detail;
-5. `rate_limited`, when the cycle met a rate limit;
-6. `ok`.
+4. `rate_limited`, when the cycle met a rate limit;
+5. `ok`.
 
 `degraded` is successful and records no detail; Credential reports explain the
 partial failure. When every non-duplicate Credential is Failing, the connector
@@ -318,10 +312,8 @@ must return the instance-wide failure itself; the runner never infers its
 class from reports. A connector without `CredentialReporter` never becomes
 `degraded` and retains its existing behavior.
 
-Under `backfilling` the condition's detail is still stored. The rate-limited
-flag is stored beside the state, so it stays visible under any state. A cycle
-whose listing succeeded and was recorded replaces the list warning, whatever
-the state. A cycle with no instance-wide failure is successful and stamps the
+The rate-limited flag is stored beside the state, so it stays visible under
+any state. A cycle with no instance-wide failure is successful and stamps the
 last successful cycle; a successful full refresh stamps its own time. A gate
 refusal does not change health.
 

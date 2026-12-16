@@ -442,20 +442,6 @@ func TestConversations_ReaderRoutingStableAcrossRebuilds(t *testing.T) {
 	}
 }
 
-func TestConversations_RetiredSlackInterfaces(t *testing.T) {
-	t.Parallel()
-	var c any = (*slackconn.Connector)(nil)
-	if _, ok := c.(ingest.ConditionReporter); ok {
-		t.Error("Slack still implements ConditionReporter")
-	}
-	if _, ok := c.(ingest.ListExclusionReporter); ok {
-		t.Error("Slack still implements ListExclusionReporter")
-	}
-	if _, ok := c.(ingest.ConversationSelector); ok {
-		t.Error("Slack still implements ConversationSelector")
-	}
-}
-
 func TestConversations_ExhaustiveEmptyListing(t *testing.T) {
 	t.Parallel()
 	sc := fakeslack.BotScenario()

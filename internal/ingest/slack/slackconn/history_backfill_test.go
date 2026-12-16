@@ -693,7 +693,12 @@ func TestBackfill_CappedLoadKeepsMembershipFresh(t *testing.T) {
 	o.Readers = testkit.SlackChannelReaders()
 	o.Settings.BackfillBudget = slackconn.RateWindow
 	o.Settings.PosterRefreshPeriod = 0 // include full directory work in every cycle
-	s := loadSlack(t, o)
+	h := testkit.Load(t, testkit.Options{Slack: &o})
+	s := h.Slack
+	vis, err := config.ReadVisibilityConfig(h.StateDir)
+	if err != nil {
+		t.Fatalf("ReadVisibilityConfig: %v", err)
+	}
 	for _, ch := range channels {
 		for _, reader := range o.Readers {
 			s.Fake.AddMember(t, ch, reader.UserID)
@@ -734,9 +739,9 @@ func TestBackfill_CappedLoadKeepsMembershipFresh(t *testing.T) {
 		time.Duration(replyPages+2)*o.RequestClockStep + time.Second
 	otherWorkBound := fetchBound + 2*slackconn.RateWindow
 	cycleBound := otherWorkBound + o.Settings.BackfillBudget + fetchBound
-	if max(config.DefaultConnectorCycleInterval, cycleBound) >= s.Settings.MembershipMaxAge {
+	if max(config.DefaultConnectorCycleInterval, cycleBound) >= vis.MembershipMaxAge {
 		t.Fatalf("workload exceeds freshness envelope: interval %v, cycle bound %v, max age %v",
-			config.DefaultConnectorCycleInterval, cycleBound, s.Settings.MembershipMaxAge)
+			config.DefaultConnectorCycleInterval, cycleBound, vis.MembershipMaxAge)
 	}
 	lastStamp := map[string]time.Time{}
 	refreshes := map[string][]time.Time{}
@@ -752,7 +757,7 @@ func TestBackfill_CappedLoadKeepsMembershipFresh(t *testing.T) {
 		for _, ch := range channels {
 			snap := snapshot(t, s, ch)
 			age := now.Sub(snap.LastSuccessfulAt)
-			if !snap.Complete || !snap.LastAttemptOK || snap.LastSuccessfulAt.IsZero() || age < 0 || age >= s.Settings.MembershipMaxAge {
+			if !snap.Complete || !snap.LastAttemptOK || snap.LastSuccessfulAt.IsZero() || age < 0 || age >= vis.MembershipMaxAge {
 				t.Fatalf("%s: snapshot %+v at %v, age %v; want fresh throughout backfill", ch, snap, now, age)
 			}
 			maxAge = max(maxAge, age)
@@ -960,5 +965,5 @@ func TestBackfill_CappedLoadKeepsMembershipFresh(t *testing.T) {
 		t.Fatal("other requests interleaved with the long thread Fetch")
 	}
 	t.Logf("backfill cycles %d; time-boundary observations %d; maximum membership age %v; cycle bound %v < max age %v",
-		backfillCycles, samples, maxAge, cycleBound, s.Settings.MembershipMaxAge)
+		backfillCycles, samples, maxAge, cycleBound, vis.MembershipMaxAge)
 }

@@ -317,7 +317,6 @@ func TestConnectorTenant_SnapshotKeepsTenantWithItsHealthGeneration(t *testing.T
 	health := store.ConnectorHealth{
 		Instance: tenant.Instance, State: u.State, ErrorDetail: u.ErrorDetail,
 		LastSuccessfulCycleAt: u.LastSuccessfulCycleAt, LastFullPosterRefreshAt: u.LastFullPosterRefreshAt,
-		ListExcluded: u.ListExcluded,
 	}
 	want := []store.ConnectorStatusSnapshot{{Instance: tenant.Instance, Health: &health, Credentials: u.Credentials, Tenant: &tenant}}
 	if !reflect.DeepEqual(readCredentialStatus(t, h.Store), want) {

@@ -32,26 +32,6 @@ Reading a conversation does not grant every caller access to it. Admin
 access, declared-bot access and the privacy limits of poster records are
 explained in [What a declared bot sees](visibility.md#what-a-declared-bot-sees).
 
-<a id="dms-with-bots"></a>
-
-### DM-list warning
-
-**The DM-list warning.** When `dm_bots_only` leaves out bots whose DM would
-otherwise be read, status shows a DM-list warning on the instance. Every
-caller sees the number of bots left out (`DM_LIST_WARNING_BOTS` in the
-table, `dm_list_warning.bot_count` in JSON); only admin sees which bots
-(`DM_LIST_EXCLUDED_POSTER`, `dm_list_warning.poster_ids`). The warning does
-not change the instance's state; it updates after each cycle whose DM
-listing succeeds, and a bot not on `dm_bots_add` that leaves every
-allowlisted channel stops counting two cycles later. Either add the bot to `dm_bots_only` and
-restart serve, or accept the exclusion and leave the warning. A bot in no
-allowlisted channel and on neither list, such as an integration bot the
-owner talks to directly, is left out with no warning: add it to
-`dm_bots_add` to read its DM. The fields are in
-[Connector deployment status](../reference/status.md#connector-deployment-status),
-and reading the warning in
-[Connector health and backfilling](availability.md#connector-health-and-backfilling).
-
 ## Thread replies: the horizon and D
 
 The backfill reads each conversation's full history and every thread's

@@ -78,7 +78,7 @@ type StatusProvider interface {
 //   - admin: a caller block (admin), every included conversation's row
 //     with lag, the upgrade and Catch-Up done and total counts, and each connector
 //     instance's configured Credentials and their per-method request counts,
-//     Tenant ID, Cutover Purge and the poster IDs behind its DM-list warning;
+//     Tenant ID and Cutover Purge;
 //   - accepted: a caller block with its poster ID, current name and
 //     visible-conversation count (the number of rows shown, with the
 //     fixed warning at zero), and the rows of its visible set;
@@ -192,10 +192,7 @@ func (aud StatusAudience) scope(st availability.Status) availability.Status {
 //   - each connector instance loses its Tenant ID (the key is absent),
 //     independently of whether it has Credentials or recorded health;
 //   - each connector instance loses its whole Cutover Purge block, including
-//     its state, refusal note, count and completion time;
-//   - each connector instance's DM-list warning loses its poster IDs
-//     (availability.ConnectorDMListWarning.PosterIDs: the key is
-//     absent). The warning and its bot count stay.
+//     its state, refusal note, count and completion time.
 //
 // Every other field is returned as is. The progress blocks and the
 // connector block are replaced rather than written through, and the
@@ -208,9 +205,6 @@ func withholdAdminOnly(st availability.Status, openMode bool) availability.Statu
 			conns[i].Credentials = nil
 			conns[i].TenantID = ""
 			conns[i].CutoverPurge = nil
-			if w := conns[i].DMListWarning; w != nil && !openMode {
-				conns[i].DMListWarning = &availability.ConnectorDMListWarning{BotCount: w.BotCount}
-			}
 		}
 		st.Connectors = conns
 	}

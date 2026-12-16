@@ -486,11 +486,6 @@ const (
 	// ConnectorFieldRequestCounts names the retired instance-level key,
 	// for absence assertions. Counts now belong to each Credential.
 	ConnectorFieldRequestCounts = "request_counts"
-	// ConnectorFieldDMListWarning is the DM-list warning: present, for every caller, only when an operator's DM
-	// list leaves out at least one bot whose DM would otherwise be
-	// included; keys DMListWarningKeys, or DMListWarningKeysAdmin for
-	// admin.
-	ConnectorFieldDMListWarning = "dm_list_warning"
 )
 
 // Cutover Purge field names and lifecycle wire values. Match
@@ -513,27 +508,6 @@ var (
 	CutoverPurgeKeysRunning        = StatusKeysWith(CutoverPurgeKeysPending, CutoverPurgeFieldConversations)
 	CutoverPurgeKeysDone           = StatusKeysWith(CutoverPurgeKeysRunning, CutoverPurgeFieldCompletedAt)
 )
-
-// DM-list warning field names (the object at
-// ConnectorFieldDMListWarning). Match the json tags on
-// internal/availability.ConnectorDMListWarning.
-const (
-	// DMListWarningFieldBotCount is the number of bots left out, which
-	// every caller sees.
-	DMListWarningFieldBotCount = "bot_count"
-	// DMListWarningFieldPosterIDs are the left-out bots' poster IDs,
-	// admin-only: absent for every other audience, disabled mode
-	// included, because naming them would reveal that those DMs exist.
-	DMListWarningFieldPosterIDs = "poster_ids"
-)
-
-// DMListWarningKeys is the DM-list warning's key set for every caller
-// but admin: the count alone.
-var DMListWarningKeys = []string{DMListWarningFieldBotCount}
-
-// DMListWarningKeysAdmin is admin's DM-list warning key set: the count
-// and the poster IDs.
-var DMListWarningKeysAdmin = StatusKeysWith(DMListWarningKeys, DMListWarningFieldPosterIDs)
 
 // Credential entry field names. Match ConnectorCredentialStatus; the
 // list follows configuration order, never the set of stored names.
@@ -709,13 +683,6 @@ var (
 	ConnectorKeysSlackRateLimitedAdmin = ConnectorKeysWithCutoverPurge(StatusKeysWith(ConnectorKeysSlackRateLimited, ConnectorFieldCredentials))
 	ConnectorKeysSlackUnrecorded       = StatusKeysWith(StatusKeysWith(ConnectorKeysUnrecorded, ConnectorKeysSlackSettings...), ConnectorKeysCredentialCounts...)
 	ConnectorKeysSlackUnrecordedAdmin  = ConnectorKeysWithCutoverPurge(StatusKeysWith(ConnectorKeysSlackUnrecorded, ConnectorFieldCredentials))
-
-	// ConnectorKeysSlackDMListWarning is ConnectorKeysSlackSucceeded
-	// with the DM-list warning, which every caller sees (its inner keys
-	// are DMListWarningKeys); ConnectorKeysSlackDMListWarningAdmin adds
-	// Credentials and Cutover Purge and has DMListWarningKeysAdmin inside the warning.
-	ConnectorKeysSlackDMListWarning      = StatusKeysWith(ConnectorKeysSlackSucceeded, ConnectorFieldDMListWarning)
-	ConnectorKeysSlackDMListWarningAdmin = ConnectorKeysWithCutoverPurge(StatusKeysWith(ConnectorKeysSlackDMListWarning, ConnectorFieldCredentials))
 )
 
 // Connector ingest-path reasons, matching
@@ -759,14 +726,13 @@ var ConnectorTableColumns = []string{"CONNECTOR", "STATE", "LINE", "LAST_SUCCESS
 // Connector table column names beyond ConnectorTableColumns, in the
 // order the table shows them.
 const (
-	ConnectorTableColumnThreadHorizon     = "THREAD_HORIZON"
-	ConnectorTableColumnRereadWindow      = "REREAD_WINDOW"
-	ConnectorTableColumnRescanWindow      = "RESCAN_WINDOW"
-	ConnectorTableColumnRescanPeriod      = "RESCAN_PERIOD"
-	ConnectorTableColumnRateLimited       = "RATE_LIMITED"
-	ConnectorTableColumnDMListWarningBots = "DM_LIST_WARNING_BOTS"
-	ConnectorTableColumnCredentials       = "CREDENTIALS"
-	ConnectorTableColumnFailing           = "FAILING"
+	ConnectorTableColumnThreadHorizon = "THREAD_HORIZON"
+	ConnectorTableColumnRereadWindow  = "REREAD_WINDOW"
+	ConnectorTableColumnRescanWindow  = "RESCAN_WINDOW"
+	ConnectorTableColumnRescanPeriod  = "RESCAN_PERIOD"
+	ConnectorTableColumnRateLimited   = "RATE_LIMITED"
+	ConnectorTableColumnCredentials   = "CREDENTIALS"
+	ConnectorTableColumnFailing       = "FAILING"
 )
 
 // ConnectorTableWithCredentials appends the all-audience count columns to
@@ -809,23 +775,6 @@ var ConnectorTableColumnsRescan = StatusKeysWith(ConnectorTableColumns,
 // table that follows the connector table when some entry carries
 // request counts: one row per instance, Credential and method.
 var ConnectorRequestTableColumns = []string{"CONNECTOR", "KEY", "METHOD", "REQUESTS_LAST_60_MINUTES", "BUSIEST_MINUTE"}
-
-// ConnectorTableColumnsDMListWarning is the connector table header when
-// some entry carries a DM-list warning and no entry a rescan window or
-// period: ConnectorTableColumnsThreadWindows, then the warning's bot
-// count (ConnectorTableEmptyCell for an entry with none). Every caller's
-// table has it; a table with no warning keeps its columns.
-// ConnectorTableColumnsRescanDMListWarning is the same with the rescan
-// columns, as a served Slack instance's table shows it.
-var (
-	ConnectorTableColumnsDMListWarning       = StatusKeysWith(ConnectorTableColumnsThreadWindows, ConnectorTableColumnDMListWarningBots)
-	ConnectorTableColumnsRescanDMListWarning = StatusKeysWith(ConnectorTableColumnsRescan, ConnectorTableColumnDMListWarningBots)
-)
-
-// ConnectorDMListTableColumns is the header of the admin-only DM-list
-// table that follows the request table when some warning carries poster
-// IDs: one row per instance and excluded bot's poster ID.
-var ConnectorDMListTableColumns = []string{"CONNECTOR", "DM_LIST_EXCLUDED_POSTER"}
 
 // Supervisor heartbeat verdict wire values.
 const (

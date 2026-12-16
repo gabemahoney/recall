@@ -29,9 +29,8 @@ package testkit
 //     can tell the connector's composition from the core's default.
 //   - The optional runner hooks of the contract: SetRateLimit makes a
 //     method report a rate limit to the runner's observer
-//     (ingest.RateLimitObserver) as it is called, SetCondition scripts
-//     the cycle's condition (ingest.ConditionReporter), and
-//     WithFakeRequestCounts counts every contract call as one request of
+//     (ingest.RateLimitObserver) as it is called, and WithFakeRequestCounts
+//     counts every contract call as one request of
 //     its Credential and method in the clock's minute (ingest.RequestCounter;
 //     AddRequests adds more). Unscripted, each is a no-op, so the fake
 //     behaves as a connector without them. WithFakeCredentialReports and
@@ -41,12 +40,8 @@ package testkit
 //     WithFakeTenant and SetTenant script a candidate to bind at StartCycle
 //     through the runner's callback. TakeTenantBindings observes results;
 //     unscripted, the fake never binds a Tenant.
-//     FakeReauthConnector adds the
-//     re-authentication hook (ingest.Reauthenticator), whose absence the
-//     runner also tells apart. FakeSelectingConnector adds the selection
-//     view hook (ingest.ConversationSelector): it logs each hand-over
-//     and keeps the view (TakeViews); the plain fake has no such hook,
-//     so the runner builds no view for it.
+//     FakeReauthConnector adds the re-authentication hook
+//     (ingest.Reauthenticator), whose absence the runner also tells apart.
 //     FakeExhaustiveConnector explicitly opts into the Cutover Purge;
 //     WithFakeExhaustiveListing and SetExhaustiveListing script its answer.
 //     FakeExhaustiveReauthConnector adds that capability to the existing
@@ -96,9 +91,6 @@ const (
 	FakeOpEndCycle      FakeOp = "EndCycle"
 	// FakeOpReauthenticate is FakeReauthConnector's Reauthenticate.
 	FakeOpReauthenticate FakeOp = "Reauthenticate"
-	// FakeOpUseSelectionView is FakeSelectingConnector's
-	// UseSelectionView.
-	FakeOpUseSelectionView FakeOp = "UseSelectionView"
 	// FakeOpCredentialReports is logged only after reports are scripted.
 	FakeOpCredentialReports FakeOp = "CredentialReports"
 	// FakeOpBindTenant observes a completed callback without counting a request.
@@ -146,7 +138,6 @@ type FakeConnector struct {
 	stalled       map[string]bool
 	errs          map[fakeErrKey]error
 	limits        map[fakeErrKey]*ingest.Error
-	condition     *ingest.Error
 	credentials   []ingest.CredentialReport
 	// reportCredentials enables report-call observations without changing
 	// the default fake's call log or source request accounting.
@@ -183,7 +174,6 @@ type fakeErrKey struct {
 var (
 	_ ingest.Connector          = (*FakeConnector)(nil)
 	_ ingest.RateLimitObserver  = (*FakeConnector)(nil)
-	_ ingest.ConditionReporter  = (*FakeConnector)(nil)
 	_ ingest.RequestCounter     = (*FakeConnector)(nil)
 	_ ingest.CredentialReporter = (*FakeConnector)(nil)
 	_ ingest.TenantBinder       = (*FakeConnector)(nil)
@@ -222,14 +212,14 @@ func WithFakeRequestCounts(clock *TestClock, credential string) FakeConnectorOpt
 // WithFakeCredentialReports scripts reports in supplied configuration order.
 // It copies reports and enables FakeOpCredentialReports in the call log and
 // call hook. Sampling is not a source request, so it adds no request count.
-// The reauthentication/selection wrappers inherit this option and interface.
+// Wrapper fakes inherit this option and interface.
 func WithFakeCredentialReports(reports ...ingest.CredentialReport) FakeConnectorOption {
 	return func(f *FakeConnector) { f.SetCredentialReports(reports...) }
 }
 
 // WithFakeTenant scripts a Tenant candidate for every successful StartCycle.
 // Candidates are intentionally not validated here, so tests can exercise the
-// callback's validation. The reauthentication/selection wrappers inherit it.
+// callback's validation. Wrapper fakes inherit it.
 func WithFakeTenant(tenantID string) FakeConnectorOption {
 	return func(f *FakeConnector) { f.SetTenant(tenantID) }
 }
@@ -359,13 +349,6 @@ func (f *FakeConnector) SetRateLimit(op FakeOp, conversationID string, limit *in
 		return
 	}
 	f.limits[k] = limit
-}
-
-// SetCondition makes CycleCondition return c (nil: none) until changed.
-func (f *FakeConnector) SetCondition(c *ingest.Error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.condition = c
 }
 
 // SetCredentialReports replaces the reports, preserving their supplied order.
@@ -643,14 +626,6 @@ func (f *FakeConnector) ObserveRateLimits(report func(*ingest.Error)) {
 	f.observer = report
 }
 
-// CycleCondition implements ingest.ConditionReporter: the condition
-// SetCondition scripted, or nil.
-func (f *FakeConnector) CycleCondition() *ingest.Error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.condition
-}
-
 // TakeRequestCounts implements ingest.RequestCounter: the requests
 // counted since the last call, one entry per count, and forgets them.
 func (f *FakeConnector) TakeRequestCounts() []ingest.RequestCount {
@@ -785,55 +760,6 @@ func NewFakeReauthConnector(opts ...FakeConnectorOption) *FakeReauthConnector {
 // Reauthenticate implements ingest.Reauthenticator.
 func (f *FakeReauthConnector) Reauthenticate(context.Context) error {
 	return f.record(FakeCall{Op: FakeOpReauthenticate})
-}
-
-// ---------------------------------------------------------------------
-// Selection view
-// ---------------------------------------------------------------------
-
-// FakeSelectingConnector is a FakeConnector with the optional
-// selection view hook (ingest.ConversationSelector). UseSelectionView
-// is logged as FakeOpUseSelectionView, in order with the other calls,
-// and runs the call hook; it is not a source request, so it is never
-// counted under WithFakeRequestCounts. Every view it is handed is kept
-// for TakeViews. What the fake lists stays scripted (SetConversations):
-// the view does not change it.
-type FakeSelectingConnector struct {
-	*FakeConnector
-	// views are guarded by FakeConnector.mu.
-	views []ingest.SelectionView
-}
-
-var _ ingest.ConversationSelector = (*FakeSelectingConnector)(nil)
-
-// NewFakeSelectingConnector returns a FakeConnector built with opts,
-// with the selection view hook.
-func NewFakeSelectingConnector(opts ...FakeConnectorOption) *FakeSelectingConnector {
-	return &FakeSelectingConnector{FakeConnector: NewFakeConnector(opts...)}
-}
-
-// UseSelectionView implements ingest.ConversationSelector: it logs the
-// call and keeps v.
-func (f *FakeSelectingConnector) UseSelectionView(v ingest.SelectionView) {
-	c := FakeCall{Op: FakeOpUseSelectionView}
-	f.mu.Lock()
-	f.calls = append(f.calls, c)
-	f.views = append(f.views, v)
-	hook := f.callHook
-	f.mu.Unlock()
-	if hook != nil {
-		hook(c)
-	}
-}
-
-// TakeViews returns the views handed over since the last TakeViews, in
-// order, and clears them.
-func (f *FakeSelectingConnector) TakeViews() []ingest.SelectionView {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	out := f.views
-	f.views = nil
-	return out
 }
 
 // ---------------------------------------------------------------------

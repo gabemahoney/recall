@@ -401,7 +401,7 @@ func TestConnectorCredentials_ReplacementPreservationAndReopen(t *testing.T) {
 	}
 	must(t, h.Store.UpdateConnectorHealth(ctx, testkit.ContractInstance, store.HealthUpdate{
 		State: core.ConnectorStateDegraded, LastSuccessfulCycleAt: first, LastFullPosterRefreshAt: first,
-		RateLimited: true, At: first, ReplaceListExcluded: true, ListExcluded: []string{testkit.ContractPosterIDOther},
+		RateLimited: true, At: first,
 		ReplaceCredentials: true, Credentials: []store.ConnectorCredential{reports[2], reports[1], reports[0]},
 	}), "seed reports in reverse name order")
 	otherReports := []store.ConnectorCredential{{
@@ -414,7 +414,7 @@ func TestConnectorCredentials_ReplacementPreservationAndReopen(t *testing.T) {
 	health := store.ConnectorHealth{
 		Instance: testkit.ContractInstance, State: core.ConnectorStateDegraded,
 		LastSuccessfulCycleAt: first, LastFullPosterRefreshAt: first,
-		RateLimited: true, ListExcluded: []string{testkit.ContractPosterIDOther},
+		RateLimited: true,
 	}
 	want := []store.ConnectorStatusSnapshot{
 		{Instance: testkit.ContractInstanceOther, Health: &store.ConnectorHealth{Instance: testkit.ContractInstanceOther, State: string(ingest.ClassAuth)}, Credentials: otherReports},
@@ -489,9 +489,9 @@ func TestConnectorCredentials_ReplacementPreservationAndReopen(t *testing.T) {
 		t.Fatal("empty optional report fields were not stored as NULL")
 	}
 	must(t, h.Store.UpdateConnectorHealth(ctx, testkit.ContractInstance, store.HealthUpdate{
-		State: core.ConnectorStateOK, ReplaceCredentials: true, ReplaceListExcluded: true,
-	}), "clear reports and list warning")
-	want[1].Credentials, health.ListExcluded = nil, nil
+		State: core.ConnectorStateOK, ReplaceCredentials: true,
+	}), "clear reports")
+	want[1].Credentials = nil
 	check()
 	testkit.Restart(t, h)
 	testkit.RecordTopicTx(t, h.Store)
@@ -503,7 +503,6 @@ func credentialUpdate(at time.Time, reports ...store.ConnectorCredential) store.
 	return store.HealthUpdate{
 		State: core.ConnectorStateDegraded, ErrorDetail: "new generation",
 		LastSuccessfulCycleAt: at, LastFullPosterRefreshAt: at,
-		ReplaceListExcluded: true, ListExcluded: []string{testkit.ContractPosterIDOther},
 		ReplaceCredentials: true, Credentials: reports,
 	}
 }
@@ -513,7 +512,6 @@ func seedCredentialHealth(t *testing.T, s *store.Store) {
 	must(t, s.UpdateConnectorHealth(t.Context(), testkit.ContractInstance, store.HealthUpdate{
 		State: core.ConnectorStateOK, LastSuccessfulCycleAt: testkit.ContractEpoch, LastFullPosterRefreshAt: testkit.ContractEpoch,
 		RateLimited: true, At: testkit.ContractEpoch,
-		ReplaceListExcluded: true, ListExcluded: []string{testkit.ContractPosterID},
 		ReplaceCredentials: true, Credentials: []store.ConnectorCredential{{
 			Credential: testkit.SecretsUnusedKey, State: ingest.CredentialStateOK, PosterID: testkit.ContractPosterID,
 		}},
@@ -581,7 +579,7 @@ func TestConnectorCredentials_InvalidReplacementLeavesWholeState(t *testing.T) {
 				t.Fatal("validation diagnostic echoed the rejected value")
 			}
 			if got := readCredentialStatus(t, h.Store); !reflect.DeepEqual(got, before) {
-				t.Fatal("invalid replacement changed health, reports, timestamps, rate limits or list exclusions")
+				t.Fatal("invalid replacement changed health, reports, timestamps or rate limits")
 			}
 		})
 	}
@@ -593,7 +591,7 @@ func TestConnectorCredentials_SQLFailureRollsBackReplacement(t *testing.T) {
 	before := readCredentialStatus(t, h.Store)
 	secret := testkit.NewAdminSecret(t)
 	// The second INSERT fails only after the old reports have been deleted,
-	// the first new report inserted and the health/list/rate rows changed.
+	// the first new report inserted and the health/rate rows changed.
 	trigger := `CREATE TRIGGER fail_credential_replacement BEFORE INSERT ON connector_credentials
 		WHEN NEW.credential = '` + testkit.SecretsTokenKeyOther + `'
 		AND EXISTS (SELECT 1 FROM connector_credentials WHERE instance=NEW.instance AND credential='` + testkit.SecretsTokenKey + `')
@@ -632,7 +630,6 @@ func TestConnectorCredentials_SQLFailureRollsBackReplacement(t *testing.T) {
 	wantHealth := store.ConnectorHealth{
 		Instance: testkit.ContractInstance, State: u.State, ErrorDetail: u.ErrorDetail,
 		LastSuccessfulCycleAt: u.LastSuccessfulCycleAt, LastFullPosterRefreshAt: u.LastFullPosterRefreshAt,
-		ListExcluded: u.ListExcluded,
 	}
 	want := []store.ConnectorStatusSnapshot{{Instance: testkit.ContractInstance, Health: &wantHealth, Credentials: u.Credentials}}
 	if got := readCredentialStatus(t, h.Store); !reflect.DeepEqual(got, want) {
@@ -695,7 +692,6 @@ func TestConnectorCredentials_SnapshotKeepsOneGenerationDuringCommit(t *testing.
 			wantHealth := store.ConnectorHealth{
 				Instance: testkit.ContractInstance, State: u.State, ErrorDetail: u.ErrorDetail,
 				LastSuccessfulCycleAt: u.LastSuccessfulCycleAt, LastFullPosterRefreshAt: u.LastFullPosterRefreshAt,
-				ListExcluded: u.ListExcluded,
 			}
 			want := []store.ConnectorStatusSnapshot{{
 				Instance: testkit.ContractInstance, Health: &wantHealth, Credentials: u.Credentials, Tenant: &tenant, Purge: &purge,

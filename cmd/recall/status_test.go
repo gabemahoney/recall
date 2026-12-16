@@ -74,13 +74,11 @@ package main
 // case above) emits neither the key nor the table. `recall status
 // --help` states the ingest-source rule and no longer mentions
 // the removed legacy tail. A Slack
-// entry's thread windows, rate-limited flag, admin request counts and
-// DM-list warning add the table's extra columns and the admin-only
-// request and DM-list tables (the warning's count for every caller, its
-// poster IDs for admin only); its rescan window and period add the
-// RESCAN_WINDOW and RESCAN_PERIOD columns ("-" for an entry without
+// entry's thread windows and rate-limited flag add the table's extra
+// columns; Credentials add admin's Reader and request tables. Its rescan
+// window and period add the RESCAN_WINDOW and RESCAN_PERIOD columns ("-" for an entry without
 // them; absent when no entry has them), and `recall status --help` the
-// rescan sentence after the DM-list warning one.
+// rescan sentence.
 //
 // Caller-scoped blocks: a status carrying the caller block
 // (each state, an accepted caller with and without a name and with no
@@ -2073,6 +2071,9 @@ func TestStatusCLI_ConnectorJSONRoundTripsWithTestkitKeys(t *testing.T) {
 				if !ok {
 					t.Fatalf("%s is %T, want an object", label, block[i])
 				}
+				if _, present := e["dm_list_warning"]; present {
+					t.Fatalf("%s carries the retired dm_list_warning field", label)
+				}
 				if gotKeys, wantKeys := sortedKeys(e), sortedCopy(tc.entryKeys[i]); !reflect.DeepEqual(gotKeys, wantKeys) {
 					t.Fatalf("%s keys = %v, want %v", label, gotKeys, wantKeys)
 				}
@@ -2295,15 +2296,9 @@ const statusHelpConnectorHealthSentence = "For a connector instance that tracks 
 	"every caller sees that thread-reply horizon, its per-cycle re-read window and whether it is being rate limited; " +
 	"admin also sees each configured credential key and, per key and source method, the requests in the last 60 minutes and the busiest single minute."
 
-// statusHelpDMListWarningSentence is the sentence the DM-list warning
-// It was appended after the connector-health one.
-const statusHelpDMListWarningSentence = "When a configured DM list leaves out bots whose DM would otherwise be included, " +
-	"every caller sees that instance's DM-list warning with the number of bots; only admin sees their poster IDs."
-
 // TestStatusCLI_HelpAddsConnectorHealthSentence pins that `recall status
 // --help` appends the thread-window, rate-limit and request-count
-// sentence right after the caller-scope text, and the DM-list warning
-// sentence right after it.
+// sentence right after the caller-scope text, without the retired DM warning.
 func TestStatusCLI_HelpAddsConnectorHealthSentence(t *testing.T) {
 	isolate(t)
 	code, stdout, stderr := run(t, "status", "--help")
@@ -2311,18 +2306,21 @@ func TestStatusCLI_HelpAddsConnectorHealthSentence(t *testing.T) {
 		t.Fatalf("recall status --help: exit %d, stderr %q", code, stderr)
 	}
 	if !strings.Contains(strings.Join(strings.Fields(stdout), " "),
-		statusHelpCallerScopeSentence+" "+statusHelpConnectorHealthSentence+" "+statusHelpDMListWarningSentence) {
-		t.Fatalf("recall status --help lacks the connector-health and DM-list warning sentences right after the caller-scope text:\n%s", stdout)
+		statusHelpCallerScopeSentence+" "+statusHelpConnectorHealthSentence) {
+		t.Fatalf("recall status --help lacks the connector-health sentence right after the caller-scope text:\n%s", stdout)
+	}
+	for _, fragment := range []string{"configured DM list", "DM-list warning", "dm_list_warning"} {
+		if strings.Contains(stdout, fragment) {
+			t.Errorf("recall status --help still describes the retired warning (%q)", fragment)
+		}
 	}
 }
 
-// statusHelpRescanSentence is the sentence the trailing rescan appended after
-// the DM-list warning one.
+// statusHelpRescanSentence describes the trailing rescan settings.
 const statusHelpRescanSentence = "For a connector instance that runs a trailing rescan, every caller also sees its rescan window and period."
 
 // TestStatusCLI_HelpAddsRescanSentence pins that `recall status --help`
-// appends the rescan sentence right after the DM-list warning sentence,
-// as the help's last sentence.
+// includes the rescan sentence exactly once, directly after connector health.
 func TestStatusCLI_HelpAddsRescanSentence(t *testing.T) {
 	isolate(t)
 	code, stdout, stderr := run(t, "status", "--help")
@@ -2330,9 +2328,9 @@ func TestStatusCLI_HelpAddsRescanSentence(t *testing.T) {
 		t.Fatalf("recall status --help: exit %d, stderr %q", code, stderr)
 	}
 	flat := strings.Join(strings.Fields(stdout), " ")
-	want := statusHelpDMListWarningSentence + " " + statusHelpRescanSentence
+	want := statusHelpConnectorHealthSentence + " " + statusHelpRescanSentence
 	if !strings.Contains(flat, want) {
-		t.Fatalf("recall status --help lacks the rescan sentence right after the DM-list warning sentence:\n%s", stdout)
+		t.Fatalf("recall status --help lacks the rescan sentence directly after connector health:\n%s", stdout)
 	}
 	if strings.Count(flat, statusHelpRescanSentence) != 1 {
 		t.Fatalf("recall status --help carries the rescan sentence %d times; want once:\n%s", strings.Count(flat, statusHelpRescanSentence), stdout)
@@ -2346,13 +2344,8 @@ func TestStatusCLI_HelpAddsRescanSentence(t *testing.T) {
 // carries Credentials (admin), the Reader table right after it, followed
 // by the request table when some Credential has counts, one
 // row per instance, Credential key and method in block order. Empty
-// Credentials contribute no request row. When an entry carries a
-// DM-list warning, a last DM_LIST_WARNING_BOTS column holds its
-// bot count ("-" for an instance without one) for every caller, and only
-// when the warning carries poster IDs (admin) does the DM-list table
-// follow the request table, one row per instance and poster ID; without
-// a warning neither appears. When an entry carries a rescan window and
-// period, RESCAN_WINDOW and RESCAN_PERIOD sit between
+// Credentials contribute no request row. When an entry carries a rescan
+// window and period, RESCAN_WINDOW and RESCAN_PERIOD sit between
 // REREAD_WINDOW and RATE_LIMITED for every caller, "-" for an instance
 // without them (a JSONL instance next to a Slack one); a block with no
 // rescan value keeps the columns it had before them. Cutting the block
@@ -2365,8 +2358,7 @@ func TestStatusCLI_ConnectorTableThreadWindowsAndRequestCounts(t *testing.T) {
 	const horizon, reread = "2160h0m0s", "720h0m0s"
 	const rescanWindow, rescanPeriod = "72h0m0s", "10m0s"
 	const firstKey, secondKey = "z_reader", "a_reader"
-	excluded := []string{testkit.JSONLPosterID(testkit.JSONLBotTwo), testkit.JSONLPosterID(testkit.JSONLGoneBot)}
-	entries := func(admin, warned, rescan bool) []availability.ConnectorStatus {
+	entries := func(admin, rescan bool) []availability.ConnectorStatus {
 		conns := []availability.ConnectorStatus{
 			{Name: home, State: testkit.ConnectorStateOK, LastSuccessfulCycleAt: &last},
 			{Name: work, State: rateLimited, LastSuccessfulCycleAt: &last, RateLimited: true, ThreadHorizon: horizon, ThreadRereadWindow: reread, CredentialCount: &count, CredentialsFailing: &failing},
@@ -2386,26 +2378,14 @@ func TestStatusCLI_ConnectorTableThreadWindowsAndRequestCounts(t *testing.T) {
 				}},
 			}
 		}
-		if warned {
-			conns[1].DMListWarning = &availability.ConnectorDMListWarning{BotCount: len(excluded)}
-			if admin {
-				conns[1].DMListWarning.PosterIDs = excluded
-			}
-		}
 		return conns
 	}
 	header := "CONNECTOR  STATE         LINE  LAST_SUCCESSFUL_CYCLE  THREAD_HORIZON  REREAD_WINDOW  RATE_LIMITED  CREDENTIALS  FAILING\n" +
 		"home       ok            -     2026-10-05T09:30:15Z   -               -              false         -            -\n" +
 		"work       rate_limited  -     2026-10-05T09:30:15Z   2160h0m0s       720h0m0s       true          3            0\n"
-	warnedHeader := "CONNECTOR  STATE         LINE  LAST_SUCCESSFUL_CYCLE  THREAD_HORIZON  REREAD_WINDOW  RATE_LIMITED  DM_LIST_WARNING_BOTS  CREDENTIALS  FAILING\n" +
-		"home       ok            -     2026-10-05T09:30:15Z   -               -              false         -                     -            -\n" +
-		"work       rate_limited  -     2026-10-05T09:30:15Z   2160h0m0s       720h0m0s       true          2                     3            0\n"
 	rescanHeader := "CONNECTOR  STATE         LINE  LAST_SUCCESSFUL_CYCLE  THREAD_HORIZON  REREAD_WINDOW  RESCAN_WINDOW  RESCAN_PERIOD  RATE_LIMITED  CREDENTIALS  FAILING\n" +
 		"home       ok            -     2026-10-05T09:30:15Z   -               -              -              -              false         -            -\n" +
 		"work       rate_limited  -     2026-10-05T09:30:15Z   2160h0m0s       720h0m0s       72h0m0s        10m0s          true          3            0\n"
-	rescanWarnedHeader := "CONNECTOR  STATE         LINE  LAST_SUCCESSFUL_CYCLE  THREAD_HORIZON  REREAD_WINDOW  RESCAN_WINDOW  RESCAN_PERIOD  RATE_LIMITED  DM_LIST_WARNING_BOTS  CREDENTIALS  FAILING\n" +
-		"home       ok            -     2026-10-05T09:30:15Z   -               -              -              -              false         -                     -            -\n" +
-		"work       rate_limited  -     2026-10-05T09:30:15Z   2160h0m0s       720h0m0s       72h0m0s        10m0s          true          2                     3            0\n"
 	readers := "CONNECTOR  KEY                 STATE  POSTER  NOTE\n" +
 		"work       z_reader            -      -       -\n" +
 		"work       " + testkit.SecretsUnusedKey + "  -      -       -\n" +
@@ -2414,23 +2394,16 @@ func TestStatusCLI_ConnectorTableThreadWindowsAndRequestCounts(t *testing.T) {
 		"work       z_reader  test.history  120                       9\n" +
 		"work       z_reader  test.members  4                         2\n" +
 		"work       a_reader  test.history  7                         3\n"
-	dmList := "CONNECTOR  DM_LIST_EXCLUDED_POSTER\n" +
-		"work       " + excluded[0] + "\n" +
-		"work       " + excluded[1] + "\n"
 	cases := []struct {
-		name                  string
-		admin, warned, rescan bool
-		columns               []string
-		wantBlock             string
+		name          string
+		admin, rescan bool
+		columns       []string
+		wantBlock     string
 	}{
-		{"every caller: windows and flag, no request table", false, false, false, testkit.ConnectorTableColumnsThreadWindows, header},
-		{"admin: the request table follows", true, false, false, testkit.ConnectorTableColumnsThreadWindows, header + readers + requests},
-		{"every caller with a DM-list warning: the count column, no ID", false, true, false, testkit.ConnectorTableColumnsDMListWarning, warnedHeader},
-		{"admin with a DM-list warning: the DM-list table follows the request table", true, true, false, testkit.ConnectorTableColumnsDMListWarning, warnedHeader + readers + requests + dmList},
-		{"every caller with rescan settings: the rescan columns, dashes for the instance without them", false, false, true, testkit.ConnectorTableColumnsRescan, rescanHeader},
-		{"admin with rescan settings: the request table follows", true, false, true, testkit.ConnectorTableColumnsRescan, rescanHeader + readers + requests},
-		{"every caller with rescan settings and a DM-list warning: the count column after the rescan ones", false, true, true, testkit.ConnectorTableColumnsRescanDMListWarning, rescanWarnedHeader},
-		{"admin with rescan settings and a DM-list warning: both admin tables follow", true, true, true, testkit.ConnectorTableColumnsRescanDMListWarning, rescanWarnedHeader + readers + requests + dmList},
+		{"every caller: windows and flag, no request table", false, false, testkit.ConnectorTableColumnsThreadWindows, header},
+		{"admin: the request table follows", true, false, testkit.ConnectorTableColumnsThreadWindows, header + readers + requests},
+		{"every caller with rescan settings: the rescan columns, dashes for the instance without them", false, true, testkit.ConnectorTableColumnsRescan, rescanHeader},
+		{"admin with rescan settings: the request table follows", true, true, testkit.ConnectorTableColumnsRescan, rescanHeader + readers + requests},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -2438,7 +2411,7 @@ func TestStatusCLI_ConnectorTableThreadWindowsAndRequestCounts(t *testing.T) {
 				Query:      availability.PathStatus{State: availability.StateOperational},
 				Ingest:     availability.PathStatus{State: availability.StateOperational},
 				Mode:       availability.ModeEnforced,
-				Connectors: entries(tc.admin, tc.warned, tc.rescan),
+				Connectors: entries(tc.admin, tc.rescan),
 			}
 			var buf bytes.Buffer
 			if err := renderStatusTable(&buf, in); err != nil {
@@ -2446,6 +2419,11 @@ func TestStatusCLI_ConnectorTableThreadWindowsAndRequestCounts(t *testing.T) {
 			}
 			tc.columns = testkit.ConnectorTableWithCredentials(tc.columns)
 			out := buf.String()
+			for _, retired := range []string{"DM_LIST_WARNING_BOTS", "DM_LIST_EXCLUDED_POSTER"} {
+				if strings.Contains(out, retired) {
+					t.Fatalf("connector table carries retired warning rendering %q", retired)
+				}
+			}
 			lines := strings.SplitAfter(out, "\n")
 			start := -1
 			for i, l := range lines {
@@ -2475,11 +2453,6 @@ func TestStatusCLI_ConnectorTableThreadWindowsAndRequestCounts(t *testing.T) {
 				for _, key := range []string{firstKey, secondKey, testkit.SecretsUnusedKey, "REQUESTS_LAST_60_MINUTES"} {
 					if strings.Contains(out, key) {
 						t.Fatalf("a non-admin table exposes Credentials or request counts:\n%s", out)
-					}
-				}
-				for _, id := range excluded {
-					if strings.Contains(out, id) {
-						t.Fatalf("a non-admin table names a DM-list poster ID:\n%s", out)
 					}
 				}
 			}
@@ -2520,6 +2493,29 @@ func TestStatusCLI_CredentialReports(t *testing.T) {
 				}
 				if !reflect.DeepEqual(gotObject, expectedObject) {
 					t.Fatal("CLI JSON added or dropped a shared status field")
+				}
+				connectors, ok := gotObject[testkit.StatusFieldConnectors].([]any)
+				if !ok || len(connectors) != 2 {
+					t.Fatal("expected the shared fixture's two connector objects")
+				}
+				for i, connector := range connectors {
+					entry, ok := connector.(map[string]any)
+					if !ok {
+						t.Fatalf("connector %d is not an object", i)
+					}
+					if _, present := entry["dm_list_warning"]; present {
+						t.Fatalf("connector %d carries the retired dm_list_warning field", i)
+					}
+					keys := testkit.ConnectorKeysSucceeded
+					if i == 1 {
+						keys = testkit.StatusKeysWith(keys, testkit.ConnectorKeysCredentialCounts...)
+						if audience.admin {
+							keys = testkit.ConnectorKeysWithTenant(testkit.StatusKeysWith(keys, testkit.ConnectorFieldCredentials))
+						}
+					}
+					if got := sortedKeys(entry); !reflect.DeepEqual(got, sortedCopy(keys)) {
+						t.Fatalf("connector %d keys = %v, want %v", i, got, sortedCopy(keys))
+					}
 				}
 				if err := renderConnectorTable(&table, st.Connectors); err != nil {
 					t.Fatal(err)
@@ -2670,6 +2666,9 @@ func TestStatusCLI_ConnectorPurgeJSONRoundTripsWithTestkitKeys(t *testing.T) {
 					t.Fatalf("expected the shared fixture's two connectors (err %v)", err)
 				}
 				for i, entry := range object.Connectors {
+					if _, present := entry["dm_list_warning"]; present {
+						t.Fatalf("connector %d carries the retired dm_list_warning field", i)
+					}
 					block, present := entry[testkit.ConnectorFieldCutoverPurge]
 					wantPresent := audience.admin && entry[testkit.ConnectorFieldName] == testkit.ConnectorsInstanceWork
 					if present != wantPresent {

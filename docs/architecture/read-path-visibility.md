@@ -386,10 +386,9 @@ tiers, fields and shapes are in
   aggregate `credential_count` and `credentials_failing` remain public
   ([field and table shapes](../reference/status.md#connector-deployment-status)).
   Outside open mode, this selection also withholds the upgrade counts (and
-  an upgrade-derived reason, which falls back to `upgrade in progress`),
-  each row's `lag`, and `dm_list_warning.poster_ids`. Those IDs would reveal
-  that the token owner's DMs with those bots exist. Open mode keeps its
-  unrelated fields; connector-free responses acquire no connector block.
+  an upgrade-derived reason, which falls back to `upgrade in progress`)
+  and each row's `lag`. Open mode keeps its unrelated fields; connector-free
+  responses acquire no connector block.
   The read gate passes the caller's audience to query and ingest refusals, so one
   classification redacts their upgrade counts too.
 - **The Topic block is decided by the Topic classification,** not by

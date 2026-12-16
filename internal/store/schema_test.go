@@ -1531,8 +1531,8 @@ func csAssertLatchUnset(t *testing.T, s *Store) {
 // 015 table populated), each with a row in every table it holds, open
 // through Open and reach the latest version with exactly a fresh
 // database's tables, every row, rowid, AUTOINCREMENT counter and schema
-// object intact except 022's retired instance request counts (no other
-// table rebuilt, query_log included; at version 11
+// object intact except 022's retired instance request counts and list
+// exclusions (no other table rebuilt, query_log included; at version 11
 // the thread-key index too; the vec0 tables read by key with their
 // rowids shadow), and the enforcement
 // latch as it was: unset when the database predates it, its row kept
@@ -1585,9 +1585,10 @@ func TestSchema_ForwardMigration(t *testing.T) {
 				t.Errorf("tables after forward migration %v, a fresh database has %v", got, freshTables)
 			}
 			migrated := csTakeSnapshot(t, s1.DB(), freshTables)
-			// 022 deliberately discards 013's counts; all other old objects
-			// and rows retain the same preservation requirements.
-			cs022ExcludeRetiredCounts(&before)
+			// 022 deliberately discards 013's counts and 014's exclusions;
+			// all other old objects and rows retain the same preservation
+			// requirements.
+			cs022ExcludeRetiredTables(&before)
 			csAssertPreserved(t, before, migrated)
 			if !tc.latch {
 				csAssertLatchUnset(t, s1)
@@ -2850,8 +2851,8 @@ func TestSchema011Onward_HeadersDocumentUnenforcedConstraints(t *testing.T) {
 // every CHECK, NOT NULL and key its header lists as schema-enforced, and
 // the rules it leaves to the application; a re-run over its own objects.
 // The forward migration from version 13 with every row intact is
-// TestSchema_ForwardMigration. The health reads and writes are
-// connector_list_exclusions_test.go.
+// TestSchema_ForwardMigration. This historical contract stops at 014:
+// 022 retires its table along with the list-warning APIs.
 // ---------------------------------------------------------------------
 
 // The version and table 014 adds.
@@ -2896,9 +2897,9 @@ func csSeedPreTopics(t *testing.T, db *sql.DB) {
 
 // TestSchema014_FreshMigrate covers 014 on a fresh database: the table
 // with exactly its documented columns, its primary key, no foreign key
-// (to posters or anything else) and no row, and the latest user_version.
+// (to posters or anything else) and no row, and the historical user_version.
 func TestSchema014_FreshMigrate(t *testing.T) {
-	db := openSchemaStore(t).DB()
+	db := rawOpenMigratedTo(t, t.TempDir(), cs014Version)
 	if !tableExists(t, db, cs014Table) {
 		t.Fatalf("expected table %q", cs014Table)
 	}
@@ -2918,7 +2919,7 @@ func TestSchema014_FreshMigrate(t *testing.T) {
 	if n := roCount(t, db, cs014Table); n != 0 {
 		t.Errorf("%s holds %d rows on a fresh database, want 0", cs014Table, n)
 	}
-	if v, want := csUserVersion(t, db), latestMigrationVersion(t); v != want {
+	if v, want := csUserVersion(t, db), cs014Version; v != want {
 		t.Errorf("user_version after fresh migrate: got %d want %d", v, want)
 	}
 }
@@ -2930,7 +2931,7 @@ func TestSchema014_FreshMigrate(t *testing.T) {
 // application: a poster with no posters row, an instance with no health
 // row and a malformed native part are not refused by the schema.
 func TestSchema014_Constraints(t *testing.T) {
-	db := openSchemaStore(t).DB()
+	db := rawOpenMigratedTo(t, t.TempDir(), cs014Version)
 	ins := `INSERT INTO connector_list_exclusions (instance, poster_id) VALUES (?, ?)`
 	csExec(t, db, ins, csInstance, csPoster)
 	notNull := "NOT NULL constraint failed: " + cs014Table + "."
@@ -2956,7 +2957,8 @@ func TestSchema014_Constraints(t *testing.T) {
 // TestSchema014_RerunIsIdempotent covers a re-run of 014 over its own
 // objects: a database whose user_version was set back to 13 reopens
 // at version 14 with all rows and objects unchanged. Later migrations
-// deliberately retire counts and rebuild indexes, so they run separately.
+// deliberately retire counts and exclusions and rebuild indexes, so they
+// run separately.
 func TestSchema014_RerunIsIdempotent(t *testing.T) {
 	dir := t.TempDir()
 	db := rawOpenMigratedTo(t, dir, cs014Version)
@@ -4299,9 +4301,9 @@ func TestSchema021_PendingKindForwardAndReopen(t *testing.T) {
 	}
 }
 
-// Migration 022: six Credential/Tenant/purge tables replace only 013's
-// instance counts. Test schema constraints here; health atomicity, Tenant
-// immutability and purge transitions belong to their writers' tests.
+// Migration 022: six Credential/Tenant/purge tables, retiring 013's instance
+// counts and 014's list exclusions. Test schema constraints here; health
+// atomicity, Tenant immutability and purge transitions have their own tests.
 const cs022Counts = "connector_credential_request_counts"
 
 var cs022Tables = []string{
@@ -4331,12 +4333,14 @@ var cs022Keys = map[string][]string{
 	"connector_purge_conversations": {"instance", "conversation_ref"},
 }
 
-// Exclude exactly the retired table and its primary-key index. Other
+// Exclude exactly the two retired tables and their primary-key indexes. Other
 // connector tables, triggers, rows and sequence counters stay protected.
-func cs022ExcludeRetiredCounts(s *csSnapshot) {
-	delete(s.rows, cs013Counts)
-	delete(s.master, "table "+cs013Counts)
-	delete(s.master, "index sqlite_autoindex_"+cs013Counts+"_1")
+func cs022ExcludeRetiredTables(s *csSnapshot) {
+	for _, table := range []string{cs013Counts, cs014Table} {
+		delete(s.rows, table)
+		delete(s.master, "table "+table)
+		delete(s.master, "index sqlite_autoindex_"+table+"_1")
+	}
 }
 
 func cs022Seed(t *testing.T, db *sql.DB) {
@@ -4392,8 +4396,10 @@ func TestSchema022_FreshAndPopulatedUpgradeRerunReopen(t *testing.T) {
 			if got := csUserVersion(t, db); got != latestMigrationVersion(t) || got < 22 {
 				t.Fatalf("user_version = %d, want latest, at least 22", got)
 			}
-			if tableExists(t, db, cs013Counts) {
-				t.Fatal("retired instance request counts still exist")
+			for _, table := range []string{cs013Counts, cs014Table} {
+				if tableExists(t, db, table) {
+					t.Fatalf("retired table %s still exists", table)
+				}
 			}
 			for _, table := range cs022Tables {
 				if got, want := columnNames(t, db, table), slices.Sorted(maps.Keys(cs022Rows[table])); !slices.Equal(got, want) {
@@ -4427,13 +4433,13 @@ func TestSchema022_FreshAndPopulatedUpgradeRerunReopen(t *testing.T) {
 				t.Fatalf("pending-work index keys = %v, want %v", got, want)
 			}
 			if populated {
-				wantTables := slices.DeleteFunc(slices.Clone(oldTables), func(s string) bool { return s == cs013Counts })
+				wantTables := slices.DeleteFunc(slices.Clone(oldTables), func(s string) bool { return s == cs013Counts || s == cs014Table })
 				wantTables = append(wantTables, cs022Tables...)
 				slices.Sort(wantTables)
 				if got := csTableNames(t, db); !slices.Equal(got, wantTables) {
 					t.Fatalf("tables after 022 = %v, want %v", got, wantTables)
 				}
-				cs022ExcludeRetiredCounts(&before)
+				cs022ExcludeRetiredTables(&before)
 				after := csTakeSnapshot(t, db, csTableNames(t, db))
 				for _, table := range cs022Tables {
 					delete(after.rows, table)
@@ -4442,7 +4448,7 @@ func TestSchema022_FreshAndPopulatedUpgradeRerunReopen(t *testing.T) {
 				}
 				csAssertPreserved(t, before, after)
 				if !reflect.DeepEqual(before, after) {
-					t.Fatal("022 changed more than the six new tables and retired counts")
+					t.Fatal("022 changed more than the six new tables and retired counts/exclusions")
 				}
 			} else {
 				csSeedConnectorRows(t, db)

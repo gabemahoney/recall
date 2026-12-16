@@ -157,9 +157,8 @@ In a connector deployment, or under a config problem (an invalid
 database holds instance data, or a pair breaking the cross-file rule), status
 adds up to five service-level elements. In open mode none appears. Every caller
 sees the same health and aggregate Credential counts. Only admin sees Credential
-details, which can identify a poster, the bound Tenant ID, Cutover Purge status,
-and the poster IDs behind a DM-list warning. No field carries a secret or
-conversation identity.
+details, which can identify a poster, the bound Tenant ID and Cutover Purge
+status. No field carries a secret or conversation identity.
 Status carries the disabled-mode warning in its output, never on stderr.
 
 | Element | When | Table line |
@@ -168,13 +167,13 @@ Status carries the disabled-mode warning in its output, never on stderr.
 | **Mode warnings**: the fixed [disabled-mode warning](connector-deployments.md#disabled-mode) | Disabled mode only | `mode warning: <warning>`, after the mode line |
 | **Config problem**: the file, the problem and where it is, never a value from the file | Under a config problem, and without `visibility.yaml` (code `visibility_config_missing`; the mode stays `enforced`) | `config problem: <message>`, after the mode and warning lines |
 | **Admin secret**: `absent`, `rejected`, `insecure` or `present`; admin is enabled only in `present`. Never the secret or anything derived from it. What each state means is in [Secrets file states](../operator/secrets.md#secrets-file-states) | Every connector deployment and, on the CLI, under a config problem | `admin secret: <state>`, after the mode and config-problem lines |
-| **Connector health**: one entry per enabled instance, sorted by name (fields below) | A connector deployment with an enabled instance whose health could be read; omitted under a config problem | A `CONNECTOR` table before the supervisor block (`-` for an absent value), followed for admin by the Reader, request, Tenant/purge and DM-list tables when applicable |
+| **Connector health**: one entry per enabled instance, sorted by name (fields below) | A connector deployment with an enabled instance whose health could be read; omitted under a config problem | A `CONNECTOR` table before the supervisor block (`-` for an absent value), followed for admin by the Reader, request and Tenant/purge tables when applicable |
 
 In a connector deployment the ingest path is also `not_operational` when an
 enabled instance is in `auth` error, has had no successful cycle within 5
 minutes, or its health cannot be read. A recent successful cycle keeps ingest
-operational under `degraded`, `backfilling`, `rate_limited` or
-`conversation_unavailable`. `degraded` means some Credentials are Failing while
+operational under `degraded`, `backfilling` or `rate_limited`.
+`degraded` means some Credentials are Failing while
 usable ones continue: the cycle succeeds and records no detail. Total Credential
 failure remains an instance-wide failure. The texts are in
 [Reason strings](../operator/availability.md#reason-strings).
@@ -306,33 +305,6 @@ Tenant and one Failing Reader can report this admin fragment:
 ]
 ```
 
-The generic list-exclusion warning remains available; Slack Readers do not
-produce it. If an instance reports two excluded bots (`work:U0EXAMPLE04` and
-`work:U0EXAMPLE05`), every caller's table gains a bot-count column before the
-Credential counts (`-` for an instance without a warning). Every caller's
-entry also carries `"dm_list_warning": {"bot_count": 2}`:
-
-```
-CONNECTOR  STATE  LINE  LAST_SUCCESSFUL_CYCLE  THREAD_HORIZON  REREAD_WINDOW  RESCAN_WINDOW  RESCAN_PERIOD  RATE_LIMITED  DM_LIST_WARNING_BOTS  CREDENTIALS  FAILING
-work       ok     -     2026-10-05T11:59:30Z   720h0m0s        168h0m0s       168h0m0s       15m0s          false         2                     1            0
-```
-
-Admin's view adds, after any Tenant/purge table, one row per instance and excluded
-bot, and admin's entry carries the IDs:
-
-```
-CONNECTOR  DM_LIST_EXCLUDED_POSTER
-work       work:U0EXAMPLE04
-work       work:U0EXAMPLE05
-```
-
-```json
-"dm_list_warning": {
-  "bot_count": 2,
-  "poster_ids": ["work:U0EXAMPLE04", "work:U0EXAMPLE05"]
-}
-```
-
 In disabled mode, without `visibility.yaml`, and under a config problem (here
 an instance named `slack`, which is reserved), the table adds respectively:
 
@@ -389,7 +361,7 @@ The config-problem JSON:
 | `connectors[].name` | The instance name. |
 | `connectors[].tenant_id` | Admin only: the recorded native Tenant ID of a bound enabled instance, independent of Credentials or recorded health. Absent for unbound instances and every non-admin caller, including disabled mode. JSONL does not bind a Tenant. |
 | `connectors[].cutover_purge` | Admin only: applicable Slack instances' [Cutover Purge status](#cutover-purge), including before health or Tenant exists. JSONL and every non-admin caller omit it. |
-| `connectors[].state` | `ok`, `degraded`, `backfilling`, or an error class: `auth`, `rate_limited`, `conversation_unavailable`, `source_unavailable`, `malformed_source` or `internal`. Absent until health is first recorded (a completed cycle, a rate limit, or a recovered factory or loop panic). Precedence: instance-wide failure, `degraded`, `backfilling`, cycle condition, `rate_limited`, `ok`. `degraded` is a successful cycle with partial Credential failure and no detail; connectors without Credential reports never gain it. `conversation_unavailable` is a successful cycle condition: other conversations are still read. A recovered panic records `internal` if its health write succeeds, keeps the last successful cycle, Credential reports and Tenant, and clears `line` and `rate_limited`. For `auth` recovery and ingest availability, see [Connector health and backfilling](../operator/availability.md#connector-health-and-backfilling). |
+| `connectors[].state` | `ok`, `degraded`, `backfilling`, or an error class: `auth`, `rate_limited`, `conversation_unavailable`, `source_unavailable`, `malformed_source` or `internal`. Absent until health is first recorded (a completed cycle, a rate limit, or a recovered factory or loop panic). Precedence: instance-wide failure, `degraded`, `backfilling`, `rate_limited`, `ok`. `degraded` is a successful cycle with partial Credential failure and no detail; connectors without Credential reports never gain it. A recovered panic records `internal` if its health write succeeds, keeps the last successful cycle, Credential reports and Tenant, and clears `line` and `rate_limited`. For per-conversation failures, `auth` recovery and ingest availability, see [Connector health and backfilling](../operator/availability.md#connector-health-and-backfilling). |
 | `connectors[].line` | `malformed_source` only: the 1-based line of the bad record. |
 | `connectors[].last_successful_cycle_at` | End of the last successful cycle, UTC, to the second. Absent when none has succeeded. |
 | `connectors[].rate_limited` | `true` from the first rate limit a cycle meets, shown at once while the instance waits it out, until a cycle meets none or panic recovery clears it, whatever `state` is. Absent otherwise. Table: `RATE_LIMITED`, `true` or `false`. |
@@ -406,9 +378,6 @@ The config-problem JSON:
 | `connectors[].credentials[].needed_scope` | For `missing_scope` only, the needed scope or comma-separated scopes, when known; `unrecognized` is the fallback for an unrecognized source value. |
 | `connectors[].credentials[].request_counts` | One entry per source method this Credential called in the last 60 minutes (the current UTC minute and the 59 before it), ordered by method, never per conversation. Always present, `[]` when no counts are recorded in the window, including before the first cycle and after counts age out. Counts are written at cycle end, so the running cycle is not yet included. |
 | `connectors[].credentials[].request_counts[]` | `method` (for `kind: slack` the Web API method), `last_60_minutes` (every attempt: successes, Slack errors, HTTP 429s, server errors, network failures and retries) and `busiest_minute` (the most in any one minute of the window). |
-| `connectors[].dm_list_warning` | Generic list-exclusion warning; Slack Readers do not produce it. Every caller sees it, refused, undeclared and disabled-mode callers included. It reflects the last successful recorded listing; a failed listing keeps it, a successful empty report clears it, and it survives a restart. Absent when no exclusions are stored. |
-| `connectors[].dm_list_warning.bot_count` | The number of bots left out, at least 1. |
-| `connectors[].dm_list_warning.poster_ids` | Admin only: the left-out bots' poster IDs, ascending, because naming them would reveal that those DMs exist. |
 
 | `problem` code | Problem text in `message` |
 |----------------|---------------------------|
@@ -486,8 +455,8 @@ Purge status adds no health or ingest-operationality rule.
 CLI JSON and MCP `recall_status` (stdio and HTTP) carry this same scoped block,
 with no extra argument.
 
-Admin's per-instance Tenant/purge table follows the request table and precedes
-any DM-list table. It has one row per enabled instance with a Tenant or purge,
+Admin's per-instance Tenant/purge table follows the request table.
+It has one row per enabled instance with a Tenant or purge,
 including either without the other, Credentials or recorded health, in the
 connector table's order. Absent values use `-`, fixed zero uses `0`, and
 completion uses RFC3339. With no eligible rows the table is omitted. Here

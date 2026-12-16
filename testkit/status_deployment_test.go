@@ -3,10 +3,9 @@ package testkit
 // Self-test for CheckStatusEquivalence's deployment fields, admin-secret block and connector health block, and the served-modes element: the diff walker
 // names `query_modes_served`, `mode`, each `config_problem` field,
 // `admin_secret.state` and each connector entry's field by its JSON
-// path (the Slack health fields, each request count, by method, and the
-// DM-list warning's count and poster IDs included), and reports a
-// config problem, an admin-secret block, a connector block or a DM-list
-// warning present on one surface only as a presence divergence. The
+// path (the Slack health fields and each request count, by method,
+// included), and reports a config problem, an admin-secret block or a
+// connector block present on one surface only as a presence divergence. The
 // walker's path and supervisor fields are covered in
 // status_supervisor_test.go.
 
@@ -140,8 +139,7 @@ func TestCheckStatusEquivalence_NamesDeploymentFieldPath(t *testing.T) {
 // block has an ok entry and a malformed_source entry with a line, both
 // with a last successful cycle, the second also rate limited with
 // thread windows, the rescan window and period, two Credentials and
-// admin's DM-list warning (its count and two poster IDs), so each entry
-// field the walker names is populated.
+// Cutover Purge details, so each entry field the walker names is populated.
 func connectorStatusFixture() availability.Status {
 	at := time.Date(2026, 10, 5, 9, 30, 15, 0, time.UTC)
 	later := at.Add(time.Minute)
@@ -167,9 +165,6 @@ func connectorStatusFixture() availability.Status {
 						{Method: fakeslack.MethodConversationsHistory, Last60Minutes: 7, BusiestMinute: 3},
 					}},
 				},
-				DMListWarning: &availability.ConnectorDMListWarning{BotCount: 2, PosterIDs: []string{
-					SlackPosterID(fakeslack.UserDMBotOnlyExcluded), SlackPosterID(fakeslack.UserDMBotRoster),
-				}},
 			},
 		},
 	}
@@ -187,13 +182,10 @@ func TestCheckStatusEquivalence_NamesConnectorFieldPath(t *testing.T) {
 	at := time.Date(2026, 10, 5, 9, 30, 15, 0, time.UTC)
 	other := at.Add(2 * time.Second)
 	near := at.Add(time.Nanosecond)
-	// fixturePosterIDs is the fixture's DM-list poster IDs as the
-	// diagnostic quotes them.
 	// rescanWindow and rescanPeriod are the fixture's rescan settings as
 	// the diagnostic quotes them.
 	rescanWindow := `"` + ConnectorsSlackRescanWindow.String() + `"`
 	rescanPeriod := `"` + ConnectorsSlackRescanPeriod.String() + `"`
-	fixturePosterIDs := `["` + SlackPosterID(fakeslack.UserDMBotOnlyExcluded) + `" "` + SlackPosterID(fakeslack.UserDMBotRoster) + `"]`
 	cases := []struct {
 		name     string
 		mutate   func(*availability.Status)
@@ -396,32 +388,6 @@ func TestCheckStatusEquivalence_NamesConnectorFieldPath(t *testing.T) {
 			mutate:   func(s *availability.Status) { s.Connectors[1].Credentials[1].RequestCounts[0].Last60Minutes = 10 },
 			wantPath: credentials + "[" + CredentialFieldKey + "=" + SecretsTokenKey + "]." + CredentialFieldRequestCounts + "[" + RequestCountFieldMethod + "=" + fakeslack.MethodConversationsHistory + "]." + RequestCountFieldLast60Minutes,
 			wantVals: []string{"7", "10"},
-		},
-		{
-			name:     "DM-list warning absent on one surface",
-			mutate:   func(s *availability.Status) { s.Connectors[1].DMListWarning = nil },
-			wantPath: c1 + ConnectorFieldDMListWarning,
-			wantVals: []string{"present", "nil"},
-		},
-		{
-			name:     "DM-list warning bot count",
-			mutate:   func(s *availability.Status) { s.Connectors[1].DMListWarning.BotCount = 1 },
-			wantPath: c1 + ConnectorFieldDMListWarning + "." + DMListWarningFieldBotCount,
-			wantVals: []string{"2", "1"},
-		},
-		{
-			name:     "DM-list warning poster IDs absent on one surface",
-			mutate:   func(s *availability.Status) { s.Connectors[1].DMListWarning.PosterIDs = nil },
-			wantPath: c1 + ConnectorFieldDMListWarning + "." + DMListWarningFieldPosterIDs,
-			wantVals: []string{fixturePosterIDs, "nil"},
-		},
-		{
-			name: "DM-list warning poster ID",
-			mutate: func(s *availability.Status) {
-				s.Connectors[1].DMListWarning.PosterIDs[1] = SlackPosterID(fakeslack.UserDMBotPublic)
-			},
-			wantPath: c1 + ConnectorFieldDMListWarning + "." + DMListWarningFieldPosterIDs,
-			wantVals: []string{fixturePosterIDs, `["` + SlackPosterID(fakeslack.UserDMBotOnlyExcluded) + `" "` + SlackPosterID(fakeslack.UserDMBotPublic) + `"]`},
 		},
 	}
 	for _, tc := range cases {

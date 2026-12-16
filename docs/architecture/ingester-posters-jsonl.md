@@ -97,10 +97,10 @@ membership rows and conversation records; posters and names remain
 ([persistence lifetimes](ingester-persistence.md#lifetimes)).
 
 **A failed read with no report leaves rows unchanged.** The zero report, an
-invalid report, or a cycle failing at `StartCycle`, the selection view or
-`Conversations` records a failed attempt with its class, and the last
-successful snapshot time does not advance, so stale membership shows as stale
-and is never cleared by a failure.
+invalid report, or a cycle failing at `StartCycle` or `Conversations` records
+a failed attempt with its class, and the last successful snapshot time does
+not advance, so stale membership shows as stale and is never cleared by a
+failure.
 
 **A read that fails part-way applies what it read.**
 `ConnectorInstance.ApplyPartialMembership` applies the rows as for a

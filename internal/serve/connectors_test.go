@@ -402,37 +402,6 @@ func TestConnectorScheduler_SettingsReachEveryEnabledInstance(t *testing.T) {
 	}
 }
 
-// TestConnectorScheduler_MembershipMaxAgeReachesEveryEnabledInstance:
-// WithConnectorMembershipMaxAge sets every enabled instance's
-// Settings.MembershipMaxAge; without it the value stays zero, which the
-// runner takes as its default.
-func TestConnectorScheduler_MembershipMaxAgeReachesEveryEnabledInstance(t *testing.T) {
-	cases := []struct {
-		name string
-		opts []serve.ConnectorSchedulerOption
-		want time.Duration
-	}{
-		{name: "option set", opts: []serve.ConnectorSchedulerOption{serve.WithConnectorMembershipMaxAge(5 * time.Minute)}, want: 5 * time.Minute},
-		{name: "option unset", want: 0},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			cfg := parseConnectors(t, connectorsSpec(t, "", "", ""))
-			h := testkit.OpenEmptyStore(t)
-			sched := newScheduler(t, h.Sink, cfg, tc.opts...)
-			got := sched.Instances()
-			if len(got) != len(cfg.Enabled()) || len(got) == 0 {
-				t.Fatalf("Instances() returned %d instances, want %d", len(got), len(cfg.Enabled()))
-			}
-			for _, in := range got {
-				if in.Settings.MembershipMaxAge != tc.want {
-					t.Errorf("instance %q MembershipMaxAge = %s, want %s", in.Instance.Name, in.Settings.MembershipMaxAge, tc.want)
-				}
-			}
-		})
-	}
-}
-
 // TestNewConnectorRunner_HandsSettingsAndClockToTheCycleRunner pins the
 // production factory's half of the pass-through: the runner it builds
 // cycles on the scheduler clock, with the instance's backfill_budget
@@ -616,7 +585,7 @@ func TestConnectorScheduler_SharedAuthHandleSurvivesEveryRebuild(t *testing.T) {
 			log := &lockedBuffer{}
 			sched := newScheduler(t, h.Sink, cfg,
 				serve.WithConnectorRunnerFactory(f.factory), serve.WithConnectorSchedulerClock(clock),
-				serve.WithConnectorSchedulerLog(log), serve.WithConnectorMembershipMaxAge(5*time.Minute))
+				serve.WithConnectorSchedulerLog(log))
 			instances := sched.Instances()
 			window := instances[0].SlackAuthWindow
 			if window == nil || instances[1].SlackAuthWindow != window {
@@ -630,7 +599,7 @@ func TestConnectorScheduler_SharedAuthHandleSurvivesEveryRebuild(t *testing.T) {
 			for _, in := range cfg.Enabled() {
 				want[in.Name] = serve.ConnectorInstanceSettings{
 					Instance: in, CycleInterval: testCycle, SlackAuthWindow: window,
-					Settings: connector.Settings{BackfillBudget: time.Second, PosterRefreshPeriod: 7 * time.Minute, MembershipMaxAge: 5 * time.Minute},
+					Settings: connector.Settings{BackfillBudget: time.Second, PosterRefreshPeriod: 7 * time.Minute},
 				}
 			}
 			ctx, cancel := context.WithCancel(t.Context())
@@ -2087,58 +2056,5 @@ func TestRuntimeStartConnectors_RunsEnabledInstancesBehindTheGateUntilClose(t *t
 		if !isClosed(l.returned) {
 			t.Errorf("instance %q loop still running after Close", name)
 		}
-	}
-}
-
-// TestRuntimeStartConnectors_HandsTheDeploymentMembershipMaxAgeToEveryInstance
-// pins the production wiring: every enabled instance's runner is built
-// with the resolved deployment's visibility membership_max_age, whether
-// visibility.yaml sets it or leaves it to the default.
-func TestRuntimeStartConnectors_HandsTheDeploymentMembershipMaxAgeToEveryInstance(t *testing.T) {
-	cases := []struct {
-		name string
-		vis  func(t *testing.T) config.VisibilityConfig
-		want time.Duration
-	}{
-		{"configured", func(*testing.T) config.VisibilityConfig {
-			return config.VisibilityConfig{MembershipMaxAge: 5 * time.Minute}
-		}, 5 * time.Minute},
-		{"visibility.yaml absent", func(t *testing.T) config.VisibilityConfig {
-			vis, err := config.ReadVisibilityConfig(t.TempDir())
-			if err != nil {
-				t.Fatalf("ReadVisibilityConfig: %v", err)
-			}
-			return vis
-		}, config.DefaultMembershipMaxAge},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			dep := connectorDeployment(threeInstances(t))
-			dep.Config.Visibility = tc.vis(t)
-			rt := openRuntime(t, dep)
-			rt.SetSinkAvailability(&testkit.FakeIngestGate{})
-			loops := map[string]*parkedLoop{
-				testkit.ConnectorsInstanceWork: newParkedLoop(),
-				testkit.ConnectorsInstanceHome: newParkedLoop(),
-			}
-			f := parkedFactory(t, loops)
-			if err := rt.StartConnectors(context.Background(), io.Discard,
-				serve.WithConnectorRunnerFactory(f.factory),
-				serve.WithConnectorSchedulerClock(testkit.NewTestClock(time.Time{}))); err != nil {
-				t.Fatalf("StartConnectors: %v", err)
-			}
-			for name, l := range loops {
-				recvInterval(t, l.running, name)
-			}
-			builds := f.Builds()
-			if len(builds) != len(loops) {
-				t.Fatalf("factory built %d loops, want %d (one per enabled instance)", len(builds), len(loops))
-			}
-			for _, b := range builds {
-				if got := b.settings.Settings.MembershipMaxAge; got != tc.want {
-					t.Errorf("instance %q MembershipMaxAge = %s, want %s", b.settings.Instance.Name, got, tc.want)
-				}
-			}
-		})
 	}
 }

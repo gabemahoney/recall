@@ -68,8 +68,8 @@ func (ci *ConnectorInstance) RequestCounts(ctx context.Context) ([]RequestCountS
 // ok (or no recorded health) becomes rate_limited with limit's health
 // detail. Any other state is kept with its detail: an error state, and
 // backfilling and degraded, rank above rate_limited (the flag still shows
-// the limit). The last successful cycle, full poster refresh, list warning
-// and Credential reports are unchanged: this is not a cycle replacement.
+// the limit). The last successful cycle, full poster refresh and Credential
+// reports are unchanged: this is not a cycle replacement.
 func (ci *ConnectorInstance) MarkRateLimited(ctx context.Context, limit *ingest.Error) error {
 	h, ok, err := ci.Health(ctx)
 	if err != nil {

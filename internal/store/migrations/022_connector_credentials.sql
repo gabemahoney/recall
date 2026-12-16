@@ -4,7 +4,8 @@
 --
 -- Six new tables. connector_request_counts (013) is dropped without
 -- carrying its rows over: requests now name the Credential that sent
--- them. connector_rate_limits and connector_list_exclusions are retained.
+-- them. connector_list_exclusions (014) is dropped with the retired
+-- DM-list warning. connector_rate_limits is retained.
 -- Existing conversations, memberships, pending work and its FIFO index
 -- are unchanged. Timestamps are UTC unix seconds, as in 008 and 013.
 --
@@ -69,7 +70,7 @@
 --
 -- # Re-running
 --
--- Every object is created IF NOT EXISTS and the retired table is dropped
+-- Every object is created IF NOT EXISTS and the retired tables are dropped
 -- IF EXISTS. Reapplying the migration leaves the same schema and rows.
 
 CREATE TABLE IF NOT EXISTS connector_credentials (
@@ -135,3 +136,4 @@ CREATE TABLE IF NOT EXISTS connector_purge_conversations (
 );
 
 DROP TABLE IF EXISTS connector_request_counts;
+DROP TABLE IF EXISTS connector_list_exclusions;

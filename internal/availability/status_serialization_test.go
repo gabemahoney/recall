@@ -38,8 +38,8 @@ package availability_test
 //     status, built from health records through AggregateConnectors,
 //     emits the `connectors` block with the testkit key set for each
 //     entry shape (the `line` key only for a malformed_source entry with
-//     a line, the last successful cycle in UTC, the DM-list warning with
-//     its count and poster IDs only when a bot is excluded); the block
+//     a line and the last successful cycle in UTC), never the retired
+//     dm_list_warning key, even for admin; the block
 //     is absent, and the JSON byte-identical to the status without it,
 //     when there is no enabled instance, in open mode, under a config
 //     problem and when the health read fails; such statuses round-trip
@@ -1311,12 +1311,6 @@ func TestStatusJSON_ConfigProblemCodesMatchTestkit(t *testing.T) {
 // block tests record.
 var serConnectorCycleAt = time.Date(2026, 10, 5, 9, 30, 15, 0, time.UTC)
 
-// serDMListExcluded are the poster IDs behind the DM-list warning the
-// block tests record, ascending as the store reads them.
-var serDMListExcluded = []string{
-	testkit.JSONLPosterID(testkit.JSONLBotOne), testkit.JSONLPosterID(testkit.JSONLBotTwo),
-}
-
 // serConnectorStatus applies AggregateConnectors to a connector
 // deployment's status with both paths up, judging records at a time just
 // after serConnectorCycleAt.
@@ -1332,10 +1326,7 @@ func serConnectorStatus(records ...availability.ConnectorHealthRecord) availabil
 // TestStatusJSON_ConnectorHealthBlockShape pins each entry shape of the
 // block: its key set (testkit), name, state, the line only for a
 // malformed_source state that carries one, the last successful cycle as
-// UTC, and the DM-list warning only for a record with at least
-// one excluded poster ID, carrying the count and the IDs in record order
-// (the IDs are withheld from non-admin callers by core's scoping, not
-// here). The status carries the testkit top-level key set and
+// UTC. The status carries the testkit top-level key set and
 // round-trips through JSON; all entries together keep their name order.
 func TestStatusJSON_ConnectorHealthBlockShape(t *testing.T) {
 	malformed := string(ingest.ClassMalformedSource)
@@ -1362,18 +1353,12 @@ func TestStatusJSON_ConnectorHealthBlockShape(t *testing.T) {
 		}
 		return r
 	}
-	withLine := func(keys []string) []string {
-		return append(append([]string(nil), keys...), testkit.ConnectorFieldLine)
-	}
 	type connectorShapeCase struct {
 		name     string
 		rec      availability.ConnectorHealthRecord
 		wantKeys []string
 		// wantLine is the line the entry must carry, 0 for no line key.
-		wantLine int
-		// wantWarning are the poster IDs the entry's DM-list warning
-		// must carry, nil for no warning key.
-		wantWarning   []string
+		wantLine      int
 		wantPurgeKeys []string
 	}
 	cases := []connectorShapeCase{
@@ -1396,7 +1381,7 @@ func TestStatusJSON_ConnectorHealthBlockShape(t *testing.T) {
 		{
 			name:     "malformed_source_with_line_never_succeeded",
 			rec:      availability.ConnectorHealthRecord{Recorded: true, State: malformed, Line: 1},
-			wantKeys: withLine(testkit.ConnectorKeysNeverSucceeded),
+			wantKeys: testkit.StatusKeysWith(testkit.ConnectorKeysNeverSucceeded, testkit.ConnectorFieldLine),
 			wantLine: 1,
 		},
 		{
@@ -1447,20 +1432,6 @@ func TestStatusJSON_ConnectorHealthBlockShape(t *testing.T) {
 			// A success recorded in another zone is reported in UTC.
 			name:     "last_success_recorded_in_another_zone",
 			rec:      availability.ConnectorHealthRecord{Recorded: true, State: availability.ConnectorStateOK, LastSuccessfulCycleAt: serConnectorCycleAt.In(elsewhere)},
-			wantKeys: testkit.ConnectorKeysSucceeded,
-		},
-		{
-			name: "dm_list_warning",
-			rec: availability.ConnectorHealthRecord{Recorded: true, State: availability.ConnectorStateOK, LastSuccessfulCycleAt: serConnectorCycleAt,
-				DMListExcluded: &serDMListExcluded},
-			wantKeys:    testkit.StatusKeysWith(testkit.ConnectorKeysSucceeded, testkit.ConnectorFieldDMListWarning),
-			wantWarning: serDMListExcluded,
-		},
-		{
-			// No excluded bot, no warning: the entry is as before.
-			name: "dm_list_excluded_empty",
-			rec: availability.ConnectorHealthRecord{Recorded: true, State: availability.ConnectorStateOK, LastSuccessfulCycleAt: serConnectorCycleAt,
-				DMListExcluded: &[]string{}},
 			wantKeys: testkit.ConnectorKeysSucceeded,
 		},
 	}
@@ -1524,8 +1495,10 @@ func TestStatusJSON_ConnectorHealthBlockShape(t *testing.T) {
 			if rec.TenantID != "" && mustString(t, label, e, testkit.ConnectorFieldTenantID) != rec.TenantID {
 				t.Fatalf("%s: Tenant did not survive aggregation", label)
 			}
-			if _, legacy := e[testkit.ConnectorFieldRequestCounts]; legacy {
-				t.Fatalf("%s has retired instance request_counts: %s", label, raw)
+			for _, retired := range []string{testkit.ConnectorFieldRequestCounts, "dm_list_warning"} {
+				if _, present := e[retired]; present {
+					t.Fatalf("%s has retired connector key %q", label, retired)
+				}
 			}
 			if rec.Credentials != nil {
 				cs := mustList(t, label, e, testkit.ConnectorFieldCredentials)
@@ -1576,21 +1549,6 @@ func TestStatusJSON_ConnectorHealthBlockShape(t *testing.T) {
 				want := serConnectorCycleAt.Format(time.RFC3339Nano)
 				if got := mustString(t, label, e, testkit.ConnectorFieldLastSuccessfulCycleAt); got != want {
 					t.Fatalf("%s.%s = %q, want %q (UTC)", label, testkit.ConnectorFieldLastSuccessfulCycleAt, got, want)
-				}
-			}
-			if tc.wantWarning != nil {
-				w, ok := e[testkit.ConnectorFieldDMListWarning].(map[string]any)
-				if !ok {
-					t.Fatalf("%s.%s: want JSON object, got %T", label, testkit.ConnectorFieldDMListWarning, e[testkit.ConnectorFieldDMListWarning])
-				}
-				wl := label + "." + testkit.ConnectorFieldDMListWarning
-				assertKeySet(t, wl, w, testkit.DMListWarningKeysAdmin)
-				if got, ok := w[testkit.DMListWarningFieldBotCount].(float64); !ok || int(got) != len(tc.wantWarning) {
-					t.Fatalf("%s.%s = %v, want the number %d", wl, testkit.DMListWarningFieldBotCount, w[testkit.DMListWarningFieldBotCount], len(tc.wantWarning))
-				}
-				ids := mustList(t, wl, w, testkit.DMListWarningFieldPosterIDs)
-				if fmt.Sprint(ids) != fmt.Sprint(tc.wantWarning) {
-					t.Fatalf("%s.%s = %v, want %v", wl, testkit.DMListWarningFieldPosterIDs, ids, tc.wantWarning)
 				}
 			}
 			assertStatusRoundTrips(t, s, raw)
@@ -1706,10 +1664,9 @@ func TestStatusJSON_ConnectorBlockAbsentWithoutEnabledInstance(t *testing.T) {
 
 // TestStatusJSON_ConnectorJSONTagsAndWireValuesMatchTestkit guards the
 // testkit spellings against the production ones: Status's block tag and
-// ConnectorStatus's, ConnectorRequestCount's and ConnectorDMListWarning's
-// json tags are exactly the testkit field constants (so an entry has no
-// field that could carry a conversation or the free detail, and a warning
-// whose poster IDs are withheld serializes as the count alone), the ok /
+// ConnectorStatus's and ConnectorRequestCount's json tags are exactly the
+// testkit field constants (so an entry has no field that could carry a
+// conversation or the free detail), the ok /
 // backfilling / auth states are the values the cycle runner records, and
 // the connector reasons are the testkit texts.
 func TestStatusJSON_ConnectorJSONTagsAndWireValuesMatchTestkit(t *testing.T) {
@@ -1725,23 +1682,8 @@ func TestStatusJSON_ConnectorJSONTagsAndWireValuesMatchTestkit(t *testing.T) {
 	for i := 0; i < typ.NumField(); i++ {
 		got = append(got, strings.Split(typ.Field(i).Tag.Get("json"), ",")[0])
 	}
-	want := []string{
-		testkit.ConnectorFieldName,
-		testkit.ConnectorFieldState,
-		testkit.ConnectorFieldLine,
-		testkit.ConnectorFieldLastSuccessfulCycleAt,
-		testkit.ConnectorFieldRateLimited,
-		testkit.ConnectorFieldThreadHorizon,
-		testkit.ConnectorFieldThreadRereadWindow,
-		testkit.ConnectorFieldRescanWindow,
-		testkit.ConnectorFieldRescanPeriod,
-		testkit.ConnectorFieldCredentials,
-		testkit.ConnectorFieldCredentialCount,
-		testkit.ConnectorFieldCredentialsFailing,
-		testkit.ConnectorFieldTenantID,
-		testkit.ConnectorFieldDMListWarning,
-		testkit.ConnectorFieldCutoverPurge,
-	}
+	want := testkit.StatusKeysWith(testkit.ConnectorKeysSlackRateLimitedAdmin,
+		testkit.ConnectorFieldLine, testkit.ConnectorFieldTenantID)
 	sort.Strings(got)
 	sort.Strings(want)
 	if strings.Join(got, ",") != strings.Join(want, ",") {
@@ -1768,38 +1710,6 @@ func TestStatusJSON_ConnectorJSONTagsAndWireValuesMatchTestkit(t *testing.T) {
 	sort.Strings(want)
 	if !slices.Equal(got, want) {
 		t.Fatalf("ConnectorCredentialStatus json keys = %v, want %v", got, want)
-	}
-	// The DM-list warning carries the count and the poster IDs, nothing
-	// else; with the IDs withheld (every audience but admin) its JSON is
-	// the count alone.
-	got = nil
-	typ = reflect.TypeOf(availability.ConnectorDMListWarning{})
-	for i := 0; i < typ.NumField(); i++ {
-		got = append(got, strings.Split(typ.Field(i).Tag.Get("json"), ",")[0])
-	}
-	want = append([]string(nil), testkit.DMListWarningKeysAdmin...)
-	sort.Strings(got)
-	sort.Strings(want)
-	if strings.Join(got, ",") != strings.Join(want, ",") {
-		t.Fatalf("ConnectorDMListWarning json keys = %v, want %v", got, want)
-	}
-	for _, c := range []struct {
-		name string
-		w    availability.ConnectorDMListWarning
-		want []string
-	}{
-		{"admin", availability.ConnectorDMListWarning{BotCount: len(serDMListExcluded), PosterIDs: serDMListExcluded}, testkit.DMListWarningKeysAdmin},
-		{"every other caller", availability.ConnectorDMListWarning{BotCount: len(serDMListExcluded)}, testkit.DMListWarningKeys},
-	} {
-		b, err := json.Marshal(c.w)
-		if err != nil {
-			t.Fatalf("marshal %s DM-list warning: %v", c.name, err)
-		}
-		var m map[string]any
-		if err := json.Unmarshal(b, &m); err != nil {
-			t.Fatalf("decode %s DM-list warning: %v", c.name, err)
-		}
-		assertKeySet(t, c.name+" DM-list warning", m, c.want)
 	}
 	// A request-count entry carries the method and its two figures,
 	// never a conversation.
@@ -1858,20 +1768,27 @@ func TestStatusJSON_ConnectorJSONTagsAndWireValuesMatchTestkit(t *testing.T) {
 }
 
 // The shared D-1 cases pin optional fields and numeric zero on raw JSON;
-// the credential-free neighbour must retain precisely the old shape.
+// the credential-free neighbour must retain precisely the old shape. Neither
+// entry may emit the retired warning, even as null or empty, for any audience.
 func TestStatusJSON_ConnectorCredentialReports(t *testing.T) {
 	for _, f := range testkit.CredentialStatusFixtures() {
 		for _, audience := range []struct {
 			name            string
 			admin, disabled bool
 		}{
-			{"admin", true, false}, {"non_admin", false, false}, {"disabled", false, true},
+			{"admin", true, false}, {"non_admin", false, false},
+			{"disabled", false, true}, {"disabled_admin", true, true},
 		} {
 			t.Run(f.Name+"/"+audience.name, func(t *testing.T) {
 				st := f.Status(audience.admin, audience.disabled)
 				raw, m := decode(t, st)
 				block := mustList(t, "Status", m, testkit.StatusFieldConnectors)
 				home, work := block[0].(map[string]any), block[1].(map[string]any)
+				for i, entry := range []map[string]any{home, work} {
+					if _, present := entry["dm_list_warning"]; present {
+						t.Fatalf("connector %d has retired dm_list_warning key", i)
+					}
+				}
 				assertKeySet(t, "JSONL", home, testkit.ConnectorKeysSucceeded)
 				keys := testkit.StatusKeysWith(testkit.ConnectorKeysSucceeded, testkit.ConnectorKeysCredentialCounts...)
 				if audience.admin {
