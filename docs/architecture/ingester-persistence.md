@@ -209,8 +209,6 @@ preserves the schema and rows.
 | `connector_purge_population` | One row per (instance, conversation reference) in the saved Cutover Population, held while pending and removed when the Purge Set is fixed. |
 | `connector_purge_conversations` | One row per (instance, conversation reference) in the unfinished fixed Purge Set, removed as each conversation's purge completes. |
 
-Only the purge tables reserve schema without writers or status integration.
-
 `UpdateConnectorHealth` replaces all reports for its instance atomically with
 health, timestamps, rate-limit state and any list-warning replacement. In
 `core.HealthReport` and `store.HealthUpdate`, `ReplaceCredentials: true` with
@@ -255,21 +253,49 @@ migration header specifies those responsibilities.
 
 - Posters and names are never deleted. Memberships and conversations also
   survive item deletion, configuration changes, deselection and a poster's
-  gone flag. The schema's sole exception is the explicitly opted-in Cutover
-  Purge, bounded by the saved population above; Credential support alone
+  gone flag. The sole exception is the explicitly opted-in Cutover Purge
+  below, bounded by the saved population above; Credential support alone
   does not opt in.
 - A name entry is never removed or rewritten: a trigger rejects any change to
   its name, poster, first-seen time and sequence, and a last-seen sequence
   moving backwards. The last-seen time is unchecked, so a clock stepping back
   cannot abort an observation, and the lookup form is outside the trigger so
   a normalization change can rewrite it.
-- A leaver keeps its membership row with the current flag false.
+- Outside the purge, a leaver keeps its membership row with the current flag
+  false.
 - Connector item data lives exactly as long as its item.
 - Credential reports survive restarts until the next explicit cycle-health
   replacement; status hides names no longer configured without deleting them.
 - A Tenant and its first-bound time are permanent; all health writes preserve them.
-- A thread-state row lives while its root is inside the horizon; deleting an
-  item never removes one.
+- Outside the purge, a thread-state row lives while its root is inside the
+  horizon; ordinary item deletion never removes one.
 - A request-count row lives while its minute is in the 60-minute window,
   pruned by the next flush after; a rate-limit row lives from the first limit
   until a cycle meets none or a successful panic health write clears it.
+
+The Cutover Purge removes conversation-owned data from an instance's fixed
+Purge Set in [bounded, spaced batches](topics-bounds.md#13-the-row-budget).
+It deletes chunks under the conversation's exact (source, scope) first or
+with the items, so no stored chunk outlives a purged constituent. Item
+deletion includes annotations, connector data, FTS rows and vectors; chunk
+deletion includes its FTS rows and vectors. No re-chunk work is enqueued.
+
+The purge then drains per-root thread state and memberships. It removes the
+`thread_grouping_generation:` metadata, ingest cursor and fetched count,
+membership snapshot and, last, the conversation. The unfinished
+`connector_purge_conversations` entry disappears in that same final
+transaction. Committed batches survive a stop; the rows and unfinished set
+left behind determine the next batch, including after reopening the store.
+The purge record stays `running` after the last unfinished entry, leaving
+completion to the lifecycle's separate transaction.
+
+Other conversations and sources, posters and names, query logs and results,
+Topic query logs, invocation logs, Topics and `visibility.yaml` remain.
+Pending work remains too; workers skip missing entries. Vector deletion
+uses the [transaction-local model set](topics-bounds.md#13-the-row-budget).
+With a recorded upgrade target, other-model leftovers follow
+[upgrade cleanup](model-upgrade.md#6-deferred-deletion-and-orphan-cleanup);
+legacy target inference also includes leftovers found for the candidates.
+Logical deletion leaves vec0's stored bytes in place
+([Vector space](topics-remove-cleanup.md#vector-space)); the purge does not
+reclaim that space or shrink the database.

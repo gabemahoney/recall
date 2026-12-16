@@ -12,7 +12,11 @@ package store_test
 // across a transaction's lookups); derived vector keys against their
 // goldens and their inverse; vector point deletes (exact removal, absent
 // keys, other models, values and owners untouched, the vector cap); the
-// row-budget backstop; and every form of the test-only seeding entry
+// row-budget backstop (a Cutover Purge record's message and trigger rows
+// included); the Cutover Purge batch kind's spacing and record semantics
+// and the record's privacy boundary (enum values, numbers, flags and times
+// only), but not the purge's full deletion audit (connector_purge_test.go); and every
+// form of the test-only seeding entry
 // point (values with and without a chosen hash, a seed larger than one
 // transaction, recorded, unrecorded and re-seeded vectors, the
 // refusals), each checked against totals recomputed from the rows.
@@ -87,6 +91,8 @@ import (
 	"github.com/gabemahoney/recall/internal/availability"
 	"github.com/gabemahoney/recall/internal/config"
 	"github.com/gabemahoney/recall/internal/core"
+	"github.com/gabemahoney/recall/internal/coretype"
+	"github.com/gabemahoney/recall/internal/ident"
 	"github.com/gabemahoney/recall/internal/store"
 	"github.com/gabemahoney/recall/internal/worker"
 	"github.com/gabemahoney/recall/testkit"
@@ -107,7 +113,7 @@ var tpErrRollback = errors.New("test: roll back")
 // hook installed: the test fails at cleanup on any row-budget, vector-cap,
 // inline-limit, point-form or chunk violation in the handle's Topic
 // transactions. Every Topic store test opens its handles here.
-func tpOpenIn(t *testing.T, dir string) (*store.Store, *testkit.TopicTxRecorder) {
+func tpOpenIn(t testing.TB, dir string) (*store.Store, *testkit.TopicTxRecorder) {
 	t.Helper()
 	s, err := store.Open(dir)
 	if err != nil {
@@ -183,7 +189,7 @@ func tpOpenTimed(t *testing.T) (*store.Store, *testkit.TopicTxRecorder, *tpFakeT
 }
 
 // tpTimedIn is tpOpenTimed on dir.
-func tpTimedIn(t *testing.T, dir string) (*store.Store, *testkit.TopicTxRecorder, *tpFakeTime) {
+func tpTimedIn(t testing.TB, dir string) (*store.Store, *testkit.TopicTxRecorder, *tpFakeTime) {
 	t.Helper()
 	s, rec := tpOpenIn(t, dir)
 	clock := &tpFakeTime{now: testkit.TopicStoreClockBase}
@@ -1005,6 +1011,34 @@ func TestTopicTx_RowBudgetBackstop(t *testing.T) {
 			t.Errorf("the rolled-back record is incomplete: %+v", stats)
 		}
 	})
+	// No shim runs a message statement, so a Cutover Purge record is
+	// fabricated here and read through BudgetRows, which sums the classes the
+	// backstop counts.
+	t.Run("a purge record's message rows and trigger changes count; the key index and bookkeeping do not", func(t *testing.T) {
+		uncounted := []store.TopicStmt{
+			{Table: store.TopicTableKeyIndex, Kind: store.TopicStmtDelete, Rows: 1},
+			{Table: store.TopicTableBookkeeping, Bookkeeping: store.TopicBookConnectorPurge, Kind: store.TopicStmtDelete, Rows: 1},
+			{Table: store.TopicTableBookkeeping, Bookkeeping: store.TopicBookConnectorPurgeConversation, Kind: store.TopicStmtDelete, Rows: 1},
+		}
+		for _, table := range append([]store.TopicTable{store.TopicTableVectors}, tpMessageTables...) {
+			rec := store.TopicTxStats{Kind: store.TopicTxConnectorPurge,
+				Statements: append([]store.TopicStmt{{Table: table, Kind: store.TopicStmtDelete, Rows: 1}}, uncounted...)}
+			if got := rec.BudgetRows(); got != 1 {
+				t.Errorf("%s: %d budgeted rows, want its one row alone", table, got)
+			}
+		}
+		// The count trigger's changes count as rows, but no statement ran for them.
+		rec := store.TopicTxStats{Kind: store.TopicTxConnectorPurge, Statements: []store.TopicStmt{
+			{Table: store.TopicTableItems, Kind: store.TopicStmtDelete, Rows: 2},
+			{Table: store.TopicTableItemCounts, Kind: store.TopicStmtUpdate, Rows: 2, Triggered: true},
+		}}
+		if rec.BudgetRows() != 4 || rec.Rows(store.TopicTableItemCounts) != 2 ||
+			rec.StatementCount(store.TopicTableItemCounts) != 0 || rec.StatementCount(store.TopicTableItems) != 1 {
+			t.Errorf("%d budgeted rows, %d count rows in %d statements, %d item statements; want 4, 2 in none, and 1",
+				rec.BudgetRows(), rec.Rows(store.TopicTableItemCounts), rec.StatementCount(store.TopicTableItemCounts),
+				rec.StatementCount(store.TopicTableItems))
+		}
+	})
 }
 
 func TestTopicVectors_InsertRefusesWrongDimension(t *testing.T) {
@@ -1516,11 +1550,17 @@ func TestTopicSeed_Refusals(t *testing.T) {
 // ---------------------------------------------------------------------
 
 var (
-	tpAllTables = []store.TopicTable{store.TopicTableValues, store.TopicTableValueIndex,
-		store.TopicTableKeyIndex, store.TopicTableVectors, store.TopicTableBookkeeping}
+	// tpMessageTables is a Cutover Purge batch's message-table classes, which
+	// no Topic primitive changes.
+	tpMessageTables = []store.TopicTable{store.TopicTableItems, store.TopicTableChunks, store.TopicTableSearchFTS,
+		store.TopicTableAnnotations, store.TopicTableConnectorItems, store.TopicTableItemCounts,
+		store.TopicTableThreadState, store.TopicTableServiceMetadata, store.TopicTableIngestState,
+		store.TopicTableMemberships, store.TopicTableMembershipSnapshots, store.TopicTableConversations}
+	tpAllTables = append([]store.TopicTable{store.TopicTableValues, store.TopicTableValueIndex,
+		store.TopicTableKeyIndex, store.TopicTableVectors, store.TopicTableBookkeeping}, tpMessageTables...)
 	tpAllBookkeeping = []store.TopicBookkeeping{store.TopicBookOwner, store.TopicBookTopic, store.TopicBookKey,
 		store.TopicBookStage, store.TopicBookLease, store.TopicBookEmbeddingState, store.TopicBookBatchSpacing,
-		store.TopicBookOwnerIndex}
+		store.TopicBookOwnerIndex, store.TopicBookConnectorPurge, store.TopicBookConnectorPurgeConversation}
 )
 
 // tpRecordWant is what a primitive's record must carry. A table or
@@ -1685,6 +1725,9 @@ func TestTopicTxRecord_EachPrimitive(t *testing.T) {
 			if got.VectorsRemoved != w.removed || got.ValueRowsRead != w.read {
 				t.Errorf("%d vectors removed, %d value rows read, want %d and %d", got.VectorsRemoved, got.ValueRowsRead, w.removed, w.read)
 			}
+			if got.VectorsReserved != 0 || got.VectorModels != 0 {
+				t.Errorf("%d vector slots reserved under %d models, want a Cutover Purge batch's facts only on one", got.VectorsReserved, got.VectorModels)
+			}
 			if len(got.ChunkDeletes) != 0 || got.Compaction != nil {
 				t.Errorf("chunk deletes %v, compaction %v, want none", got.ChunkDeletes, got.Compaction)
 			}
@@ -1698,6 +1741,44 @@ func TestTopicTxRecord_EachPrimitive(t *testing.T) {
 			tpPublished(t, rec, got)
 		})
 	}
+}
+
+// A Cutover Purge batch runs through the batch-spacing runner like any batch
+// and is no visible commit: committed with its spacing end, early with
+// nothing changed, rolled back with no end. Its message work is the purge
+// tests' (connector_purge_test.go).
+func TestTopicTxRecord_PurgeBatchKind(t *testing.T) {
+	ctx := context.Background()
+	s, rec, clock := tpOpenTimed(t)
+	first, err := tpBatch(ctx, s, store.TopicTxConnectorPurge, nil)
+	if err != nil || first.Kind != store.TopicTxConnectorPurge || !first.Batch || first.VisibleCommit || !first.Committed ||
+		first.EarlyAttempt || !first.SpacingEnd.Equal(clock.Now()) {
+		t.Fatalf("first batch: err %v, record %+v, want a committed batch ending now, no visible commit", err, first)
+	}
+	if len(first.Statements) != 1 || first.BookkeepingRows(store.TopicBookBatchSpacing) != 1 || first.VectorsReserved != 0 || first.VectorModels != 0 {
+		t.Errorf("first batch: statements %+v, %d slots under %d models, want the spacing end alone", first.Statements, first.VectorsReserved, first.VectorModels)
+	}
+	// The clock has not moved: the next batch is early once, waits the
+	// spacing, then runs and rolls back.
+	second, err := tpBatch(ctx, s, store.TopicTxConnectorPurge, func(*store.TopicTx) error { return tpErrRollback })
+	if !errors.Is(err, tpErrRollback) || second.Kind != store.TopicTxConnectorPurge || !second.Batch || second.Committed ||
+		second.EarlyAttempt || !second.SpacingEnd.IsZero() {
+		t.Fatalf("second batch: err %v, record %+v, want a rolled-back batch with no spacing end", err, second)
+	}
+	if want := []time.Duration{store.TopicBatchSpacing}; !slices.Equal(clock.Waits(), want) {
+		t.Errorf("waits %v, want %v", clock.Waits(), want)
+	}
+	recs := rec.Records()
+	if len(recs) != 3 || recs[1].Kind != store.TopicTxConnectorPurge || !recs[1].EarlyAttempt || recs[1].Committed ||
+		len(recs[1].Statements) != 0 || !recs[1].SpacingEnd.IsZero() {
+		t.Fatalf("records %+v, want the first batch, an early attempt that changed nothing, and the rolled-back batch", recs)
+	}
+	testkit.CheckTopicTxUntagged(t, recs)
+	if got := tpSpacingMS(t, s.DB()); got != first.SpacingEnd.UnixMilli() {
+		t.Errorf("recorded end %d, want the first batch's %d", got, first.SpacingEnd.UnixMilli())
+	}
+	tpPublished(t, rec, first)
+	tpPublished(t, rec, second)
 }
 
 // ---------------------------------------------------------------------
@@ -1762,9 +1843,82 @@ func tpLogLines(t *testing.T, path string) []string {
 		t.Fatalf("read the log: %v", err)
 	}
 	if len(raw) == 0 || raw[len(raw)-1] != '\n' {
-		t.Fatalf("the log does not end on a whole line: %q", raw)
+		t.Fatal("the log does not end on a whole line")
 	}
 	return strings.Split(strings.TrimSuffix(string(raw), "\n"), "\n")
+}
+
+// tpPrivateTxTB keeps the record hook's diagnostics from echoing a bad enum.
+type tpPrivateTxTB struct{ testing.TB }
+
+func (tb tpPrivateTxTB) Errorf(string, ...any) {
+	tb.Helper()
+	tb.TB.Error("transaction record check failed (record contents withheld)")
+}
+
+// tpRecordEnums checks actual string values; an enum's Go type alone is open.
+func tpRecordEnums(t *testing.T, rec store.TopicTxStats) {
+	t.Helper()
+	allowed := map[reflect.Type][]any{
+		reflect.TypeFor[store.TopicTxKind](): {
+			store.TopicTxVisibleCommit, store.TopicTxLease, store.TopicTxRenewal, store.TopicTxRelease,
+			store.TopicTxStaging, store.TopicTxPublish, store.TopicTxMergeEnd, store.TopicTxCleanup,
+			store.TopicTxChunkDeletion, store.TopicTxCompaction, store.TopicTxLeaseSweep, store.TopicTxVectorPass,
+			store.TopicTxStalePass, store.TopicTxWorker, store.TopicTxWorkerSelection, store.TopicTxPhaseCheck,
+			store.TopicTxPhaseEnd, store.TopicTxEmbeddingState, store.TopicTxSeeding, store.TopicTxConnectorPurge,
+		},
+		reflect.TypeFor[store.TopicBookkeeping](): {store.TopicBookkeeping("")},
+		reflect.TypeFor[store.TopicStmtKind]():    {store.TopicStmtInsert, store.TopicStmtUpdate, store.TopicStmtDelete},
+		reflect.TypeFor[store.TopicVectorForm](): {
+			store.TopicVectorForm(""), store.TopicVectorPointDelete, store.TopicVectorInsert,
+			store.TopicVectorChunkDelete, store.TopicVectorOther,
+		},
+	}
+	for _, table := range tpAllTables {
+		allowed[reflect.TypeFor[store.TopicTable]()] = append(allowed[reflect.TypeFor[store.TopicTable]()], table)
+	}
+	for _, book := range tpAllBookkeeping {
+		allowed[reflect.TypeFor[store.TopicBookkeeping]()] = append(allowed[reflect.TypeFor[store.TopicBookkeeping]()], book)
+	}
+	var walk func(string, reflect.Value)
+	walk = func(path string, v reflect.Value) {
+		if v.Type() == reflect.TypeFor[time.Time]() {
+			return
+		}
+		switch v.Kind() {
+		case reflect.String:
+			if !slices.Contains(allowed[v.Type()], v.Interface()) {
+				t.Errorf("record field %s is outside its allowed enum values", path)
+			}
+		case reflect.Struct:
+			for i := range v.NumField() {
+				walk(path+"."+v.Type().Field(i).Name, v.Field(i))
+			}
+		case reflect.Slice:
+			for i := range v.Len() {
+				walk(fmt.Sprintf("%s[%d]", path, i), v.Index(i))
+			}
+		case reflect.Pointer:
+			if !v.IsNil() {
+				walk(path, v.Elem())
+			}
+		}
+	}
+	walk("TopicTxStats", reflect.ValueOf(rec))
+}
+
+// tpNoRecordText scans raw and JSON-escaped forms without showing either.
+func tpNoRecordText(t *testing.T, where string, data []byte, forbidden []string) {
+	t.Helper()
+	for i, text := range forbidden {
+		quoted, err := json.Marshal(text)
+		if err != nil {
+			t.Fatal("encode forbidden-text check")
+		}
+		if bytes.Contains(data, []byte(text)) || bytes.Contains(data, quoted[1:len(quoted)-1]) {
+			t.Errorf("%s contains forbidden text at index %d", where, i)
+		}
+	}
 }
 
 func TestTopicTxLog_FileSeam(t *testing.T) {
@@ -1782,13 +1936,14 @@ func TestTopicTxLog_FileSeam(t *testing.T) {
 		early := 0
 		var inProcess strings.Builder
 		for i, r := range recs {
+			tpRecordEnums(t, r)
 			want, err := json.Marshal(r)
 			if err != nil {
 				t.Fatalf("marshal record %d: %v", i, err)
 			}
 			inProcess.Write(want)
 			if lines[i] != string(want) {
-				t.Errorf("line %d = %s, want the record %s", i, lines[i], want)
+				t.Errorf("line %d differs from the observed record", i)
 			}
 			if r.EarlyAttempt {
 				early++
@@ -1803,17 +1958,105 @@ func TestTopicTxLog_FileSeam(t *testing.T) {
 		}
 		for i, p := range parsed {
 			if !p.Began.Equal(recs[i].Began) || !p.Ended.Equal(recs[i].Ended) || p.Kind != recs[i].Kind || p.Committed != recs[i].Committed {
-				t.Errorf("parsed record %d = %+v, want %+v", i, p, recs[i])
+				t.Errorf("parsed record %d differs from the observed record", i)
 			}
 		}
 		if info, err := os.Stat(path); err != nil || info.Mode().Perm()&0o077 != 0 {
 			t.Errorf("log file mode %v (err %v), want no group or other access", info.Mode(), err)
 		}
 		raw, _ := os.ReadFile(path)
-		for _, text := range forbidden {
-			if strings.Contains(string(raw), text) || strings.Contains(inProcess.String(), text) {
-				t.Errorf("placeholder text %q appears in a record", text)
+		tpNoRecordText(t, "log", raw, forbidden)
+		tpNoRecordText(t, "observed records", []byte(inProcess.String()), forbidden)
+	})
+
+	t.Run("a running purge exposes only closed record values", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "tx.log")
+		t.Setenv(store.TopicTxLogEnvVar, path)
+		s, rec, clock := tpTimedIn(tpPrivateTxTB{t}, t.TempDir())
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		instance := strings.ToLower(testkit.NewAdminSecretOfLength(t, ident.MaxInstanceNameLen).Reveal())
+		native, model := testkit.NewAdminSecret(t), testkit.NewAdminSecret(t)
+		message, credential := testkit.NewJSONEscapingSecret(t), testkit.NewAdminSecret(t)
+		c := cpSeed(t, s, instance, native.Reveal(), cpShape{marks: 1, members: 1})
+		if err := s.SetActiveModelID(ctx, model.Reveal()); err != nil {
+			t.Fatal("set private model")
+		}
+		vector := testkit.TopicStoreVector(1)
+		w := store.ChunkWrite{
+			Source: c.source, Scope: c.scope, ModelID: model.Reveal(), Vector: vector,
+			ConstituentTexts: []string{message.Reveal(), credential.Reveal()},
+			TSStart:          testkit.ContractEpoch, TSEnd: testkit.ContractEpoch,
+		}
+		forbidden := []string{instance, c.scope, c.ref(), model.Reveal(), message.Reveal(), credential.Reveal()}
+		for i, text := range w.ConstituentTexts {
+			external := testkit.FakeExternalID(c.scope, testkit.ContractMessageID(i+1))
+			it, err := s.InsertConnectorItem(ctx, store.ConnectorItemInsert{
+				Item: coretype.Item{Source: c.source, Scope: c.scope, ExternalID: external,
+					Timestamp: testkit.ContractEpoch, Text: text, MetadataJSON: connectorMeta(t)},
+				ConversationRef: c.ref(), RawTextHash: core.RawTextHash(text),
+			})
+			if err != nil {
+				t.Fatal("seed private message")
 			}
+			if skipped, err := s.WriteEmbedding(ctx, store.Embedding{ID: it.ID, Kind: store.EmbeddingKindItem,
+				Source: c.source, Scope: c.scope, ModelID: model.Reveal(), Text: text, Vector: vector}); err != nil || skipped {
+				t.Fatal("seed private item vector")
+			}
+			w.ConstituentItemIDs = append(w.ConstituentItemIDs, it.ID)
+			w.ConstituentMetadata = append(w.ConstituentMetadata, it.MetadataJSON)
+			forbidden = append(forbidden, external, store.EmbeddingRowKey(store.EmbeddingKindItem, it.ID, model.Reveal()))
+		}
+		w.ChunkText = strings.Join(w.ConstituentTexts, "\n")
+		ch, skipped, err := s.WriteChunk(ctx, w)
+		if err != nil || skipped {
+			t.Fatal("seed private chunk")
+		}
+		forbidden = append(forbidden, store.EmbeddingRowKey(store.EmbeddingKindChunk, ch.ID, model.Reveal()))
+		cpStartPurge(t, s.DB(), instance, c)
+		for {
+			clock.Advance(store.TopicBatchSpacing)
+			res, err := s.RunConnectorPurgeBatch(ctx, instance)
+			if err != nil {
+				t.Fatal("run private purge")
+			}
+			if !res.Remaining {
+				break
+			}
+		}
+		recs := rec.Records()
+		observed, err := json.Marshal(recs)
+		if err != nil {
+			t.Fatal("marshal observed purge records")
+		}
+		tpNoRecordText(t, "observed purge records", observed, forbidden)
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal("read purge log")
+		}
+		tpNoRecordText(t, "purge log", raw, forbidden)
+		lines := tpLogLines(t, path)
+		if len(lines) != len(recs) {
+			t.Fatalf("%d log lines for %d purge records", len(lines), len(recs))
+		}
+		var items, chunks, vectors, conversations int64
+		for i, r := range recs {
+			tpRecordEnums(t, r)
+			want, err := json.Marshal(r)
+			if err != nil || lines[i] != string(want) {
+				t.Errorf("purge log line %d differs from its observed record", i)
+			}
+			if r.Kind != store.TopicTxConnectorPurge || !r.Committed {
+				t.Errorf("record %d is not a committed purge batch", i)
+			}
+			items += r.Rows(store.TopicTableItems)
+			chunks += r.Rows(store.TopicTableChunks)
+			vectors += r.VectorsRemoved
+			conversations += r.Rows(store.TopicTableConversations)
+		}
+		if items != int64(len(w.ConstituentItemIDs)) || chunks != 1 || vectors != items+chunks || conversations != 1 {
+			t.Fatalf("purge recorded %d items, %d chunks, %d vectors, %d conversations; want both items, their chunk and vectors, and the conversation",
+				items, chunks, vectors, conversations)
 		}
 	})
 
@@ -1929,6 +2172,28 @@ func TestTopicTxLog_FileSeam(t *testing.T) {
 		}
 		tpOneStderrLine(t, stderr(), full, forbidden)
 	})
+
+	// Guard the schema as well as the actual enum values and output above.
+	t.Run("a record's fields are closed enums, numbers, flags and times", func(t *testing.T) {
+		closed := []reflect.Type{reflect.TypeFor[bool](), reflect.TypeFor[int64](), reflect.TypeFor[time.Duration](),
+			reflect.TypeFor[time.Time](), reflect.TypeFor[store.TopicTxKind](), reflect.TypeFor[store.TopicTable](),
+			reflect.TypeFor[store.TopicBookkeeping](), reflect.TypeFor[store.TopicStmtKind](), reflect.TypeFor[store.TopicVectorForm]()}
+		var walk func(path string, typ reflect.Type)
+		walk = func(path string, typ reflect.Type) {
+			switch {
+			case slices.Contains(closed, typ):
+			case typ.Kind() == reflect.Slice || typ.Kind() == reflect.Pointer:
+				walk(path, typ.Elem())
+			case typ.Kind() == reflect.Struct:
+				for i := range typ.NumField() {
+					walk(path+"."+typ.Field(i).Name, typ.Field(i).Type)
+				}
+			default:
+				t.Errorf("record field %s is a %s, not a closed enum, number, flag or time", path, typ)
+			}
+		}
+		walk("TopicTxStats", reflect.TypeFor[store.TopicTxStats]())
+	})
 }
 
 // tpOneStderrLine fails unless out is exactly one line that names the seam
@@ -1936,16 +2201,12 @@ func TestTopicTxLog_FileSeam(t *testing.T) {
 func tpOneStderrLine(t *testing.T, out, path string, forbidden []string) {
 	t.Helper()
 	if strings.Count(out, "\n") != 1 || !strings.HasSuffix(out, "\n") {
-		t.Fatalf("stderr %q, want exactly one line", out)
+		t.Fatal("stderr must contain exactly one line")
 	}
 	if !strings.Contains(out, store.TopicTxLogEnvVar) || !strings.Contains(out, path) {
-		t.Errorf("the stderr line %q does not name the seam and the path", out)
+		t.Error("the stderr line does not name the seam and the path")
 	}
-	for _, text := range forbidden {
-		if strings.Contains(out, text) {
-			t.Errorf("the stderr line carries placeholder text %q", text)
-		}
-	}
+	tpNoRecordText(t, "stderr", []byte(out), forbidden)
 }
 
 // ---------------------------------------------------------------------

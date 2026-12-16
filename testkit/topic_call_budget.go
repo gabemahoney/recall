@@ -6,9 +6,10 @@ import (
 	"github.com/gabemahoney/recall/internal/store"
 )
 
-// Physical merge batches currently delete at most 32 vectors (store's private
-// topicVectorDeleteBatchLimit), even when the public row/vector caps allow more.
-const topicLockMergeBatchValues = 32
+// Physical merge batches delete at most store.TopicVectorDeleteAllowance
+// vectors, the store's operating allowance, even when the row budget and
+// vector cap allow more.
+const topicLockMergeBatchValues = store.TopicVectorDeleteAllowance
 
 const topicLockMergeCompletionBatches = (TopicLockMergeMany + topicLockMergeBatchValues - 1) / topicLockMergeBatchValues
 

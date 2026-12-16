@@ -26,6 +26,10 @@
 // conversation is chunked by its threads as they are now: the root with
 // its replies, the items outside the thread apart.
 //
+// A Cutover Purge during an attempt also removes its earlier committed
+// chunk and rejects its late write. Old item/chunk work drains as missing,
+// while retained conversations still get their chunks and vectors.
+//
 // Every test drives the worker synchronously with Drain, under a
 // one-minute context as the backstop against a drain that never ends,
 // on a fake clock that never moves, so a row put in backoff would stay
@@ -39,6 +43,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -49,6 +54,7 @@ import (
 
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/coretype"
+	llmfake "github.com/gabemahoney/recall/internal/llm/fake"
 	"github.com/gabemahoney/recall/internal/store"
 	"github.com/gabemahoney/recall/internal/worker"
 	"github.com/gabemahoney/recall/testkit"
@@ -419,6 +425,181 @@ func assertDerivedAgain(t *testing.T, h *chunkHarness, emb *raceEmbedder, stats 
 	if log.Len() != 0 {
 		t.Errorf("worker log:\n%s\nwant nothing logged (a skipped chunk is not a failure)", log.String())
 	}
+}
+
+// TestChunkWorker_ConnectorPurgeDuringEmbed_NoResurrection holds the second
+// span's embed after this same attempt committed its first span. The purge
+// removes both spans' items before the second write; inspect that late write
+// before any further worker or purge call can hide an orphan. All workers
+// then drain on a fixed clock, so a failed/backed-off row cannot look done.
+func TestChunkWorker_ConnectorPurgeDuringEmbed_NoResurrection(t *testing.T) {
+	testkit.SetClosedSidecarEnv(t)
+	h := newChunkHarness(t)
+	recs := testkit.RecordTopicTx(t, h.store)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	h.ctx = ctx
+
+	const gap = 2 * time.Hour // separates the doomed conversation's two spans
+	specs := append(sameAuthorSpecs(0, testkit.ChunkTextA, testkit.ChunkTextB),
+		sameAuthorSpecs(gap, testkit.ChunkTextC, testkit.ChunkTextD)...)
+	for _, peer := range []struct{ source, scope string }{
+		{testkit.ChunkFixtureSource, testkit.ChunkFixtureScopeAlt},
+		{testkit.ChunkFixtureSourceAlt, testkit.ChunkFixtureScope},
+	} {
+		for _, spec := range sameAuthorSpecs(2*gap, testkit.ChunkTextE, testkit.ChunkTextF) {
+			spec.Source, spec.Scope = peer.source, peer.scope
+			specs = append(specs, spec)
+		}
+	}
+	for i := range specs {
+		specs[i].Connector = true
+	}
+	items := h.seedChunkSequence(specs, coretype.PendingChunk, coretype.PendingEmbed)
+	doomed, retained := items[:4], items[4:]
+	for _, it := range []coretype.Item{doomed[0], retained[0], retained[2]} {
+		if err := h.store.UpsertConversation(ctx, store.ConversationDescriptor{
+			Instance: it.Source, NativeID: it.Scope, Kind: testkit.ChunkConnectorKind,
+		}); err != nil {
+			t.Fatalf("UpsertConversation: %v", err)
+		}
+	}
+	// Only the lifecycle records are seeded directly; Task r1 owns fixing
+	// the set. Items, FTS, chunks, vectors and queues use their real writes.
+	if _, err := h.store.DB().ExecContext(ctx,
+		`INSERT INTO connector_purges (instance, state, fixed_at, conversation_count) VALUES (?, ?, 1, 1)`,
+		doomed[0].Source, "running"); err != nil {
+		t.Fatalf("seed running purge: %v", err)
+	}
+	if _, err := h.store.DB().ExecContext(ctx,
+		`INSERT INTO connector_purge_conversations (instance, conversation_ref) VALUES (?, ?)`,
+		doomed[0].Source, doomed[0].Source+":"+doomed[0].Scope); err != nil {
+		t.Fatalf("seed unfinished conversation: %v", err)
+	}
+	count := func(query string, want int, args ...any) {
+		t.Helper()
+		var got int
+		if err := h.store.DB().QueryRowContext(ctx, query, args...).Scan(&got); err != nil {
+			t.Fatalf("%s: %v", query, err)
+		}
+		if got != want {
+			t.Fatalf("%s = %d; want %d", query, got, want)
+		}
+	}
+	emb := &raceEmbedder{Embedder: h.emb, on: doomed[2].Text}
+	emb.during = func() {
+		assertScopeChunks(t, h, doomed[0].Scope, [][]int64{itemIDs(doomed[:2])})
+		chunks := h.listChunks()
+		if len(chunks) != 1 {
+			t.Fatalf("premise: %d chunks before purge; want the first span only", len(chunks))
+		}
+		first := chunks[0]
+		if got := emb.vectorTexts(t, h.store)[entryKey(store.EmbeddingKindChunk, first.ID)]; !slices.Equal(got, []string{first.ChunkText}) {
+			t.Fatalf("premise: first span's vector texts = %q; want %q", got, first.ChunkText)
+		}
+		count(`SELECT COUNT(*) FROM search_fts WHERE rowid = ? AND kind = 'chunk' AND ref_id = ?`, 1, -first.ID, first.ID)
+		if got := pendingCounts(t, ctx, h.store, coretype.PendingSummary); got != (store.PendingCounts{Pending: 1}) {
+			t.Fatalf("premise: summary queue = %+v; want the first chunk's pending work", got)
+		}
+		batch, err := h.store.RunConnectorPurgeBatch(ctx, doomed[0].Source)
+		if err != nil || batch.Remaining || !batch.Tx.Committed {
+			t.Fatalf("small conversation purge = %+v, %v; want committed and empty unfinished set", batch, err)
+		}
+		count(`SELECT COUNT(*) FROM items WHERE source = ? AND scope = ?`, 0, doomed[0].Source, doomed[0].Scope)
+		count(`SELECT COUNT(*) FROM chunks`, 0)
+		count(`SELECT COUNT(*) FROM embeddings`, 0)
+	}
+	var log bytes.Buffer
+	clk := newFakeClock()
+	w := newPolicyChunkWorker(t, h, worker.ChunkOptions{Embedder: emb, Clock: clk, Log: &log})
+	first, err := w.DrainN(ctx, 1)
+	if err != nil || first != (worker.Stats{}) {
+		t.Fatalf("purged attempt = %+v, %v; want the stale write skipped without a failure", first, err)
+	}
+	if _, fired := emb.embedded(); !fired {
+		t.Fatal("premise: purge never ran inside the second span's embed")
+	}
+	// There is no later purge to repair a resurrected row. Check immediately
+	// after WriteChunk returned, including the shared FTS's negative rowids.
+	count(`SELECT COUNT(*) FROM chunks`, 0)
+	count(`SELECT COUNT(*) FROM embeddings`, 0)
+	count(`SELECT COUNT(*) FROM search_fts WHERE kind = 'chunk' OR rowid < 0`, 0)
+	count(`SELECT COUNT(*) FROM search_fts`, len(retained))
+	count(`SELECT COUNT(*) FROM conversations WHERE ref = ?`, 0, doomed[0].Source+":"+doomed[0].Scope)
+	count(`SELECT COUNT(*) FROM connector_purge_conversations`, 0)
+	count(`SELECT COUNT(*) FROM connector_purges WHERE state = ? AND conversation_count = 1`, 1, "running")
+	if got := pendingCounts(t, ctx, h.store, coretype.PendingChunk); got != (store.PendingCounts{Pending: len(items)}) {
+		t.Fatalf("after stale attempt, chunk queue = %+v; want original rows pending, no new work", got)
+	}
+
+	if stats := drainToEnd(t, w); stats != (worker.Stats{Processed: len(items)}) {
+		t.Fatalf("chunk drain = %+v; want every original row done, including missing items", stats)
+	}
+	ew, err := worker.New(worker.Options{
+		Store: h.store, Embedder: emb, Clock: clk,
+		BaseBackoff: policyBackoff, MaxBackoff: policyBackoff,
+	})
+	if err != nil {
+		t.Fatalf("worker.New: %v", err)
+	}
+	if stats := drainToEnd(t, ew); stats != (worker.Stats{Processed: len(items)}) {
+		t.Fatalf("embed drain = %+v; want every original row done, including missing items", stats)
+	}
+	gen, err := worker.NewLLMSummaryGenerator(h.store, llmfake.New())
+	if err != nil {
+		t.Fatalf("NewLLMSummaryGenerator: %v", err)
+	}
+	sw, err := worker.NewSummaryWorker(worker.SummaryOptions{
+		Store: h.store, Generator: gen, Clock: clk, Log: &log,
+		BaseBackoff: policyBackoff, MaxBackoff: policyBackoff,
+	})
+	if err != nil {
+		t.Fatalf("NewSummaryWorker: %v", err)
+	}
+	if stats := drainToEnd(t, sw); stats != (worker.Stats{Processed: 3}) {
+		t.Fatalf("summary drain = %+v; want the deleted chunk and two retained chunks done", stats)
+	}
+	for kind, want := range map[coretype.PendingKind]int{
+		coretype.PendingChunk: len(items), coretype.PendingEmbed: len(items), coretype.PendingSummary: 3,
+	} {
+		if got := pendingCounts(t, ctx, h.store, kind); got != (store.PendingCounts{Done: want}) {
+			t.Errorf("%s queue = %+v; want all %d rows done, none failed/backed off or added", kind, got, want)
+		}
+	}
+	wantVectors := map[string][]string{}
+	for i := 0; i < len(retained); i += 2 {
+		pair := retained[i : i+2]
+		got, err := h.store.ListItemsChronological(ctx, pair[0].Source, pair[0].Scope)
+		if err != nil || !reflect.DeepEqual(got, pair) {
+			t.Fatalf("retained conversation items = %+v, %v; want %+v", got, err, pair)
+		}
+		assertConvChunks(t, h, pair[0].Source, pair[0].Scope, [][]int64{itemIDs(pair)})
+		for _, it := range pair {
+			wantVectors[entryKey(store.EmbeddingKindItem, it.ID)] = []string{it.Text}
+		}
+	}
+	chunks := h.listChunks()
+	if len(chunks) != 2 {
+		t.Fatalf("chunks after all drains = %d; want only the two retained conversations", len(chunks))
+	}
+	for _, ch := range chunks {
+		wantVectors[entryKey(store.EmbeddingKindChunk, ch.ID)] = []string{ch.ChunkText}
+	}
+	if got := emb.vectorTexts(t, h.store); !reflect.DeepEqual(got, wantVectors) {
+		t.Errorf("vectors after all drains = %v; want only retained entries %v", got, wantVectors)
+	}
+	count(`SELECT COUNT(*) FROM items`, len(retained))
+	count(`SELECT COUNT(*) FROM search_fts`, len(retained)+len(chunks))
+	count(`SELECT COUNT(*) FROM search_fts WHERE
+		(kind = 'item' AND rowid = ref_id AND ref_id IN (SELECT id FROM items)) OR
+		(kind = 'chunk' AND rowid = -ref_id AND ref_id IN (SELECT id FROM chunks))`, len(retained)+len(chunks))
+	if log.Len() != 0 {
+		t.Errorf("worker log:\n%s\nwant no failures or retries", log.String())
+	}
+	if got := recs.Records(); len(got) != 1 || got[0].Kind != store.TopicTxConnectorPurge {
+		t.Fatalf("purge records = %+v; want exactly the one observed purge", got)
+	}
+	testkit.CheckTopicTxUntagged(t, recs.Records())
 }
 
 // TestChunkWorker_ItemChangedDuringEmbed_VerdictsServeUnchangedBoundaries

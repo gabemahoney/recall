@@ -1,7 +1,9 @@
 package store
 
-// Batch spacing: 150 ms between Topic batch transactions, across
-// processes, on the store's Clock.
+// Batch spacing: TopicBatchSpacing between batch transactions, across
+// processes, on the store's Clock. Topic batches and the Cutover Purge's
+// batches (TopicTxConnectorPurge) share the one record, so each kind is
+// spaced from every other.
 //
 // A batch kind (TopicTxKind.IsBatch) changes nothing unless TopicBatchSpacing
 // has passed since the previous batch, in any process, ended; each records its
@@ -24,8 +26,9 @@ import (
 	"time"
 )
 
-// TopicBatchSpacing is the least time between the end of a Topic batch
-// transaction and the start of the next, in any process.
+// TopicBatchSpacing is the least time between the end of a batch
+// transaction (a Topic batch or a Cutover Purge batch) and the start of the
+// next, in any process.
 const TopicBatchSpacing = 150 * time.Millisecond
 
 // sleepFunc waits d, or until ctx is done, and returns ctx's error in
@@ -34,8 +37,8 @@ type sleepFunc func(ctx context.Context, d time.Duration) error
 
 // SetTopicSleep installs the wait the batch-spacing runner makes, beside
 // SetClock, so a test outside this package (the clean-up worker's) can fake
-// the 150 ms wait with its fake clock. Nil restores the real timer. Callers
-// must not swap it concurrently with an in-flight Topic batch.
+// the spacing wait with its fake clock. Nil restores the real timer. Callers
+// must not swap it concurrently with an in-flight batch.
 func (s *Store) SetTopicSleep(f func(ctx context.Context, d time.Duration) error) { s.sleeper = f }
 
 // sleep waits d through the store's sleep seam: a real timer by default.

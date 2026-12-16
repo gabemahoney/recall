@@ -351,10 +351,11 @@ Review rules for code that touches the Topic tables; the design is in
 
 ### Bounded transactions
 
-SQLite has one write lock, and a long Topic write delays every writer, message
-search's query-log write included, so Topic work is split into bounded
-transactions. The bounds are constants in `internal/store/topic_txrecord.go`
-and `topic_spacing.go`, defined only there: reuse them, never restate a figure.
+SQLite has one write lock, and a long write delays every writer, message
+search's query-log write included, so Topic work and the Cutover Purge share
+bounded transactions. The bounds are constants in
+`internal/store/topic_txrecord.go` and `topic_spacing.go`, defined only there:
+reuse them, never restate a figure.
 The write-lock ceiling remains a release measurement target
 ([topics-bounds.md §13](topics-bounds.md#13-the-row-budget)).
 
@@ -391,11 +392,14 @@ The write-lock ceiling remains a release measurement target
 - **The awaiting-purge count stays exact** wherever once-live value rows are
   left to clean-up or deleted
   ([topics-storage.md, The awaiting-purge count](topics-storage.md#the-awaiting-purge-count)).
-- **Row budget.** A Topic transaction changes at most `TopicRowBudget` rows
-  across the value table, the owners' value indexes and the vector table; the
-  key-index rows and the kinds `TopicBookkeeping` names are outside it. Flag a
-  budgeted row under a bookkeeping kind. `ErrTopicRowBudget` is a backstop:
-  size batches so it never fires.
+- **Row budget.** A wrapped transaction changes at most `TopicRowBudget` rows
+  across Topic values, value indexes, vectors and the purge's
+  [message-table classes](topics-bounds.md#13-the-row-budget). Count trigger
+  effects, including one `item_conversation_counts` change per deleted item.
+  Key-index rows and the kinds `TopicBookkeeping` names, including
+  `connector_purges` and `connector_purge_conversations`, are outside it.
+  Flag a budgeted row under a bookkeeping kind. `ErrTopicRowBudget` is a
+  backstop: size batches so it never fires.
 - **Background read-only checks** (ordinary-work and backlog selection, the
   phase-end check) share one narrow exception that relaxes no write limit or
   user-facing read bound and permits no unqualified cross-owner value scan;
@@ -407,14 +411,17 @@ The write-lock ceiling remains a release measurement target
 
 ### Batch spacing
 
-- **Topic batches are `TopicBatchSpacing` apart, across processes,** through
-  one record; an early attempt rolls back and waits with the lock released. The
-  interval exceeds the busy handler's 100 ms re-poll, a premise a store test
+- **Topic and Cutover Purge batches are `TopicBatchSpacing` apart, across
+  processes,** through one shared record; an early attempt rolls back and
+  waits with the lock released. The interval exceeds the busy handler's
+  100 ms re-poll, a premise a store test
   pins to the SQLite runtime and bindings versions: a bump of either re-verifies
   it ([topics-bounds.md §15](topics-bounds.md#15-batch-spacing)).
 - **`runTopicTx` routes exactly the batch kinds through the spacing runner;**
   single-transaction writes, embedding-state reconciliation and seeding are
-  unspaced. Flag a batch write that opens its own transaction around it.
+  unspaced. The purge kind `connector_purge_batch` uses that runner too.
+  Flag a batch write that opens its own transaction around it or adds a
+  second spacing loop.
 - **Each batch kind keeps its design's rules:** `worker_write`, with its
   checkpoint and pooled-cache policy
   ([topics-embedding.md, Background embedding store APIs](topics-embedding.md#background-embedding-store-apis)),
