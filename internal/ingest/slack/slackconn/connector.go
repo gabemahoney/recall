@@ -65,6 +65,9 @@ type Connector struct {
 	// each conversation's last walk ended (rescan.go).
 	cycle  uint64
 	walked map[string]uint64
+	// exhaustive snapshots the last successful listing's completion evidence;
+	// later Reader failures or membership withdrawals do not rewrite it.
+	exhaustive bool
 	// onLimit is the runner's rate-limit report
 	// (ingest.RateLimitObserver), or nil.
 	onLimit func(*ingest.Error)
@@ -78,6 +81,7 @@ type Connector struct {
 
 var (
 	_ ingest.CredentialReporter = (*Connector)(nil)
+	_ ingest.ExhaustiveLister   = (*Connector)(nil)
 	_ ingest.TenantBinder       = (*Connector)(nil)
 	_ ingest.Connector          = (*Connector)(nil)
 	_ ingest.ThreadTracker      = (*Connector)(nil)
@@ -176,11 +180,21 @@ func (c *Connector) RescanPeriod() time.Duration { return c.rescanPeriod }
 // StartCycle resets transient failures and evaluates Readers in order.
 func (c *Connector) StartCycle(ctx context.Context) error {
 	c.mu.Lock()
+	c.exhaustive = false
 	c.cycle++
 	c.reauthRetryAt = time.Time{}
 	c.mu.Unlock()
 	c.dir.startCycle()
 	return c.startReaders(ctx, true, false)
+}
+
+// ConversationsExhaustive reports whether the latest Conversations attempt
+// succeeded with every non-duplicate Reader usable and fully listed. It is
+// false until that happens in this cycle and connector startup.
+func (c *Connector) ConversationsExhaustive() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.exhaustive
 }
 
 // EndCycle preserves an all-Reader failure discovered by any earlier call.

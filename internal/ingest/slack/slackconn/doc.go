@@ -57,6 +57,12 @@
 // Held listings are skipped if another completes; if none completes, the call
 // waits for the earliest hold and restarts incomplete listings from page one.
 //
+// ConversationsExhaustive is true only after a successful call in which every
+// non-duplicate Reader was usable and completely listed, including empty
+// listings. Failed or incomplete Readers prevent it; unrelated method holds
+// do not. The answer resets on cycle/call entry and connector reconstruction;
+// later membership withdrawals leave the successful call's answer intact.
+//
 // Membership and each Fetch step choose among usable Readers whose complete
 // current-cycle listing contains the conversation. Highest 64-bit FNV-1a of
 // subject, one NUL byte and Reader key wins; ties retain configuration order.

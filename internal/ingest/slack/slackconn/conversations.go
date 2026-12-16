@@ -84,6 +84,7 @@ func (c *Client) ReaderListing(ctx context.Context) ([]ConversationInfo, error) 
 // contribute no evidence; descriptor priority follows configuration order.
 func (c *Connector) Conversations(ctx context.Context) ([]ingest.Conversation, error) {
 	c.mu.Lock()
+	c.exhaustive = false
 	if c.failure != nil {
 		err := c.failure
 		c.mu.Unlock()
@@ -176,5 +177,17 @@ func (c *Connector) Conversations(ctx context.Context) ([]ingest.Conversation, e
 			out = append(out, ingest.Conversation{ID: info.ID, Name: name, Kind: kind})
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, c.readers[0].client.contextError(MethodUsersConversations, err)
+	}
+	c.mu.Lock()
+	c.exhaustive = true
+	for _, r := range c.readers {
+		if r.state != ingest.CredentialStateDuplicate && (!r.usable || r.listing == nil) {
+			c.exhaustive = false
+			break
+		}
+	}
+	c.mu.Unlock()
 	return out, nil
 }

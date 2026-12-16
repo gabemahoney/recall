@@ -1,12 +1,15 @@
 package slackconn_test
 
 // Scope: complete Reader listing unions, atomic paging/hold retries, descriptor precedence,
-// eligible routing and retired Slack interfaces through the shared fake/harness.
+// exhaustive-listing lifecycle, eligible routing and retired Slack interfaces
+// through the shared fake/harness.
 // DM membership is in dms_test.go; paged membership is in posters_test.go.
 // Failure diagnostics omit observed strings and records, which may contain
 // secrets when the redaction behavior under test regresses.
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -50,6 +53,21 @@ func requestsNaming(fake *fakeslack.Server, channel string) []string {
 	return out
 }
 
+func assertConversationsExhaustive(t *testing.T, s *testkit.SlackHarness, want bool) {
+	t.Helper()
+	var lister ingest.ExhaustiveLister = s.Connector
+	before, at := s.Fake.Total(), s.Clock.Now()
+	reports := s.Connector.CredentialReports()
+	for range 3 {
+		if got := lister.ConversationsExhaustive(); got != want {
+			t.Fatalf("ConversationsExhaustive = %v; want %v", got, want)
+		}
+	}
+	if s.Fake.Total() != before || !s.Clock.Now().Equal(at) || !reflect.DeepEqual(s.Connector.CredentialReports(), reports) {
+		t.Fatal("exhaustiveness reads changed requests, time or Reader state")
+	}
+}
+
 func TestConversations_CompleteReaderUnion(t *testing.T) {
 	t.Parallel()
 	sc := fakeslack.BotScenario()
@@ -68,7 +86,13 @@ func TestConversations_CompleteReaderUnion(t *testing.T) {
 			t.Error("listing parameters differ from the required types, limit, archive flag and paging cursor")
 		}
 	})
-	s := loadSlack(t, testkit.SlackOptions{Readers: testkit.SlackDMRosterReaders(), Fake: fakeslack.Options{Scenario: &sc, PageSize: 2}, Client: sh.client, Cycles: 1})
+	readers := append(testkit.SlackDMRosterReaders(), testkit.SlackReaderOptions{Key: "duplicate", UserID: fakeslack.UserDMBotPublic})
+	s := loadSlack(t, testkit.SlackOptions{Readers: readers, Fake: fakeslack.Options{Scenario: &sc, PageSize: 2}, Client: sh.client, Cycles: 1})
+	assertHistoryNoSecrets(t, s, s.Reports, s.Conversations(t), s.RequestCounts(t), s.Connector.CredentialReports())
+	assertConversationsExhaustive(t, s, true)
+	if s.Connector.CredentialReports()[2].State != ingest.CredentialStateDuplicate || s.Fake.TokenCount("duplicate", fakeslack.MethodAuthTest) != 1 || s.Fake.TokenCount("duplicate", fakeslack.MethodUsersConversations) != 0 {
+		t.Fatal("same-identity duplicate was not authenticated and left idle")
+	}
 	want := map[string]convRecord{
 		fakeslack.ChannelPublic:       {Name: fakeslack.ChannelPublicName, Kind: ingest.ConversationPublicChannel, Included: true},
 		fakeslack.ChannelPrivate:      {Name: fakeslack.ChannelPrivateName, Kind: ingest.ConversationPrivateChannel, Included: true},
@@ -102,10 +126,6 @@ func TestConversations_CompleteReaderUnion(t *testing.T) {
 		if n := s.StoredCount(t, id); n != 0 {
 			t.Errorf("unjoined conversation %s has %d stored items", id, n)
 		}
-	}
-	testkit.AssertNoSecrets(t, "listing cycle", []byte(fmt.Sprintf("%+v %+v %+v", s.Reports, s.Conversations(t), s.RequestCounts(t))), s.ReaderTokens[testkit.SecretsTokenKey], s.ReaderTokens[testkit.SecretsTokenKeyOther])
-	if t.Failed() {
-		t.FailNow()
 	}
 }
 
@@ -166,8 +186,14 @@ func TestConversations_AtomicReaderListingsAndDescriptorPriority(t *testing.T) {
 					s.Fake.TokenFaultNext(t, testkit.SecretsTokenKey, method, "", 1, fakeslack.TokenFault{Status: http.StatusTooManyRequests, Error: fakeslack.ErrRateLimited, RetryAfter: &retryAfter})
 				}
 			})
+			pageSize := 2
+			if failure == "repeated cursor" {
+				// Repeating the terminal page's cursor is incomplete even
+				// when the pages have already returned every conversation.
+				pageSize = len(fakeslack.BotFirstConversations) - 1
+			}
 			s = loadSlack(t, testkit.SlackOptions{
-				Readers: testkit.SlackDMRosterReaders(), Fake: fakeslack.Options{Scenario: &sc, PageSize: 2},
+				Readers: testkit.SlackDMRosterReaders(), Fake: fakeslack.Options{Scenario: &sc, PageSize: pageSize},
 				Client: func(cc *slackconn.ClientConfig) {
 					if cc.TokenKey == testkit.SecretsTokenKey {
 						sh.client(cc)
@@ -185,6 +211,7 @@ func TestConversations_AtomicReaderListingsAndDescriptorPriority(t *testing.T) {
 			if rep.InstanceError != nil {
 				t.Fatal("healthy Reader did not keep the cycle usable")
 			}
+			assertConversationsExhaustive(t, s, failure == "complete")
 			wantIDs := slices.Clone(fakeslack.BotSecondConversations)
 			wantDescriptor := convRecord{Name: fakeslack.ChannelPublicName, Kind: ingest.ConversationPublicChannel, Included: true}
 			if failure == "complete" {
@@ -222,6 +249,15 @@ func TestConversations_AtomicReaderListingsAndDescriptorPriority(t *testing.T) {
 						t.Error("partial-only membership snapshot must be absent without a read error")
 					}
 				}
+				sh.arm(nil)
+				s.Fake.RepeatListingCursor(t, testkit.SecretsTokenKey, 0)
+				s.Clock.Advance(time.Hour)
+				recovered := s.Cycle(t)
+				assertHistoryNoSecrets(t, s, recovered, s.Connector.CredentialReports())
+				if recovered.InstanceError != nil || !slices.Contains(recovered.Conversations, fakeslack.BotChannelExclusive) || !slices.Contains(recovered.Conversations, fakeslack.DMBotPublic) {
+					t.Fatal("complete retry did not restore the partial Reader's exclusive conversations")
+				}
+				assertConversationsExhaustive(t, s, true)
 			}
 		})
 	}
@@ -234,18 +270,24 @@ func TestConversations_HeldListingsRestartAtEarliestDeadline(t *testing.T) {
 		firstHold, peerHold string
 		wait                time.Duration
 		both                bool
+		peerFirst           bool
 	}{
-		{"zero before longer peer", "0", "600", 0, false},
-		{"shorter first", "120", "600", 120 * time.Second, false},
-		{"equal deadlines retain configuration priority", "120", "120", 120 * time.Second, true},
+		{"zero before longer peer", "0", "600", 0, false, false},
+		{"shorter first", "120", "600", 120 * time.Second, false, false},
+		{"equal deadlines retain configuration priority", "120", "120", 120 * time.Second, true, false},
+		{"peer completes before restarted listing", "0", "0", 0, true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			const first, peer = testkit.SecretsTokenKey, testkit.SecretsTokenKeyOther
 			sc := fakeslack.BotScenario()
 			sh := &answerShim{}
+			readers := testkit.SlackDMRosterReaders()
+			if tc.peerFirst {
+				slices.Reverse(readers)
+			}
 			s := loadSlack(t, testkit.SlackOptions{
-				Readers: testkit.SlackDMRosterReaders(), Fake: fakeslack.Options{Scenario: &sc, PageSize: 2},
+				Readers: readers, Fake: fakeslack.Options{Scenario: &sc, PageSize: 2},
 				Client: func(cc *slackconn.ClientConfig) {
 					if cc.TokenKey == first {
 						sh.client(cc)
@@ -286,6 +328,7 @@ func TestConversations_HeldListingsRestartAtEarliestDeadline(t *testing.T) {
 			if err != nil {
 				t.Fatal("all-held listing did not resume")
 			}
+			assertConversationsExhaustive(t, s, tc.both)
 			var ids []string
 			var public ingest.Conversation
 			for _, c := range convs {
@@ -301,10 +344,18 @@ func TestConversations_HeldListingsRestartAtEarliestDeadline(t *testing.T) {
 			slices.Sort(ids)
 			slices.Sort(wantIDs)
 			wantIDs = slices.Compact(wantIDs)
-			if !slices.Equal(ids, wantIDs) || public.Name != fakeslack.ChannelPrivateName || public.Kind != ingest.ConversationPublicChannel {
+			wantName := fakeslack.ChannelPrivateName
+			if tc.peerFirst {
+				wantName = fakeslack.ChannelPublicName
+			}
+			if !slices.Equal(ids, wantIDs) || public.Name != wantName || public.Kind != ingest.ConversationPublicChannel {
 				t.Fatal("retry retained abandoned union/descriptor data or lost configuration-order precedence")
 			}
-			if len(reqs) < 4 || reqs[0].TokenName != first || reqs[0].Cursor != "" || reqs[1].TokenName != first || reqs[1].Cursor == "" || reqs[1].Status != http.StatusTooManyRequests || reqs[2].TokenName != peer || reqs[2].Error != fakeslack.ErrRateLimited || reqs[3].TokenName != first || reqs[3].Cursor != "" || !reqs[3].At.Equal(at.Add(tc.wait)) {
+			if tc.peerFirst {
+				if len(reqs) < 5 || reqs[0].TokenName != peer || reqs[0].Error != fakeslack.ErrRateLimited || reqs[1].TokenName != first || reqs[1].Cursor != "" || reqs[2].Status != http.StatusTooManyRequests || reqs[3].TokenName != peer || reqs[3].Cursor != "" {
+					t.Fatal("peer did not restart and finish before the other listing")
+				}
+			} else if len(reqs) < 4 || reqs[0].TokenName != first || reqs[0].Cursor != "" || reqs[1].TokenName != first || reqs[1].Cursor == "" || reqs[1].Status != http.StatusTooManyRequests || reqs[2].TokenName != peer || reqs[2].Error != fakeslack.ErrRateLimited || reqs[3].TokenName != first || reqs[3].Cursor != "" || !reqs[3].At.Equal(at.Add(tc.wait)) {
 				t.Fatal("listing did not restart at page one at the earliest hold deadline")
 			}
 			wantSleeps := []time.Duration(nil)
@@ -405,11 +456,198 @@ func TestConversations_RetiredSlackInterfaces(t *testing.T) {
 	}
 }
 
-// This staged assertion is replaced by the positive check when Slack opts
-// into exhaustive discovery; retired-interface checks remain permanent.
-func TestConversations_ExhaustiveListerNotYetImplemented(t *testing.T) {
+func TestConversations_ExhaustiveEmptyListing(t *testing.T) {
 	t.Parallel()
-	if _, ok := any((*slackconn.Connector)(nil)).(ingest.ExhaustiveLister); ok {
-		t.Error("Slack implements ExhaustiveLister before its exhaustive-discovery opt-in")
+	sc := fakeslack.BotScenario()
+	readers := testkit.SlackDMRosterReaders()
+	s := loadSlack(t, testkit.SlackOptions{Readers: readers, Fake: fakeslack.Options{Scenario: &sc}})
+	for i, conversations := range [][]string{fakeslack.BotFirstConversations, fakeslack.BotSecondConversations} {
+		for _, id := range conversations {
+			s.Fake.RemoveMember(t, id, readers[i].UserID)
+		}
 	}
+	assertConversationsExhaustive(t, s, false)
+	if err := s.Connector.StartCycle(t.Context()); err != nil {
+		t.Fatal("startup failed")
+	}
+	convs, err := s.Connector.Conversations(t.Context())
+	assertHistoryNoSecrets(t, s, convs, err, s.Connector.CredentialReports())
+	if err != nil || len(convs) != 0 {
+		t.Fatal("Readers with no memberships must return a successful empty union")
+	}
+	for _, key := range s.Config.Slack.Readers {
+		if s.Fake.TokenCount(key, fakeslack.MethodUsersConversations) != 1 {
+			t.Fatal("empty Reader did not complete a listing request")
+		}
+	}
+	assertConversationsExhaustive(t, s, true)
+}
+
+func TestConversations_ExhaustiveLifecycle(t *testing.T) {
+	t.Parallel()
+	retryAfter := "3600"
+	for _, tc := range []struct {
+		name, method string
+		fault        fakeslack.TokenFault
+		state        ingest.CredentialState
+	}{
+		{"new cycle", fakeslack.MethodUsersConversations, fakeslack.TokenFault{Error: fakeslack.ErrInvalidAuth}, ingest.CredentialStateAuth},
+		{"same cycle", fakeslack.MethodUsersConversations, fakeslack.TokenFault{Error: fakeslack.ErrRateLimited, RetryAfter: &retryAfter}, ingest.CredentialStateRateLimited},
+		{"rebuild", fakeslack.MethodUsersConversations, fakeslack.TokenFault{Status: http.StatusInternalServerError, Error: fakeslack.ErrInternal}, ingest.CredentialStateSourceUnavailable},
+		{"restart", fakeslack.MethodAuthTest, fakeslack.TokenFault{Status: http.StatusTooManyRequests, Error: fakeslack.ErrRateLimited, RetryAfter: &retryAfter}, ingest.CredentialStateRateLimited},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			sc := fakeslack.BotScenario()
+			sh := &answerShim{}
+			s := loadSlack(t, testkit.SlackOptions{Readers: testkit.SlackDMRosterReaders(), Fake: fakeslack.Options{Scenario: &sc, PageSize: 2}, Client: sh.client, Cycles: 1})
+			assertHistoryNoSecrets(t, s, s.Reports, s.Connector.CredentialReports())
+			if s.Reports[0].InstanceError != nil {
+				t.Fatal("initial cycle failed")
+			}
+			assertConversationsExhaustive(t, s, true)
+			sh.arm(func(method string, _ url.Values, ans map[string]any) {
+				if method == fakeslack.MethodUsersConversations {
+					assertHistoryNoSecrets(t, s, ans)
+					// No prior answer may be visible while a new listing is in flight.
+					assertConversationsExhaustive(t, s, false)
+				}
+			})
+			s.Fake.SetTokenFault(t, testkit.SecretsTokenKey, tc.method, "", tc.fault)
+			switch tc.name {
+			case "rebuild":
+				s.Rebuild(t)
+				assertConversationsExhaustive(t, s, false)
+			case "restart":
+				s.Restart(t)
+				assertConversationsExhaustive(t, s, false)
+			}
+			if tc.name != "same cycle" {
+				if err := s.Connector.StartCycle(t.Context()); err != nil {
+					t.Fatal("healthy peer did not keep startup usable")
+				}
+				assertConversationsExhaustive(t, s, false)
+			}
+			convs, err := s.Connector.Conversations(t.Context())
+			reports := s.Connector.CredentialReports()
+			assertHistoryNoSecrets(t, s, convs, err, reports)
+			if err != nil || reports[0].State != tc.state {
+				t.Fatal("partial listing did not succeed with the expected failed or held Reader")
+			}
+			var ids []string
+			for _, conv := range convs {
+				ids = append(ids, conv.ID)
+			}
+			want := slices.Clone(fakeslack.BotSecondConversations)
+			slices.Sort(ids)
+			slices.Sort(want)
+			if !slices.Equal(ids, want) {
+				t.Fatal("partial union contains conversations beyond the complete healthy peer")
+			}
+			assertConversationsExhaustive(t, s, false)
+			s.Fake.ClearTokenFault(t, testkit.SecretsTokenKey, tc.method, "")
+			s.Clock.Advance(time.Hour)
+			if err := s.Connector.StartCycle(t.Context()); err != nil {
+				t.Fatal("recovered startup failed")
+			}
+			assertConversationsExhaustive(t, s, false)
+			convs, err = s.Connector.Conversations(t.Context())
+			assertHistoryNoSecrets(t, s, convs, err)
+			if err != nil {
+				t.Fatal("recovered listing failed")
+			}
+			assertConversationsExhaustive(t, s, true)
+		})
+	}
+}
+
+func TestConversations_ExhaustiveFailedAttempt(t *testing.T) {
+	t.Parallel()
+	for _, failure := range []string{"listing failure", "latched Reader failure", "cancelled before listing", "cancelled on final page"} {
+		t.Run(failure, func(t *testing.T) {
+			t.Parallel()
+			sh := &answerShim{}
+			sc := fakeslack.BotScenario()
+			s := loadSlack(t, testkit.SlackOptions{
+				Readers: testkit.SlackDMRosterReaders(), Fake: fakeslack.Options{Scenario: &sc, PageSize: 2},
+				Client: func(cc *slackconn.ClientConfig) {
+					if cc.TokenKey == testkit.SecretsTokenKeyOther {
+						sh.client(cc)
+					}
+				}, Cycles: 1,
+			})
+			assertHistoryNoSecrets(t, s, s.Reports)
+			assertConversationsExhaustive(t, s, true)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			switch failure {
+			case "cancelled before listing":
+				cancel()
+			case "cancelled on final page":
+				sh.arm(func(method string, _ url.Values, ans map[string]any) {
+					if method == fakeslack.MethodUsersConversations && ans["response_metadata"].(map[string]any)["next_cursor"] == "" {
+						cancel()
+					}
+				})
+			default:
+				method, channel := fakeslack.MethodUsersConversations, ""
+				fault := fakeslack.TokenFault{Status: http.StatusInternalServerError, Error: fakeslack.ErrInternal}
+				if failure == "latched Reader failure" {
+					method, channel = fakeslack.MethodConversationsMembers, fakeslack.ChannelPublic
+					fault = fakeslack.TokenFault{Error: fakeslack.ErrMissingScope}
+				}
+				for _, key := range s.Config.Slack.Readers {
+					s.Fake.SetTokenFault(t, key, method, channel, fault)
+				}
+				if failure == "latched Reader failure" {
+					members, err := s.Connector.Membership(t.Context(), channel)
+					assertHistoryNoSecrets(t, s, members, err)
+					if ingest.ClassOf(err) != ingest.ClassAuth {
+						t.Fatal("premise: membership did not latch an all-Reader failure")
+					}
+					assertConversationsExhaustive(t, s, true)
+				}
+			}
+			convs, err := s.Connector.Conversations(ctx)
+			assertHistoryNoSecrets(t, s, convs, err, s.Connector.CredentialReports())
+			if err == nil || len(convs) != 0 {
+				t.Fatal("failed listing returned success or partial conversations")
+			}
+			if ctx.Err() != nil && !errors.Is(err, context.Canceled) {
+				t.Fatal("cancelled listing lost its cancellation cause")
+			}
+			assertConversationsExhaustive(t, s, false)
+		})
+	}
+}
+
+func TestConversations_ExhaustiveIgnoresUnrelatedHoldAndLaterWithdrawal(t *testing.T) {
+	t.Parallel()
+	sc := fakeslack.BotScenario()
+	s := loadSlack(t, testkit.SlackOptions{Readers: testkit.SlackDMRosterReaders(), Fake: fakeslack.Options{Scenario: &sc, PageSize: 2}})
+	if err := s.Connector.StartCycle(t.Context()); err != nil {
+		t.Fatal("startup failed")
+	}
+	retryAfter := "3600"
+	s.Fake.TokenFaultNext(t, testkit.SecretsTokenKey, fakeslack.MethodUsersInfo, "", 1, fakeslack.TokenFault{Error: fakeslack.ErrRateLimited, RetryAfter: &retryAfter})
+	var ans any
+	err := s.Connector.ReaderClient(testkit.SecretsTokenKey).Call(t.Context(), fakeslack.MethodUsersInfo, url.Values{"user": {fakeslack.UserDisplay}}, &ans)
+	assertHistoryNoSecrets(t, s, ans, err)
+	if ingest.ClassOf(err) != ingest.ClassRateLimited {
+		t.Fatal("premise: unrelated lookup method was not held")
+	}
+	convs, err := s.Connector.Conversations(t.Context())
+	reports := s.Connector.CredentialReports()
+	assertHistoryNoSecrets(t, s, convs, err, reports)
+	if err != nil || reports[0].State != ingest.CredentialStateRateLimited || s.Connector.ReaderClient(testkit.SecretsTokenKey).HoldUntil(fakeslack.MethodUsersInfo).IsZero() {
+		t.Fatal("complete listing did not retain its unrelated method hold")
+	}
+	assertConversationsExhaustive(t, s, true)
+	s.Fake.SetTokenFault(t, testkit.SecretsTokenKey, fakeslack.MethodConversationsMembers, fakeslack.BotChannelExclusive, fakeslack.TokenFault{Error: fakeslack.ErrNotInChannel})
+	members, err := s.Connector.Membership(t.Context(), fakeslack.BotChannelExclusive)
+	assertHistoryNoSecrets(t, s, members, err)
+	if ingest.ClassOf(err) != ingest.ClassConversationUnavailable || !reflect.DeepEqual(members, ingest.MembershipReport{}) {
+		t.Fatal("premise: exclusive conversation membership was not withdrawn")
+	}
+	assertConversationsExhaustive(t, s, true)
 }
