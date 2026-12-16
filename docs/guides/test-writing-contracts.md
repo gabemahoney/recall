@@ -155,7 +155,15 @@ The rules the tests check are in
   time only through the harness's `testkit.TestClock`, never a
   `recall serve` process or the wall clock. Contract and runner tests use
   `testkit.FakeConnector` and `testkit.ConnectorRig` and the fake's scripted
-  hooks. The exception is an acceptance test of serve's connector wiring
+  call hooks. Purge tests explicitly opt in with
+  `testkit.NewFakeExhaustiveConnector`, or
+  `testkit.NewFakeExhaustiveReauthConnector` for auth recovery, and script
+  listing answers with `WithFakeExhaustiveListing` or `SetExhaustiveListing`.
+  A false answer keeps a pending purge pending; ordinary fake construction
+  never implements `ExhaustiveLister`, even with the answer option. See
+  [`testkit/doc.go`](../../testkit/doc.go) for the canonical option inventory;
+  use the same rig, call hooks and injected clock.
+  The exception is an acceptance test of serve's connector wiring
   (scheduler, config refusals, status): it runs real serve through
   `testkit.StartServe` with a short `cycle_interval` and waits by bounded
   polling on observable state.

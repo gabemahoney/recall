@@ -25,6 +25,8 @@ package serve_test
 //
 // The D-1 Credential fixture also follows durable reports and Tenant through this source,
 // aggregation and core scoping; renderer packages reuse its expected values.
+// Cutover Purge cases follow durable lifecycle scalars through both providers,
+// with one exhaustive FakeConnector cycle held at a committed running boundary.
 // Not here: the aggregation matrix itself
 // (internal/availability/aggregator_test.go), the per-probe deadline
 // itself (internal/availability/probes_test.go), the slow source the
@@ -36,15 +38,18 @@ package serve_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/gabemahoney/recall/internal/availability"
 	"github.com/gabemahoney/recall/internal/config"
+	"github.com/gabemahoney/recall/internal/connector"
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/ingest"
 	"github.com/gabemahoney/recall/internal/serve"
@@ -261,6 +266,7 @@ func TestConnectorHealthSource_NoBlockWithoutEnabledInstances(t *testing.T) {
 		wantSource bool
 	}{
 		{"open_mode", core.Deployment{Kind: core.DeploymentOpen}, false},
+		{"no_deployment", core.Deployment{}, false},
 		{"config_error", core.Deployment{Kind: core.DeploymentConfigError, ConfigError: &config.ConnectorsConfigError{}}, false},
 		{"only_disabled_instances", healthDeployment(healthInstance(testkit.ConnectorsInstanceDisabled, false)), true},
 	}
@@ -588,4 +594,249 @@ func TestConnectorHealthSource_ReaderWorkspaces(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Both opening paths capture applicability at construction but read durable
+// lifecycle values on each call, even before health, Credentials or Tenant.
+func TestConnectorHealthSource_CutoverPurge(t *testing.T) {
+	for surface, provider := range healthProviders {
+		t.Run(surface, func(t *testing.T) {
+			s, dir := openHealthStore(t)
+			testkit.RecordTopicTx(t, s)
+			clock := testkit.NewTestClock(healthLastOK)
+			s.SetClock(clock.Now)
+			s.SetTopicSleep(func(ctx context.Context, d time.Duration) error {
+				clock.Sleep(ctx, d)
+				return ctx.Err()
+			})
+			cc, err := core.NewConnectorCore(core.NewIngestSink(s), core.WithConnectorClock(clock))
+			if err != nil {
+				t.Fatal(err)
+			}
+			work, home := testkit.ConnectorsInstanceWork, testkit.ConnectorsInstanceHome
+			instances := []config.ConnectorInstanceConfig{
+				{Name: work, Kind: config.ConnectorKindSlack, Enabled: true},
+				{Name: home, Kind: config.ConnectorKindSlack, Enabled: true},
+				{Name: "empty", Kind: config.ConnectorKindSlack, Enabled: true},
+				{Name: testkit.ConnectorsInstanceDisabled, Kind: config.ConnectorKindSlack},
+				healthInstance("logs", true),
+			}
+			p := provider(t, s, dir, healthDeployment(instances...))
+			// Mutating the original config must not change a captured view.
+			instances[0].Kind = config.ConnectorKindJSONL
+			for _, name := range []string{testkit.ConnectorsInstanceDisabled, testkit.ConnectorsInstanceRenamed, "logs", "empty"} {
+				if _, err := s.EnsureConnectorPurge(t.Context(), name); err != nil {
+					t.Fatal(err)
+				}
+			}
+			completed := clock.Now().UTC()
+			if _, err := s.FixConnectorPurge(t.Context(), "empty", nil, completed); err != nil {
+				t.Fatal(err)
+			}
+			pending := &availability.ConnectorCutoverPurgeStatus{State: testkit.CutoverPurgeStatePending}
+			check := func(wantWork *availability.ConnectorCutoverPurgeStatus) {
+				t.Helper()
+				before, err := s.ListConnectorStatusSnapshots(t.Context())
+				if err != nil {
+					t.Fatal(err)
+				}
+				got := readHealth(t, p)
+				if got.Err != nil {
+					t.Fatal(got.Err)
+				}
+				want := map[string]*availability.ConnectorCutoverPurgeStatus{
+					work: wantWork, home: pending, "logs": nil,
+					"empty": {State: testkit.CutoverPurgeStateDone, Conversations: new(int64(0)), CompletedAt: &completed},
+				}
+				if len(got.Records) != len(want) {
+					t.Fatalf("records = %+v, want only enabled instances", got.Records)
+				}
+				for i, rec := range got.Records {
+					purge, exists := want[rec.Name]
+					if !exists || !reflect.DeepEqual(rec.CutoverPurge, purge) {
+						t.Fatalf("%s purge = %+v, want %+v (configured=%t)", rec.Name, rec.CutoverPurge, purge, exists)
+					}
+					if i > 0 && got.Records[i-1].Name >= rec.Name {
+						t.Fatal("provider lost instance order")
+					}
+				}
+				after, err := s.ListConnectorStatusSnapshots(t.Context())
+				if err != nil || !reflect.DeepEqual(before, after) {
+					t.Fatalf("status changed durable state: %v", err)
+				}
+				if _, err := s.GetConnectorPurge(t.Context(), home); !errors.Is(err, store.ErrNotFound) {
+					t.Fatalf("pending status created a durable record: %v", err)
+				}
+			}
+			check(pending)
+			if _, err := s.GetConnectorPurge(t.Context(), work); !errors.Is(err, store.ErrNotFound) {
+				t.Fatalf("first status created purge state: %v", err)
+			}
+			ci, err := cc.Instance(work)
+			if err != nil {
+				t.Fatal(err)
+			}
+			a, b, c := testkit.ContractConversationNative, testkit.ContractConversationNativeOther, testkit.ContractConversationNativeExcluded
+			if err := ci.SyncConversations(t.Context(), []ingest.Conversation{testkit.FakeConversation(a), testkit.FakeConversation(b), testkit.FakeConversation(c)}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := ci.EnsurePurge(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			// A conversation first seen after capture changes the current total
+			// to four; the standing refusal must still describe population three.
+			const later = "later"
+			if err := ci.SyncConversations(t.Context(), []ingest.Conversation{testkit.FakeConversation(later)}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := ci.FixPurge(t.Context(), []string{later}); err != nil {
+				t.Fatal(err)
+			}
+			refused := &availability.ConnectorCutoverPurgeStatus{State: testkit.CutoverPurgeStatePending, Note: "would delete all 3 stored conversations; check the Readers' workspace"}
+			check(refused)
+			if _, err := s.GetConnectorHealth(t.Context(), work); !errors.Is(err, store.ErrNotFound) {
+				t.Fatalf("purge fixture unexpectedly has health: %v", err)
+			}
+			writeHealth(t, s, work, store.HealthUpdate{State: availability.ConnectorStateOK, LastSuccessfulCycleAt: healthLastOK})
+			testkit.BindStatusTenant(t, s, work, testkit.StatusTenantID)
+			check(refused)
+			if err := ci.SyncConversations(t.Context(), []ingest.Conversation{testkit.FakeConversation(a), testkit.FakeConversation(b)}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := ci.FixPurge(t.Context(), []string{a, b}); err != nil {
+				t.Fatal(err)
+			}
+			check(&availability.ConnectorCutoverPurgeStatus{State: testkit.CutoverPurgeStateRunning, Conversations: new(int64(1))})
+			clock.Advance(time.Minute)
+			if err := ci.ResumePurge(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			durable, err := s.GetConnectorPurge(t.Context(), work)
+			if err != nil || durable.CompletedAt.IsZero() {
+				t.Fatalf("completion not persisted: %+v, %v", durable, err)
+			}
+			clock.Advance(time.Hour)
+			check(&availability.ConnectorCutoverPurgeStatus{State: testkit.CutoverPurgeStateDone, Conversations: new(int64(1)), CompletedAt: &durable.CompletedAt})
+		})
+	}
+}
+
+// Hold the real runner after its first committed purge batch. One cycle serves
+// both provider paths; no process, polling race or production observation seam.
+func TestConnectorHealthSource_CutoverPurgeRunner(t *testing.T) {
+	testkit.SetClosedSidecarEnv(t)
+	rig := testkit.NewConnectorRig(t)
+	s, dir := rig.Handle.Store, rig.Handle.StateDir
+	s.SetClock(rig.Clock.Now)
+	s.SetTopicSleep(func(ctx context.Context, d time.Duration) error {
+		rig.Clock.Sleep(ctx, d)
+		return ctx.Err()
+	})
+	testkit.RecordTopicTx(t, s)
+	ci := rig.Instance(t, testkit.ContractInstance)
+	a, b, c := testkit.ContractConversationNative, testkit.ContractConversationNativeOther, testkit.ContractConversationNativeExcluded
+	if err := ci.SyncConversations(t.Context(), []ingest.Conversation{testkit.FakeConversation(a), testkit.FakeConversation(b), testkit.FakeConversation(c)}); err != nil {
+		t.Fatal(err)
+	}
+	for _, native := range []string{a, b, c} {
+		msg := testkit.FakeNewMessage(native, testkit.ContractMessageNative, testkit.ContractPosterNative, testkit.ContractMessageText)
+		if _, err := ci.ApplyMessage(t.Context(), testkit.FakeExternalID(native, msg.ID), msg); err != nil {
+			t.Fatal(err)
+		}
+	}
+	secret := testkit.WriteSecretsFile(t, testkit.SecretsFixture{Variant: testkit.SecretsValid})
+	secret.Setenv(t)
+	dep := healthDeployment(config.ConnectorInstanceConfig{Name: ci.Name(), Kind: config.ConnectorKindSlack, Enabled: true})
+	dep.Config.Visibility = config.VisibilityConfig{Present: true, Enforce: true}
+	dep.Clock = rig.Clock
+	dep = dep.LoadAdminSecret(dir)
+	probes := make(map[string]*availability.Probes)
+	for surface, provider := range healthProviders {
+		p := provider(t, s, dir, dep)
+		p.Timeout, p.Now = testkit.ProbeBackstopTimeout, rig.Clock.Now
+		// Semantic search off exercises the real availability provider without
+		// introducing unrelated sidecar failures or calls into this status test.
+		p.SemanticSearchOff = true
+		probes[surface] = p
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), testkit.ProbeBackstopTimeout)
+	defer cancel()
+	check := func(want availability.ConnectorCutoverPurgeStatus) {
+		t.Helper()
+		for surface, p := range probes {
+			status := core.Status(ctx, p, dep.StatusAudience(ctx, s, core.DeclareCaller(secret.AdminSecret.Reveal())))
+			if status.Caller == nil || status.Caller.State != availability.CallerAdmin {
+				t.Fatalf("%s: status caller was not admin", surface)
+			}
+			if len(status.Connectors) != 1 || status.Connectors[0].Name != ci.Name() || !reflect.DeepEqual(status.Connectors[0].CutoverPurge, &want) {
+				t.Fatalf("%s: connectors = %+v, want purge %+v", surface, status.Connectors, want)
+			}
+		}
+	}
+	check(availability.ConnectorCutoverPurgeStatus{State: testkit.CutoverPurgeStatePending})
+	fake := testkit.NewFakeExhaustiveConnector(testkit.WithFakeExhaustiveListing(true))
+	fake.SetConversations(testkit.FakeConversation(a), testkit.FakeConversation(b))
+	runner, err := connector.NewRunner(rig.Core, ci.Name(), fake, connector.Settings{BackfillBudget: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	held, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	var releaseOnce sync.Once
+	unhold := func() { releaseOnce.Do(func() { close(release) }) }
+	// Replacing the observer must keep limit checks for every transaction.
+	// Holds are diagnostic only, including on the committed batch we pause.
+	observed := false
+	s.SetTopicTxObserver(func(rec store.TopicTxStats) {
+		testkit.CheckTopicTxUntagged(t, []store.TopicTxStats{rec})
+		if observed || rec.Kind != store.TopicTxConnectorPurge || !rec.Committed {
+			return
+		}
+		observed = true
+		close(held)
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
+	})
+	var report connector.CycleReport
+	t.Cleanup(func() {
+		unhold()
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(testkit.ProbeBackstopTimeout):
+			t.Error("purge runner did not stop at cleanup")
+		}
+	})
+	go func() {
+		defer close(done)
+		report = runner.Cycle(ctx)
+	}()
+	select {
+	case <-held:
+	case <-done:
+		t.Fatalf("runner ended before a committed purge batch: %+v", report)
+	case <-ctx.Done():
+		t.Fatal("waiting for a committed purge batch: " + ctx.Err().Error())
+	}
+	check(availability.ConnectorCutoverPurgeStatus{State: testkit.CutoverPurgeStateRunning, Conversations: new(int64(1))})
+	// Completion must use the injected clock after the hold, then remain
+	// unchanged when later status reads use a different clock value.
+	rig.Clock.Advance(time.Minute)
+	wantCompleted := rig.Clock.Now().UTC()
+	unhold()
+	select {
+	case <-done:
+	case <-ctx.Done():
+		t.Fatal("waiting for purge completion: " + ctx.Err().Error())
+	}
+	if report.Aborted || report.InstanceError != nil {
+		t.Fatalf("purge cycle failed: %+v", report)
+	}
+	durable, err := s.GetConnectorPurge(ctx, ci.Name())
+	if err != nil || durable.State != store.ConnectorPurgeStateDone || durable.ConversationCount != 1 || !durable.CompletedAt.Equal(wantCompleted) {
+		t.Fatalf("persisted completion = %+v, want count 1 at %v: %v", durable, wantCompleted, err)
+	}
+	rig.Clock.Advance(time.Hour)
+	check(availability.ConnectorCutoverPurgeStatus{State: testkit.CutoverPurgeStateDone, Conversations: new(int64(1)), CompletedAt: &durable.CompletedAt})
 }

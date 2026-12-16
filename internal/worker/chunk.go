@@ -748,11 +748,15 @@ func (w *ChunkWorker) runLoop(ctx context.Context) {
 }
 
 // Drain mirrors Worker.Drain: it stops when no claimable chunk row
-// remains or a model upgrade in progress holds the queue, and goes
-// round again after a write a model upgrade held back, or one the store
+// remains, a model upgrade holds the queue, or a purging row steps aside.
+// It goes round again after a write a model upgrade held back, or one the store
 // skipped because an item of its span changed (errSpanChanged). Retryable
 // failures are absorbed as Failed counts; returned rows are left
 // pending for the next Drain.
+// A purging conversation's row goes behind pending work without a Failed
+// count and ends this drain. Background workers wait one poll interval before
+// claiming again, so an all-purging queue cannot spin or hold the write lock
+// while searching for an eligible conversation.
 func (w *ChunkWorker) Drain(ctx context.Context) (Stats, error) {
 	var stats Stats
 	for {
@@ -796,6 +800,8 @@ func (w *ChunkWorker) DrainN(ctx context.Context, n int) (Stats, error) {
 // what it does for Worker.ProcessOne: an attempt whose write a model
 // upgrade held back counts as work, and so does one sent back because
 // an item of a span changed before its write (errSpanChanged).
+// A purging row returns worked=false after stepping behind other pending
+// work: the caller must yield until its next poll, not immediately reclaim it.
 func (w *ChunkWorker) ProcessOne(ctx context.Context) (bool, error) {
 	_, worked, err := w.processOne(ctx)
 	return worked, err
@@ -820,6 +826,17 @@ func (w *ChunkWorker) processOne(ctx context.Context) (Stats, bool, error) {
 	defer w.markInFlight(row.ID, false)
 
 	info, attemptErr := w.processRow(ctx, row, model)
+	if errors.Is(attemptErr, store.ErrConversationPurging) {
+		// Check only this claimed row, outside the claim transaction.
+		// Step behind pending work with no failure, log or backoff growth.
+		// worked=false ends a synchronous drain and makes runLoop wait one
+		// poll interval, even when every pending row belongs to a purge.
+		// After deletion, the same row takes the missing-item drain path.
+		if err := w.store.RetryPendingLast(ctx, row.ID); err != nil {
+			return Stats{}, false, err
+		}
+		return Stats{}, false, nil
+	}
 	if heldWrite(attemptErr) || errors.Is(attemptErr, errSpanChanged) {
 		// As in Worker.processOne: not a failure, so no backoff, no
 		// retry line, and RetryPending rather than RetryPendingLast, so
@@ -1237,6 +1254,16 @@ func (w *ChunkWorker) processRow(ctx context.Context, row store.PendingRow, mode
 		return info, err
 	}
 	info.scope = trigger.Scope
+	// The claim has committed: check before deriving spans or consulting
+	// either backend. WriteChunk repeats this under its write lock, so a
+	// purge fixed later cannot be replenished by an attempt in flight.
+	purging, err := w.store.ConversationPurgeRunning(ctx, trigger.Source, trigger.Scope)
+	if err != nil {
+		return info, err
+	}
+	if purging {
+		return info, store.ErrConversationPurging
+	}
 
 	// The conversation's thread grouping generation, read BEFORE its
 	// items: a root stored after its replies once the items are read
@@ -1694,6 +1721,16 @@ func (w *ChunkWorker) writeChunkSpan(ctx context.Context, items []coretype.Item,
 		// Defensive: partitionSpans + processRow already gate this,
 		// but the assertion keeps the invariant visible.
 		return fmt.Errorf("worker.writeChunkSpan: span has %d items, need >=2", len(items))
+	}
+	// A multi-span attempt may straddle purge fixing. Stop before the next
+	// embed call; the transactional guard still decides whether a result
+	// already in flight may be written.
+	purging, err := w.store.ConversationPurgeRunning(ctx, items[0].Source, items[0].Scope)
+	if err != nil {
+		return err
+	}
+	if purging {
+		return store.ErrConversationPurging
 	}
 
 	ids := make([]int64, len(items))

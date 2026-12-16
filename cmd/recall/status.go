@@ -88,7 +88,7 @@ func newStatusCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 			"Admin and open mode see its done and total counts; every other caller in a connector deployment, or under a config problem, sees only that Catch-Up is in progress. " +
 			"Every caller sees the configured and failing credential counts for instances with credentials; a successful cycle with partial credential failure shows degraded. " +
 			"Admin also sees a Reader table with each configured credential key, recorded state, poster ID and duplicate or needed-scope note, before the request table. " +
-			"A Tenant table follows the request table for admin, with each bound instance's recorded Tenant ID.",
+			"An instance table follows the request table for admin, with each bound instance's recorded Tenant ID and each applicable instance's Cutover Purge state, fixed conversation count, completion time and refusal note. Every other caller receives none of those details.",
 		Args:          cobra.NoArgs,
 		SilenceUsage:  true,
 		SilenceErrors: true,
@@ -397,7 +397,7 @@ func secondsOrDash(n *int64) string {
 // some instance has Credentials, CREDENTIALS and FAILING follow, including
 // zero ("-" for an instance with none). Admin's Reader table immediately
 // follows the health table; when any entry carries request counts, the request table
-// (renderConnectorRequestTable), then the per-instance Tenant table when bound
+// (renderConnectorRequestTable), then the per-instance Tenant and purge table
 // (renderConnectorInstanceTable), and, when any warning carries poster
 // IDs (admin), the DM-list table (renderConnectorDMListTable). An empty
 // block writes nothing, so open mode's table is unchanged.
@@ -493,11 +493,11 @@ func renderConnectorTable(w io.Writer, conns []availability.ConnectorStatus) err
 
 // renderConnectorInstanceTable appends admin's per-instance details after the
 // request table. Rows retain the shared status's connector order and include
-// only bound instances. Core has already applied audience selection.
+// instances with a Tenant or Cutover Purge. Core has already scoped the data.
 func renderConnectorInstanceTable(w io.Writer, conns []availability.ConnectorStatus) error {
 	hasRows := false
 	for _, c := range conns {
-		if c.TenantID != "" {
+		if c.TenantID != "" || c.CutoverPurge != nil {
 			hasRows = true
 			break
 		}
@@ -506,14 +506,30 @@ func renderConnectorInstanceTable(w io.Writer, conns []availability.ConnectorSta
 		return nil
 	}
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
-	if _, err := fmt.Fprintln(tw, "CONNECTOR\tTENANT"); err != nil {
+	if _, err := fmt.Fprintln(tw, "CONNECTOR\tTENANT\tPURGE\tPURGE_CONVERSATIONS\tPURGE_COMPLETED\tPURGE_NOTE"); err != nil {
 		return err
 	}
 	for _, c := range conns {
-		if c.TenantID == "" {
+		if c.TenantID == "" && c.CutoverPurge == nil {
 			continue
 		}
-		if _, err := fmt.Fprintf(tw, "%s\t%s\n", c.Name, c.TenantID); err != nil {
+		tenant, state, conversations, completed, note := "-", "-", "-", "-", "-"
+		if c.TenantID != "" {
+			tenant = c.TenantID
+		}
+		if purge := c.CutoverPurge; purge != nil {
+			state = purge.State
+			if purge.Conversations != nil {
+				conversations = fmt.Sprint(*purge.Conversations)
+			}
+			if purge.CompletedAt != nil {
+				completed = purge.CompletedAt.Format(time.RFC3339)
+			}
+			if purge.Note != "" {
+				note = purge.Note
+			}
+		}
+		if _, err := fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", c.Name, tenant, state, conversations, completed, note); err != nil {
 			return err
 		}
 	}

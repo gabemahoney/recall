@@ -183,10 +183,11 @@ const (
 	TopicBookEmbeddingState TopicBookkeeping = "embedding_state"
 	TopicBookBatchSpacing   TopicBookkeeping = "batch_spacing"
 	TopicBookOwnerIndex     TopicBookkeeping = "owner_index_creation"
-	// The Cutover Purge's own tables: its record (connector_purges) and
-	// the unfinished part of its fixed set (connector_purge_conversations).
+	// The Cutover Purge's own tables: its record, saved population and
+	// the unfinished part of its fixed set.
 	// Message tables are never bookkeeping.
 	TopicBookConnectorPurge             TopicBookkeeping = "connector_purge"
+	TopicBookConnectorPurgePopulation   TopicBookkeeping = "connector_purge_population"
 	TopicBookConnectorPurgeConversation TopicBookkeeping = "connector_purge_conversation"
 )
 
@@ -289,6 +290,9 @@ const (
 	// data, or its remaining rows and record, in the message-table classes.
 	// A batch, never a visible commit.
 	TopicTxConnectorPurge TopicTxKind = "connector_purge_batch"
+	// TopicTxConnectorPurgeState is an unspaced lifecycle transition. It
+	// changes only purge bookkeeping, never conversation-owned data.
+	TopicTxConnectorPurgeState TopicTxKind = "connector_purge_state"
 )
 
 // IsBatch reports whether the kind is a batch transaction, kept

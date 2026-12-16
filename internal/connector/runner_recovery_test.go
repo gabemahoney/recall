@@ -29,6 +29,9 @@ package connector_test
 //     ended contexts included) and when Run returns, a refused write kept
 //     for the next flush, and counts the store would never accept dropped
 //     (logged once, with no value) so they never hold back valid ones.
+//   - Cutover Purge interruption and completion-gap recovery ahead of
+//     authentication/source work, and durable retry after internal failures,
+//     without membership writes from the failure-cleanup paths.
 //
 // Not here: the isolation of the other error classes (runner_test.go),
 // the accounting window and the rate-limit row in the store
@@ -595,12 +598,37 @@ func TestCycle_RateLimitIsMarkedAtOnceAndClearedByAnUnlimitedCycle(t *testing.T)
 	tenant := &store.ConnectorTenant{Instance: testkit.ContractInstance, TenantID: "rate-limit-tenant", BoundAt: rig.Clock.Now()}
 	goodAt := caughtUp(t, rig, r, fake)
 
+	// A real pending refusal must survive the immediate MarkRateLimited write,
+	// not merely a terminal marker. This non-opted-in runner leaves it alone.
+	observeRunnerPurge(t, rig)
+	if _, err := ci.EnsurePurge(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := ci.SyncConversations(t.Context(), nil); err != nil {
+		t.Fatal(err)
+	}
+	purge, err := ci.FixPurge(t.Context(), nil)
+	if err != nil || purge.State != core.ConnectorPurgePending || purge.RefusedPopulationSize != 2 {
+		t.Fatalf("seed refusal: %+v %v", purge, err)
+	}
+	if err := ci.SyncConversations(t.Context(), []ingest.Conversation{testkit.FakeConversation(convA), testkit.FakeConversation(convB)}); err != nil {
+		t.Fatal(err)
+	}
+	checkPurge := func() {
+		if runnerPurge(t, ci) != purge {
+			t.Fatal("rate-limit health write changed pending refusal")
+		}
+		requirePurgeRefs(t, rig, true, convA, convB)
+		requirePurgeRefs(t, rig, false)
+	}
+
 	limit := &ingest.Error{Class: ingest.ClassRateLimited, RetryAfter: 30 * time.Second}
 	var mid *core.ConnectorHealth
 	var prior []store.ConnectorCredential
 	observed := 0
 	fake.SetCallHook(func(c testkit.FakeCall) {
 		if (c.Op == testkit.FakeOpMembership && c.ConversationID == convB) || c.Op == testkit.FakeOpEndCycle {
+			checkPurge()
 			assertRecordedCredentials(t, rig, prior)
 			if got := recordedTenant(t, rig, testkit.ContractInstance); !reflect.DeepEqual(got, tenant) {
 				t.Fatal("mid-cycle rate-limit mark changed the Tenant")
@@ -643,6 +671,7 @@ func TestCycle_RateLimitIsMarkedAtOnceAndClearedByAnUnlimitedCycle(t *testing.T)
 			t.Fatalf("%s: report-preservation observations = %d, want after the mark and before finalization", s.name, observed)
 		}
 		assertRecordedCredentials(t, rig, []store.ConnectorCredential{row})
+		checkPurge()
 		if got := recordedTenant(t, rig, testkit.ContractInstance); !reflect.DeepEqual(got, tenant) {
 			t.Fatal("final health after rate-limit mark changed the Tenant")
 		}
@@ -669,6 +698,10 @@ func TestCycle_RateLimitIsMarkedAtOnceAndClearedByAnUnlimitedCycle(t *testing.T)
 		}
 		rig.Clock.Advance(time.Minute)
 	}
+	rig.Restart(t)
+	observeRunnerPurge(t, rig)
+	ci = rig.Instance(t, testkit.ContractInstance)
+	checkPurge()
 }
 
 // TestCycle_ConversationRateLimitedFailureMarksTheInstanceAtOnce: a
@@ -1005,6 +1038,331 @@ func execSQL(t *testing.T, rig *testkit.ConnectorRig, stmt string) {
 	t.Helper()
 	if _, err := rig.Handle.Store.DB().Exec(stmt); err != nil {
 		t.Fatalf("%s: %v", stmt, err)
+	}
+}
+
+func TestCycle_PurgeInterruptedPrefixRecoversBeforeSource(t *testing.T) {
+	rig := testkit.NewConnectorRig(t)
+	records := observeRunnerPurge(t, rig)
+	c := testkit.ContractConversationNativeExcluded
+	seedPurgeConversations(t, rig, convA, convB, c)
+	f := testkit.NewFakeExhaustiveConnector(testkit.WithFakeExhaustiveListing(true))
+	f.SetConversations(testkit.FakeConversation(convA))
+	r := newRunner(t, rig, testkit.ContractInstance, f, connector.Settings{BackfillBudget: time.Hour})
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	waited := false
+	rig.Handle.Store.SetTopicSleep(func(ctx context.Context, _ time.Duration) error {
+		waited = true
+		cancel() // after a real committed batch, outside the transaction
+		return ctx.Err()
+	})
+	rep := r.Cycle(ctx)
+	if !waited || !rep.Aborted || !errors.Is(rep.InstanceError, context.Canceled) {
+		t.Fatalf("interruption: waited=%v report=%+v", waited, rep)
+	}
+	prefix := runnerPurge(t, r.Instance())
+	if prefix.State != core.ConnectorPurgeRunning || prefix.ConversationCount != 2 || prefix.FixedAt.IsZero() || !prefix.CompletedAt.IsZero() {
+		t.Fatalf("prefix: %+v", prefix)
+	}
+	requirePurgeRefs(t, rig, false, c)
+	if countItems(t, rig, testkit.ContractInstance) != 2 {
+		t.Fatal("interruption did not retain a partially purged population")
+	}
+	committed := 0
+	for _, rec := range records.Records() {
+		if rec.Kind == store.TopicTxConnectorPurge && rec.Committed {
+			committed++
+		}
+	}
+	if committed != 1 {
+		t.Fatalf("committed prefix batches=%d, want 1", committed)
+	}
+	for _, call := range f.TakeCalls() {
+		if call.Op == testkit.FakeOpMembership || call.Op == testkit.FakeOpFetch {
+			t.Fatal("cancelled purge reached membership/read work")
+		}
+	}
+
+	rig.Restart(t)
+	observeRunnerPurge(t, rig)
+	ci := rig.Instance(t, testkit.ContractInstance)
+	if runnerPurge(t, ci) != prefix {
+		t.Fatal("reopen lost original count/fix time")
+	}
+	requirePurgeRefs(t, rig, false, c)
+	f = testkit.NewFakeExhaustiveConnector() // no exhaustive evidence in this process
+	f.SetConversations(testkit.FakeConversation(convA))
+	appendMessages(f.FakeConnector, convA, userA, 1, 1)
+	selected := withPurgeSelection(f)
+	observed := 0
+	f.SetCallHook(func(call testkit.FakeCall) {
+		if call.Op == testkit.FakeOpStartCycle || call.Op == testkit.FakeOpUseSelectionView || call.Op == testkit.FakeOpConversations {
+			observed++
+			p := runnerPurge(t, ci)
+			if p.State != core.ConnectorPurgeDone || p.ConversationCount != prefix.ConversationCount || p.FixedAt != prefix.FixedAt {
+				t.Fatalf("source before durable recovery: %+v", p)
+			}
+			requirePurgeRefs(t, rig, false)
+			if _, ok := includedFlags(t, ci)[c]; ok {
+				t.Fatal("unfinished conversation reached selection/source work")
+			}
+		}
+	})
+	requirePurgeCycleOK(t, newRunner(t, rig, testkit.ContractInstance, selected, connector.Settings{BackfillBudget: time.Hour}).Cycle(t.Context()))
+	if observed != 3 {
+		t.Fatalf("source order observations=%d, want StartCycle, selection and listing", observed)
+	}
+	views := selected.selector.TakeViews()
+	if len(views) != 1 {
+		t.Fatalf("selection views=%d", len(views))
+	}
+	for _, conv := range views[0].Conversations {
+		if conv.ID != convA {
+			t.Fatal("selection included a purged conversation")
+		}
+	}
+}
+
+// Prepare a durable running set through the production transitions. This is
+// used only where the subject is the later auth/recovery branch, not fixing.
+func fixRunnerPurge(t *testing.T, ci *core.ConnectorInstance, kept ...string) core.ConnectorPurge {
+	t.Helper()
+	if _, err := ci.EnsurePurge(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	var convs []ingest.Conversation
+	for _, id := range kept {
+		convs = append(convs, testkit.FakeConversation(id))
+	}
+	if err := ci.SyncConversations(t.Context(), convs); err != nil {
+		t.Fatal(err)
+	}
+	p, err := ci.FixPurge(t.Context(), kept)
+	if err != nil || p.State != core.ConnectorPurgeRunning {
+		t.Fatalf("fix running: %+v, %v", p, err)
+	}
+	return p
+}
+
+func TestCycle_PurgeRecoveryPrecedesLiveAuthWaitAndRetry(t *testing.T) {
+	for _, due := range []bool{false, true} {
+		t.Run(map[bool]string{false: "waiting", true: "reauthentication due"}[due], func(t *testing.T) {
+			rig := testkit.NewConnectorRig(t)
+			observeRunnerPurge(t, rig)
+			seedPurgeConversations(t, rig, convA, convB)
+			f := testkit.NewFakeExhaustiveReauthConnector(testkit.WithFakeCredentialReports(ingest.CredentialReport{Credential: testkit.SecretsTokenKey, State: ingest.CredentialStateAuth}))
+			f.SetConversations(testkit.FakeConversation(convA))
+			appendMessages(f.FakeConnector, convA, userA, 1, 1)
+			f.SetError(testkit.FakeOpStartCycle, "", authFailure("test auth"))
+			r := newRunner(t, rig, testkit.ContractInstance, f, connector.Settings{BackfillBudget: time.Hour})
+			if rep := r.Cycle(t.Context()); ingest.ClassOf(rep.InstanceError) != ingest.ClassAuth {
+				t.Fatal("failed to enter authBlocked")
+			}
+			prefix := fixRunnerPurge(t, r.Instance(), convA)
+			prior := recordedCredentials(t, rig, testkit.ContractInstance)
+			f.TakeCalls()
+			f.SetError(testkit.FakeOpStartCycle, "", nil)
+			f.SetCredentialReports(ingest.CredentialReport{Credential: testkit.SecretsTokenKeyOther, State: ingest.CredentialStateOK})
+			if due {
+				rig.Clock.Advance(ingest.AuthRetryInterval)
+			}
+			f.SetCallHook(func(call testkit.FakeCall) {
+				if p := runnerPurge(t, r.Instance()); p.State != core.ConnectorPurgeDone || p.FixedAt != prefix.FixedAt {
+					t.Fatalf("call %s preceded recovery: %+v", call.Op, p)
+				}
+			})
+			rep := r.Cycle(t.Context()) // same live runner, no restart of authBlocked
+			if p := runnerPurge(t, r.Instance()); p.State != core.ConnectorPurgeDone {
+				t.Fatalf("auth branch skipped recovery: %+v", p)
+			}
+			if _, exists := includedFlags(t, r.Instance())[convB]; exists {
+				t.Fatal("waitAuth resurrected a purged conversation")
+			}
+			if _, ok, err := r.Instance().MembershipSnapshot(t.Context(), convB); err != nil || ok {
+				t.Fatalf("waitAuth recreated a purged snapshot: %v %v", ok, err)
+			}
+			calls := f.TakeCalls()
+			if !due {
+				if !rep.AuthWaiting || rep.AuthRetried || rep.CredentialsTaken || len(calls) != 0 {
+					t.Fatalf("auth wait made calls or sampled reports: %+v, %+v", rep, calls)
+				}
+				assertRecordedCredentials(t, rig, prior)
+			} else {
+				requirePurgeCycleOK(t, rep)
+				if !rep.AuthRetried || len(calls) == 0 || calls[0].Op != testkit.FakeOpReauthenticate {
+					t.Fatalf("due branch did not reauthenticate: %+v", calls)
+				}
+			}
+		})
+	}
+}
+
+func TestCycle_PurgeStoreFailuresStopWorkAndRetry(t *testing.T) {
+	for _, tc := range []struct {
+		name, trigger              string
+		running, complete, endAuth bool
+	}{
+		{name: "initialize", trigger: `BEFORE INSERT ON connector_purge_population`},
+		{name: "fix", trigger: `BEFORE INSERT ON connector_purge_conversations`},
+		{name: "refuse", trigger: `BEFORE UPDATE ON connector_purges WHEN NEW.refused_at IS NOT NULL`},
+		{name: "delete", trigger: `BEFORE DELETE ON items`, running: true},
+		{name: "delete then auth at EndCycle", trigger: `BEFORE DELETE ON items`, running: true, endAuth: true},
+		{name: "completion gap", trigger: `BEFORE UPDATE ON connector_purges WHEN NEW.state = 'done'`, running: true, complete: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rig := testkit.NewConnectorRig(t)
+			observeRunnerPurge(t, rig)
+			seedPurgeConversations(t, rig, convA, convB)
+			f := testkit.NewFakeExhaustiveConnector(testkit.WithFakeExhaustiveListing(true), testkit.WithFakeCredentialReports(ingest.CredentialReport{Credential: testkit.SecretsTokenKey, State: ingest.CredentialStateOK}))
+			f.SetConversations(testkit.FakeConversation(convA))
+			appendMessages(f.FakeConnector, convA, userA, 1, 1)
+			if tc.name == "refuse" {
+				f.SetConversations(testkit.FakeConversation(testkit.ContractConversationNativeExcluded))
+			}
+			r := newRunner(t, rig, testkit.ContractInstance, f, connector.Settings{BackfillBudget: time.Hour})
+			ci := r.Instance()
+			beforeA, _, err := ci.MembershipSnapshot(t.Context(), convA)
+			if err != nil {
+				t.Fatal(err)
+			}
+			beforeB, _, err := ci.MembershipSnapshot(t.Context(), convB)
+			if err != nil {
+				t.Fatal(err)
+			}
+			prior := []store.ConnectorCredential{{Credential: testkit.SecretsTokenKey, State: ingest.CredentialStateOK}}
+			if err := rig.Handle.Store.UpdateConnectorHealth(t.Context(), ci.Name(), store.HealthUpdate{State: "ok", ReplaceCredentials: true, Credentials: prior}); err != nil {
+				t.Fatal(err)
+			}
+			execSQL(t, rig, `CREATE TRIGGER block_purge `+tc.trigger+` BEGIN SELECT RAISE(ABORT, 'test purge failure'); END`)
+			f.SetCallHook(func(call testkit.FakeCall) {
+				if call.Op == testkit.FakeOpEndCycle {
+					f.SetCredentialReports(ingest.CredentialReport{Credential: testkit.SecretsTokenKeyOther, State: ingest.CredentialStateOK})
+				}
+			})
+			if tc.endAuth {
+				f.SetError(testkit.FakeOpEndCycle, "", authFailure("test end auth"))
+			}
+			f.AddRequests(testkit.SecretsTokenKey, "purge-flush", rig.Clock.Now(), 1)
+			rep := r.Cycle(t.Context())
+			wantClass := ingest.ClassInternal
+			if !rep.Aborted || rep.InstanceError == nil || ingest.ClassOf(rep.InstanceError) != wantClass || rep.State != string(wantClass) {
+				t.Fatalf("failure report: %+v", rep)
+			}
+			if h := health(t, ci); h.State != string(wantClass) {
+				t.Fatalf("purge failure health: %+v, want internal even after EndCycle auth", h)
+			}
+			calls := f.TakeCalls()
+			for _, call := range calls {
+				if call.Op == testkit.FakeOpMembership || call.Op == testkit.FakeOpPosters || call.Op == testkit.FakeOpFetch {
+					t.Fatalf("purge failure continued with %s", call.Op)
+				}
+			}
+			if got, ok, err := ci.MembershipSnapshot(t.Context(), convA); err != nil || !ok || got != beforeA {
+				t.Fatal("purge abort changed a retained membership snapshot")
+			}
+			gotB, okB, err := ci.MembershipSnapshot(t.Context(), convB)
+			if err != nil || okB == tc.complete || (!tc.complete && gotB != beforeB) {
+				t.Fatal("purge cleanup changed or resurrected unfinished membership")
+			}
+			if tc.name == "initialize" {
+				if _, exists, err := ci.Purge(t.Context()); err != nil || exists || len(calls) != 0 || rep.CredentialsTaken {
+					t.Fatal("failed initialization left a record or called the connector")
+				}
+				assertRecordedCredentials(t, rig, prior)
+			} else {
+				assertRecordedCredentials(t, rig, []store.ConnectorCredential{{Credential: testkit.SecretsTokenKeyOther, State: ingest.CredentialStateOK}})
+				if !rep.CredentialsTaken || len(calls) < 2 || calls[len(calls)-2].Op != testkit.FakeOpEndCycle || calls[len(calls)-1].Op != testkit.FakeOpCredentialReports {
+					t.Fatal("purge abort did not sample after final connector call")
+				}
+			}
+			assertStoredCounts(t, "purge failure", ci, map[requestCountKey]requestFigures{{testkit.SecretsTokenKey, "purge-flush"}: {1, 1}})
+			var running core.ConnectorPurge
+			if tc.running {
+				running = runnerPurge(t, ci)
+				if running.State != core.ConnectorPurgeRunning || running.ConversationCount != 1 {
+					t.Fatalf("failure lost running purge: %+v", running)
+				}
+				if tc.complete {
+					requirePurgeRefs(t, rig, false)
+				} else {
+					requirePurgeRefs(t, rig, false, convB)
+				}
+				// Recovery-only failure makes no source call, even with authBlocked.
+				prior = recordedCredentials(t, rig, ci.Name())
+				rep = r.Cycle(t.Context())
+				if rep.State != string(ingest.ClassInternal) || rep.CredentialsTaken || len(f.TakeCalls()) != 0 || runnerPurge(t, ci) != running {
+					t.Fatal("failed recovery called source, sampled reports or changed progress")
+				}
+				assertRecordedCredentials(t, rig, prior)
+			}
+			execSQL(t, rig, `DROP TRIGGER block_purge`)
+			if tc.endAuth {
+				// EndCycle auth must still be latched despite the preceding
+				// internal report. Before retry is due, recover the purge and
+				// then wait on auth without making another connector call.
+				f.SetError(testkit.FakeOpEndCycle, "", nil)
+				prior = recordedCredentials(t, rig, ci.Name())
+				rep = r.Cycle(t.Context())
+				if !rep.Aborted || !rep.AuthWaiting || rep.AuthRetried || rep.CredentialsTaken ||
+					rep.InstanceError == nil || ingest.ClassOf(rep.InstanceError) != ingest.ClassAuth || rep.State != string(ingest.ClassAuth) {
+					t.Fatalf("post-recovery auth wait: %+v", rep)
+				}
+				if calls := f.TakeCalls(); len(calls) != 0 {
+					t.Fatalf("post-recovery auth wait called the connector: %+v", calls)
+				}
+				p := runnerPurge(t, ci)
+				if p.State != core.ConnectorPurgeDone || p.ConversationCount != running.ConversationCount || p.FixedAt != running.FixedAt {
+					t.Fatalf("auth wait preceded purge recovery: %+v", p)
+				}
+				requirePurgeRefs(t, rig, false)
+				if _, ok, err := ci.MembershipSnapshot(t.Context(), convB); err != nil || ok {
+					t.Fatalf("auth wait recreated the purged membership snapshot: exists=%v, error=%v", ok, err)
+				}
+				if h := health(t, ci); h.State != string(ingest.ClassAuth) {
+					t.Fatalf("post-recovery auth health: %+v", h)
+				}
+				assertRecordedCredentials(t, rig, prior)
+			}
+			if tc.complete {
+				// Reopen the separate done-commit gap. Recovery must complete it
+				// before StartCycle, without executing a redundant delete batch.
+				rig.Restart(t)
+				recs := observeRunnerPurge(t, rig)
+				ci = rig.Instance(t, testkit.ContractInstance)
+				f = testkit.NewFakeExhaustiveConnector()
+				f.SetConversations(testkit.FakeConversation(convA))
+				appendMessages(f.FakeConnector, convA, userA, 1, 1)
+				f.SetCallHook(func(call testkit.FakeCall) {
+					if runnerPurge(t, ci).State != core.ConnectorPurgeDone {
+						t.Fatalf("%s before gap recovery", call.Op)
+					}
+				})
+				r = newRunner(t, rig, testkit.ContractInstance, f, connector.Settings{BackfillBudget: time.Hour})
+				requirePurgeCycleOK(t, r.Cycle(t.Context()))
+				for _, rec := range recs.Records() {
+					if rec.Kind == store.TopicTxConnectorPurge {
+						t.Fatal("empty unfinished set ran another deletion batch")
+					}
+				}
+			} else {
+				f.SetError(testkit.FakeOpEndCycle, "", nil)
+				f.SetConversations(testkit.FakeConversation(convA))
+				rig.Clock.Advance(ingest.AuthRetryInterval)
+				rep = r.Cycle(t.Context())
+				requirePurgeCycleOK(t, rep)
+				if tc.endAuth && !rep.AuthRetried {
+					t.Fatal("due cycle did not retry the latched authentication failure")
+				}
+			}
+			p := runnerPurge(t, ci)
+			if p.State != core.ConnectorPurgeDone || p.ConversationCount != 1 || (tc.running && p.FixedAt != running.FixedAt) {
+				t.Fatalf("durable retry failed: %+v", p)
+			}
+			if countItems(t, rig, testkit.ContractInstance) != 1 {
+				t.Fatal("retry did not purge only the missing population conversation")
+			}
+		})
 	}
 }
 

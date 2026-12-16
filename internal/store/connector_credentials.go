@@ -88,16 +88,18 @@ func replaceConnectorCredentials(ctx context.Context, tx *sql.Tx, instance strin
 // snapshot. Health is nil when no cycle health has been recorded. Credentials
 // are ordered by name; configuration, not these rows, decides status membership
 // and display order. Tenant is nil until bound, independently of health or
-// Credentials. Further durable status belongs in this same snapshot.
+// Credentials. Purge is nil until the lifecycle creates its record, also
+// independently of health. Further durable status belongs in this snapshot.
 type ConnectorStatusSnapshot struct {
 	Instance    string
 	Health      *ConnectorHealth
 	Credentials []ConnectorCredential
 	Tenant      *ConnectorTenant
+	Purge       *ConnectorPurge
 }
 
-// ListConnectorStatusSnapshots reads health, Credentials and Tenants in one SQLite
-// snapshot, ordered by instance. Instances with no durable record are absent;
+// ListConnectorStatusSnapshots reads health, Credentials, Tenants and purges in
+// one SQLite snapshot, ordered by instance. Instances with no record are absent;
 // callers supply configured-but-unrecorded instances from their configuration.
 // The existing Get/ListConnectorHealth APIs retain their health-only behavior.
 func (s *Store) ListConnectorStatusSnapshots(ctx context.Context) ([]ConnectorStatusSnapshot, error) {
@@ -163,6 +165,21 @@ func (s *Store) ListConnectorStatusSnapshots(ctx context.Context) ([]ConnectorSt
 	}
 	if err := tenants.Err(); err != nil {
 		return nil, errors.New("store.ListConnectorStatusSnapshots: tenants read failed")
+	}
+	if err := tenants.Close(); err != nil {
+		return nil, errors.New("store.ListConnectorStatusSnapshots: tenants close failed")
+	}
+	purges, err := listConnectorPurges(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
+	for _, purge := range purges {
+		snapshot := byInstance[purge.Instance]
+		if snapshot == nil {
+			snapshot = &ConnectorStatusSnapshot{Instance: purge.Instance}
+			byInstance[purge.Instance] = snapshot
+		}
+		snapshot.Purge = &purge
 	}
 	out := make([]ConnectorStatusSnapshot, 0, len(byInstance))
 	for _, snapshot := range byInstance {

@@ -210,6 +210,11 @@ type ChunkWrite struct {
 // The upgrade and active-model checks come first, so a write they
 // refuse returns their error whatever the constituents hold: the caller
 // retries it, and reads the items again then.
+// A current span in a running purge's unfinished set returns
+// ErrConversationPurging before any row is written. The check shares this
+// transaction, so a chunk-only purge batch cannot be undone by a worker
+// rebuilding its surviving items. No eventual embedding success is needed
+// for those batches to finish removing chunks and reach the items.
 func (s *Store) WriteChunk(ctx context.Context, w ChunkWrite) (ch coretype.Chunk, skipped bool, err error) {
 	// Fast-path validations — argument shape before opening a tx so a
 	// malformed call never touches the write lock.
@@ -307,6 +312,13 @@ func (s *Store) WriteChunk(ctx context.Context, w ChunkWrite) (ch coretype.Chunk
 	}
 	if !current {
 		return coretype.Chunk{}, true, nil // a constituent was deleted, edited or re-keyed since it was read
+	}
+	purging, err := conversationPurgeRunningOn(ctx, tx, w.Source, w.Scope)
+	if err != nil {
+		return coretype.Chunk{}, false, err
+	}
+	if purging {
+		return coretype.Chunk{}, false, ErrConversationPurging
 	}
 	// The regroup check (see above).
 	gen, err := threadGroupingGenerationOn(ctx, tx, w.Source, w.Scope)

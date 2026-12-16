@@ -11,7 +11,8 @@ package store
 //     write path may set it implicitly. While a model upgrade is in
 //     progress every write is refused (ErrUpgradeInProgress).
 //     A vector is written only while its entry still holds the text
-//     it was embedded from; otherwise the write is skipped.
+//     it was embedded from; otherwise the write is skipped. An entry in
+//     a running purge's unfinished set defers the write instead.
 //
 //   • DeleteEmbedding / HasEmbedding — pure vec0 operations. They do
 //     NOT touch canonical rows (separation): an embedding is
@@ -203,11 +204,12 @@ func (s *Store) SetActiveModelID(ctx context.Context, id string) error {
 // any ModelID that is not the current active model ID;
 // startup routing keeps the DB's active ID authoritative. Refuses
 // every write while a model upgrade is in progress
-// (ErrUpgradeInProgress).
+// (ErrUpgradeInProgress), or while the canonical entry belongs to a running
+// purge's unfinished set (ErrConversationPurging).
 //
 // Separation is preserved: no row in items/chunks/annotations
-// is written here, and the entry's row is read only for the text
-// check below. An embedding is data ABOUT an item, not state OF it.
+// is written here. The entry's text and conversation are read for the
+// guards below. An embedding is data ABOUT an item, not state OF it.
 //
 // vec0 UPDATE cannot change partition-key columns, so the
 // replace-not-duplicate contract is implemented as DELETE + INSERT
@@ -275,7 +277,9 @@ func (s *Store) WriteEmbedding(ctx context.Context, e Embedding) (skipped bool, 
 	// serialized value that no other writer can mutate until we
 	// commit or roll back. The upgrade gate is read the same way, so
 	// neither an upgrade's entry nor its flip can slip in either, and so
-	// is the entry's text (entryHoldsText), so no edit or delete can.
+	// is the entry's text (entryHoldsText), so no edit or delete can. The
+	// running-purge guard shares that transaction too, so fixing a purge
+	// cannot slip between its membership check and the vector write.
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return false, fmt.Errorf("store.WriteEmbedding: begin: %w", err)
@@ -307,6 +311,9 @@ func (s *Store) WriteEmbedding(ctx context.Context, e Embedding) (skipped bool, 
 	}
 	if !holds {
 		return true, nil // deleted or edited since its text was read
+	}
+	if err := refuseEmbeddingDuringPurge(ctx, tx, e.Kind, e.ID); err != nil {
+		return false, err
 	}
 
 	if _, err := tx.ExecContext(ctx,

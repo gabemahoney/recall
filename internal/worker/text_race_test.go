@@ -464,18 +464,6 @@ func TestChunkWorker_ConnectorPurgeDuringEmbed_NoResurrection(t *testing.T) {
 			t.Fatalf("UpsertConversation: %v", err)
 		}
 	}
-	// Only the lifecycle records are seeded directly; Task r1 owns fixing
-	// the set. Items, FTS, chunks, vectors and queues use their real writes.
-	if _, err := h.store.DB().ExecContext(ctx,
-		`INSERT INTO connector_purges (instance, state, fixed_at, conversation_count) VALUES (?, ?, 1, 1)`,
-		doomed[0].Source, "running"); err != nil {
-		t.Fatalf("seed running purge: %v", err)
-	}
-	if _, err := h.store.DB().ExecContext(ctx,
-		`INSERT INTO connector_purge_conversations (instance, conversation_ref) VALUES (?, ?)`,
-		doomed[0].Source, doomed[0].Source+":"+doomed[0].Scope); err != nil {
-		t.Fatalf("seed unfinished conversation: %v", err)
-	}
 	count := func(query string, want int, args ...any) {
 		t.Helper()
 		var got int
@@ -500,6 +488,18 @@ func TestChunkWorker_ConnectorPurgeDuringEmbed_NoResurrection(t *testing.T) {
 		count(`SELECT COUNT(*) FROM search_fts WHERE rowid = ? AND kind = 'chunk' AND ref_id = ?`, 1, -first.ID, first.ID)
 		if got := pendingCounts(t, ctx, h.store, coretype.PendingSummary); got != (store.PendingCounts{Pending: 1}) {
 			t.Fatalf("premise: summary queue = %+v; want the first chunk's pending work", got)
+		}
+		// Only the lifecycle records are seeded directly; Task r1 owns fixing
+		// the set. Items, FTS, chunks, vectors and queues use their real writes.
+		if _, err := h.store.DB().ExecContext(ctx,
+			`INSERT INTO connector_purges (instance, state, fixed_at, conversation_count) VALUES (?, ?, 1, 1)`,
+			doomed[0].Source, "running"); err != nil {
+			t.Fatalf("seed running purge: %v", err)
+		}
+		if _, err := h.store.DB().ExecContext(ctx,
+			`INSERT INTO connector_purge_conversations (instance, conversation_ref) VALUES (?, ?)`,
+			doomed[0].Source, doomed[0].Source+":"+doomed[0].Scope); err != nil {
+			t.Fatalf("seed unfinished conversation: %v", err)
 		}
 		batch, err := h.store.RunConnectorPurgeBatch(ctx, doomed[0].Source)
 		if err != nil || batch.Remaining || !batch.Tx.Committed {

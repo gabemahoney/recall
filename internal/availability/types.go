@@ -702,12 +702,31 @@ type ConnectorStatus struct {
 	// Absent while unbound and for every non-admin audience.
 	TenantID string `json:"tenant_id,omitempty"`
 
+	// CutoverPurge is present for an applicable kind, even before its first
+	// cycle. Core removes the entire block for every non-admin audience.
+	// It describes the one-time purge, independently of connector health.
+	CutoverPurge *ConnectorCutoverPurgeStatus `json:"cutover_purge,omitempty"`
+
 	// DMListWarning is the instance's DM-list warning: an
 	// operator-configured list leaves out bots whose DM with the token
 	// owner would otherwise be included. Every caller sees it and its bot
 	// count; the poster IDs inside are admin-only. Absent when
 	// no bot is excluded.
 	DMListWarning *ConnectorDMListWarning `json:"dm_list_warning,omitempty"`
+}
+
+// ConnectorCutoverPurgeStatus is an applicable instance's admin-only purge
+// status. Its figures and completion time come from the durable lifecycle.
+type ConnectorCutoverPurgeStatus struct {
+	// State is pending, running or done. No durable record means pending.
+	State string `json:"state"`
+	// Note is the fixed refusal message only while a pending refusal stands.
+	Note string `json:"note,omitempty"`
+	// Conversations is the original fixed-set size, including zero, once
+	// running or done. Nil means no set has been fixed yet.
+	Conversations *int64 `json:"conversations,omitempty"`
+	// CompletedAt is the persisted completion time, in UTC, only when done.
+	CompletedAt *time.Time `json:"completed_at,omitempty"`
 }
 
 // ConnectorDMListWarning is one instance's DM-list warning: the

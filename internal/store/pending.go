@@ -96,6 +96,10 @@ type PendingRow struct {
 // ClaimPending atomically transitions the oldest pending row of the
 // given kind from 'pending' to 'in_progress' and returns it. If no
 // such row exists (or every candidate is in exclude), ok is false.
+// Purge membership is checked by the worker after this transaction commits,
+// not while selecting a row: filtering a purging FIFO prefix here would hold
+// the write lock for work proportional to that prefix. A purging job is
+// returned behind pending work and the worker yields until its next poll.
 //
 // The claim is a single write transaction — SQLite's write lock plus
 // BusyTimeout serialize concurrent claimers so no two workers observe

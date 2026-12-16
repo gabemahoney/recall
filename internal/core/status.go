@@ -74,11 +74,11 @@ type StatusProvider interface {
 //     connector health (which carries no conversation identity) and the
 //     upgrade and Catch-Up in-progress flags when present;
 //   - open mode: the provider's status, with served modes while off and
-//     no connector Credentials;
+//     no connector Credentials, Tenant IDs or Cutover Purge;
 //   - admin: a caller block (admin), every included conversation's row
 //     with lag, the upgrade and Catch-Up done and total counts, and each connector
 //     instance's configured Credentials and their per-method request counts,
-//     and the poster IDs behind its DM-list warning;
+//     Tenant ID, Cutover Purge and the poster IDs behind its DM-list warning;
 //   - accepted: a caller block with its poster ID, current name and
 //     visible-conversation count (the number of rows shown, with the
 //     fixed warning at zero), and the rows of its visible set;
@@ -176,7 +176,7 @@ func (aud StatusAudience) scope(st availability.Status) availability.Status {
 // withholdAdminOnly is the one admin-only field selection: it
 // removes from st every field reserved for admin, for every audience but
 // admin. Open mode keeps its historical fields; connector Credentials and
-// Tenant IDs are withheld in every non-admin mode.
+// Tenant IDs and Cutover Purge are withheld in every non-admin mode.
 //
 //   - the upgrade block keeps in_progress and withholds done and total
 //     (availability.UpgradeProgress.CountsWithheld: the keys are absent);
@@ -191,6 +191,8 @@ func (aud StatusAudience) scope(st availability.Status) availability.Status {
 //     Credential counts, state, rate-limited flag and thread windows stay;
 //   - each connector instance loses its Tenant ID (the key is absent),
 //     independently of whether it has Credentials or recorded health;
+//   - each connector instance loses its whole Cutover Purge block, including
+//     its state, refusal note, count and completion time;
 //   - each connector instance's DM-list warning loses its poster IDs
 //     (availability.ConnectorDMListWarning.PosterIDs: the key is
 //     absent). The warning and its bot count stay.
@@ -205,6 +207,7 @@ func withholdAdminOnly(st availability.Status, openMode bool) availability.Statu
 		for i := range conns {
 			conns[i].Credentials = nil
 			conns[i].TenantID = ""
+			conns[i].CutoverPurge = nil
 			if w := conns[i].DMListWarning; w != nil && !openMode {
 				conns[i].DMListWarning = &availability.ConnectorDMListWarning{BotCount: w.BotCount}
 			}

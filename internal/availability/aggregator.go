@@ -159,14 +159,26 @@ func AggregateConnectors(s Status, r ConnectorProbeResult) Status {
 
 // connectorStatusOf maps one record to its status entry. The line is
 // shown only for a malformed_source state. The thread windows, the
-// rescan window and period, Credentials and Tenant are shown whether or
-// not health is recorded; the Credentials and Tenant are admin-only, which
-// core's status scoping applies.
+// rescan window and period, Credentials, Tenant and Cutover Purge are shown
+// whether or not health is recorded; core's status scoping keeps Credentials,
+// Tenant and Cutover Purge admin-only.
 // The DM-list warning is shown for a recorded instance with at least one
 // excluded bot, with the count and the poster IDs; the poster IDs are
 // admin-only, which core's status scoping applies too.
 func connectorStatusOf(rec ConnectorHealthRecord) ConnectorStatus {
 	cs := ConnectorStatus{Name: rec.Name, TenantID: rec.TenantID}
+	if rec.CutoverPurge != nil {
+		purge := *rec.CutoverPurge
+		if purge.Conversations != nil {
+			count := *purge.Conversations
+			purge.Conversations = &count
+		}
+		if purge.CompletedAt != nil {
+			completed := purge.CompletedAt.UTC()
+			purge.CompletedAt = &completed
+		}
+		cs.CutoverPurge = &purge
+	}
 	if rec.ThreadHorizon > 0 {
 		cs.ThreadHorizon = rec.ThreadHorizon.String()
 	}

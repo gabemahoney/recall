@@ -6,7 +6,8 @@ package store_test
 // included set, ingest state, memberships and snapshots (including a
 // partial report recorded as a failed attempt), per-item connector data
 // and connector health, including Credential replacement, validation and
-// coherent snapshots. Each is pinned as a round-trip that survives a real close
+// coherent health/Credential/Tenant/purge snapshots and read-only purge scalars.
+// Each is pinned as a round-trip that survives a real close
 // and reopen of the same state directory (testkit.Restart), plus the
 // The lifetime rule for the store's item delete path.
 //
@@ -387,6 +388,7 @@ func readCredentialStatus(t *testing.T, s *store.Store) []store.ConnectorStatusS
 func TestConnectorCredentials_ReplacementPreservationAndReopen(t *testing.T) {
 	ctx := t.Context()
 	h := testkit.OpenEmptyStore(t)
+	testkit.RecordTopicTx(t, h.Store)
 	clock := testkit.NewTestClock(testkit.ContractEpoch)
 	if got := readCredentialStatus(t, h.Store); len(got) != 0 {
 		t.Fatal("empty store has a status snapshot")
@@ -425,7 +427,26 @@ func TestConnectorCredentials_ReplacementPreservationAndReopen(t *testing.T) {
 		}
 	}
 	check()
+	// Distinct Tenant and purge states must join the same instance as health
+	// and Credentials; a health-only instance still has no synthetic purge.
+	for i := range want {
+		tenantID := testkit.ContractConversationNative
+		if i == 0 {
+			tenantID = testkit.ContractConversationNativeOther
+		}
+		tenant, err := h.Store.BindConnectorTenant(ctx, want[i].Instance, tenantID, first)
+		must(t, err, "bind status Tenant")
+		purge, err := h.Store.EnsureConnectorPurge(ctx, want[i].Instance)
+		must(t, err, "initialize status purge")
+		if i == 0 {
+			purge, err = h.Store.FixConnectorPurge(ctx, want[i].Instance, nil, first)
+			must(t, err, "complete empty status purge")
+		}
+		want[i].Tenant, want[i].Purge = &tenant, &purge
+	}
+	check()
 	testkit.Restart(t, h)
+	testkit.RecordTopicTx(t, h.Store)
 	check()
 	var posters int
 	must(t, h.Store.DB().QueryRowContext(ctx, `SELECT count(*) FROM posters`).Scan(&posters), "count posters")
@@ -473,6 +494,7 @@ func TestConnectorCredentials_ReplacementPreservationAndReopen(t *testing.T) {
 	want[1].Credentials, health.ListExcluded = nil, nil
 	check()
 	testkit.Restart(t, h)
+	testkit.RecordTopicTx(t, h.Store)
 	check()
 }
 
@@ -619,47 +641,69 @@ func TestConnectorCredentials_SQLFailureRollsBackReplacement(t *testing.T) {
 }
 
 func TestConnectorCredentials_SnapshotKeepsOneGenerationDuringCommit(t *testing.T) {
-	h := testkit.OpenEmptyStore(t)
-	seedCredentialHealth(t, h.Store)
-	before := readCredentialStatus(t, h.Store)
-	writer, err := store.Open(h.StateDir)
-	must(t, err, "open concurrent writer")
-	t.Cleanup(func() { _ = writer.Close() })
-	u := credentialUpdate(testkit.ContractEpoch.Add(time.Minute),
-		store.ConnectorCredential{Credential: testkit.SecretsTokenKey, State: ingest.CredentialStateAuth})
-	wrote := false
-	var writeErr error
-	// The authorizer runs before the Credential SELECT, after the health
-	// SELECT established its snapshot. Commit through another connection
-	// right here: two independent reads would splice old health/new reports.
-	tpAuthorizer(t, h.Store, func(action sqlite3.AuthorizerActionCode, table, _, _, _ string) sqlite3.AuthorizerReturnCode {
-		if action == sqlite3.AUTH_READ && table == "connector_credentials" && !wrote {
-			wrote = true
-			writeErr = writer.UpdateConnectorHealth(t.Context(), testkit.ContractInstance, u)
-			if writeErr != nil {
-				return sqlite3.AUTH_DENY
+	for _, barrier := range []string{"connector_credentials", "connector_tenants", "connector_purges"} {
+		t.Run(barrier, func(t *testing.T) {
+			h := testkit.OpenEmptyStore(t)
+			testkit.RecordTopicTx(t, h.Store)
+			seedCredentialHealth(t, h.Store)
+			_, err := h.Store.EnsureConnectorPurge(t.Context(), testkit.ContractInstance)
+			must(t, err, "initialize pending purge")
+			before := readCredentialStatus(t, h.Store)
+			writer, err := store.Open(h.StateDir)
+			must(t, err, "open concurrent writer")
+			testkit.RecordTopicTx(t, writer)
+			t.Cleanup(func() { _ = writer.Close() })
+			at := testkit.ContractEpoch.Add(time.Minute)
+			u := credentialUpdate(at,
+				store.ConnectorCredential{Credential: testkit.SecretsTokenKey, State: ingest.CredentialStateAuth})
+			tenant := store.ConnectorTenant{Instance: testkit.ContractInstance, TenantID: testkit.ContractConversationNative, BoundAt: at}
+			purge := store.ConnectorPurge{Instance: testkit.ContractInstance, State: store.ConnectorPurgeStateDone, FixedAt: at, CompletedAt: at}
+			ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+			defer cancel()
+			wrote := false
+			var writeErr error
+			// Health established the snapshot before this controlled barrier.
+			// Commit health/Credentials, then Tenant, then purge on the writer.
+			// These are independent commits: old health with either new adjunct
+			// never existed, so separate reads cannot pass by a lucky ordering.
+			tpAuthorizer(t, h.Store, func(action sqlite3.AuthorizerActionCode, table, _, _, _ string) sqlite3.AuthorizerReturnCode {
+				if action == sqlite3.AUTH_READ && table == barrier && !wrote {
+					wrote = true
+					writeErr = writer.UpdateConnectorHealth(ctx, testkit.ContractInstance, u)
+					if writeErr == nil {
+						_, writeErr = writer.BindConnectorTenant(ctx, tenant.Instance, tenant.TenantID, at)
+					}
+					if writeErr == nil {
+						_, writeErr = writer.FixConnectorPurge(ctx, purge.Instance, nil, at)
+					}
+					if writeErr != nil {
+						return sqlite3.AUTH_DENY
+					}
+				}
+				return sqlite3.AUTH_OK
+			})
+			got, readErr := h.Store.ListConnectorStatusSnapshots(ctx)
+			tpAuthorizer(t, h.Store, nil)
+			must(t, writeErr, "commit between snapshot components")
+			must(t, readErr, "snapshot during concurrent commits")
+			if !wrote {
+				t.Fatal("snapshot did not reach the controlled writer interleaving")
 			}
-		}
-		return sqlite3.AUTH_OK
-	})
-	got, readErr := h.Store.ListConnectorStatusSnapshots(t.Context())
-	tpAuthorizer(t, h.Store, nil)
-	must(t, writeErr, "commit between snapshot components")
-	must(t, readErr, "snapshot during concurrent commit")
-	if !wrote {
-		t.Fatal("snapshot did not reach the controlled writer interleaving")
-	}
-	if !reflect.DeepEqual(got, before) {
-		t.Fatal("snapshot mixed health and Credential generations")
-	}
-	wantHealth := store.ConnectorHealth{
-		Instance: testkit.ContractInstance, State: u.State, ErrorDetail: u.ErrorDetail,
-		LastSuccessfulCycleAt: u.LastSuccessfulCycleAt, LastFullPosterRefreshAt: u.LastFullPosterRefreshAt,
-		ListExcluded: u.ListExcluded,
-	}
-	want := []store.ConnectorStatusSnapshot{{Instance: testkit.ContractInstance, Health: &wantHealth, Credentials: u.Credentials}}
-	if fresh := readCredentialStatus(t, h.Store); !reflect.DeepEqual(fresh, want) {
-		t.Fatal("next snapshot did not see the committed generation")
+			if !reflect.DeepEqual(got, before) {
+				t.Fatal("snapshot mixed health, Credential, Tenant or purge generations")
+			}
+			wantHealth := store.ConnectorHealth{
+				Instance: testkit.ContractInstance, State: u.State, ErrorDetail: u.ErrorDetail,
+				LastSuccessfulCycleAt: u.LastSuccessfulCycleAt, LastFullPosterRefreshAt: u.LastFullPosterRefreshAt,
+				ListExcluded: u.ListExcluded,
+			}
+			want := []store.ConnectorStatusSnapshot{{
+				Instance: testkit.ContractInstance, Health: &wantHealth, Credentials: u.Credentials, Tenant: &tenant, Purge: &purge,
+			}}
+			if fresh := readCredentialStatus(t, h.Store); !reflect.DeepEqual(fresh, want) {
+				t.Fatal("next snapshot did not see the committed generation")
+			}
+		})
 	}
 }
 
@@ -673,6 +717,149 @@ func TestConnectorCredentials_SnapshotIncludesReportsWithoutHealth(t *testing.T)
 	want[0].Health = nil
 	if got := readCredentialStatus(t, h.Store); !reflect.DeepEqual(got, want) {
 		t.Fatal("snapshot dropped reports that have no health row")
+	}
+}
+
+func TestConnectorStatusSnapshot_PurgeScalarsAreReadOnly(t *testing.T) {
+	for _, scenario := range []string{"absent", "pending", "refused", "running partly drained", "running drained", "done", "done zero"} {
+		t.Run(scenario, func(t *testing.T) {
+			h := testkit.OpenEmptyStore(t)
+			testkit.RecordTopicTx(t, h.Store)
+			ctx := t.Context()
+			instance := testkit.ContractInstance
+			at := testkit.ContractEpoch.Add(time.Hour)
+			population := purgeStateListing(t, h.Store, instance, testkit.ContractConversationNative,
+				testkit.ContractConversationNativeOther, testkit.ContractConversationNativeExcluded)
+			want := []store.ConnectorStatusSnapshot{}
+			if scenario != "absent" {
+				_, err := h.Store.EnsureConnectorPurge(ctx, instance)
+				must(t, err, "initialize purge without health")
+				p := store.ConnectorPurge{Instance: instance, State: store.ConnectorPurgeStatePending}
+				switch scenario {
+				case "refused":
+					listing := purgeStateListing(t, h.Store, instance)
+					_, err = h.Store.FixConnectorPurge(ctx, instance, listing, at)
+					must(t, err, "record standing refusal")
+					p.RefusedAt, p.RefusedPopulationSize = at, int64(len(population))
+				case "running partly drained", "running drained", "done":
+					listing := purgeStateListing(t, h.Store, instance, testkit.ContractConversationNative)
+					_, err = h.Store.FixConnectorPurge(ctx, instance, listing, at)
+					must(t, err, "fix two-conversation set")
+					p.State, p.FixedAt, p.ConversationCount = store.ConnectorPurgeStateRunning, at, 2
+					_, err = h.Store.RunConnectorPurgeBatch(ctx, instance)
+					must(t, err, "remove first unfinished conversation")
+					remaining := 1
+					if scenario != "running partly drained" {
+						_, err = h.Store.RunConnectorPurgeBatch(ctx, instance)
+						must(t, err, "remove last unfinished conversation")
+						remaining = 0
+					}
+					var unfinished int
+					must(t, h.Store.DB().QueryRowContext(ctx, `SELECT count(*) FROM connector_purge_conversations WHERE instance=?`, instance).
+						Scan(&unfinished), "count unfinished purge rows")
+					if unfinished != remaining {
+						t.Fatalf("fixture has %d unfinished conversations, want %d", unfinished, remaining)
+					}
+					if scenario == "done" {
+						p.State, p.CompletedAt = store.ConnectorPurgeStateDone, at.Add(time.Hour)
+						_, err = h.Store.CompleteConnectorPurge(ctx, instance, p.CompletedAt)
+						must(t, err, "record separate completion")
+					}
+				case "done zero":
+					_, err = h.Store.FixConnectorPurge(ctx, instance, population, at)
+					must(t, err, "fix explicit empty set")
+					p.State, p.FixedAt, p.CompletedAt = store.ConnectorPurgeStateDone, at, at
+				}
+				want = append(want, store.ConnectorStatusSnapshot{Instance: instance, Purge: &p})
+			}
+			// Current population differs from both the captured population and
+			// original fixed count; a read must neither derive nor recapture them.
+			for _, native := range []string{"status-newcomer-a", "status-newcomer-b"} {
+				must(t, h.Store.UpsertConversation(ctx, store.ConversationDescriptor{
+					Instance: instance, NativeID: native, Kind: string(ingest.ConversationPublicChannel),
+				}), "add post-cutover conversation")
+			}
+			before := purgeStateSnapshot(t, h.Store)
+			readOnly, err := store.OpenExistingReadOnly(ctx, h.StateDir)
+			must(t, err, "open existing read-only status store")
+			t.Cleanup(func() { _ = readOnly.Close() })
+			for _, reader := range []*store.Store{h.Store, readOnly} {
+				// Status consumes validated scalars, never conversation identities
+				// or either member set. Deny those reads even on a writable handle.
+				tpAuthorizer(t, reader, func(action sqlite3.AuthorizerActionCode, table, _, _, _ string) sqlite3.AuthorizerReturnCode {
+					if action == sqlite3.AUTH_READ && (table == "conversations" || table == "connector_purge_population" || table == "connector_purge_conversations") {
+						return sqlite3.AUTH_DENY
+					}
+					return sqlite3.AUTH_OK
+				})
+				got, readErr := reader.ListConnectorStatusSnapshots(ctx)
+				tpAuthorizer(t, reader, nil)
+				must(t, readErr, "read scalar-only status snapshot")
+				if !reflect.DeepEqual(got, want) {
+					t.Fatal("snapshot lost purge-only instance, absence, persisted count or exact lifecycle timestamp")
+				}
+				requirePurgeUnchanged(t, h.Store, before)
+			}
+		})
+	}
+}
+
+func TestConnectorStatusSnapshot_PurgeReadFailures(t *testing.T) {
+	for _, scenario := range []string{"read denied", "cancelled at purge read", "invalid stored scalar"} {
+		t.Run(scenario, func(t *testing.T) {
+			h := testkit.OpenEmptyStore(t)
+			testkit.RecordTopicTx(t, h.Store)
+			seedCredentialHealth(t, h.Store)
+			_, err := h.Store.EnsureConnectorPurge(t.Context(), testkit.ContractInstance)
+			must(t, err, "initialize status purge")
+			secret := testkit.NewAdminSecret(t)
+			if scenario == "invalid stored scalar" {
+				_, err = h.Store.DB().ExecContext(t.Context(), `PRAGMA ignore_check_constraints=ON`)
+				must(t, err, "allow corrupt scalar fixture")
+				_, err = h.Store.DB().ExecContext(t.Context(), `UPDATE connector_purges SET state=? WHERE instance=?`, secret.Reveal(), testkit.ContractInstance)
+				if err != nil {
+					testkit.AssertNoSecrets(t, "corrupt scalar setup", []byte(err.Error()), secret)
+					t.Fatal("could not seed corrupt purge scalar")
+				}
+				_, err = h.Store.DB().ExecContext(t.Context(), `PRAGMA ignore_check_constraints=OFF`)
+				must(t, err, "restore constraints")
+			}
+			before := purgeStateSnapshot(t, h.Store)
+			ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+			defer cancel()
+			reached := false
+			tpAuthorizer(t, h.Store, func(action sqlite3.AuthorizerActionCode, table, _, _, _ string) sqlite3.AuthorizerReturnCode {
+				if action == sqlite3.AUTH_READ && table == "connector_purges" {
+					reached = true
+					if scenario == "cancelled at purge read" {
+						cancel()
+					}
+					if scenario != "invalid stored scalar" {
+						return sqlite3.AUTH_DENY
+					}
+				}
+				return sqlite3.AUTH_OK
+			})
+			got, readErr := h.Store.ListConnectorStatusSnapshots(ctx)
+			tpAuthorizer(t, h.Store, nil)
+			if !reached || readErr == nil || got != nil {
+				t.Fatal("purge read failure did not discard the partial health/Credential snapshot")
+			}
+			testkit.AssertNoSecrets(t, "purge status read error", []byte(readErr.Error()), secret)
+			if scenario == "cancelled at purge read" {
+				if !errors.Is(readErr, context.Canceled) {
+					t.Fatal("purge status read lost the cancellation cause")
+				}
+			} else if !strings.Contains(readErr.Error(), "purge status read failed") {
+				t.Fatal("purge status read did not return its fixed diagnostic")
+			}
+			requirePurgeUnchanged(t, h.Store, before)
+			if scenario != "invalid stored scalar" {
+				if len(readCredentialStatus(t, h.Store)) != 1 {
+					t.Fatal("snapshot could not be read after the failed transaction")
+				}
+			}
+		})
 	}
 }
 

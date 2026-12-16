@@ -52,11 +52,16 @@ no Tenant.
 
 ### The cycle
 
+Before source work or an authentication-retry wait, finish any running
+[Cutover Purge](#cutover-purge), including before reauthentication and
+`StartCycle`.
+
 Each cycle of one instance, in order:
 
-1. **Membership and posters.** `StartCycle`; for a selector,
+1. **Listing, purge, membership and posters.** `StartCycle`; for a selector,
    `UseSelectionView`; then `Conversations`, whose list becomes the included
-   set. A membership refresh for every included conversation in ascending ID
+   set. Fix an eligible purge and finish it before refreshing membership.
+   A membership refresh for every included conversation in ascending ID
    order (a partial report with an error is applied and its attempt recorded
    as failed). Then a poster refresh:
    - **full** on the first cycle after the process starts and whenever
@@ -97,9 +102,62 @@ no further this cycle. This stops a connector that keeps returning one
 position from looping within a cycle.
 
 **Why this order.** Membership and poster refresh precede message work, and
-polling precedes backfill. This prioritizes current state over historical
-work; actual refresh spacing still depends on cycle duration
-([Slack cycle timing](ingester-slack.md#cycle-timing)).
+polling precedes backfill. The one-time purge comes first so unfinished
+conversations cannot gain membership or be read. Otherwise current state
+takes priority over historical work; actual refresh spacing depends on
+[cycle duration](ingester-slack.md#cycle-timing).
+
+### Cutover Purge
+
+Only a connector implementing `ingest.ExhaustiveLister` opts into this
+one-time cleanup; Credential reporting and Tenant binding alone do not.
+JSONL has no purge. Before the first listing is recorded, core atomically
+creates `pending` with the **Cutover Population**: every conversation the
+instance then stores, previously deselected ones included. This population
+never grows or gets recaptured after a restart.
+
+Only a successful current-cycle listing, recorded by core and reported
+exhaustive by the connector, can fix the **Purge Set**: saved population
+minus that listing. Later-added conversations never enter it. A failed,
+missing or partial listing fixes and deletes nothing. If the candidate is
+the whole nonempty population, core durably records a refusal with its time
+and population size, keeping `pending`, the population and data. Normal
+ingest continues; each later eligible cycle re-evaluates, with no override.
+
+Safe fixing atomically saves the set, original count and fix time and clears
+the population and refusal. An empty set becomes `done` immediately,
+including when an initially empty population acquired conversations during
+pending cycles. Otherwise it becomes `running`: the original count stays
+fixed while [bounded, spaced batches](ingester-persistence.md#lifetimes)
+consume the unfinished rows. Completion is a separate durable commit after
+the last deletion; recovery from that gap needs no further deletion batch.
+A restart never rebuilds the fixed set, and `done` is permanent.
+
+The runner finishes a newly fixed purge before membership and resumes a
+running one before any source work or auth wait. No unfinished-set
+conversation is included, read or given membership, even through failure
+cleanup. A purge store error fails only this instance's cycle as `internal`
+in its report and health, even if finalization discovers `auth`. A started
+cycle still finalizes and samples reports; discovered auth schedules the
+usual later wait/retry after purge recovery. The next cycle resumes from
+committed progress. Other instances keep ingesting. Purge state is independent
+of health: rate-limit marks and recovered-panic health writes preserve it too.
+Message-ingest and upgrade gates do not block the purge.
+
+Ordinary chunk and embed workers defer work for unfinished-set conversations.
+Their chunk and vector writes check membership in the write transaction,
+so even an in-flight attempt cannot replenish chunks between chunk-only
+purge batches. Existing chunks can then drain before items, without assuming
+the embedder ever succeeds; the batch caps stay unchanged. Deferred jobs
+complete as missing-item work after deletion. The
+[worker gate](ingester-chunk-worker.md#cutover-purge-deferral) describes
+requeueing, polling delays and synchronous drain behavior. The upgrade
+engine's vector writer is unchanged: it creates no chunk rows, and purge
+batches delete its target-model vectors too.
+
+After `done`, listings never purge again. Ordinary deselection retains data
+and cursors; a purged conversation listed later gets new storage and is
+backfilled under current rules.
 
 ### Selection and deselection
 
@@ -115,16 +173,15 @@ healthy Readers ([Reader listings](ingester-slack.md#which-conversations)).
   backfill or status row.
 - **Ordinary deselection deletes nothing**: items, posters, names,
   memberships, snapshot state, cursor and thread state stay. The separate
-  [Cutover Purge exception](ingester-persistence.md#lifetimes) retains its own
-  lifetime rules.
+  [Cutover Purge](#cutover-purge) retains its own lifetime rules.
 - **Its items become admin-only once its membership is stale**, since its
   snapshot is no longer refreshed
   ([read-path-visibility.md, Admin-only](read-path-visibility.md#admin-only)); it also leaves the
   selection view then.
 - **A failed listing changes nothing.** A failing `Conversations` or
   selection view fails the cycle before the sync.
-- **Listing it again resumes it** from its stored cursor, with nothing
-  fetched twice. A never-listed conversation leaves no record.
+- **Listing a retained conversation again resumes it** from its stored cursor,
+  with nothing fetched twice. A never-listed conversation leaves no record.
 
 ### The backfill budget
 
@@ -145,8 +202,8 @@ presence reports are applied after its messages and before its cursor. A
 failed or gate-refused page leaves cursor and marks unchanged and is fetched
 again; a report re-applied with it deletes nothing more.
 
-After any outage (serve, a sidecar, an upgrade window) the next cycles resume
-from the stored cursors, and a partly stored page is re-fetched harmlessly.
+After any outage (serve, a sidecar, an upgrade window), retained conversations
+resume from stored cursors, and a partly stored page is re-fetched harmlessly.
 **Backfill and polling share one path**: the same `Fetch`, cursor and message
 path; only the step and the budget differ.
 
@@ -230,10 +287,11 @@ its own recovered loop, [ingester-serve.md §1j](ingester-serve.md#isolation-and
 
 | Failure | What is recorded | Effect on the cycle |
 | ------- | ---------------- | ------------------- |
-| Any call failing with `auth` | Health `auth` with the connector's detail; a failed snapshot for every included conversation not yet refreshed, rows unchanged | The cycle stops; later cycles wait to retry (below) |
+| Purge initialization, fixing/refusal, deletion or completion | Health `internal`; no failed membership snapshots | This instance stops; next cycle retries from durable state |
+| Any call failing with `auth` | Outside a purge failure, health `auth` with the connector's detail and a failed snapshot for every included conversation not yet refreshed, rows unchanged | The cycle stops; later cycles wait to retry (below) |
 | `StartCycle`, building the selection view (`internal`), or `Conversations` (including an invalid list) | Health; a failed snapshot for every stored included conversation; no included flag changes | The cycle stops; `EndCycle` still runs after a view or listing failure |
 | The poster refresh (call, applying reports, or listing known posters) | Health set to the class; no report applied; observed set kept; a failed full refresh is not counted | The rest runs; not successful |
-| `EndCycle` | Health with the error's detail | Work done stands; not successful |
+| `EndCycle` | Health class and detail follow the failure precedence below | Work done stands; not successful |
 | A cycle condition | Health state set to it unless an instance-wide failure, `degraded` or `backfilling` outranks it | None: still successful |
 | `Membership` with no report, or an invalid report | That conversation's failed snapshot attempt; rows unchanged | Others continue |
 | `Membership` with a partial report | The rows applied; a failed attempt recorded, last successful snapshot unchanged | Others continue |
@@ -245,8 +303,9 @@ is `malformed_source`.
 **Health.** One `connector_health` row per instance. Its state is the first
 that applies:
 
-1. the cycle's instance-wide failure class and detail (`auth` replaces any
-   earlier one, since it stopped the cycle; otherwise the first);
+1. the cycle's instance-wide failure class and detail (`auth` replaces an
+   earlier failure except a [purge store failure](#cutover-purge); otherwise
+   the first);
 2. `degraded`, when a reported Credential is Failing;
 3. `backfilling`, while any included conversation is backfilling;
 4. the cycle condition's class and detail;
@@ -277,18 +336,20 @@ When the source refuses the credentials, the instance stops working its
 source and retries on its own, with no restart. The runner uses the shared
 `ingest.AuthRetryInterval` (5 minutes on the core clock):
 
-- **The failing cycle stops.** Any `auth` failure, instance-wide or one
-  conversation's, becomes the instance-wide failure; health is `auth` with a
-  detail naming where the credentials come from, never a value.
-- **While it waits, no cycle method is called.** Each cycle records a failed
-  snapshot attempt per included conversation, the same health and the
-  request counts, preserves Credential reports, and is not successful.
+- **The failing cycle stops.** Outside a purge failure, any `auth` failure,
+  instance-wide or one conversation's, becomes the instance-wide failure;
+  health is `auth` with a detail naming where the credentials come from,
+  never a value.
+- **After purge recovery, while it waits, no cycle method is called.** Each
+  cycle records a failed snapshot attempt per included conversation, health
+  for the authentication or retry failure being waited on, and request
+  counts. It preserves Credential reports and is not successful.
 - **At most one retry per 5 minutes**, through `Reauthenticate` or else a
   full cycle. Success runs the cycle at once from the stored cursors and
   marks. A failed retry of any class waits another 5 minutes and shows its
   class.
 - **A restart retries at once**, since a fresh runner carries no wait.
-- **Data stays queryable**; nothing stored is touched.
+- **Retained items stay queryable.**
 - **Membership ages out**: no snapshot succeeds, so past `membership_max_age`
   the conversations become admin-only
   ([read-path-visibility.md, Admin-only](read-path-visibility.md#admin-only)) until the first

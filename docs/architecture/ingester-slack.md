@@ -16,7 +16,7 @@ own counted, paced client. The connector,
 [`internal/ingest/slack/slackconn`](../../internal/ingest/slack/slackconn/doc.go),
 reads no file or environment variable; [serve](../../internal/serve/connectors.go)
 constructs it. Web API polling and durable cursors provide catch-up with only
-outbound HTTPS ([Reader model, D80](ingester-decisions.md#D80)).
+outbound HTTPS ([Reader model, D82](ingester-decisions.md#D82)).
 
 ### Configuration
 
@@ -157,7 +157,7 @@ outside listed membership.
 
 ### Reader choice and failover
 
-[Reader choice, D81](ingester-decisions.md#D81) ranks eligible Readers by the
+[Reader choice, D83](ingester-decisions.md#D83) ranks eligible Readers by the
 highest 64-bit FNV-1a hash of the subject, one zero byte and the Reader Key,
 with ties in configuration order.
 The subject is the conversation ID for membership and Fetch, or the looked-up

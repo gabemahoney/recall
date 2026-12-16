@@ -404,14 +404,15 @@ func (w *Worker) runLoop(ctx context.Context) {
 			continue
 		}
 		// Queue empty (or all remaining rows were excluded for backoff),
-		// or held for a model upgrade in progress. Idle.
+		// held for a model upgrade, or one purging row stepped aside.
+		// No transaction or embedding stretch is held during this wait.
 		w.clock.Sleep(ctx, w.pollInterval)
 	}
 }
 
 // Drain synchronously processes embed rows until no claimable embed
-// row remains, or a model upgrade in progress holds the queue, and
-// returns the (processed, failed) counts. Terminates (no spin) when
+// row remains, a model upgrade holds the queue, or a purging row steps
+// aside, and returns the (processed, failed) counts. Terminates (no spin) when
 // only non-embed kinds remain in pending_work — ClaimPending filters
 // by kind, so a queue of chunk / propagate rows looks empty here.
 // Claims exclude at most maxBackoffExclusions backed-off rows; omitted
@@ -426,6 +427,10 @@ func (w *Worker) runLoop(ctx context.Context) {
 //
 // Drain does not sleep. Retryable and terminal failures are absorbed
 // as Failed counts; only retried rows are left pending for the next Drain.
+// A purging conversation's row goes behind pending work without a Failed
+// count and ends this drain. Background workers wait one poll interval before
+// claiming again, so an all-purging queue cannot spin or hold the write lock
+// while searching for an eligible conversation.
 func (w *Worker) Drain(ctx context.Context) (Stats, error) {
 	var stats Stats
 	for {
@@ -476,7 +481,11 @@ func (w *Worker) DrainN(ctx context.Context, n int) (Stats, error) {
 // went back unchanged (heldWrite) and the caller should call again;
 // that call holds or writes under the new model. Returns (worked=false)
 // when no claimable row remained, or when a model upgrade holds the queue,
-// so nothing was claimed. Errors returned here are fatal-to-the-caller
+// so nothing was claimed. A purging row also returns worked=false after
+// stepping behind other pending work with no failure: the caller must yield
+// until its next poll, not immediately reclaim it. This avoids a retry spin
+// without a purge-prefix scan or an exclusion list that grows with the queue.
+// Errors returned here are fatal-to-the-caller
 // conditions (unset active ID, store IO failure); typed-unreachable
 // embedder errors are absorbed as retries and do not surface.
 func (w *Worker) ProcessOne(ctx context.Context) (bool, error) {
@@ -510,6 +519,17 @@ func (w *Worker) processOne(ctx context.Context) (Stats, bool, error) {
 	attemptErr := w.processRow(ctx, row, model, func() {
 		stretch = w.gate.StartStretch(embedgate.ProducerItemEmbed)
 	})
+	if errors.Is(attemptErr, store.ErrConversationPurging) {
+		// Check only this claimed row, outside the claim transaction.
+		// Step behind pending work with no failure or backoff growth.
+		// worked=false ends a synchronous drain and makes runLoop wait one
+		// poll interval, even when every pending row belongs to a purge.
+		// After deletion, the same row takes the missing-item drain path.
+		if err := w.store.RetryPendingLast(ctx, row.ID); err != nil {
+			return Stats{}, false, err
+		}
+		return Stats{}, false, nil
+	}
 	if heldWrite(attemptErr) {
 		// Not a failure of the row: the model the attempt read is no
 		// longer the one to write under. It goes back in place, with no
@@ -602,6 +622,16 @@ func (w *Worker) processRow(ctx context.Context, row store.PendingRow, model str
 			return nil
 		}
 		return err
+	}
+	// The claim has committed: avoid backend work for a purging item.
+	// The store checks again in the vector write's transaction to close
+	// the race with a purge fixed after this read.
+	purging, err := w.store.ConversationPurgeRunning(ctx, it.Source, it.Scope)
+	if err != nil {
+		return err
+	}
+	if purging {
+		return store.ErrConversationPurging
 	}
 	if it.Text == "" {
 		// Empty text: nothing to embed. Complete the row so the

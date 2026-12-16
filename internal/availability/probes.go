@@ -150,6 +150,12 @@ type ConnectorHealthRecord struct {
 	// It does not depend on Recorded or Credentials. Core scopes it to admin.
 	TenantID string
 
+	// CutoverPurge is the applicable kind's purge status, including pending
+	// before a record exists. Nil means not applicable. It is independent of
+	// Recorded and Credentials; core withholds the block from non-admins.
+	// A pointer preserves record comparability; aggregation copies its data.
+	CutoverPurge *ConnectorCutoverPurgeStatus
+
 	// DMListExcluded are the poster IDs behind the instance's DM-list
 	// warning, ascending; nil (or empty) when no bot is excluded. Only a
 	// recorded instance has them. A pointer, so the record stays

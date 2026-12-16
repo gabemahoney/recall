@@ -166,6 +166,13 @@
 // FakeSelectingConnector (NewFakeSelectingConnector) adds the selection
 // view hook (ingest.ConversationSelector) and records every view, and
 // SetCallHook lets a test read state in the middle of a cycle.
+// FakeExhaustiveConnector (NewFakeExhaustiveConnector) explicitly opts into
+// the one-time Cutover Purge; FakeExhaustiveReauthConnector combines it with
+// FakeReauthConnector. WithFakeExhaustiveListing and SetExhaustiveListing
+// script the answer captured by each listing, observed as
+// FakeOpConversationsExhaustive through TakeCalls and SetCallHook without
+// counting a request. The plain fake has no ExhaustiveLister method, even
+// with that option. Credential-report and Tenant options work in each wrapper.
 //
 // # The connectors.yaml fixture family
 //

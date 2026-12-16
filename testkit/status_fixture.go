@@ -8,7 +8,8 @@ package testkit
 // helper of the matrix applies to it unchanged.
 // CredentialStatusFixtures supplies the separate in-process D-1 report,
 // configured-name and expected scoped-status cases shared by provider,
-// scoping and renderer tests.
+// scoping and renderer tests. CutoverPurgeStatusFixtures adds purge forms
+// beside the same Credential/Tenant and JSONL entries, scoped through core.
 //
 // # The prepared state
 //
@@ -264,6 +265,87 @@ func (f CredentialStatusFixture) Status(admin, disabled bool) availability.Statu
 		st.ModeWarnings = []string{core.DisabledModeWarning}
 	}
 	return st
+}
+
+// CutoverPurgeStatusFixture is one purge wire form for in-process surface
+// checks. Want and Keys describe the admin block on ConnectorsInstanceWork.
+type CutoverPurgeStatusFixture struct {
+	Name string
+	Want *availability.ConnectorCutoverPurgeStatus
+	Keys []string
+}
+
+// CutoverPurgeStatusFixtures covers each wire form, including explicit zero
+// counts. Zero running exercises rendering only: the lifecycle completes an
+// empty fixed set immediately. Cases and calls own their pointers and slices.
+func CutoverPurgeStatusFixtures() []CutoverPurgeStatusFixture {
+	makeCase := func(name, state, note string, count int64, keys []string) CutoverPurgeStatusFixture {
+		purge := &availability.ConnectorCutoverPurgeStatus{State: state, Note: note}
+		if state != CutoverPurgeStatePending {
+			purge.Conversations = &count
+		}
+		if state == CutoverPurgeStateDone {
+			completed := ContractEpoch
+			purge.CompletedAt = &completed
+		}
+		return CutoverPurgeStatusFixture{Name: name, Want: purge, Keys: slices.Clone(keys)}
+	}
+	return []CutoverPurgeStatusFixture{
+		makeCase("pending", CutoverPurgeStatePending, "", 0, CutoverPurgeKeysPending),
+		makeCase("refused_pending", CutoverPurgeStatePending,
+			"would delete all 7 stored conversations; check the Readers' workspace", 0, CutoverPurgeKeysRefusedPending),
+		makeCase("running", CutoverPurgeStateRunning, "", 7, CutoverPurgeKeysRunning),
+		makeCase("zero_running", CutoverPurgeStateRunning, "", 0, CutoverPurgeKeysRunning),
+		makeCase("done", CutoverPurgeStateDone, "", 7, CutoverPurgeKeysDone),
+		makeCase("zero_done", CutoverPurgeStateDone, "", 0, CutoverPurgeKeysDone),
+	}
+}
+
+// Status scopes the fixture through core for admin or an undeclared caller,
+// in enforced or disabled mode. The Credential/Tenant entry and JSONL neighbor
+// come from the existing Credential fixture; no store or serve is started.
+// The test handle supplies a per-call context and a runtime-generated secret.
+func (f CutoverPurgeStatusFixture) Status(tb testing.TB, admin, disabled bool) availability.Status {
+	tb.Helper()
+	st := CredentialStatusFixtures()[0].Status(true, false)
+	if f.Want != nil {
+		purge := *f.Want
+		if purge.Conversations != nil {
+			count := *purge.Conversations
+			purge.Conversations = &count
+		}
+		if purge.CompletedAt != nil {
+			completed := *purge.CompletedAt
+			purge.CompletedAt = &completed
+		}
+		st.Connectors[1].CutoverPurge = &purge
+	}
+	secret := NewAdminSecret(tb)
+	d := core.Deployment{
+		Kind:        core.DeploymentConnector,
+		Config:      core.DeploymentConfig{Visibility: config.VisibilityConfig{Present: true, Enforce: !disabled}},
+		AdminSecret: config.ClassifyAdminSecret(secret.Reveal()),
+		Clock:       NewTestClock(ContractEpoch),
+	}
+	var caller core.CallerDeclaration
+	if admin {
+		caller = core.DeclareCaller(secret.Reveal())
+	}
+	ctx := tb.Context()
+	return core.Status(ctx, statusFixtureProvider{st}, d.StatusAudience(ctx, nil, caller))
+}
+
+// statusFixtureProvider supplies a fixed input to the real core selection.
+type statusFixtureProvider struct{ st availability.Status }
+
+func (p statusFixtureProvider) Status(context.Context) availability.Status { return p.st }
+
+func (p statusFixtureProvider) QueryVerdict(context.Context) availability.QueryVerdict {
+	return availability.QueryVerdictOf(p.st)
+}
+
+func (p statusFixtureProvider) IngestRefusalReason(context.Context) (string, bool) {
+	return availability.IngestRefusalReason(p.st)
 }
 
 // The status fixture's included conversation with no stored items.

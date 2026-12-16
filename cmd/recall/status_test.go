@@ -2546,7 +2546,7 @@ func TestStatusCLI_CredentialReports(t *testing.T) {
 							want = append(want, []string{f.Want.Name, c.Key, r.Method, fmt.Sprint(r.Last60Minutes), fmt.Sprint(r.BusiestMinute)})
 						}
 					}
-					want = append(want, testkit.ConnectorInstanceTableColumns, []string{f.Want.Name, testkit.StatusTenantID})
+					want = append(want, testkit.ConnectorInstanceTableColumns, []string{f.Want.Name, testkit.StatusTenantID, "-", "-", "-", "-"})
 				}
 				var rows [][]string
 				for _, line := range strings.Split(strings.TrimSuffix(table.String(), "\n"), "\n") {
@@ -2589,8 +2589,8 @@ func TestStatusCLI_ConnectorTenantTable(t *testing.T) {
 		{name: "unbound only", conns: conns[1:2]},
 		{name: "bound without Credentials", conns: conns, want: [][]string{
 			testkit.ConnectorInstanceTableColumns,
-			{testkit.ConnectorsInstanceHome, testkit.StatusTenantOther},
-			{testkit.ConnectorsInstanceWork, testkit.StatusTenantID},
+			{testkit.ConnectorsInstanceHome, testkit.StatusTenantOther, "-", "-", "-", "-"},
+			{testkit.ConnectorsInstanceWork, testkit.StatusTenantID, "-", "-", "-", "-"},
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -2625,6 +2625,145 @@ func TestStatusCLI_ConnectorTenantTable(t *testing.T) {
 		if err := renderConnectorTable(&fetchFailWriter{remaining: limit, err: failure}, conns); !errors.Is(err, failure) {
 			t.Fatalf("Tenant table write failure at byte %d: %v", limit, err)
 		}
+	}
+}
+
+// Consume the same core-scoped lifecycle values as the MCP binding tests.
+// Raw shapes distinguish absent optional fields from a fixed count of zero.
+func TestStatusCLI_ConnectorPurgeJSONRoundTripsWithTestkitKeys(t *testing.T) {
+	for _, f := range testkit.CutoverPurgeStatusFixtures() {
+		for _, audience := range []struct {
+			name            string
+			admin, disabled bool
+		}{
+			{"admin", true, false}, {"non_admin", false, false},
+			{"disabled", false, true}, {"disabled_admin", true, true},
+		} {
+			t.Run(f.Name+"/"+audience.name, func(t *testing.T) {
+				st := f.Status(t, audience.admin, audience.disabled)
+				var out bytes.Buffer
+				if err := renderStatusJSON(&out, st); err != nil {
+					t.Fatal(err)
+				}
+				var got availability.Status
+				if err := json.Unmarshal(out.Bytes(), &got); err != nil || !reflect.DeepEqual(got, st) {
+					t.Fatalf("JSON changed the core-scoped purge status (err %v)", err)
+				}
+				expected, err := json.Marshal(st)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var wire, expectedWire any
+				if err := json.Unmarshal(out.Bytes(), &wire); err != nil {
+					t.Fatal(err)
+				}
+				if err := json.Unmarshal(expected, &expectedWire); err != nil {
+					t.Fatal(err)
+				}
+				if !reflect.DeepEqual(wire, expectedWire) {
+					t.Fatal("JSON added or dropped a core-scoped status field")
+				}
+				var object struct {
+					Connectors []map[string]any `json:"connectors"`
+				}
+				if err := json.Unmarshal(out.Bytes(), &object); err != nil || len(object.Connectors) != 2 {
+					t.Fatalf("expected the shared fixture's two connectors (err %v)", err)
+				}
+				for i, entry := range object.Connectors {
+					block, present := entry[testkit.ConnectorFieldCutoverPurge]
+					wantPresent := audience.admin && entry[testkit.ConnectorFieldName] == testkit.ConnectorsInstanceWork
+					if present != wantPresent {
+						t.Fatalf("connector %d: purge present %t, want %t", i, present, wantPresent)
+					}
+					if !present {
+						continue
+					}
+					purge, ok := block.(map[string]any)
+					if !ok || !reflect.DeepEqual(sortedKeys(purge), sortedCopy(f.Keys)) {
+						t.Fatalf("purge keys = %v, want %v", sortedKeys(purge), sortedCopy(f.Keys))
+					}
+					if !reflect.DeepEqual(got.Connectors[i].CutoverPurge, f.Want) {
+						t.Fatal("JSON changed the expected purge values")
+					}
+				}
+				if !audience.admin {
+					if strings.Contains(out.String(), `"`+testkit.ConnectorFieldCutoverPurge+`"`) {
+						t.Fatal("non-admin JSON contains the purge block")
+					}
+					var instance bytes.Buffer
+					if err := renderConnectorInstanceTable(&instance, st.Connectors); err != nil {
+						t.Fatal(err)
+					}
+					if instance.Len() != 0 {
+						t.Fatal("scoped status produced an admin instance table")
+					}
+				}
+			})
+		}
+	}
+}
+
+// Purge rows share the Tenant table and preserve optional zero values. The
+// whole connector renderer must append that table after its request rows.
+func TestStatusCLI_ConnectorPurgeTable(t *testing.T) {
+	zero, count := int64(0), int64(23)
+	at := time.Date(2026, 10, 5, 9, 30, 15, 123456789, time.UTC)
+	note := "would delete all 23 stored conversations; check the Readers' workspace"
+	for _, tc := range []struct {
+		name  string
+		purge availability.ConnectorCutoverPurgeStatus
+		cells []string
+	}{
+		{"pending", availability.ConnectorCutoverPurgeStatus{State: testkit.CutoverPurgeStatePending}, []string{"pending", "-", "-", "-"}},
+		{"refused", availability.ConnectorCutoverPurgeStatus{State: testkit.CutoverPurgeStatePending, Note: note}, []string{"pending", "-", "-", note}},
+		{"running", availability.ConnectorCutoverPurgeStatus{State: testkit.CutoverPurgeStateRunning, Conversations: &count}, []string{"running", "23", "-", "-"}},
+		{"running zero", availability.ConnectorCutoverPurgeStatus{State: testkit.CutoverPurgeStateRunning, Conversations: &zero}, []string{"running", "0", "-", "-"}},
+		{"done", availability.ConnectorCutoverPurgeStatus{State: testkit.CutoverPurgeStateDone, Conversations: &count, CompletedAt: &at}, []string{"done", "23", "2026-10-05T09:30:15Z", "-"}},
+		{"done zero", availability.ConnectorCutoverPurgeStatus{State: testkit.CutoverPurgeStateDone, Conversations: &zero, CompletedAt: &at}, []string{"done", "0", "2026-10-05T09:30:15Z", "-"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			both := testkit.CredentialStatusFixtures()[0].Want
+			both.CutoverPurge = &tc.purge
+			conns := []availability.ConnectorStatus{
+				{Name: testkit.ConnectorsInstanceRenamed, CutoverPurge: &tc.purge},
+				{Name: "unbound"},
+				both,
+				{Name: testkit.ConnectorsInstanceHome, TenantID: testkit.StatusTenantOther},
+			}
+			var instance, all, prefix bytes.Buffer
+			if err := renderConnectorInstanceTable(&instance, conns); err != nil {
+				t.Fatal(err)
+			}
+			want := [][]string{
+				testkit.ConnectorInstanceTableColumns,
+				append([]string{testkit.ConnectorsInstanceRenamed, "-"}, tc.cells...),
+				append([]string{both.Name, testkit.StatusTenantID}, tc.cells...),
+				{testkit.ConnectorsInstanceHome, testkit.StatusTenantOther, "-", "-", "-", "-"},
+			}
+			// Split on the tabwriter's padding, leaving the refusal note as
+			// one complete cell (including its spaces and punctuation).
+			var rows [][]string
+			for _, line := range strings.Split(strings.TrimSuffix(instance.String(), "\n"), "\n") {
+				rows = append(rows, regexp.MustCompile(` {2,}`).Split(line, -1))
+			}
+			if !reflect.DeepEqual(rows, want) {
+				t.Fatalf("instance rows = %v, want %v", rows, want)
+			}
+			if err := renderConnectorTable(&all, conns); err != nil {
+				t.Fatal(err)
+			}
+			without := slices.Clone(conns)
+			for i := range without {
+				without[i].TenantID = ""
+				without[i].CutoverPurge = nil
+			}
+			if err := renderConnectorTable(&prefix, without); err != nil {
+				t.Fatal(err)
+			}
+			if all.String() != prefix.String()+instance.String() {
+				t.Fatal("instance table is not appended after the unchanged health/Reader/request tables")
+			}
+		})
 	}
 }
 

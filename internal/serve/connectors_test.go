@@ -12,6 +12,7 @@ package serve_test
 //     logged (a panic with its stack), rebuilt one cycle_interval
 //     later, and never disturbs another instance's loop;
 //   - repeated panics: record internal health, preserve the last success,
+//     preserve pending/refused and unfinished running purges across reopen,
 //     increase restart delays and suppress duplicate stacks;
 //   - real Slack clients wait a full rate window from construction at
 //     startup and after panic recovery, then successfully ingest;
@@ -1349,11 +1350,12 @@ func TestConnectorScheduler_ReaderSecretsReloadByKey(t *testing.T) {
 // retry less often and retain just its first stack. Both recovery entry
 // points use the real scheduler and store with the existing fake clock.
 // Recovery, including a suppressed repeat, must preserve Credential reports,
-// Tenant bindings and both cycle timestamps on the failed instance and its peer.
+// Tenant bindings, purge state and both cycle timestamps on the instance/peer.
 func TestConnectorScheduler_RepeatedPanicsRecordHealthBackOffAndLimitStacks(t *testing.T) {
 	for _, site := range []string{"loop", "factory"} {
 		t.Run(site, func(t *testing.T) {
 			h := testkit.OpenEmptyStore(t)
+			testkit.RecordTopicTx(t, h.Store)
 			clk := testkit.NewTestClock(time.Time{})
 			started := clk.Now()
 			log := &lockedBuffer{}
@@ -1362,6 +1364,12 @@ func TestConnectorScheduler_RepeatedPanicsRecordHealthBackOffAndLimitStacks(t *t
 			lastPosters := lastOK.Add(-time.Minute)
 			credentials := make(map[string][]store.ConnectorCredential)
 			tenants := make(map[string]*store.ConnectorTenant)
+			purges := make(map[string]store.ConnectorPurge)
+			purgeRows := make(map[string][]string)
+			cc, err := core.NewConnectorCore(h.Sink, core.WithConnectorClock(clk))
+			if err != nil {
+				t.Fatal(err)
+			}
 			for _, name := range []string{work, home} {
 				credentials[name] = []store.ConnectorCredential{
 					{Credential: testkit.SecretsTokenKey, State: ingest.CredentialStateOK, PosterID: name + ":" + testkit.ContractPosterNative},
@@ -1372,6 +1380,40 @@ func TestConnectorScheduler_RepeatedPanicsRecordHealthBackOffAndLimitStacks(t *t
 				tenants[name] = &store.ConnectorTenant{Instance: name, TenantID: name + "-tenant", BoundAt: lastPosters}
 				if _, err := h.Store.BindConnectorTenant(t.Context(), name, tenants[name].TenantID, tenants[name].BoundAt); err != nil {
 					t.Fatalf("seed Tenant for %s: %v", name, err)
+				}
+				ci, err := cc.Instance(name)
+				if err != nil {
+					t.Fatal(err)
+				}
+				a, b := testkit.ContractConversationNative, testkit.ContractConversationNativeOther
+				initial := []ingest.Conversation{testkit.FakeConversation(a)}
+				listed := b
+				purgeRows[name] = []string{"population:" + name + ":" + a}
+				if name == work {
+					initial = append(initial, testkit.FakeConversation(b))
+					listed = a
+					purgeRows[name] = []string{"unfinished:" + name + ":" + b}
+				}
+				if err := ci.SyncConversations(t.Context(), initial); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := ci.EnsurePurge(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				if err := ci.SyncConversations(t.Context(), []ingest.Conversation{testkit.FakeConversation(listed)}); err != nil {
+					t.Fatal(err)
+				}
+				purges[name], err = ci.FixPurge(t.Context(), []string{listed})
+				if err != nil {
+					t.Fatal(err)
+				}
+				p := purges[name]
+				if name == work {
+					if p.State != core.ConnectorPurgeRunning || p.ConversationCount != 1 || p.FixedAt != clk.Now() {
+						t.Fatalf("running panic premise: %+v", p)
+					}
+				} else if p.State != core.ConnectorPurgePending || p.RefusedPopulationSize != 1 || p.RefusedAt != clk.Now() {
+					t.Fatalf("pending peer premise: %+v", p)
 				}
 			}
 			checkBindings := func() {
@@ -1391,6 +1433,32 @@ func TestConnectorScheduler_RepeatedPanicsRecordHealthBackOffAndLimitStacks(t *t
 				}
 				if !reflect.DeepEqual(gotTenants, tenants) {
 					t.Errorf("Tenants after panic: %+v, want %+v", gotTenants, tenants)
+				}
+				for _, name := range []string{work, home} {
+					p, err := h.Store.GetConnectorPurge(context.Background(), name)
+					if err != nil || p != purges[name] {
+						t.Errorf("panic changed purge for %s: %+v, %v", name, p, err)
+					}
+					rows, err := h.Store.DB().Query(`SELECT 'population:' || conversation_ref FROM connector_purge_population WHERE instance = ? UNION ALL SELECT 'unfinished:' || conversation_ref FROM connector_purge_conversations WHERE instance = ? ORDER BY 1`, name, name)
+					if err != nil {
+						t.Errorf("purge rows: %v", err)
+						continue
+					}
+					var got []string
+					for rows.Next() {
+						var ref string
+						if err := rows.Scan(&ref); err != nil {
+							t.Errorf("purge row: %v", err)
+						}
+						got = append(got, ref)
+					}
+					if err := rows.Err(); err != nil {
+						t.Errorf("purge rows: %v", err)
+					}
+					rows.Close()
+					if !reflect.DeepEqual(got, purgeRows[name]) {
+						t.Errorf("panic changed purge relations for %s: %v, want %v", name, got, purgeRows[name])
+					}
 				}
 			}
 			restarted, other := newParkedLoop(), newParkedLoop()
@@ -1444,6 +1512,9 @@ func TestConnectorScheduler_RepeatedPanicsRecordHealthBackOffAndLimitStacks(t *t
 				recvInterval(t, loop.running, name)
 			}
 			stopScheduler(t, sched)
+			checkBindings()
+			testkit.Restart(t, h)
+			testkit.RecordTopicTx(t, h.Store)
 			checkBindings()
 			for _, name := range []string{work, home} {
 				got, err := h.Store.GetConnectorHealth(context.Background(), name)

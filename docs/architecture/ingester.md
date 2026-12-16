@@ -71,7 +71,8 @@ behaves as described.
 - **`ingest.ExhaustiveLister`**: `ConversationsExhaustive() bool` reports whether
   this cycle's last successful `Conversations` call listed every conversation
   visible through the instance's source; false before a successful listing
-  this cycle. Implementing it is the explicit opt-in contract for Cutover Purge;
+  this cycle. Implementing it is the explicit opt-in contract for
+  [Cutover Purge](ingester-core.md#cutover-purge);
   Credential reporting or Tenant binding alone does not opt in. Slack implements
   it using [complete Reader listings](ingester-slack.md#which-conversations).
   The generic [Purge lifetime exception](ingester-persistence.md#lifetimes)
