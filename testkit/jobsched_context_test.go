@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -25,26 +26,50 @@ func TestJobschedIntegrationContext(t *testing.T) {
 	}
 	repo.git("init", "-q")
 	repo.stage("fixture.txt", []byte("committed fixture\n"))
+	runnerPath := "deploy/jobsched/integration/run-integration.sh"
+	repo.stage(runnerPath, []byte("#!/bin/sh\n# Old recipe ignores selection arguments.\nexit 0\n"))
 	revision := repo.commit("Job context fixture\n\nCo-authored-by: Codex <noreply@openai.com>")
 	scheduler := filepath.Join(parent, "scheduler stand-in")
-	if err := WriteExecutable(scheduler, []byte("#!/bin/sh\nprintf '%s\\n' \"$@\"\n"), 0o755); err != nil {
+	if err := WriteExecutable(scheduler, []byte("#!/bin/sh\nprintf '%s\\0' \"$@\"\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	script := filepath.Join(root, "deploy/jobsched/integration/make-context.sh")
 	childEnv := HermeticGitEnv(os.Environ())
 	run := func(args ...string) (string, error) {
 		t.Helper()
-		cmd := exec.CommandContext(t.Context(), "bash", args...)
-		cmd.Env = childEnv
 		var stderr bytes.Buffer
-		cmd.Stderr = &stderr
-		out, err := cmd.Output()
+		out, err := runJobschedIntegration(t.Context(), childEnv, &stderr, args...)
 		if err != nil {
 			t.Logf("bash failed: %v; stderr: %s", err, &stderr)
 			return string(out) + stderr.String(), err
 		}
 		return string(out), err
 	}
+	// A newer helper can be invoked against an older checkout. Refuse a
+	// selection based on the committed clone and remove the context it owns.
+	oldContext := filepath.Join(parent, "old recipe context")
+	for _, selection := range [][]string{
+		{"--run", "TestSelected"}, {"--package", "./internal/llm"},
+		{"--run", "TestSelected", "--package", "./internal/llm"},
+	} {
+		out, err := run(append([]string{script, repo.dir, scheduler, "C0EXAMPLE01", "--bot", "example-bot", "--context-dir", oldContext}, selection...)...)
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 || !strings.Contains(out, "does not support test selection") {
+			t.Errorf("old recipe selection %q: output %q, error %v; want refusal", selection, out, err)
+		}
+		if _, err := os.Lstat(oldContext); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("old recipe refusal retained context (stat error %v)", err)
+		}
+	}
+	if _, err := run(script, repo.dir, scheduler, "C0EXAMPLE01", "--bot", "example-bot", "--context-dir", oldContext); err != nil {
+		t.Fatalf("full integration on an old recipe must remain available: %v", err)
+	}
+	runner, err := os.ReadFile(filepath.Join(root, runnerPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo.stage(runnerPath, runner)
+	revision = repo.commit("Selection-capable context fixture\n\nCo-authored-by: Codex <noreply@openai.com>")
 	// Reject missing bot before creating either a default or explicit context.
 	explicit := filepath.Join(parent, "explicit context")
 	for _, extra := range [][]string{nil, {"--context-dir", explicit}} {
@@ -73,7 +98,7 @@ func TestJobschedIntegrationContext(t *testing.T) {
 		if err != nil {
 			t.Fatalf("printed command is not runnable: %v", err)
 		}
-		args := strings.Split(strings.TrimSuffix(argv, "\n"), "\n")
+		args := strings.Split(strings.TrimSuffix(argv, "\x00"), "\x00")
 		if args[0] != "submit" {
 			t.Fatalf("command = %q, want submit", args)
 		}
@@ -85,6 +110,7 @@ func TestJobschedIntegrationContext(t *testing.T) {
 			"--cpus": "4", "--bot": "example-bot", "--notify": "all",
 			"--channel": "C0EXAMPLE01", "--dockerfile": "deploy/jobsched/integration/Dockerfile",
 			"--network": "off", "--memory": "16g", "--timeout": "2h",
+			"--name": "recall-integration-" + revision[:7],
 		} {
 			if flags[key] != want {
 				t.Errorf("%s = %q, want %q", key, flags[key], want)
@@ -116,6 +142,45 @@ func TestJobschedIntegrationContext(t *testing.T) {
 		}
 		if status := repo.git("status", "--porcelain"); status != "" {
 			t.Errorf("context creation dirtied checkout: %s", status)
+		}
+	}
+	// Execute printed commands only against the argument-recording stand-in.
+	// Shell syntax and newlines in a pattern must survive as one literal argv.
+	pattern := "^Test(A|B)$/case with spaces;$(exit 91)\n'quoted'"
+	for _, selection := range [][]string{
+		{"--run", pattern},
+		{"--package", "./internal/llm", "--package", "./test/acceptance"},
+		{"--run", pattern, "--package", "./internal/llm", "--count", "3"},
+	} {
+		printed, err := run(append([]string{script, repo.dir, scheduler, "C0EXAMPLE01", "--bot", "example-bot"}, selection...)...)
+		if err != nil {
+			t.Fatalf("selection %q: %v", selection, err)
+		}
+		argv, err := run("-c", printed)
+		if err != nil {
+			t.Fatalf("selected printed command: %v", err)
+		}
+		args := strings.Split(strings.TrimSuffix(argv, "\x00"), "\x00")
+		boundary := -1
+		for i, arg := range args {
+			if arg == "--" {
+				boundary = i
+				break
+			}
+		}
+		want := append([]string{"bash", "/opt/gate/run-integration.sh"}, selection...)
+		if boundary < 0 || !slices.Equal(args[boundary+1:], want) {
+			t.Fatalf("selected runner argv = %q, want suffix %q", args, want)
+		}
+		if !strings.Contains(argv, "recall-integration-targeted-"+revision[:7]+"\x00") {
+			t.Errorf("selected job has wrong name: %q", args)
+		}
+	}
+	for _, selection := range invalidIntegrationSelections() {
+		out, err := run(append([]string{script, repo.dir, scheduler, "C0EXAMPLE01", "--bot", "example-bot"}, selection...)...)
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 2 || !strings.Contains(out, "usage:") {
+			t.Errorf("invalid selection %q: output %q, error %v; want usage exit 2", selection, out, err)
 		}
 	}
 	// An explicitly named context stays available, but cannot be overwritten.
