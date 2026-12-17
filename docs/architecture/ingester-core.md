@@ -302,7 +302,9 @@ that applies:
    earlier failure except a [purge store failure](#cutover-purge); otherwise
    the first);
 2. `degraded`, when a reported Credential is Failing;
-3. `backfilling`, while any included conversation is backfilling;
+3. `backfilling`, while an included conversation has incomplete backfill and
+   its latest outcome is not `conversation_unavailable` (this cycle's
+   conversation error, otherwise its stored sync error);
 4. `rate_limited`, when the cycle met a rate limit;
 5. `ok`.
 

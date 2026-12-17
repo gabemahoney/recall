@@ -115,9 +115,9 @@
 // The state recorded at the end of a cycle is, in this order of
 // precedence: the cycle's instance-wide failure (its class); then, for
 // a successful cycle, degraded when a Credential report is Failing; then
-// backfilling while any included conversation is
-// still backfilling (while any of an instance's conversations
-// is backfilling, the instance reports backfilling); rate_limited when
+// backfilling while an included conversation has incomplete backfill
+// and its latest outcome is not conversation_unavailable (this cycle's
+// error, otherwise its stored sync error); rate_limited when
 // the cycle met a rate limit; and ok. The health's rate-limited flag is
 // recorded separately, so a rate limit stays visible under a state that
 // outranks it.
@@ -537,6 +537,22 @@ func (r *Runner) Cycle(ctx context.Context) CycleReport {
 	state := core.ConnectorStateOK
 	for _, id := range ids {
 		if done, ok := backfillDone[id]; ok && !done {
+			var class ingest.ErrorClass
+			if err := rep.ConversationErrors[id]; err != nil {
+				class = ingest.ClassOf(err)
+			} else {
+				// Read after fetching: a successful partial page clears
+				// an earlier unavailable error without completing backfill.
+				st, err := r.ci.IngestState(ctx, id)
+				if err != nil {
+					r.conversationError(ctx, &rep, id, err)
+				} else {
+					class = ingest.ErrorClass(st.LastErrorClass)
+				}
+			}
+			if class == ingest.ClassConversationUnavailable {
+				continue
+			}
 			state = core.ConnectorStateBackfilling
 			break
 		}

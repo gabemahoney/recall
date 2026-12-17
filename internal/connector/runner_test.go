@@ -427,6 +427,92 @@ func TestCycle_BackfillBudgetStartsNoPageOnceSpentAndFinishesTheInFlightOne(t *t
 	}
 }
 
+func TestCycle_BackfillHealthUsesLatestConversationOutcome(t *testing.T) {
+	cases := []struct {
+		name    string
+		stored  ingest.ErrorClass
+		current ingest.ErrorClass
+		op      testkit.FakeOp
+		gated   bool
+		want    string
+	}{
+		{"unavailable this cycle", "", ingest.ClassConversationUnavailable, testkit.FakeOpFetch, false, core.ConnectorStateOK},
+		{"stored unavailable while gated", ingest.ClassConversationUnavailable, "", "", true, core.ConnectorStateOK},
+		{"this cycle's membership error outranks successful sync", ingest.ClassInternal, ingest.ClassConversationUnavailable, testkit.FakeOpMembership, false, core.ConnectorStateOK},
+		{"transient error supersedes unavailable", ingest.ClassConversationUnavailable, ingest.ClassInternal, testkit.FakeOpFetch, false, core.ConnectorStateBackfilling},
+		{"a successful partial page clears unavailable", ingest.ClassConversationUnavailable, "", "", false, core.ConnectorStateBackfilling},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rig := testkit.NewConnectorRig(t)
+			fake := testkit.NewFakeConnector(testkit.WithFakeFetchClock(rig.Clock, time.Second))
+			fake.SetConversations(testkit.FakeConversation(convA))
+			appendMessages(fake, convA, userA, 1, 3)
+			r := newRunner(t, rig, testkit.ContractInstance, fake, connector.Settings{BackfillBudget: time.Second})
+			if tc.stored != "" {
+				if err := r.Instance().UpsertConversation(t.Context(), testkit.FakeConversation(convA)); err != nil {
+					t.Fatal(err)
+				}
+				if err := r.Instance().RecordConversationError(t.Context(), convA, tc.stored); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.current != "" {
+				fake.SetError(tc.op, convA, ingest.NewError(tc.current, "test: conversation failed"))
+			}
+			if tc.gated {
+				rig.Gate.Close()
+			}
+			rep := r.Cycle(t.Context())
+			st := ingestState(t, r.Instance(), convA)
+			if rep.InstanceError != nil || rep.State != tc.want || health(t, r.Instance()).State != tc.want || st.BackfillComplete {
+				t.Fatalf("report %+v, ingest state %+v; want %s with incomplete backfill", rep, st, tc.want)
+			}
+			if tc.current == "" && !tc.gated && (rep.BackfillPages != 1 || st.LastErrorClass != "" || st.FetchedCount != 2) {
+				t.Fatalf("successful partial page: report %+v, ingest state %+v", rep, st)
+			}
+		})
+	}
+}
+
+func TestCycle_BackfillHealthStateReadFailure(t *testing.T) {
+	rig := testkit.NewConnectorRig(t)
+	fake := testkit.NewFakeConnector(testkit.WithFakeFetchClock(rig.Clock, time.Second))
+	fake.SetConversations(testkit.FakeConversation(convA))
+	appendMessages(fake, convA, userA, 1, 3)
+	r := newRunner(t, rig, testkit.ContractInstance, fake, connector.Settings{BackfillBudget: time.Second})
+	var before core.ConnectorIngestState
+	fake.SetCallHook(func(call testkit.FakeCall) {
+		if call.Op != testkit.FakeOpEndCycle {
+			return
+		}
+		before = ingestState(t, r.Instance(), convA)
+		// Fail only the post-fetch state read; health writes stay usable.
+		if _, err := rig.Handle.Store.DB().ExecContext(t.Context(),
+			`ALTER TABLE conversation_ingest_state RENAME TO unreadable_ingest_state`); err != nil {
+			t.Fatal(err)
+		}
+	})
+	rep := r.Cycle(t.Context())
+	if _, err := rig.Handle.Store.DB().ExecContext(t.Context(),
+		`ALTER TABLE unreadable_ingest_state RENAME TO conversation_ingest_state`); err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.ConversationErrors) != 1 || ingest.ClassOf(rep.ConversationErrors[convA]) != ingest.ClassInternal {
+		t.Fatalf("conversation errors %v, want only A's internal state-read error", rep.ConversationErrors)
+	}
+	if rep.InstanceError != nil || rep.Aborted || rep.State != core.ConnectorStateBackfilling {
+		t.Fatalf("report %+v, want a successful backfilling cycle", rep)
+	}
+	if h := health(t, r.Instance()); h.State != core.ConnectorStateBackfilling || h.ErrorDetail != "" {
+		t.Fatalf("health %+v, want backfilling without instance error detail", h)
+	}
+	st := ingestState(t, r.Instance(), convA)
+	if !reflect.DeepEqual(st, before) || st.BackfillComplete || st.Cursor != testkit.FakeCursor(2) || st.FetchedCount != 2 || rep.BackfillPages != 1 {
+		t.Fatalf("ingest state %+v (before failure %+v), pages %d; want unchanged partial progress", st, before, rep.BackfillPages)
+	}
+}
+
 // TestCycle_PosterRefreshObservedThenFullWhenPeriodElapses: the first
 // cycle after a start refreshes every poster; later cycles refresh only
 // the posters observed since (authors, mentions, joining members), and

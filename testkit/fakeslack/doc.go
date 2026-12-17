@@ -38,6 +38,8 @@
 // retains its ordinary non-DM populations.
 // CutoverScenario adds small legacy threads and channels to DMListScenario,
 // plus BotScenario's second workspace, for core-seeded migration rehearsals.
+// DMHistoryScenario adds older DMNonBot messages to BotScenario for
+// multi-page history recovery.
 //
 // WithChannelReaders composes with DefaultScenario and its variants, including
 // RescanScenario: UserBot and UserDMBotPrivate join both fixture channels while

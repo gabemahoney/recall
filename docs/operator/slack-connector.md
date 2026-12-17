@@ -91,7 +91,7 @@ D (`thread_reread_window`) defaults to the full horizon, so each cycle
 re-reads every thread inside the horizon. Leave it there unless the request
 counts show that the per-cycle re-read does not fit the budget.
 
-1. **Read the counts after backfill.** Once every included conversation's
+1. **Read the counts after backfill.** Once every readable included conversation's
    backfill is complete, select the instance and each Reader Key in the
    [admin request table](#reading-the-request-counts), then compare its
    per-method counts with the [request budget](#the-request-budget)
@@ -243,7 +243,7 @@ After each install's [Reader bot cutover](setup.md#reader-bot-cutover),
 perform this measurement for every Reader of every Slack instance on that
 install, including newly added instances.
 
-Once every selected conversation's backfill is `complete` in the
+Once every readable selected conversation's backfill is `complete` in the
 [admin status check](health-checks.md#admin-status-check), collect at least
 a full 60-minute steady-state window, including a full poster refresh.
 Then select each Reader Key in the

@@ -333,7 +333,9 @@ recall supervise restart serve
 Serve logs
 `recall serve: connector instance "work" (slack) started: cycle interval 2m0s`,
 and `recall status --state-dir <serve.state_dir>` shows the instance as
-`backfilling` until the discovered conversations are caught up, then `ok`.
+`backfilling` until the readable discovered conversations are caught up, then
+`ok` ([unavailable conversations](availability.md#connector-health-and-backfilling)
+do not hold it in `backfilling`).
 The operator then runs the
 [admin status check](health-checks.md#admin-status-check), compares each
 Reader's state with

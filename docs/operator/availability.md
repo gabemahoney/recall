@@ -113,8 +113,8 @@ health precedence are in
   This connector state is separate from [degraded query modes](#connector-deployments-degraded-query-modes)
   and serve's [`started_degraded` startup flag](../reference/surfaces.md#supervisor-block).
 - **Backfilling is healthy.** An instance reports `backfilling` while any of
-  its conversations is still backfilling, unless a higher-priority state
-  applies. Backfill alone never makes the ingest path `not_operational`.
+  its readable conversations is still backfilling, unless a higher-priority
+  state applies. Backfill alone never makes the ingest path `not_operational`.
 - **Per-conversation progress is in the rows.** Each conversation a caller
   can see has a row whose `backfill` reads `in_progress` until its backfill
   reaches the present, then `complete`, with its fetched and stored counts
@@ -127,8 +127,10 @@ health precedence are in
   Slack's [Reader states](#reader-states) explain hold recovery.
 - **One unavailable conversation is healthy too.**
   A `conversation_unavailable` error is recorded on that conversation;
-  it does not set the instance's health state or fail the cycle. Other
-  conversations are still read.
+  it does not hold the instance in `backfilling` or fail the cycle. The
+  incomplete backfill stays `in_progress` and is retried each cycle;
+  if it becomes readable, it counts toward `backfilling` again until complete.
+  Other conversations are still read.
 - **A recovered connector panic records `internal`**, if the health write
   succeeds, preserving the last successful cycle and Credential reports.
   A panic alone does not make ingest unavailable; the

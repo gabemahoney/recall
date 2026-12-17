@@ -2,6 +2,7 @@ package fakeslack
 
 import (
 	"slices"
+	"strconv"
 	"time"
 )
 
@@ -427,6 +428,21 @@ func BotScenario() Scenario {
 			{Key: MsgBotWorkspaceShared, Channel: ChannelPublic, User: BotWorkspaceUser, Offset: -hour, Text: BotWorkspaceSharedText},
 		},
 	}}
+	return sc
+}
+
+// DMHistoryMessageCount is the full DMNonBot history in DMHistoryScenario.
+const DMHistoryMessageCount = 10
+
+// DMHistoryScenario extends BotScenario with older DMNonBot messages for
+// multi-page recovery from an unavailable conversation.
+func DMHistoryScenario() Scenario {
+	sc := BotScenario()
+	for i := 1; i < DMHistoryMessageCount; i++ {
+		key := MessageKey(string(MsgDMNonBot) + "-older-" + strconv.Itoa(i))
+		sc.Messages = append(sc.Messages, Message{Key: key, Channel: DMNonBot, User: UserDMNonBot,
+			Offset: -time.Duration(i+1) * hour, Text: text(TokenDMNonBot, key)})
+	}
 	return sc
 }
 

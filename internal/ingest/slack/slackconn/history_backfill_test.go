@@ -20,7 +20,8 @@ package slackconn_test
 //     harness) re-reads no history page and no thread and leaves no gap;
 //   - a per-conversation error on one channel leaves the other
 //     completing, the failing one records conversation_unavailable, and
-//     it completes once the error clears;
+//     it completes once the error clears; unavailable conversations do
+//     not hold instance health in backfilling, including hand-marked rows;
 //   - a thread Slack no longer has (thread_not_found on its replies) is
 //     dropped: the backfill completes with no error and its replies are
 //     neither stored nor counted.
@@ -470,8 +471,8 @@ func TestBackfill_ConversationErrorLeavesTheOtherCompleting(t *testing.T) {
 	if n := s.StoredCount(t, fakeslack.ChannelPrivate); n != 0 {
 		t.Errorf("private channel stored %d items while its history failed", n)
 	}
-	if rep.State != string(core.ConnectorStateBackfilling) {
-		t.Errorf("health state %q, want %q while one backfill is incomplete", rep.State, core.ConnectorStateBackfilling)
+	if rep.State != core.ConnectorStateOK {
+		t.Errorf("health state %q, want ok while only an unavailable backfill is incomplete", rep.State)
 	}
 
 	s.Fake.ClearConversationError(t, slackconn.MethodConversationsHistory, fakeslack.ChannelPrivate)
@@ -481,6 +482,83 @@ func TestBackfill_ConversationErrorLeavesTheOtherCompleting(t *testing.T) {
 		t.Errorf("private channel state = %+v after the error cleared; want backfill complete", priv)
 	}
 	wantFetchedEqualsStored(t, s, fakeslack.ChannelPrivate, wantStored(t, s, fakeslack.ChannelPrivate, 0))
+}
+
+func TestBackfill_UnavailableDMHealthAndRecovery(t *testing.T) {
+	for _, handMarked := range []bool{false, true} {
+		t.Run(fmt.Sprintf("hand-marked=%v", handMarked), func(t *testing.T) {
+			t.Parallel()
+			sc := fakeslack.DMHistoryScenario()
+			h := testkit.Load(t, testkit.Options{Slack: &testkit.SlackOptions{
+				Readers: testkit.SlackDMRosterReaders(), Fake: fakeslack.Options{Scenario: &sc, PageSize: 2},
+			}})
+			s := h.Slack
+			bad := fakeslack.DMNonBot
+			s.Fake.SetConversationError(t, slackconn.MethodConversationsHistory, bad, fakeslack.ErrChannelNotFound)
+			for range 8 {
+				rep := s.Cycle(t)
+				if rep.InstanceError != nil || rep.Aborted || len(rep.ConversationErrors) != 1 ||
+					ingest.ClassOf(rep.ConversationErrors[bad]) != ingest.ClassConversationUnavailable {
+					t.Fatalf("unavailable cycle: %+v", rep)
+				}
+				s.Clock.Advance(2 * time.Minute)
+			}
+			for _, c := range s.Conversations(t) {
+				if !c.Included {
+					continue
+				}
+				st, ok := s.IngestState(t, c.NativeID)
+				if !ok || st.BackfillComplete != (c.NativeID != bad) {
+					t.Fatalf("conversation %s: state %+v, recorded %v", c.NativeID, st, ok)
+				}
+			}
+			if handMarked {
+				res, err := h.Store.DB().ExecContext(t.Context(),
+					`UPDATE conversation_ingest_state SET backfill_complete=1 WHERE conversation_ref=?`, s.InstanceName+":"+bad)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if n, err := res.RowsAffected(); err != nil || n != 1 {
+					t.Fatalf("hand-mark: changed %d rows, error %v", n, err)
+				}
+			}
+			for range 3 {
+				rep := s.Cycle(t)
+				st, ok := s.IngestState(t, bad)
+				hl, recorded := s.Health(t)
+				if rep.InstanceError != nil || rep.Aborted || len(rep.ConversationErrors) != 1 ||
+					ingest.ClassOf(rep.ConversationErrors[bad]) != ingest.ClassConversationUnavailable ||
+					!recorded || rep.State != core.ConnectorStateOK || hl.State != core.ConnectorStateOK || hl.ErrorDetail != "" {
+					t.Errorf("unavailable steady cycle: report %+v, health %+v (recorded %v)", rep, hl, recorded)
+				}
+				if !ok || st.BackfillComplete != handMarked || st.Cursor != "" || st.FetchedCount != 0 ||
+					st.LastErrorClass != string(ingest.ClassConversationUnavailable) || s.StoredCount(t, bad) != 0 {
+					t.Fatalf("unavailable DM: state %+v (recorded %v), stored %d", st, ok, s.StoredCount(t, bad))
+				}
+				s.Clock.Advance(2 * time.Minute)
+			}
+			s.Fake.ClearConversationError(t, slackconn.MethodConversationsHistory, bad)
+			var cursor string
+			for i := range 3 {
+				rep := s.Cycle(t)
+				st, ok := s.IngestState(t, bad)
+				hl, recorded := s.Health(t)
+				if rep.InstanceError != nil || rep.Aborted || len(rep.ConversationErrors) != 0 ||
+					rep.State != core.ConnectorStateOK || !recorded || hl.State != core.ConnectorStateOK || hl.ErrorDetail != "" {
+					t.Fatalf("readable cycle: report %+v, health %+v (recorded %v)", rep, hl, recorded)
+				}
+				if !ok || !st.BackfillComplete || st.LastErrorClass != "" || st.Cursor == "" ||
+					st.FetchedCount != fakeslack.DMHistoryMessageCount || s.StoredCount(t, bad) != fakeslack.DMHistoryMessageCount {
+					t.Fatalf("readable DM: state %+v (recorded %v), stored %d", st, ok, s.StoredCount(t, bad))
+				}
+				if i > 0 && st.Cursor != cursor {
+					t.Fatalf("steady cursor changed from %q to %q", cursor, st.Cursor)
+				}
+				cursor = st.Cursor
+				s.Clock.Advance(2 * time.Minute)
+			}
+		})
+	}
 }
 
 func TestBackfill_ThreadSlackNoLongerHasIsDropped(t *testing.T) {
