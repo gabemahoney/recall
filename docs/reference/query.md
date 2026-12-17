@@ -110,7 +110,7 @@ All filter flags are conjunctive (AND) and mutually exclusive with `--cursor`.
 
 | Flag | Notes |
 |------|-------|
-| `--source <s>` | Items from this source (e.g. `slack`). |
+| `--source <s>` | Items from one connector instance: an instance name, never a kind. |
 | `--scope <s>` | Items in this scope (e.g. a Slack channel ID). |
 | `--after <RFC3339>` | Items at or after this timestamp (inclusive). |
 | `--before <RFC3339>` | Items at or before this timestamp (inclusive). |

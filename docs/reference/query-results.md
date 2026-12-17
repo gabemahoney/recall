@@ -71,7 +71,7 @@ Singleton (`scope`, `author` and `topic_summary` elided):
 {
   "score": -0.42,
   "mode": "lexical",
-  "source": "slack",
+  "source": "work",
   "text": "...",
   "timestamp": "2026-03-15T10:22:00Z",
   "constituents": [
@@ -90,7 +90,7 @@ one constituent held the query tokens:
 {
   "score": -1.23,
   "mode": "lexical",
-  "source": "slack",
+  "source": "work",
   "text": "...",
   "timestamp": "2026-03-15T10:24:00Z",
   "timestamp_range": {

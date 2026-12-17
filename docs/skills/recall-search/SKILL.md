@@ -76,7 +76,8 @@ Key mechanics:
   matches → pick one `poster_id` and pass it as the `--poster` value. Use
   `--author <ID>` directly when you already hold the exact author ID.
 - **Place.** `--scope <conversation ID>` (e.g. `C0EXAMPLE01`) only when the
-  question names the conversation. `--source slack` rarely needed.
+  question names the conversation. `--source <instance>` restricts to one
+  connector instance: an instance name, never a kind.
 - **Time.** `--after`/`--before` take RFC3339 (`2026-09-01T00:00:00Z`),
   inclusive. Use them when the question names a window ("last week", "in
   September"); resolve relative dates against today's date.
