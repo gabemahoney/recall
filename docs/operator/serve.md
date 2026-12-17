@@ -126,6 +126,21 @@ These rules are not stated there:
 - The `RECALL_FAKE_CALL_LOG_FILE` log contains input text, so use it only
   with test-owned placeholder data.
 
+Topic timing seams accept positive base-10 whole milliseconds no greater
+than the production default. Empty, malformed, non-positive, overflowing
+or larger values keep that default; these seams cannot lengthen a timer.
+
+| Variable | Production default | Captured at |
+|----------|--------------------|-------------|
+| `RECALL_TOPIC_BATCH_SPACING_MS` | 150 ms | Writable store open |
+| `RECALL_TOPIC_RETRY_INITIAL_MS` | 60 s | Writable store open |
+| `RECALL_TOPIC_REEMBED_CHECK_MS` | 10 s | Topic embed worker construction |
+
+Read-only store opens ignore the two store overrides. The retry override
+affects newly scheduled due times; persisted due times, doubling and the
+30-minute cap are unchanged. Tests opt in through the
+[Topic test helpers](../guides/test-writing-topics.md#waits-holds-and-clocks).
+
 ### SQLite compilation cache
 
 `RECALL_SQLITE_COMPILE_CACHE_DIR` opts into a disk cache of compiled SQLite

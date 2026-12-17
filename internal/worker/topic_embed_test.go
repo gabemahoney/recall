@@ -17,6 +17,7 @@ import (
 	"math"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -1133,6 +1134,51 @@ func TestTopicEmbedGateDueRetryAlternatesWithMessages(t *testing.T) {
 	})
 }
 
+func TestTopicEmbedPhase_CheckIntervalEnvCaptured(t *testing.T) {
+	for _, tc := range []struct {
+		name, raw string
+		want      time.Duration
+	}{
+		{"empty", "", worker.TopicReembedCheckInterval},
+		{"malformed", "invalid", worker.TopicReembedCheckInterval},
+		{"fraction", "1.5", worker.TopicReembedCheckInterval},
+		{"duration syntax", "1ms", worker.TopicReembedCheckInterval},
+		{"whitespace", " 1", worker.TopicReembedCheckInterval},
+		{"zero", "0", worker.TopicReembedCheckInterval},
+		{"negative", "-1", worker.TopicReembedCheckInterval},
+		{"integer overflow", "9223372036854775808", worker.TopicReembedCheckInterval},
+		{"duration overflow", "9223372036854775807", worker.TopicReembedCheckInterval},
+		{"above default", strconv.FormatInt(worker.TopicReembedCheckInterval.Milliseconds()+1, 10), worker.TopicReembedCheckInterval},
+		{"default boundary", strconv.FormatInt(worker.TopicReembedCheckInterval.Milliseconds(), 10), worker.TopicReembedCheckInterval},
+		{"minimum", "1", time.Millisecond},
+		{"shortened", strconv.FormatInt(testkit.TopicShortReembedCheck.Milliseconds(), 10), testkit.TopicShortReembedCheck},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(worker.TopicReembedCheckEnvVar, tc.raw)
+			synctest.Test(t, func(t *testing.T) {
+				w := tweNew(t)
+				wk := w.worker(t, nil, nil)
+				t.Setenv(worker.TopicReembedCheckEnvVar, "1") // constructor, rather than Start, owns capture
+				if err := wk.Start(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() {
+					if err := wk.Stop(context.Background()); err != nil {
+						t.Error(err)
+					}
+				})
+				synctest.Wait()
+				got, want := w.clock.Sleeps(), []time.Duration{worker.DefaultTopicEmbedPollInterval, tc.want}
+				slices.Sort(got)
+				slices.Sort(want)
+				if !slices.Equal(got, want) || w.clock.Sleeping() != 2 {
+					t.Fatalf("requested sleeps=%v active=%d want %v", got, w.clock.Sleeping(), want)
+				}
+			})
+		})
+	}
+}
+
 func TestTopicEmbedOptionsPollAndLifecycle(t *testing.T) {
 	for _, interval := range []time.Duration{0, 2 * worker.DefaultTopicEmbedPollInterval, worker.DefaultTopicEmbedPollInterval / 2} {
 		t.Run(interval.String(), func(t *testing.T) {
@@ -1801,6 +1847,64 @@ func TestTopicEmbedPhase_RemovedDeletedAndFailedTopicWork(t *testing.T) {
 			twePhaseCheck(t, wk, true)
 		})
 	}
+}
+
+func TestTopicEmbedPhase_ShortCheckerCadenceAndMissedTick(t *testing.T) {
+	t.Setenv(worker.TopicReembedCheckEnvVar, strconv.FormatInt(testkit.TopicShortReembedCheck.Milliseconds(), 10))
+	synctest.Test(t, func(t *testing.T) {
+		w := tweNew(t)
+		w.seed(t, tweOwner(), []string{testkit.TopicAddValueFirst})
+		tweRound(t, w.worker(t, nil, nil))
+		tweUpgrade(t, w, testkit.UpgradeFakeModelIDBeta, true)
+		stretch := w.gate.StartStretch(testkit.GateProducerA)
+		defer stretch.End()
+		wk := w.worker(t, w.gate, nil)
+		if err := wk.Start(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if err := wk.Stop(context.Background()); err != nil {
+				t.Error(err)
+			}
+		})
+		synctest.Wait()
+		if w.gate.Waiting().Backlog != 1 {
+			t.Fatal("backlog not held at admission")
+		}
+		interval := testkit.TopicShortReembedCheck
+		for _, step := range []struct {
+			advance time.Duration
+			checks  int
+		}{
+			{interval - time.Nanosecond, 0},
+			{time.Nanosecond, 1},
+			{interval, 2},
+			{3*interval + interval/2, 3}, // missed ticks reschedule instead of bursting
+			{interval - time.Nanosecond, 3},
+			{time.Nanosecond, 4},
+		} {
+			w.clock.Advance(step.advance)
+			synctest.Wait()
+			checks := 0
+			for _, r := range w.rec.Records() {
+				if r.Kind == store.TopicTxPhaseCheck {
+					checks++
+				}
+			}
+			if checks != step.checks {
+				t.Fatalf("after advancing %s: checks=%d want %d", step.advance, checks, step.checks)
+			}
+		}
+		if err := wk.Stop(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		count := len(w.rec.Records())
+		w.clock.Advance(interval)
+		synctest.Wait()
+		if len(w.rec.Records()) != count || w.clock.Sleeping() != 0 {
+			t.Fatal("short checker survived Stop")
+		}
+	})
 }
 
 func TestTopicEmbedPhase_CheckerCadenceAndIndependentBlockedLoop(t *testing.T) {

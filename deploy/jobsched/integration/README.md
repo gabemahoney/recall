@@ -29,6 +29,25 @@ Submission uses the Dockerfile and runner from the cloned revision, with
 `--network off`, 16 GiB, 4 CPUs, `--bot BOT`, `--notify all`
 and a two-hour timeout. The channel receives both passing and failing results.
 
+To select integration tests, append `--run PATTERN`, one or more `--package
+PACKAGE` options, or both:
+
+```sh
+bash <checkout>/deploy/jobsched/integration/make-context.sh <checkout> <jobsched-path> <channel-id> --bot BOT --run '^TestIntegration_LiveLlama$' --package ./internal/llm
+```
+
+A pattern alone searches `./...`; packages alone run all tests in those
+packages with the integration tag. Quote the Go test regular expression.
+`--count N` repeats selected tests (default 1); it requires a selection.
+The printed command names the job `recall-integration-targeted-<sha>` and
+runs only that selection against the scratch server, without the fixed gate
+probes. Its final line is `RECALL-INTEGRATION-TARGETED: PASS` or
+`RECALL-INTEGRATION-TARGETED: FAIL; go test exit N`, preserving Go's exit
+status. `RECALL_SUITE_TIMEOUT` still overrides the default 60-minute timeout.
+`RECALL_GATE_PROBES_ONLY` applies only to runs without a selection.
+A targeted pass does not satisfy the full Integration Tests gate. Omit
+selection options for the unchanged full suite and `RECALL-INTEGRATION` verdict.
+
 Each full run streams package progress, failures and short `RECALL-TIME`
 records to `run.log`, then prints a consolidated `RECALL-TEST-TIMINGS-BEGIN` /
 `RECALL-TEST-TIMINGS-END` block before the final verdict.

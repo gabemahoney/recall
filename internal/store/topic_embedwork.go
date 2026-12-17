@@ -25,7 +25,7 @@ package store
 // model's vector atomically by point delete/insert. Failure keeps vectors.
 // Migration 015's charged_failures counts consecutive malformed attempts;
 // failed_retries is zero on entry to failed and advances on each failed
-// retry. It encodes durable delays of 1, 2, 4, 8, 16, then 30 minutes.
+// retry. By default it encodes durable delays of 1, 2, 4, 8, 16, then 30 minutes.
 
 import (
 	"container/heap"
@@ -436,6 +436,13 @@ const (
 	topicRetryMaximumDelay       = 30 * time.Minute
 )
 
+// TopicRetryInitialEnvVar is a test-only shortening of the initial failed
+// retry delay, captured at writable Open. Positive whole milliseconds up to
+// one minute replace the default; all other values keep it. Existing due
+// timestamps, retry doubling and the maximum delay are unchanged. Read-only
+// opens ignore it, and operators leave it unset.
+const TopicRetryInitialEnvVar = "RECALL_TOPIC_RETRY_INITIAL_MS"
+
 const readTopicEmbedOutcomeSQL = `SELECT o.owner_id, o.owner, target.key_version,
 	v.failed, v.charged_failures, v.failed_retries
 	FROM topic_owners o
@@ -651,6 +658,9 @@ func (s *Store) writeTopicEmbedOutcomes(ctx context.Context, t *topicTx, outcome
 					row.Retries = 0
 				}
 				delay := topicRetryInitialDelay
+				if s.topicRetryInitial > 0 {
+					delay = s.topicRetryInitial
+				}
 				for retry := int64(0); retry < row.Retries && delay < topicRetryMaximumDelay; retry++ {
 					delay = min(delay*2, topicRetryMaximumDelay)
 				}

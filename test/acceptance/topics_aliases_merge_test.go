@@ -685,10 +685,23 @@ func TestTopicMergeConcurrent_ResultsAndStateHaveASerialOrder(t *testing.T) {
 	for i, mutation := range mutations {
 		t.Run(fmt.Sprint(i, "/", mutation.Op), func(t *testing.T) {
 			t.Parallel()
+			ctx := t.Context()
+			d := kvStart(t, nil)
+			// Each execution starts from the same empty logical state. Keep
+			// both real-binary serial oracles and both race orientations.
+			reset := false
 			run := func(order int, flip bool) string {
-				ctx := t.Context()
-				d := kvStart(t, nil)
-				kvAddOn(t, ctx, d, testkit.StatusSurfaceCLI, topicAddReq(keys[0], testkit.TopicAddValueFirst))
+				if reset {
+					for _, key := range keys {
+						requireCanonical(t, "reset merge world", d.TopicOn(t, ctx, testkit.StatusSurfaceMCP, topicDeleteReq(key), kvBot(d)), core.TopicDeleteResult{State: core.TopicStateAbsent})
+					}
+					bulkWaitSettled(t, d)
+					kvRequireItems(t, "empty reset world", d.TopicPages(t, ctx, testkit.TopicRequest{Op: testkit.TopicOpList}, kvBot(d), 0, testkit.StatusSurfaceMCP), nil)
+					requireUsageOn(t, ctx, d, testkit.StatusSurfaceMCP, kvBot(d), "empty reset world", topicUsageAfter(testkit.TopicsConfigDefaults()))
+					testkit.CheckTopicConsistency(t, d.StateDir)
+				}
+				reset = true
+				kvAddOn(t, ctx, d, testkit.StatusSurfaceMCP, topicAddReq(keys[0], testkit.TopicAddValueFirst))
 				kvAddOn(t, ctx, d, testkit.StatusSurfaceMCP, topicAddReq(keys[1], testkit.TopicAddValueSecond, testkit.TopicAddValueFirst))
 				amAliasOn(t, ctx, d, testkit.StatusSurfaceMCP, testkit.TopicOpAliasAdd, keys[1], testkit.TopicAliasPlatypus)
 				reqs := []testkit.TopicRequest{testkit.TopicMergeReq(keys[0], keys[1]), mutation}
@@ -701,7 +714,7 @@ func TestTopicMergeConcurrent_ResultsAndStateHaveASerialOrder(t *testing.T) {
 						results[j] = d.TopicOn(t, ctx, amSurfaces[j], reqs[j], kvBot(d))
 					}
 				}
-				testkit.WaitTopicCleanupDone(t, d.StateDir)
+				bulkWaitSettled(t, d)
 				testkit.CheckTopicConsistency(t, d.StateDir)
 				transcript := bulkSnapshot(t, ctx, d, kvBot(d), keys...)
 				for _, r := range results {

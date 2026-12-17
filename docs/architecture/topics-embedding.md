@@ -3,6 +3,9 @@
 Part of the [Topics design](topics.md), which indexes every section. The background embedding part of
 [§10, Storage and isolation](topics-storage.md#10-storage-and-isolation): the Topic re-embed phase, the vector passes, the embedding store APIs and the Topic embed worker.
 
+Retry and phase-check timings below are production defaults; tests may
+explicitly shorten them through the [timing seams](../operator/serve.md#test-seams).
+
 ## The Topic re-embed phase
 
 The Topic embed worker selects ordinary Topic work first and backlog only

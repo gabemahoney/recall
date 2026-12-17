@@ -1,11 +1,11 @@
 package store
 
-// Batch spacing: TopicBatchSpacing between batch transactions, across
-// processes, on the store's Clock. Topic batches and the Cutover Purge's
-// batches (TopicTxConnectorPurge) share the one record, so each kind is
-// spaced from every other.
+// Batch spacing: by default 150 ms between batch transactions, across
+// processes, on the store's Clock. TopicBatchSpacingEnvVar shortens it for tests.
+// Topic batches and the Cutover Purge's batches (TopicTxConnectorPurge) share
+// the one record, so each kind is spaced from every other.
 //
-// A batch kind (TopicTxKind.IsBatch) changes nothing unless TopicBatchSpacing
+// A batch kind (TopicTxKind.IsBatch) changes nothing unless the spacing interval
 // has passed since the previous batch, in any process, ended; each records its
 // end in the batch-spacing record (topic_batch_spacing.last_end_ms, unix
 // milliseconds) as its last write. runSpacedBatch reads the record under the
@@ -23,13 +23,42 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"strconv"
 	"time"
 )
 
-// TopicBatchSpacing is the least time between the end of a batch
+// TopicBatchSpacing is the default least time between the end of a batch
 // transaction (a Topic batch or a Cutover Purge batch) and the start of the
 // next, in any process.
 const TopicBatchSpacing = 150 * time.Millisecond
+
+// TopicBatchSpacingEnvVar is a test-only shortening of TopicBatchSpacing,
+// read once at writable Open. It is a positive whole number of milliseconds
+// no larger than the default; empty, malformed, nonpositive and larger values
+// keep the default. Operators leave it unset; read-only opens ignore it.
+const TopicBatchSpacingEnvVar = "RECALL_TOPIC_BATCH_SPACING_MS"
+
+// ResolveTopicBatchSpacing applies the seam's parsing rules to an explicit
+// value, so testkit checks the interval its child's environment requests.
+// It never reads the process environment.
+func ResolveTopicBatchSpacing(raw string) time.Duration {
+	return topicDurationMS(raw, TopicBatchSpacing)
+}
+
+func topicDurationMS(raw string, fallback time.Duration) time.Duration {
+	n, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || n <= 0 || n > fallback.Milliseconds() {
+		return fallback
+	}
+	return time.Duration(n) * time.Millisecond
+}
+
+func (s *Store) batchSpacing() time.Duration {
+	if s.topicBatchSpacing > 0 {
+		return s.topicBatchSpacing
+	}
+	return TopicBatchSpacing
+}
 
 // sleepFunc waits d, or until ctx is done, and returns ctx's error in
 // that case. It is the seam beside Clock: Store.sleeper.
@@ -71,6 +100,7 @@ const (
 // last attempt when ctx ends during a wait (which then returns promptly,
 // with ctx's error and nothing changed).
 func (s *Store) runSpacedBatch(ctx context.Context, kind TopicTxKind, fn func(*topicTx) error) (TopicTxStats, error) {
+	spacing := s.batchSpacing()
 	// heldEnd is a future end already waited out once: while the record
 	// still holds it, the batch proceeds.
 	heldEnd := noHeldSpacingEnd
@@ -88,7 +118,7 @@ func (s *Store) runSpacedBatch(ctx context.Context, kind TopicTxKind, fn func(*t
 			}
 			endAt := time.UnixMilli(end.Int64)
 			now := t.stats.Began
-			remainder := endAt.Add(TopicBatchSpacing).Sub(now)
+			remainder := endAt.Add(spacing).Sub(now)
 			if remainder <= 0 {
 				return false, nil
 			}
@@ -100,7 +130,7 @@ func (s *Store) runSpacedBatch(ctx context.Context, kind TopicTxKind, fn func(*t
 			// Began again.
 			seen, future, wait = end.Int64, endAt.Sub(now) >= time.Millisecond, remainder
 			if future {
-				wait = TopicBatchSpacing
+				wait = spacing
 			}
 			return true, nil
 		}

@@ -5,6 +5,9 @@ package testkit
 // once as data, so the in-process isolation test (internal/core
 // topics_isolation_test.go) and the acceptance isolation test run the same
 // steps without copying them, and no literal appears outside testkit.
+// The public full-population scripts retain their store-boundary fixtures;
+// TopicIsolationAcceptanceScripts derives every oracle from a smaller
+// population that still spans get pages and the default search budget.
 //
 // # The rule it states
 //
@@ -227,7 +230,7 @@ var (
 )
 
 // isoGetK is the get chain's page size: four pages over bot A's values.
-func isoGetK() int64 { return int64((4 + TopicStoreOverThreshold + 3) / 4) }
+func (p topicIsolationPopulation) isoGetK() int64 { return int64((4 + int(p) + 3) / 4) }
 
 // isoCaps is a copy of the defaults with one cap set.
 func isoCaps(key string, n int64) *TopicsCaps {
@@ -242,7 +245,7 @@ func isoCaps(key string, n int64) *TopicsCaps {
 // last the reads: a get chain over the multi-page Topic, a get of a missing
 // key and a list chain at one Topic a page. Bot A ends with three Topics and
 // 6 + TopicStoreOverThreshold values.
-func TopicIsolationBotAScript() []TopicIsolationStep {
+func (p topicIsolationPopulation) TopicIsolationBotAScript() []TopicIsolationStep {
 	keyA, keyFold := TopicKeyAccented, TopicKeyAccentedDecomposed
 	capKeys := TopicAddCapKeys()
 	invalidKey := TopicKeyRefusedInvalidUTF8[0].Input
@@ -266,25 +269,25 @@ func TopicIsolationBotAScript() []TopicIsolationStep {
 			Caps: isoCaps(TopicsConfigKeyMaxValues, 4), WantRefusal: core.TopicCapValuesError(4, 4)},
 		{Name: "usage", Op: TopicIsolationUsage, WantTopics: 1, WantValues: 4},
 		{Name: "bulk add through bounded calls, one already present", Op: TopicIsolationAdd, Key: keyA,
-			Items:        isoStagedItems(),
-			WantOutcomes: isoStagedOutcomes()},
-		{Name: "usage after the staged add", Op: TopicIsolationUsage, WantTopics: 1, WantValues: 4 + TopicStoreOverThreshold},
+			Items:        p.isoStagedItems(),
+			WantOutcomes: p.isoStagedOutcomes()},
+		{Name: "usage after the bulk add", Op: TopicIsolationUsage, WantTopics: 1, WantValues: 4 + int64(p)},
 		{Name: "a second Topic, a value bot B holds too", Op: TopicIsolationAdd, Key: capKeys[1], Items: [][]byte{isoValue1},
 			WantOutcomes: []string{core.TopicOutcomeStored}},
 		{Name: "a third Topic", Op: TopicIsolationAdd, Key: capKeys[2], Items: [][]byte{isoValue5},
 			WantOutcomes: []string{core.TopicOutcomeStored}},
-		{Name: "usage after three Topics", Op: TopicIsolationUsage, WantTopics: 3, WantValues: 6 + TopicStoreOverThreshold},
-		{Name: "get chain over the multi-page Topic", Op: TopicIsolationGetChain, Key: keyFold, K: isoGetK(),
-			WantPages: 4, WantFound: true, WantItems: isoAValues()},
-		{Name: "get of a missing key", Op: TopicIsolationGetChain, Key: TopicAddKeys(1)[0], K: isoGetK(),
+		{Name: "usage after three Topics", Op: TopicIsolationUsage, WantTopics: 3, WantValues: 6 + int64(p)},
+		{Name: "get chain over the multi-page Topic", Op: TopicIsolationGetChain, Key: keyFold, K: p.isoGetK(),
+			WantPages: 4, WantFound: true, WantItems: p.isoAValues()},
+		{Name: "get of a missing key", Op: TopicIsolationGetChain, Key: TopicAddKeys(1)[0], K: p.isoGetK(),
 			WantPages: 1},
 		{Name: "list chain, one Topic a page", Op: TopicIsolationListChain, K: 1, WantPages: 3,
 			WantItems: []string{
 				TopicListItem(capKeys[1], nil, 1),
-				TopicListItem(keyA, nil, 4+TopicStoreOverThreshold),
+				TopicListItem(keyA, nil, 4+int64(p)),
 				TopicListItem(capKeys[2], nil, 1),
 			}},
-		{Name: "status owner block", Op: TopicIsolationStatusOwner, WantTopicsStatus: isoAStatus()},
+		{Name: "status owner block", Op: TopicIsolationStatusOwner, WantTopicsStatus: p.isoAStatus()},
 	}
 }
 
@@ -294,13 +297,13 @@ func TopicIsolationBotAScript() []TopicIsolationStep {
 // deleting it; a remove and a delete of keys only bot B holds; the freed key
 // created again; a delete of the third Topic, and again; usage, and the reads
 // and status over what is left: two Topics.
-func TopicIsolationBotACoreScript() []TopicIsolationStep {
+func (p topicIsolationPopulation) TopicIsolationBotACoreScript() []TopicIsolationStep {
 	keyA, keyFold := TopicKeyAccented, TopicKeyAccentedDecomposed
 	capKeys := TopicAddCapKeys()
-	over := int64(TopicStoreOverThreshold)
-	left := isoACoreValues()
-	k := isoGetK()
-	return append(TopicIsolationBotAScript(), []TopicIsolationStep{
+	over := int64(p)
+	left := p.isoACoreValues()
+	k := p.isoGetK()
+	return append(p.TopicIsolationBotAScript(), []TopicIsolationStep{
 		{Name: "remove a value, its repeat and an absent value", Op: TopicIsolationRemove, Key: keyFold,
 			Items: [][]byte{isoValue3, isoValue3, isoValue7}, WantFound: true,
 			WantOutcomes: []string{core.TopicOutcomeNotStored, core.TopicOutcomeNotStored, core.TopicOutcomeNotStored}},
@@ -324,7 +327,7 @@ func TopicIsolationBotACoreScript() []TopicIsolationStep {
 				TopicListItem(capKeys[1], nil, 1),
 				TopicListItem(keyA, nil, int64(len(left))),
 			}},
-		{Name: "status owner block after the delete", Op: TopicIsolationStatusOwner, WantTopicsStatus: isoACoreStatus()},
+		{Name: "status owner block after the delete", Op: TopicIsolationStatusOwner, WantTopicsStatus: p.isoACoreStatus()},
 	}...)
 }
 
@@ -345,18 +348,18 @@ const isoSearchPageSize = 40
 
 // TopicIsolationBotACoreSearchScript is TopicIsolationBotACoreScript and then
 // bot A's lexical Topic searches (see the header's search script section).
-func TopicIsolationBotACoreSearchScript() []TopicIsolationStep {
+func (p topicIsolationPopulation) TopicIsolationBotACoreSearchScript() []TopicIsolationStep {
 	keyA, keyFold := TopicKeyAccented, TopicKeyAccentedDecomposed
 	capKeys := TopicAddCapKeys()
 	value1 := string(isoValue1)
 	alphaRows := []TopicSearchHit{{capKeys[1], value1}, {keyA, value1}}
 	var chainAcross, chainWithin []TopicSearchHit
-	for _, v := range isoACoreValues()[:core.DefaultMaxTotal] {
+	for _, v := range p.isoACoreValues()[:core.DefaultMaxTotal] {
 		chainAcross = append(chainAcross, TopicSearchHit{keyA, v})
 		chainWithin = append(chainWithin, TopicSearchHit{"", v})
 	}
 	pages := (core.DefaultMaxTotal + isoSearchPageSize - 1) / isoSearchPageSize
-	return append(TopicIsolationBotACoreScript(), []TopicIsolationStep{
+	return append(p.TopicIsolationBotACoreScript(), []TopicIsolationStep{
 		{Name: "search every Topic", Op: TopicIsolationSearchChain, Text: isoSearchWordAlpha, Mode: core.TopicSearchModeLexical,
 			WantPages: 1, WantHits: alphaRows},
 		{Name: "search within one Topic, by its fold-equal spelling", Op: TopicIsolationSearchChain, Text: isoSearchWordValue,
@@ -378,9 +381,9 @@ func TopicIsolationBotACoreSearchScript() []TopicIsolationStep {
 
 // isoACoreValues is bot A's values under its multi-value Topic at the end of
 // the core script: isoAValues without the removed third value.
-func isoACoreValues() []string {
+func (p topicIsolationPopulation) isoACoreValues() []string {
 	var out []string
-	for _, v := range isoAValues() {
+	for _, v := range p.isoAValues() {
 		if v != string(isoValue3) {
 			out = append(out, v)
 		}
@@ -390,11 +393,11 @@ func isoACoreValues() []string {
 
 // isoACoreStatus is bot A's owner block at the end of the core script: two
 // Topics, the multi-value Topic's values and the re-created Topic's one.
-func isoACoreStatus() *availability.TopicsOwnerStatus {
+func (p topicIsolationPopulation) isoACoreStatus() *availability.TopicsOwnerStatus {
 	capKeys := TopicAddCapKeys()
 	bytes := int64(len(TopicKeyAccented) + len(capKeys[1]) + len(isoValue1))
 	values := int64(1)
-	for _, v := range isoACoreValues() {
+	for _, v := range p.isoACoreValues() {
 		bytes += int64(len(v))
 		values++
 	}
@@ -405,11 +408,11 @@ func isoACoreStatus() *availability.TopicsOwnerStatus {
 // every value (none has a vector, no model being recorded: all not yet
 // searchable) and the storage bytes counts, the live values' bytes
 // plus each live Topic's keys (one each: the fold-equal spelling adds none).
-func isoAStatus() *availability.TopicsOwnerStatus {
+func (p topicIsolationPopulation) isoAStatus() *availability.TopicsOwnerStatus {
 	capKeys := TopicAddCapKeys()
 	bytes := int64(len(TopicKeyAccented) + len(capKeys[1]) + len(capKeys[2]) + len(isoValue1) + len(isoValue5))
 	values := int64(2)
-	for _, v := range isoAValues() {
+	for _, v := range p.isoAValues() {
 		bytes += int64(len(v))
 		values++
 	}
@@ -419,9 +422,9 @@ func isoAStatus() *availability.TopicsOwnerStatus {
 // isoAValues is bot A's values under its Topic, in add order: the four
 // written one by one, then the bounded bulk calls', the already-present first
 // skipped.
-func isoAValues() []string {
+func (p topicIsolationPopulation) isoAValues() []string {
 	out := []string{string(isoValue1), string(isoValue2), string(isoValue3), string(isoValue4)}
-	for _, v := range TopicStoreBulkValues(TopicStoreOverThreshold) {
+	for _, v := range TopicStoreBulkValues(int(p)) {
 		out = append(out, string(v))
 	}
 	return out
@@ -430,14 +433,14 @@ func isoAValues() []string {
 // isoStagedItems is the bulk step's complete input: bot A's first value,
 // already present, then the full additional population. The script runners
 // expand it with TopicIsolationBoundedSteps before public execution.
-func isoStagedItems() [][]byte {
-	return append([][]byte{isoValue1}, TopicStoreBulkValues(TopicStoreOverThreshold)...)
+func (p topicIsolationPopulation) isoStagedItems() [][]byte {
+	return append([][]byte{isoValue1}, TopicStoreBulkValues(int(p))...)
 }
 
 // isoStagedOutcomes is the outcomes isoStagedItems must get.
-func isoStagedOutcomes() []string {
+func (p topicIsolationPopulation) isoStagedOutcomes() []string {
 	out := []string{core.TopicOutcomeStored}
-	for range TopicStoreOverThreshold {
+	for range int(p) {
 		out = append(out, core.TopicOutcomeStored)
 	}
 	return out
@@ -450,7 +453,7 @@ func isoStagedOutcomes() []string {
 // spelling, and Topics whose folded keys sort before, between and after bot
 // A's, one of them bot A's third key. Bot B ends with six Topics and
 // 11 + TopicStoreOverThreshold values: more of each than bot A.
-func TopicIsolationBotBScript() []TopicIsolationStep {
+func (p topicIsolationPopulation) TopicIsolationBotBScript() []TopicIsolationStep {
 	keyA, keyFold := TopicKeyAccented, TopicKeyAccentedDecomposed
 	capKeys := TopicAddCapKeys()
 	return []TopicIsolationStep{
@@ -462,8 +465,8 @@ func TopicIsolationBotBScript() []TopicIsolationStep {
 			WantOutcomes: []string{core.TopicOutcomeStored}},
 		{Name: "refused at bot B's Topic cap", Op: TopicIsolationAdd, Key: capKeys[2], Items: [][]byte{isoValue5},
 			Caps: isoCaps(TopicsConfigKeyMaxTopics, 2), WantRefusal: core.TopicCapTopicsError(2, 2)},
-		{Name: "bulk add through bounded calls to bot A's spelling", Op: TopicIsolationAdd, Key: keyA, Items: isoBStagedItems(),
-			WantOutcomes: append(isoStagedOutcomes(), core.TopicOutcomeStored)},
+		{Name: "bulk add through bounded calls to bot A's spelling", Op: TopicIsolationAdd, Key: keyA, Items: p.isoBStagedItems(),
+			WantOutcomes: append(p.isoStagedOutcomes(), core.TopicOutcomeStored)},
 		{Name: "a Topic sorting before bot A's", Op: TopicIsolationAdd, Key: isoKeyBefore, Items: [][]byte{isoValue1},
 			WantOutcomes: []string{core.TopicOutcomeStored}},
 		{Name: "a Topic sorting between bot A's", Op: TopicIsolationAdd, Key: capKeys[0], Items: [][]byte{isoValue1, isoValue2},
@@ -472,15 +475,15 @@ func TopicIsolationBotBScript() []TopicIsolationStep {
 			WantOutcomes: []string{core.TopicOutcomeStored}},
 		{Name: "a Topic sorting after bot A's", Op: TopicIsolationAdd, Key: isoKeyAfter, Items: [][]byte{isoValue1},
 			WantOutcomes: []string{core.TopicOutcomeStored}},
-		{Name: "usage", Op: TopicIsolationUsage, WantTopics: 6, WantValues: 11 + TopicStoreOverThreshold},
+		{Name: "usage", Op: TopicIsolationUsage, WantTopics: 6, WantValues: 11 + int64(p)},
 	}
 }
 
 // isoBStagedItems is bot B's complete bulk step: a value bot A holds, the
 // bulk population and one more, none yet present in bot B's Topic. The runner
 // expands it into bounded calls.
-func isoBStagedItems() [][]byte {
-	return append(isoStagedItems(), isoValue7)
+func (p topicIsolationPopulation) isoBStagedItems() [][]byte {
+	return append(p.isoStagedItems(), isoValue7)
 }
 
 // isoAdded is n outcomes of "stored".
@@ -500,16 +503,16 @@ const isoAliasSearchWord = TopicAliasWordWombat
 // then bot A's alias add and alias remove steps (see the header's alias script
 // section). It ends with two Topics: the multi-value Topic and the companion
 // Topic, now keyed by its first alias (the display key) and the three others.
-func TopicIsolationBotACoreAliasScript() []TopicIsolationStep {
+func (p topicIsolationPopulation) TopicIsolationBotACoreAliasScript() []TopicIsolationStep {
 	keyA := TopicKeyAccented
 	capKeys := TopicAddCapKeys()
 	companion := capKeys[1]
 	value1 := string(isoValue1)
-	over := int64(TopicStoreOverThreshold)
-	left := int64(len(isoACoreValues()))
-	k := isoGetK()
+	over := int64(p)
+	left := int64(len(p.isoACoreValues()))
+	k := p.isoGetK()
 	aliasBytes := int64(len(TopicAliasWombat) + len(TopicAliasPlatypus) + len(isoKeyAfter) + len(TopicAliasCapybara))
-	return append(TopicIsolationBotACoreSearchScript(), []TopicIsolationStep{
+	return append(p.TopicIsolationBotACoreSearchScript(), []TopicIsolationStep{
 		{Name: "alias add: a free alias, a key only bot B's Topic holds, and one more", Op: TopicIsolationAliasAdd, Key: companion,
 			Aliases: []string{TopicAliasWombat, TopicAliasPlatypus, isoKeyAfter}, WantFound: true, WantOutcomes: topicIsolationSet(3)},
 		{Name: "alias add through an alias in another casing: already a key, new, a duplicate", Op: TopicIsolationAliasAdd,
@@ -528,10 +531,10 @@ func TopicIsolationBotACoreAliasScript() []TopicIsolationStep {
 			}},
 		{Name: "usage after the alias adds", Op: TopicIsolationUsage, WantTopics: 2, WantValues: 4 + over},
 		{Name: "status owner block after the alias adds", Op: TopicIsolationStatusOwner,
-			WantTopicsStatus: isoAliasStatus(aliasBytes)},
+			WantTopicsStatus: p.isoAliasStatus(aliasBytes)},
 		{Name: "alias add refused at the storage cap: the usage it reports is bot A's alone", Op: TopicIsolationAliasAdd, Key: companion,
 			Aliases: []string{isoKeyBefore}, Caps: isoCaps(TopicsConfigKeyMaxStorageBytes, topicAliasTinyStorage),
-			WantRefusal: core.TopicCapStorageError(isoAliasStatus(aliasBytes).BytesUsed, topicAliasTinyStorage)},
+			WantRefusal: core.TopicCapStorageError(p.isoAliasStatus(aliasBytes).BytesUsed, topicAliasTinyStorage)},
 		{Name: "alias remove: the display key and a key only bot B's Topic holds", Op: TopicIsolationAliasRemove, Key: TopicAliasWombat,
 			Aliases: []string{companion, isoKeyBefore}, WantFound: true,
 			WantOutcomes: []string{core.TopicOutcomeNotSet, core.TopicOutcomeNotSet}},
@@ -554,14 +557,14 @@ func TopicIsolationBotACoreAliasScript() []TopicIsolationStep {
 			Aliases: []string{isoKeyBefore}, WantOutcomes: []string{core.TopicOutcomeNotSet}},
 		{Name: "usage after the alias removes", Op: TopicIsolationUsage, WantTopics: 2, WantValues: 4 + over},
 		{Name: "status owner block after the alias removes", Op: TopicIsolationStatusOwner,
-			WantTopicsStatus: isoAliasStatus(aliasBytes - int64(len(companion)))},
+			WantTopicsStatus: p.isoAliasStatus(aliasBytes - int64(len(companion)))},
 	}...)
 }
 
 // isoAliasStatus is isoACoreStatus with extra key bytes (the aliases written,
 // less the keys removed).
-func isoAliasStatus(extra int64) *availability.TopicsOwnerStatus {
-	s := *isoACoreStatus()
+func (p topicIsolationPopulation) isoAliasStatus(extra int64) *availability.TopicsOwnerStatus {
+	s := *p.isoACoreStatus()
 	s.BytesUsed += extra
 	return &s
 }
@@ -571,8 +574,8 @@ func isoAliasStatus(extra int64) *availability.TopicsOwnerStatus {
 // aliases on bot B's companion Topic, and the alias bot A adds second on bot
 // B's multi-value Topic, so bot A's alias adds would meet a conflict, a fold
 // or a search hit if they reached bot B's rows.
-func TopicIsolationBotBAliasScript() []TopicIsolationStep {
-	b := TopicIsolationBotBScript()
+func (p topicIsolationPopulation) TopicIsolationBotBAliasScript() []TopicIsolationStep {
+	b := p.TopicIsolationBotBScript()
 	capKeys := TopicAddCapKeys()
 	last := len(b) - 1
 	out := append([]TopicIsolationStep{}, b[:last]...)
@@ -586,19 +589,19 @@ func TopicIsolationBotBAliasScript() []TopicIsolationStep {
 }
 
 // TopicIsolationBotAMergeScript extends the existing alias script with a
-// collapse, merged/not_found states and the deferred move's reads.
-func TopicIsolationBotAMergeScript() []TopicIsolationStep {
-	vals := isoACoreValues()
+// collapse, merged/not_found states and final reads.
+func (p topicIsolationPopulation) TopicIsolationBotAMergeScript() []TopicIsolationStep {
+	vals := p.isoACoreValues()
 	keys := []string{TopicAliasWombat, TopicAliasPlatypus, isoKeyAfter, TopicAliasCapybara, TopicKeyAccented}
-	status := *isoAliasStatus(int64(len(TopicAliasWombat) + len(TopicAliasPlatypus) + len(isoKeyAfter) + len(TopicAliasCapybara) - len(TopicAddCapKeys()[1])))
+	status := *p.isoAliasStatus(int64(len(TopicAliasWombat) + len(TopicAliasPlatypus) + len(isoKeyAfter) + len(TopicAliasCapybara) - len(TopicAddCapKeys()[1])))
 	status.TopicsUsed--
 	status.ValuesUsed--
 	status.NotYetSearchable--
 	status.BytesUsed -= int64(len(isoValue1))
-	return append(TopicIsolationBotACoreAliasScript(), []TopicIsolationStep{
+	return append(p.TopicIsolationBotACoreAliasScript(), []TopicIsolationStep{
 		{Name: "merge missing other-owner key", Op: TopicIsolationMerge, Key: keys[0], FromKey: isoKeyBefore, WantMerge: &core.TopicMergeResult{Outcome: core.TopicOutcomeNotFound, Missing: core.TopicMissingFromKey}},
 		{Name: "merge aliases of same Topic", Op: TopicIsolationMerge, Key: keys[0], FromKey: keys[1], WantMerge: &core.TopicMergeResult{Outcome: core.TopicOutcomeMerged}},
-		{Name: "merge with collapse and deferred placement", Op: TopicIsolationMerge, Key: keys[0], FromKey: TopicKeyAccented, WantMerge: &core.TopicMergeResult{Outcome: core.TopicOutcomeMerged}},
+		{Name: "merge with collapse", Op: TopicIsolationMerge, Key: keys[0], FromKey: TopicKeyAccented, WantMerge: &core.TopicMergeResult{Outcome: core.TopicOutcomeMerged}},
 		{Name: "merged usage", Op: TopicIsolationUsage, WantTopics: 1, WantValues: int64(len(vals))},
 		{Name: "merged list", Op: TopicIsolationListChain, K: 1, WantPages: 1, WantItems: []string{TopicListItem(keys[0], keys[1:], int64(len(vals)))}},
 		{Name: "merged owner status", Op: TopicIsolationStatusOwner, WantTopicsStatus: &status},
@@ -621,8 +624,8 @@ func TopicIsolationEmbeddingSearchSteps() []TopicIsolationStep {
 // TopicIsolationBotAModelRecordedScript is the same mutation/status script
 // for a deployment with a current Topic model and no vectors yet. The default
 // semantic step answers an empty page; the older no-model script still refuses.
-func TopicIsolationBotAModelRecordedScript() []TopicIsolationStep {
-	steps := TopicIsolationBotAMergeScript()
+func (p topicIsolationPopulation) TopicIsolationBotAModelRecordedScript() []TopicIsolationStep {
+	steps := p.TopicIsolationBotAMergeScript()
 	for i := range steps {
 		if steps[i].WantRefusal == core.ErrTopicEmbedderUnavailable {
 			steps[i].WantRefusal = nil
@@ -634,9 +637,9 @@ func TopicIsolationBotAModelRecordedScript() []TopicIsolationStep {
 
 // TopicIsolationDrainedHits is bot A's complete final semantic population
 // from the mutation script, before the appended semantic world is added.
-func TopicIsolationDrainedHits() []TopicSearchHit {
-	out := make([]TopicSearchHit, 0, len(isoACoreValues()))
-	for _, v := range isoACoreValues() {
+func (p topicIsolationPopulation) TopicIsolationDrainedHits() []TopicSearchHit {
+	out := make([]TopicSearchHit, 0, len(p.isoACoreValues()))
+	for _, v := range p.isoACoreValues() {
 		out = append(out, TopicSearchHit{DisplayKey: TopicAliasWombat, Value: v})
 	}
 	return out
@@ -645,8 +648,8 @@ func TopicIsolationDrainedHits() []TopicSearchHit {
 // TopicIsolationBotADrainedScript keeps the same mutations and exact owner
 // figures once serve owns embedding. The default-mode search uses the single
 // companion value; appended semantic reads cover every Topic and both owners.
-func TopicIsolationBotADrainedScript() []TopicIsolationStep {
-	steps := TopicIsolationBotAModelRecordedScript()
+func (p topicIsolationPopulation) TopicIsolationBotADrainedScript() []TopicIsolationStep {
+	steps := p.TopicIsolationBotAModelRecordedScript()
 	for i := range steps {
 		if steps[i].WantTopicsStatus != nil {
 			v := *steps[i].WantTopicsStatus
@@ -687,3 +690,64 @@ func TopicIsolationBoundedSteps(steps []TopicIsolationStep) []TopicIsolationStep
 }
 
 func topicIsolationSet(n int) []string { return TopicOutcomes(core.TopicOutcomeSet, n) }
+
+// topicIsolationPopulation sizes the shared script and all of its exact oracles.
+type topicIsolationPopulation int
+
+// TopicIsolationBotAScript returns A's add/read script at the full population.
+func TopicIsolationBotAScript() []TopicIsolationStep {
+	return topicIsolationPopulation(TopicStoreOverThreshold).TopicIsolationBotAScript()
+}
+
+// TopicIsolationBotACoreScript extends A's full script with remove/delete.
+func TopicIsolationBotACoreScript() []TopicIsolationStep {
+	return topicIsolationPopulation(TopicStoreOverThreshold).TopicIsolationBotACoreScript()
+}
+
+// TopicIsolationBotACoreSearchScript adds the full lexical search transcript.
+func TopicIsolationBotACoreSearchScript() []TopicIsolationStep {
+	return topicIsolationPopulation(TopicStoreOverThreshold).TopicIsolationBotACoreSearchScript()
+}
+
+// TopicIsolationBotBScript returns B's full interfering population and checks.
+func TopicIsolationBotBScript() []TopicIsolationStep {
+	return topicIsolationPopulation(TopicStoreOverThreshold).TopicIsolationBotBScript()
+}
+
+// TopicIsolationBotACoreAliasScript adds alias changes to A's full transcript.
+func TopicIsolationBotACoreAliasScript() []TopicIsolationStep {
+	return topicIsolationPopulation(TopicStoreOverThreshold).TopicIsolationBotACoreAliasScript()
+}
+
+// TopicIsolationBotBAliasScript includes B's overlapping keys and aliases.
+func TopicIsolationBotBAliasScript() []TopicIsolationStep {
+	return topicIsolationPopulation(TopicStoreOverThreshold).TopicIsolationBotBAliasScript()
+}
+
+// TopicIsolationBotAMergeScript adds merge states to A's full transcript.
+func TopicIsolationBotAMergeScript() []TopicIsolationStep {
+	return topicIsolationPopulation(TopicStoreOverThreshold).TopicIsolationBotAMergeScript()
+}
+
+// TopicIsolationBotAModelRecordedScript expects a model without vectors yet.
+func TopicIsolationBotAModelRecordedScript() []TopicIsolationStep {
+	return topicIsolationPopulation(TopicStoreOverThreshold).TopicIsolationBotAModelRecordedScript()
+}
+
+// TopicIsolationDrainedHits gives the full transcript's final semantic rows.
+func TopicIsolationDrainedHits() []TopicSearchHit {
+	return topicIsolationPopulation(TopicStoreOverThreshold).TopicIsolationDrainedHits()
+}
+
+// TopicIsolationBotADrainedScript expects the full population's worker drain.
+func TopicIsolationBotADrainedScript() []TopicIsolationStep {
+	return topicIsolationPopulation(TopicStoreOverThreshold).TopicIsolationBotADrainedScript()
+}
+
+// TopicIsolationAcceptanceScripts keeps every isolation step, four get pages,
+// and budget-ending search chains with just more than the search budget.
+// Core callers retain the full store-threshold population.
+func TopicIsolationAcceptanceScripts() (a, b []TopicIsolationStep, hits []TopicSearchHit) {
+	p := topicIsolationPopulation(core.DefaultMaxTotal + 1)
+	return p.TopicIsolationBotADrainedScript(), p.TopicIsolationBotBAliasScript(), p.TopicIsolationDrainedHits()
+}

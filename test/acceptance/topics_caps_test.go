@@ -850,11 +850,11 @@ func capMixedRace(t *testing.T) {
 	ctx := t.Context()
 	d := kvStart(t, nil)
 	bot := kvBot(d)
-	const seeded, fresh = 8, 8
+	seeded, fresh := testkit.TopicMixedRacePopulation()
 	keys := testkit.TopicAddKeys(seeded + fresh)
 	seedValues := []string{testkit.TopicAddValueFirst, testkit.TopicAddValueSecond}
-	for i, k := range keys[:seeded] {
-		kvAddOn(t, ctx, d, capSurface(i), topicAddReq(k, seedValues...))
+	for _, k := range keys[:seeded] {
+		kvAddOn(t, ctx, d, testkit.StatusSurfaceMCP, topicAddReq(k, seedValues...))
 	}
 
 	// Each seeded Topic is deleted while a new value is added to the odd
@@ -1326,15 +1326,28 @@ func TestTopicsCaps_MergeBoundAndLoweredCaps(t *testing.T) {
 			t.Run(fmt.Sprintf("caps-%d/accepted-%v", i, accepted), func(t *testing.T) {
 				t.Parallel()
 				results := map[string]testkit.TopicResult{}
+				var d *testkit.MatrixDeployment
+				var before []string
+				sc := testkit.TopicMergeBoundScenario(accepted)
+				start := func(t *testing.T) {
+					t.Helper()
+					vis := testkit.VisibilityWithMembershipMaxAge(testkit.PosterFilterMembershipMaxAge)
+					d = testkit.StartStatusDeployment(t, testkit.MatrixOptions{NoStart: true, Visibility: &vis, TopicsConfig: cfg})
+					testkit.SeedTopicMergeBoundState(t, d.StateDir, testkit.RosterBotFresh.Poster, sc)
+					d.Start(t)
+					before = bulkSnapshot(t, t.Context(), d, kvBot(d), sc.IntoKeys[0], sc.FromKeys[0])
+				}
+				if !accepted {
+					// The parent owns the refused world's lifetime across both
+					// surface subtests. Each attempt must leave it unchanged.
+					start(t)
+				}
 				for _, surface := range amSurfaces {
 					t.Run(surface, func(t *testing.T) {
 						ctx := t.Context()
-						vis := testkit.VisibilityWithMembershipMaxAge(testkit.PosterFilterMembershipMaxAge)
-						d := testkit.StartStatusDeployment(t, testkit.MatrixOptions{NoStart: true, Visibility: &vis, TopicsConfig: cfg})
-						sc := testkit.TopicMergeBoundScenario(accepted)
-						testkit.SeedTopicMergeBoundState(t, d.StateDir, testkit.RosterBotFresh.Poster, sc)
-						d.Start(t)
-						before := bulkSnapshot(t, ctx, d, kvBot(d), sc.IntoKeys[0], sc.FromKeys[0])
+						if accepted {
+							start(t)
+						}
 						got := amMergeOn(t, d, surface, sc.IntoKeys[0], sc.FromKeys[0])
 						results[surface] = got
 						if accepted {
@@ -1344,7 +1357,7 @@ func TestTopicsCaps_MergeBoundAndLoweredCaps(t *testing.T) {
 							amRefusedOn(t, "over merge bound", got, core.TopicMergeBoundError(sc.Size))
 							requireSnapshot(t, "refused merge", bulkSnapshot(t, ctx, d, kvBot(d), sc.IntoKeys[0], sc.FromKeys[0]), before)
 						}
-						testkit.WaitTopicCleanupDone(t, d.StateDir)
+						bulkWaitSettled(t, d)
 						testkit.CheckTopicConsistency(t, d.StateDir)
 					})
 				}

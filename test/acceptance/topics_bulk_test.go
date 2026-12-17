@@ -93,7 +93,7 @@ func requireUsage(t *testing.T, ctx context.Context, d *testkit.MatrixDeployment
 
 // requireBulkRecord reads the merged transaction record of every process of
 // d and requires the launchers' checks to pass (row budget and the rest of
-// the limits, 150 ms spacing), holds recorded on every committed
+// the limits, configured spacing), holds recorded on every committed
 // transaction, and at least staging committed staging batches and one publish.
 func requireBulkRecord(t *testing.T, d *testkit.MatrixDeployment, staging int) {
 	t.Helper()
@@ -108,7 +108,7 @@ func requireBulkRecord(t *testing.T, d *testkit.MatrixDeployment, staging int) {
 	if err := testkit.CheckTopicTxLimits(recs); err != nil {
 		t.Errorf("row budget and limits over the merged record: %v", err)
 	}
-	if err := testkit.CheckTopicTxSpacing(recs); err != nil {
+	if err := testkit.CheckTopicTxSpacing(recs, testkit.TopicBatchSpacingForEnv(d.Env)); err != nil {
 		t.Errorf("batch spacing over the merged record: %v", err)
 	}
 	var batches, publishes int
@@ -570,14 +570,14 @@ func bulkNoBatchFor(t *testing.T, path string, window time.Duration) {
 const bulkHoldWindow = worker.DefaultTopicCleanupPollInterval + store.TopicBatchSpacing
 
 // bulkCheckRecord requires the row budget and the rest of the limits and the
-// 150 ms spacing across every process to hold over recs. The write-lock hold
+// configured spacing (150 ms by default) across every process to hold over recs. The write-lock hold
 // is logged, not asserted: the untagged tier asserts no latency.
-func bulkCheckRecord(t *testing.T, recs []store.TopicTxStats) {
+func bulkCheckRecord(t *testing.T, recs []store.TopicTxStats, spacing ...time.Duration) {
 	t.Helper()
 	if err := testkit.CheckTopicTxLimits(recs); err != nil {
 		t.Errorf("row budget and limits over the merged record: %v", err)
 	}
-	if err := testkit.CheckTopicTxSpacing(recs); err != nil {
+	if err := testkit.CheckTopicTxSpacing(recs, spacing...); err != nil {
 		t.Errorf("batch spacing over the merged record: %v", err)
 	}
 	t.Logf("Topic transaction record: %d records, CheckTopicTxHolds: %v", len(recs), testkit.CheckTopicTxHolds(recs))
@@ -587,13 +587,13 @@ func bulkCheckRecord(t *testing.T, recs []store.TopicTxStats) {
 // launchers' checks (limits and spacing across every process) to pass and
 // at least sweeps committed expired-lease sweeps and one committed clean-up
 // batch in it. It returns the record.
-func requireCleanupRecord(t *testing.T, path string, sweeps int) []store.TopicTxStats {
+func requireCleanupRecord(t *testing.T, path string, sweeps int, spacing ...time.Duration) []store.TopicTxStats {
 	t.Helper()
 	recs, err := testkit.ReadTopicTxLog(path)
 	if err != nil {
 		t.Fatalf("read the Topic transaction record: %v", err)
 	}
-	bulkCheckRecord(t, recs)
+	bulkCheckRecord(t, recs, spacing...)
 	if got := bulkCommitted(recs, store.TopicTxCleanup); got < 1 {
 		t.Errorf("the merged record holds %d committed clean-up batches; want at least 1", got)
 	}
@@ -727,7 +727,7 @@ func TestTopicsBulk_KilledServeMidCleanupIsFinishedByTheNextServe(t *testing.T) 
 	t.Cleanup(func() { testkit.ReleaseTopicCleanupHold(t, hold) })
 	key := testkit.TopicKeyPlaceholder
 	vals := testkit.TopicBulkValues(bulkCleanupBatches*testkit.TopicStoreAtThreshold, 0)
-	d := bulkSeeded(t, []testkit.TopicCoreSeed{{Key: key, Values: vals}}, testkit.TopicCleanupHoldEnv(hold))
+	d := bulkSeeded(t, []testkit.TopicCoreSeed{{Key: key, Values: vals}}, testkit.TopicCleanupHoldEnv(hold), testkit.TopicBatchSpacingEnv(testkit.TopicServedBatchSpacing))
 	bot := d.Caller(testkit.RosterBotFresh)
 	txLog := testkit.TopicTxLogPath(d.Env)
 	res := d.TopicOn(t, ctx, testkit.StatusSurfaceMCP, topicDeleteReq(key), bot)
@@ -760,7 +760,7 @@ func TestTopicsBulk_KilledServeMidCleanupIsFinishedByTheNextServe(t *testing.T) 
 	testkit.CheckTopicConsistency(t, d.StateDir)
 	requireUsage(t, ctx, d, bot, "usage after clean-up", want)
 	requireKeyFree(t, ctx, d, bot, key)
-	recs := requireCleanupRecord(t, txLog, 0)
+	recs := requireCleanupRecord(t, txLog, 0, testkit.TopicBatchSpacingForEnv(d.Env))
 	if got := bulkCommitted(recs, store.TopicTxCleanup); got <= killedAfter {
 		t.Errorf("the restarted serve committed no clean-up batch: %d in all, %d before the kill", got, killedAfter)
 	}
@@ -933,7 +933,21 @@ func bulkRemovedOf(n int) core.TopicRemoveResult {
 // still agree on every page, and every value remains in the snapshot.
 func bulkSnapshot(t *testing.T, ctx context.Context, d *testkit.MatrixDeployment, bot testkit.SurfaceCaller, keys ...string) []string {
 	t.Helper()
+	return bulkObserve(t, ctx, d, bot, keys...).lines
+}
+
+type bulkObservation struct {
+	lines []string
+	gets  map[string][]testkit.TopicResult
+	usage core.TopicUsageResult
+}
+
+// bulkObserve keeps the decoded reads beside their exact transcript so a
+// held-state test can inspect the same samples without reopening the CLI.
+func bulkObserve(t *testing.T, ctx context.Context, d *testkit.MatrixDeployment, bot testkit.SurfaceCaller, keys ...string) bulkObservation {
+	t.Helper()
 	var out []string
+	observed := bulkObservation{gets: map[string][]testkit.TopicResult{}}
 	add := func(what string, pages []testkit.TopicResult) {
 		for i, p := range pages {
 			text, rejected, _, err := testkit.TopicCanonical(p)
@@ -944,7 +958,9 @@ func bulkSnapshot(t *testing.T, ctx context.Context, d *testkit.MatrixDeployment
 		}
 	}
 	for _, k := range keys {
-		add("get "+k, kvChain(t, ctx, d, bulkMergeGet(k), bot))
+		pages := kvChain(t, ctx, d, bulkMergeGet(k), bot)
+		observed.gets[k] = pages
+		add("get "+k, pages)
 	}
 	list := testkit.TopicRequest{Op: testkit.TopicOpList, K: testkit.TopicKArg(core.MaxK), MaxTotal: testkit.TopicMaxTotalArg(math.MaxInt64)}
 	add("list", kvChain(t, ctx, d, list, bot))
@@ -953,7 +969,12 @@ func bulkSnapshot(t *testing.T, ctx context.Context, d *testkit.MatrixDeployment
 		t.Errorf("usage: %v", err)
 	}
 	add("usage", []testkit.TopicResult{usage[testkit.StatusSurfaceCLI]})
-	return out
+	if usage[testkit.StatusSurfaceCLI].Usage == nil {
+		t.Fatal("snapshot usage has no result")
+	}
+	observed.usage = *usage[testkit.StatusSurfaceCLI].Usage
+	observed.lines = out
+	return observed
 }
 
 // requireSnapshot fails t unless got is exactly want.
@@ -1762,6 +1783,12 @@ func TestTopicsBulk_MergeRoutesAndDeferredReads(t *testing.T) {
 	t.Parallel()
 	for _, count := range []int{testkit.TopicMergeUnderLimit, testkit.TopicMergeAtLimit, testkit.TopicMergeOverLimit} {
 		for _, collapse := range []bool{false, true} {
+			// Pure collapse is already read-bound below the live-source
+			// threshold; keep that route and above-threshold collapse. The
+			// move cases still exercise every exact source-count boundary.
+			if collapse && count == testkit.TopicMergeAtLimit {
+				continue
+			}
 			t.Run(fmt.Sprintf("source-%d/collapse-%v", count, collapse), func(t *testing.T) {
 				t.Parallel()
 				results := map[string]testkit.TopicResult{}
@@ -1785,17 +1812,17 @@ func TestTopicsBulk_MergeRoutesAndDeferredReads(t *testing.T) {
 						got := amMergeOn(t, d, surface, keys[0].Written, keys[1].Written)
 						results[surface] = got
 						requireCanonical(t, "merge route", got, core.TopicMergeResult{Outcome: core.TopicOutcomeMerged})
-						kvRequireItems(t, "whole merged get chain", kvChain(t, ctx, d, bulkMergeGet(keys[1].Written), kvBot(d)), testkit.TopicItemStrings(want))
 						heldStatus := bulkMergeStatus(t, d, wantStatus)
-						held := bulkSnapshot(t, ctx, d, kvBot(d), keys[0].Written, keys[1].Written)
-						usage := kvUsage(t, ctx, d)
-						bulkOwnerStatus(t, ctx, d, kvBot(d), "while deferred", usage)
+						held := bulkObserve(t, ctx, d, kvBot(d), keys[0].Written, keys[1].Written)
+						kvRequireItems(t, "whole merged get chain", held.gets[keys[1].Written], testkit.TopicItemStrings(want))
+						if held.usage.TopicsUsed != wantStatus.TopicsUsed || held.usage.ValuesUsed != wantStatus.ValuesUsed || held.usage.BytesUsed != wantStatus.BytesUsed {
+							t.Errorf("held usage %+v differs from the exact owner status %+v", held.usage, wantStatus)
+						}
 						kvRequireSearch(t, ctx, d, "lexical while deferred", testkit.TopicStoreValueWord(), keys[1].Written, kvHits("", testkit.TopicItemStrings(want)...)...)
 						testkit.ReleaseTopicCleanupHold(t, hold)
 						testkit.WaitTopicCleanupDone(t, d.StateDir)
 						requireSnapshot(t, "whole status Topic block after completion", bulkMergeStatus(t, d, wantStatus), heldStatus)
-						requireSnapshot(t, "after merge completion", bulkSnapshot(t, ctx, d, kvBot(d), keys[0].Written, keys[1].Written), held)
-						bulkOwnerStatus(t, ctx, d, kvBot(d), "after completion", usage)
+						requireSnapshot(t, "after merge completion", bulkSnapshot(t, ctx, d, kvBot(d), keys[0].Written, keys[1].Written), held.lines)
 						kvRequireSearch(t, ctx, d, "lexical after completion", testkit.TopicStoreValueWord(), keys[1].Written, kvHits("", testkit.TopicItemStrings(want)...)...)
 						testkit.CheckTopicConsistency(t, d.StateDir)
 					})

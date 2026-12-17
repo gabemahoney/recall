@@ -35,6 +35,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -94,6 +95,11 @@ type Store struct {
 	// leaseTTL is the owner lease period RECALL_TOPIC_LEASE_TTL_MS set at
 	// Open; zero means the default (topic_lease.go).
 	leaseTTL time.Duration
+
+	// Test-only duration overrides, captured at writable Open. Zero keeps
+	// the production defaults; read-only handles never read these seams.
+	topicBatchSpacing time.Duration
+	topicRetryInitial time.Duration
 }
 
 // Clock is the time source used by write paths that need attached-at,
@@ -255,7 +261,11 @@ func Open(stateDir string) (*Store, error) {
 		return nil, err
 	}
 
-	return &Store{db: db, dbPath: dbPath, txLog: openTopicTxLog(), leaseTTL: leaseTTLFromEnv()}, nil
+	return &Store{
+		db: db, dbPath: dbPath, txLog: openTopicTxLog(), leaseTTL: leaseTTLFromEnv(),
+		topicBatchSpacing: ResolveTopicBatchSpacing(os.Getenv(TopicBatchSpacingEnvVar)),
+		topicRetryInitial: topicDurationMS(os.Getenv(TopicRetryInitialEnvVar), topicRetryInitialDelay),
+	}, nil
 }
 
 // lockContentionCodes are the SQLite result codes of lock contention,

@@ -381,9 +381,13 @@ phase-end write gains no exemption.
 
 ## 15. Batch spacing
 
-A Topic or Cutover Purge batch changes nothing unless `TopicBatchSpacing`
-has passed since the previous one, in any process, ended. Each batch records its end
-in the one batch-spacing record as its last write, just before commit. One record
+The interval below is the production default. Tests may explicitly shorten
+it through the [timing seam](../operator/serve.md#test-seams), following the
+[test pacing rules](../guides/test-writing-topics.md#waits-holds-and-clocks).
+
+A Topic or Cutover Purge batch changes nothing unless at least 150 ms
+(`TopicBatchSpacing`) has passed since the previous one, in any process, ended.
+Each batch records its end in the one batch-spacing record as its last write, just before commit. One record
 serves every Topic owner and connector purge, so any one's batches can delay
 another's by the spacing. See [§13](#13-the-row-budget) for purge accounting.
 

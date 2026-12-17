@@ -24,6 +24,8 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"os"
+	"strconv"
 	"sync"
 	"time"
 
@@ -39,10 +41,24 @@ const (
 	TopicEmbedMaxBytes  = 65_536
 	// DefaultTopicEmbedPollInterval also caps a configured poll interval.
 	DefaultTopicEmbedPollInterval = time.Second
-	// TopicReembedCheckInterval is fixed; the worker clock drives it even
+	// TopicReembedCheckInterval is the default; the worker clock drives it even
 	// while the embedder is unavailable or a batch is waiting at the gate.
 	TopicReembedCheckInterval = 10 * time.Second
 )
+
+// TopicReembedCheckEnvVar is a test-only shortening of the phase-check
+// interval. NewTopicEmbed reads it once: positive whole milliseconds no
+// larger than TopicReembedCheckInterval replace the default; empty,
+// malformed, nonpositive and larger values keep it. Operators leave it unset.
+const TopicReembedCheckEnvVar = "RECALL_TOPIC_REEMBED_CHECK_MS"
+
+func topicReembedCheckIntervalFromEnv() time.Duration {
+	n, err := strconv.ParseInt(os.Getenv(TopicReembedCheckEnvVar), 10, 64)
+	if err != nil || n <= 0 || n > TopicReembedCheckInterval.Milliseconds() {
+		return TopicReembedCheckInterval
+	}
+	return time.Duration(n) * time.Millisecond
+}
 
 // TopicEmbedClass describes a call, before any value is charged.
 type TopicEmbedClass string
@@ -118,16 +134,17 @@ type TopicEmbedStats struct {
 // synchronous and must not run concurrently with Start or another Round.
 // Lifecycle methods are safe together.
 type TopicEmbed struct {
-	store        *store.Store
-	embedder     core.Embedder
-	gate         *embedgate.Gate
-	clock        Clock
-	pollInterval time.Duration
-	log          io.Writer
-	wake         <-chan struct{}
-	paused       bool
-	reprobeDelay time.Duration
-	logMu        sync.Mutex
+	store         *store.Store
+	embedder      core.Embedder
+	gate          *embedgate.Gate
+	clock         Clock
+	pollInterval  time.Duration
+	checkInterval time.Duration
+	log           io.Writer
+	wake          <-chan struct{}
+	paused        bool
+	reprobeDelay  time.Duration
+	logMu         sync.Mutex
 
 	lifeMu  sync.Mutex
 	started bool
@@ -150,7 +167,8 @@ func NewTopicEmbed(opts TopicEmbedOptions) (*TopicEmbed, error) {
 		opts.PollInterval = DefaultTopicEmbedPollInterval
 	}
 	return &TopicEmbed{store: opts.Store, embedder: opts.Embedder, gate: opts.Gate,
-		clock: opts.Clock, pollInterval: opts.PollInterval, log: opts.Log, wake: opts.Wake}, nil
+		clock: opts.Clock, pollInterval: opts.PollInterval, checkInterval: topicReembedCheckIntervalFromEnv(),
+		log: opts.Log, wake: opts.Wake}, nil
 }
 
 // Round selects and attempts one bounded prefix. It never sleeps for probe
@@ -456,7 +474,7 @@ func (w *TopicEmbed) Start(ctx context.Context) error {
 		checkDone := make(chan struct{})
 		go func() {
 			defer close(checkDone)
-			next := w.clock.Now().Add(TopicReembedCheckInterval)
+			next := w.clock.Now().Add(w.checkInterval)
 			for ctx.Err() == nil {
 				w.clock.Sleep(ctx, next.Sub(w.clock.Now()))
 				if ctx.Err() != nil {
@@ -465,9 +483,9 @@ func (w *TopicEmbed) Start(ctx context.Context) error {
 				if _, err := w.Check(ctx); err != nil && ctx.Err() == nil {
 					w.logf("phase_check_failed", 1)
 				}
-				next = next.Add(TopicReembedCheckInterval)
+				next = next.Add(w.checkInterval)
 				if now := w.clock.Now(); !next.After(now) {
-					next = now.Add(TopicReembedCheckInterval)
+					next = now.Add(w.checkInterval)
 				}
 			}
 		}()

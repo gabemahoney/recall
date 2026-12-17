@@ -287,10 +287,12 @@ recall's checklist for reviewing test changes. Writing conventions live in
       caller's public `awaiting_reembed`, and `WaitTopicReembedded` uses exact
       public phase counts as described
       in [test-writing-topics.md](test-writing-topics.md#waits-holds-and-clocks). Check whole served
-      phase coverage and its single top-level failed-retry backoff exception
+      phase coverage and its short-timer failed-retry case
       there; phase status partitions belong in store tests, audience and
       mapping in core. Retry due times use the store clock; outage re-probe
-      delays use the worker clock in process. No worker-pause
+      delays use the worker clock in process. Timing overrides require
+      explicit child opt-in and matching record checks; release, fairness
+      and CLI contention measurements keep production spacing. No worker-pause
       seam; hold pending with CLI before serve, fake TEI outage or the fake's
       existing pause seam (`NewTopicEmbedPause` owns its files and release),
       and show failure through the refusal marker. Check the

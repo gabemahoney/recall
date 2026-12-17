@@ -295,9 +295,9 @@ const (
 	TopicTxConnectorPurgeState TopicTxKind = "connector_purge_state"
 )
 
-// IsBatch reports whether the kind is a batch transaction, kept
-// TopicBatchSpacing apart from the previous one. A publish is a batch and a
-// visible commit; a release, embedding-state reconciliation, read-only
+// IsBatch reports whether the kind is a batch transaction, kept the batch
+// spacing (TopicBatchSpacing by default) apart from the previous one. A
+// publish is a batch and a visible commit; a release, embedding-state reconciliation, read-only
 // background checks and seeding are neither.
 func (k TopicTxKind) IsBatch() bool {
 	switch k {

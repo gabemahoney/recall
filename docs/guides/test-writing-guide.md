@@ -407,6 +407,17 @@ and failure details; exit status is 0 or 1 respectively. Setting
 The [integration runner recipe](../../deploy/jobsched/integration/README.md)
 creates a clone and prints a scheduler submission command.
 
+For selected integration tests, append `--run PATTERN`, repeated `--package
+PACKAGE` options, or both to `make-context.sh`. A pattern alone searches
+`./...`; packages alone run every test in those packages with the integration
+tag. `--count N` repeats selected tests (default 1). These jobs are named
+`recall-integration-targeted-<sha>`, run only the selection against the scratch
+server, and finish with `RECALL-INTEGRATION-TARGETED: PASS` or
+`RECALL-INTEGRATION-TARGETED: FAIL; go test exit N`, preserving Go's status.
+They use the same timeout override, skip the fixed probes and ignore
+`RECALL_GATE_PROBES_ONLY`. A targeted pass does not satisfy the full integration
+gate; omit selection options to retain the full suite and its verdict.
+
 Both full runners print a compact TSV block between
 `RECALL-TEST-TIMINGS-BEGIN` and `RECALL-TEST-TIMINGS-END` in `run.log`,
 before the final verdict. `jobsched results <job-id>` locates the log.

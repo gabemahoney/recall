@@ -425,6 +425,7 @@ func StartVisibilityMatrix(tb testing.TB, opts MatrixOptions) *MatrixDeployment 
 // nothing.
 func newMatrixDeployment(tb testing.TB, tmpl *matrixTemplate, queryLog, sourceGone bool) *MatrixDeployment {
 	tb.Helper()
+	d := &MatrixDeployment{}
 	stateDir := tb.TempDir()
 	if err := writeTree(stateDir, tmpl.files); err != nil {
 		tb.Fatalf("testkit: visibility matrix: copy prepared state directory: %v", err)
@@ -441,13 +442,13 @@ func newMatrixDeployment(tb testing.TB, tmpl *matrixTemplate, queryLog, sourceGo
 	}
 	env = append(env, secrets.Env...)
 	if !topicTxLogSet(env) {
-		env = append(env, topicTxLogEntry(tb))
+		env = append(env, topicTxLogEntry(tb, func() time.Duration { return TopicBatchSpacingForEnv(d.Env) }))
 	}
 	cli, err := NewCLIOnlyHarness(stateDir, env)
 	if err != nil {
 		tb.Fatalf("testkit: visibility matrix: %v", err)
 	}
-	d := &MatrixDeployment{
+	*d = MatrixDeployment{
 		StateDir:    stateDir,
 		SourcePath:  filepath.Join(tb.TempDir(), jsonlSourceFile),
 		Env:         env,
@@ -1264,16 +1265,22 @@ func (d *MatrixDeployment) TopicPages(tb testing.TB, ctx context.Context, req To
 // SetEnv adds entries to Env, for serve's next start and every CLI child
 // from now on (a later entry for a name wins over the harness's own). It
 // fails tb while serve runs.
+// Batch spacing may change only before the first committed Topic batch;
+// restarts keep one interval for the merged transaction record.
 func (d *MatrixDeployment) SetEnv(tb testing.TB, entries ...string) {
 	tb.Helper()
 	if d.Serve != nil {
 		tb.Fatalf("testkit: visibility matrix: SetEnv: serve is running")
 	}
-	d.Env = append(slices.Clone(d.Env), entries...)
-	cli, err := NewCLIOnlyHarness(d.StateDir, d.Env)
+	env := append(slices.Clone(d.Env), entries...)
+	if err := checkTopicLogSpacingChange(d.Env, env); err != nil {
+		tb.Fatalf("testkit: visibility matrix: SetEnv: %v", err)
+	}
+	cli, err := NewCLIOnlyHarness(d.StateDir, env)
 	if err != nil {
 		tb.Fatalf("testkit: visibility matrix: SetEnv: %v", err)
 	}
+	d.Env = env
 	d.CLI = cli
 }
 
