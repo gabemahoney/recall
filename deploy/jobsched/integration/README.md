@@ -21,9 +21,22 @@ and no remote, at
 `<checkout parent>/.scratch/jobctx/recall-jobctx-integration-<sha>-<unique>`.
 Each invocation creates a new context, including on the same commit. Append
 `--context-dir DIR` to choose a location explicitly; it must not already exist.
+Existing `.scratch` and `jobctx` parents must be directories, not symlinks;
+use `--context-dir DIR` to choose another location.
 Uncommitted changes are excluded. Keep the context until the job starts,
-then remove that context directory; never stage scratch contexts. Use a
-checkout outside another job context so scratch clones cannot nest.
+then run the cleanup command printed on stderr:
+
+```sh
+bash <checkout>/deploy/jobsched/integration/make-context.sh --cleanup <context>
+```
+
+Cleanup removes only a context marked by this recipe. Default contexts must
+also have the generated basename under `.scratch/jobctx`; cleanup removes
+those two parents only when empty, stopping there. Explicit `--context-dir`
+contexts keep their caller-chosen parents. Failed preparation removes its
+context and any empty default parents it created. Never stage scratch
+contexts. Use a checkout outside another job context so scratch clones cannot
+nest.
 
 Submission uses the Dockerfile and runner from the cloned revision, with
 `--network off`, 16 GiB, 4 CPUs, `--bot BOT`, `--notify all`
