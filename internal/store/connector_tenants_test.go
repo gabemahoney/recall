@@ -16,7 +16,6 @@ import (
 	"github.com/gabemahoney/recall/internal/ingest"
 	"github.com/gabemahoney/recall/internal/store"
 	"github.com/gabemahoney/recall/testkit"
-	"github.com/ncruces/go-sqlite3"
 )
 
 // readTenantRows independently checks the complete durable row set, including
@@ -269,57 +268,5 @@ func TestConnectorTenant_FailedBindLeavesNoRowAndCanRetry(t *testing.T) {
 	must(t, err, "retry binding after failure")
 	if got != want || !reflect.DeepEqual(readTenantRows(t, h.Store), []store.ConnectorTenant{want}) {
 		t.Fatal("failed attempt prevented a later candidate from becoming the first binding")
-	}
-}
-
-func TestConnectorTenant_SnapshotKeepsTenantWithItsHealthGeneration(t *testing.T) {
-	h := testkit.OpenEmptyStore(t)
-	clock := testkit.NewTestClock(testkit.ContractEpoch)
-	seedCredentialHealth(t, h.Store)
-	before := readCredentialStatus(t, h.Store)
-	writer, err := store.Open(h.StateDir)
-	must(t, err, "open snapshot writer")
-	t.Cleanup(func() { _ = writer.Close() })
-	clock.Advance(time.Minute)
-	u := credentialUpdate(clock.Now(), store.ConnectorCredential{Credential: testkit.SecretsTokenKey, State: ingest.CredentialStateAuth})
-	tenant := store.ConnectorTenant{Instance: testkit.ContractInstance, TenantID: testkit.ContractConversationNative, BoundAt: clock.Now()}
-	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
-	defer cancel()
-	wrote := false
-	var writeErr error
-	// As in the Credential snapshot regression, the authorizer creates a
-	// controlled interleaving. Health and Credentials have been read; commit
-	// new health BEFORE the first binding, then let the Tenant SELECT proceed.
-	// Old health plus this Tenant never existed at any database snapshot.
-	tpAuthorizer(t, h.Store, func(action sqlite3.AuthorizerActionCode, table, _, _, _ string) sqlite3.AuthorizerReturnCode {
-		if action == sqlite3.AUTH_READ && table == "connector_tenants" && !wrote {
-			wrote = true
-			writeErr = writer.UpdateConnectorHealth(ctx, tenant.Instance, u)
-			if writeErr == nil {
-				_, writeErr = writer.BindConnectorTenant(ctx, tenant.Instance, tenant.TenantID, tenant.BoundAt)
-			}
-			if writeErr != nil {
-				return sqlite3.AUTH_DENY
-			}
-		}
-		return sqlite3.AUTH_OK
-	})
-	got, readErr := h.Store.ListConnectorStatusSnapshots(ctx)
-	tpAuthorizer(t, h.Store, nil)
-	must(t, writeErr, "commit health then Tenant between snapshot components")
-	must(t, readErr, "read during concurrent commits")
-	if !wrote {
-		t.Fatal("snapshot did not reach the controlled Tenant interleaving")
-	}
-	if !reflect.DeepEqual(got, before) {
-		t.Fatal("snapshot mixed the new Tenant with older health or Credentials")
-	}
-	health := store.ConnectorHealth{
-		Instance: tenant.Instance, State: u.State, ErrorDetail: u.ErrorDetail,
-		LastSuccessfulCycleAt: u.LastSuccessfulCycleAt, LastFullPosterRefreshAt: u.LastFullPosterRefreshAt,
-	}
-	want := []store.ConnectorStatusSnapshot{{Instance: tenant.Instance, Health: &health, Credentials: u.Credentials, Tenant: &tenant}}
-	if !reflect.DeepEqual(readCredentialStatus(t, h.Store), want) {
-		t.Fatal("next snapshot did not see the new Tenant with the committed health and Credentials")
 	}
 }

@@ -82,13 +82,11 @@ table, the owner's value lexical index and the vector table. The purge counts
 `item_conversation_counts`, `connector_thread_state`, `service_metadata`,
 `conversation_ingest_state`, `memberships`, `membership_snapshots` and
 `conversations`, plus message vectors under the existing `vectors` class.
-The rows outside the budget are the bookkeeping rows, named by a closed set in
-the transaction wrapper (the owner record, at most two Topic records, the stage
-and lease records, the embedding state, the batch-spacing record, the key rows
-of at most two Topics, the owner-index creation, `connector_purges` and
-`connector_purge_conversations`), and the key documents, the only rows of the
-owner's key index. Message rows never count as purge bookkeeping. The constants
-are defined only in `internal/store/topic_txrecord.go`.
+The rows outside the budget are the closed `TopicBookkeeping` set in
+[`internal/store/topic_txrecord.go`](../../internal/store/topic_txrecord.go)
+and the key documents, the only rows of the owner's key index. Message rows
+never count as purge bookkeeping. Purge deletion batches count message data;
+bookkeeping-only lifecycle transitions do not delete it.
 
 **Why.** SQLite has one write lock, and a message query writes its query-log row
 synchronously, so a Topic transaction that held the lock for long would delay

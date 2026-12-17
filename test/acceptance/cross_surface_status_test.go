@@ -115,6 +115,8 @@ package acceptance
 //
 // Reader health: configured order, safe identity and failure notes, degraded
 // ingest through healthy peers, and removal/restart across the status surfaces.
+// Server errors in every Reader stop ingest even after a recent success, while
+// the same stored public-channel items remain queryable through CLI and MCP.
 // Raw connector samples reject the retired DM-list warning, including null or
 // empty values, for every caller. The existing roster and bridge cases reuse
 // these checks on CLI JSON and HTTP/stdio text and structured content; the CLI
@@ -2562,6 +2564,7 @@ func prepareSlackBandServe(t *testing.T, env []string) (*testkit.SlackServe, tim
 		Instance: []testkit.SlackInstanceOption{
 			testkit.SlackThreadHorizon(horizon), testkit.SlackThreadRereadWindow(reread),
 			testkit.SlackRescan(testkit.ConnectorsSlackRescanWindow, testkit.ConnectorsSlackRescanPeriod),
+			testkit.SlackCycleInterval(dmListWarningCycleInterval),
 		},
 		Clock: clock,
 	}})
@@ -2757,9 +2760,10 @@ func TestStatus_CrossSurfaceSlackHealth(t *testing.T) {
 // Retained for the shared stdio status case: a long interval keeps reads stable.
 const dmListWarningCycleInterval = 10 * time.Minute
 
-// Reader failures affect ingest health without disclosing credentials. A
-// healthy peer keeps ingesting; after configuration removes it and its duplicate,
-// all remaining Readers fail while query status stays operational.
+// Reader failures affect ingest health without disclosing credentials. A healthy
+// peer keeps ingesting; server errors in every Reader stop ingest immediately but
+// preserve stored-item queries. Reordering, disabled mode and removal retain the
+// same status rules, including the auth verdict once only auth failures remain.
 func TestStatus_CrossSurfaceSlackReaders(t *testing.T) {
 	t.Parallel()
 	const foreign = "foreign_reader"
@@ -2803,8 +2807,9 @@ func TestStatus_CrossSurfaceSlackReaders(t *testing.T) {
 		{Key: testkit.SecretsUnusedKey, State: testkit.CredentialStateDuplicate, PosterID: testkit.SlackPosterID(fakeslack.UserBot), DuplicateOf: testkit.SecretsTokenKeyOther},
 		{Key: foreign, State: testkit.CredentialStateTenantMismatch},
 	}
-	check := func(t *testing.T, state string, want []availability.ConnectorCredentialStatus, failing int) {
+	check := func(t *testing.T, state string, want []availability.ConnectorCredentialStatus, failing int, wantQuery, wantIngest availability.PathStatus) availability.ConnectorStatus {
 		t.Helper()
+		var entry availability.ConnectorStatus
 		// Exact named counters prove the served cycle has finished writing
 		// its reports/counts; the long interval then keeps every surface still.
 		waitSlackEntry(t, t.Context(), srv, callers[0].caller, "settled Reader reports and counts", func(e availability.ConnectorStatus) bool {
@@ -2835,37 +2840,140 @@ func TestStatus_CrossSurfaceSlackReaders(t *testing.T) {
 				}
 				st := assertSlackStatus(t, t.Context(), srv, c, v)
 				if c.admin {
+					entry = st.Connectors[0]
 					for _, reader := range want {
 						if counts := requestCountsOf(t, st, testkit.ConnectorsInstanceWork, reader.Key); !maps.Equal(counts, srv.Fake.TokenCounts(reader.Key)) {
 							t.Fatalf("Reader %s counts differ from the named fake counters", reader.Key)
 						}
 					}
 				}
-				if st.Query.State != availability.StateOperational || st.Query.Reason != "" {
-					t.Fatalf("Reader failures blocked query: %+v", st.Query)
-				}
-				wantIngest := availability.PathStatus{State: availability.StateOperational}
-				if state == string(ingest.ClassAuth) {
-					wantIngest = availability.PathStatus{State: availability.StateNotOperational, Reason: testkit.ConnectorReasonAuth(testkit.ConnectorsInstanceWork)}
+				if st.Query != wantQuery {
+					t.Fatalf("query = %+v, want %+v", st.Query, wantQuery)
 				}
 				if st.Ingest != wantIngest {
 					t.Fatalf("ingest = %+v, want %+v", st.Ingest, wantIngest)
 				}
 			})
 		}
+		return entry
 	}
-	t.Run("healthy peer keeps ingest operational", func(t *testing.T) { check(t, testkit.ConnectorStateDegraded, readers, 2) })
+	operational := availability.PathStatus{State: availability.StateOperational}
+	var successful availability.ConnectorStatus
+	t.Run("healthy peer keeps ingest operational", func(t *testing.T) {
+		successful = check(t, testkit.ConnectorStateDegraded, readers, 2, operational, operational)
+	})
+	if successful.LastSuccessfulCycleAt == nil {
+		t.Fatal("premise: the healthy peer recorded no successful cycle")
+	}
+	// Retain the exact population before the outage. Browse reads singleton
+	// items, so background chunking and embedding cannot change these pages.
+	wantItems := map[int64]string{}
+	for _, item := range sh.Items(t) {
+		if item.Scope == fakeslack.ChannelPublic {
+			wantItems[item.ID] = item.Text
+		}
+	}
+	if len(wantItems) == 0 {
+		t.Fatal("premise: no stored public-channel items before the server errors")
+	}
+	browse := func(t *testing.T) {
+		t.Helper()
+		for _, c := range callers[:2] { // admin and the existing public-channel member
+			req := testkit.SurfaceRequest{Mode: "browse", Source: testkit.ConnectorsInstanceWork,
+				Scope: fakeslack.ChannelPublic, K: new(len(wantItems)), Caller: c.caller}
+			// Reuse the Slack query walker on this same harness: the rendered
+			// page-size cap may require cursors even when k covers every item.
+			// It scans raw output/errors and checks parity on every page.
+			pages := slackDMWalkBoth(t, t.Context(), &slackDMDeployment{sh: sh, srv: srv}, req)
+			got := map[int64]string{}
+			count := 0
+			for _, page := range pages {
+				for _, item := range page.Results {
+					if item.Source != req.Source || item.Scope != req.Scope || len(item.Constituents) != 1 {
+						t.Fatal("browse returned an item outside the stored public-channel population")
+					}
+					got[item.Constituents[0].ItemID] = item.Text
+					count++
+				}
+			}
+			if count != len(wantItems) || !maps.Equal(got, wantItems) || pages[len(pages)-1].NextCursor != nil {
+				t.Fatalf("%s browse returned %d items across %d pages; want exactly the %d pre-outage items", c.name, count, len(pages), len(wantItems))
+			}
+			t.Logf("%s browse preserved %d existing items across %d CLI/MCP pages", c.name, count, len(pages))
+		}
+		slackDMNoSecrets(t, sh, "serve output after browse", srv.Output.String())
+	}
+
+	// Fail auth.test with HTTP server errors even for duplicate/foreign Readers:
+	// each must acquire a recorded non-auth Failing state on the next restart.
+	var failedReaders []availability.ConnectorCredentialStatus
+	for _, reader := range readers {
+		srv.Fake.SetTokenFault(t, reader.Key, fakeslack.MethodAuthTest, "",
+			fakeslack.TokenFault{Status: http.StatusServiceUnavailable, Error: fakeslack.ErrInternal})
+		failedReaders = append(failedReaders, availability.ConnectorCredentialStatus{
+			Key: reader.Key, State: string(ingest.CredentialStateSourceUnavailable)})
+	}
+	beforeRequests := len(srv.Fake.Requests())
+	beforeAuth = authCounts()
+	if err := srv.Restart(t); err != nil {
+		t.Fatal(err)
+	}
+	checkOutage := func(t *testing.T) {
+		t.Helper()
+		state := string(ingest.ClassSourceUnavailable)
+		entry := check(t, state, failedReaders, len(failedReaders), operational, availability.PathStatus{
+			State:  availability.StateNotOperational,
+			Reason: availability.FormatConnectorAllCredentialsFailingReason(testkit.ConnectorsInstanceWork, state),
+		})
+		seen := map[string]int{}
+		for _, request := range srv.Fake.Requests()[beforeRequests:] {
+			if request.Method != fakeslack.MethodAuthTest || request.Status != http.StatusServiceUnavailable {
+				t.Fatal("outage premise: every new Reader request must receive the server error")
+			}
+			seen[request.TokenName]++
+		}
+		if len(seen) != len(failedReaders) {
+			t.Fatal("outage premise: not every configured Reader received a server error")
+		}
+		for _, reader := range failedReaders {
+			if seen[reader.Key] == 0 || seen[reader.Key] != srv.Fake.TokenCount(reader.Key, fakeslack.MethodAuthTest)-beforeAuth[reader.Key] {
+				t.Fatal("outage premise: server-error requests differ from named counters")
+			}
+		}
+		browse(t)
+		// Check after all status/query samples: the old stale-only rule must
+		// not explain any verdict, and no failed cycle may replace success.
+		if entry.LastSuccessfulCycleAt == nil || !entry.LastSuccessfulCycleAt.Equal(*successful.LastSuccessfulCycleAt) ||
+			time.Since(*entry.LastSuccessfulCycleAt) < 0 || time.Since(*entry.LastSuccessfulCycleAt) >= availability.ConnectorStaleAfter {
+			t.Fatal("outage premise: retained last success must still be less than five minutes old")
+		}
+	}
+	t.Run("all Readers have server errors after a recent success", checkOutage)
 
 	// Reorder Readers and disable visibility. Reader details remain admin-only,
 	// and configuration order wins over report order after the restart.
 	testkit.VisibilityDisabled().Write(t, srv.StateDir)
+	beforeRequests = len(srv.Fake.Requests())
 	beforeAuth = authCounts()
 	if err := srv.RestartWithInstance(t, testkit.SlackReaders(foreign, testkit.SecretsTokenKey, testkit.SecretsTokenKeyOther, testkit.SecretsUnusedKey),
 		testkit.SlackCycleInterval(dmListWarningCycleInterval), testkit.SlackThreadHorizon(slackStatusHorizon), testkit.SlackThreadRereadWindow(slackStatusReread)); err != nil {
 		t.Fatal(err)
 	}
 	readers = []availability.ConnectorCredentialStatus{readers[3], readers[1], readers[0], readers[2]}
-	t.Run("disabled and reordered", func(t *testing.T) { check(t, testkit.ConnectorStateDegraded, readers, 2) })
+	failedReaders = []availability.ConnectorCredentialStatus{failedReaders[3], failedReaders[1], failedReaders[0], failedReaders[2]}
+	t.Run("server errors disabled and reordered", checkOutage)
+	for _, reader := range readers {
+		srv.Fake.ClearTokenFault(t, reader.Key, fakeslack.MethodAuthTest, "")
+	}
+	srv.Fake.SetTokenFault(t, testkit.SecretsTokenKey, fakeslack.MethodAuthTest, "",
+		fakeslack.TokenFault{Error: "missing_scope", Needed: sh.ReaderTokens[testkit.SecretsTokenKey].Reveal()})
+	beforeAuth = authCounts()
+	if err := srv.Restart(t); err != nil {
+		t.Fatal(err)
+	}
+	t.Run("disabled and reordered", func(t *testing.T) {
+		check(t, testkit.ConnectorStateDegraded, readers, 2, operational, operational)
+	})
 
 	// Historical counts and reports for the removed healthy and duplicate keys
 	// cannot add them back to the current configuration's list.
@@ -2875,7 +2983,8 @@ func TestStatus_CrossSurfaceSlackReaders(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Run("all remaining Readers fail", func(t *testing.T) {
-		check(t, string(ingest.ClassAuth), []availability.ConnectorCredentialStatus{readers[1], readers[0]}, 2)
+		check(t, string(ingest.ClassAuth), []availability.ConnectorCredentialStatus{readers[1], readers[0]}, 2, operational,
+			availability.PathStatus{State: availability.StateNotOperational, Reason: testkit.ConnectorReasonAuth(testkit.ConnectorsInstanceWork)})
 	})
 }
 

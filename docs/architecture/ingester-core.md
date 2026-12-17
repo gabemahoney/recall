@@ -370,8 +370,9 @@ data.
   health; the first cycle that meets none, or a successful panic health
   write, clears it.
 - **No cursor moves past data not fetched.**
-- **Not an ingest-path failure by itself**, unless no cycle succeeds within 5
-  minutes.
+- **Not an ingest-path failure by itself.** Preserved reports and cycle
+  timestamps still follow the
+  [ingest-path rules](ingester-serve.md#the-ingest-path-rules).
 
 ### Request accounting
 

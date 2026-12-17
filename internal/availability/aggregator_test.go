@@ -22,8 +22,10 @@ package availability_test
 // It also pins AggregateConnectors, connector rules applied
 // on top of Aggregate's result, on a fixed clock: the 5-minute rule on
 // both sides of its boundary, the never-succeeded case (no startup
-// grace), auth, the error classes and backfilling that leave the ingest
-// path operational, two instances, precedence against the existing
+// grace), auth before all configured Credentials failing (duplicate peers
+// allowed, unrecorded peers block total failure), then staleness. Partial failures and
+// credential-free non-auth errors stay operational inside the window. It
+// also covers replacement reports, two instances, precedence against the existing
 // conditions, the no-ingest-source reason (which the connector rules
 // never replace), the health block's content (the
 // rate-limited flag, thread windows, rescan window and period and
@@ -698,9 +700,13 @@ func healthyStatus() availability.Status {
 }
 
 // connRec is a recorded instance whose last successful cycle ended ago
-// before connNow; a negative ago means no cycle ever succeeded.
-func connRec(name, state string, ago time.Duration) availability.ConnectorHealthRecord {
+// before connNow; a negative ago means no cycle ever succeeded. Credentials
+// are the configured list joined to recorded reports; nil means no Credentials.
+func connRec(name, state string, ago time.Duration, credentials ...availability.ConnectorCredentialStatus) availability.ConnectorHealthRecord {
 	rec := availability.ConnectorHealthRecord{Name: name, Recorded: true, State: state}
+	if credentials != nil {
+		rec.Credentials = &credentials
+	}
 	if ago >= 0 {
 		rec.LastSuccessfulCycleAt = connNow.Add(-ago)
 	}
@@ -733,13 +739,27 @@ func notOperational(reason string) availability.PathStatus {
 func TestAggregateConnectors_HealthMatrix(t *testing.T) {
 	t.Parallel()
 	stale := availability.ConnectorStaleAfter
+	failed := availability.ConnectorCredentialStatus{Key: testkit.SecretsTokenKey, State: string(ingest.CredentialStateMalformedSource)}
+	failedPeer := availability.ConnectorCredentialStatus{Key: testkit.SecretsTokenKeyOther, State: string(ingest.CredentialStateSourceUnavailable)}
+	duplicate := availability.ConnectorCredentialStatus{Key: testkit.SecretsTokenKeyOther, State: string(ingest.CredentialStateDuplicate), DuplicateOf: failed.Key}
+	unrecorded := availability.ConnectorCredentialStatus{Key: testkit.SecretsTokenKeyOther}
+	ok := availability.ConnectorCredentialStatus{Key: testkit.SecretsTokenKeyOther, State: string(ingest.CredentialStateOK)}
 	cases := []struct {
 		name       string
 		records    []availability.ConnectorHealthRecord
 		wantIngest availability.PathStatus
 	}{
 		{"healthy_instance", []availability.ConnectorHealthRecord{connRec(instWork, availability.ConnectorStateOK, time.Minute)}, operational},
-		{"recent_degraded_is_operational", []availability.ConnectorHealthRecord{connRec(instWork, availability.ConnectorStateDegraded, time.Minute)}, operational},
+		{"recent_degraded_with_partial_failure_is_operational", []availability.ConnectorHealthRecord{connRec(instWork, availability.ConnectorStateDegraded, time.Minute, failed, ok)}, operational},
+		{"all_credentials_failing_inside_window", []availability.ConnectorHealthRecord{connRec(instWork, stateMalformedSource, time.Minute, failed, failedPeer)},
+			notOperational(availability.FormatConnectorAllCredentialsFailingReason(instWork, stateMalformedSource))},
+		{"failing_credential_with_duplicate_peer", []availability.ConnectorHealthRecord{connRec(instWork, stateMalformedSource, time.Minute, failed, duplicate)},
+			notOperational(availability.FormatConnectorAllCredentialsFailingReason(instWork, stateMalformedSource))},
+		{"unrecorded_credential_blocks_total_failure", []availability.ConnectorHealthRecord{connRec(instWork, stateMalformedSource, time.Minute, unrecorded, failed)}, operational},
+		{"only_duplicates_are_not_a_failure", []availability.ConnectorHealthRecord{connRec(instWork, stateMalformedSource, time.Minute, duplicate)}, operational},
+		{"empty_credential_list_is_not_a_failure", []availability.ConnectorHealthRecord{connRec(instWork, stateMalformedSource, time.Minute, []availability.ConnectorCredentialStatus{}...)}, operational},
+		{"all_credentials_failing_precedes_staleness", []availability.ConnectorHealthRecord{connRec(instWork, stateMalformedSource, stale+time.Second, failed)},
+			notOperational(availability.FormatConnectorAllCredentialsFailingReason(instWork, stateMalformedSource))},
 		{"stale_degraded_is_not_operational", []availability.ConnectorHealthRecord{connRec(instWork, availability.ConnectorStateDegraded, stale+time.Second)},
 			notOperational(availability.FormatConnectorStaleReason(instWork, availability.ConnectorStateDegraded))},
 		{"degraded_peer_does_not_hide_auth", []availability.ConnectorHealthRecord{
@@ -759,16 +779,16 @@ func TestAggregateConnectors_HealthMatrix(t *testing.T) {
 		{"enabled_with_no_recorded_health_no_grace",
 			[]availability.ConnectorHealthRecord{unrecordedRec(instWork)},
 			notOperational(availability.FormatConnectorStaleReason(instWork, ""))},
-		{"recorded_but_never_succeeded",
+		{"credential_free_recorded_but_never_succeeded",
 			[]availability.ConnectorHealthRecord{connRec(instWork, stateMalformedSource, neverSucceeded)},
 			notOperational(availability.FormatConnectorStaleReason(instWork, stateMalformedSource))},
 		{"auth_error_despite_recent_success",
 			[]availability.ConnectorHealthRecord{connRec(instWork, stateAuth, time.Minute)},
 			notOperational(availability.FormatConnectorAuthReason(instWork))},
-		{"auth_error_and_stale_names_auth",
-			[]availability.ConnectorHealthRecord{connRec(instWork, stateAuth, stale+time.Hour)},
+		{"auth_precedes_all_credentials_failing_and_staleness",
+			[]availability.ConnectorHealthRecord{connRec(instWork, stateAuth, stale+time.Hour, failed, duplicate)},
 			notOperational(availability.FormatConnectorAuthReason(instWork))},
-		{"malformed_source_inside_window_stays_operational", []availability.ConnectorHealthRecord{connRec(instWork, stateMalformedSource, time.Minute)}, operational},
+		{"credential_free_malformed_source_inside_window_stays_operational", []availability.ConnectorHealthRecord{connRec(instWork, stateMalformedSource, time.Minute)}, operational},
 		{"rate_limited_inside_window_stays_operational", []availability.ConnectorHealthRecord{connRec(instWork, stateRateLimited, time.Minute)}, operational},
 		{"backfilling_inside_window_stays_operational", []availability.ConnectorHealthRecord{connRec(instWork, availability.ConnectorStateBackfilling, stale)}, operational},
 		{"backfilling_outside_window_is_stale",
@@ -803,10 +823,37 @@ func TestAggregateConnectors_HealthMatrix(t *testing.T) {
 			if got.Query != operational {
 				t.Fatalf("Query = %+v, want operational: the connector rules never touch the query path", got.Query)
 			}
+			if reason, refuse := availability.IngestRefusalReason(got); refuse || reason != "" {
+				t.Fatalf("IngestRefusalReason = (%q, %t), want no refusal for connector health", reason, refuse)
+			}
 			if len(got.Connectors) != len(tc.records) {
 				t.Fatalf("Connectors has %d entries, want one per record (%d)", len(got.Connectors), len(tc.records))
 			}
 		})
+	}
+}
+
+// A later report that is neither failing nor duplicate ends the outage, even
+// while its peer still fails and the last successful cycle is unchanged.
+func TestAggregateConnectors_ReplacementReportsEndTotalFailure(t *testing.T) {
+	t.Parallel()
+	credentials := []availability.ConnectorCredentialStatus{
+		{Key: testkit.SecretsTokenKey, State: string(ingest.CredentialStateSourceUnavailable)},
+		{Key: testkit.SecretsTokenKeyOther, State: string(ingest.CredentialStateInternal)},
+	}
+	rec := connRec(instWork, stateConversationUnavailable, time.Minute, credentials...)
+	for _, step := range []struct {
+		state ingest.CredentialState
+		want  availability.PathStatus
+	}{
+		{ingest.CredentialStateInternal, notOperational(availability.FormatConnectorAllCredentialsFailingReason(instWork, rec.State))},
+		{ingest.CredentialStateRateLimited, operational},
+	} {
+		credentials[1].State = string(step.state)
+		got := availability.AggregateConnectors(healthyStatus(), connResult(rec))
+		if got.Ingest != step.want || got.Query != operational {
+			t.Fatalf("replacement state %s: Ingest = %+v, Query = %+v; want %+v, %+v", step.state, got.Ingest, got.Query, step.want, operational)
+		}
 	}
 }
 
@@ -864,6 +911,8 @@ func TestAggregateConnectors_ExistingConditionsKeepTheirReasons(t *testing.T) {
 	upgrade := availability.FormatUpgradeReason(availability.UpgradeProgress{InProgress: true, Done: 1, Total: 4})
 	authFault := connRec(instWork, stateAuth, time.Minute)
 	staleFault := unrecordedRec(instWork)
+	credentialFault := connRec(instWork, stateMalformedSource, time.Minute,
+		availability.ConnectorCredentialStatus{Key: testkit.SecretsTokenKey, State: string(ingest.CredentialStateMalformedSource)})
 	healthy := connRec(instWork, availability.ConnectorStateOK, time.Minute)
 	cases := []struct {
 		name                  string
@@ -877,6 +926,9 @@ func TestAggregateConnectors_ExistingConditionsKeepTheirReasons(t *testing.T) {
 		{"off_with_auth",
 			availability.Aggregate(upResult(), downResult(availability.ReasonEmbedderDown), downResult(availability.ReasonChunkerDown), upResult(), noUpgrade(), true),
 			authFault, operational, notOperational(availability.FormatConnectorAuthReason(instWork))},
+		{"off_with_all_credentials_failing",
+			availability.Aggregate(upResult(), downResult(availability.ReasonEmbedderDown), downResult(availability.ReasonChunkerDown), upResult(), noUpgrade(), true),
+			credentialFault, operational, notOperational(availability.FormatConnectorAllCredentialsFailingReason(instWork, stateMalformedSource))},
 		{"off_with_stale",
 			availability.Aggregate(upResult(), downResult(availability.ReasonEmbedderDown), downResult(availability.ReasonChunkerDown), upResult(), noUpgrade(), true),
 			staleFault, operational, notOperational(availability.FormatConnectorStaleReason(instWork, ""))},
@@ -901,6 +953,9 @@ func TestAggregateConnectors_ExistingConditionsKeepTheirReasons(t *testing.T) {
 		{"no_ingest_source_with_stale",
 			availability.Aggregate(upResult(), upResult(), upResult(), downResult(availability.ReasonNoIngestSource), noUpgrade()),
 			staleFault, operational, notOperational(availability.ReasonNoIngestSource)},
+		{"no_ingest_source_with_all_credentials_failing",
+			availability.Aggregate(upResult(), upResult(), upResult(), downResult(availability.ReasonNoIngestSource), noUpgrade()),
+			credentialFault, operational, notOperational(availability.ReasonNoIngestSource)},
 		{"no_ingest_source_with_healthy_instances",
 			availability.Aggregate(upResult(), upResult(), upResult(), downResult(availability.ReasonNoIngestSource), noUpgrade()),
 			healthy, operational, notOperational(availability.ReasonNoIngestSource)},
@@ -1130,30 +1185,30 @@ func TestAggregateConnectors_RescanWindowAndPeriod(t *testing.T) {
 }
 
 // TestAggregateConnectors_ReasonNamesInstanceAndClass pins reason text: fixed text naming the instance and, when one is
-// recorded, its state, and never a conversation, even when the
-// instance's recorded class is conversation_unavailable.
+// recorded, its state, never private Credential fields or a conversation,
+// even when the instance's recorded class is conversation_unavailable.
 func TestAggregateConnectors_ReasonNamesInstanceAndClass(t *testing.T) {
 	t.Parallel()
 	stale := availability.ConnectorStaleAfter + time.Second
 	cases := []struct {
-		name      string
-		record    availability.ConnectorHealthRecord
-		wantClass string
+		name       string
+		record     availability.ConnectorHealthRecord
+		wantReason string
 	}{
-		{"auth", connRec(instWork, stateAuth, time.Minute), stateAuth},
-		{"stale_conversation_unavailable", connRec(instWork, stateConversationUnavailable, stale), stateConversationUnavailable},
-		{"stale_malformed_source", connRec(instWork, stateMalformedSource, stale), stateMalformedSource},
-		{"never_recorded", unrecordedRec(instWork), ""},
+		{"auth", connRec(instWork, stateAuth, time.Minute), availability.FormatConnectorAuthReason(instWork)},
+		{"stale_conversation_unavailable", connRec(instWork, stateConversationUnavailable, stale), availability.FormatConnectorStaleReason(instWork, stateConversationUnavailable)},
+		{"stale_malformed_source", connRec(instWork, stateMalformedSource, stale), availability.FormatConnectorStaleReason(instWork, stateMalformedSource)},
+		{"never_recorded", unrecordedRec(instWork), availability.FormatConnectorStaleReason(instWork, "")},
+		{"all_credentials_failing", connRec(instWork, stateConversationUnavailable, time.Minute,
+			availability.ConnectorCredentialStatus{Key: testkit.SecretsTokenKey, State: string(ingest.CredentialStateMissingScope), PosterID: testkit.ContractPosterID, NeededScope: "users:read"}),
+			`connector instance "` + instWork + `": all credentials failing (state ` + stateConversationUnavailable + `)`},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			reason := availability.AggregateConnectors(healthyStatus(), connResult(tc.record)).Ingest.Reason
-			if !strings.Contains(reason, `"`+instWork+`"`) {
-				t.Errorf("reason %q does not name instance %q", reason, instWork)
-			}
-			if tc.wantClass != "" && !strings.Contains(reason, tc.wantClass) {
-				t.Errorf("reason %q does not name class %q", reason, tc.wantClass)
+			if reason != tc.wantReason {
+				t.Errorf("reason = %q, want %q", reason, tc.wantReason)
 			}
 			for _, id := range testkit.AllJSONLIDLiterals {
 				if strings.Contains(reason, id) {

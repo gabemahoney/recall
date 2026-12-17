@@ -114,32 +114,32 @@ health precedence are in
   and serve's [`started_degraded` startup flag](../reference/surfaces.md#supervisor-block).
 - **Backfilling is healthy.** An instance reports `backfilling` while any of
   its conversations is still backfilling, unless a higher-priority state
-  applies. Backfill alone never
-  makes the ingest path `not_operational`: an instance with a recent
-  successful cycle is healthy whatever its backfill state.
+  applies. Backfill alone never makes the ingest path `not_operational`.
 - **Per-conversation progress is in the rows.** Each conversation a caller
   can see has a row whose `backfill` reads `in_progress` until its backfill
   reaches the present, then `complete`, with its fetched and stored counts
   ([Caller-scoped status](../reference/status-callers.md#caller-scoped-status)).
-- **Rate limited is healthy too.** An instance shows `rate_limited` (and
+- **Rate limits alone do not make ingest unavailable.** An instance shows `rate_limited` (and
   `"rate_limited": true`, kept under any state that outranks it) as soon as
   its source asks it to slow down, until a cycle meets no limit or panic
-  recovery clears the flag. The query path is unaffected. Slack's
-  [Reader states](#reader-states) explain hold recovery and its effect on
-  ingest staleness.
+  recovery clears the flag. The query path is unaffected. Preserved Credential
+  reports can still meet the [ingest-path rules](../architecture/ingester-serve.md#the-ingest-path-rules).
+  Slack's [Reader states](#reader-states) explain hold recovery.
 - **One unavailable conversation is healthy too.**
   A `conversation_unavailable` error is recorded on that conversation;
   it does not set the instance's health state or fail the cycle. Other
   conversations are still read.
 - **A recovered connector panic records `internal`**, if the health write
-  succeeds, preserving the last successful cycle. It does not itself make
-  the ingest path `not_operational`; the five-minute staleness rule still
-  applies. See
+  succeeds, preserving the last successful cycle and Credential reports.
+  A panic alone does not make ingest unavailable; the
+  [ingest-path rules](../architecture/ingester-serve.md#the-ingest-path-rules)
+  still apply to those records. See
   [fault containment](serve.md#shutdown-and-fault-containment) for logging
   and retry behavior.
-- **What does make the ingest path `not_operational`:** an enabled instance
-  in `auth` error, or one with no successful cycle within 5 minutes. The
-  texts are under [Reason strings](#reason-strings).
+- **What makes the ingest path `not_operational`:** the ordered
+  [ingest-path rules](../architecture/ingester-serve.md#the-ingest-path-rules)
+  cover auth, total Credential failure even inside five minutes of a success,
+  and staleness. The texts are under [Reason strings](#reason-strings).
 
 ### Reader states
 
@@ -180,8 +180,9 @@ all failures are credential states (`auth`, `missing_scope`, `tenant_mismatch`);
 otherwise it reports the
 first failing non-credential state in configuration order. That failure is
 kept through the cycle. Instance `auth` stops reading and uses the runner's
-five-minute retry wait; other instance failures use the existing
-five-minute stale-success rule. If an authentication retry itself meets a
+five-minute retry wait; other instance failures retry at the next cycle.
+The [ingest verdict](../architecture/ingester-serve.md#the-ingest-path-rules)
+is separate from this retry schedule. If an authentication retry itself meets a
 transient failure, the stopped runner retries at its next retry boundary.
 
 Each authentication reads that Reader's key afresh, so a correction is
@@ -370,7 +371,8 @@ independently of these path states.
 | No connector instance configured (open mode, a config error, or a connector deployment whose `connectors.yaml` lists no instance) | `operational` | `not_operational` — reason: `no ingest source configured` | Query is unaffected. Nothing ingests until an instance is declared in [`connectors.yaml`](connectors.md) (or, under a config error, the file is fixed) and serve restarts. A deployment with at least one instance configured, enabled or not, never reports it. |
 | Upgrade in progress | `not_operational` — reason: `upgrade in progress: re-embedded X of Y` | `not_operational` — reason: `upgrade in progress: re-embedded X of Y` | Counts once `total > 0`, for admin and open mode only ([Upgrade counts are admin-only](#upgrade-counts-are-admin-only)). |
 | Connector instance credentials refused (`auth`) | `operational` | `not_operational` — reason: `connector instance "<name>": auth error` | Indexed data stays queryable; the instance heals itself once the token is fixed ([Connector health and backfilling](#connector-health-and-backfilling)). |
-| Connector instance rate limited | `operational` | `operational`, unless no successful cycle within 5 minutes | Status shows `rate_limited` while the instance waits out the source's retry instruction ([Connector health and backfilling](#connector-health-and-backfilling)). |
+| All Readers failing under the [configured-Credential predicate](../architecture/ingester-serve.md#the-ingest-path-rules) | `operational` | `not_operational` immediately, even after a recent success | Auth takes precedence; otherwise the [all-credentials-failing reason](#reason-strings) applies. Indexed data keeps its existing caller and membership rules. |
+| Connector instance rate limited | `operational` | Determined by the [ingest-path rules](../architecture/ingester-serve.md#the-ingest-path-rules) | The limit alone does not make ingest unavailable; preserved Credential reports and the last success still apply ([Connector health and backfilling](#connector-health-and-backfilling)). |
 | SQLite unavailable | `not_operational` — reason: `database unavailable` | `not_operational` — reason: `database unavailable` | The status endpoint itself still answers even when the database is unreachable. Every Topic call is refused ([Topic availability](#topic-availability)). |
 
 ## Reason strings
@@ -387,6 +389,7 @@ The exact reason strings emitted are:
 | Upgrade in progress (no count yet, or counts withheld from the caller) | `upgrade in progress` |
 | Upgrade in progress (with count; admin and open mode only) | `upgrade in progress: re-embedded X of Y` |
 | Connector instance in auth error | `connector instance "<name>": auth error` |
+| Connector instance meeting the total Credential failure rule | `connector instance "<name>": all credentials failing (state <state>)` |
 | Connector instance with no successful cycle within 5 minutes, no health recorded | `connector instance "<name>": no successful cycle within 5 minutes` |
 | Connector instance with no successful cycle within 5 minutes, health recorded | `connector instance "<name>": no successful cycle within 5 minutes (state <state>)` |
 | Connector health could not be read | `connector health unavailable` |
@@ -399,10 +402,11 @@ embedder and chunker reasons while on, each name the ingest path before it.
 A deployment with at least one instance configured, enabled or not, never
 reports it.
 
-The four connector reasons apply to the ingest path only, in a connector
-deployment. The three per-instance reasons name enabled instances only;
+The connector reasons apply to the ingest path only, in a connector
+deployment. Per-instance reasons name enabled instances only;
 `<state>` is the instance's recorded state (see
 [Connector deployment status](../reference/status.md#connector-deployment-status)).
+They contain no Credential keys, identities or notes.
 `connector health unavailable` names no instance: the read of every enabled
 instance's health failed, timed out or panicked. The ingest path carries one
 reason, chosen in this order:
@@ -412,8 +416,10 @@ reason, chosen in this order:
    path.
 2. Otherwise `connector health unavailable`, when the read failed.
 3. Otherwise the first enabled instance, by name, that forces a reason. For
-   one instance, `auth error` wins over
-   `no successful cycle within 5 minutes`.
+   one instance, `auth error` wins over `all credentials failing`, which wins
+   over `no successful cycle within 5 minutes`; the
+   [ingest-path rules](../architecture/ingester-serve.md#the-ingest-path-rules)
+   define when each applies.
 
 These strings are identical across both surfaces (CLI, MCP). The
 query-refusal gate uses the same constants as the status surface, so

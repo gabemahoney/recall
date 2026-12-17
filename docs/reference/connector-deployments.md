@@ -215,14 +215,18 @@ horizon per instance.
 
 ### Edits and deletes older than the rescan window
 
-For a `kind: slack` instance, edits and deletes of messages older than the
-rescan window are never picked up. A trailing rescan re-reads each
+For a `kind: slack` instance, a trailing rescan re-reads each
 conversation's last `rescan_window` (7 days by default), messages and thread
 replies, once per `rescan_period` (15 minutes by default): an edit replaces the
 searchable text, and a message deleted at the source is deleted from recall.
 When [cycles fit their interval](../architecture/ingester-slack.md#cycle-timing),
 this normally takes the rescan period plus one `cycle_interval`, about
 17 minutes at the defaults. Status shows both settings per instance.
+
+The trailing rescan does not cover messages older than `rescan_window`.
+Outside it there is no general edit/delete scan; incidental
+[older-band re-delivery](../architecture/ingester-slack-history.md#older-band-fallback)
+can still apply edits.
 
 ### Replies to threads older than D
 

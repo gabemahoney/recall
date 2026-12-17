@@ -121,11 +121,12 @@ func catchUpProgressOf(db, embedder ProbeResult, upgrade UpgradeProbeResult, cat
 //     connector deployment with no enabled instance) leaves s unchanged.
 //   - The existing conditions keep their reasons and precedence: when
 //     the ingest path is already not operational, its reason stays.
-//   - Otherwise the first enabled instance, by name, that is in auth
-//     error (FormatConnectorAuthReason) or has had no successful cycle
-//     within ConnectorStaleAfter of r.Now, none recorded included
-//     (FormatConnectorStaleReason), makes the ingest path not
-//     operational. Within one instance auth is named first. Backfilling
+//   - Otherwise the first enabled instance, by name, that meets a rule
+//     makes the ingest path not operational. Within one instance the
+//     rules apply in order: auth error (FormatConnectorAuthReason), all
+//     configured Credentials failing (FormatConnectorAllCredentialsFailingReason),
+//     then no successful cycle within ConnectorStaleAfter of r.Now,
+//     none recorded included (FormatConnectorStaleReason). Backfilling
 //     or degraded alone never does.
 //   - A probe error leaves the block out and, unless an existing
 //     condition already holds, reports the ingest path not operational
@@ -219,10 +220,30 @@ func connectorStatusOf(rec ConnectorHealthRecord) ConnectorStatus {
 const connectorStateMalformedSource = "malformed_source"
 
 // connectorIngestReason returns the ingest reason one enabled instance
-// forces, or "" when it forces none.
+// forces, or "" when it forces none. It checks recorded auth first, then
+// the configured Credential reports, then staleness. The Credential rule
+// requires at least one Failing state and only Failing or duplicate peers;
+// missing reports and other states block it, regardless of the last success.
+// These records precede audience scoping; the reason names only the instance
+// and its recorded state, never private Credential details.
 func connectorIngestReason(rec ConnectorHealthRecord, now time.Time) string {
 	if rec.Recorded && rec.State == ConnectorStateAuth {
 		return FormatConnectorAuthReason(rec.Name)
+	}
+	if rec.Credentials != nil {
+		allFailing := false
+		for _, credential := range *rec.Credentials {
+			state := ingest.CredentialState(credential.State)
+			if state.Failing() {
+				allFailing = true
+			} else if state != ingest.CredentialStateDuplicate {
+				allFailing = false
+				break
+			}
+		}
+		if allFailing {
+			return FormatConnectorAllCredentialsFailingReason(rec.Name, rec.State)
+		}
 	}
 	if !rec.Recorded || rec.LastSuccessfulCycleAt.IsZero() || now.Sub(rec.LastSuccessfulCycleAt) > ConnectorStaleAfter {
 		state := ""

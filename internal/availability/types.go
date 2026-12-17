@@ -765,11 +765,12 @@ const (
 	ConnectorStateAuth = "auth"
 )
 
-// ConnectorStaleAfter is the 5-minute rule: an enabled instance
-// whose last successful cycle is older than this, or that has none
-// recorded, makes the ingest path not operational. There is no startup
-// grace: right after serve starts, the ingest path reads not
-// operational until each enabled instance's first successful cycle.
+// ConnectorStaleAfter is the fallback 5-minute rule, after auth and
+// all-credentials-failing: an enabled instance whose last successful cycle
+// is older than this, or that has none recorded, makes the ingest path not
+// operational. There is no startup grace: right after serve starts, the
+// ingest path reads not operational until each enabled instance's first
+// successful cycle.
 const ConnectorStaleAfter = 5 * time.Minute
 
 // DeploymentMode is the enforcement mode status reports. The zero value (open
@@ -1023,11 +1024,16 @@ const (
 
 // Connector ingest-path reasons. Fixed text that names the
 // instance and, where there is one, its state; never a conversation.
-// Callers format them with FormatConnectorAuthReason and
-// FormatConnectorStaleReason.
+// Callers format them with FormatConnectorAuthReason,
+// FormatConnectorAllCredentialsFailingReason and FormatConnectorStaleReason.
 const (
 	// ReasonConnectorAuthFormat: an enabled instance is in auth error.
 	ReasonConnectorAuthFormat = "connector instance %q: auth error"
+
+	// ReasonConnectorAllCredentialsFailingFormat: at least one configured
+	// Credential is Failing and every other one is Failing or duplicate.
+	// The second verb is the instance's recorded state.
+	ReasonConnectorAllCredentialsFailingFormat = "connector instance %q: all credentials failing (state %s)"
 
 	// ReasonConnectorStaleFormat: an enabled instance has no recorded
 	// state and no successful cycle (none has finished yet).
@@ -1044,6 +1050,13 @@ const (
 // instance in auth error.
 func FormatConnectorAuthReason(instance string) string {
 	return fmt.Sprintf(ReasonConnectorAuthFormat, instance)
+}
+
+// FormatConnectorAllCredentialsFailingReason renders the ingest reason when
+// all configured Credentials are failing. state is the instance's recorded
+// state, never a Credential's state or detail.
+func FormatConnectorAllCredentialsFailingReason(instance, state string) string {
+	return fmt.Sprintf(ReasonConnectorAllCredentialsFailingFormat, instance, state)
 }
 
 // FormatConnectorStaleReason renders the ingest reason for an enabled

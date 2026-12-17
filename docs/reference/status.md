@@ -169,17 +169,18 @@ Status carries the disabled-mode warning in its output, never on stderr.
 | **Admin secret**: `absent`, `rejected`, `insecure` or `present`; admin is enabled only in `present`. Never the secret or anything derived from it. What each state means is in [Secrets file states](../operator/secrets.md#secrets-file-states) | Every connector deployment and, on the CLI, under a config problem | `admin secret: <state>`, after the mode and config-problem lines |
 | **Connector health**: one entry per enabled instance, sorted by name (fields below) | A connector deployment with an enabled instance whose health could be read; omitted under a config problem | A `CONNECTOR` table before the supervisor block (`-` for an absent value), followed for admin by the Reader, request and Tenant/purge tables when applicable |
 
-In a connector deployment the ingest path is also `not_operational` when an
-enabled instance is in `auth` error, has had no successful cycle within 5
-minutes, or its health cannot be read. A recent successful cycle keeps ingest
-operational under `degraded`, `backfilling` or `rate_limited`.
-`degraded` means some Credentials are Failing while
-usable ones continue: the cycle succeeds and records no detail. Total Credential
-failure remains an instance-wide failure. The texts are in
+Connector health can also make ingest `not_operational`: auth precedes
+total Credential failure, then staleness; a failed health read has its own
+reason. The [ingest-path rules](../architecture/ingester-serve.md#the-ingest-path-rules)
+define the predicate and precedence. A recent successful partial failure
+(`degraded`) stays operational: usable Credentials continue and the cycle
+records no detail. Backfill and rate limits alone do not make ingest
+unavailable, but a recent success cannot override retained total-failure
+reports. The texts are in
 [Reason strings](../operator/availability.md#reason-strings).
 
-Instance `work` stopped at a malformed line 8 for more than 5 minutes, for a
-caller that declares nothing:
+Credential-free JSONL instance `work` stopped at a malformed line 8 for more
+than 5 minutes, for a caller that declares nothing:
 
 ```
 PATH    STATE            REASON

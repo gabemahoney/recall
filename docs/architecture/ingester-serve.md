@@ -236,28 +236,40 @@ caller's message reads cannot reach.
 
 ### The ingest-path rules
 
-In a connector deployment status reports the ingest path not operational
-when an enabled instance:
+In a connector deployment, each enabled instance makes the ingest path
+`not_operational` at the first matching rule:
 
-- **is in `auth` error**: `connector instance "<name>": auth error`; or
-- **has had no successful cycle within 5 minutes** of the status call
-  (strictly older is stale; none recorded counts as none; no startup grace):
-  `connector instance "<name>": no successful cycle within 5 minutes`, with
-  ` (state <state>)` when a row exists.
+1. **Its recorded instance state is `auth`.**
+2. **At least one configured Credential has a recorded Failing state, and
+   every other configured Credential is Failing or `duplicate`.** An
+   unrecorded state blocks this rule; an empty list or only duplicates cannot
+   meet it. It applies regardless of recent success.
+3. **It has no recorded successful cycle, or the last success is more than
+   5 minutes before the status call.** Exactly 5 minutes is within the
+   window; there is no startup grace.
 
-`degraded`, backfill and `rate_limited` never count by themselves: a recent
-degraded success leaves ingest operational. Disabled instances are ignored.
+Rule 2 uses stored reports until a later cycle replaces them with reports
+that no longer qualify. Rate marks, recovered-panic writes and auth waits
+preserve those reports. Instances without Credentials, including JSONL,
+can meet only rules 1 and 3. `degraded`, backfill and `rate_limited` alone
+never count: a recent successful partial failure stays operational.
+Disabled instances are ignored.
+
+This computation precedes admin-only scoping and feeds the shared core
+status for CLI and MCP, giving every audience the same ingest verdict,
+including in disabled mode. Exact texts are in
+[Reason strings](../operator/availability.md#reason-strings).
 
 - **Choosing the reason.** The existing conditions (upgrade window,
   database, embedder, chunker, no ingest source) take precedence; then the
-  first instance by name, `auth` before staleness.
+  first instance by name, using the rule order above.
 - **A failed health read** (error, timeout or panic) omits the block and,
   unless another condition holds, reports `connector health unavailable`.
 - **The 5-minute window is fixed**, so with a `cycle_interval` of 5 minutes
   or more a healthy instance reads not operational between cycles.
 - **Status only.** The query and ingest refusal gates never read connector
   health, so a failing instance never refuses a query, an annotate or another
-  instance's messages.
+  instance's messages. Only an upgrade closes the ingest write gate.
 
 ### The ingest-source signal
 
