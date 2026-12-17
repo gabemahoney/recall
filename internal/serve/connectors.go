@@ -107,6 +107,11 @@ type ConnectorInstanceSettings struct {
 	// SlackAuthWindow is the scheduler-owned auth.test window, shared by
 	// every Slack instance and retained through rebuilds. Nil for JSONL.
 	SlackAuthWindow *slackconn.AuthWindow
+
+	// SlackStartWait is the creation wait captured from SlackStartWaitEnvVar
+	// when the scheduler is built, retained through rebuilds. Zero keeps the
+	// production wait for directly constructed settings. Unused for JSONL.
+	SlackStartWait time.Duration
 }
 
 // ConnectorLoop is one instance's cycle loop. *connector.Runner
@@ -219,6 +224,7 @@ func NewConnectorScheduler(sink *core.IngestSink, cfg config.ConnectorsConfig, o
 	if err != nil {
 		return nil, fmt.Errorf("serve.NewConnectorScheduler: %w", err)
 	}
+	slackStartWait := slackStartWaitFromEnv()
 	for _, in := range cfg.Enabled() {
 		inst := ConnectorInstanceSettings{
 			Instance:      in,
@@ -232,6 +238,7 @@ func NewConnectorScheduler(sink *core.IngestSink, cfg config.ConnectorsConfig, o
 		}
 		if in.Kind == config.ConnectorKindSlack {
 			inst.SlackAuthWindow = authWindow
+			inst.SlackStartWait = slackStartWait
 		}
 		s.instances = append(s.instances, inst)
 	}
@@ -439,6 +446,7 @@ func newConnector(s ConnectorInstanceSettings, clock core.Clock) (ingest.Connect
 				BaseURL:    s.BaseURL,
 				Clock:      clock,
 				AuthWindow: s.SlackAuthWindow,
+				StartWait:  s.SlackStartWait,
 			},
 		})
 	}

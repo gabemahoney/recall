@@ -68,9 +68,11 @@ is complete.
 - **The cost.** Each rescan reads `conversations.history` over the window
   and `conversations.replies` for the threads with replies in it. Its
   requests count toward the [request budget](#the-request-budget).
-- **The gaps.** Edits and deletes of messages older than the window are
-  [never picked up](../reference/connector-deployments.md#edits-and-deletes-older-than-the-rescan-window),
-  and replies under a parent older than the horizon are not rescanned.
+- **The gaps.** The trailing rescan does not cover messages older than
+  `rescan_window`. Outside it there is no general edit/delete scan; incidental
+  [older-band re-delivery](../architecture/ingester-slack-history.md#older-band-fallback)
+  can still apply edits. Replies under a parent older than the horizon are
+  not rescanned.
 - **Status.** Every caller sees both settings for each instance, in the
   `RESCAN_WINDOW` and `RESCAN_PERIOD` columns (`rescan_window` and
   `rescan_period` in JSON), as Go durations: `168h0m0s` and `15m0s` at the
@@ -158,12 +160,14 @@ minute admission window for `auth.test`. Waiting for local or shared cap
 room sends and counts nothing; it can stretch cycles without overlapping
 them. These pacing waits do not trigger Reader failover.
 
-**The first request waits until one minute after client creation**, at
-serve start and after a recovered-panic rebuild, including `auth.test`.
-Elapsed time before the first call counts; ordinary reauthentication does
-not restart this wait. Promoting a duplicate or changing a Reader Identity
-adds a further full minute before its next request, preserving earlier
-request history. There is no bypass setting.
+**In production, the first request waits until one minute after client
+creation**, including authentication at startup and after a recovered-panic
+rebuild. Elapsed time counts; ordinary reauthentication does not reset that
+creation deadline. Ownership changes, including a recovering earlier key,
+impose the full-minute admission wait described in
+[Reader authentication](../architecture/ingester-slack.md#reader-authentication).
+Tests can shorten only creation waiting through the
+[test seam](serve.md#slack-client-creation-wait); operators leave it unset.
 
 A Slack HTTP 429 or decoded `ratelimited` answer holds that Reader and
 method for `Retry-After` (one minute if missing or unusable). Holds survive

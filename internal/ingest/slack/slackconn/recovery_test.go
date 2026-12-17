@@ -33,7 +33,9 @@ package slackconn_test
 //   - independent Reader retries, accepted-token reuse, transient recovery,
 //     auth-hold waits, all-failed latching and ordered Reader failover;
 //   - three-key duplicate promotion at cycle boundaries, earlier-key
-//     recovery, and the full start window after promotion or identity change.
+//     recovery and same-token rolling caps across ownership handoffs;
+//   - full admission windows after recovery, promotion, identity change or
+//     forgotten ownership, independent of shortened client creation waits.
 //
 // Not here: the client's own Retry-After timing and pacing
 // (client_test.go); the runner's generic 5-minute cadence with a
@@ -757,6 +759,7 @@ func TestRecovery_ThreeKeyDuplicatePromotionAndEarlierRecovery(t *testing.T) {
 		t.Fatal("earlier key did not recover")
 	}
 	reqs := s.Fake.Requests()[before:]
+	assertHistoryNoSecrets(t, s, reqs)
 	if len(reqs) != 2 || reqs[0].TokenName != "first_recovered" || reqs[1].TokenName != second || reqs[0].Method != fakeslack.MethodAuthTest || reqs[1].Method != fakeslack.MethodAuthTest {
 		t.Errorf("due Reader authentication order = %+v", reqs)
 	}
@@ -766,14 +769,318 @@ func TestRecovery_ThreeKeyDuplicatePromotionAndEarlierRecovery(t *testing.T) {
 		{Credential: third, State: ingest.CredentialStateDuplicate, NativePosterID: fakeslack.UserBot, DuplicateOf: first},
 	}, fresh)
 	before = s.Fake.Total()
+	recoveredAt := s.Clock.Now()
 	if _, err := s.Connector.Conversations(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if reqs := s.Fake.Requests()[before:]; len(reqs) != 1 || reqs[0].TokenName != "first_recovered" {
+	reqs = s.Fake.Requests()[before:]
+	assertHistoryNoSecrets(t, s, reqs)
+	if len(reqs) != 1 || reqs[0].TokenName != "first_recovered" || !reqs[0].At.Equal(recoveredAt.Add(slackconn.RateWindow)) {
 		t.Errorf("recovered priority requests = %+v", reqs)
 	}
 	if got := s.Connector.ReaderClient(first).Counts(); got[fakeslack.MethodAuthTest] != 2 || got[fakeslack.MethodUsersConversations] != 3 {
 		t.Errorf("reauthentication reset request history: %v", got)
+	}
+}
+
+func TestRecovery_SameTokenHandoffPreservesRollingWindow(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name      string
+		failure   ingest.ErrorClass
+		startWait time.Duration
+	}{
+		{name: "initially_missing"},
+		{name: "credential_recovery", failure: ingest.ClassAuth, startWait: time.Millisecond},
+		{name: "transient_recovery", failure: ingest.ClassSourceUnavailable, startWait: time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			const first, second = testkit.SecretsTokenKey, testkit.SecretsTokenKeyOther
+			const method = slackconn.MethodUsersConversations
+			token := testkit.NewSlackBotToken(t)
+			s := loadSlack(t, testkit.SlackOptions{Readers: []testkit.SlackReaderOptions{
+				{Key: first, AcceptedToken: token, NoToken: tc.failure == ""},
+				{Key: second, AcceptedToken: token},
+			}, Client: func(cfg *slackconn.ClientConfig) { cfg.StartWait = tc.startWait }})
+			started := s.Clock.Now()
+			clients := []*slackconn.Client{s.Connector.ReaderClient(first), s.Connector.ReaderClient(second)}
+			if err := s.Connector.StartCycle(t.Context()); err != nil {
+				t.Fatal("initial startup failed")
+			}
+			firstListings := 0
+			var hold time.Time
+			if tc.failure != "" {
+				// Retain an unrelated method hold while ownership moves twice.
+				retryAfter := "3600"
+				s.Fake.TokenFaultNext(t, first, slackconn.MethodConversationsHistory, fakeslack.ChannelPublic, 1, fakeslack.TokenFault{Error: fakeslack.ErrRateLimited, RetryAfter: &retryAfter})
+				if err := clients[0].Call(t.Context(), slackconn.MethodConversationsHistory, url.Values{"channel": {fakeslack.ChannelPublic}}, nil); ingest.ClassOf(err) != ingest.ClassRateLimited {
+					t.Fatal("premise: method hold was not established")
+				}
+				hold = clients[0].HoldUntil(slackconn.MethodConversationsHistory)
+				fault := fakeslack.TokenFault{Error: "invalid_auth"}
+				if tc.failure == ingest.ClassSourceUnavailable {
+					fault = fakeslack.TokenFault{Status: http.StatusServiceUnavailable, Error: "service_unavailable"}
+				}
+				s.Fake.TokenFaultNext(t, first, method, "", 1, fault)
+				_, failure := s.Connector.Conversations(t.Context())
+				if ingest.ClassOf(failure) != tc.failure {
+					t.Fatal("premise: earlier owner did not fail")
+				}
+				firstListings++
+				before := s.Fake.Total()
+				if s.Connector.EndCycle(t.Context()) != failure || s.Fake.Total() != before {
+					t.Fatal("loss of every usable Reader did not latch the failure")
+				}
+				// An immediate reauthentication skips the failed earlier key and
+				// promotes the already accepted duplicate at this boundary.
+				if err := s.Connector.Reauthenticate(t.Context()); err != nil {
+					t.Fatal("later Reader was not promoted")
+				}
+			}
+			// Let promotion/creation finish, and make credential recovery due.
+			s.Clock.Advance(started.Add(ingest.AuthRetryInterval).Sub(s.Clock.Now()))
+			tier, ok := slackconn.TierOf(method)
+			if !ok {
+				t.Fatal("missing listing tier")
+			}
+			for range tier.Cap() {
+				if _, err := s.Connector.Conversations(t.Context()); err != nil {
+					t.Fatal("later Reader listing failed")
+				}
+			}
+			// The fake labels both aliases with the first registered name;
+			// client counters independently establish which key really sent.
+			if clients[0].Counts()[method] != firstListings || clients[1].Counts()[method] != tier.Cap() {
+				t.Fatal("premise: later Reader did not fill its own method window")
+			}
+			if tc.failure == "" {
+				s.RotateReaderToken(t, first, token)
+			}
+			s.Connector.TakeRequestCounts()
+			s.Clock.Advance(time.Second)
+			admittedAt := s.Clock.Now()
+			run := s.Connector.StartCycle
+			if tc.failure == ingest.ClassAuth {
+				run = s.Connector.Reauthenticate
+			}
+			if err := run(t.Context()); err != nil || !s.Clock.Now().Equal(admittedAt) {
+				t.Fatal("earlier Reader admission failed or waited before any read")
+			}
+			state := ingest.CredentialStateOK
+			if !hold.IsZero() {
+				state = ingest.CredentialStateRateLimited
+				if !clients[0].HoldUntil(slackconn.MethodConversationsHistory).Equal(hold) {
+					t.Fatal("handoff lost the earlier Reader's method hold")
+				}
+			}
+			wantReaderReports(t, s, []ingest.CredentialReport{
+				{Credential: first, State: state, NativePosterID: fakeslack.UserBot},
+				{Credential: second, State: ingest.CredentialStateDuplicate, NativePosterID: fakeslack.UserBot, DuplicateOf: first},
+			}, token)
+			for _, count := range s.Connector.TakeRequestCounts() {
+				if count.Method != slackconn.MethodAuthTest {
+					t.Fatal("admission counted an unsent non-auth request")
+				}
+			}
+			deadline := admittedAt.Add(slackconn.RateWindow)
+			s.Clock.Advance(deadline.Add(-time.Nanosecond).Sub(s.Clock.Now()))
+			before := s.Fake.Total()
+			// Rechecking the same owner must neither send nor postpone its wait.
+			for _, recheck := range []func(context.Context) error{s.Connector.StartCycle, s.Connector.Reauthenticate} {
+				if err := recheck(t.Context()); err != nil || s.Fake.Total() != before || !s.Clock.Now().Equal(deadline.Add(-time.Nanosecond)) {
+					t.Fatal("same-owner recheck sent a request or moved the clock")
+				}
+			}
+			if len(s.Connector.TakeRequestCounts()) != 0 {
+				t.Fatal("same-owner recheck counted an unsent request")
+			}
+			if _, err := s.Connector.Conversations(t.Context()); err != nil {
+				t.Fatal("earlier Reader made no progress after handoff")
+			}
+			reqs := s.Fake.Requests()
+			assertHistoryNoSecrets(t, s, reqs)
+			if len(reqs) != before+1 || reqs[before].Method != method || !reqs[before].At.Equal(deadline) {
+				t.Fatal("recovered Reader did not send exactly at admission plus a full window")
+			}
+			wantCounts := []ingest.RequestCount{{Credential: first, Method: method, Minute: deadline.UTC().Truncate(time.Minute), Count: 1}}
+			if !slices.Equal(s.Connector.TakeRequestCounts(), wantCounts) {
+				t.Fatal("recovered request was not counted once under its sending key and minute")
+			}
+			var times []time.Time
+			for _, request := range reqs {
+				if request.Method == method {
+					if request.TokenName != first {
+						t.Fatal("listing did not use the shared accepted token")
+					}
+					times = append(times, request.At)
+				}
+			}
+			maximum := testkit.MaxInRollingWindow(times, slackconn.RateWindow)
+			if maximum != tier.Cap() || len(times) != firstListings+tier.Cap()+1 {
+				t.Fatalf("combined rolling listings = %d, total = %d; want cap %d and total %d", maximum, len(times), tier.Cap(), firstListings+tier.Cap()+1)
+			}
+			if clients[0] != s.Connector.ReaderClient(first) || clients[1] != s.Connector.ReaderClient(second) || clients[0].Counts()[method] != firstListings+1 || clients[1].Counts()[method] != tier.Cap() {
+				t.Fatal("handoff replaced a client or reset its independent history")
+			}
+			if !hold.IsZero() {
+				before := s.Fake.Total()
+				_, err := s.Connector.Fetch(t.Context(), fakeslack.ChannelPublic, "")
+				if ingest.ClassOf(err) != ingest.ClassRateLimited || s.Fake.Total() != before || !clients[0].HoldUntil(slackconn.MethodConversationsHistory).Equal(hold) || clients[0].Counts()[slackconn.MethodConversationsHistory] != 1 || len(s.Connector.TakeRequestCounts()) != 0 {
+					t.Fatal("recovered Reader sent through or lost its existing method hold")
+				}
+			}
+			t.Logf("combined rolling listings %d; cap %d; recovery wait %s", maximum, tier.Cap(), reqs[before].At.Sub(admittedAt))
+		})
+	}
+}
+
+func TestRecovery_HandoffWaitDoesNotDependOnOldSends(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, identity string
+		oldListing     bool
+		wait           time.Duration
+	}{
+		{"absent", fakeslack.UserBot, false, slackconn.RateWindow},
+		{"stale", fakeslack.UserBot, true, slackconn.RateWindow},
+		{"unrelated_identity", fakeslack.UserDMBotPrivate, true, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			const first, second = testkit.SecretsTokenKey, testkit.SecretsTokenKeyOther
+			scenario := fakeslack.BotScenario()
+			s := loadSlack(t, testkit.SlackOptions{Fake: fakeslack.Options{Scenario: &scenario}, Readers: []testkit.SlackReaderOptions{
+				{Key: first, UserID: tc.identity, NoToken: true}, {Key: second},
+			}, Client: func(cfg *slackconn.ClientConfig) { cfg.StartWait = time.Millisecond }})
+			if err := s.Connector.StartCycle(t.Context()); err != nil {
+				t.Fatal("initial startup failed")
+			}
+			if tc.oldListing {
+				if _, err := s.Connector.Conversations(t.Context()); err != nil {
+					t.Fatal("old owner's listing failed")
+				}
+			}
+			s.Clock.Advance(ingest.AuthRetryInterval)
+			s.RotateReaderToken(t, first, s.ReaderTokens[first])
+			s.Connector.TakeRequestCounts()
+			admittedAt := s.Clock.Now()
+			if err := s.Connector.Reauthenticate(t.Context()); err != nil {
+				t.Fatal("earlier Reader did not recover")
+			}
+			before := s.Fake.Total()
+			if _, err := s.Connector.Conversations(t.Context()); err != nil {
+				t.Fatal("recovered Reader did not list")
+			}
+			reqs := s.Fake.Requests()[before:]
+			assertHistoryNoSecrets(t, s, reqs)
+			if len(reqs) == 0 || reqs[0].TokenName != first || !reqs[0].At.Equal(admittedAt.Add(tc.wait)) || !s.Clock.Now().Equal(admittedAt.Add(tc.wait)) {
+				t.Fatal("admission wait depended on old sends or an unrelated identity")
+			}
+		})
+	}
+}
+
+func TestRecovery_AuthHeldHandoffWaitsAfterAuthentication(t *testing.T) {
+	t.Parallel()
+	const first, second = testkit.SecretsTokenKey, testkit.SecretsTokenKeyOther
+	token := testkit.NewSlackBotToken(t)
+	s := loadSlack(t, testkit.SlackOptions{Readers: []testkit.SlackReaderOptions{
+		{Key: first, AcceptedToken: token}, {Key: second, AcceptedToken: token},
+	}, Client: func(cfg *slackconn.ClientConfig) { cfg.StartWait = time.Millisecond }})
+	clients := []*slackconn.Client{s.Connector.ReaderClient(first), s.Connector.ReaderClient(second)}
+	retryAfter := strconv.FormatInt(int64(2*slackconn.RateWindow/time.Second), 10)
+	s.Fake.TokenFaultNext(t, first, slackconn.MethodAuthTest, "", 1, fakeslack.TokenFault{Error: fakeslack.ErrRateLimited, RetryAfter: &retryAfter})
+	if err := s.Connector.StartCycle(t.Context()); err != nil {
+		t.Fatal("auth-held Reader stopped peer startup")
+	}
+	deadline := clients[0].HoldUntil(slackconn.MethodAuthTest)
+	if _, err := s.Connector.Conversations(t.Context()); err != nil || !s.Clock.Now().Before(deadline) {
+		t.Fatal("healthy peer did not list before the auth hold expired")
+	}
+	s.Connector.TakeRequestCounts()
+	before, failedAt := s.Fake.Total(), s.Clock.Now()
+	// A one-shot refusal fails the sending key, leaving the same token valid
+	// for the held peer. Recovery happens inside this discovery call.
+	s.Fake.TokenFaultNext(t, first, slackconn.MethodUsersConversations, "", 1, fakeslack.TokenFault{Error: "invalid_auth"})
+	if _, err := s.Connector.Conversations(t.Context()); err != nil {
+		t.Fatal("discovery did not recover the held Reader")
+	}
+	reqs := s.Fake.Requests()[before:]
+	assertHistoryNoSecrets(t, s, reqs)
+	wantMethods := []string{slackconn.MethodUsersConversations, slackconn.MethodAuthTest, slackconn.MethodUsersConversations}
+	wantTimes := []time.Time{failedAt, deadline, deadline.Add(slackconn.RateWindow)}
+	if len(reqs) != len(wantMethods) {
+		t.Fatalf("recovery sent %d requests; want %d", len(reqs), len(wantMethods))
+	}
+	for i, q := range reqs {
+		if q.Method != wantMethods[i] || q.TokenName != first || !q.At.Equal(wantTimes[i]) {
+			t.Fatalf("recovery request %d lost the auth deadline or separate handoff window", i)
+		}
+	}
+	for i, key := range []string{first, second} {
+		if s.Connector.ReaderClient(key) != clients[i] || !maps.Equal(clients[i].Counts(), map[string]int{slackconn.MethodAuthTest: 2 - i, slackconn.MethodUsersConversations: 1 + i}) {
+			t.Fatal("held-auth recovery replaced a client or lost per-key request history")
+		}
+	}
+	wantReaderReports(t, s, []ingest.CredentialReport{
+		{Credential: first, State: ingest.CredentialStateRateLimited, NativePosterID: fakeslack.UserBot},
+		{Credential: second, State: ingest.CredentialStateAuth, NativePosterID: fakeslack.UserBot},
+	}, token)
+}
+
+func TestRecovery_ForgottenOwnerStillWaitsOnFirstAuthentication(t *testing.T) {
+	t.Parallel()
+	const first, second = testkit.SecretsTokenKey, testkit.SecretsTokenKeyOther
+	scenario := fakeslack.BotScenario()
+	s := loadSlack(t, testkit.SlackOptions{Fake: fakeslack.Options{Scenario: &scenario}, Readers: []testkit.SlackReaderOptions{
+		{Key: first, NoToken: true}, {Key: second},
+	}, Client: func(cfg *slackconn.ClientConfig) { cfg.StartWait = time.Millisecond }})
+	if err := s.Connector.StartCycle(t.Context()); err != nil {
+		t.Fatal("initial startup failed")
+	}
+	// Three successive identities exceed the two configured keys. No Reader
+	// remembers the first identity after the later key changes twice.
+	name := second
+	for i, identity := range []string{fakeslack.UserDMBotPublic, fakeslack.UserDMBotPrivate} {
+		fresh := testkit.NewSlackBotToken(t)
+		next := fmt.Sprintf("rotated_%d", i)
+		s.Fake.RotateToken(t, name, fakeslack.Token{Name: next, Value: fresh.Reveal(), TeamID: fakeslack.TeamID, UserID: identity})
+		s.RotateReaderToken(t, second, fresh)
+		if _, err := s.Connector.Conversations(t.Context()); ingest.ClassOf(err) != ingest.ClassAuth {
+			t.Fatal("rotated credential did not fail the old owner")
+		}
+		s.Clock.Advance(ingest.AuthRetryInterval)
+		if err := s.Connector.StartCycle(t.Context()); err != nil {
+			t.Fatal("changed identity was not admitted")
+		}
+		name = next
+	}
+	// This key has never authenticated, so neither duplicate promotion nor
+	// an explicit identity change can supply its missing historical wait.
+	s.RotateReaderToken(t, first, s.ReaderTokens[first])
+	s.Clock.Advance(ingest.AuthRetryInterval)
+	s.Connector.TakeRequestCounts()
+	admittedAt := s.Clock.Now()
+	if err := s.Connector.Reauthenticate(t.Context()); err != nil {
+		t.Fatal("forgotten identity did not recover under the earlier key")
+	}
+	wantReaderReports(t, s, []ingest.CredentialReport{
+		{Credential: first, State: ingest.CredentialStateOK, NativePosterID: fakeslack.UserBot},
+		{Credential: second, State: ingest.CredentialStateOK, NativePosterID: fakeslack.UserDMBotPrivate},
+	})
+	s.Clock.Advance(slackconn.RateWindow - time.Nanosecond)
+	before := s.Fake.Total()
+	if err := s.Connector.StartCycle(t.Context()); err != nil || s.Fake.Total() != before {
+		t.Fatal("retained owners did not survive repeated evaluation")
+	}
+	if _, err := s.Connector.Conversations(t.Context()); err != nil {
+		t.Fatal("forgotten identity did not make progress")
+	}
+	reqs := s.Fake.Requests()[before:]
+	assertHistoryNoSecrets(t, s, reqs)
+	if len(reqs) == 0 || reqs[0].TokenName != first || !reqs[0].At.Equal(admittedAt.Add(slackconn.RateWindow)) || !s.Clock.Now().Equal(admittedAt.Add(slackconn.RateWindow)) {
+		t.Fatal("forgotten ownership bypassed the full wait or retained owners acquired a new one")
 	}
 }
 

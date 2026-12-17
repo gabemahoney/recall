@@ -51,8 +51,11 @@ package slackconn
 //     thread state moves as it does on the per-cycle path, after the
 //     step's replies are stored.
 //
-// The band sends no presence report and re-delivers nothing recall has
-// fetched, so edits and deletes in the band are never picked up there.
+// The band sends no presence report and promises no general edit detection.
+// Channel-broadcast replies and threads revisited by a resumed band can be
+// re-delivered; changed text is then applied as an edit. Reply-findability
+// timings assume cycles fit their interval; see
+// docs/architecture/ingester-slack-history.md#older-band-fallback.
 // Its history paging ends when Slack says it has no more by both
 // has_more and next_cursor (T1's completeness rule), or when a page
 // with more to read holds no message inside its bounds, so the walk

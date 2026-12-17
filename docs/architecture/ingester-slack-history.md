@@ -167,9 +167,11 @@ The rescan re-delivers fetched messages and replies posted inside
   a `thread_not_found` thread is an empty thread range, deleting its stored
   replies in the window, not a conversation error.
 - **An interrupted pass derives no deletes.** A failed step reports nothing
-  and is redone; a thread whose paging ends early reports no range. Slack's
-  `ratelimited` answer interrupts a step; an HTTP 429 is waited out inside
-  the call.
+  for its unfinished part and is redone; a thread whose paging ends early
+  reports no range. HTTP 429 and decoded `ratelimited` both establish a
+  [per-Reader, per-method hold](ingester-slack.md#one-client-counted-and-paced)
+  and return immediately. Subsequent routing follows
+  [Reader choice and failover](ingester-slack.md#reader-choice-and-failover).
 - **The fetched count** drops once per delete; a re-delivery adds nothing.
 - **When a change is reflected**: normally within about one `rescan_period`
   plus one `cycle_interval` (17 minutes at the defaults), when
@@ -182,8 +184,9 @@ The rescan re-delivers fetched messages and replies posted inside
 
 **Gaps, accepted** (nothing is ever deleted wrongly):
 
-- Edits and deletes older than the window are never picked up; the window
-  bounds the rescan's cost, as D bounds the pass's.
+- The trailing rescan does not cover messages older than `rescan_window`.
+  Outside it there is no general edit/delete scan; incidental
+  [older-band re-delivery](#older-band-fallback) can still apply edits.
 - Replies under a parent beyond the horizon are never rescanned.
 - A second holding a full page (200) of history messages is never read
   completely, so a delete inside it is missed.
@@ -215,14 +218,14 @@ Expected timings when cycles fit `cycle_interval`; see
   start, measured when the band began, newest first, paged like every walk;
   then the replies of every parent there whose `latest_reply` moved past its
   mark, or that has replies and no mark. Paging ends as the rescan's does.
-- **What it emits**: only unfetched messages, by the pass's emission rule. A
+- **What it emits**: unfetched messages, by the pass's emission rule. A
   history page emits nothing (the pass already read back to the high-water
   mark); a thread step emits replies newer than the mark and then moves it.
-  No presence report and no edit detection: those are the rescan's. It
-  re-delivers a fetched message in two cases only, both taken by core as
-  `unchanged` (an edit made since applies as an edit): a channel-broadcast
-  reply under a band root, which the pass emitted without moving the mark;
-  and threads a resumed band re-fetches below the current horizon.
+  It emits no presence reports and provides no general edit/delete scan;
+  that is the rescan's job. It can re-deliver a channel-broadcast reply under
+  a band root, which the pass emitted without moving the mark, or threads a
+  resumed band re-fetches below the current horizon. Core treats unchanged
+  text as `unchanged` and changed text as an edit.
 - **When it runs**: on the rescan's schedule, after the pass, its steps
   before the rescan's; never during backfill. Band first because, with D
   shorter than `rescan_window`, the rescan re-delivers a band reply without
@@ -231,7 +234,7 @@ Expected timings when cycles fit `cycle_interval`; see
   band resumes next cycle after the pass, so it may read below the current
   horizon (by a cycle, or after downtime by up to the horizon minus D). It
   then re-fetches threads whose marks the pass pruned, storing marks the next
-  pass prunes again; core takes the replies as `unchanged`.
+  pass prunes again; the emission rule above applies.
 - **Counted** like every request.
 - **Recall never tunes itself.** Nothing changes D, the horizon or the pacing
   automatically; a configuration over budget still runs under the

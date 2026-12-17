@@ -77,6 +77,7 @@ import (
 	"github.com/gabemahoney/recall/internal/core"
 	"github.com/gabemahoney/recall/internal/coretype"
 	"github.com/gabemahoney/recall/internal/mcp"
+	"github.com/gabemahoney/recall/internal/serve"
 	"github.com/gabemahoney/recall/internal/sqlitewasm"
 	"github.com/gabemahoney/recall/internal/store"
 	"github.com/gabemahoney/recall/internal/worker"
@@ -1457,6 +1458,7 @@ func HermeticRecallEnv(base []string) []string {
 		store.TopicBatchSpacingEnvVar:  {},
 		store.TopicRetryInitialEnvVar:  {},
 		worker.TopicReembedCheckEnvVar: {},
+		serve.SlackStartWaitEnvVar:     {},
 	}
 	out := make([]string, 0, len(base)+7)
 	for _, kv := range base {

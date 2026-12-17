@@ -483,7 +483,7 @@ The write-lock ceiling remains a release measurement target
   declaration, a third attempt, or a retry after caller cancellation or a tool
   refusal ([topics-bindings.md §8](topics-bindings.md#the-request-end-tie)).
 - **Waits and holds go through seams** (`RECALL_TOPIC_LEASE_TTL_MS`,
-  `RECALL_TOPIC_PAUSE_BEFORE_PUBLISH`;
+  `RECALL_TOPIC_PAUSE_BEFORE_PUBLISH`, `RECALL_SLACK_START_WAIT_MS`;
   [serve.md, Test seams](../operator/serve.md#test-seams)).
 
 ### vec0 deletes

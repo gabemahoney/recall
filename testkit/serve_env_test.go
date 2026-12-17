@@ -30,6 +30,7 @@ import (
 	"testing"
 
 	"github.com/gabemahoney/recall/internal/config"
+	"github.com/gabemahoney/recall/internal/serve"
 	"github.com/gabemahoney/recall/internal/sqlitewasm"
 	"github.com/gabemahoney/recall/internal/store"
 	"github.com/gabemahoney/recall/internal/worker"
@@ -206,7 +207,7 @@ func TestHermeticRecallEnv_BuildsOnBase(t *testing.T) {
 		{config.FakeConceptTablePathEnvVar, conceptTable, ""},
 	}
 	stripped := []string{config.QueryLogEnvVar, config.InvocationLogCapEnvVar, config.StateDirEnvVar, config.ConnectorBaseURLEnvVar,
-		store.TopicBatchSpacingEnvVar, store.TopicRetryInitialEnvVar, worker.TopicReembedCheckEnvVar}
+		store.TopicBatchSpacingEnvVar, store.TopicRetryInitialEnvVar, worker.TopicReembedCheckEnvVar, serve.SlackStartWaitEnvVar}
 	cases := []struct {
 		name string
 		// value is base's entry for a pinned or stripped name whose

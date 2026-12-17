@@ -141,6 +141,22 @@ affects newly scheduled due times; persisted due times, doubling and the
 30-minute cap are unchanged. Tests opt in through the
 [Topic test helpers](../guides/test-writing-topics.md#waits-holds-and-clocks).
 
+### Slack client creation wait
+
+`RECALL_SLACK_START_WAIT_MS` shortens only the Slack client's creation wait
+for tests. Operators leave it unset; it is not production rate tuning.
+Serve reads whole base-10 milliseconds once when constructing the connector
+scheduler and retains that setting through connector rebuilds. Values from
+`1` through `59999` shorten the wait; `60000` keeps the production minute.
+Unset or empty, malformed, zero, negative, overflowing and above-default
+values retain the `60000` ms default. Inputs are never logged.
+
+The seam cannot change method caps, `Retry-After` holds, the process-wide
+`auth.test` window or [ownership handoff waits](../architecture/ingester-slack.md#reader-authentication).
+There is no CLI flag or MCP parameter, and the supervisor does not forward it.
+The [Slack harness documentation](../../testkit/doc.go) describes test defaults,
+explicit overrides and restarts.
+
 ### SQLite compilation cache
 
 `RECALL_SQLITE_COMPILE_CACHE_DIR` opts into a disk cache of compiled SQLite

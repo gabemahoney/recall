@@ -124,8 +124,9 @@
 // fake identity, aliases and missing/wrong values without credential labels.
 // Load drives the real cycle runner and exposes Handle.Slack. ForInstance
 // selects instance-specific health, stored items and per-Credential counts;
-// CycleAll runs the group. Every client retains its pacing and creation wait.
-// Rebuild keeps the process-wide auth window; Restart starts a new process.
+// CycleAll runs the group. In-process Load, Restart and Rebuild keep their
+// injected clock and default creation wait. Rebuild keeps the process-wide
+// auth window; Restart models a new process window.
 // RotateReaderToken and RemoveReaderToken change one secrets-file entry.
 // SlackOptions also accepts TokenKey, Token and NoToken for concise
 // single-Reader cases; served credential overrides use SlackReaderOptions.
@@ -135,20 +136,34 @@
 // distinct bots sharing both fixture channels. The wrapper preserves messages
 // and timing; its UserBot also supports the concise one-Reader harness setup.
 //
-// StartSlackServe uses production scheduling and the loopback base-URL seam.
+// StartSlackServe uses production scheduling and the loopback base-URL seam;
+// it and ServeState set RECALL_SLACK_START_WAIT_MS=1 for a 1 ms creation wait.
+// Explicit ServeOptions.Env entries follow that default and override it;
+// RECALL_SLACK_START_WAIT_MS= restores production creation waiting. Served
+// restarts preserve the choice. Tests proving the production creation wait
+// must keep it enabled. Method caps, Retry-After holds, shared authentication
+// and handoff waits remain effective. HermeticRecallEnv strips inherited host
+// values before explicit child opt-in. See the [creation-wait test seam]
+// for the parser and default contract.
+//
 // RestartInstance changes one instance's Readers without replacing its peers.
 // ServeState carries every current instance and secret into serve, preserving
 // prepared timestamps. Start preparation at SlackPrepareClock(span); all
-// explicit clock advances and client sleeps must fit within span, with an
-// extra cycle margin when a served follow-up waits for another snapshot.
+// explicit clock advances and client sleeps, including creation and handoff
+// waits, must fit within span, with an extra cycle margin when a served
+// follow-up waits for another snapshot.
 //
 // DM cases use SlackDMListFake and SlackDMRosterReaders. SlackDMRoster covers
 // Readers, their shared DM, a person known only through a Reader DM, group DMs,
 // another bot, a zero-visible bot and admin. SlackDMVisibility authorizes the
 // fixture humans; expectations use fixture memberships and the real gate.
 // SlackDMToken, SlackPosterID, SlackConversationRef and RosterCaller support
-// the same per-path runners in process and served. Reader removal/revocation
-// leaves stored data intact; tests advance the clock to judge membership age.
+// the same per-path runners in process and served. After cutover_purge.state=done,
+// ordinary Reader removal or revocation retains stored history; tests advance
+// the clock to judge membership age. Removing a configured Reader during a
+// pending purge differs from leaving a revoked/failing Reader configured:
+// the latter prevents an exhaustive listing. See [Cutover data and purge]
+// for the removal exception.
 //
 // For contract and runner tests that need a scripted source rather
 // than a file, FakeConnector (connector_fake.go) implements the
@@ -749,4 +764,7 @@
 // (AdminOnly) and builds the fake embedder,
 // drain and chunker seams (Embedder, Drain, Chunker) on either path. The JSONL path always has an embedder: the deterministic
 // fake unless Embedder is set.
+//
+// [creation-wait test seam]: https://github.com/gabemahoney/recall/blob/main/docs/operator/serve.md#slack-client-creation-wait
+// [Cutover data and purge]: https://github.com/gabemahoney/recall/blob/main/docs/operator/setup.md#cutover-data-and-purge
 package testkit

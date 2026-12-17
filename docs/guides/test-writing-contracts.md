@@ -210,13 +210,16 @@ The rules the tests check are in
     `ServeOptions.ConnectorBaseURL`; `HermeticRecallEnv` strips
     `RECALL_CONNECTOR_BASE_URL` from every other serve.
   - The in-process `TestClock` holds still on observation. It advances only
-    through explicit test actions or client sleeps: creation/start waits,
-    cap waits and `Retry-After` holds. Keep those waits and caps; add no
-    bypass or silent preparation padding. All Readers across instances and
-    same-process `Rebuild` calls share one `auth.test` window; `Restart`
-    creates a new process window. A backfill spread over several cycles sets
-    `SlackOptions.RequestClockStep` so the budget bites, rather than a
-    hand-written clock-advancing `Transport`.
+    through explicit test actions or client sleeps: creation and handoff
+    waits, cap waits and `Retry-After` holds. Add no silent preparation padding.
+    Served Slack harnesses shorten only client creation, as
+    [The Slack harness](../../testkit/doc.go) describes; tests proving the
+    production creation wait keep it. Handoff waits, method caps,
+    `Retry-After` holds and shared authentication remain enabled.
+    All Readers across instances and same-process `Rebuild` calls share one
+    `auth.test` window; `Restart` creates a new process window. A backfill
+    spread over several cycles sets `SlackOptions.RequestClockStep` so the
+    budget bites, rather than a hand-written clock-advancing `Transport`.
   - The trailing rescan runs by default, as in serve; a test that pins the
     per-cycle path alone sets `SlackOptions.NoRescan`. An in-window rescan
     case also runs with `NoRescan` and asserts nothing reflected, so it
@@ -235,7 +238,7 @@ The rules the tests check are in
     Drive joined memberships and freshness with the injected clock, checking
     that a healthy peer keeps shared DMs fresh. Start at
     `SlackPrepareClock(span)`; all explicit advances and client sleeps,
-    including startup/restart and promotion waits, must fit within span.
+    including startup/restart and handoff waits, must fit within span.
     A test that then waits for a served cycle leaves one extra cycle step,
     because cycle times are stored to the second. Never wait on wall time
     for membership expiry.

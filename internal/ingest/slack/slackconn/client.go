@@ -85,6 +85,11 @@ type ClientConfig struct {
 	// Clock paces requests and times Retry-After. Required.
 	Clock Clock
 
+	// StartWait can shorten the creation wait for tests. A positive duration
+	// below RateWindow is used; every other value keeps RateWindow. It does
+	// not change handoff waits, method caps, holds or the shared auth window.
+	StartWait time.Duration
+
 	// AuthWindow adds a shared auth.test cap to this client's pacing. Serve
 	// supplies its scheduler-owned window on Clock, reused across rebuilds.
 	// Nil keeps only per-client pacing for a standalone client.
@@ -133,8 +138,9 @@ type Client struct {
 	teamID   string
 }
 
-// NewClient builds a client. It sends nothing until one RateWindow after
-// construction on cfg.Clock, including the first authentication request.
+// NewClient builds a client. By default it sends nothing until one RateWindow
+// after construction on cfg.Clock, including the first authentication request.
+// StartWait can shorten only that creation wait.
 func NewClient(cfg ClientConfig) (*Client, error) {
 	if cfg.TokenKey == "" {
 		return nil, errors.New("slackconn.NewClient: token key is required")
@@ -160,6 +166,10 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 	if timeout <= 0 {
 		timeout = DefaultRequestTimeout
 	}
+	startWait := cfg.StartWait
+	if startWait <= 0 || startWait > RateWindow {
+		startWait = RateWindow
+	}
 	inner := cfg.Transport
 	if inner == nil {
 		inner = http.DefaultTransport
@@ -169,7 +179,7 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 		tokenKey:      cfg.TokenKey,
 		provider:      cfg.Token,
 		clock:         cfg.Clock,
-		pacer:         newPacer(cfg.Clock, cfg.AuthWindow),
+		pacer:         newPacer(cfg.Clock, cfg.AuthWindow, startWait),
 		onRateLimited: cfg.OnRateLimited,
 		counts:        map[string]int{},
 		pending:       map[string]map[int64]int{},

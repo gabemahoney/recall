@@ -2773,8 +2773,8 @@ func driveSlackToken(t *testing.T, sw *neverExposedSweep, v neverExposedValues, 
 	phase := func(name, state string, token testkit.TestSecret, last bool) {
 		t.Helper()
 		positiveControl(t, name+" secrets file", srv.Secrets.Path, token)
-		// Each valid-token generation waits a real RateWindow. Neither
-		// earlier phases nor restart/build work spend this cycle's budget;
+		// The harness shortens creation waiting. Neither earlier phases
+		// nor restart/build work spend this cycle's budget;
 		// the read battery then gets an independent operation context.
 		waitSlackEntryWithSecrets(t, t.Context(), srv, admin, name+": state "+state, func(e availability.ConnectorStatus) bool { return e.State == state }, ssw.values...)
 		sweepSlackPhase(t, neverExposedContext(t), ssw, v, srv, name, last, nil, purge)

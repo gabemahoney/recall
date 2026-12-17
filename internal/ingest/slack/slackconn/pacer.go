@@ -49,10 +49,12 @@ type pacer struct {
 	holdUntil map[string]time.Time
 }
 
-func newPacer(clock Clock, authWindow *AuthWindow) *pacer {
+// startWait is the client-validated creation wait; later handoff deadlines
+// always use RateWindow independently of it.
+func newPacer(clock Clock, authWindow *AuthWindow, startWait time.Duration) *pacer {
 	return &pacer{
 		clock:      clock,
-		startAfter: clock.Now().Add(RateWindow),
+		startAfter: clock.Now().Add(startWait),
 		authWindow: authWindow,
 		sent:       map[string][]time.Time{},
 		inFlight:   map[string]int{},
@@ -234,7 +236,8 @@ func (p *pacer) hold(method string, d time.Duration) {
 	}
 }
 
-// deferStart adds an identity-change/promotion delay without discarding sends.
+// deferStart adds a full identity-change, promotion or ownership-handoff
+// window without discarding sends. A shortened creation wait cannot reduce it.
 func (p *pacer) deferStart() {
 	p.mu.Lock()
 	defer p.mu.Unlock()

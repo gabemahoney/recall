@@ -16,8 +16,11 @@
 // credential failures retry no sooner than ingest.AuthRetryInterval. Other
 // authentication/listing failures last for the cycle. StartCycle and
 // Reauthenticate select the first usable copy of each identity; later copies
-// stay idle as duplicates. Identity changes and duplicate promotions extend
-// the client's earliest send by RateWindow, preserving all pacing history.
+// stay idle as duplicates. A different key taking over a previously owned
+// identity waits a full RateWindow from admission, including earlier-key and
+// held-auth recovery. Unchanged owners incur no new wait. [Reader authentication]
+// covers identity changes, duplicate promotions and forgotten ownership;
+// all preserve per-key history, holds and counts.
 // A failed Reauthenticate permits transient recovery at its next auth retry
 // boundary, since the auth-blocked runner cannot reach StartCycle meanwhile.
 //
@@ -35,8 +38,10 @@
 // conversations.members, conversations.history, conversations.replies,
 // users.info and bots.info; every other method is refused before sending.
 //
-// Each client's cap is Tier.Cap in every half-open RateWindow. Creation adds
-// one full window before any request. All clients also share the scheduler's
+// Each client's cap is Tier.Cap in every half-open RateWindow. Production
+// creation adds one full window before any request. Serve reads the
+// [creation-wait test seam] and supplies ClientConfig.StartWait; this package
+// reads no environment. All clients also share the scheduler's
 // AuthWindow for auth.test, including across instances and rebuilds. Admission
 // reserves both windows until transport observation. These pacing waits
 // never trigger failover. The tier table supplies caps and verification date.
@@ -44,8 +49,10 @@
 // HTTP 429 and ratelimited set a hold on that Reader's method, notify the
 // rate-limit observer once and return immediately. Retry-After gives integer
 // seconds; a missing or unusable value means one minute. Holds survive cycles,
-// never shorten, and prevent sends and counts until expiry. A Reader that
-// encounters a limit reports rate_limited for the cycle and while still held.
+// never shorten, and prevent sends and counts until expiry. A usable Reader
+// reports rate_limited for a limit this cycle or a live hold;
+// later Failing or duplicate states take precedence. See [counted and paced]
+// and [Reader choice and failover] for hold and routing policy.
 //
 // # Discovery and routing
 //
@@ -53,7 +60,12 @@
 // with each usable Reader. Only complete paged listings contribute to the
 // union; repeated cursors fail that Reader's listing. The first listing in
 // configuration order supplies each descriptor, classified by kind flags.
-// Channels carry names; DMs and group DMs do not. Deselection deletes nothing.
+// Channels carry names; DMs and group DMs do not. Ordinary deselection after
+// cutover_purge.state=done retains stored history. Removing a configured Reader
+// before then can allow a pending purge to delete conversations only it saw;
+// leaving a revoked or failing Reader configured instead prevents an exhaustive
+// listing. See [Cutover data and purge]. This package writes or deletes no
+// store rows.
 // Held listings are skipped if another completes; if none completes, the call
 // waits for the earliest hold and restarts incomplete listings from page one.
 //
@@ -184,20 +196,15 @@
 //
 // # Older band fallback
 //
-// When D is shorter than the horizon, the part of the horizon older
-// than D (the band) is re-read once per rescan_period, on the rescan's
-// per-conversation schedule (band.go): the band re-read starts with each
-// rescan and its steps run before the rescan's. It re-reads the
-// history between the start of the horizon and the start of D and
-// fetches the replies of every thread there whose latest_reply moved
-// past its mark, emitting only what recall has not fetched and moving
-// the marks as the per-cycle pass does, so a late reply to a parent in
-// the band is findable within the rescan period plus one cycle. It
-// sends no presence report and re-delivers nothing, so edits and
-// deletes in the band are never picked up there. With D equal to the
-// horizon, or with no rescan (both rescan settings zero), it sends no
-// request. The connector never changes D, the horizon or the pacing: a
-// configuration whose re-reads exceed the budget still runs.
+// When D is shorter than the horizon, the band between them is re-read on
+// the rescan's schedule, before its steps. New replies are nominally findable
+// within a rescan period plus one cycle, assuming cycles fit their interval.
+// The band emits no presence reports and provides no general edit/delete scan.
+// Channel-broadcast replies and threads revisited by a resumed band can be
+// re-delivered; changed text is then applied as an edit. [Older band fallback]
+// defines the bounds, emission rules and timing. With D equal to the horizon,
+// or both rescan settings zero, it sends no request. The connector never
+// changes D, the horizon or pacing to fit a budget.
 //
 // # Posters, attribution and mentions
 //
@@ -263,4 +270,11 @@
 // file and no environment variable: its token provider, base URL and
 // clock are passed in. Every Slack call, the rescan's included, goes
 // through Client.
+//
+// [Reader authentication]: https://github.com/gabemahoney/recall/blob/main/docs/architecture/ingester-slack.md#reader-authentication
+// [creation-wait test seam]: https://github.com/gabemahoney/recall/blob/main/docs/operator/serve.md#slack-client-creation-wait
+// [counted and paced]: https://github.com/gabemahoney/recall/blob/main/docs/architecture/ingester-slack.md#one-client-counted-and-paced
+// [Reader choice and failover]: https://github.com/gabemahoney/recall/blob/main/docs/architecture/ingester-slack.md#reader-choice-and-failover
+// [Cutover data and purge]: https://github.com/gabemahoney/recall/blob/main/docs/operator/setup.md#cutover-data-and-purge
+// [Older band fallback]: https://github.com/gabemahoney/recall/blob/main/docs/architecture/ingester-slack-history.md#older-band-fallback
 package slackconn

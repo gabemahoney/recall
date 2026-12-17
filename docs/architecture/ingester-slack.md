@@ -58,9 +58,19 @@ transient failures, are defined once in the
 
 At each new cycle or reauthentication, the first usable Reader in configuration
 order for an identity works; later copies are idle duplicates. There is no
-duplicate promotion within a call. Promotion or a changed authenticated
-identity extends that client's earliest send by one minute without clearing
-pacing history.
+duplicate promotion within a call.
+
+When a different Reader Key takes over an identity previously owned in this
+connector, its next request waits a full minute from lifecycle admission,
+regardless of when the old owner sent. This includes an earlier key recovering
+from a credential or transient failure, a key missing at startup, and admission
+after an authentication hold. Duplicate promotion and a changed authenticated
+identity also impose a full-minute wait. Rechecking an unchanged owner does
+not restart its wait. If bounded in-memory ownership history no longer proves
+the previous owner, admission waits conservatively for the full minute.
+
+These waits preserve each key's send history, method holds and request counts.
+They are pacing only: they create no Failing or `rate_limited` state.
 
 A healthy Reader keeps the instance working. Only when every non-duplicate
 Reader is Failing does the connector return an instance-wide failure: `auth`
@@ -90,10 +100,11 @@ date in `TiersVerified`; the operator's budget arithmetic is in
   Waiting reserves admission until transport entry; an unsent cancelled
   reservation consumes no room. Ordinary cap waits never cause failover.
   UTC-minute and hourly observations do not define the cap.
-- **Start deadline:** every request, including authentication, waits until
-  one minute after client construction. This covers serve startup and
+- **Start deadline:** in production, every request, including authentication,
+  waits until one minute after client construction. This covers serve startup and
   recovered-panic rebuilds. Elapsed time counts; ordinary reauthentication
-  does not reset the deadline, history or holds. There is no bypass.
+  does not reset the deadline, history or holds. Tests can shorten only this
+  creation wait through the [test seam](../operator/serve.md#slack-client-creation-wait).
 - **Shared authentication window:** every `auth.test` also needs room under
   the same cap in one process-wide `AuthWindow`, shared across Readers,
   instances and rebuilds. Admission reserves both windows together without

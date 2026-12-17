@@ -10,9 +10,12 @@ package testkit
 // RotateReaderToken changes only one secrets-file entry. ServeState carries
 // all instances and current secrets into serve over prepared timestamps.
 //
-// Client waits use TestClock.Sleep; no deadline or rate cap is bypassed. Time
-// otherwise moves only by explicit Advance or opt-in RequestClockStep. For
-// stale membership, start at SlackPrepareClock(span) and keep total advances
+// In-process client waits use TestClock.Sleep with production deadlines. Served
+// children default to a 1 ms creation wait; explicit Env entries can override
+// it or restore the production wait. Handoff waits and rate caps stay intact.
+// In-process time otherwise moves only by explicit Advance or opt-in
+// RequestClockStep. For stale membership, start at SlackPrepareClock(span)
+// and keep total advances
 // (including client waits) within span, with an extra cycle margin for serve.
 // SlackDMListFake and SlackDMRosterReaders supply the shared DM family.
 
@@ -652,6 +655,8 @@ func SlackPrepareClock(span time.Duration) *TestClock {
 // Visibility apply (Visibility nil keeps the state directory's
 // visibility.yaml, or writes VisibilityEmpty() when there is none);
 // StateDir, Connectors, Secrets and ConnectorBaseURL must be unset.
+// The served client's creation wait defaults to 1 ms; o.Env can override it,
+// including an empty SlackStartWaitEnvVar entry to restore production waiting.
 //
 // The harness clock must not be past the wall clock (start it with
 // SlackPrepareClock). The fake keeps the harness clock as its Now. Do not
@@ -679,6 +684,7 @@ func (s *SlackHarness) ServeState(tb testing.TB, o ServeOptions) (*SlackServe, e
 	o.Connectors = &connectors
 	o.Secrets = &SecretsFixture{AdminSecret: s.Secrets.AdminSecret, Tokens: sortedSecretsTokens(s.Secrets.Tokens)}
 	o.ConnectorBaseURL = s.Fake.URL()
+	o.Env = slackServeEnv(o.Env)
 	srv, err := StartServe(tb, o)
 	if err != nil {
 		return nil, err
@@ -932,8 +938,9 @@ type SlackServe struct {
 }
 
 // StartSlackServe starts the fake and a recall serve whose Slack instance
-// calls go to it (see the file comment). Errors
-// are returned, as StartServe's are.
+// calls go to it (see the file comment). The client's creation wait defaults
+// to 1 ms; Serve.Env can override it, including an empty SlackStartWaitEnvVar
+// entry to restore production waiting. Errors are returned, as StartServe's are.
 func StartSlackServe(tb testing.TB, o SlackServeOptions) (*SlackServe, error) {
 	tb.Helper()
 	now := o.Fake.Now
@@ -954,11 +961,18 @@ func StartSlackServe(tb testing.TB, o SlackServeOptions) (*SlackServe, error) {
 	so.Connectors = &connectors
 	so.Secrets = &SecretsFixture{Tokens: setup.secrets}
 	so.ConnectorBaseURL = setup.fake.URL()
+	so.Env = slackServeEnv(so.Env)
 	srv, err := StartServe(tb, so)
 	if err != nil {
 		return nil, err
 	}
 	return &SlackServe{ServeHarness: srv, Fake: setup.fake, FakeToken: setup.accepted[setup.config.Instances[0].Slack.Readers[0]], Connectors: connectors, instances: setup.config.Instances, ReaderTokens: setup.accepted}, nil
+}
+
+// slackServeEnv copies caller entries after the harness default so explicit
+// overrides (including empty opt-outs) win and survive served restarts.
+func slackServeEnv(env []string) []string {
+	return append([]string{serve.SlackStartWaitEnvVar + "=1"}, env...)
 }
 
 // Restart models a serve restart (a fresh serve authenticates

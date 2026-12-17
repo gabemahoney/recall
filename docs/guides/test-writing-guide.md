@@ -131,7 +131,8 @@ port 8080 or 8081.
   ([serve.md, Test seams](../operator/serve.md#test-seams)). The fake's package
   comment gives each failure's class and the order of the checks.
   `testkit.StartDegradedDeployment` starts serve in a connector deployment
-  with the embedder's `/info` probe off.
+  with the embedder's `/info` probe off. For Slack creation-wait defaults and
+  overrides, see [The Slack harness](../../testkit/doc.go).
 - **Bound each Topic acceptance operation from its own start.** Hold
   `t.Context()` across setup, restarts, waits and calls; never share one
   bounded context across them, because earlier work spends later calls'

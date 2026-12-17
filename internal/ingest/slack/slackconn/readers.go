@@ -108,17 +108,43 @@ func (c *Connector) startReaders(ctx context.Context, newCycle, retryTransient b
 			r.state, r.duplicateOf, r.usable = ingest.CredentialStateDuplicate, first, false
 		} else {
 			seen[r.identity] = r.key
-			if previousDuplicates[r] {
-				r.client.pacer.deferStart()
-			}
+			c.admitReaderLocked(r, previousDuplicates[r])
 		}
 	}
 	c.mu.Unlock()
 	return c.ensureUsable(ctx)
 }
 
+// admitReaderLocked records only a selected, Tenant-accepted owner, never a
+// Reader merely activated for duplicate selection. c.mu must be held. A new
+// owner waits a full window from admission without changing per-key history,
+// even if the previous owner's sends are old or absent.
+func (c *Connector) admitReaderLocked(r *reader, promoted bool) {
+	previous, known := c.lastOwnerByIdentity[r.identity]
+	if !known && len(c.lastOwnerByIdentity) == len(c.readers) {
+		remembered := make(map[string]bool, len(c.readers))
+		for _, other := range c.readers {
+			remembered[other.identity] = true
+		}
+		// The admitted identity is remembered but absent from the full map,
+		// so at least one old entry is no longer remembered by any Reader.
+		for identity := range c.lastOwnerByIdentity {
+			if !remembered[identity] {
+				delete(c.lastOwnerByIdentity, identity)
+				c.ownerHistoryIncomplete = true
+				break
+			}
+		}
+	}
+	if promoted || (known && previous != r.key) || (!known && c.ownerHistoryIncomplete) {
+		r.client.pacer.deferStart()
+	}
+	c.lastOwnerByIdentity[r.identity] = r.key
+}
+
 // activateReader reuses accepted tokens and binds successful authentication.
-// Callers decide retry timing; this function never promotes duplicates.
+// Callers decide retry timing and final owner admission; temporary usability
+// here neither promotes a duplicate nor overwrites ownership history.
 func (c *Connector) activateReader(ctx context.Context, r *reader) {
 	if credentialState(r.state) || !r.client.Authenticated() {
 		c.mu.Lock()
@@ -168,6 +194,8 @@ func (c *Connector) activateReader(ctx context.Context, r *reader) {
 
 // failReader records a Reader-wide failure. It never copies arbitrary causes
 // from providers or binding callbacks; clients already return fixed details.
+// Remembered identity and ownership survive failure, including loss of every
+// usable Reader, so a later recovery cannot skip a handoff wait.
 func (c *Connector) failReader(r *reader, err error) {
 	var e *ingest.Error
 	if !errors.As(err, &e) {
@@ -255,6 +283,13 @@ func (c *Connector) ensureUsable(ctx context.Context) error {
 			return err
 		}
 		c.activateReader(ctx, held)
+		c.mu.Lock()
+		if held.usable {
+			// No Reader was usable before this recovery. Existing duplicates
+			// remain unavailable until a cycle or reauthentication boundary.
+			c.admitReaderLocked(held, false)
+		}
+		c.mu.Unlock()
 	}
 }
 

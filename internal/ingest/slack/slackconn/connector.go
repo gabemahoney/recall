@@ -59,6 +59,12 @@ type Connector struct {
 	rescanPeriod time.Duration
 
 	mu sync.Mutex
+	// lastOwnerByIdentity remembers admitted owners across cycles and failures.
+	// It holds at most one entry per configured Reader; identities still
+	// remembered by any Reader are protected from eviction. Once an entry is
+	// evicted, an unknown identity conservatively gets a full handoff wait.
+	lastOwnerByIdentity    map[string]string
+	ownerHistoryIncomplete bool
 	// rescans is the trailing rescan's schedule (rescan.go).
 	rescans *schedule
 	// cycle counts StartCycle calls, and walked is the cycle in which
@@ -104,10 +110,11 @@ func New(cfg Config) (*Connector, error) {
 		return nil, errors.New("slackconn.New: rescan window and period must both be positive, or both zero for no rescan")
 	}
 	conn := &Connector{
-		clock:   cfg.Client.Clock,
-		horizon: cfg.ThreadHorizon,
-		reread:  cfg.ThreadRereadWindow,
-		dir:     newDirectory(),
+		clock:               cfg.Client.Clock,
+		horizon:             cfg.ThreadHorizon,
+		reread:              cfg.ThreadRereadWindow,
+		dir:                 newDirectory(),
+		lastOwnerByIdentity: make(map[string]string, len(cfg.Readers)),
 
 		rescanWindow: cfg.RescanWindow,
 		rescanPeriod: cfg.RescanPeriod,
