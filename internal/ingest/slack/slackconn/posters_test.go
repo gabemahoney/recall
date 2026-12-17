@@ -70,20 +70,6 @@ func loadHandle(t *testing.T, o testkit.SlackOptions) *testkit.Handle {
 	return testkit.Load(t, testkit.Options{Slack: &o})
 }
 
-// requireDirectoryNoSecrets stops before a diagnostic can print leaked bytes.
-// Scan accepted, current and explicitly injected values without exposing them.
-func requireDirectoryNoSecrets(t *testing.T, s *testkit.SlackHarness, location string, value any, extra ...testkit.TestSecret) {
-	t.Helper()
-	secrets := append([]testkit.TestSecret{s.Secrets.AdminSecret}, extra...)
-	secrets = append(secrets, slices.Collect(maps.Values(s.ReaderTokens))...)
-	secrets = append(secrets, slices.Collect(maps.Values(s.Secrets.Tokens))...)
-	data := []byte(fmt.Sprintf("%+v", value))
-	testkit.AssertNoSecrets(t, location, data, secrets...)
-	if testkit.CountSecretMatches(data, secrets...) != 0 {
-		t.FailNow()
-	}
-}
-
 // attributionOptions loads the fake's attribution variant.
 func attributionOptions() testkit.SlackOptions {
 	sc := fakeslack.AttributionScenario()
@@ -649,7 +635,7 @@ func TestMembership_FailureOnPageTwoLeavesRowsUnchanged(t *testing.T) {
 			})
 			s.Clock.Advance(time.Minute)
 			rep, reqs := cycleRequests(t, s)
-			requireDirectoryNoSecrets(t, s, "terminal membership cycle", rep)
+			testkit.RequireSlackNoSecrets(t, s, "terminal membership cycle", rep)
 			if !slices.Equal(attempts, []string{testkit.SecretsTokenKey, testkit.SecretsTokenKey}) {
 				t.Fatal("terminal failure tried a peer or failed before its completed prefix")
 			}
@@ -668,14 +654,14 @@ func TestMembership_FailureOnPageTwoLeavesRowsUnchanged(t *testing.T) {
 				t.Error("membership rows changed by a failed snapshot")
 			}
 			snap := snapshot(t, s, fakeslack.ChannelPublic)
-			requireDirectoryNoSecrets(t, s, "failed membership snapshot", snap)
+			testkit.RequireSlackNoSecrets(t, s, "failed membership snapshot", snap)
 			if snap.LastAttemptOK || snap.LastErrorClass != string(wantClass) ||
 				!snap.LastAttemptAt.Equal(s.Clock.Now()) || !snap.LastSuccessfulAt.Equal(first.LastSuccessfulAt) || !snap.Complete {
 				t.Errorf("snapshot %+v; want a failed attempt now with class %s, the last success (%v, complete) unchanged",
 					snap, wantClass, first.LastSuccessfulAt)
 			}
 			got, err := s.Connector.Membership(t.Context(), fakeslack.ChannelPublic)
-			requireDirectoryNoSecrets(t, s, "terminal membership result", []any{got, err})
+			testkit.RequireSlackNoSecrets(t, s, "terminal membership result", []any{got, err})
 			if !got.IsZero() || ingest.ClassOf(err) != wantClass || !slices.Equal(attempts, []string{testkit.SecretsTokenKey, testkit.SecretsTokenKey, testkit.SecretsTokenKey, testkit.SecretsTokenKey}) {
 				t.Fatal("terminal membership failure returned partial evidence or tried a peer")
 			}
@@ -689,7 +675,7 @@ func TestMembership_FailureOnPageTwoLeavesRowsUnchanged(t *testing.T) {
 				t.Errorf("removed member still current after a successful read")
 			}
 			snap = snapshot(t, s, fakeslack.ChannelPublic)
-			requireDirectoryNoSecrets(t, s, "recovered membership snapshot", snap)
+			testkit.RequireSlackNoSecrets(t, s, "recovered membership snapshot", snap)
 			if !snap.LastAttemptOK || !snap.LastSuccessfulAt.Equal(s.Clock.Now()) {
 				t.Errorf("snapshot after recovery %+v; want successful at %v", snap, s.Clock.Now())
 			}
@@ -878,7 +864,7 @@ func TestPosters_RateLimitIsWaitedOutWithinTheFullRefresh(t *testing.T) {
 			retry := "120"
 			s.Fake.TokenFaultNext(t, testkit.SecretsTokenKey, fakeslack.MethodUsersInfo, "", 1, fakeslack.TokenFault{Status: status, Error: fakeslack.ErrRateLimited, RetryAfter: &retry})
 			rep, reqs := cycleRequests(t, s)
-			requireDirectoryNoSecrets(t, s, "rate-limited poster refresh", rep)
+			testkit.RequireSlackNoSecrets(t, s, "rate-limited poster refresh", rep)
 
 			var limited []string
 			for _, q := range reqs {
@@ -896,12 +882,12 @@ func TestPosters_RateLimitIsWaitedOutWithinTheFullRefresh(t *testing.T) {
 				t.Errorf("refresh %q, %d reported; want a full refresh counted", rep.PosterRefresh, rep.PostersReported)
 			}
 			p, _ := poster(t, s, fakeslack.UserDisplay)
-			requireDirectoryNoSecrets(t, s, "refreshed poster", p)
+			testkit.RequireSlackNoSecrets(t, s, "refreshed poster", p)
 			if p.CurrentName != fakeslack.RenamedDisplayName {
 				t.Errorf("current name %q; want %q", p.CurrentName, fakeslack.RenamedDisplayName)
 			}
 			h := health(t, s)
-			requireDirectoryNoSecrets(t, s, "rate-limited refresh health", h)
+			testkit.RequireSlackNoSecrets(t, s, "rate-limited refresh health", h)
 			if rep.InstanceError != nil || !rep.RateLimited || rep.State != string(ingest.ClassRateLimited) {
 				t.Errorf("cycle error %v, rate limited %v, state %q; want no error, rate limited, %s", rep.InstanceError, rep.RateLimited, rep.State, ingest.ClassRateLimited)
 			}
@@ -968,10 +954,10 @@ func TestPosters_FailedLookupInAFullRefreshPreservesPreviousAnswers(t *testing.T
 				return nil
 			})
 			rep, reqs := cycleRequests(t, s)
-			requireDirectoryNoSecrets(t, s, "failed-ID refresh", rep)
+			testkit.RequireSlackNoSecrets(t, s, "failed-ID refresh", rep)
 			// A second full refresh in this cycle shares the failed-ID cache.
 			_, err := s.Connector.Posters(t.Context(), ingest.PosterRequest{All: true, IDs: []string{tc.id}})
-			requireDirectoryNoSecrets(t, s, "cached failed lookup", err)
+			testkit.RequireSlackNoSecrets(t, s, "cached failed lookup", err)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1091,7 +1077,7 @@ func TestPosters_ReadersShareDirectoryAcrossFetchAndRender(t *testing.T) {
 		{ID: fakeslack.BotNoUser, Name: fakeslack.BotNoUserName, IsBot: ingest.FlagTrue, Gone: ingest.FlagFalse},
 	}
 	got, err := s.Connector.Posters(ctx, request)
-	requireDirectoryNoSecrets(t, s, "shared directory reports", []any{got, err})
+	testkit.RequireSlackNoSecrets(t, s, "shared directory reports", []any{got, err})
 	if err != nil || !slices.Equal(got, want) {
 		t.Fatalf("Posters = %+v, %v; want %+v", got, err, want)
 	}
@@ -1104,7 +1090,7 @@ func TestPosters_ReadersShareDirectoryAcrossFetchAndRender(t *testing.T) {
 	request.All = true
 	want[0].Name = fakeslack.RenamedDisplayName
 	got, err = s.Connector.Posters(ctx, request)
-	requireDirectoryNoSecrets(t, s, "full directory reports", []any{got, err})
+	testkit.RequireSlackNoSecrets(t, s, "full directory reports", []any{got, err})
 	if err != nil || !slices.Equal(got, want) {
 		t.Fatalf("full Posters = %+v, %v; want %+v", got, err, want)
 	}
@@ -1151,7 +1137,7 @@ func TestPosters_ReaderFailureFailsOverAndRechecksEligibility(t *testing.T) {
 						class = ingest.ClassConversationUnavailable
 					}
 					reports := s.Connector.CredentialReports()
-					requireDirectoryNoSecrets(t, s, "lookup failure and Reader reports", []any{got, err, reports}, secret)
+					testkit.RequireSlackNoSecrets(t, s, "lookup failure and Reader reports", []any{got, err, reports}, secret)
 					if peer {
 						if err != nil || len(got) != 1 || got[0].ID != tc.id || s.Fake.Count(tc.method) != 2 || s.Fake.TokenCount(tc.key, tc.method) != 1 {
 							t.Fatalf("Posters = %+v, %v; want same-call failover and two attempts", got, err)
@@ -1176,17 +1162,17 @@ func TestPosters_ReaderFailureFailsOverAndRechecksEligibility(t *testing.T) {
 					}
 					before := s.Fake.Total()
 					members, err := s.Connector.Membership(t.Context(), tc.channel)
-					requireDirectoryNoSecrets(t, s, "membership after Reader failure", []any{members, err}, secret)
+					testkit.RequireSlackNoSecrets(t, s, "membership after Reader failure", []any{members, err}, secret)
 					if !members.IsZero() || errClass(err) != class {
 						t.Errorf("Membership after failed Reader = %+v, %v; want zero, %s", members, err, class)
 					}
 					page, err := s.Connector.Fetch(t.Context(), tc.channel, "")
-					requireDirectoryNoSecrets(t, s, "fetch after Reader failure", []any{page, err}, secret)
+					testkit.RequireSlackNoSecrets(t, s, "fetch after Reader failure", []any{page, err}, secret)
 					if len(page.Messages) != 0 || page.Cursor != "" || errClass(err) != class || s.Fake.Total() != before {
 						t.Errorf("Fetch after failed Reader = %+v, %v; want zero, %s and no requests", page, err, class)
 					}
 					got, err = s.Connector.Posters(t.Context(), request)
-					requireDirectoryNoSecrets(t, s, "lookup after Reader failure", []any{got, err}, secret)
+					testkit.RequireSlackNoSecrets(t, s, "lookup after Reader failure", []any{got, err}, secret)
 					if peer {
 						if err != nil || len(got) != 1 || got[0].ID != tc.id || s.Fake.Count(tc.method) != 2 {
 							t.Errorf("next step through healthy Reader = %+v, %v; want one successful lookup", got, err)
@@ -1246,7 +1232,7 @@ func TestMembership_DeduplicatesOrDiscardsPagedAnswers(t *testing.T) {
 				return response
 			})
 			got, err := s.Connector.Membership(t.Context(), fakeslack.GroupDMBots)
-			requireDirectoryNoSecrets(t, s, "paged membership", []any{got, err})
+			testkit.RequireSlackNoSecrets(t, s, "paged membership", []any{got, err})
 			if calls != 2 || s.Fake.Count(fakeslack.MethodConversationsMembers) != 0 {
 				t.Fatalf("selected Reader answered %d pages, fake answered %d; want 2 and 0", calls, s.Fake.Count(fakeslack.MethodConversationsMembers))
 			}
@@ -1277,13 +1263,13 @@ func TestMembership_PartialReaderListingSuppliesNoProvenance(t *testing.T) {
 	}
 	s.Fake.RepeatListingCursor(t, testkit.SecretsTokenKey, 1)
 	conversations, err := s.Connector.Conversations(t.Context())
-	requireDirectoryNoSecrets(t, s, "partial listing", []any{conversations, err})
+	testkit.RequireSlackNoSecrets(t, s, "partial listing", []any{conversations, err})
 	if err != nil || len(conversations) == 0 || slices.ContainsFunc(conversations, func(c ingest.Conversation) bool { return c.ID == fakeslack.ChannelPublic }) {
 		t.Fatalf("discovery = %+v, %v; want only the healthy Reader's conversations", conversations, err)
 	}
 	before := s.Fake.Total()
 	got, err := s.Connector.Membership(t.Context(), fakeslack.ChannelPublic)
-	requireDirectoryNoSecrets(t, s, "partial-listing membership", []any{got, err})
+	testkit.RequireSlackNoSecrets(t, s, "partial-listing membership", []any{got, err})
 	if !got.IsZero() || errClass(err) != ingest.ClassConversationUnavailable || s.Fake.Total() != before {
 		t.Errorf("Membership = %+v, %v; want zero, conversation_unavailable and no request", got, err)
 	}
@@ -1327,7 +1313,7 @@ func TestMembership_FailoverRestartsCompletedPrefix(t *testing.T) {
 				t.Fatal("listing failed")
 			}
 			got, err := s.Connector.Membership(t.Context(), fakeslack.ChannelPublic)
-			requireDirectoryNoSecrets(t, s, "restarted membership", []any{got, err})
+			testkit.RequireSlackNoSecrets(t, s, "restarted membership", []any{got, err})
 			want := s.Fake.Members(t, fakeslack.ChannelPublic)
 			if err != nil || !got.Complete || len(got.NonMembers) != 0 || !slices.Equal(got.Members, want) {
 				t.Fatalf("Membership = %+v, %v; want complete %v", got, err, want)
@@ -1376,7 +1362,7 @@ func TestMembership_SubjectExclusionsAndHoldExhaustion(t *testing.T) {
 			s.Fake.TokenFaultNext(t, testkit.SecretsTokenKey, fakeslack.MethodConversationsMembers, fakeslack.ChannelPublic, 1, fakeslack.TokenFault{Error: code, RetryAfter: &retry})
 			at := s.Clock.Now()
 			got, err := s.Connector.Membership(t.Context(), fakeslack.ChannelPublic)
-			requireDirectoryNoSecrets(t, s, "membership exhaustion", []any{got, err})
+			testkit.RequireSlackNoSecrets(t, s, "membership exhaustion", []any{got, err})
 			wantClass := ingest.ClassConversationUnavailable
 			if code == fakeslack.ErrRateLimited {
 				wantClass = ingest.ClassRateLimited
@@ -1388,7 +1374,7 @@ func TestMembership_SubjectExclusionsAndHoldExhaustion(t *testing.T) {
 			cursor := ""
 			for {
 				page, err := s.Connector.Fetch(t.Context(), fakeslack.ChannelPublic, cursor)
-				requireDirectoryNoSecrets(t, s, "cross-method exclusion", []any{page, err})
+				testkit.RequireSlackNoSecrets(t, s, "cross-method exclusion", []any{page, err})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -1434,7 +1420,7 @@ func TestMembership_SubjectExclusionsAndHoldExhaustion(t *testing.T) {
 			}
 			offset = len(s.Fake.Requests())
 			got, err = s.Connector.Membership(t.Context(), fakeslack.ChannelPublic)
-			requireDirectoryNoSecrets(t, s, "next-cycle membership", []any{got, err})
+			testkit.RequireSlackNoSecrets(t, s, "next-cycle membership", []any{got, err})
 			if code == fakeslack.ErrRateLimited {
 				if !got.IsZero() || ingest.ClassOf(err) != ingest.ClassRateLimited || len(s.Fake.Requests()) != offset {
 					t.Fatal("new cycle forgot live member holds")
@@ -1482,7 +1468,7 @@ func TestPosters_LookupHoldsChoosePeerOrEarliest(t *testing.T) {
 				at := s.Clock.Now()
 				offset := len(s.Fake.Requests())
 				got, err := s.Connector.Posters(t.Context(), ingest.PosterRequest{IDs: []string{tc.id}})
-				requireDirectoryNoSecrets(t, s, "held lookup", []any{got, err})
+				testkit.RequireSlackNoSecrets(t, s, "held lookup", []any{got, err})
 				if err != nil || len(got) != 1 || got[0].ID != tc.id || got[0].Name != tc.name {
 					t.Fatalf("Posters = %+v, %v; want %s", got, err, tc.name)
 				}
@@ -1546,7 +1532,7 @@ func TestPosters_NoAnswerTriesNoPeerAndDoesNotCache(t *testing.T) {
 				})
 				request := ingest.PosterRequest{IDs: []string{tc.id}}
 				got, err := s.Connector.Posters(ctx, request)
-				requireDirectoryNoSecrets(t, s, "no-answer lookup", []any{got, err})
+				testkit.RequireSlackNoSecrets(t, s, "no-answer lookup", []any{got, err})
 				if len(got) != 0 || ingest.ClassOf(err) != ingest.ClassSourceUnavailable || !slices.Equal(attempts, []string{tc.key}) {
 					t.Fatalf("Posters = %+v, %v; attempts %v; want no reports and one no-answer failure", got, err, attempts)
 				}
@@ -1556,7 +1542,7 @@ func TestPosters_NoAnswerTriesNoPeerAndDoesNotCache(t *testing.T) {
 				network.method = ""
 				ht.set(nil)
 				got, err = s.Connector.Posters(t.Context(), request)
-				requireDirectoryNoSecrets(t, s, "same-cycle lookup recovery", []any{got, err})
+				testkit.RequireSlackNoSecrets(t, s, "same-cycle lookup recovery", []any{got, err})
 				if err != nil || len(got) != 1 || got[0].ID != tc.id || !slices.Equal(attempts, []string{tc.key, tc.key}) {
 					t.Fatalf("retry = %+v, %v; attempts %v; want same Reader and a fresh successful answer", got, err, attempts)
 				}

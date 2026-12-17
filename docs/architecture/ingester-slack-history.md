@@ -49,10 +49,11 @@ history, newest first
   previous page's oldest `ts`, so the walk never depends on order within a
   page. Slack's paging cursor is used only inside one thread's fetch and
   never stored.
-- **The cursor is the walk**: versioned JSON holding the high-water mark (the
+- **The cursor is the walk**: version-1 JSON holding the high-water mark (the
   newest history `ts` fetched), the walk's bounds, the queued threads, and
   any rescan or older-band re-read in progress. The runner stores it only
   after the step's messages, so a restart resumes with no gap or duplicate.
+  Message mapping and the cursor are independent of Reader Key.
 - **The budget**: a step is a whole thread, so a backfill cycle can overrun
   its budget by one thread.
 - **A deleted thread** (`thread_not_found`) yields nothing and leaves the
@@ -103,7 +104,9 @@ horizon is followed once per `rescan_period` (the older band, below).
 ### Thread state: the mark
 
 Per-root thread state ([ingester-persistence.md §1c](ingester-persistence.md#per-root-thread-state-012))
-records each root's **mark**: the newest reply recall has fetched.
+records each root's **mark**: the newest reply recall has fetched. The
+connector reads thread state through core's `ingest.ThreadTracker` and
+`ingest.ThreadState`, never through the store.
 
 - **Skipped replies included**, so a thread whose newest reply is skipped is
   not re-fetched every cycle. A fetch with nothing newer leaves it, except:
@@ -136,7 +139,8 @@ horizon each period's, and backfill still fetches every thread once.
 
 The rescan re-delivers fetched messages and replies posted inside
 `rescan_window` to detect edits and deletes
-([`slackconn/rescan.go`](../../internal/ingest/slack/slackconn/rescan.go)).
+([`slackconn/rescan.go`](../../internal/ingest/slack/slackconn/rescan.go)). It
+requires both `Config.RescanWindow` and `Config.RescanPeriod`; serve sets both.
 
 - **What it re-reads**: history over one range, from the rescan's start minus
   `rescan_window` (rounded up to a whole second) to one minute before the
@@ -180,7 +184,10 @@ The rescan re-delivers fetched messages and replies posted inside
   inside a reported range; the per-cycle path fetches it and the next rescan
   covers it.
 - **Counted and gated**: every request goes through the client and its
-  counts; messages and reports pass the ingest gate.
+  counts; messages and `ingest.PresenceReport` reports pass the ingest gate.
+  The runner's authentication stop and per-conversation isolation also cover
+  the rescan. A gate refusal or a page core cannot store leaves its unfinished
+  part unreported for a later cycle.
 
 **Gaps, accepted** (nothing is ever deleted wrongly):
 
@@ -213,7 +220,8 @@ Expected timings when cycles fit `cycle_interval`; see
 
 - **Inert by default**: with D equal to the horizon there is no band and no
   extra request; a band left in a cursor from a shorter D is dropped at the
-  next pass.
+  next pass. Both rescan settings zero (`Config.RescanWindow` and
+  `Config.RescanPeriod`) also disable band requests. Serve always sets both.
 - **What it re-reads**: history strictly between the horizon's start and D's
   start, measured when the band began, newest first, paged like every walk;
   then the replies of every parent there whose `latest_reply` moved past its

@@ -21,7 +21,9 @@ package testkit
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"maps"
@@ -41,6 +43,30 @@ import (
 	"github.com/gabemahoney/recall/internal/store"
 	"github.com/gabemahoney/recall/testkit/fakeslack"
 )
+
+// SecretsForScan returns the admin, accepted Reader and current file values,
+// covering both sides of token rotation. Use it for per-sample retry scans.
+func (s *SlackHarness) SecretsForScan() []TestSecret {
+	secrets := []TestSecret{s.Secrets.AdminSecret}
+	secrets = append(secrets, slices.Collect(maps.Values(s.ReaderTokens))...)
+	return append(secrets, slices.Collect(maps.Values(s.Secrets.Tokens))...)
+}
+
+// RequireSlackNoSecrets scans diagnostic and JSON forms before a later assertion
+// can expose values. Extra secrets cover injected or previously rotated values.
+// Values without a JSON form (such as errors or request maps) still get scanned.
+func RequireSlackNoSecrets(tb testing.TB, s *SlackHarness, location string, value any, extra ...TestSecret) {
+	tb.Helper()
+	secrets := append(s.SecretsForScan(), extra...)
+	data := []byte(fmt.Sprintf("%+v", value))
+	if encoded, err := json.Marshal(value); err == nil {
+		data = append(data, encoded...)
+	}
+	AssertNoSecrets(tb, location, data, secrets...)
+	if CountSecretMatches(data, secrets...) != 0 {
+		tb.FailNow()
+	}
+}
 
 // SlackDefaultSettings are the cycle settings of the in-process Slack
 // harness unless SlackOptions.Settings is set: as JSONLDefaultSettings,

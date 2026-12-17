@@ -266,7 +266,7 @@ func TestRecovery_RateLimitDuringBackfill(t *testing.T) {
 			s.Cycles(t, tc.before)
 			s.Fake.RateLimitNext(t, fakeslack.MethodConversationsHistory, 1, retryAfter)
 			rep := s.Cycle(t)
-			assertHistoryNoSecrets(t, s, mid, rep)
+			testkit.RequireSlackNoSecrets(t, s, "history observations", []any{mid, rep})
 
 			if len(mid) != 1 {
 				t.Fatalf("%d rate-limit reports; want 1", len(mid))
@@ -303,7 +303,7 @@ func TestRecovery_RateLimitDuringBackfill(t *testing.T) {
 			s.Clock.Advance(deadline.Sub(s.Clock.Now()))
 			backfillAll(t, s, 60, nil)
 			h := health(t, s)
-			assertHistoryNoSecrets(t, s, h)
+			testkit.RequireSlackNoSecrets(t, s, "history observations", []any{h})
 			if h.RateLimited || h.State != testkit.ConnectorStateOK {
 				t.Errorf("after the backfill: health %q flagged %v; want ok, flag cleared", h.State, h.RateLimited)
 			}
@@ -330,7 +330,7 @@ func TestRecovery_RatelimitedCodeForOneConversationMarksTheInstance(t *testing.T
 	retryAfter := "3600"
 	s.Fake.SetTokenFault(t, testkit.SecretsTokenKey, fakeslack.MethodConversationsHistory, fakeslack.ChannelPrivate, fakeslack.TokenFault{Error: fakeslack.ErrRateLimited, RetryAfter: &retryAfter})
 	rep := s.Cycle(t)
-	assertHistoryNoSecrets(t, s, rep, s.Connector.CredentialReports())
+	testkit.RequireSlackNoSecrets(t, s, "history observations", []any{rep, s.Connector.CredentialReports()})
 	if observedLimits != 1 {
 		t.Fatal("actual ratelimited answer must notify the observer once")
 	}
@@ -346,19 +346,19 @@ func TestRecovery_RatelimitedCodeForOneConversationMarksTheInstance(t *testing.T
 		t.Errorf("private channel last error %q; want rate_limited (the failure stays the conversation's)", priv.LastErrorClass)
 	}
 	reqs := s.Fake.Requests()
-	assertHistoryNoSecrets(t, s, reqs)
+	testkit.RequireSlackNoSecrets(t, s, "history observations", []any{reqs})
 	for _, q := range reqs {
 		if q.Status == http.StatusTooManyRequests {
 			t.Fatalf("premise: a 429 in the fake's log (%+v); want the code on an HTTP 200 only", q)
 		}
 	}
 	h := health(t, s)
-	assertHistoryNoSecrets(t, s, h)
+	testkit.RequireSlackNoSecrets(t, s, "history observations", []any{h})
 	if h.State != string(ingest.ClassRateLimited) || !h.RateLimited || !h.LastSuccessfulCycleAt.Equal(rep.Started.Truncate(time.Second)) {
 		t.Errorf("health %+v; want rate_limited, flagged, the cycle successful", h)
 	}
 	st := s.AdminStatus(t)
-	assertHistoryNoSecrets(t, s, st)
+	testkit.RequireSlackNoSecrets(t, s, "history observations", []any{st})
 	if len(st.Connectors) != 1 || st.Connectors[0].State != string(ingest.ClassRateLimited) || !st.Connectors[0].RateLimited {
 		t.Errorf("admin status connectors %+v; want one, rate_limited and flagged", st.Connectors)
 	}
@@ -373,7 +373,7 @@ func TestRecovery_RatelimitedCodeForOneConversationMarksTheInstance(t *testing.T
 	s.Fake.ClearTokenFault(t, testkit.SecretsTokenKey, fakeslack.MethodConversationsHistory, fakeslack.ChannelPrivate)
 	before := s.Fake.Counts()
 	rep = s.Cycle(t)
-	assertHistoryNoSecrets(t, s, rep, s.Connector.CredentialReports(), s.Fake.Counts())
+	testkit.RequireSlackNoSecrets(t, s, "history observations", []any{rep, s.Connector.CredentialReports(), s.Fake.Counts()})
 	// A held conversation's returned error still marks the runner's cycle.
 	// It does not represent another actual API limit for the client observer.
 	if !rep.RateLimited || rep.InstanceError != nil || len(rep.ConversationErrors) != len(allowlisted) || observedLimits != 1 {
@@ -394,14 +394,14 @@ func TestRecovery_RatelimitedCodeForOneConversationMarksTheInstance(t *testing.T
 	// Start with the inherited hold, then let it expire within this cycle.
 	// No API limit was met in this cycle and none remains at its end.
 	startErr := s.Connector.StartCycle(t.Context())
-	assertHistoryNoSecrets(t, s, startErr)
+	testkit.RequireSlackNoSecrets(t, s, "history observations", []any{startErr})
 	if startErr != nil {
 		t.Fatal("accepted Reader did not start a cycle with a history hold")
 	}
 	s.Clock.Advance(deadline.Sub(s.Clock.Now()))
 	endErr := s.Connector.EndCycle(t.Context())
 	endReports := s.Connector.CredentialReports()
-	assertHistoryNoSecrets(t, s, endErr, endReports)
+	testkit.RequireSlackNoSecrets(t, s, "history observations", []any{endErr, endReports})
 	if endErr != nil || observedLimits != 1 || !s.Connector.ReaderClient(testkit.SecretsTokenKey).HoldUntil(fakeslack.MethodConversationsHistory).IsZero() {
 		t.Fatal("premise: cycle must end without a new API limit or a remaining history hold")
 	}
@@ -759,7 +759,7 @@ func TestRecovery_ThreeKeyDuplicatePromotionAndEarlierRecovery(t *testing.T) {
 		t.Fatal("earlier key did not recover")
 	}
 	reqs := s.Fake.Requests()[before:]
-	assertHistoryNoSecrets(t, s, reqs)
+	testkit.RequireSlackNoSecrets(t, s, "history observations", []any{reqs})
 	if len(reqs) != 2 || reqs[0].TokenName != "first_recovered" || reqs[1].TokenName != second || reqs[0].Method != fakeslack.MethodAuthTest || reqs[1].Method != fakeslack.MethodAuthTest {
 		t.Errorf("due Reader authentication order = %+v", reqs)
 	}
@@ -774,7 +774,7 @@ func TestRecovery_ThreeKeyDuplicatePromotionAndEarlierRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	reqs = s.Fake.Requests()[before:]
-	assertHistoryNoSecrets(t, s, reqs)
+	testkit.RequireSlackNoSecrets(t, s, "history observations", []any{reqs})
 	if len(reqs) != 1 || reqs[0].TokenName != "first_recovered" || !reqs[0].At.Equal(recoveredAt.Add(slackconn.RateWindow)) {
 		t.Errorf("recovered priority requests = %+v", reqs)
 	}
@@ -899,7 +899,7 @@ func TestRecovery_SameTokenHandoffPreservesRollingWindow(t *testing.T) {
 				t.Fatal("earlier Reader made no progress after handoff")
 			}
 			reqs := s.Fake.Requests()
-			assertHistoryNoSecrets(t, s, reqs)
+			testkit.RequireSlackNoSecrets(t, s, "history observations", []any{reqs})
 			if len(reqs) != before+1 || reqs[before].Method != method || !reqs[before].At.Equal(deadline) {
 				t.Fatal("recovered Reader did not send exactly at admission plus a full window")
 			}
@@ -973,7 +973,7 @@ func TestRecovery_HandoffWaitDoesNotDependOnOldSends(t *testing.T) {
 				t.Fatal("recovered Reader did not list")
 			}
 			reqs := s.Fake.Requests()[before:]
-			assertHistoryNoSecrets(t, s, reqs)
+			testkit.RequireSlackNoSecrets(t, s, "history observations", []any{reqs})
 			if len(reqs) == 0 || reqs[0].TokenName != first || !reqs[0].At.Equal(admittedAt.Add(tc.wait)) || !s.Clock.Now().Equal(admittedAt.Add(tc.wait)) {
 				t.Fatal("admission wait depended on old sends or an unrelated identity")
 			}
@@ -1007,7 +1007,7 @@ func TestRecovery_AuthHeldHandoffWaitsAfterAuthentication(t *testing.T) {
 		t.Fatal("discovery did not recover the held Reader")
 	}
 	reqs := s.Fake.Requests()[before:]
-	assertHistoryNoSecrets(t, s, reqs)
+	testkit.RequireSlackNoSecrets(t, s, "history observations", []any{reqs})
 	wantMethods := []string{slackconn.MethodUsersConversations, slackconn.MethodAuthTest, slackconn.MethodUsersConversations}
 	wantTimes := []time.Time{failedAt, deadline, deadline.Add(slackconn.RateWindow)}
 	if len(reqs) != len(wantMethods) {
@@ -1078,7 +1078,7 @@ func TestRecovery_ForgottenOwnerStillWaitsOnFirstAuthentication(t *testing.T) {
 		t.Fatal("forgotten identity did not make progress")
 	}
 	reqs := s.Fake.Requests()[before:]
-	assertHistoryNoSecrets(t, s, reqs)
+	testkit.RequireSlackNoSecrets(t, s, "history observations", []any{reqs})
 	if len(reqs) == 0 || reqs[0].TokenName != first || !reqs[0].At.Equal(admittedAt.Add(slackconn.RateWindow)) || !s.Clock.Now().Equal(admittedAt.Add(slackconn.RateWindow)) {
 		t.Fatal("forgotten ownership bypassed the full wait or retained owners acquired a new one")
 	}
@@ -1150,7 +1150,7 @@ func TestRecovery_ChosenReaderFailsOverInRendezvousOrder(t *testing.T) {
 			before := s.Fake.Total()
 			result, err := s.Connector.Fetch(t.Context(), tc.channel, "")
 			reqs := s.Fake.Requests()[before:]
-			assertHistoryNoSecrets(t, s, result, err, reqs, s.Connector.CredentialReports())
+			testkit.RequireSlackNoSecrets(t, s, "history observations", []any{result, err, reqs, s.Connector.CredentialReports()})
 			if err != nil || len(result.Messages) == 0 || result.Cursor == "" {
 				t.Fatal("eligible peer did not finish the failed Reader's Fetch")
 			}
@@ -1194,7 +1194,7 @@ func TestRecovery_ChosenReaderFailsOverInRendezvousOrder(t *testing.T) {
 					}
 				}
 			}
-			assertHistoryNoSecrets(t, s, s.Connector.CredentialReports())
+			testkit.RequireSlackNoSecrets(t, s, "history observations", []any{s.Connector.CredentialReports()})
 			wantReaderReports(t, s, want)
 			if err := s.Connector.EndCycle(t.Context()); err != nil {
 				t.Error("healthy peer did not keep the instance available")
@@ -1227,7 +1227,7 @@ func TestRecovery_ThreeReadersFailOverInRankOrder(t *testing.T) {
 				t.Fatal("startup failed")
 			}
 			convs, err := s.Connector.Conversations(t.Context())
-			assertHistoryNoSecrets(t, s, convs, err, s.Connector.CredentialReports())
+			testkit.RequireSlackNoSecrets(t, s, "history observations", []any{convs, err, s.Connector.CredentialReports()})
 			if err != nil {
 				t.Fatal("listing failed")
 			}
@@ -1255,7 +1255,7 @@ func TestRecovery_ThreeReadersFailOverInRankOrder(t *testing.T) {
 					got, err = s.Connector.Membership(t.Context(), tc.channel)
 				}
 				reqs := s.Fake.Requests()[before:]
-				assertHistoryNoSecrets(t, s, got, err, reqs)
+				testkit.RequireSlackNoSecrets(t, s, "history observations", []any{got, err, reqs})
 				if err != nil || !reflect.DeepEqual(got, want) {
 					t.Fatalf("read = %+v, %v; want %+v, nil", got, err, want)
 				}
@@ -1301,7 +1301,7 @@ func TestRecovery_AuthHeldReaderDoesNotDelayHealthyPeer(t *testing.T) {
 	}
 	deadline := s.Connector.ReaderClient(first).HoldUntil(fakeslack.MethodAuthTest)
 	convs, err := s.Connector.Conversations(t.Context())
-	assertHistoryNoSecrets(t, s, convs, err, s.Connector.CredentialReports())
+	testkit.RequireSlackNoSecrets(t, s, "history observations", []any{convs, err, s.Connector.CredentialReports()})
 	if err != nil || len(convs) != len(fakeslack.BotSecondConversations) || !s.Clock.Now().Before(deadline) {
 		t.Fatal("healthy peer discovery waited for an unaccepted auth-held Reader")
 	}
@@ -1322,7 +1322,7 @@ func TestRecovery_AuthHeldReaderDoesNotDelayHealthyPeer(t *testing.T) {
 	s.Fake.RevokeNamedToken(t, peer)
 	convs, err = s.Connector.Conversations(t.Context())
 	reqs := s.Fake.Requests()
-	assertHistoryNoSecrets(t, s, convs, err, reqs, s.Connector.CredentialReports())
+	testkit.RequireSlackNoSecrets(t, s, "history observations", []any{convs, err, reqs, s.Connector.CredentialReports()})
 	if err != nil || len(convs) != len(fakeslack.BotFirstConversations) || !s.Clock.Now().Equal(deadline) {
 		t.Fatal("discovery did not recover the auth-held Reader at its deadline")
 	}
@@ -1359,7 +1359,7 @@ func TestRecovery_AllAuthHeldRechecksEarliestDeadline(t *testing.T) {
 			}
 			err := run(t.Context())
 			reqs := s.Fake.Requests()
-			assertHistoryNoSecrets(t, s, err, reqs, s.Connector.CredentialReports())
+			testkit.RequireSlackNoSecrets(t, s, "history observations", []any{err, reqs, s.Connector.CredentialReports()})
 			if err != nil {
 				t.Fatal("auth holds alone failed the instance")
 			}
@@ -1414,7 +1414,7 @@ func TestRecovery_ConversationHoldExhaustion(t *testing.T) {
 			before, now := s.Fake.Total(), s.Clock.Now()
 			members, err := s.Connector.Membership(t.Context(), fakeslack.ChannelPublic)
 			reqs := s.Fake.Requests()[before:]
-			assertHistoryNoSecrets(t, s, members, err, reqs, s.Connector.CredentialReports())
+			testkit.RequireSlackNoSecrets(t, s, "history observations", []any{members, err, reqs, s.Connector.CredentialReports()})
 			if ingest.ClassOf(err) != tc.want || !reflect.DeepEqual(members, ingest.MembershipReport{}) || !s.Clock.Now().Equal(now) {
 				t.Fatal("conversation exhaustion changed class, returned partial evidence or waited for a hold")
 			}
@@ -1427,7 +1427,7 @@ func TestRecovery_ConversationHoldExhaustion(t *testing.T) {
 			}
 			// An accepted Reader with members held can still read history.
 			result, err := s.Connector.Fetch(t.Context(), fakeslack.ChannelPublic, "")
-			assertHistoryNoSecrets(t, s, result, err)
+			testkit.RequireSlackNoSecrets(t, s, "history observations", []any{result, err})
 			if err != nil || len(result.Messages) == 0 {
 				t.Fatal("method hold prevented an accepted Reader's unheld history method")
 			}
@@ -1453,7 +1453,7 @@ func TestRecovery_FailureAndDuplicateOutrankMethodHolds(t *testing.T) {
 			t.Fatal("premise: method hold was not established")
 		}
 	}
-	assertHistoryNoSecrets(t, s, s.Connector.CredentialReports())
+	testkit.RequireSlackNoSecrets(t, s, "history observations", []any{s.Connector.CredentialReports()})
 	wantReaderReports(t, s, []ingest.CredentialReport{
 		{Credential: first, State: ingest.CredentialStateRateLimited, NativePosterID: fakeslack.UserBot},
 		{Credential: peer, State: ingest.CredentialStateDuplicate, NativePosterID: fakeslack.UserBot, DuplicateOf: first},
@@ -1461,7 +1461,7 @@ func TestRecovery_FailureAndDuplicateOutrankMethodHolds(t *testing.T) {
 	s.Fake.RevokeNamedToken(t, first)
 	before, now := s.Fake.Total(), s.Clock.Now()
 	_, failure := s.Connector.Conversations(t.Context())
-	assertHistoryNoSecrets(t, s, failure, s.Connector.CredentialReports())
+	testkit.RequireSlackNoSecrets(t, s, "history observations", []any{failure, s.Connector.CredentialReports()})
 	if ingest.ClassOf(failure) != ingest.ClassAuth || s.Fake.Total() != before+1 || !s.Clock.Now().Equal(now) {
 		t.Fatal("no-usable failure waited on an unrelated method hold or promoted a duplicate mid-call")
 	}
@@ -1472,7 +1472,7 @@ func TestRecovery_FailureAndDuplicateOutrankMethodHolds(t *testing.T) {
 	if err := s.Connector.EndCycle(t.Context()); err != failure || s.Fake.Total() != before {
 		t.Error("EndCycle did not latch the instance failure without another request")
 	}
-	assertHistoryNoSecrets(t, s, s.Connector.CredentialReports())
+	testkit.RequireSlackNoSecrets(t, s, "history observations", []any{s.Connector.CredentialReports()})
 	wantReaderReports(t, s, []ingest.CredentialReport{
 		{Credential: first, State: ingest.CredentialStateAuth, NativePosterID: fakeslack.UserBot},
 		{Credential: peer, State: ingest.CredentialStateDuplicate, NativePosterID: fakeslack.UserBot, DuplicateOf: first},
@@ -1543,7 +1543,7 @@ func TestRecovery_InstanceHoldCancellation(t *testing.T) {
 			case <-time.After(time.Minute):
 				t.Fatal("operation did not return after cancellation")
 			}
-			assertHistoryNoSecrets(t, s, result, s.Connector.CredentialReports())
+			testkit.RequireSlackNoSecrets(t, s, "history observations", []any{result, s.Connector.CredentialReports()})
 			if !errors.Is(result, context.Canceled) || ingest.ClassOf(result) != ingest.ClassSourceUnavailable || s.Fake.Total() != requestsAtWait {
 				t.Fatal("cancelled hold retried a request or lost its cancellation result")
 			}

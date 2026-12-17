@@ -228,21 +228,13 @@ func TestAccess_PollingOnlyCallsTheServedMethods(t *testing.T) {
 // every diagnostic-bearing observation without exposing generated credentials.
 func wantReaderReports(t *testing.T, s *testkit.SlackHarness, want []ingest.CredentialReport, extra ...testkit.TestSecret) {
 	t.Helper()
-	secrets := append(slices.Collect(maps.Values(s.ReaderTokens)), extra...)
-	secrets = append(secrets, s.Secrets.AdminSecret)
-	secrets = append(secrets, slices.Collect(maps.Values(s.Secrets.Tokens))...)
 	got := s.Connector.CredentialReports()
 	health, _ := s.Health(t)
 	for name, value := range map[string]any{
 		"credential reports": got, "cycle reports": s.Reports,
 		"health": health, "counts": s.RequestCounts(t),
 	} {
-		b, err := json.Marshal(value)
-		if err != nil {
-			t.Fatalf("marshal %s: %v", name, err)
-		}
-		testkit.AssertNoSecrets(t, name, b, secrets...)
-		testkit.AssertNoSecrets(t, name+" diagnostic", []byte(fmt.Sprintf("%+v", value)), secrets...)
+		testkit.RequireSlackNoSecrets(t, s, name, value, extra...)
 	}
 	if !slices.Equal(got, want) {
 		t.Errorf("Reader reports differ from the complete expected reports")

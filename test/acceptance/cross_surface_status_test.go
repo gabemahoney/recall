@@ -2901,7 +2901,7 @@ func TestStatus_CrossSurfaceSlackReaders(t *testing.T) {
 			}
 			t.Logf("%s browse preserved %d existing items across %d CLI/MCP pages", c.name, count, len(pages))
 		}
-		slackDMNoSecrets(t, sh, "serve output after browse", srv.Output.String())
+		testkit.RequireSlackNoSecrets(t, sh, "serve output after browse", srv.Output.String())
 	}
 
 	// Fail auth.test with HTTP server errors even for duplicate/foreign Readers:

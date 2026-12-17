@@ -316,7 +316,7 @@ func TestThreadMarks_QueuedLatestReplySurvivesARestart(t *testing.T) {
 			fakeslack.TokenFault{Error: fakeslack.ErrChannelNotFound})
 	}
 	rep := s.Cycle(t)
-	assertHistoryNoSecrets(t, s, rep)
+	testkit.RequireSlackNoSecrets(t, s, "history observations", []any{rep})
 	if rep.InstanceError != nil {
 		t.Fatalf("first cycle failed: %v", rep.InstanceError)
 	}
@@ -329,13 +329,13 @@ func TestThreadMarks_QueuedLatestReplySurvivesARestart(t *testing.T) {
 	// Independently established rendezvous order for ChannelPrivate.
 	chosen, peer := testkit.SecretsTokenKey, testkit.SecretsTokenKeyOther
 	failed := privateThreadFetches(s.Fake.Requests())
-	assertHistoryNoSecrets(t, s, failed)
+	testkit.RequireSlackNoSecrets(t, s, "history observations", []any{failed})
 	if len(failed) != 2 || failed[0].TokenName != chosen || failed[1].TokenName != peer ||
 		failed[0].Error != fakeslack.ErrChannelNotFound || failed[1].Error != fakeslack.ErrChannelNotFound {
 		t.Fatalf("queued thread attempts %+v; want both Readers in rank order", failed)
 	}
 	st, ok := s.IngestState(t, fakeslack.ChannelPrivate)
-	assertHistoryNoSecrets(t, s, st)
+	testkit.RequireSlackNoSecrets(t, s, "history observations", []any{st})
 	if !ok || st.BackfillComplete {
 		t.Fatalf("premise: private channel state %+v (recorded %v); want a backfill in progress", st, ok)
 	}
@@ -547,7 +547,7 @@ func TestThreadMarks_ReplyPagingFailover(t *testing.T) {
 			rep, reqs := nextCycle(t, s)
 			st, recorded := s.IngestState(t, fakeslack.ChannelPrivate)
 			pages := requestsOf(reqs, method, fakeslack.ChannelPrivate)
-			assertHistoryNoSecrets(t, s, rep, st, pages, attempts, s.RequestCounts(t))
+			testkit.RequireSlackNoSecrets(t, s, "history observations", []any{rep, st, pages, attempts, s.RequestCounts(t)})
 			if pagesSeen != 2 || !recorded || before.Cursor == "" {
 				t.Fatal("premise: failure was not armed after two successful pages")
 			}
@@ -604,7 +604,7 @@ func TestThreadMarks_ReplyPagingFailover(t *testing.T) {
 				// Expire holds explicitly; StartCycle alone must not erase them.
 				s.Clock.Advance(time.Hour)
 				rep, reqs = nextCycle(t, s)
-				assertHistoryNoSecrets(t, s, reqs)
+				testkit.RequireSlackNoSecrets(t, s, "history observations", []any{reqs})
 				if len(rep.ConversationErrors) != 0 {
 					t.Fatal("recovery failed")
 				}
@@ -626,7 +626,7 @@ func TestThreadMarks_ReplyPagingFailover(t *testing.T) {
 				wantPrivateStored(t, s, keys[2], ids[2], false)
 				s.Fake.ClearTokenFault(t, first, method, fakeslack.ChannelPrivate)
 				rep, reqs = nextCycle(t, s)
-				assertHistoryNoSecrets(t, s, reqs)
+				testkit.RequireSlackNoSecrets(t, s, "history observations", []any{reqs})
 				wantOneFetchFrom(t, s, "complete the stopped replacement", reqs, ids[0])
 				if len(rep.ConversationErrors) != 0 || len(rep.Messages) != 0 || s.StoredCount(t, fakeslack.ChannelPrivate) != before.FetchedCount+1 {
 					t.Fatal("completing the hidden replies changed stored messages")
@@ -652,12 +652,12 @@ func TestThreadMarks_ReplyPagingFailover(t *testing.T) {
 			}
 			root := s.Fake.MustTS(t, fakeslack.MsgPrivateParent)
 			marks, err := s.Instance().ThreadMarks(t.Context(), fakeslack.ChannelPrivate, tsTime(t, root), tsTime(t, root))
-			assertHistoryNoSecrets(t, s, marks, err)
+			testkit.RequireSlackNoSecrets(t, s, "history observations", []any{marks, err})
 			if err != nil || len(marks) != 1 || marks[0].RootID != root || marks[0].LatestReplyID != ids[2] || !marks[0].LatestReplyTime.Equal(tsTime(t, ids[2])) {
 				t.Fatal("completed thread did not publish one valid final mark")
 			}
 			_, reqs = nextCycle(t, s)
-			assertHistoryNoSecrets(t, s, reqs)
+			testkit.RequireSlackNoSecrets(t, s, "history observations", []any{reqs})
 			wantNoFetch(t, "idle cycle after completion", reqs)
 		})
 	}

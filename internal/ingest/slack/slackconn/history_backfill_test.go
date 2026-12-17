@@ -68,26 +68,11 @@ import (
 // Reader membership rather than a configuration allowlist.
 var allowlisted = []string{fakeslack.ChannelPublic, fakeslack.ChannelPrivate}
 
-func assertHistoryNoSecrets(t *testing.T, s *testkit.SlackHarness, observations ...any) {
-	t.Helper()
-	secrets := []testkit.TestSecret{s.Secrets.AdminSecret}
-	for _, token := range s.ReaderTokens {
-		secrets = append(secrets, token)
-	}
-	for _, token := range s.Secrets.Tokens {
-		secrets = append(secrets, token)
-	}
-	testkit.AssertNoSecrets(t, "history observations", []byte(fmt.Sprintf("%+v", observations)), secrets...)
-	if t.Failed() {
-		t.FailNow() // Never reach value-bearing diagnostics after a failed scan.
-	}
-}
-
 // wantFetchingReader checks complete observed Fetch sequences without
 // duplicating the selection algorithm. An empty want records the first choice.
 func wantFetchingReader(t *testing.T, s *testkit.SlackHarness, reqs []fakeslack.Request, channel, want string) string {
 	t.Helper()
-	assertHistoryNoSecrets(t, s, reqs)
+	testkit.RequireSlackNoSecrets(t, s, "history observations", []any{reqs})
 	seen := false
 	for _, q := range reqs {
 		if q.Channel != channel || q.Method != fakeslack.MethodConversationsHistory && q.Method != fakeslack.MethodConversationsReplies {
@@ -212,7 +197,7 @@ func backfillAll(t *testing.T, s *testkit.SlackHarness, max int, between func())
 	t.Helper()
 	for n := 1; n <= max; n++ {
 		rep := s.Cycle(t)
-		assertHistoryNoSecrets(t, s, rep)
+		testkit.RequireSlackNoSecrets(t, s, "history observations", []any{rep})
 		if rep.InstanceError != nil {
 			t.Fatalf("cycle %d failed: %v", n, rep.InstanceError)
 		}
@@ -358,7 +343,7 @@ func TestBackfill_FullHistoryFetchedEqualsStored(t *testing.T) {
 
 	// Admin status: fetched equals stored on every row.
 	st := s.AdminStatus(t)
-	assertHistoryNoSecrets(t, s, st, reqs, s.RequestCounts(t))
+	testkit.RequireSlackNoSecrets(t, s, "history observations", []any{st, reqs, s.RequestCounts(t)})
 	if st.Caller == nil || st.Caller.State != availability.CallerAdmin {
 		t.Fatalf("status caller = %+v; want admin", st.Caller)
 	}
@@ -466,7 +451,7 @@ func TestBackfill_ConversationErrorLeavesTheOtherCompleting(t *testing.T) {
 	s.Fake.AddMember(t, fakeslack.ChannelPrivate, fakeslack.UserBot)
 	s.Fake.SetConversationError(t, slackconn.MethodConversationsHistory, fakeslack.ChannelPrivate, fakeslack.ErrChannelNotFound)
 	rep := s.Cycle(t)
-	assertHistoryNoSecrets(t, s, rep)
+	testkit.RequireSlackNoSecrets(t, s, "history observations", []any{rep})
 
 	pub, ok := s.IngestState(t, fakeslack.ChannelPublic)
 	if !ok || !pub.BackfillComplete || pub.LastErrorClass != "" {
@@ -490,7 +475,7 @@ func TestBackfill_ConversationErrorLeavesTheOtherCompleting(t *testing.T) {
 	}
 
 	s.Fake.ClearConversationError(t, slackconn.MethodConversationsHistory, fakeslack.ChannelPrivate)
-	assertHistoryNoSecrets(t, s, s.Cycle(t))
+	testkit.RequireSlackNoSecrets(t, s, "history observations", []any{s.Cycle(t)})
 	priv, _ = s.IngestState(t, fakeslack.ChannelPrivate)
 	if !priv.BackfillComplete {
 		t.Errorf("private channel state = %+v after the error cleared; want backfill complete", priv)
@@ -507,7 +492,7 @@ func TestBackfill_ThreadSlackNoLongerHasIsDropped(t *testing.T) {
 	// walk goes on; it is not a conversation error.
 	s.Fake.SetConversationError(t, slackconn.MethodConversationsReplies, fakeslack.ChannelPrivate, fakeslack.ErrThreadNotFound)
 	before := len(s.Fake.Requests())
-	assertHistoryNoSecrets(t, s, s.Cycle(t))
+	testkit.RequireSlackNoSecrets(t, s, "history observations", []any{s.Cycle(t)})
 
 	parent := s.Fake.MustTS(t, fakeslack.MsgPrivateParent)
 	if n := firstPageReplies(s.Fake.Requests()[before:])[fakeslack.ChannelPrivate][parent]; n != 1 {
@@ -596,7 +581,7 @@ func TestBackfill_HistoryFailoverKeepsDurablePosition(t *testing.T) {
 			rep := s.Cycle(t)
 			reqs := s.Fake.Requests()
 			after, _ := s.IngestState(t, fakeslack.ChannelPublic)
-			assertHistoryNoSecrets(t, s, rep, reqs, saved, after, items, marks)
+			testkit.RequireSlackNoSecrets(t, s, "history observations", []any{rep, reqs, saved, after, items, marks})
 			if saved.Cursor == "" || len(items) == 0 || calls < 2 {
 				t.Fatal("premise: failure must follow a durable history page")
 			}
@@ -643,7 +628,7 @@ func TestBackfill_HistoryFailoverKeepsDurablePosition(t *testing.T) {
 				}
 				start, now := s.Fake.Total(), s.Clock.Now()
 				result, err := s.Connector.Fetch(t.Context(), fakeslack.ChannelPublic, saved.Cursor)
-				assertHistoryNoSecrets(t, s, result, err)
+				testkit.RequireSlackNoSecrets(t, s, "history observations", []any{result, err})
 				if ingest.ClassOf(err) != tc.want || !reflect.DeepEqual(result, ingest.FetchResult{}) {
 					t.Fatal("failed Fetch returned progressed cursor, messages or marks")
 				}
@@ -670,7 +655,7 @@ func TestBackfill_HistoryFailoverKeepsDurablePosition(t *testing.T) {
 				wantFetchedEqualsStored(t, s, ch, wantStored(t, s, ch, 0))
 			}
 			completed := storedIn(t, s, fakeslack.ChannelPublic)
-			assertHistoryNoSecrets(t, s, completed)
+			testkit.RequireSlackNoSecrets(t, s, "history observations", []any{completed})
 			for id, item := range items {
 				if !reflect.DeepEqual(completed[id], item) {
 					t.Fatal("retry changed an existing item's identity or contents")
@@ -708,7 +693,7 @@ func TestBackfill_CappedLoadKeepsMembershipFresh(t *testing.T) {
 	// message emission leaves all history to backfill under observation.
 	s.Gate.Close()
 	initial := s.Cycle(t)
-	assertHistoryNoSecrets(t, s, initial)
+	testkit.RequireSlackNoSecrets(t, s, "history observations", []any{initial})
 	if !initial.Gated || !reflect.DeepEqual(initial.MembershipRefreshed, channels) {
 		t.Fatalf("initial snapshot setup: gated %v, refreshed %v", initial.Gated, initial.MembershipRefreshed)
 	}
@@ -782,7 +767,7 @@ func TestBackfill_CappedLoadKeepsMembershipFresh(t *testing.T) {
 		}
 		before := len(s.Fake.Requests())
 		rep := s.Cycle(t)
-		assertHistoryNoSecrets(t, s, rep)
+		testkit.RequireSlackNoSecrets(t, s, "history observations", []any{rep})
 		lastStart = rep.Started
 		measured = append(measured, rep)
 		observe(s.Clock.Now())
@@ -872,7 +857,7 @@ func TestBackfill_CappedLoadKeepsMembershipFresh(t *testing.T) {
 	}
 
 	reqs := s.Fake.Requests()
-	assertHistoryNoSecrets(t, s, reqs, s.RequestCounts(t))
+	testkit.RequireSlackNoSecrets(t, s, "history observations", []any{reqs, s.RequestCounts(t)})
 	bySender := map[requestIdentity][]time.Time{}
 	failures := map[string]int{}
 	var heldAt time.Time
