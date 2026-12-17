@@ -192,23 +192,8 @@ func wantReaderFigures(t *testing.T, s *testkit.SlackHarness, names map[string]s
 func wantReaderCounts(t *testing.T, s *testkit.SlackHarness, want map[requestIdentity]requestFigures) map[requestIdentity]requestFigures {
 	t.Helper()
 	counts, status := s.RequestCounts(t), s.AdminStatus(t)
-	secrets := append(slices.Collect(maps.Values(s.ReaderTokens)), s.Secrets.AdminSecret)
-	for _, key := range s.Config.Slack.Readers {
-		secrets = append(secrets, s.Secrets.Token(t, key))
-	}
 	for _, value := range []any{counts, status, s.Reports, s.Connector.CredentialReports(), s.Fake.Requests()} {
-		testkit.AssertNoSecrets(t, "Reader accounting observations", []byte(fmt.Sprintf("%+v", value)), secrets...)
-		if t.Failed() {
-			t.FailNow()
-		}
-		raw, err := json.Marshal(value)
-		if err != nil {
-			t.Fatal("marshal Reader accounting observations")
-		}
-		testkit.AssertNoSecrets(t, "Reader accounting JSON", raw, secrets...)
-		if t.Failed() {
-			t.FailNow()
-		}
+		testkit.RequireSlackNoSecrets(t, s, "Reader accounting observations", value)
 	}
 	got := map[requestIdentity]requestFigures{}
 	for _, c := range counts {
@@ -316,7 +301,7 @@ func TestAccounting_RecordedCountsEqualTheFakesCounters(t *testing.T) {
 		t.Fatal("history limit was not reported")
 	}
 	history := requestsOf(s.Fake.Requests()[before:], fakeslack.MethodConversationsHistory, fakeslack.ChannelPublic)
-	assertHistoryNoSecrets(t, s, history)
+	testkit.RequireSlackNoSecrets(t, s, "history observations", []any{history})
 	if len(history) < 2 || history[0].TokenName != first || history[0].Status != http.StatusTooManyRequests || history[1].TokenName != peer || history[1].Status != http.StatusOK || history[0].Oldest != history[1].Oldest || history[0].Latest != history[1].Latest {
 		t.Fatalf("history did not charge the refused sender and fail over the same bounds: %+v", history)
 	}

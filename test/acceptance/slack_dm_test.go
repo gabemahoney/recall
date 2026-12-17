@@ -17,7 +17,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"maps"
 	"slices"
 	"strconv"
@@ -131,7 +130,7 @@ func prepareSlackDMDeployment(t *testing.T) *slackDMDeployment {
 	}
 	fullAfterPeriod := false
 	for _, rep := range sh.Reports {
-		slackDMNoSecrets(t, sh, "prepared cycle report", rep)
+		testkit.RequireSlackNoSecrets(t, sh, "prepared cycle report", rep)
 		if rep.InstanceError != nil {
 			t.Fatalf("premise: cycle at %s failed: %v", rep.Started, rep.InstanceError)
 		}
@@ -181,7 +180,7 @@ func prepareSlackDMDeployment(t *testing.T) *slackDMDeployment {
 		t.Fatalf("SlackHarness.ServeState: %v", err)
 	}
 	d.srv = srv
-	t.Cleanup(func() { slackDMNoSecrets(t, sh, "serve output", srv.Output.String()) })
+	t.Cleanup(func() { testkit.RequireSlackNoSecrets(t, sh, "serve output", srv.Output.String()) })
 	return d
 }
 
@@ -225,8 +224,8 @@ func waitSlackDMServedCycle(t *testing.T, d *slackDMDeployment) {
 	deadline := time.Now().Add(slackCycleWaitTimeout)
 	for {
 		h, ok := d.sh.Health(t)
-		slackDMNoSecrets(t, d.sh, "served health", h)
-		slackDMNoSecrets(t, d.sh, "serve output", d.srv.Output.String())
+		testkit.RequireSlackNoSecrets(t, d.sh, "served health", h)
+		testkit.RequireSlackNoSecrets(t, d.sh, "serve output", d.srv.Output.String())
 		if ok && h.LastSuccessfulCycleAt.After(d.prepared.LastSuccessfulCycleAt) &&
 			h.LastFullPosterRefreshAt.After(d.prepared.LastFullPosterRefreshAt) {
 			return
@@ -410,8 +409,8 @@ func slackDMQuery(t *testing.T, ctx context.Context, d *slackDMDeployment, surfa
 	var raw string
 	if surface == testkit.StatusSurfaceCLI {
 		out, err := testkit.RunCLIQueryOutcome(ctx, d.srv.ServeHarness, req)
-		slackDMNoSecrets(t, d.sh, "CLI query", out.Stdout+out.Stderr)
-		slackDMNoSecrets(t, d.sh, "CLI query error", err)
+		testkit.RequireSlackNoSecrets(t, d.sh, "CLI query", out.Stdout+out.Stderr)
+		testkit.RequireSlackNoSecrets(t, d.sh, "CLI query error", err)
 		if err != nil {
 			t.Fatalf("CLI query: %v", err)
 		}
@@ -421,8 +420,8 @@ func slackDMQuery(t *testing.T, ctx context.Context, d *slackDMDeployment, surfa
 		raw = out.Stdout
 	} else {
 		res, err := testkit.RunMCPQueryResult(ctx, d.srv.ServeHarness, req)
-		slackDMNoSecrets(t, d.sh, "MCP query", res)
-		slackDMNoSecrets(t, d.sh, "MCP query error", err)
+		testkit.RequireSlackNoSecrets(t, d.sh, "MCP query", res)
+		testkit.RequireSlackNoSecrets(t, d.sh, "MCP query error", err)
 		if err != nil {
 			t.Fatalf("MCP query: %v", err)
 		}
@@ -476,8 +475,8 @@ func slackDMPoster(t *testing.T, ctx context.Context, d *slackDMDeployment, surf
 		run = testkit.RunMCPPosterCaller
 	}
 	r, err := run(ctx, d.srv.ServeHarness, req, c)
-	slackDMNoSecrets(t, d.sh, "poster output", string(r.Output)+r.ErrText)
-	slackDMNoSecrets(t, d.sh, "poster error", err)
+	testkit.RequireSlackNoSecrets(t, d.sh, "poster output", string(r.Output)+r.ErrText)
+	testkit.RequireSlackNoSecrets(t, d.sh, "poster error", err)
 	if err != nil {
 		t.Fatalf("%s poster %s: %v", surface, req.Op, err)
 	}
@@ -716,10 +715,10 @@ func runSlackDMStatusRows(t *testing.T, ctx context.Context, d *slackDMDeploymen
 // slackDMStatuses preserves status parity and scans every raw retry sample.
 func slackDMStatuses(t *testing.T, ctx context.Context, d *slackDMDeployment, e testkit.SlackDMRosterEntry) (map[string]availability.Status, error) {
 	t.Helper()
-	raw := readJSONStatusUntilProbesAnswer(t, ctx, d.srv.ServeHarness, d.srv.RosterCaller(t, e), e.Name, slackDMSecrets(d.sh)...)
+	raw := readJSONStatusUntilProbesAnswer(t, ctx, d.srv.ServeHarness, d.srv.RosterCaller(t, e), e.Name, d.sh.SecretsForScan()...)
 	statuses := map[string]availability.Status{}
 	for surface, b := range raw {
-		slackDMNoSecrets(t, d.sh, "status output", string(b))
+		testkit.RequireSlackNoSecrets(t, d.sh, "status output", string(b))
 		var st availability.Status
 		if err := json.Unmarshal(b, &st); err != nil {
 			return nil, err
@@ -764,8 +763,8 @@ func slackDMAnnotate(t *testing.T, ctx context.Context, d *slackDMDeployment, su
 	t.Helper()
 	if surface == testkit.StatusSurfaceCLI {
 		out, err := testkit.RunCLIAnnotateOutcome(ctx, d.srv.ServeHarness, a, c)
-		slackDMNoSecrets(t, d.sh, "CLI annotate", out.Stdout+out.Stderr)
-		slackDMNoSecrets(t, d.sh, "CLI annotate error", err)
+		testkit.RequireSlackNoSecrets(t, d.sh, "CLI annotate", out.Stdout+out.Stderr)
+		testkit.RequireSlackNoSecrets(t, d.sh, "CLI annotate error", err)
 		if err != nil {
 			t.Fatalf("CLI annotate: %v", err)
 		}
@@ -775,8 +774,8 @@ func slackDMAnnotate(t *testing.T, ctx context.Context, d *slackDMDeployment, su
 		return true, slackDMCLIRefusal(out)
 	}
 	res, err := testkit.RunMCPAnnotateResult(ctx, d.srv.ServeHarness, a, c)
-	slackDMNoSecrets(t, d.sh, "MCP annotate", res)
-	slackDMNoSecrets(t, d.sh, "MCP annotate error", err)
+	testkit.RequireSlackNoSecrets(t, d.sh, "MCP annotate", res)
+	testkit.RequireSlackNoSecrets(t, d.sh, "MCP annotate error", err)
 	if err != nil {
 		t.Fatalf("MCP annotate: %v", err)
 	}
@@ -886,7 +885,7 @@ func runSlackDMStopCase(t *testing.T, tc slackDMStopCase) {
 	cycle := func() connector.CycleReport {
 		sh.Clock.Advance(slackDMCycleStep)
 		rep := sh.Cycle(t)
-		slackDMNoSecrets(t, sh, "cycle report", rep)
+		testkit.RequireSlackNoSecrets(t, sh, "cycle report", rep)
 		if rep.InstanceError != nil {
 			t.Fatalf("cycle at %s failed: %v", rep.Started, rep.InstanceError)
 		}
@@ -947,7 +946,7 @@ func runSlackDMStopCase(t *testing.T, tc slackDMStopCase) {
 		t.Errorf("healthy Reader's DM stopped polling: %v then %v", peerBefore, after)
 	}
 	st := sh.AdminStatus(t)
-	slackDMNoSecrets(t, sh, "admin status", st)
+	testkit.RequireSlackNoSecrets(t, sh, "admin status", st)
 	wantRows := make([]string, 0, len(wantSelected))
 	for _, conv := range wantSelected {
 		wantRows = append(wantRows, testkit.SlackConversationRef(conv))
@@ -978,8 +977,8 @@ func runSlackDMStopCase(t *testing.T, tc slackDMStopCase) {
 			t.Errorf("%s stored count changed from %d to %d without a source change", conv, before, after)
 		}
 	}
-	slackDMNoSecrets(t, sh, "request counts", sh.RequestCounts(t))
-	slackDMNoSecrets(t, sh, "Reader reports", sh.Connector.CredentialReports())
+	testkit.RequireSlackNoSecrets(t, sh, "request counts", sh.RequestCounts(t))
+	testkit.RequireSlackNoSecrets(t, sh, "Reader reports", sh.Connector.CredentialReports())
 }
 
 // Another instance retains its own data and caller scope when the work
@@ -1030,7 +1029,7 @@ func TestSlackDM_WorkspaceIsolation(t *testing.T) {
 	work.Fake.RevokeNamedToken(t, testkit.SecretsTokenKey)
 	work.Clock.Advance(config.DefaultMembershipMaxAge + slackDMCycleStep)
 	reports := work.CycleAll(t)
-	slackDMNoSecrets(t, work, "workspace cycle reports", reports)
+	testkit.RequireSlackNoSecrets(t, work, "workspace cycle reports", reports)
 	if reports[testkit.ConnectorsInstanceWork].InstanceError == nil || reports[testkit.ConnectorsInstanceHome].InstanceError != nil {
 		t.Fatalf("expected only work to fail: %+v", reports)
 	}
@@ -1063,35 +1062,14 @@ func assertSlackDMRosterAccess(t *testing.T, sh *testkit.SlackHarness, excluded 
 	}
 }
 
-// slackDMNoSecrets stops before another assertion could print leaked bytes.
-// Include both accepted and current secrets so rotation covers both values.
-func slackDMNoSecrets(t *testing.T, sh *testkit.SlackHarness, location string, value any) {
-	t.Helper()
-	secrets := slackDMSecrets(sh)
-	data := []byte(fmt.Sprintf("%+v", value))
-	if encoded, err := json.Marshal(value); err == nil {
-		data = append(data, encoded...)
-	}
-	testkit.AssertNoSecrets(t, location, data, secrets...)
-	if testkit.CountSecretMatches(data, secrets...) != 0 {
-		t.FailNow()
-	}
-}
-
-func slackDMSecrets(sh *testkit.SlackHarness) []testkit.TestSecret {
-	secrets := []testkit.TestSecret{sh.Secrets.AdminSecret}
-	secrets = append(secrets, slices.Collect(maps.Values(sh.ReaderTokens))...)
-	return append(secrets, slices.Collect(maps.Values(sh.Secrets.Tokens))...)
-}
-
 // slackDMFinds reports whether caller's in-process lexical read of
 // token reaches an item of conversation; a caller refusal reaches
 // nothing.
 func slackDMFinds(t *testing.T, sh *testkit.SlackHarness, caller core.CallerDeclaration, token, conversation string) bool {
 	t.Helper()
 	envs, err := sh.LexicalAs(t, caller, token, slackDMLexicalK)
-	slackDMNoSecrets(t, sh, "lexical output", envs)
-	slackDMNoSecrets(t, sh, "lexical error", err)
+	testkit.RequireSlackNoSecrets(t, sh, "lexical output", envs)
+	testkit.RequireSlackNoSecrets(t, sh, "lexical error", err)
 	var refusal *core.AccessRefusalError
 	if errors.As(err, &refusal) {
 		return false

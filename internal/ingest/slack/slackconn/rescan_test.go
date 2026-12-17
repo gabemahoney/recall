@@ -719,7 +719,7 @@ func checkRereadReplyFailure(t *testing.T, band bool, tc rereadFailure) {
 	}
 	observe = nil
 	health, _ := s.Health(t)
-	assertHistoryNoSecrets(t, s, rep, health, reqs, s.RequestCounts(t))
+	testkit.RequireSlackNoSecrets(t, s, "history observations", []any{rep, health, reqs, s.RequestCounts(t)})
 	var pages []fakeslack.Request
 	for _, q := range reqs {
 		if q.Method == method && q.Channel == fakeslack.ChannelPublic && q.TS == root && q.Oldest == first.Oldest && q.Latest == first.Latest {
@@ -804,7 +804,7 @@ func checkRereadReplyFailure(t *testing.T, band bool, tc rereadFailure) {
 			t.Fatalf("recovery did not restart the original pending thread: %+v", resumed)
 		}
 	}
-	assertHistoryNoSecrets(t, s, rep, reqs, s.RequestCounts(t))
+	testkit.RequireSlackNoSecrets(t, s, "history observations", []any{rep, reqs, s.RequestCounts(t)})
 	if rep.InstanceError != nil || len(rep.ConversationErrors) != 0 {
 		t.Fatalf("recovery/failover did not finish: %v / %v", rep.InstanceError, rep.ConversationErrors)
 	}
@@ -967,7 +967,7 @@ func checkRereadHistoryFailover(t *testing.T, band bool) {
 				rep, reqs = nextCycle(t, s)
 			}
 			observe = nil
-			assertHistoryNoSecrets(t, s, rep, reqs, before, s.RequestCounts(t))
+			testkit.RequireSlackNoSecrets(t, s, "history observations", []any{rep, reqs, before, s.RequestCounts(t)})
 			var pages []fakeslack.Request
 			for _, q := range requestsOf(reqs, method, fakeslack.ChannelPublic) {
 				if q.Oldest == first.Get(fakeslack.ParamOldest) {
@@ -1017,7 +1017,7 @@ func checkRereadHistoryFailover(t *testing.T, band bool) {
 					}
 				}
 			}
-			assertHistoryNoSecrets(t, s, rep, reqs, s.RequestCounts(t))
+			testkit.RequireSlackNoSecrets(t, s, "history observations", []any{rep, reqs, s.RequestCounts(t)})
 			if rep.InstanceError != nil || len(rep.ConversationErrors) != 0 || rep.PresenceDeleted != 0 {
 				t.Fatal("history failover/recovery did not complete without a false delete")
 			}
@@ -1596,7 +1596,7 @@ func TestRescan_RepliesPageWithACursorButNoHasMore(t *testing.T) {
 				reqs := s.Fake.Requests()[n:]
 				shim.arm(nil)
 				wantFetchingReader(t, s, reqs, fakeslack.ChannelPublic, chosen)
-				assertHistoryNoSecrets(t, s, reps, s.RequestCounts(t))
+				testkit.RequireSlackNoSecrets(t, s, "history observations", []any{reps, s.RequestCounts(t)})
 
 				if !noRescan {
 					if rewritten.Load() == 0 {

@@ -653,7 +653,7 @@ func TestBand_FailedHistoryStepLeftInTheCursor(t *testing.T) {
 			shim.arm(nil)
 			oldest, latest := *fault.oldest.Load(), *fault.latest.Load()
 			wantFetchingReader(t, s, reqs, fakeslack.ChannelPublic, chosen)
-			assertHistoryNoSecrets(t, s, failed, s.RequestCounts(t))
+			testkit.RequireSlackNoSecrets(t, s, "history observations", []any{failed, s.RequestCounts(t)})
 
 			if err := failed.ConversationErrors[fakeslack.ChannelPublic]; err == nil || ingest.ClassOf(err) != ingest.ClassSourceUnavailable {
 				t.Fatalf("premise: the failing cycle's %s error %v; want source_unavailable", fakeslack.ChannelPublic, err)

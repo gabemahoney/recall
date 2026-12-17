@@ -286,7 +286,7 @@ func TestMentions_LookupThatSaysNothingFailsThePage(t *testing.T) {
 			tc.arm(t, s, ht)
 			rep := s.Cycle(t)
 			ht.set(nil)
-			requireDirectoryNoSecrets(t, s, "failed lookup cycle", rep)
+			testkit.RequireSlackNoSecrets(t, s, "failed lookup cycle", rep)
 
 			if tc.class != "" {
 				got := errClass(rep.ConversationErrors[fakeslack.ChannelPublic])
@@ -423,7 +423,7 @@ func TestRenderMessage_Table(t *testing.T) {
 				t.Fatalf("StartCycle: %v", err)
 			}
 			got, err := s.Connector.RenderMessage(t.Context(), ingest.Message{Text: tc.text})
-			requireDirectoryNoSecrets(t, s, "rendered text and error", []any{got, err})
+			testkit.RequireSlackNoSecrets(t, s, "rendered text and error", []any{got, err})
 			if err != nil || got != tc.want {
 				t.Errorf("RenderMessage(%q) = %q, %v; want %q", tc.text, got, err, tc.want)
 			}
@@ -449,7 +449,7 @@ func TestRenderMessage_FailedLookupResolvesInALaterCycle(t *testing.T) {
 	rendered := fakeslack.TokenPublic + " @" + fakeslack.MentionFailingDisplayName
 
 	got, err := s.Connector.RenderMessage(t.Context(), ingest.Message{Text: text})
-	requireDirectoryNoSecrets(t, s, "render while lookup fails", []any{got, err})
+	testkit.RequireSlackNoSecrets(t, s, "render while lookup fails", []any{got, err})
 	if err != nil || got != text {
 		t.Fatalf("while the lookup fails: %q, %v; want the raw text", got, err)
 	}
@@ -457,7 +457,7 @@ func TestRenderMessage_FailedLookupResolvesInALaterCycle(t *testing.T) {
 	// source would answer.
 	s.Fake.ClearUserLookupError(t, fakeslack.UserMentionFailing)
 	got, err = s.Connector.RenderMessage(t.Context(), ingest.Message{Text: text})
-	requireDirectoryNoSecrets(t, s, "render with cached failed lookup", []any{got, err})
+	testkit.RequireSlackNoSecrets(t, s, "render with cached failed lookup", []any{got, err})
 	if err != nil || got != text {
 		t.Errorf("same cycle, after the source recovered: %q, %v; want the raw text, no retry", got, err)
 	}
@@ -470,7 +470,7 @@ func TestRenderMessage_FailedLookupResolvesInALaterCycle(t *testing.T) {
 		t.Fatalf("StartCycle: %v", err)
 	}
 	got, err = s.Connector.RenderMessage(t.Context(), ingest.Message{Text: text})
-	requireDirectoryNoSecrets(t, s, "render in later cycle", []any{got, err})
+	testkit.RequireSlackNoSecrets(t, s, "render in later cycle", []any{got, err})
 	if err != nil || got != rendered {
 		t.Errorf("later cycle: %q, %v; want %q", got, err, rendered)
 	}
@@ -518,7 +518,7 @@ func TestRenderMessage_LookupErrorsAboutNothingFailTheRender(t *testing.T) {
 			}
 			got, err := s.Connector.RenderMessage(tc.arm(t, s), ingest.Message{Text: text})
 			network.method = ""
-			requireDirectoryNoSecrets(t, s, "render failure", []any{got, err})
+			testkit.RequireSlackNoSecrets(t, s, "render failure", []any{got, err})
 			if err == nil || got != "" || (tc.class != "" && ingest.ClassOf(err) != tc.class) {
 				t.Fatalf("RenderMessage = %q, %v (class %q); want no text and an error of class %q", got, err, ingest.ClassOf(err), tc.class)
 			}
@@ -526,7 +526,7 @@ func TestRenderMessage_LookupErrorsAboutNothingFailTheRender(t *testing.T) {
 				return
 			}
 			got, err = s.Connector.RenderMessage(t.Context(), ingest.Message{Text: text})
-			requireDirectoryNoSecrets(t, s, "render after lookup recovery", []any{got, err})
+			testkit.RequireSlackNoSecrets(t, s, "render after lookup recovery", []any{got, err})
 			if err != nil || got != rendered {
 				t.Errorf("next render = %q, %v; want %q", got, err, rendered)
 			}
@@ -567,7 +567,7 @@ func TestMentions_FetchLookupRecoversAuthenticationHeldPeer(t *testing.T) {
 			}
 			offset := len(s.Fake.Requests())
 			got, err := s.Connector.Fetch(t.Context(), fakeslack.ChannelPublic, "")
-			requireDirectoryNoSecrets(t, s, "auth recovery Fetch", []any{got, err})
+			testkit.RequireSlackNoSecrets(t, s, "auth recovery Fetch", []any{got, err})
 			reqs := s.Fake.Requests()[offset:]
 			var lookups, auth, history []fakeslack.Request
 			for _, q := range reqs {
@@ -596,7 +596,7 @@ func TestMentions_FetchLookupRecoversAuthenticationHeldPeer(t *testing.T) {
 					t.Fatalf("Fetch = %+v, %v; want zero and first Reader's exact failure", got, err)
 				}
 				_, again := s.Connector.Posters(t.Context(), ingest.PosterRequest{IDs: []string{fakeslack.UserDMPartner}})
-				requireDirectoryNoSecrets(t, s, "latched recovery error", again)
+				testkit.RequireSlackNoSecrets(t, s, "latched recovery error", again)
 				var repeated *ingest.Error
 				if !errors.As(again, &repeated) || repeated.Class != failure.Class || repeated.Detail != failure.Detail {
 					t.Fatal("unrecoverable instance failure changed class or detail")
@@ -710,7 +710,7 @@ func TestMentions_FetchLookupHoldsPreserveProgress(t *testing.T) {
 					t.Fatal("target lookup path did not run within the rescan bound")
 				}
 				rep, _ := nextCycle(t, s)
-				requireDirectoryNoSecrets(t, s, "held lookup cycle", rep)
+				testkit.RequireSlackNoSecrets(t, s, "held lookup cycle", rep)
 				if !injected {
 					continue
 				}
@@ -728,7 +728,7 @@ func TestMentions_FetchLookupHoldsPreserveProgress(t *testing.T) {
 			// Once the test advances through the holds, the same step recovers.
 			s.Clock.Advance(time.Hour)
 			rep := s.Cycle(t)
-			requireDirectoryNoSecrets(t, s, "lookup recovery cycle", rep)
+			testkit.RequireSlackNoSecrets(t, s, "lookup recovery cycle", rep)
 			shim.arm(nil)
 			if rep.InstanceError != nil || rep.ConversationErrors[fakeslack.ChannelPublic] != nil || s.Fake.Count(tc.lookup) == lookupCount {
 				t.Fatal("lookup did not resume after the explicit hold expiry")

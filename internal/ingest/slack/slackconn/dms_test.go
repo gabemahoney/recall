@@ -58,7 +58,7 @@ func TestDMReaders_JoinedPartiesAndPosters(t *testing.T) {
 			}
 			before := s.Fake.Total()
 			got, err := s.Connector.Membership(t.Context(), tc.conversation)
-			requireDirectoryNoSecrets(t, s, "IM membership", []any{got, err})
+			testkit.RequireSlackNoSecrets(t, s, "IM membership", []any{got, err})
 			if err != nil || !got.Complete || !slices.Equal(got.Members, tc.parties) {
 				t.Errorf("membership must succeed with exactly the complete parties %v", tc.parties)
 			}

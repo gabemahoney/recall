@@ -102,7 +102,7 @@ func backfilledWith(t *testing.T, o testkit.SlackOptions) *testkit.SlackHarness 
 	s := loadSlack(t, o)
 	s.Fake.AddMember(t, fakeslack.ChannelPrivate, fakeslack.UserBot)
 	rep := s.Cycle(t)
-	assertHistoryNoSecrets(t, s, rep)
+	testkit.RequireSlackNoSecrets(t, s, "history observations", []any{rep})
 	for _, ch := range allowlisted {
 		if st, ok := s.IngestState(t, ch); !ok || !st.BackfillComplete {
 			t.Fatalf("premise: %s backfill incomplete after one cycle: %+v", ch, st)
@@ -118,7 +118,7 @@ func nextCycle(t *testing.T, s *testkit.SlackHarness) (connector.CycleReport, []
 	s.Clock.Advance(config.DefaultConnectorCycleInterval)
 	n := len(s.Fake.Requests())
 	rep := s.Cycle(t)
-	assertHistoryNoSecrets(t, s, rep)
+	testkit.RequireSlackNoSecrets(t, s, "history observations", []any{rep})
 	if rep.InstanceError != nil {
 		t.Fatalf("cycle failed: %v", rep.InstanceError)
 	}
@@ -619,7 +619,7 @@ func TestThreads_QueuedReplyFailoverKeepsLookupIndependent(t *testing.T) {
 	n := len(s.Fake.Requests())
 	result, err := s.Connector.Fetch(t.Context(), fakeslack.ChannelPrivate, before.Cursor)
 	reqs := s.Fake.Requests()[n:]
-	assertHistoryNoSecrets(t, s, result, err, reqs)
+	testkit.RequireSlackNoSecrets(t, s, "history observations", []any{result, err, reqs})
 	if err != nil {
 		t.Fatalf("queued Fetch class %s", ingest.ClassOf(err))
 	}
@@ -688,7 +688,7 @@ func TestThreads_QueuedReplyFailoverKeepsLookupIndependent(t *testing.T) {
 	}
 	// StartCycle preserves the hold, so the runner resumes on the peer.
 	rep, reqs = nextCycle(t, s)
-	assertHistoryNoSecrets(t, s, reqs)
+	testkit.RequireSlackNoSecrets(t, s, "history observations", []any{reqs})
 	wantOneFetchFrom(t, s, "runner resumes queued thread", reqs, mark)
 	for _, q := range requestsOf(reqs, method, fakeslack.ChannelPrivate) {
 		if q.TokenName != peer {

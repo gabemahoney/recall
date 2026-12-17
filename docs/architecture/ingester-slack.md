@@ -15,8 +15,9 @@ A `kind: slack` instance reads one Slack workspace through ordered bot
 own counted, paced client. The connector,
 [`internal/ingest/slack/slackconn`](../../internal/ingest/slack/slackconn/doc.go),
 reads no file or environment variable; [serve](../../internal/serve/connectors.go)
-constructs it. Web API polling and durable cursors provide catch-up with only
-outbound HTTPS ([Reader model, D82](ingester-decisions.md#D82)).
+constructs it with token providers, a base URL and a clock. It imports nothing
+from `internal/store` and writes or deletes no store rows. Web API polling and
+durable cursors provide catch-up with only outbound HTTPS ([Reader model, D82](ingester-decisions.md#D82)).
 
 ### Configuration
 
@@ -58,7 +59,9 @@ transient failures, are defined once in the
 
 At each new cycle or reauthentication, the first usable Reader in configuration
 order for an identity works; later copies are idle duplicates. There is no
-duplicate promotion within a call.
+duplicate promotion within a call. `CredentialReports` returns every configured
+Reader in order, with safe state, identity, `duplicate_of` and `needed_scope`
+metadata.
 
 When a different Reader Key takes over an identity previously owned in this
 connector, its next request waits a full minute from lifecycle admission,
@@ -87,7 +90,10 @@ apply to total failure.
 
 All requests use the sending Reader's client. The fixed method set and
 tier floors are defined once by `slackconn.Tiers`, with their verification
-date in `TiersVerified`; the operator's budget arithmetic is in
+date in `TiersVerified`. Only `auth.test`, `users.conversations`,
+`conversations.members`, `conversations.history`, `conversations.replies`,
+`users.info` and `bots.info` are allowed; other methods are refused before
+sending. The operator's budget arithmetic is in
 [Rate limits](../operator/slack-connector.md#rate-limits).
 
 - **Fixed charging:** every sent attempt counts once at transport entry,
@@ -105,6 +111,8 @@ date in `TiersVerified`; the operator's budget arithmetic is in
   recovered-panic rebuilds. Elapsed time counts; ordinary reauthentication
   does not reset the deadline, history or holds. Tests can shorten only this
   creation wait through the [test seam](../operator/serve.md#slack-client-creation-wait).
+  Serve reads the seam and supplies `ClientConfig.StartWait`; the connector
+  reads no environment variable.
 - **Shared authentication window:** every `auth.test` also needs room under
   the same cap in one process-wide `AuthWindow`, shared across Readers,
   instances and rebuilds. Admission reserves both windows together without
@@ -164,7 +172,11 @@ A successful union may omit a conversation after ordinary membership loss
 or a Reader failure. Normal [deselection](ingester-core.md#selection-and-deselection)
 stops reading and lets unrefreshed membership age out; a healthy Reader can
 keep shared conversations fresh. No message or membership request probes
-outside listed membership.
+outside listed membership. After `cutover_purge.state=done`, ordinary
+deselection retains stored history. Before then, removing a configured Reader
+can let the pending purge delete conversations only it saw; keeping a revoked
+or failing Reader configured instead prevents an exhaustive listing
+([Cutover data and purge](../operator/setup.md#cutover-data-and-purge)).
 
 ### Reader choice and failover
 
@@ -233,8 +245,8 @@ name and gone unknown.
 
 Network failures, HTTP 5xx, cancellation and exhausted Reader recovery fail
 the caller without a failed-ID cache entry. A failed `Posters` call applies no
-reports and the runner retries the refresh next cycle; answers already in
-the directory survive. Holds follow the
+reports; the runner keeps its observed posters and retries the refresh
+(including a full refresh) next cycle. Answers already in the directory survive. Holds follow the
 [instance-wait versus step-deferral policy](#reader-choice-and-failover).
 
 ### Attribution and the author name
@@ -271,7 +283,8 @@ Channels and group DMs page `conversations.members` to completion (up to 200
 members per request), reporting each member once in source order. Permitted
 [failover](#reader-choice-and-failover) restarts the entire list. An unresolved
 page failure or repeated cursor returns the zero report, so a partial list
-never clears stored members.
+never clears stored members. The runner records a failed snapshot attempt
+with its error class and leaves stored rows unchanged.
 
 ### Mentions
 
@@ -281,7 +294,9 @@ being the name shown when the message was written
 
 - **Mentioned IDs are recorded from the raw text** in `MentionIDs`, so core
   records them on the item whether or not they render.
-- **Rendered before storage.** The render step replaces each user mention
+- **Rendered before storage.** The connector implements `ingest.MessageRenderer`;
+  core calls `RenderMessage` only for a new message or changed raw text and
+  continues hashing the raw text. The render step replaces each user mention
   with `@<current name>` from the directory, looking up an unknown user
   first, so a first-seen user's name is in the stored text.
 - **Only a failed lookup leaves the raw mention**, label included (the label
