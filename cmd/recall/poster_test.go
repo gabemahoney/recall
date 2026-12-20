@@ -68,6 +68,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"reflect"
 	"regexp"
 	"slices"
 	"strconv"
@@ -1488,5 +1489,57 @@ func TestPosterCLI_HelpCarriesThePrivacyClause(t *testing.T) {
 				t.Errorf("recall %s --help says Topics are private %d times, want once", strings.Join(args, " "), n)
 			}
 		})
+	}
+}
+
+// Filtered JSON omits is_bot while tables retain the known-false BOT cell;
+// false preserves output and either explicit value conflicts with a cursor.
+func TestMembershipCLI_HumansOnly(t *testing.T) {
+	isolateConnectorCLI(t)
+	stateDir, m := membershipStatePS(t)
+	ref := testkit.JSONLConversationRef(testkit.JSONLChannelOne)
+	args := []string{"conversation", "members", ref, "--json"}
+	unfiltered := runMembershipOKPS(t, stateDir, args...)
+	if got := runMembershipOKPS(t, stateDir, append(slices.Clone(args), "--humans-only=false")...); got != unfiltered {
+		t.Error("false changed default output")
+	}
+	output := runMembershipOKPS(t, stateDir, append(slices.Clone(args), "--humans-only")...)
+	var page core.ConversationMembersPage
+	if err := json.Unmarshal([]byte(output), &page); err != nil {
+		t.Fatal(err)
+	}
+	want := m.ExpectedConversationMembers(testkit.JSONLChannelOne, testkit.MembershipScopeAll(), true)
+	if got := testkit.ConversationMemberEntries(&page); !reflect.DeepEqual(got, want) {
+		t.Fatalf("filtered entries %+v; want %+v", got, want)
+	}
+	if len(want) == 0 || strings.Contains(output, `"is_bot"`) {
+		t.Fatalf("filtered JSON shape: %s", output)
+	}
+	table := runMembershipOKPS(t, stateDir, "conversation", "members", ref, "--humans-only")
+	body, ok := strings.CutSuffix(table, wantTrailerPS(false, nil, false))
+	if !ok {
+		t.Fatalf("filtered table trailer: %s", table)
+	}
+	lines := strings.Split(strings.TrimSuffix(body, "\n"), "\n")
+	if got := tableCellSepPS.Split(lines[0], -1); !slices.Equal(got, []string{"ID", "CURRENT NAME", "BOT", "GONE"}) {
+		t.Fatalf("header: %q", got)
+	}
+	if len(lines)-1 != len(want) {
+		t.Fatalf("table has %d rows; want %d", len(lines)-1, len(want))
+	}
+	for i, member := range want {
+		if got, w := tableCellSepPS.Split(strings.TrimRight(lines[i+1], " "), -1), []string{member.PosterID, nameCellPS(member.Name), "false", triStatePS(member.Gone)}; !slices.Equal(got, w) {
+			t.Errorf("row %d: %q; want %q", i, got, w)
+		}
+	}
+	var first core.ConversationMembersPage
+	if err := json.Unmarshal([]byte(runMembershipOKPS(t, stateDir, append(slices.Clone(args), "--k", "1")...)), &first); err != nil || first.NextCursor == nil {
+		t.Fatalf("first page: %+v, %v", first, err)
+	}
+	for _, value := range []string{"true", "false"} {
+		code, out, stderr := run(t, "--state-dir", stateDir, "conversation", "members", "--cursor", *first.NextCursor, "--humans-only="+value)
+		if code != 1 || out != "" || !strings.Contains(stderr, "remove: --humans-only") {
+			t.Errorf("cursor with %s: exit=%d out=%q err=%q", value, code, out, stderr)
+		}
 	}
 }

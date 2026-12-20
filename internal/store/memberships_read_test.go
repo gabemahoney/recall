@@ -59,10 +59,10 @@ func posterConversationsMR(poster string) func(t *testing.T, s *store.Store, r s
 	}
 }
 
-func conversationMembersMR(ref string) func(t *testing.T, s *store.Store, r store.ConversationRestriction) ([]string, bool) {
+func conversationMembersMR(ref string, humansOnly bool) func(t *testing.T, s *store.Store, r store.ConversationRestriction) ([]string, bool) {
 	return func(t *testing.T, s *store.Store, r store.ConversationRestriction) ([]string, bool) {
 		t.Helper()
-		rows, more, err := s.ListConversationMembers(context.Background(), ref, r, "", readLimitMR)
+		rows, more, err := s.ListConversationMembers(context.Background(), ref, r, humansOnly, "", readLimitMR)
 		if err != nil {
 			t.Fatalf("ListConversationMembers(%s): %v", ref, err)
 		}
@@ -95,9 +95,10 @@ func TestMembershipReads_EmptySetRestriction(t *testing.T) {
 			keyMR(w, testkit.MembershipSeedCommons), keyMR(w, testkit.MembershipSeedAnnex), keyMR(w, testkit.MembershipSeedDM),
 			keyMR(w, testkit.MembershipSeedGroupDM), keyMR(w, testkit.MembershipSeedLowlands),
 		}},
-		{"conversation members of the commons", conversationMembersMR(testkit.MembershipSeedCommonsRef), commonsMembers, []store.ConversationKey{
+		{"conversation members of the commons", conversationMembersMR(testkit.MembershipSeedCommonsRef, false), commonsMembers, []store.ConversationKey{
 			keyMR(w, testkit.MembershipSeedCommons),
 		}},
+		{"human members of the commons", conversationMembersMR(testkit.MembershipSeedCommonsRef, true), testkit.MembershipSeedCommonsHumanIDs, []store.ConversationKey{keyMR(w, testkit.MembershipSeedCommons)}},
 	}
 	// None of these admits a row of either read: the hub left the former
 	// channel, the harbor is the other instance's (with the commons'
@@ -155,7 +156,7 @@ func TestMembershipReads_InvisibleMatchesNonexistent(t *testing.T) {
 		more bool
 	}
 	read := func(ref string, r store.ConversationRestriction) resultMR {
-		rows, more, err := h.Store.ListConversationMembers(ctx, ref, r, "", readLimitMR)
+		rows, more, err := h.Store.ListConversationMembers(ctx, ref, r, false, "", readLimitMR)
 		if err != nil {
 			t.Fatalf("ListConversationMembers(%s): %v", ref, err)
 		}

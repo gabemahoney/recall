@@ -467,12 +467,14 @@ func DecodePosterConversationsCursor(token string) (*PosterConversationsCursor, 
 }
 
 // ConversationMembersCursor is the conversation-members cursor payload: the chain's
-// conversation reference, resolved k and
-// max_total, and its keyset position. Like PosterConversationsCursor it
+// conversation reference, resolved k, max_total and humans-only filter,
+// and its keyset position. Like PosterConversationsCursor it
 // carries no visibility, caller identity, reference time or request ID.
 type ConversationMembersCursor struct {
 	// Conversation is the conversation whose members the chain lists.
 	Conversation string
+	// HumansOnly is retained across pages; absent in older, unfiltered cursors.
+	HumansOnly bool `json:",omitempty"`
 	// K and MaxTotal are the resolved page size and chain budget.
 	K        int
 	MaxTotal int

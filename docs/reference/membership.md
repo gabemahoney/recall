@@ -47,7 +47,7 @@ work:C0EXAMPLE02  example-private  private_channel  2026-10-03T09:30:00Z  2026-1
 ## `recall conversation members`
 
 ```
-recall conversation members <conversation-ref> [--k <n>] [--max-total <n>]
+recall conversation members <conversation-ref> [--humans-only] [--k <n>] [--max-total <n>]
                             [--json] [--state-dir <path>]
                             [--principal <id> | --principal-env <VAR>]
 recall conversation members --cursor <token> [--json] [--state-dir <path>]
@@ -64,6 +64,20 @@ The arguments and flags are `recall poster conversations`', with
 `<instance>:<native-conversation-id>`, for example `work:C0EXAMPLE01`, required
 without `--cursor`; a malformed reference is rejected. The cursor resumes only
 a conversation-members listing.
+
+`--humans-only` (MCP `humans_only`, boolean, default `false`) lists only
+members whose bot flag is known to be false. Bots and unknown bot flags are
+excluded; gone human members remain listed. Filtered JSON entries omit
+`is_bot`; the table keeps its `BOT` column with `false` values. Omitted or
+explicitly false leaves the output unfiltered.
+
+The filter applies before paging: `k`, the delivery budget, `has_more` and
+`more_beyond_budget` count only matching members. The cursor keeps the filter;
+passing `--humans-only` / `humans_only` beside it is rejected, even as `false`.
+
+For example, `recall conversation members work:C0EXAMPLE01 --humans-only --json`
+and `recall_conversation_members` with
+`{"conversation":"work:C0EXAMPLE01","humans_only":true}` return the same page.
 
 The table has one row per member: `ID`, `CURRENT NAME` (`-` when unknown),
 `BOT` and `GONE` (`true`, `false` or `unknown`), as in the poster list, then
@@ -108,9 +122,9 @@ The [`recall conversation members`](#recall-conversation-members) parameters.
   caller can see; asked about another poster, an accepted caller gets only those
   within its own visible set. An unknown poster ID gives the same empty page as
   a poster whose conversations are all invisible.
-- **A conversation's members** are listed in full when the caller can see the
-  conversation. One it cannot see and one that does not exist give
-  byte-identical empty pages.
+- **A conversation's members** are listed in full by default when the caller
+  can see the conversation, or restricted to known non-bots with `humans_only`.
+  One it cannot see and one that does not exist give byte-identical empty pages.
 - **Current membership only.** Entries come from the latest membership report
   recall applied: a poster that has left is not listed, and a join appears on
   the next read. Names, kinds and flags are as recall has them now.
@@ -162,7 +176,7 @@ The [`recall conversation members`](#recall-conversation-members) parameters.
 |-------|------|-------|
 | `poster_id` | string | The member's poster ID, `<instance>:<native-id>`. |
 | `current_name` | string or `null` | The poster's current name; `null` when unknown. |
-| `is_bot` | boolean or `null` | The bot flag; `null` when unknown. Always present. |
+| `is_bot` | boolean or `null` | The bot flag; `null` when unknown. Omitted only on humans-only pages. |
 | `gone` | boolean or `null` | Whether the poster is known to be gone; `null` when unknown. Always present. |
 
 A member's full record is one [`recall poster get`](posters.md#recall-poster-get)
@@ -226,8 +240,9 @@ says otherwise.
 | Caller refusal | `recall: caller identity missing`, or another [caller refusal](connector-deployments.md#caller-refusals) | The same text, bare, with no tool-name prefix | Not a rejection; no row |
 | Unknown flag or parameter, wrong value type, extra argument | The flag parser's error | `<tool>: invalid arguments: …` | `cli_parse` / `mcp_schema` |
 
-- Offenders are named in the order positional, `k`, `max_total` (CLI spelling
-  on the CLI). `--json`, `--state-dir` and the caller flags never are.
+- Offenders are named in the order positional, `k`, `max_total`, then
+  `humans_only` for conversation members (CLI spelling on the CLI).
+  `--json`, `--state-dir` and the caller flags never are.
 - An empty positional (`""`) is malformed, not missing.
 - A malformed request is rejected before the caller is checked, so an
   undeclared caller sending a malformed ID gets the validation error.

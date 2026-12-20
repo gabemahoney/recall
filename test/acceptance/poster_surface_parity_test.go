@@ -165,7 +165,7 @@ var posterOperationNames = []struct {
 		{"<poster-id>", "poster_id"}, {"--k", "k"}, {"--max-total", "max_total"}, {"--cursor", "cursor"},
 	}, nil},
 	{testkit.PosterOpMembers, "conversation members", "recall_conversation_members", [][2]string{
-		{"<conversation-ref>", "conversation"}, {"--k", "k"}, {"--max-total", "max_total"}, {"--cursor", "cursor"},
+		{"<conversation-ref>", "conversation"}, {"--k", "k"}, {"--max-total", "max_total"}, {"--humans-only", "humans_only"}, {"--cursor", "cursor"},
 	}, nil},
 }
 
@@ -789,6 +789,13 @@ func membershipKeysFor(m testkit.MembershipSet, req testkit.PosterRequest, scope
 		return m.PosterConversations(req.PosterID, scope)
 	}
 	native := strings.TrimPrefix(req.Conversation, testkit.JSONLInstance+":")
+	if req.HumansOnly != nil && *req.HumansOnly {
+		var ids []string
+		for _, member := range m.ExpectedConversationMembers(native, scope, true) {
+			ids = append(ids, member.PosterID)
+		}
+		return ids
+	}
 	return m.ConversationMembers(native, scope)
 }
 
@@ -800,9 +807,9 @@ var (
 	membershipMemberKeys       = []string{"current_name", "gone", "is_bot", "poster_id"}
 )
 
-// assertMembershipKeys fails t unless output, a final membership page of
-// op, holds exactly the page and entry keys.
-func assertMembershipKeys(t *testing.T, surface string, op testkit.PosterOp, output []byte) {
+// assertMembershipKeys checks the exact page and entry keys, including
+// omission of is_bot on filtered pages.
+func assertMembershipKeys(t *testing.T, surface string, op testkit.PosterOp, output []byte, humansOnly bool) {
 	t.Helper()
 	var top map[string]json.RawMessage
 	var page struct {
@@ -814,10 +821,17 @@ func assertMembershipKeys(t *testing.T, surface string, op testkit.PosterOp, out
 	if err := json.Unmarshal(output, &page); err != nil {
 		t.Fatalf("%s: decode results: %v", surface, err)
 	}
-	if got := slices.Sorted(maps.Keys(top)); !slices.Equal(got, membershipFinalPageKeys) {
-		t.Errorf("%s page keys %q; want %q", surface, got, membershipFinalPageKeys)
+	pageKeys := membershipFinalPageKeys
+	if _, ok := top["cursor"]; ok {
+		pageKeys = append([]string{"cursor"}, pageKeys...)
+	}
+	if got := slices.Sorted(maps.Keys(top)); !slices.Equal(got, pageKeys) {
+		t.Errorf("%s page keys %q; want %q", surface, got, pageKeys)
 	}
 	want := membershipMemberKeys
+	if humansOnly {
+		want = []string{"current_name", "gone", "poster_id"}
+	}
 	if op == testkit.PosterOpConversations {
 		want = membershipConversationKeys
 	}
@@ -846,11 +860,14 @@ func TestPosterSurfaceParity_Membership(t *testing.T) {
 
 	t.Run("results", func(t *testing.T) {
 		kMax, mtMax := core.MaxK, math.MaxInt64
+		yes, no := true, false
 		reads := []membershipRead{
 			{name: "poster conversations, populated", req: testkit.PosterRequest{Op: testkit.PosterOpConversations, PosterID: human}},
 			{name: "poster conversations, largest k and max_total", req: testkit.PosterRequest{Op: testkit.PosterOpConversations, PosterID: human, K: &kMax, MaxTotal: &mtMax}},
 			{name: "poster conversations, empty: unknown poster", req: testkit.PosterRequest{Op: testkit.PosterOpConversations, PosterID: testkit.CallerUnknownPosterID}},
 			{name: "poster conversations, empty: member of nothing", req: testkit.PosterRequest{Op: testkit.PosterOpConversations, PosterID: testkit.JSONLPosterID(testkit.JSONLAuthorOnlyPoster)}},
+			{name: "human members", req: testkit.PosterRequest{Op: testkit.PosterOpMembers, Conversation: channelOne, HumansOnly: &yes}},
+			{name: "explicit false", req: testkit.PosterRequest{Op: testkit.PosterOpMembers, Conversation: channelOne, HumansOnly: &no}},
 			{name: "conversation members, populated", req: testkit.PosterRequest{Op: testkit.PosterOpMembers, Conversation: channelOne}},
 			{name: "conversation members, largest k and max_total", req: testkit.PosterRequest{Op: testkit.PosterOpMembers, Conversation: channelOne, K: &kMax, MaxTotal: &mtMax}},
 			{name: "conversation members, empty: nonexistent conversation", req: testkit.PosterRequest{Op: testkit.PosterOpMembers, Conversation: testkit.MembershipNonexistentConversationRef}},
@@ -877,7 +894,7 @@ func TestPosterSurfaceParity_Membership(t *testing.T) {
 						if hasMore, overrun, _ := r.MembershipPaging(); hasMore || overrun || r.NextCursor() != "" {
 							t.Errorf("%s has_more %v, more_beyond_budget %v, cursor %q; want a final page", surface, hasMore, overrun, r.NextCursor())
 						}
-						assertMembershipKeys(t, surface, rd.req.Op, r.Output)
+						assertMembershipKeys(t, surface, rd.req.Op, r.Output, rd.req.HumansOnly != nil && *rd.req.HumansOnly)
 					}
 					if rd.req.Op == testkit.PosterOpConversations {
 						if got, w := testkit.PosterConversationEntries(results[testkit.StatusSurfaceCLI].ConversationsPage), m.ExpectedPosterConversations(rd.req.PosterID, c.scope); !reflect.DeepEqual(got, w) {
@@ -885,7 +902,7 @@ func TestPosterSurfaceParity_Membership(t *testing.T) {
 						}
 					} else {
 						native := strings.TrimPrefix(rd.req.Conversation, testkit.JSONLInstance+":")
-						if got, w := testkit.ConversationMemberEntries(results[testkit.StatusSurfaceCLI].MembersPage), m.ExpectedConversationMembers(native, c.scope); !reflect.DeepEqual(got, w) {
+						if got, w := testkit.ConversationMemberEntries(results[testkit.StatusSurfaceCLI].MembersPage), m.ExpectedConversationMembers(native, c.scope, rd.req.HumansOnly != nil && *rd.req.HumansOnly); !reflect.DeepEqual(got, w) {
 							t.Errorf("entries %+v; want %+v", got, w)
 						}
 					}
@@ -1004,6 +1021,7 @@ func TestPosterSurfaceParity_Membership(t *testing.T) {
 	})
 
 	t.Run("errors", func(t *testing.T) {
+		yes, no := true, false
 		zero, neg, over, malformedID, malformedRef := 0, -1, core.MaxK+1, testkit.CallerMalformedPosterID, testkit.MembershipMalformedConversationRef
 		bot := callers[1].caller
 		convErr := func(req core.PosterConversationsRequest) string {
@@ -1045,6 +1063,8 @@ func TestPosterSurfaceParity_Membership(t *testing.T) {
 			{"conversation members: max_total negative", mem(testkit.PosterRequest{Conversation: channelOne, MaxTotal: &neg}), memErr(core.ConversationMembersRequest{Conversation: &channelOne, MaxTotal: &neg}), nil},
 			{"conversation members: malformed reference", mem(testkit.PosterRequest{Conversation: malformedRef}), memErr(core.ConversationMembersRequest{Conversation: &malformedRef}), nil},
 			{"conversation members: reference missing", mem(testkit.PosterRequest{}), memErr(core.ConversationMembersRequest{}), nil},
+			{"conversation members: cursor with true", mem(testkit.PosterRequest{Cursor: memCursor, HumansOnly: &yes}), "", []string{string(core.PosterParamHumansOnly)}},
+			{"conversation members: cursor with false", mem(testkit.PosterRequest{Cursor: memCursor, HumansOnly: &no}), "", []string{string(core.PosterParamHumansOnly)}},
 			{"conversation members: cursor with k", mem(testkit.PosterRequest{Cursor: memCursor, K: &zero}), "", []string{string(core.PosterParamK)}},
 			{"conversation members: cursor with the reference and max_total", mem(testkit.PosterRequest{Cursor: memCursor, Conversation: channelOne, MaxTotal: &zero}),
 				"", []string{string(core.PosterParamConversation), string(core.PosterParamMaxTotal)}},
@@ -1160,4 +1180,60 @@ func TestPosterSurfaceParity_MembershipServedWhileQueriesAreNot(t *testing.T) {
 		notOperational(t, true)
 		served(t)
 	})
+}
+
+// The membership seed supplies interleaved humans, bots and unknowns and
+// enough human members for continuation on both surfaces.
+func TestPosterSurfaceParity_MembershipHumansOnlyChain(t *testing.T) {
+	t.Parallel()
+	h := testkit.OpenEmptyStore(t)
+	testkit.SeedMemberships(t, h.Store)
+	if err := h.Close(); err != nil {
+		t.Fatal(err)
+	}
+	srv, err := testkit.StartServe(t, testkit.ServeOptions{StateDir: h.StateDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	yes, k := true, 2
+	caller := testkit.CallerLiteral(testkit.MembershipSeedBotID)
+	for _, first := range []string{testkit.StatusSurfaceCLI, testkit.StatusSurfaceMCP} {
+		t.Run(first, func(t *testing.T) {
+			req := testkit.PosterRequest{Op: testkit.PosterOpMembers, Conversation: testkit.MembershipSeedCommonsRef, HumansOnly: &yes, K: &k}
+			var ids []string
+			for i := 0; i < 2; i++ {
+				ctx := membershipStepCtx(t)
+				cli, err := testkit.RunCLIPosterCaller(ctx, srv, req, caller)
+				if err != nil {
+					t.Fatal(err)
+				}
+				mcp, err := testkit.RunMCPPosterCaller(ctx, srv, req, caller)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := testkit.CheckPosterEquivalence(map[string]testkit.PosterResult{testkit.StatusSurfaceCLI: cli, testkit.StatusSurfaceMCP: mcp}); err != nil {
+					t.Fatal(err)
+				}
+				for _, r := range []testkit.PosterResult{cli, mcp} {
+					if r.Rejected() {
+						t.Fatalf("refused: %s", r.ErrText)
+					}
+					assertMembershipKeys(t, r.Surface, req.Op, r.Output, true)
+				}
+				chosen := cli
+				if (i == 0 && first == testkit.StatusSurfaceMCP) || (i == 1 && first == testkit.StatusSurfaceCLI) {
+					chosen = mcp
+				}
+				ids = append(ids, chosen.MembershipKeys()...)
+				hasMore, beyond, _ := chosen.MembershipPaging()
+				if hasMore != (i == 0) || beyond {
+					t.Fatalf("page %d paging: more=%v beyond=%v", i, hasMore, beyond)
+				}
+				req = testkit.PosterRequest{Op: req.Op, Cursor: chosen.NextCursor()}
+			}
+			if !slices.Equal(ids, testkit.MembershipSeedCommonsHumanIDs) {
+				t.Errorf("chain = %v; want %v", ids, testkit.MembershipSeedCommonsHumanIDs)
+			}
+		})
+	}
 }

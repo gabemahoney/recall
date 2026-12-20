@@ -26,7 +26,8 @@ package testkit
 //     the real MCP Streamable HTTP endpoint. Both return a PosterResult:
 //     the output bytes unmodified, the decoded list page, record,
 //     lookup page or membership page, or the rejection text with the
-//     exit code or IsError flag. NextCursor, MembershipKeys and
+//     exit code or IsError flag. Membership MCP runners also check text
+//     against structured content before decoding. NextCursor, MembershipKeys and
 //     MembershipPaging read a paged result's cursor, a membership
 //     page's entry keys and its has_more and more_beyond_budget flags.
 //   - CheckPosterEquivalence compares any number of results (two
@@ -108,6 +109,7 @@ import (
 	"maps"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"sort"
 	"strconv"
@@ -166,6 +168,7 @@ type PosterRequest struct {
 	Name  *string
 	Exact *bool
 
+	HumansOnly  *bool
 	Bot         *bool
 	Source      *string
 	IncludeGone *bool
@@ -224,7 +227,7 @@ var PosterOperations = []PosterOperation{
 		Command: []string{"conversation", "members"},
 		Tool:    "recall_conversation_members",
 		Params: []core.PosterParam{
-			core.PosterParamConversation, core.PosterParamK, core.PosterParamMaxTotal, core.PosterParamCursor,
+			core.PosterParamConversation, core.PosterParamK, core.PosterParamMaxTotal, core.PosterParamHumansOnly, core.PosterParamCursor,
 		},
 	},
 }
@@ -249,6 +252,7 @@ var PosterParamSpellings = []PosterParamSpelling{
 	{MCP: core.PosterParamConversation, CLI: "<conversation-ref>", Positional: true, value: func(r PosterRequest) (any, bool) { return r.Conversation, r.Conversation != "" }},
 	{MCP: core.PosterParamName, CLI: "<name>", Positional: true, value: func(r PosterRequest) (any, bool) { return derefAny(r.Name) }},
 	{MCP: core.PosterParamExact, CLI: "--exact", value: func(r PosterRequest) (any, bool) { return derefAny(r.Exact) }},
+	{MCP: core.PosterParamHumansOnly, CLI: "--humans-only", value: func(r PosterRequest) (any, bool) { return derefAny(r.HumansOnly) }},
 	{MCP: core.PosterParamBot, CLI: "--bot", value: func(r PosterRequest) (any, bool) { return derefAny(r.Bot) }},
 	{MCP: core.PosterParamSource, CLI: "--source", value: func(r PosterRequest) (any, bool) { return derefAny(r.Source) }},
 	{MCP: core.PosterParamIncludeGone, CLI: "--include-gone", value: func(r PosterRequest) (any, bool) { return derefAny(r.IncludeGone) }},
@@ -500,6 +504,9 @@ func RunMCPPoster(ctx context.Context, h *ServeHarness, req PosterRequest) (Post
 		return res, nil
 	}
 	res.Output = []byte(text)
+	if err := checkMembershipStructured(res, callRes.StructuredContent); err != nil {
+		return res, err
+	}
 	return res, decodePosterOutput(&res)
 }
 
@@ -977,4 +984,20 @@ func PreparePosterPagingState(tb testing.TB) PosterPagingState {
 			filepath.Join(absent, ConnectorsInstanceDisabled+".jsonl"),
 		),
 	}
+}
+
+// checkMembershipStructured compares membership text with the structured
+// payload, including absent keys versus null, before typed decoding.
+func checkMembershipStructured(r PosterResult, structured any) error {
+	if !r.Op.IsMembership() {
+		return nil
+	}
+	var text any
+	if err := json.Unmarshal(r.Output, &text); err != nil {
+		return err
+	}
+	if !reflect.DeepEqual(text, structured) {
+		return fmt.Errorf("membership MCP text and structured content differ")
+	}
+	return nil
 }

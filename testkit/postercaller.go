@@ -73,5 +73,8 @@ func RunMCPPosterCaller(ctx context.Context, h *ServeHarness, req PosterRequest,
 		return res, nil
 	}
 	res.Output = []byte(text)
+	if err := checkMembershipStructured(res, callRes.StructuredContent); err != nil {
+		return res, caller.redactErr(err)
+	}
 	return res, caller.redactErr(decodePosterOutput(&res))
 }

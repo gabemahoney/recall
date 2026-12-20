@@ -219,6 +219,7 @@ func newConversationCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Comma
 //	<conversation-ref>  conversation (required without --cursor)
 //	--k                 k (default core.DefaultK, 1..core.MaxK)
 //	--max-total         max_total (default core.DefaultMaxTotal, >= 1)
+//	--humans-only       humans_only (default false)
 //	--cursor            cursor (exclusive with <conversation-ref> and
 //	                    every flag above)
 //	--json              CLI rendering only
@@ -227,10 +228,11 @@ func newConversationCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Comma
 // inherited from the root command.
 func newConversationMembersCmd(flags *rootFlags, stdout, stderr io.Writer) *cobra.Command {
 	var (
-		k        int
-		maxTotal int
-		cursor   string
-		asJSON   bool
+		k          int
+		maxTotal   int
+		cursor     string
+		asJSON     bool
+		humansOnly bool
 	)
 
 	cmd := &cobra.Command{
@@ -238,7 +240,7 @@ func newConversationMembersCmd(flags *rootFlags, stdout, stderr io.Writer) *cobr
 		Short: "List the current members of a conversation the caller can see",
 		Long: "List the current members of a conversation the caller can see (admin: any). Each entry has the " +
 			"member's poster ID, current name, and bot and gone flags (true, false or null when unknown). Sorted " +
-			"by poster ID ascending (bytewise).\n" +
+			"by poster ID ascending (bytewise). --humans-only selects known non-bots before paging and omits is_bot from JSON; the table keeps BOT.\n" +
 			"\n" +
 			"<conversation-ref> is <instance>:<native-conversation-id>, for example work:C0EXAMPLE01. A malformed " +
 			"reference is rejected. A conversation the caller cannot see and a conversation that does not exist " +
@@ -246,7 +248,7 @@ func newConversationMembersCmd(flags *rootFlags, stdout, stderr io.Writer) *cobr
 			"\n" +
 			membershipCallerHelp +
 			"\n" +
-			membershipPagingHelp("<conversation-ref>"),
+			membershipPagingHelp("<conversation-ref>") + "\n--humans-only (including =false) cannot accompany a cursor; the cursor keeps the filter.",
 		Args:          cobra.MaximumNArgs(1),
 		SilenceUsage:  true,
 		SilenceErrors: true,
@@ -267,6 +269,10 @@ func newConversationMembersCmd(flags *rootFlags, stdout, stderr io.Writer) *cobr
 			}
 			if f.Changed("max-total") {
 				req.MaxTotal = &maxTotal
+			}
+
+			if f.Changed("humans-only") {
+				req.HumansOnly = &humansOnly
 			}
 
 			if err := core.ValidateConversationMembersRequest(req); err != nil {
@@ -298,6 +304,7 @@ func newConversationMembersCmd(flags *rootFlags, stdout, stderr io.Writer) *cobr
 		"delivery budget across the cursor chain")
 	f.StringVar(&cursor, "cursor", "",
 		"resume token from a prior conversation-members page (exclusive with <conversation-ref> and every other flag of this command)")
+	f.BoolVar(&humansOnly, "humans-only", false, "list only members known not to be bots; omit is_bot from JSON")
 	f.BoolVar(&asJSON, "json", false, "emit the page as JSON instead of a table")
 	return cmd
 }

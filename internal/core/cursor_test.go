@@ -392,7 +392,7 @@ func samplePosterConversationsCursor() *core.PosterConversationsCursor {
 
 func sampleConversationMembersCursor() *core.ConversationMembersCursor {
 	return &core.ConversationMembersCursor{
-		Conversation: testkit.MembershipSeedCommonsRef, K: 7, MaxTotal: 40, Delivered: 14, After: testkit.MembershipSeedGoneID,
+		Conversation: testkit.MembershipSeedCommonsRef, K: 7, MaxTotal: 40, Delivered: 14, After: testkit.MembershipSeedGoneID, HumansOnly: true,
 	}
 }
 
@@ -2151,7 +2151,7 @@ func TestCursorCodec_PayloadKeysCarryNoCallerData(t *testing.T) {
 		{"poster-list payload", posterBody, []string{"After", "Bot", "Delivered", "IncludeGone", "K", "MaxTotal", "Op", "Source"}},
 		{"poster-lookup payload", lookupBody, []string{"AfterID", "AfterScore", "Delivered", "Exact", "K", "MaxTotal", "Op", "Query"}},
 		{"poster-conversations payload", convsBody, []string{"After", "Delivered", "K", "MaxTotal", "Op", "PosterID"}},
-		{"conversation-members payload", membersBody, []string{"After", "Conversation", "Delivered", "K", "MaxTotal", "Op"}},
+		{"conversation-members payload", membersBody, []string{"After", "Conversation", "Delivered", "HumansOnly", "K", "MaxTotal", "Op"}},
 	}
 	packedKey, digestKey := fetchCursorByteKeys(t)
 	for _, fc := range fetchCursorCases() {
@@ -2987,5 +2987,34 @@ func TestCursorCodec_TopicSearchBinding(t *testing.T) {
 				assertReadRefusedTE(t, row.name, res, err, row.want, submittedSearchTE(r), e.fx.secrets.admin, e.fx.secrets.wrong)
 			})
 		}
+	}
+}
+
+// The additive filter leaves unfiltered v1 payloads unchanged, and legacy
+// payloads with no field decode to the unfiltered mode.
+func TestCursorCodec_MembershipHumansOnlyLegacy(t *testing.T) {
+	p := sampleConversationMembersCursor()
+	p.HumansOnly = false
+	tok, err := core.EncodeConversationMembersCursor(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var body map[string]json.RawMessage
+	if err := json.Unmarshal(cursorWireBody(t, tok), &body); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := body["HumansOnly"]; ok {
+		t.Fatal("false filter must not add a cursor field")
+	}
+	// Build the legacy body independently of the current cursor type.
+	legacy := cursorV1Token(t, struct {
+		Op                     core.CursorOp
+		Conversation           string
+		K, MaxTotal, Delivered int
+		After                  string
+	}{core.CursorOpConversationMembers, p.Conversation, p.K, p.MaxTotal, p.Delivered, p.After})
+	got, err := core.DecodeConversationMembersCursor(legacy)
+	if err != nil || !reflect.DeepEqual(got, p) {
+		t.Fatalf("legacy decode = %+v, %v; want %+v", got, err, p)
 	}
 }

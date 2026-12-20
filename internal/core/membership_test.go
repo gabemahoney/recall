@@ -15,7 +15,7 @@ package core_test
 //     first- and last-seen as RFC 3339 UTC; bytewise reference order; an
 //     unknown poster and a poster current nowhere give the empty page;
 //   - conversation members: current members only, every entry field
-//     with is_bot and gone always present (tri-state), gone members
+//     with unfiltered is_bot and gone always present (tri-state), gone members
 //     listed with gone true; bytewise poster-ID order; a conversation
 //     outside the visible set, a nonexistent one and any read under the
 //     empty visible set give equal structs and identical JSON;
@@ -92,6 +92,7 @@ func seedMB(t *testing.T) *testkit.Handle {
 // max_total and a cursor.
 type reqMB struct {
 	positional *string
+	humansOnly *bool
 	k, max     *int
 	cursor     string
 }
@@ -173,7 +174,7 @@ func opsMB() []opMB {
 		return core.PosterConversationsRequest{PosterID: r.positional, K: r.k, MaxTotal: r.max, Cursor: r.cursor}
 	}
 	cmReq := func(r reqMB) core.ConversationMembersRequest {
-		return core.ConversationMembersRequest{Conversation: r.positional, K: r.k, MaxTotal: r.max, Cursor: r.cursor}
+		return core.ConversationMembersRequest{Conversation: r.positional, K: r.k, MaxTotal: r.max, Cursor: r.cursor, HumansOnly: r.humansOnly}
 	}
 	pcDecode := func(tok string) (string, int, int, int, string, error) {
 		p, err := core.DecodePosterConversationsCursor(tok)
@@ -807,5 +808,82 @@ func TestMembershipReads_MissingDecision(t *testing.T) {
 				})
 			}
 		}
+	}
+}
+
+// TestMembershipReads_HumansOnly checks selection before paging and budget
+// accounting, cursor retention, exact JSON omission, and false as unfiltered.
+func TestMembershipReads_HumansOnly(t *testing.T) {
+	h := seedMB(t)
+	yes, no := true, false
+	want := testkit.MembershipSeedCommonsHumanIDs
+	for _, o := range opsOfMB("conversation members") {
+		t.Run(o.entry, func(t *testing.T) {
+			for _, budget := range []int{3, len(want)} {
+				pages := o.chainMB(t, h, reqMB{positional: strPtrMB(testkit.MembershipSeedCommonsRef), humansOnly: &yes, k: intPtrMB(2), max: &budget}, testkit.MembershipSeedOverlapVisibility, 2, budget)
+				var got []string
+				for i, p := range pages {
+					if n := min(2, budget-len(got)); len(p.keys) != n {
+						t.Errorf("page %d size %d; want %d", i, len(p.keys), n)
+					}
+					got = append(got, p.keys...)
+					for _, entry := range entryKeysMB(t, p) {
+						if keys := slices.Sorted(maps.Keys(entry)); !slices.Equal(keys, []string{"current_name", "gone", "poster_id"}) {
+							t.Errorf("entry keys %v", keys)
+						}
+						if string(entry["poster_id"]) == jsonMB(t, testkit.MembershipSeedGoneID) && string(entry["gone"]) != "true" {
+							t.Error("gone human lost gone=true")
+						}
+					}
+					if p.cursor != nil {
+						st, err := core.DecodeConversationMembersCursor(*p.cursor)
+						if err != nil || !st.HumansOnly {
+							t.Fatalf("filter missing from cursor: %+v, %v", st, err)
+						}
+					}
+				}
+				if !slices.Equal(got, want[:budget]) {
+					t.Errorf("chain = %v; want %v", got, want[:budget])
+				}
+				if last := pages[len(pages)-1]; last.hasMore || last.beyond != (budget < len(want)) {
+					t.Errorf("terminal paging: more=%v beyond=%v", last.hasMore, last.beyond)
+				}
+			}
+			r := reqMB{positional: strPtrMB(testkit.MembershipSeedCommonsRef), k: intPtrMB(2)}
+			defaultPage := o.runMB(t, h, r, testkit.OpenVisibility)
+			r.humansOnly = &no
+			falsePage := o.runMB(t, h, r, testkit.OpenVisibility)
+			if string(defaultPage.json) != string(falsePage.json) {
+				t.Error("explicit false changed default output")
+			}
+			for _, value := range []*bool{&yes, &no} {
+				dir := o.dirMB(t, h)
+				p, err := o.call(t, h, dir, reqMB{cursor: *defaultPage.cursor, humansOnly: value}, testkit.OpenVisibility)
+				var conflict *core.PosterCursorConflictError
+				if p != nil || !errors.As(err, &conflict) || !slices.Equal(conflict.Offenders, []core.PosterParam{core.PosterParamHumansOnly}) {
+					t.Fatalf("cursor conflict: page=%v err=%v", p, err)
+				}
+				assertAbsentMB(t, o, dir)
+			}
+			var emptyJSON string
+			for _, tc := range []struct {
+				ref string
+				vis core.Visibility
+			}{
+				{testkit.MembershipSeedFormerRef, testkit.OpenVisibility}, // bot only
+				{testkit.MembershipSeedAnnexRef, testkit.MembershipSeedOverlapVisibility},
+				{testkit.MembershipSeedNonexistentRef, testkit.OpenVisibility},
+				{testkit.MembershipSeedCommonsRef, testkit.MembershipSeedEmptyVisibility},
+			} {
+				p := o.runMB(t, h, reqMB{positional: &tc.ref, humansOnly: &yes}, tc.vis)
+				if len(p.keys) != 0 || p.hasMore || p.beyond {
+					t.Fatalf("expected empty filtered page: %s", p.json)
+				}
+				if emptyJSON != "" && string(p.json) != emptyJSON {
+					t.Error("empty filtered pages differ")
+				}
+				emptyJSON = string(p.json)
+			}
+		})
 	}
 }

@@ -70,6 +70,7 @@ package core
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"time"
 
@@ -81,8 +82,11 @@ import (
 // conversation members: the MCP conversation parameter, the CLI
 // positional <conversation-ref>. The other membership-read parameters are
 // PosterParamPosterID, PosterParamK, PosterParamMaxTotal and
-// PosterParamCursor.
-const PosterParamConversation PosterParam = "conversation"
+// PosterParamCursor. PosterParamHumansOnly selects known non-bot members.
+const (
+	PosterParamConversation PosterParam = "conversation"
+	PosterParamHumansOnly   PosterParam = "humans_only"
+)
 
 // membershipPositionalRequiredReason is the fixed reason of a fresh
 // membership read with no positional.
@@ -126,10 +130,25 @@ type ConversationMember struct {
 	// CurrentName is the poster's current name; nil (JSON null) when
 	// unknown.
 	CurrentName *string `json:"current_name"`
-	// IsBot and Gone are tri-state: nil (JSON null) when unknown. Both
-	// keys are always present.
-	IsBot *bool `json:"is_bot"`
-	Gone  *bool `json:"gone"`
+	// IsBot and Gone are tri-state: nil (JSON null) when unknown.
+	// Humans-only pages omit IsBot from JSON.
+	IsBot     *bool `json:"is_bot"`
+	Gone      *bool `json:"gone"`
+	omitIsBot bool
+}
+
+// MarshalJSON preserves the unfiltered tri-state shape and omits is_bot
+// only on humans-only pages. The typed flag remains available to tables.
+func (m ConversationMember) MarshalJSON() ([]byte, error) {
+	type member ConversationMember
+	if !m.omitIsBot {
+		return json.Marshal(member(m))
+	}
+	return json.Marshal(struct {
+		PosterID    string  `json:"poster_id"`
+		CurrentName *string `json:"current_name"`
+		Gone        *bool   `json:"gone"`
+	}{m.PosterID, m.CurrentName, m.Gone})
 }
 
 // ConversationMembersPage is one page of conversation members, with the
@@ -171,6 +190,8 @@ type ConversationMembersRequest struct {
 	K *int
 	// MaxTotal is the chain's delivery budget; nil means DefaultMaxTotal.
 	MaxTotal *int
+	// HumansOnly selects known non-bot members; nil and false are unfiltered.
+	HumansOnly *bool
 	// Cursor resumes a chain; empty means a fresh request.
 	Cursor string
 	// Caller is the caller's declaration (see
@@ -190,7 +211,7 @@ func PosterConversationsFreshParams() []PosterParam {
 // parameters in canonical order, under the same rule as
 // PosterConversationsFreshParams.
 func ConversationMembersFreshParams() []PosterParam {
-	return []PosterParam{PosterParamConversation, PosterParamK, PosterParamMaxTotal}
+	return []PosterParam{PosterParamConversation, PosterParamK, PosterParamMaxTotal, PosterParamHumansOnly}
 }
 
 // FreshParamsPresent returns the fresh parameters r carries, in the order
@@ -202,7 +223,11 @@ func (r PosterConversationsRequest) FreshParamsPresent() []PosterParam {
 // FreshParamsPresent returns the fresh parameters r carries, in the order
 // of ConversationMembersFreshParams.
 func (r ConversationMembersRequest) FreshParamsPresent() []PosterParam {
-	return membershipFreshPresent(PosterParamConversation, r.Conversation != nil, r.K, r.MaxTotal)
+	out := membershipFreshPresent(PosterParamConversation, r.Conversation != nil, r.K, r.MaxTotal)
+	if r.HumansOnly != nil {
+		out = append(out, PosterParamHumansOnly)
+	}
+	return out
 }
 
 // membershipFreshPresent lists the present fresh parameters of a
@@ -420,7 +445,7 @@ func resolveConversationMembers(req ConversationMembersRequest) (ConversationMem
 		return *p, nil
 	}
 	k, maxTotal := membershipFreshBounds(req.K, req.MaxTotal)
-	return ConversationMembersCursor{Conversation: *req.Conversation, K: k, MaxTotal: maxTotal}, nil
+	return ConversationMembersCursor{Conversation: *req.Conversation, K: k, MaxTotal: maxTotal, HumansOnly: req.HumansOnly != nil && *req.HumansOnly}, nil
 }
 
 // membershipFreshBounds resolves a validated fresh request's k and
@@ -486,7 +511,7 @@ func posterConversationsPage(ctx context.Context, s *store.Store, st PosterConve
 // conversationMembersPage reads the page after st's position under restr
 // and issues the next cursor.
 func conversationMembersPage(ctx context.Context, s *store.Store, st ConversationMembersCursor, restr store.ConversationRestriction) (*ConversationMembersPage, error) {
-	rows, more, err := s.ListConversationMembers(ctx, st.Conversation, restr, st.After, membershipPageSize(st.K, st.MaxTotal, st.Delivered))
+	rows, more, err := s.ListConversationMembers(ctx, st.Conversation, restr, st.HumansOnly, st.After, membershipPageSize(st.K, st.MaxTotal, st.Delivered))
 	if err != nil {
 		return nil, fmt.Errorf("core.ConversationMembers: %w", err)
 	}
@@ -497,6 +522,7 @@ func conversationMembersPage(ctx context.Context, s *store.Store, st Conversatio
 			CurrentName: optionalString(r.CurrentName),
 			IsBot:       r.IsBot,
 			Gone:        r.Gone,
+			omitIsBot:   st.HumansOnly,
 		})
 	}
 	delivered := st.Delivered + len(rows)

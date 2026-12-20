@@ -165,6 +165,7 @@ func TestPosterMCP_SchemaDeclarations(t *testing.T) {
 			schema: conversationMembersInputSchema,
 			wantProps: []string{
 				string(core.PosterParamConversation),
+				string(core.PosterParamHumansOnly),
 				string(core.PosterParamK),
 				string(core.PosterParamMaxTotal),
 				string(core.PosterParamCursor),
@@ -372,11 +373,12 @@ func TestPosterMCP_MembershipArgumentsDecodeToCoreRequest(t *testing.T) {
 		args map[string]any
 		want core.ConversationMembersRequest
 	}{
+		{name: "explicit false", args: map[string]any{"conversation": mcpTestConversationRef, "humans_only": false}, want: core.ConversationMembersRequest{Conversation: ptr(mcpTestConversationRef), HumansOnly: ptr(false)}},
 		{name: "conversation only", args: map[string]any{"conversation": mcpTestConversationRef}, want: core.ConversationMembersRequest{Conversation: ptr(mcpTestConversationRef)}},
 		{
 			name: "every fresh parameter",
-			args: map[string]any{"conversation": mcpTestConversationRef, "k": 1, "max_total": 300},
-			want: core.ConversationMembersRequest{Conversation: ptr(mcpTestConversationRef), K: ptr(1), MaxTotal: ptr(300)},
+			args: map[string]any{"conversation": mcpTestConversationRef, "k": 1, "max_total": 300, "humans_only": true},
+			want: core.ConversationMembersRequest{Conversation: ptr(mcpTestConversationRef), K: ptr(1), MaxTotal: ptr(300), HumansOnly: ptr(true)},
 		},
 		{name: "cursor alone", args: map[string]any{"cursor": "opaque-token"}, want: core.ConversationMembersRequest{Cursor: "opaque-token"}},
 		{name: "empty cursor is absent", args: map[string]any{"cursor": "", "conversation": mcpTestConversationRef}, want: core.ConversationMembersRequest{Conversation: ptr(mcpTestConversationRef)}},
@@ -722,6 +724,25 @@ func TestPosterToolDescriptions_CarryThePrivacySentence(t *testing.T) {
 	for _, name := range []string{posterConversationsToolName, conversationMembersToolName} {
 		if strings.Contains(descriptions[name], core.PosterPrivacyClause) {
 			t.Errorf("%s description carries the poster privacy clause; it belongs to the poster records' descriptions", name)
+		}
+	}
+}
+
+// Reject wrong filter types and either explicit value beside a cursor
+// before calling core.
+func TestPosterMCP_HumansOnlyRejections(t *testing.T) {
+	for _, args := range []map[string]any{
+		{"conversation": mcpTestConversationRef, "humans_only": "true"},
+		{"cursor": "opaque", "humans_only": true},
+		{"cursor": "opaque", "humans_only": false},
+	} {
+		session, rec := newEnforcementSession(t)
+		res := callTool(t, session, conversationMembersToolName, args)
+		if !res.IsError || len(rec.conversationMembersReqs) != 0 {
+			t.Fatalf("filter rejection: result=%s calls=%d", textOfResult(res), len(rec.conversationMembersReqs))
+		}
+		if _, ok := args["cursor"]; ok && !strings.Contains(textOfResult(res), "humans_only") {
+			t.Errorf("missing offender: %s", textOfResult(res))
 		}
 	}
 }

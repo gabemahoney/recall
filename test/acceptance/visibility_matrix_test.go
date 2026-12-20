@@ -1747,36 +1747,50 @@ func runMembershipRows(t *testing.T, d *testkit.MatrixDeployment, e testkit.Call
 			})
 		}
 	})
-	t.Run("conversation_members", func(t *testing.T) {
-		nonexistent := d.Posters(t, matrixContext(t), membersOf(testkit.MembershipNonexistentConversationRef), c)
-		for _, conv := range m.Conversations() {
-			t.Run(conv, func(t *testing.T) {
-				t.Parallel()
-				res := d.Posters(t, matrixContext(t), membersOf(testkit.JSONLConversationRef(conv)), c)
-				if err := testkit.CheckPosterEquivalence(res); err != nil {
-					t.Error(err)
-				}
-				want := m.ExpectedConversationMembers(conv, scope)
-				for s, r := range res {
-					if r.Rejected() {
-						t.Fatalf("%s: refused %q", s, r.ErrText)
-					}
-					if got := testkit.ConversationMemberEntries(r.MembersPage); !reflect.DeepEqual(got, want) {
-						t.Errorf("%s entries %+v; want %+v", s, got, want)
-					}
-				}
-				if len(want) == 0 {
-					all := map[string]testkit.PosterResult{}
-					for s := range res {
-						all[s+" invisible"], all[s+" nonexistent"] = res[s], nonexistent[s]
-					}
-					if err := testkit.CheckPosterEquivalence(all); err != nil {
-						t.Errorf("an invisible conversation's page differs from a nonexistent one's: %v", err)
-					}
-				}
-			})
+	for _, humansOnly := range []bool{false, true} {
+		name := "conversation_members"
+		if humansOnly {
+			name += "_humans_only"
 		}
-	})
+		request := func(ref string) testkit.PosterRequest {
+			r := membersOf(ref)
+			if humansOnly {
+				r.HumansOnly = &humansOnly
+			}
+			return r
+		}
+		t.Run(name, func(t *testing.T) {
+			nonexistent := d.Posters(t, matrixContext(t), request(testkit.MembershipNonexistentConversationRef), c)
+			for _, conv := range m.Conversations() {
+				t.Run(conv, func(t *testing.T) {
+					t.Parallel()
+					res := d.Posters(t, matrixContext(t), request(testkit.JSONLConversationRef(conv)), c)
+					if err := testkit.CheckPosterEquivalence(res); err != nil {
+						t.Error(err)
+					}
+					want := m.ExpectedConversationMembers(conv, scope, humansOnly)
+					for s, r := range res {
+						if r.Rejected() {
+							t.Fatalf("%s: refused %q", s, r.ErrText)
+						}
+						assertMembershipKeys(t, s, testkit.PosterOpMembers, r.Output, humansOnly)
+						if got := testkit.ConversationMemberEntries(r.MembersPage); !reflect.DeepEqual(got, want) {
+							t.Errorf("%s entries %+v; want %+v", s, got, want)
+						}
+					}
+					if len(want) == 0 {
+						all := map[string]testkit.PosterResult{}
+						for s := range res {
+							all[s+" invisible"], all[s+" nonexistent"] = res[s], nonexistent[s]
+						}
+						if err := testkit.CheckPosterEquivalence(all); err != nil {
+							t.Errorf("an invisible conversation's page differs from a nonexistent one's: %v", err)
+						}
+					}
+				})
+			}
+		})
+	}
 }
 
 // other is the surface that is not s.
@@ -2046,11 +2060,15 @@ func runRefusedMembership(t *testing.T, g *matrixRosterGroup, e testkit.CallerRo
 	}
 	secrets := []testkit.TestSecret{d.Secrets.AdminSecret, d.WrongSecretValue()}
 	unknown := testkit.CallerLiteral(testkit.CallerUnknownPosterID)
+	yes := true
+	filtered := membersOf(testkit.JSONLConversationRef(testkit.JSONLChannelOne))
+	filtered.HumansOnly = &yes
 	reads := []struct {
 		name string
 		req  testkit.PosterRequest
 	}{
 		{"poster_conversations", conversationsOf(testkit.JSONLPosterID(testkit.JSONLHuman))},
+		{"conversation_members_humans_only", filtered},
 		{"conversation_members", membersOf(testkit.JSONLConversationRef(testkit.JSONLChannelOne))},
 		{"poster_conversations_admin-issued_cursor", testkit.PosterRequest{Op: testkit.PosterOpConversations, Cursor: g.adminMembershipCursor[testkit.PosterOpConversations]}},
 		{"conversation_members_admin-issued_cursor", testkit.PosterRequest{Op: testkit.PosterOpMembers, Cursor: g.adminMembershipCursor[testkit.PosterOpMembers]}},

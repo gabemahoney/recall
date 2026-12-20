@@ -77,6 +77,7 @@ var posterCLINames = map[core.PosterParam]string{
 	core.PosterParamK:            "--k",
 	core.PosterParamMaxTotal:     "--max-total",
 	core.PosterParamCursor:       "--cursor",
+	core.PosterParamHumansOnly:   "--humans-only",
 }
 
 // posterCLIName returns the CLI spelling of a canonical poster

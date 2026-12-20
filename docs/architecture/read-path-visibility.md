@@ -414,7 +414,9 @@ implementation ([`internal/core`](../../internal/core/membership.go)) over
 - **"Can see" is the message visible set** (§2b), with no other filter:
   connector inclusion, which governs status rows, does not narrow it.
 - **Current memberships only.** A poster's conversations are intersected with
-  the visible set; a visible conversation's members are listed in full.
+  the visible set; a visible conversation's members are listed in full by default.
+  The [humans-only filter](../reference/membership.md#recall-conversation-members)
+  selects known non-bots before paging.
 - **Invisible equals nonexistent equals unknown:** one statement, no existence
   probe, byte-identical empty pages.
 - **The restriction applies before pagination,** in each read's WHERE; pages

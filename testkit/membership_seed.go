@@ -299,6 +299,11 @@ var MembershipSeedCommonsMembers = []core.ConversationMember{
 	{PosterID: MembershipSeedLowerID, CurrentName: membershipSeedName(MembershipSeedLowerName), IsBot: JSONLBool(false)},
 }
 
+// MembershipSeedCommonsHumanIDs is the known-human subset in bytewise order.
+var MembershipSeedCommonsHumanIDs = []string{
+	MembershipSeedHubID, MembershipSeedGoneID, MembershipSeedJoinerID, MembershipSeedLowerID,
+}
+
 // MembershipSeedCommonsMembersCaseInsensitive is the commons' member IDs
 // in case-insensitive order.
 var MembershipSeedCommonsMembersCaseInsensitive = []string{

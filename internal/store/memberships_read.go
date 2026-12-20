@@ -132,14 +132,18 @@ func (s *Store) ListPosterConversations(ctx context.Context, posterID string, re
 // order. An empty afterPosterID starts at the first member. more reports
 // whether at least one further current member exists past the returned
 // ones. A conversation outside restr and a nonexistent one both give no
-// rows, through this same statement. limit must be positive.
-func (s *Store) ListConversationMembers(ctx context.Context, ref string, restr ConversationRestriction, afterPosterID string, limit int) (rows []ConversationMemberRow, more bool, err error) {
+// rows, through this same statement. humansOnly selects known false bot
+// flags before paging, excluding bots and unknowns. limit must be positive.
+func (s *Store) ListConversationMembers(ctx context.Context, ref string, restr ConversationRestriction, humansOnly bool, afterPosterID string, limit int) (rows []ConversationMemberRow, more bool, err error) {
 	const op = "store.ListConversationMembers"
 	if limit <= 0 {
 		return nil, false, fmt.Errorf("%s: limit must be positive (got %d)", op, limit)
 	}
 	where := "m.conversation_ref = ? AND m.is_current = 1 AND m.poster_id > ?"
 	args := []any{ref, afterPosterID}
+	if humansOnly {
+		where += " AND p.is_bot = 0"
+	}
 	if pred, pargs := restr.sqlPredicate("c.instance", "c.native_id"); pred != "" {
 		where += " AND " + pred
 		args = append(args, pargs...)

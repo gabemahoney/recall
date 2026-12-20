@@ -138,18 +138,18 @@ var posterPositionalUsage = map[string]string{string(core.PosterParamConversatio
 // a lookup whose name is empty, which is sent, not dropped.
 func TestPosterCLIArgs_FullRequest(t *testing.T) {
 	f, src, tr, k, mt, name := false, "home", true, 3, 7, NameLookupQueryMycc
-	req := PosterRequest{Op: PosterOpGet, PosterID: "work:U0EXAMPLE01", Name: &name, Exact: &f, Bot: &f, Source: &src, IncludeGone: &tr, K: &k, MaxTotal: &mt, Cursor: "tok"}
+	req := PosterRequest{Op: PosterOpGet, PosterID: "work:U0EXAMPLE01", Name: &name, Exact: &f, HumansOnly: &f, Bot: &f, Source: &src, IncludeGone: &tr, K: &k, MaxTotal: &mt, Cursor: "tok"}
 	argv, err := posterCLIArgs("/state", req)
 	if err != nil {
 		t.Fatalf("posterCLIArgs: %v", err)
 	}
 	want := []string{"--state-dir", "/state", "poster", "get", "--json",
-		"--exact=false", "--bot=false", "--source", "home", "--include-gone=true", "--k", "3", "--max-total", "7", "--cursor", "tok",
+		"--exact=false", "--humans-only=false", "--bot=false", "--source", "home", "--include-gone=true", "--k", "3", "--max-total", "7", "--cursor", "tok",
 		"work:U0EXAMPLE01", NameLookupQueryMycc}
 	if !slices.Equal(argv, want) {
 		t.Errorf("argv = %q\nwant   %q", argv, want)
 	}
-	wantMCP := map[string]any{"poster_id": "work:U0EXAMPLE01", "name": NameLookupQueryMycc, "exact": false, "bot": false, "source": "home", "include_gone": true, "k": 3, "max_total": 7, "cursor": "tok"}
+	wantMCP := map[string]any{"poster_id": "work:U0EXAMPLE01", "name": NameLookupQueryMycc, "exact": false, "humans_only": false, "bot": false, "source": "home", "include_gone": true, "k": 3, "max_total": 7, "cursor": "tok"}
 	if got := posterMCPArgs(req); !reflect.DeepEqual(got, wantMCP) {
 		t.Errorf("MCP arguments = %v; want %v", got, wantMCP)
 	}

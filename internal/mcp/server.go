@@ -1934,11 +1934,12 @@ const posterConversationsToolDescription = "List the conversations where a poste
 const conversationMembersToolDescription = "List the current members of a conversation you can see " +
 	"(the same conversations your message reads see; admin: any). conversation is <instance>:<native-conversation-id>. " +
 	"Each result is {poster_id, current_name, is_bot, gone}; current_name, is_bot and gone are null when unknown. " +
+	"humans_only (boolean, default false) selects only known non-bots before paging and omits is_bot from results. " +
 	"Sorted by poster_id ascending (bytewise). A malformed conversation is an error. A conversation you cannot see " +
 	"and one that does not exist give the same empty page. " +
 	"Results are the shared paginated page {results, has_more, more_beyond_budget, cursor}: " +
 	"k is the page size (default 25, max 1000), max_total the delivery budget across the chain (default 100). " +
-	"A returned cursor resumes the same listing, is exclusive with every other parameter and resumes only this tool. " +
+	"A returned cursor keeps the filter, is exclusive with every other parameter (even humans_only=false) and resumes only this tool. " +
 	membershipCallerDescription
 
 // posterConversationsInputSchema mirrors `recall poster conversations
@@ -1968,6 +1969,7 @@ const conversationMembersInputSchema = `{
     "conversation": {"type": "string", "description": "conversation reference <instance>:<native-conversation-id>, e.g. work:C0EXAMPLE01; required unless cursor is given"},
     "k":            {"type": "integer", "description": "page size; absent → 25, max 1000"},
     "max_total":    {"type": "integer", "description": "delivery budget across the cursor chain; absent → 100"},
+    "humans_only": {"type": "boolean", "description": "only members known not to be bots; omit is_bot; absent or false → unfiltered"},
     "cursor":       {"type": "string", "description": "opaque resume token from a prior recall_conversation_members page; exclusive with every other parameter"}
   }
 }`
@@ -1986,6 +1988,7 @@ type posterConversationsArgs struct {
 // conversationMembersArgs decodes recall_conversation_members'
 // arguments, under the same presence rules as posterConversationsArgs.
 type conversationMembersArgs struct {
+	HumansOnly   *bool   `json:"humans_only,omitempty"`
 	Conversation *string `json:"conversation,omitempty"`
 	K            *int    `json:"k,omitempty"`
 	MaxTotal     *int    `json:"max_total,omitempty"`
@@ -2061,6 +2064,7 @@ func handleConversationMembers(ctx context.Context, req *sdk.CallToolRequest, fn
 	}
 	coreReq := core.ConversationMembersRequest{
 		Conversation: args.Conversation,
+		HumansOnly:   args.HumansOnly,
 		K:            args.K,
 		MaxTotal:     args.MaxTotal,
 		Cursor:       args.Cursor,

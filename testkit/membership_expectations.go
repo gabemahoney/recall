@@ -232,13 +232,21 @@ func (m MembershipSet) ExpectedPosterConversations(posterID string, s Membership
 
 // ExpectedConversationMembers returns ConversationMembers(conversation,
 // s) as entries, with each poster's name and flags as loaded
-// (JSONLExpectedPosters).
-func (m MembershipSet) ExpectedConversationMembers(conversation string, s MembershipScope) []MembershipMember {
+// (JSONLExpectedPosters). humansOnly selects known non-bots and reflects
+// the omitted is_bot field in the expected wire entries.
+func (m MembershipSet) ExpectedConversationMembers(conversation string, s MembershipScope, humansOnly ...bool) []MembershipMember {
 	out := []MembershipMember{}
 	for _, id := range m.ConversationMembers(conversation, s) {
 		for _, p := range JSONLExpectedPosters {
 			if JSONLPosterID(p.ID) == id {
-				out = append(out, MembershipMember{PosterID: id, Name: optionalName(p.CurrentName), IsBot: p.IsBot, Gone: p.Gone})
+				bot := p.IsBot
+				if len(humansOnly) > 0 && humansOnly[0] {
+					if bot == nil || *bot {
+						continue
+					}
+					bot = nil // the filtered wire entries omit is_bot
+				}
+				out = append(out, MembershipMember{PosterID: id, Name: optionalName(p.CurrentName), IsBot: bot, Gone: p.Gone})
 			}
 		}
 	}
