@@ -69,6 +69,7 @@ import (
 	"encoding/json"
 	"maps"
 	"math"
+	"path/filepath"
 	"reflect"
 	"regexp"
 	"slices"
@@ -1191,7 +1192,18 @@ func TestPosterSurfaceParity_MembershipHumansOnlyChain(t *testing.T) {
 	if err := h.Close(); err != nil {
 		t.Fatal(err)
 	}
-	srv, err := testkit.StartServe(t, testkit.ServeOptions{StateDir: h.StateDir})
+	// As in PreparePosterPagingState, name both persisted instances and
+	// use absent sources so connector cycles cannot change the seeded rows.
+	absent := t.TempDir()
+	connectors := testkit.ConnectorsMulti(
+		filepath.Join(absent, testkit.MembershipSeedInstance+".jsonl"),
+		filepath.Join(absent, testkit.MembershipSeedInstanceOther+".jsonl"),
+		filepath.Join(absent, testkit.ConnectorsInstanceDisabled+".jsonl"),
+	)
+	srv, err := testkit.StartServe(t, testkit.ServeOptions{
+		StateDir: h.StateDir, Connectors: &connectors,
+		Visibility: ptr(testkit.VisibilityDisabled()),
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
