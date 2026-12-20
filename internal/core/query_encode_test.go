@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"strings"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -16,13 +17,15 @@ import (
 
 func TestQueryPageSizer_MatchesEncoding(t *testing.T) {
 	name, requestID, total := "界 <&>\"\n", "request\"<&>", int64(128)
+	conversationName := strings.Repeat(name, 1000)
 	stamp := time.Date(2026, time.March, 2, 9, 0, 0, 123, time.UTC)
 	results := []coretype.Envelope{
 		{Source: "work", Text: "short", Timestamp: stamp, Mode: coretype.RetrievalModeBrowse,
 			Constituents: []coretype.Constituent{}, MatchedConstituents: []coretype.Constituent{}},
 		{Source: "work", Text: "\"\\\n\t<>&\u2028\u2029", Timestamp: stamp, Score: 0.25,
-			Constituents:        []coretype.Constituent{{ItemID: 9, SourceRef: name}},
-			MatchedConstituents: []coretype.Constituent{{ItemID: 9}},
+			ConversationName: conversationName, ConversationKind: "private_channel",
+			Constituents:        []coretype.Constituent{{ItemID: 9, SourceRef: name, ConversationName: conversationName, ConversationKind: "private_channel"}},
+			MatchedConstituents: []coretype.Constituent{{ItemID: 9, ConversationName: conversationName, ConversationKind: "private_channel"}},
 			Posters:             []coretype.HitPoster{{PosterID: "work:U0EXAMPLE001", NamesAtIngest: []string{name}, CurrentName: &name}}},
 		{Source: "work", Text: "界🙂é\xff", Timestamp: stamp,
 			TimestampRange: &coretype.TimestampRange{Start: stamp, End: stamp},

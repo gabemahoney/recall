@@ -7,6 +7,7 @@ package core_test
 //     mentions as poster IDs, de-duplicated in first-seen order; the
 //     author name trimmed and NFC; and later deliveries never
 //     rewriting them;
+//   - query and fetch return the conversation snapshot after later renames;
 //   - thread keys: a reply, a root the connector reports, a message
 //     that is neither, a root stored after its reply (also a reply
 //     older than its root; conversation and instance bounds included),
@@ -191,6 +192,62 @@ func TestConnectorMetadata_LaterDeliveriesDoNotRewriteIt(t *testing.T) {
 	e.drainEdits()
 	if got := e.meta(ext); !reflect.DeepEqual(got, before) {
 		t.Fatalf("metadata after re-delivery and edit = %v, want it unchanged: %v", got, before)
+	}
+}
+
+func TestConnectorMetadata_QueryAndFetchSnapshots(t *testing.T) {
+	conv := testkit.FakeConversation(testkit.ContractConversationNative)
+	e := threadEnv(t, conv)
+	e.expect(threadMsg(conv.ID, 1, 0), core.MessageCreated)
+	conv.Name, conv.Kind = testkit.ContractConversationName, ingest.ConversationPrivateChannel
+	if err := e.ci.UpsertConversation(t.Context(), conv); err != nil {
+		t.Fatal(err)
+	}
+	e.expect(threadMsg(conv.ID, 2, 0), core.MessageCreated)
+	conv.Name, conv.Kind = testkit.ContractNameB, ingest.ConversationGroupDM
+	if err := e.ci.UpsertConversation(t.Context(), conv); err != nil {
+		t.Fatal(err)
+	}
+	edit := threadMsg(conv.ID, 1, 0)
+	e.expect(edit, core.MessageUnchanged)
+	edit.Text = testkit.ContractMessageTextEdited
+	e.expect(edit, core.MessageEdited)
+	e.drainEdits()
+	// An annotation is not an ingest snapshot, even when its key has the same name.
+	old := e.stored(threadExt(conv.ID, 1))
+	if _, err := e.rig.Handle.Store.AttachAnnotations(t.Context(), old.ID, nil, []store.AnnotationEntry{
+		{Key: coretype.MetaConversationName, Value: testkit.ContractNameB},
+		{Key: coretype.MetaConversationKind, Value: string(ingest.ConversationDM)},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	filter, err := core.NewFilter(core.FilterSpec{Source: testkit.ContractInstance})
+	if err != nil {
+		t.Fatal(err)
+	}
+	page, err := core.QueryPage(t.Context(), e.rig.Handle.Store, core.PageRequest{Filter: filter, K: 2, KHasValue: true}, testkit.OpenVisibility)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Results) != 2 {
+		t.Fatalf("results = %d, want 2", len(page.Results))
+	}
+	for i, want := range []struct{ name, kind string }{
+		{testkit.ContractConversationName, string(ingest.ConversationPrivateChannel)},
+		{"", string(ingest.ConversationPublicChannel)},
+	} {
+		env := page.Results[i]
+		if env.ConversationName != want.name || env.ConversationKind != want.kind {
+			t.Fatalf("query snapshot = %q/%q, want %+v", env.ConversationName, env.ConversationKind, want)
+		}
+		ids := []int64{env.Constituents[0].ItemID}
+		got, err := core.Fetch(t.Context(), e.rig.Handle.Store, core.FetchRequest{IDs: &ids}, testkit.OpenVisibility)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got.Messages) != 1 || got.Messages[0].ConversationName != want.name || got.Messages[0].ConversationKind != want.kind {
+			t.Fatalf("fetch snapshot = %+v, want %+v", got.Messages, want)
+		}
 	}
 }
 

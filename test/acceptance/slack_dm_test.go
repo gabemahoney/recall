@@ -11,6 +11,7 @@ package acceptance
 // retained for admin. Listing/client rules and the generic visibility
 // matrix remain in their own suites. Served preparation drains queues and
 // reserves a cycle-step margin before wall time for the served follow-up.
+// Query/fetch snapshots cover channel names, all four kinds and hidden IDs.
 
 import (
 	"cmp"
@@ -195,6 +196,47 @@ func prepareSlackDMDeployment(t *testing.T) *slackDMDeployment {
 func TestSlackDM_ServedRoster(t *testing.T) {
 	t.Parallel()
 	d := prepareSlackDMDeployment(t)
+	t.Run("conversation_snapshots", func(t *testing.T) {
+		ids := slices.Sorted(maps.Keys(d.byID))
+		ids = append(ids, d.nonexistentID)
+		for _, caller := range []testkit.SlackDMRosterEntry{testkit.SlackDMRosterAdmin, testkit.SlackDMRosterBotPublic} {
+			req := testkit.FetchRequest{IDs: &ids, Caller: d.srv.RosterCaller(t, caller)}
+			rs, err := testkit.RunFetch(matrixContext(t), d.srv.ServeHarness, req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := testkit.CheckFetchEquivalence(rs); err != nil {
+				t.Fatal(err)
+			}
+			res := rs[testkit.StatusSurfaceCLI]
+			if res.Rejected() || res.Page.HasMore || len(res.Page.Changed) != 0 {
+				t.Fatal("Slack fetch did not finish normally")
+			}
+			var found, missing []int64
+			for _, id := range ids {
+				it, exists := d.byID[id]
+				if exists && caller.Sees(it.Scope) {
+					found = append(found, id)
+				} else {
+					missing = append(missing, id)
+				}
+			}
+			if !slices.Equal(res.Page.NotFound, missing) || len(res.Page.Messages) != len(found) {
+				t.Fatal("hidden and missing Slack messages were not treated alike")
+			}
+			for i, m := range res.Page.Messages {
+				name, kind := slackDMConversationSnapshot(t, d.byID[found[i]].Scope)
+				if m.ItemID != found[i] || m.ConversationName != name || m.ConversationKind != kind {
+					t.Fatal("Slack fetch snapshot differs from the fixture")
+				}
+			}
+			if caller.Admin() {
+				bridge := spawnRawBridge(t, d.srv.StateDir, d.srv.MCPPort, declareNamedVar(d.srv.Secrets.AdminSecret.Reveal()))
+				bridge.callModernTool(t, "recall_status")
+				rawFetch(t, bridge, req, res.Output)
+			}
+		}
+	})
 
 	t.Run("groups", func(t *testing.T) {
 		t.Run("poster_records_follow_Reader_membership", func(t *testing.T) {
@@ -434,7 +476,37 @@ func slackDMQuery(t *testing.T, ctx context.Context, d *slackDMDeployment, surfa
 	if err := json.Unmarshal([]byte(raw), &p); err != nil {
 		t.Fatalf("%s query: decode page: %v\n%s", surface, err, raw)
 	}
+	for _, env := range p.Results {
+		name, kind := slackDMConversationSnapshot(t, env.Scope)
+		if env.ConversationName != name || env.ConversationKind != kind {
+			t.Fatal("Slack query snapshot differs from the fixture")
+		}
+		for _, list := range [][]coretype.Constituent{env.Constituents, env.MatchedConstituents} {
+			for _, c := range list {
+				if c.ConversationName != name || c.ConversationKind != kind {
+					t.Fatal("Slack query constituent snapshot differs from the fixture")
+				}
+			}
+		}
+	}
 	return slackDMRead{page: &p}
+}
+
+func slackDMConversationSnapshot(t *testing.T, scope string) (string, string) {
+	t.Helper()
+	switch scope {
+	case fakeslack.ChannelPublic:
+		return fakeslack.ChannelPublicName, string(ingest.ConversationPublicChannel)
+	case fakeslack.ChannelPrivate:
+		return fakeslack.ChannelPrivateName, string(ingest.ConversationPrivateChannel)
+	case fakeslack.GroupDMBots:
+		return "", string(ingest.ConversationGroupDM)
+	default:
+		if !slices.Contains(testkit.SlackDMRosterDMs, scope) {
+			t.Fatalf("unknown roster conversation %s", scope)
+		}
+		return "", string(ingest.ConversationDM)
+	}
 }
 
 // slackDMWalk runs req on surface and follows every cursor with the

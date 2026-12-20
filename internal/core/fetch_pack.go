@@ -89,6 +89,7 @@ func classifyFetchAnswer(id int64, item store.FetchItem, visible, head bool, sta
 	answer.message = FetchMessage{
 		ItemID: id, Source: item.Source, Scope: item.Scope, Timestamp: item.Timestamp,
 		Author: item.Author, SourceRef: item.SourceRef,
+		ConversationName: item.ConversationName, ConversationKind: item.ConversationKind,
 		Text: item.Text[fetchByteOffset(item.Text, answer.position):],
 	}
 	if answer.position > 0 {

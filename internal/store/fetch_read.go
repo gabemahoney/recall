@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/gabemahoney/recall/internal/coretype"
 )
 
 // FetchBatchSize bounds read-ahead while core decides whether another complete
@@ -16,13 +18,15 @@ const FetchBatchSize = 32
 // FetchItem is the narrow stored projection used by full-text fetch. It has no
 // external ID, arbitrary metadata, annotations or other hydrated records.
 type FetchItem struct {
-	ID        int64
-	Source    string
-	Scope     string
-	Timestamp time.Time
-	Author    string
-	SourceRef string
-	Text      string
+	ID               int64
+	Source           string
+	Scope            string
+	ConversationName string
+	ConversationKind string
+	Timestamp        time.Time
+	Author           string
+	SourceRef        string
+	Text             string
 }
 
 // ReadFetchSnapshot visits bounded batches of ids in their supplied order, all
@@ -69,7 +73,7 @@ func fetchItemsOn(ctx context.Context, q queryer, ids []int64, r ConversationRes
 	for i, id := range ids {
 		placeholders[i], args[i] = "?", id
 	}
-	statement := `SELECT id, source, scope, timestamp, author, source_ref, text
+	statement := `SELECT id, source, scope, timestamp, author, source_ref, text, metadata_json
 		FROM items WHERE id IN (` + strings.Join(placeholders, ",") + `)`
 	if predicate, params := r.sqlPredicate("source", "scope"); predicate != "" {
 		statement += " AND " + predicate
@@ -90,10 +94,12 @@ func fetchItemsOn(ctx context.Context, q queryer, ids []int64, r ConversationRes
 		var item FetchItem
 		var scope, author, sourceRef sql.NullString
 		var timestamp int64
-		if err := rows.Scan(&item.ID, &item.Source, &scope, &timestamp, &author, &sourceRef, &item.Text); err != nil {
+		var metadata string
+		if err := rows.Scan(&item.ID, &item.Source, &scope, &timestamp, &author, &sourceRef, &item.Text, &metadata); err != nil {
 			return nil, fmt.Errorf("store.ReadFetchSnapshot: scan item: %w", err)
 		}
 		item.Scope, item.Author, item.SourceRef = scope.String, author.String, sourceRef.String
+		item.ConversationName, item.ConversationKind = coretype.ConversationAtIngest(metadata)
 		item.Timestamp = time.Unix(timestamp, 0).UTC()
 		out[item.ID] = item
 	}

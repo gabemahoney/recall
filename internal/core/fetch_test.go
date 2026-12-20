@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"reflect"
 	"slices"
@@ -110,8 +111,19 @@ func fetchInsert(t *testing.T, s *store.Store, body string) coretype.Item {
 }
 
 func fetchMessage(it coretype.Item) core.FetchMessage {
-	return core.FetchMessage{ItemID: it.ID, Source: it.Source, Scope: it.Scope, Author: it.Author,
+	m := core.FetchMessage{ItemID: it.ID, Source: it.Source, Scope: it.Scope, Author: it.Author,
 		SourceRef: it.SourceRef, Timestamp: time.Unix(it.Timestamp.Unix(), 0).UTC(), Text: it.Text}
+	if it.MetadataJSON != "" {
+		var snapshot struct {
+			Name string `json:"conversation_name"`
+			Kind string `json:"conversation_kind"`
+		}
+		if err := json.Unmarshal([]byte(it.MetadataJSON), &snapshot); err != nil {
+			panic(err) // all callers supply valid fixture metadata
+		}
+		m.ConversationName, m.ConversationKind = snapshot.Name, snapshot.Kind
+	}
+	return m
 }
 
 func fetchResponse(messages ...core.FetchMessage) *core.FetchResponse {
@@ -122,6 +134,7 @@ func TestFetchEncoder_ExactJSON(t *testing.T) {
 	zero, length := 0, 20
 	r := fetchResponse(
 		core.FetchMessage{ItemID: 7, SourceRef: "ref", Source: "source", Scope: "scope", Author: "author",
+			ConversationName: "then", ConversationKind: "private_channel",
 			Timestamp: time.Unix(0, 0).UTC(), Text: "<>&\"\n\t\x01界e\u0301", TextOffset: &zero, TextFullLength: &length},
 		core.FetchMessage{ItemID: 8, Source: "source", Timestamp: time.Unix(0, 0).UTC(), Text: ""},
 	)
@@ -133,6 +146,8 @@ func TestFetchEncoder_ExactJSON(t *testing.T) {
       "source_ref": "ref",
       "source": "source",
       "scope": "scope",
+      "conversation_name": "then",
+      "conversation_kind": "private_channel",
       "author": "author",
       "timestamp": "1970-01-01T00:00:00Z",
       "text": "\u003c\u003e\u0026\"\n\t\u0001界é",
@@ -333,20 +348,26 @@ func TestFetchChain_MetadataProgress(t *testing.T) {
 			h := testkit.OpenEmptyStore(t)
 			it := fetchInsert(t, h.Store, tc.body)
 			ids := []int64{it.ID}
+			var name string
 			if tc.alreadyOver {
-				it.Author = strings.Repeat("m", 20_001)
+				name = strings.Repeat("界<&", 20_001)
 			} else {
 				// Empty text in an otherwise exact one-rune Piece response
 				// isolates metadata's cost, including its real successor cursor.
 				m := fetchMessage(it)
 				zero, full := 0, utf8.RuneCountInString(tc.body)
-				m.Text, m.Author, m.TextOffset, m.TextFullLength = "", "m", &zero, &full
+				m.Text, m.ConversationName, m.ConversationKind, m.TextOffset, m.TextFullLength = "", "m", "private_channel", &zero, &full
 				meta := fetchResponse(m)
 				token := fetchToken(t, ids, 1, tc.body)
 				meta.HasMore, meta.NextCursor = true, &token
-				it.Author = strings.Repeat("m", 1+20_000-3-fetchSize(t, meta))
+				name = strings.Repeat("m", 1+20_000-3-fetchSize(t, meta))
 			}
-			if _, err := h.Store.DB().ExecContext(t.Context(), `UPDATE items SET author = ? WHERE id = ?`, it.Author, it.ID); err != nil {
+			metadata, err := json.Marshal(map[string]string{coretype.MetaConversationName: name, coretype.MetaConversationKind: "private_channel"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			it.MetadataJSON = string(metadata)
+			if _, err := h.Store.DB().ExecContext(t.Context(), `UPDATE items SET metadata_json = ? WHERE id = ?`, it.MetadataJSON, it.ID); err != nil {
 				t.Fatal(err)
 			}
 			req := core.FetchRequest{IDs: &ids}
@@ -739,7 +760,7 @@ func fetchObserve(t *testing.T, s *store.Store) *fetchReadObservation {
 				if !stmt.ReadOnly() || raw.GetAutocommit() {
 					o.problems = append(o.problems, "item SELECT outside a read transaction")
 				}
-				want := []string{"id", "source", "scope", "timestamp", "author", "source_ref", "text"}
+				want := []string{"id", "source", "scope", "timestamp", "author", "source_ref", "text", "metadata_json"}
 				var cols []string
 				for i := range stmt.ColumnCount() {
 					cols = append(cols, stmt.ColumnName(i))
@@ -797,7 +818,7 @@ func (o *fetchReadObservation) check(t *testing.T, ids []int64, rows int) {
 	if len(o.problems) != 0 || !slices.Equal(got, ids) || o.rows != rows || len(o.batches) != wantBatches {
 		t.Fatalf("item reads: batches=%d want=%d IDs equal=%v rows=%d want=%d problems=%v", len(o.batches), wantBatches, slices.Equal(got, ids), o.rows, rows, o.problems)
 	}
-	allowed := []string{"id", "source", "scope", "timestamp", "author", "source_ref", "text"}
+	allowed := []string{"id", "source", "scope", "timestamp", "author", "source_ref", "text", "metadata_json"}
 	for col := range o.columns {
 		if !slices.Contains(allowed, col) {
 			t.Fatalf("forbidden item column read: %s", col)

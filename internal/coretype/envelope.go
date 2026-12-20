@@ -42,6 +42,11 @@ type Constituent struct {
 	// SourceRef is the source system's stable reference (permalink,
 	// URI, ...). Empty when the item did not carry one.
 	SourceRef string `json:"source_ref,omitempty"`
+
+	// ConversationName and ConversationKind are this item's stored ingest
+	// snapshot, omitted when unknown, including within a mixed chunk.
+	ConversationName string `json:"conversation_name,omitempty"`
+	ConversationKind string `json:"conversation_kind,omitempty"`
 }
 
 // TimestampRange brackets the earliest and latest constituent
@@ -112,8 +117,13 @@ type TimestampRange struct {
 // stays stable — see the singleton synthesis and chunk-envelope
 // construction sites in internal/core.
 type Envelope struct {
-	Source              string          `json:"source"`
-	Scope               string          `json:"scope,omitempty"`
+	Source string `json:"source"`
+	Scope  string `json:"scope,omitempty"`
+	// Conversation fields describe the item's ingest snapshot for a singleton.
+	// A chunk carries them only when all constituents agree on the entire pair;
+	// an unknown name disagrees with a known one. Constituents retain their own.
+	ConversationName    string          `json:"conversation_name,omitempty"`
+	ConversationKind    string          `json:"conversation_kind,omitempty"`
 	Author              string          `json:"author,omitempty"`
 	Posters             []HitPoster     `json:"posters,omitempty"`
 	Text                string          `json:"text"`

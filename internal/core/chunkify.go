@@ -312,10 +312,7 @@ func (snap chunkifySnapshot) fold(envs []coretype.Envelope, mode coretype.Retrie
 				continue
 			}
 			it := items[cid]
-			matched = append(matched, coretype.Constituent{
-				ItemID:    it.ID,
-				SourceRef: it.SourceRef,
-			})
+			matched = append(matched, itemConstituent(it))
 		}
 		out[acc.outIdx].MatchedConstituents = matched
 	}
@@ -357,10 +354,7 @@ func buildChunkEnvelope(ch *coretype.Chunk, items map[int64]coretype.Item, mode 
 				ch.ID, cid,
 			)
 		}
-		constituents = append(constituents, coretype.Constituent{
-			ItemID:    it.ID,
-			SourceRef: it.SourceRef,
-		})
+		constituents = append(constituents, itemConstituent(it))
 	}
 	tsRange := &coretype.TimestampRange{
 		Start: ch.TSStart,
@@ -382,6 +376,18 @@ func buildChunkEnvelope(ch *coretype.Chunk, items map[int64]coretype.Item, mode 
 		TopicSummary:        ch.TopicSummary,
 		Mode:                mode,
 		MatchedConstituents: nil, // filled in by caller after all hits are seen
+	}
+	if len(constituents) > 0 {
+		env.ConversationName = constituents[0].ConversationName
+		env.ConversationKind = constituents[0].ConversationKind
+		for _, c := range constituents[1:] {
+			if c.ConversationName != env.ConversationName || c.ConversationKind != env.ConversationKind {
+				// Agreement is on the pair, including an unknown name. Never
+				// label a mixed snapshot with just one constituent's values.
+				env.ConversationName, env.ConversationKind = "", ""
+				break
+			}
+		}
 	}
 	setExcerpt(&env, chunkExcerpt(ch, items, req, mode))
 	return env, nil

@@ -24,6 +24,7 @@ import (
 	"github.com/gabemahoney/recall/internal/availability"
 	"github.com/gabemahoney/recall/internal/config"
 	"github.com/gabemahoney/recall/internal/core"
+	"github.com/gabemahoney/recall/internal/ingest"
 	"github.com/gabemahoney/recall/testkit"
 )
 
@@ -156,7 +157,13 @@ func TestFetchSurface_ChainsAndRecords(t *testing.T) {
 		t.Fatal("setup query did not return the truncated 192-message chunk")
 	}
 	var queried []int64
+	if page.Results[0].ConversationName != "" || page.Results[0].ConversationKind != string(ingest.ConversationPublicChannel) {
+		t.Fatal("query lost the JSONL conversation snapshot")
+	}
 	for _, c := range page.Results[0].Constituents {
+		if c.ConversationName != "" || c.ConversationKind != string(ingest.ConversationPublicChannel) {
+			t.Fatal("query constituent lost its JSONL snapshot")
+		}
 		queried = append(queried, c.ItemID)
 	}
 	if !slices.Equal(queried, f.ThreadIDs) {
@@ -171,6 +178,34 @@ func TestFetchSurface_ChainsAndRecords(t *testing.T) {
 	}
 	bridge := spawnRawBridge(t, h.StateDir, h.MCPPort)
 	bridge.callModernTool(t, "recall_status")
+	mcpPage, err := testkit.RunMCP(t.Context(), h, testkit.SurfaceRequest{Mode: "lexical", Text: testkit.QuerySizePhrase, K: &k})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawQuery := bridge.modernResult(t, "query snapshots", "tools/call", map[string]any{"name": "recall_query", "arguments": map[string]any{"mode": "lexical", "text": testkit.QuerySizePhrase, "intent": testkit.QuerySizePhrase, "k": k}})
+	var queryResult struct {
+		Structured core.Page `json:"structuredContent"`
+		Content    []struct {
+			Text string `json:"text"`
+		} `json:"content"`
+		IsError bool `json:"isError"`
+	}
+	if err := json.Unmarshal(rawQuery, &queryResult); err != nil {
+		t.Fatal(err)
+	}
+	if queryResult.IsError || len(queryResult.Content) != 1 {
+		t.Fatal("stdio query has no single successful text result")
+	}
+	var textPage core.Page
+	if err := json.Unmarshal([]byte(queryResult.Content[0].Text), &textPage); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(queryResult.Structured, textPage) {
+		t.Fatal("stdio query text/structured results differ")
+	}
+	if err := testkit.CheckEquivalence(map[string]*core.Page{"cli": &page, "http": mcpPage, "stdio": &textPage}, 0); err != nil {
+		t.Fatal(err)
+	}
 	before := fetchLogs(t, h.StateDir)
 	invBefore, err := testkit.ReadInvocationLogStateDir(t.Context(), h.StateDir)
 	if err != nil {
@@ -488,7 +523,7 @@ func TestFetchSurface_RejectionsAndLogs(t *testing.T) {
 		}
 		ids := repeats[:1000]
 		res := fetchParity(t, h, testkit.FetchRequest{IDs: &ids, Caller: caller})
-		want := &core.FetchResponse{Messages: []core.FetchMessage{{ItemID: short.ID, Source: string(short.Source), SourceRef: short.SourceRef, Scope: short.Scope, Author: short.Author, Timestamp: short.Timestamp.UTC(), Text: short.Text}}, NotFound: []int64{}, Changed: []int64{}}
+		want := &core.FetchResponse{Messages: []core.FetchMessage{{ItemID: short.ID, Source: string(short.Source), SourceRef: short.SourceRef, Scope: short.Scope, ConversationName: testkit.JSONLChannelOneName, ConversationKind: string(ingest.ConversationPublicChannel), Author: short.Author, Timestamp: short.Timestamp.UTC(), Text: short.Text}}, NotFound: []int64{}, Changed: []int64{}}
 		encoded, err := core.EncodeFetchResponse(want)
 		if err != nil {
 			t.Fatal(err)
@@ -597,7 +632,7 @@ func TestFetchSurface_Availability(t *testing.T) {
 	for i := range 999 {
 		ids = append(ids, 9_000_000_000_000_000_000+int64(i))
 	}
-	wantMessage := core.FetchMessage{ItemID: it.ID, Source: string(it.Source), SourceRef: it.SourceRef, Scope: it.Scope, Author: it.Author, Timestamp: it.Timestamp.UTC(), Text: it.Text}
+	wantMessage := core.FetchMessage{ItemID: it.ID, Source: string(it.Source), SourceRef: it.SourceRef, Scope: it.Scope, ConversationName: testkit.JSONLChannelOneName, ConversationKind: string(ingest.ConversationPublicChannel), Author: it.Author, Timestamp: it.Timestamp.UTC(), Text: it.Text}
 	before := fetchLogs(t, d.StateDir)
 	// One small request isolates precision from the repeated availability
 	// walks. Adjacent IDs above float64's exact range must remain distinct.

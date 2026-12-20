@@ -20,14 +20,95 @@ package core
 //     caller falls back to allConstituents (tested via integration path)
 // Also pins excerpt boundaries, distinct-term anchor priority and the
 // allocation-free path for bodies that need no excerpt.
+// Conversation snapshots cover every constituent construction path and pair
+// agreement, including unknown values, independently of ranking.
 
 import (
+	"encoding/json"
+	"reflect"
 	"strings"
 	"testing"
 	"unicode/utf8"
 
 	"github.com/gabemahoney/recall/internal/coretype"
 )
+
+func TestConversationSnapshots(t *testing.T) {
+	type snapshot struct{ metadata, name, kind string }
+	public := snapshot{`{"conversation_name":"then","conversation_kind":"public_channel"}`, "then", "public_channel"}
+	private := snapshot{`{"conversation_name":"then","conversation_kind":"private_channel"}`, "then", "private_channel"}
+	dm := snapshot{`{"conversation_kind":"dm"}`, "", "dm"}
+	group := snapshot{`{"conversation_kind":"group_dm"}`, "", "group_dm"}
+	for _, tc := range []struct {
+		name               string
+		left, right        snapshot
+		wantName, wantKind string
+	}{
+		{"agree", public, public, "then", "public_channel"},
+		{"rename", private, snapshot{`{"conversation_name":"now","conversation_kind":"private_channel"}`, "now", "private_channel"}, "", ""},
+		{"conversion", public, private, "", ""},
+		{"known and unknown", dm, snapshot{`{"conversation_name":"known","conversation_kind":"dm"}`, "known", "dm"}, "", ""},
+		{"both unknown names", group, group, "", "group_dm"},
+		{"nonstring name stays unknown", snapshot{`{"conversation_name":false,"conversation_kind":"dm"}`, "", "dm"}, dm, "", "dm"},
+		{"unrelated number stays opaque", snapshot{`{"conversation_name":"then","conversation_kind":"public_channel","other":1e9999}`, "then", "public_channel"}, public, "then", "public_channel"},
+		{"legacy", snapshot{`{"channel":"legacy"}`, "", ""}, snapshot{`{}`, "", ""}, "", ""},
+		{"malformed and nonstrings", snapshot{`not json`, "", ""}, snapshot{`{"conversation_name":2,"conversation_kind":[]}`, "", ""}, "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			items := map[int64]coretype.Item{
+				1: {ID: 1, Text: "needle", SourceRef: "one", MetadataJSON: tc.left.metadata},
+				2: {ID: 2, Text: "context", SourceRef: "two", MetadataJSON: tc.right.metadata},
+			}
+			want := []coretype.Constituent{
+				{ItemID: 1, SourceRef: "one", ConversationName: tc.left.name, ConversationKind: tc.left.kind},
+				{ItemID: 2, SourceRef: "two", ConversationName: tc.right.name, ConversationKind: tc.right.kind},
+			}
+			ch := buildChunkForMatchedTest([]int64{1, 2})
+			env, err := buildChunkEnvelope(ch, items, coretype.RetrievalModeLexical, QueryRequest{Text: "needle"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if env.ConversationName != tc.wantName || env.ConversationKind != tc.wantKind || !reflect.DeepEqual(env.Constituents, want) {
+				t.Fatalf("chunk snapshot = %q/%q, constituents %+v; want %q/%q, %+v", env.ConversationName, env.ConversationKind, env.Constituents, tc.wantName, tc.wantKind, want)
+			}
+			if got := lexicalMatchedConstituents(ch, items, []string{"needle"}); !reflect.DeepEqual(got, want[:1]) {
+				t.Fatalf("lexical matches = %+v, want %+v", got, want[:1])
+			}
+			if got := allConstituents(ch, items); !reflect.DeepEqual(got, want) {
+				t.Fatalf("semantic matches = %+v, want %+v", got, want)
+			}
+			var hits []coretype.Envelope
+			for i, c := range want {
+				hit := singleton(items[c.ItemID], 1, coretype.RetrievalModeBrowse)
+				if hit.ConversationName != c.ConversationName || hit.ConversationKind != c.ConversationKind || !reflect.DeepEqual(hit.Constituents, want[i:i+1]) || !reflect.DeepEqual(hit.MatchedConstituents, want[i:i+1]) {
+					t.Fatalf("singleton = %+v, want snapshot %+v", hit, c)
+				}
+				hits = append(hits, hit)
+			}
+			folded, err := (chunkifySnapshot{chunkForItem: map[int64]*coretype.Chunk{1: ch, 2: ch}, items: items}).fold(hits[:1], coretype.RetrievalModeHybrid, QueryRequest{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(folded) != 1 || !reflect.DeepEqual(folded[0].MatchedConstituents, want[:1]) || !reflect.DeepEqual(folded[0].Constituents, want) || folded[0].ConversationName != tc.wantName || folded[0].ConversationKind != tc.wantKind {
+				t.Fatalf("folded snapshot = %+v", folded)
+			}
+			// JSON omissions must remain omissions at both envelope and item level.
+			raw, err := json.Marshal(env)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var fields map[string]json.RawMessage
+			if err := json.Unmarshal(raw, &fields); err != nil {
+				t.Fatal(err)
+			}
+			for key, value := range map[string]string{"conversation_name": tc.wantName, "conversation_kind": tc.wantKind} {
+				if _, present := fields[key]; present != (value != "") {
+					t.Errorf("%s presence = %v, want %v", key, present, value != "")
+				}
+			}
+		})
+	}
+}
 
 func TestBoundedBody(t *testing.T) {
 	for _, tc := range []struct {

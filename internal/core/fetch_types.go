@@ -31,13 +31,15 @@ type FetchResponse struct {
 // text pointers, including an offset of zero and the final suffix of a chain.
 // A whole message has neither pointer.
 type FetchMessage struct {
-	ItemID         int64     `json:"item_id"`
-	SourceRef      string    `json:"source_ref,omitempty"`
-	Source         string    `json:"source"`
-	Scope          string    `json:"scope,omitempty"`
-	Author         string    `json:"author,omitempty"`
-	Timestamp      time.Time `json:"timestamp"`
-	Text           string    `json:"text"`
-	TextOffset     *int      `json:"text_offset,omitempty"`
-	TextFullLength *int      `json:"text_full_length,omitempty"`
+	ItemID           int64     `json:"item_id"`
+	SourceRef        string    `json:"source_ref,omitempty"`
+	Source           string    `json:"source"`
+	Scope            string    `json:"scope,omitempty"`
+	ConversationName string    `json:"conversation_name,omitempty"`
+	ConversationKind string    `json:"conversation_kind,omitempty"`
+	Author           string    `json:"author,omitempty"`
+	Timestamp        time.Time `json:"timestamp"`
+	Text             string    `json:"text"`
+	TextOffset       *int      `json:"text_offset,omitempty"`
+	TextFullLength   *int      `json:"text_full_length,omitempty"`
 }

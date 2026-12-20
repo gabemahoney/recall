@@ -65,6 +65,25 @@ directly (FTS on chunk text or KNN on chunk embeddings). `timestamp_range` is
 present on every chunk envelope and absent on singletons: it is the
 wire-visible discriminator.
 
+### Conversation at ingest
+
+JSON and MCP results carry `conversation_name` and `conversation_kind` from
+the message's stored ingest metadata. The name is omitted when unknown; kind
+is `public_channel`, `private_channel`, `dm` or `group_dm`. Rows without these
+stored fields omit them. Later renames or kind changes do not update old
+messages' snapshots, so these fields do not report current conversation state.
+
+Each `constituents` and `matched_constituents` entry carries its own snapshot.
+A singleton also carries its snapshot at envelope level. A chunk carries the
+pair at envelope level only when **every** constituent agrees on both fields,
+including context messages: if either differs, both envelope fields are
+omitted. A known name and an unknown name disagree. If all names are unknown
+and kinds agree, only `conversation_kind` is present.
+
+The readable CLI format stays unchanged. The added JSON fields count toward
+the shared [page size limit](pagination.md#query-page-size), so page breaks
+and cursors can change on either surface.
+
 Singleton (`scope`, `author` and `topic_summary` elided):
 
 ```json
@@ -72,19 +91,21 @@ Singleton (`scope`, `author` and `topic_summary` elided):
   "score": -0.42,
   "mode": "lexical",
   "source": "work",
+  "conversation_name": "general",
+  "conversation_kind": "public_channel",
   "text": "...",
   "timestamp": "2026-03-15T10:22:00Z",
   "constituents": [
-    {"item_id": 17, "source_ref": "https://acme.slack.com/archives/C0123/p..."}
+    {"item_id": 17, "source_ref": "https://acme.slack.com/archives/C0123/p...", "conversation_name": "general", "conversation_kind": "public_channel"}
   ],
   "matched_constituents": [
-    {"item_id": 17, "source_ref": "https://acme.slack.com/archives/C0123/p..."}
+    {"item_id": 17, "source_ref": "https://acme.slack.com/archives/C0123/p...", "conversation_name": "general", "conversation_kind": "public_channel"}
   ]
 }
 ```
 
-Chunk envelope, a three-item chunk found by an FTS lexical hit in which only
-one constituent held the query tokens:
+Chunk spanning a rename, with one lexical match. The envelope omits both
+conversation fields; each constituent retains its own snapshot:
 
 ```json
 {
@@ -98,12 +119,12 @@ one constituent held the query tokens:
     "end":   "2026-03-15T10:24:00Z"
   },
   "constituents": [
-    {"item_id": 10, "source_ref": "https://acme.slack.com/archives/C0123/p..."},
-    {"item_id": 11, "source_ref": "https://acme.slack.com/archives/C0123/p..."},
-    {"item_id": 12, "source_ref": "https://acme.slack.com/archives/C0123/p..."}
+    {"item_id": 10, "source_ref": "https://acme.slack.com/archives/C0123/p...", "conversation_name": "general-old", "conversation_kind": "public_channel"},
+    {"item_id": 11, "source_ref": "https://acme.slack.com/archives/C0123/p...", "conversation_name": "general", "conversation_kind": "public_channel"},
+    {"item_id": 12, "source_ref": "https://acme.slack.com/archives/C0123/p...", "conversation_name": "general", "conversation_kind": "public_channel"}
   ],
   "matched_constituents": [
-    {"item_id": 11, "source_ref": "https://acme.slack.com/archives/C0123/p..."}
+    {"item_id": 11, "source_ref": "https://acme.slack.com/archives/C0123/p...", "conversation_name": "general", "conversation_kind": "public_channel"}
   ]
 }
 ```

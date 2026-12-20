@@ -171,7 +171,7 @@ func TestFetch_SharedEncoderResult(t *testing.T) {
 	response := &core.FetchResponse{
 		Messages: []core.FetchMessage{
 			{ItemID: 7, Source: "test", Timestamp: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC), Text: ""},
-			{ItemID: 8, SourceRef: "ref", Source: "test", Scope: "scope", Author: "author", Text: "雪<&\n", TextOffset: &offset, TextFullLength: &fullLength},
+			{ItemID: 8, SourceRef: "ref", Source: "test", Scope: "scope", ConversationName: "stored", ConversationKind: "group_dm", Author: "author", Text: "雪<&\n", TextOffset: &offset, TextFullLength: &fullLength},
 		},
 		NotFound: []int64{9}, Changed: []int64{10}, HasMore: true, NextCursor: &cursor,
 	}

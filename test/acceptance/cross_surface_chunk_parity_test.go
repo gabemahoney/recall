@@ -44,7 +44,7 @@ package acceptance
 //     after at least one singleton in the two-page union. Covers the
 //     constituent-first dedup direction across both surfaces.
 //
-// The bounded-excerpt regression also checks a generated 160-message
+// The bounded-excerpt regression also checks a generated 64-message
 // chunk on CLI JSON and MCP TextContent, including rendered-page parity.
 
 import (
@@ -65,10 +65,13 @@ import (
 // conversation whose relevant passage would otherwise overflow a client.
 func TestCrossSurfaceChunkParity_BoundedExcerpts(t *testing.T) {
 	t.Parallel()
-	long := make([]string, 160)
+	// Keep roughly 100,000 text characters while leaving room for constituent
+	// metadata and the three whole small results in the rendered-page budget.
+	long := make([]string, 64)
+	firstMatch, secondMatch := len(long)/4, 3*len(long)/4
 	for i := range long {
-		long[i] = fmt.Sprintf("message-%03d %s", i, strings.Repeat("背景 calm routine detail ", 28))
-		if i == 40 || i == 120 {
+		long[i] = fmt.Sprintf("message-%03d %s", i, strings.Repeat("背景 calm routine detail ", 70))
+		if i == firstMatch || i == secondMatch {
 			long[i] = testkit.QuerySizePhrase + fmt.Sprintf(" passage-%03d ", i) + long[i]
 		}
 	}
@@ -142,8 +145,8 @@ func TestCrossSurfaceChunkParity_BoundedExcerpts(t *testing.T) {
 					if result["text_full_length"] != float64(wantLength) {
 						t.Errorf("long chunk text_full_length = %v, want %d", result["text_full_length"], wantLength)
 					}
-					if !strings.Contains(text, testkit.QuerySizePhrase+" passage-040") {
-						t.Error("long chunk excerpt lost the matching passage in message 40")
+					if !strings.Contains(text, testkit.QuerySizePhrase+fmt.Sprintf(" passage-%03d", firstMatch)) {
+						t.Errorf("long chunk excerpt lost the matching passage in message %d", firstMatch)
 					}
 				} else {
 					if !smallTexts[text] {

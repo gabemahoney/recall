@@ -1158,7 +1158,7 @@ func CheckEquivalence(pages map[string]*core.Page, epsilon float64) error {
 				baseName, len(base.Results), name, len(other.Results)))
 			continue
 		}
-		// Per-envelope: constituent IDs, then score and posters
+		// Per-envelope: constituent identities and metadata, then score and posters.
 		for i := range base.Results {
 			bIDs := constituentItemIDs(base.Results[i])
 			oIDs := constituentItemIDs(other.Results[i])
@@ -1167,6 +1167,11 @@ func CheckEquivalence(pages map[string]*core.Page, epsilon float64) error {
 					"rank %d constituent IDs mismatch: %s=%v %s=%v",
 					i, baseName, bIDs, name, oIDs))
 				continue
+			}
+			b, o := base.Results[i], other.Results[i]
+			if b.ConversationName != o.ConversationName || b.ConversationKind != o.ConversationKind ||
+				!slices.Equal(b.Constituents, o.Constituents) || !slices.Equal(b.MatchedConstituents, o.MatchedConstituents) {
+				lines = append(lines, fmt.Sprintf("rank %d conversation or constituent metadata mismatch between %s and %s", i, baseName, name))
 			}
 			bs := base.Results[i].Score
 			os := other.Results[i].Score

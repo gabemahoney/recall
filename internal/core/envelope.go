@@ -58,13 +58,12 @@ import (
 // silently mutate the other. Cheap for a one-element list; the
 // invariant survives any future extension.
 func singleton(it coretype.Item, score float64, mode coretype.RetrievalMode) coretype.Envelope {
-	c := coretype.Constituent{
-		ItemID:    it.ID,
-		SourceRef: it.SourceRef,
-	}
+	c := itemConstituent(it)
 	env := coretype.Envelope{
 		Source:              it.Source,
 		Scope:               it.Scope,
+		ConversationName:    c.ConversationName,
+		ConversationKind:    c.ConversationKind,
 		Author:              it.Author,
 		Text:                it.Text,
 		Constituents:        []coretype.Constituent{c},
@@ -75,4 +74,14 @@ func singleton(it coretype.Item, score float64, mode coretype.RetrievalMode) cor
 	}
 	setExcerpt(&env, boundedBody(it.Text, queryTextLimit, nil))
 	return env
+}
+
+// itemConstituent keeps the per-message shape identical in singleton, folded
+// chunk and direct chunk results, including each matched constituent list.
+func itemConstituent(it coretype.Item) coretype.Constituent {
+	name, kind := coretype.ConversationAtIngest(it.MetadataJSON)
+	return coretype.Constituent{
+		ItemID: it.ID, SourceRef: it.SourceRef,
+		ConversationName: name, ConversationKind: kind,
+	}
 }

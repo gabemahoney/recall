@@ -31,7 +31,8 @@ context; pick the shape up front.
   It has no ranking effect; it records why the query ran (and is required on
   the MCP `recall_query` tool).
 - One command per shell call, absolute path, no `cd`. Add `--json` when you need
-  fields (`total_matching`, `matched_posters`, `cursor`, `timestamp_range`).
+  fields (`total_matching`, `matched_posters`, `cursor`, `timestamp_range`,
+  `conversation_name`, `conversation_kind`).
 
 ## Step 1: pick the mode from the question
 
@@ -100,6 +101,11 @@ Results are bounded excerpts: text contains at most 2,000 Unicode characters; sh
 - Table rows: `TIMESTAMP SCOPE AUTHOR TEXT ITEM`. Chunks show a time range.
 - Use `--json` to read the excerpt beyond the table's short preview. IDs,
   references and time spans still describe the whole result.
+- JSON/MCP `conversation_name` and `conversation_kind` identify the conversation
+  at ingest without a status call. Later renames or privacy changes are not
+  reflected; unknown names are absent. Constituents carry their own values.
+  Chunks carry the pair only when all constituents agree, including absent
+  names. Fetch returns each message's values.
 - **`--- posters by item:`** maps each row's ITEM to its authors:
   `<poster ID> (at ingest "<name then>"; current "<name now>")`. Chunk rows have
   no single AUTHOR, so this block is how you attribute them. Quote

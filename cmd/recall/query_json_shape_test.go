@@ -8,7 +8,7 @@ package main
 //   Envelope: source, scope(omitempty), author(omitempty),
 //             posters(omitempty), text, constituents, timestamp, score,
 //             mode, matched_constituents
-//   Constituent: item_id, source_ref(omitempty)
+//   Constituent: item_id, source_ref(omitempty), conversation_name/kind(omitempty)
 //   HitPoster: poster_id, names_at_ingest, current_name (nullable)
 //   Browse degeneracies: score==0, mode=="browse",
 //                        matched_constituents == constituents.
@@ -627,7 +627,7 @@ var hitPosterEntryKeysB = []string{"poster_id", "names_at_ingest", "current_name
 
 // connectorHitEnvelopeKeysB is the exact top-level key set of a
 // connector-item singleton envelope: the full legacy set plus posters.
-var connectorHitEnvelopeKeysB = append(append([]string(nil), fullEnvelopeKeysB...), "posters")
+var connectorHitEnvelopeKeysB = append(append([]string(nil), fullEnvelopeKeysB...), "posters", "conversation_name", "conversation_kind")
 
 // hitPostersB returns env's posters as a JSON array, failing when the
 // key is absent or not an array (null included).
@@ -715,6 +715,27 @@ func TestJSONShape_HitPostersEntryKeys_B(t *testing.T) {
 	for i, env := range envs {
 		label := "envelope[" + strconv.Itoa(i) + "]"
 		assertKeySetB(t, label, env, connectorHitEnvelopeKeysB)
+		if env["conversation_name"] != testkit.JSONLChannelOneName || env["conversation_kind"] != "public_channel" {
+			t.Fatalf("%s: conversation snapshot = %v/%v", label, env["conversation_name"], env["conversation_kind"])
+		}
+		for _, key := range []string{"constituents", "matched_constituents"} {
+			entries, ok := env[key].([]any)
+			if !ok || len(entries) != 1 {
+				t.Fatalf("%s: %s must contain one constituent", label, key)
+			}
+			c, ok := entries[0].(map[string]any)
+			if !ok {
+				t.Fatal("constituent is not an object")
+			}
+			wantKeys := []string{"item_id", "conversation_name", "conversation_kind"}
+			if _, present := c["source_ref"]; present {
+				wantKeys = append(wantKeys, "source_ref")
+			}
+			assertKeySetB(t, label+"."+key, c, wantKeys)
+			if c["conversation_name"] != env["conversation_name"] || c["conversation_kind"] != env["conversation_kind"] {
+				t.Fatalf("%s: singleton snapshot differs in %s", label, key)
+			}
+		}
 		list := hitPostersB(t, label, env)
 		if len(list) != 1 {
 			t.Fatalf("%s: singleton posters has %d entries, want 1: %v", label, len(list), env)

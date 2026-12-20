@@ -194,7 +194,7 @@ func TestFetchCLI_Renderers(t *testing.T) {
 	cursor := "resume-token"
 	response := &core.FetchResponse{
 		Messages: []core.FetchMessage{
-			{ItemID: 41, SourceRef: "ref", Source: "source", Scope: "scope", Author: "author", Timestamp: time.Date(2026, 1, 2, 3, 4, 5, 0, time.FixedZone("east", 2*60*60)), Text: "first\nlast\n"},
+			{ItemID: 41, SourceRef: "ref", Source: "source", Scope: "scope", ConversationName: "stored", ConversationKind: "private_channel", Author: "author", Timestamp: time.Date(2026, 1, 2, 3, 4, 5, 0, time.FixedZone("east", 2*60*60)), Text: "first\nlast\n"},
 			{ItemID: 42, Text: ""},
 			{ItemID: 43, Text: "界🙂\n", TextOffset: &offset, TextFullLength: &fullLength},
 		},

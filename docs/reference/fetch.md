@@ -72,15 +72,19 @@ A Message Record has these fields, in this order:
 | `source_ref` | Current reference; omitted when absent. |
 | `source` | Current source. |
 | `scope` | Current conversation scope; omitted when absent. |
+| `conversation_name` | Name stored at ingest; omitted when unknown. |
+| `conversation_kind` | Kind stored at ingest: `public_channel`, `private_channel`, `dm` or `group_dm`; omitted when not stored. |
 | `author` | Current author; omitted when absent. |
 | `timestamp` | RFC 3339 UTC timestamp. |
 | `text` | Full stored message text, or the Piece's text; may be empty for a whole message. |
 | `text_offset` | Piece only: code-point offset, including zero. |
 | `text_full_length` | Piece only: full text's code-point length. |
 
-Text and metadata are current at each call, including a moved message's
-scope. Records carry no names, `metadata_json`, annotations, `external_id`,
-Topic summary or `posters`.
+Text and other fields are current at each call, including a moved message's
+scope. Conversation name and kind are the message's stored ingest snapshot,
+unchanged by later conversation renames or kind changes. Whole records and
+every Piece carry the same fields. Records carry no `metadata_json`,
+annotations, `external_id`, Topic summary or `posters`.
 
 Without `--json`, each message has this header, followed by its text verbatim
 and one newline; absent header fields appear as `-`:

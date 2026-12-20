@@ -562,10 +562,7 @@ func lexicalMatchedConstituents(ch *coretype.Chunk, items map[int64]coretype.Ite
 		lower := strings.ToLower(it.Text)
 		for _, tok := range queryTokens {
 			if strings.Contains(lower, tok) {
-				matched = append(matched, coretype.Constituent{
-					ItemID:    it.ID,
-					SourceRef: it.SourceRef,
-				})
+				matched = append(matched, itemConstituent(it))
 				break
 			}
 		}
@@ -582,10 +579,7 @@ func allConstituents(ch *coretype.Chunk, items map[int64]coretype.Item) []corety
 		if !ok {
 			continue
 		}
-		matched = append(matched, coretype.Constituent{
-			ItemID:    it.ID,
-			SourceRef: it.SourceRef,
-		})
+		matched = append(matched, itemConstituent(it))
 	}
 	return matched
 }

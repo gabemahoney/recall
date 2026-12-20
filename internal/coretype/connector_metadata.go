@@ -1,5 +1,7 @@
 package coretype
 
+import "encoding/json"
+
 // Source-neutral metadata keys of connector items. The
 // connector message path in internal/core writes them into an item's
 // metadata_json at ingest; `--filter` matches them like any other
@@ -38,3 +40,29 @@ const (
 	MetaMentions         = "mentions"
 	MetaAuthorName       = "author_name"
 )
+
+// ConversationAtIngest reads only the stored conversation snapshot. Missing,
+// malformed or non-string values are unknown; current names and annotations
+// never supply a fallback.
+func ConversationAtIngest(metadata string) (name, kind string) {
+	// Decode only these two fields: a map would allocate every metadata key
+	// for every query candidate, including unrelated thread and author data.
+	var values struct {
+		Name json.RawMessage `json:"conversation_name"`
+		Kind json.RawMessage `json:"conversation_kind"`
+	}
+	if err := json.Unmarshal([]byte(metadata), &values); err != nil {
+		return "", ""
+	}
+	if len(values.Name) > 0 && values.Name[0] == '"' {
+		if err := json.Unmarshal(values.Name, &name); err != nil {
+			name = ""
+		}
+	}
+	if len(values.Kind) > 0 && values.Kind[0] == '"' {
+		if err := json.Unmarshal(values.Kind, &kind); err != nil {
+			kind = ""
+		}
+	}
+	return name, kind
+}

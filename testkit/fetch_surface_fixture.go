@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/gabemahoney/recall/internal/core"
+	"github.com/gabemahoney/recall/internal/ingest"
 )
 
 const FetchSurfaceThreadCount = 192
@@ -46,7 +47,7 @@ func LoadFetchSurfaceCorpus(tb testing.TB) FetchSurfaceFixture {
 			if !ok || it.Text != body {
 				tb.Fatalf("fetch fixture item %d missing or body changed", n)
 			}
-			f.Messages[it.ID] = core.FetchMessage{ItemID: it.ID, SourceRef: it.SourceRef, Source: string(it.Source), Scope: it.Scope, Author: it.Author, Timestamp: it.Timestamp.UTC(), Text: body}
+			f.Messages[it.ID] = core.FetchMessage{ItemID: it.ID, SourceRef: it.SourceRef, Source: string(it.Source), Scope: it.Scope, ConversationKind: string(ingest.ConversationPublicChannel), Author: it.Author, Timestamp: it.Timestamp.UTC(), Text: body}
 			switch c {
 			case 0:
 				f.ThreadIDs = append(f.ThreadIDs, it.ID)

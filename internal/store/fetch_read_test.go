@@ -1,6 +1,6 @@
 package store
 
-// Fetch's restricted seven-column store projection and read-only transaction
+// Fetch's restricted store projection and read-only transaction
 // cleanup. Core fetch tests own chain sizing and synchronized snapshot evidence.
 
 import (
@@ -25,6 +25,12 @@ func TestReadFetchSnapshot_RestrictionAndFields(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Existing NULL/empty scope rows also exercise nullable optional metadata.
+	if _, err := fx.S.db.ExecContext(fx.Ctx, `UPDATE items SET metadata_json = ? WHERE id = ?`, `{"conversation_name":"stored <& name","conversation_kind":"private_channel","unrelated":"not exposed"}`, fx.Items[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.S.db.ExecContext(fx.Ctx, `UPDATE items SET metadata_json = ? WHERE id = ?`, `not JSON`, fx.Items[1].ID); err != nil {
+		t.Fatal(err)
+	}
 	fx.Items[6].Author = ""
 	if _, err := fx.S.db.ExecContext(fx.Ctx, `UPDATE items SET author = NULL WHERE id = ?`, fx.Items[6].ID); err != nil {
 		t.Fatal(err)
@@ -39,6 +45,11 @@ func TestReadFetchSnapshot_RestrictionAndFields(t *testing.T) {
 			for _, it := range fx.Items {
 				if slices.Contains(wantIDs, it.ID) {
 					want[it.ID] = FetchItem{ID: it.ID, Source: it.Source, Scope: it.Scope, Timestamp: it.Timestamp.UTC(), Author: it.Author, SourceRef: it.SourceRef, Text: it.Text}
+					if it.ID == fx.Items[0].ID {
+						item := want[it.ID]
+						item.ConversationName, item.ConversationKind = "stored <& name", "private_channel"
+						want[it.ID] = item
+					}
 				}
 			}
 			calls := 0
