@@ -244,6 +244,9 @@ is written. Each of these refuses and changes nothing:
 
 ## Reinstall
 
+Before requesting a soak or install, complete the release procedure's
+[upgrade assessment](../release.md#before-requesting-a-soak-or-install).
+
 For tag pruning and latest-release lookup, see [release step 5](../release.md#5-install-from-the-tag).
 
 Follow the [release procedure](../release.md) to validate and tag the commit,

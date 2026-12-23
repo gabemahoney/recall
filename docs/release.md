@@ -7,6 +7,39 @@ released throughout the examples. Run every command from the repo checkout.
 recall is pre-1.0 and uses `v0.x.y` release tags. Minor releases may break
 compatibility until 1.0.
 
+## Before requesting a soak or install
+
+Before requesting release-train approval, a soak or an install, put the upgrade
+assessment in the release notes and handoff so approval covers the targets'
+actual starting points. Record the proposed tag and validated commit, the
+last published stable tag and commit, and each target host's installed
+binary path, version and revision evidence. Read build metadata with
+`go version -m /absolute/path/to/installed/recall` against the actual binary;
+a checkout or previous candidate does not establish what is installed.
+If a baseline is unknown, or a modified build is unexplained, stop the
+request until the operator supplies evidence that resolves it.
+
+Compare the target commit separately with each installed baseline and the
+last published stable release. For each comparison, state:
+
+- schema and configuration changes, including migrations;
+- operator-only preparation and verification, outage and destructive effects;
+- the stopped-state backup, rollback version, restoration steps and writes
+  lost on restoration, following [rollback](#restoring-the-previous-release).
+
+Scope any “no change” claim to its comparison. A previous-candidate delta
+is supplementary; it cannot replace either baseline. Keep target-specific
+evidence outside the repo, and never include secrets or live configuration
+contents in the notes or handoff.
+
+For a Slack install that has not completed the
+[Reader bot cutover](operator/setup.md#reader-bot-cutover), identify that
+operator-only work in the handoff and use its installation and startup order.
+Include its purge effects and restore-based rollback in the assessment. The
+operator owns app and token preparation, configuration conversion and admin
+verification; request non-secret completion evidence rather than performing
+those steps.
+
 ## 1. Pick the commit
 
 Update `main` and check it out. The release commit is the commit `main`
@@ -71,9 +104,10 @@ soaked RC as described below.
 
 ## 3. Tag and push
 
-Wait for the release approver's release-train go for this version and
-commit. Create an annotated tag on the validated commit, then push only
-that tag:
+Complete the [upgrade assessment](#before-requesting-a-soak-or-install)
+before requesting the release approver's release-train go for this version
+and commit. Wait for that go, then create an annotated tag on the validated
+commit and push only that tag:
 
 ```
 git tag -a v0.1.0 -m "recall v0.1.0" <sha>
@@ -168,8 +202,10 @@ git tag -a v0.1.0-rc.1 -m "recall v0.1.0-rc.1" <sha>
 git push origin v0.1.0-rc.1
 ```
 
-Installing it on the soak host waits for the release approver's soak go.
-Then follow steps 4–6 on that host, substituting the RC tag throughout.
+Complete the [upgrade assessment](#before-requesting-a-soak-or-install)
+before requesting the release approver's soak go. Wait for that go before
+installing on the soak host. Then follow steps 4–6 on that host, substituting
+the RC tag throughout and using the operator's cutover sequence when required.
 After the soak, check out the RC's recorded commit for final release
 validation, even if `main` has advanced. Promote that same commit by tagging
 it `vX.Y.Z` after the release-train go above. If the commit changes, cut
